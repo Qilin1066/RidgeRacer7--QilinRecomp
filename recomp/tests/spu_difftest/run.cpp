@@ -99,11 +99,16 @@ void run_lifted(void (*fn)(Spu&), Spu& spu, fp::FloatMode mode) {
 // The relaxed way (spu_fp.hpp) against the exact one, as the top of spu_fp.hpp says it is: on ordinary numbers (normal
 // ones whose results stay normal, and zeros and denormals, which are zero to both) the same bit for bit for an add,
 // subtract, multiply and the compares, and for a fused form the same or, where the host has no fused multiply-add of its
-// own, within two units of the last place of the larger of the product and the addend; and different, as it says, past
-// the host's range. Returns how many broke that; `fused_differ` is how many fused results were not the same.
-size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ) {
+// own, within two units of the last place of the larger of the product and the addend. Then on words of every kind (the
+// largest exponent, NaNs and infinities to the host, results past its range): the add, subtract, multiply and compares
+// the same bit for bit, and the fused forms too wherever an operand has exponent 255 or the product reaches 2^127 (and
+// otherwise within their bound). Returns how many broke that; `fused_differ` is how many fused results were not the
+// same, and `wide` how many vectors of words of every kind were run.
+size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size_t& wide) {
     fused_differ = 0;
+    wide = 0;
 #if QILIN_SPU_HOST_SINGLE
+    constexpr bool kHostFusedTwice = QILIN_SPU_SSE2;  // (the relaxed way's fused forms a multiply and an add, each truncated: x86-64's)
     size_t broken = 0;
     const auto ordinary = [&]() -> uint32_t {
         const uint32_t sign = rng() & 0x80000000u, fraction = rng() & 0x007fffffu;
@@ -155,31 +160,53 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ) {
             }
         }
     }
-    // Where it differs, as the top of spu_fp.hpp says: past the host's range.
-    struct Known {
-        const char* what;
-        uint32_t a, b, exact, relaxed;
-        bool multiply;
+    // Words of every kind, as the game meets them past the host's range: the sound core's reciprocal of zero (frest gives
+    // 0x7FFFFFFF) times zero is 0, not a NaN; 2^127 * 4 saturates; 2^128 * 0.5 is 2^127; and so on.
+    const auto any_word = [&]() -> uint32_t {
+        static constexpr uint32_t kSpecial[] = {0x7fffffffu, 0xffffffffu, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0xffc00000u, 0x7fa5a5a5u, 0x7f7fffffu,
+                                                0xff7fffffu, 0x7f000000u, 0x7f400000u, 0x00000000u, 0x80000000u, 0x00000001u, 0x3f800000u, 0xbf800000u, 0x3f000000u};
+        switch (rng() % 4) {
+        case 0: return kSpecial[rng() % std::size(kSpecial)];
+        case 1: return (rng() & 0x807fffffu) | ((252u + rng() % 4) << 23);  // the top of the range
+        case 2: return ordinary();
+        default: return rng();
+        }
     };
-    static constexpr Known kKnown[] = {
-        {"2^127 * 4, which the SPU saturates and the host stops at the largest float", 0x7f000000u, 0x40800000u, 0x7fffffffu, 0x7f7fffffu, true},
-        {"2^128 * 0.5, a number to the SPU and infinity to the host", 0x7f800000u, 0x3f000000u, 0x7f000000u, 0x7f800000u, true},
-        {"the largest float doubled, the SPU's next binade", 0x7f7fffffu, 0x7f7fffffu, 0x7fffffffu, 0x7f7fffffu, false},
-    };
-    for (const Known& k : kKnown) {
-        const Results exact = run(fp::FloatMode::whole, fp::splat(k.a), fp::splat(k.b), fp::splat(0)),
-                      relaxed = run(fp::FloatMode::relaxed, fp::splat(k.a), fp::splat(k.b), fp::splat(0));
-        const uint32_t e = (k.multiply ? exact.multiply : exact.add).w[0], r = (k.multiply ? relaxed.multiply : relaxed.add).w[0];
-        if ((e != k.exact || r != k.relaxed) && broken++ < 10) std::printf("FAIL relaxed, %s: exact %08x, relaxed %08x\n", k.what, e, r);
-    }
-    {  // A NaN to the host is a number to the SPU: 1.5 * 2^128 is more than 1 there, and nothing is to the host.
-        const Results exact = run(fp::FloatMode::whole, fp::splat(0x7fc00000u), fp::splat(0x3f800000u), fp::splat(0)),
-                      relaxed = run(fp::FloatMode::relaxed, fp::splat(0x7fc00000u), fp::splat(0x3f800000u), fp::splat(0));
-        if ((exact.compares[1].w[0] != 0xffffffffu || relaxed.compares[1].w[0] != 0) && broken++ < 10) std::printf("FAIL relaxed fcgt of a NaN to the host\n");
+    const auto exponent = [](uint32_t w) { return (w >> 23) & 0xffu; };
+    const size_t wide_count = count / 2;
+    for (size_t n = 0; n < wide_count; ++n, ++wide) {
+        SpuReg a, b, c;
+        for (unsigned i = 0; i < 4; ++i) a.w[i] = any_word(), b.w[i] = any_word(), c.w[i] = any_word();
+        if (rng() % 8 == 0) b.w[rng() % 4] = a.w[rng() % 4] ^ (rng() & 0x80000000u);
+        const Results exact = run(fp::FloatMode::whole, a, b, c), relaxed = run(fp::FloatMode::relaxed, a, b, c);
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto same = [&](const char* what, const SpuReg& e, const SpuReg& r) {
+                if (e.w[i] != r.w[i] && broken++ < 10) std::printf("FAIL relaxed %s of %08x %08x: exact %08x, relaxed %08x\n", what, a.w[i], b.w[i], e.w[i], r.w[i]);
+            };
+            same("fa", exact.add, relaxed.add);
+            same("fs", exact.subtract, relaxed.subtract);
+            same("fm", exact.multiply, relaxed.multiply);
+            for (unsigned k = 0; k < 4; ++k) same("compare", exact.compares[k], relaxed.compares[k]);
+            for (unsigned k = 0; k < 3; ++k) {
+                const uint32_t e = exact.fused[k].w[i], r = relaxed.fused[k].w[i];
+                if (e == r) continue;
+                ++fused_differ;
+                // Only x86-64's multiply-then-add may differ, and only within the host's range, by its bound (and at the
+                // bottom of the range by up to 2^-125 more: a product below the smallest normal, flushed, is lost from the
+                // sum, which may itself fall below it).
+                const bool past_range = exponent(a.w[i]) == 255 || exponent(b.w[i]) == 255 || exponent(c.w[i]) == 255 || exponent(fp::multiply32(a.w[i], b.w[i])) >= 254;
+                const double product = value(a.w[i]) * value(b.w[i]), addend = value(c.w[i]);
+                int x = 0;
+                std::frexp(std::fmax(std::fabs(product), std::fabs(addend)), &x);
+                const double unit = std::ldexp(1.0, x - 24);
+                if ((!kHostFusedTwice || past_range || !(std::fabs(value(e) - value(r)) <= 2 * unit + 0x1p-125)) && broken++ < 10)
+                    std::printf("FAIL relaxed fused form %u of %08x %08x %08x: exact %08x, relaxed %08x\n", k, a.w[i], b.w[i], c.w[i], e, r);
+            }
+        }
     }
     return broken;
 #else
-    (void)rng, (void)count;
+    (void)rng, (void)count, (void)wide;
     return 0;
 #endif
 }
@@ -337,16 +364,16 @@ int main(int argc, char** argv) {
             });
         }
     }
-    size_t fused_differ = 0;
-    const size_t relaxed_broken = check_relaxed(rng, 1000000, fused_differ);
+    size_t fused_differ = 0, wide = 0;
+    const size_t relaxed_broken = check_relaxed(rng, 1000000, fused_differ, wide);
     if (relaxed_broken) {
         std::printf("spu difftest: the relaxed way breaks its bounds %zu times\n", relaxed_broken);
         return 1;
     }
 #if QILIN_SPU_HOST_SINGLE
-    std::printf("spu difftest: the relaxed way keeps its bounds over 1000000 vectors of ordinary numbers (%zu fused results not the same, all within two units), "
-                "and differs where it says\n",
-                fused_differ);
+    std::printf("spu difftest: the relaxed way keeps its bounds over 1000000 vectors of ordinary numbers and %zu of words of every kind (%zu fused results "
+                "not the same, all within two units and within the host's range)\n",
+                wide, fused_differ);
 #else
     std::printf("spu difftest: no host float unit for single precision here: every way is the whole numbers'\n");
 #endif

@@ -45,7 +45,7 @@
 // product of two singles is exact there, and truncating twice, to 53 bits and then to 24, is truncating once). What it
 // gives otherwise is put right: a zero is made +0, and a lane with an operand whose exponent is 255 (a number to the
 // SPU, infinity or NaN to the host) or a result whose exponent is 254 or more (where the SPU's range goes on and the
-// host's saturates) is done again the exact way below. The double-precision instructions and the estimates' tables want
+// host's saturates) is done again exactly, in double precision (wide_lanes). The double-precision instructions and the estimates' tables want
 // rounding to nearest: they have it, for their own few instructions (NearestMode).
 //
 // **Three ways, one for the whole process** (FloatMode, set by enter_single_mode, which the runtime calls as each SPU
@@ -53,14 +53,17 @@
 //   - `whole`: everything in whole numbers, whatever the float unit is set to. Exact; the differential test's.
 //   - `exact`: the host's float unit, put right as above. Exact too, and the same results bit for bit as `whole`
 //     (the differential test checks both); for a thread whose float unit enter_single_mode set.
-//   - `relaxed`, for play (the default, as the owner chose): the host's float unit as it is, only a zero result made
-//     +0. Like a console's within the ordinary range (normal numbers whose results stay below 2^128), bit for bit for
-//     an add, subtract or multiply and for ARM64's fused forms; x86-64's fused forms are a multiply and an add, each
-//     truncated (within two units of the result's last place of the larger of the product and the addend, which the
-//     test checks). Where it differs: an operand with exponent 255 is an infinity or a NaN to the host (to the SPU, a
-//     number from 2^128 up), a result of 2^128 or more is the largest float, 0x7F7FFFFF, not the SPU's next binade or
-//     its saturation at 0x7FFFFFFF, and a compare with such an operand is IEEE's. The compares are the host's float
-//     compares (denormals are zero to them too). Conversions, estimates and double precision are exact in every mode.
+//   - `relaxed`, for play (the default, as the owner chose): the host's float unit inline, a zero result made +0, and
+//     a lane whose result has exponent 254 or 255 done again exactly, out of line (wide_lanes). That one test on the result
+//     covers both of the host's shortfalls: with truncation a finite overflow stops at 0x7F7FFFFF (exponent 254), and an
+//     operand with exponent 255 (an infinity or a NaN to the host) gives an infinity or a NaN (exponent 255) in every
+//     operation here, 0 * infinity included. So an add, subtract or multiply is the SPU's bit for bit on every input,
+//     as are ARM64's fused forms. x86-64's fused forms are a multiply and an add, each truncated (x86-64 need not have a
+//     fused multiply-add), the product tested with the result: within two units of the last place of the larger of the
+//     product and the addend, and exact past the host's range. The compares are the host's float compares (denormals
+//     are zero to them too), and the exact ones when an operand is a NaN to the host. (Without the test, 0 * 0x7FFFFFFF,
+//     which the SPU makes 0, was a NaN, and one NaN in the sound core's state made all its sound NaNs:
+//     docs/recompiler-core.md.) Conversions, estimates and double precision are exact in every mode.
 // QILIN_SPU_FLOAT=whole|exact|relaxed in the environment chooses at run time; QILIN_SPU_FLOAT_DEFAULT (0 whole,
 // 1 exact, 2 relaxed) at build time. Without a host float unit (QILIN_SPU_PORTABLE, other hosts) every way is `whole`.
 //
@@ -107,6 +110,10 @@ inline FloatMode play_float_mode() {
     }
     return static_cast<FloatMode>(QILIN_SPU_FLOAT_DEFAULT);
 }
+
+// How many lanes the host's single precision couldn't stand in for, on this thread (wide_lanes, below, counts them; the
+// runtime reads and clears it, by program).
+inline thread_local uint64_t g_lanes_redone = 0;
 
 // The host's float unit's control register, and the bits of it for SPU single precision: round toward zero, denormals
 // zero in and out.
@@ -250,7 +257,7 @@ using HostFloats = __m128;
 using HostVector = uint32x4_t;
 using HostFloats = float32x4_t;
 #endif
-// `result` with the lanes in `lanes` done the exact way.
+// `result` with the lanes in `lanes` done in whole numbers (`whole`'s way).
 QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL exact_lanes(HostVector result, HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
     SpuReg out = vec(result);
     const SpuReg a = vec(x), b = vec(y), c = vec(z);
@@ -267,6 +274,16 @@ QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL exact_lanes(HostVector res
     }
     return out.v;
 }
+// The lanes the host's single precision can't stand in for (`lanes`: an operand's exponent 255, a result past its
+// range), done in the host's double precision, all four at once (wide_lanes, below, for each host): an SPU single, its
+// largest exponent an ordinary number, is a double exactly; a product of two is exact in a double; with the float unit
+// truncating, a sum or a fused result is truncated to 53 bits and then to 24, which is truncating it once; and the way
+// back to a single gives the SPU's extended range (an exponent of 255) and its saturation. The same results bit for bit
+// as the whole numbers' (the differential test runs it in the `exact` way), at a few dozen vector instructions where
+// the whole numbers took a few hundred: the sound core meets such lanes some ten million times a second in a race.
+QILIN_SPU_INLINE void count_redone(int lanes) {
+    g_lanes_redone += static_cast<uint64_t>(std::popcount(static_cast<unsigned>(lanes)));
+}
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128 f32(const SpuReg& x) { return _mm_castsi128_ps(x.v); }
 QILIN_SPU_INLINE __m128i exponents(__m128i v) { return _mm_and_si128(_mm_srli_epi32(v, 23), _mm_set1_epi32(0xff)); }
@@ -275,16 +292,68 @@ QILIN_SPU_INLINE __m128i either(__m128i x, __m128i y) { return _mm_or_si128(x, y
 QILIN_SPU_INLINE __m128 host_add(__m128 x, __m128 y) { return _mm_add_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_subtract(__m128 x, __m128 y) { return _mm_sub_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_multiply(__m128 x, __m128 y) { return _mm_mul_ps(x, y); }
+// Four SPU singles as doubles (words 0 and 1 in `low`): a zero exponent 0, the largest one a number (taken one binade
+// down, as a float, then doubled).
+struct Wide {
+    __m128d low, high;
+};
+QILIN_SPU_INLINE Wide widen(__m128i w) {
+    const __m128i e = exponents(w);
+    const __m128i top = _mm_and_si128(_mm_cmpeq_epi32(e, _mm_set1_epi32(0xff)), _mm_set1_epi32(0x00800000));
+    const __m128 v = _mm_castsi128_ps(_mm_sub_epi32(_mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), w), top));
+    const __m128 scale = _mm_castsi128_ps(_mm_add_epi32(_mm_set1_epi32(0x3f800000), top));  // 1, or 2 for the largest exponent
+    return {_mm_mul_pd(_mm_cvtps_pd(v), _mm_cvtps_pd(scale)), _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), _mm_cvtps_pd(_mm_movehl_ps(scale, scale)))};
+}
+// Four doubles back as SPU singles, truncated: below 2^128 as floats are (too small: +0), from 2^128 halved as a float
+// and its exponent put up by one (from 2^129 halving reaches the float's largest, 0x7F7FFFFF: one up, the saturation).
+QILIN_SPU_INLINE __m128i narrow(const Wide& r) {
+    const __m128 f = _mm_movelh_ps(_mm_cvtpd_ps(r.low), _mm_cvtpd_ps(r.high));
+    const __m128d half = _mm_set1_pd(0.5);
+    const __m128i g = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(_mm_mul_pd(r.low, half)), _mm_cvtpd_ps(_mm_mul_pd(r.high, half))));
+    const __m128i big = _mm_cmpgt_epi32(_mm_and_si128(g, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7effffff));
+    const __m128i small = _mm_castps_si128(_mm_and_ps(f, _mm_cmpneq_ps(f, _mm_setzero_ps())));
+    return _mm_or_si128(_mm_and_si128(big, _mm_add_epi32(g, _mm_set1_epi32(0x00800000))), _mm_andnot_si128(big, small));
+}
+QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
+    count_redone(lanes);
+    const Wide a = widen(x), b = widen(y);
+    const auto one = [op](__m128d p, __m128d q, __m128d r) {
+        switch (op) {
+        case HostOp::Add: return _mm_add_pd(p, q);
+        case HostOp::Subtract: return _mm_sub_pd(p, q);
+        case HostOp::Multiply: return _mm_mul_pd(p, q);
+        case HostOp::Fused: return _mm_add_pd(_mm_mul_pd(p, q), r);
+        case HostOp::FusedNegateProduct: return _mm_sub_pd(r, _mm_mul_pd(p, q));
+        case HostOp::FusedNegateAddend: return _mm_sub_pd(_mm_mul_pd(p, q), r);
+        }
+        return p;
+    };
+    const Wide c = op == HostOp::Add || op == HostOp::Subtract || op == HostOp::Multiply ? a : widen(z);
+    const __m128i out = narrow({one(a.low, b.low, c.low), one(a.high, b.high, c.high)});
+    return out;
+}
 QILIN_SPU_INLINE SpuReg host_result(__m128 result, __m128i bad_operands, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
     const __m128i r = _mm_castps_si128(result);
     const __m128i e = exponents(r);
     const __m128i bad = _mm_or_si128(bad_operands, _mm_cmpgt_epi32(e, _mm_set1_epi32(253)));
     const __m128i out = _mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), r);
-    if (const int lanes = _mm_movemask_ps(_mm_castsi128_ps(bad))) return vec(exact_lanes(out, a.v, b.v, c.v, lanes, op));
+    if (const int lanes = _mm_movemask_ps(_mm_castsi128_ps(bad))) return vec(wide_lanes(a.v, b.v, c.v, lanes, op));
     return vec(out);
 }
 // A zero made +0 (to the float unit -0 is equal to 0; results are never denormal, flushed as they are).
 QILIN_SPU_INLINE SpuReg plus_zero(__m128 r) { return vec(_mm_castps_si128(_mm_and_ps(r, _mm_cmpneq_ps(r, _mm_setzero_ps())))); }
+// `relaxed`'s result: made +0 if zero, and the lanes where `check` (the result, or the result and the product or'd: the
+// or's exponent is at least each one's) has exponent 254 or 255 done again the exact way.
+QILIN_SPU_INLINE SpuReg relaxed_result(__m128 result, __m128i check, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
+    const SpuReg out = plus_zero(result);
+    const __m128i top = _mm_cmpgt_epi32(_mm_and_si128(check, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7effffff));
+    if (const int lanes = _mm_movemask_ps(_mm_castsi128_ps(top))) [[unlikely]]
+        return vec(wide_lanes(a.v, b.v, c.v, lanes, op));
+    return out;
+}
+QILIN_SPU_INLINE SpuReg relaxed_two(__m128 result, HostOp op, const SpuReg& a, const SpuReg& b) { return relaxed_result(result, _mm_castps_si128(result), op, a, b, b); }
+// Whether a lane of either operand is a NaN to the host (its exponent 255 and its fraction not zero).
+QILIN_SPU_INLINE bool host_nan(const SpuReg& a, const SpuReg& b) { return _mm_movemask_ps(_mm_cmpunord_ps(f32(a), f32(b))) != 0; }
 // a * b + c (with `negate_product` c - a * b, with `negate_addend` a * b - c), in double precision.
 QILIN_SPU_INLINE __m128 fused_exact(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend) {
     const __m128 x = f32(a), y = f32(b), z = f32(c);
@@ -297,10 +366,12 @@ QILIN_SPU_INLINE __m128 fused_exact(const SpuReg& a, const SpuReg& b, const SpuR
     const __m128d high = half(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(y, y)), _mm_cvtps_pd(_mm_movehl_ps(z, z)));
     return _mm_movelh_ps(_mm_cvtpd_ps(low), _mm_cvtpd_ps(high));
 }
-// The same as a multiply then an add or subtract, each truncated (relaxed: x86-64 need not have a fused multiply-add).
-QILIN_SPU_INLINE __m128 fused_relaxed(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend) {
+// The same as a multiply then an add or subtract, each truncated (relaxed: x86-64 need not have a fused multiply-add); a
+// product past the host's range is tested with the result, so that the sum of an overflowing product is exact too.
+QILIN_SPU_INLINE SpuReg fused_relaxed(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend, HostOp op) {
     const __m128 product = _mm_mul_ps(f32(a), f32(b));
-    return negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
+    const __m128 r = negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
+    return relaxed_result(r, _mm_or_si128(_mm_castps_si128(product), _mm_castps_si128(r)), op, a, b, c);
 }
 #else
 QILIN_SPU_INLINE float32x4_t f32(const SpuReg& x) { return vreinterpretq_f32_u32(x.v); }
@@ -310,6 +381,42 @@ QILIN_SPU_INLINE uint32x4_t either(uint32x4_t x, uint32x4_t y) { return vorrq_u3
 QILIN_SPU_INLINE float32x4_t host_add(float32x4_t x, float32x4_t y) { return vaddq_f32(x, y); }
 QILIN_SPU_INLINE float32x4_t host_subtract(float32x4_t x, float32x4_t y) { return vsubq_f32(x, y); }
 QILIN_SPU_INLINE float32x4_t host_multiply(float32x4_t x, float32x4_t y) { return vmulq_f32(x, y); }
+// (As x86-64's, below: the lanes past the host's range in double precision.)
+struct Wide {
+    float64x2_t low, high;
+};
+QILIN_SPU_INLINE Wide widen(uint32x4_t w) {
+    const uint32x4_t e = exponents(w);
+    const uint32x4_t top = vandq_u32(vceqq_u32(e, vdupq_n_u32(0xff)), vdupq_n_u32(0x00800000));
+    const float32x4_t v = vreinterpretq_f32_u32(vsubq_u32(vbicq_u32(w, vceqzq_u32(e)), top));
+    const float32x4_t scale = vreinterpretq_f32_u32(vaddq_u32(vdupq_n_u32(0x3f800000), top));
+    return {vmulq_f64(vcvt_f64_f32(vget_low_f32(v)), vcvt_f64_f32(vget_low_f32(scale))), vmulq_f64(vcvt_high_f64_f32(v), vcvt_high_f64_f32(scale))};
+}
+QILIN_SPU_INLINE uint32x4_t narrow(const Wide& r) {
+    const float32x4_t f = vcvt_high_f32_f64(vcvt_f32_f64(r.low), r.high);
+    const float64x2_t half = vdupq_n_f64(0.5);
+    const uint32x4_t g = vreinterpretq_u32_f32(vcvt_high_f32_f64(vcvt_f32_f64(vmulq_f64(r.low, half)), vmulq_f64(r.high, half)));
+    const uint32x4_t big = vcgtq_u32(vshlq_n_u32(g, 1), vdupq_n_u32(0xfdffffffu));
+    const uint32x4_t small = vbicq_u32(vreinterpretq_u32_f32(f), vceqzq_f32(f));
+    return vbslq_u32(big, vaddq_u32(g, vdupq_n_u32(0x00800000)), small);
+}
+QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
+    count_redone(lanes);
+    const Wide a = widen(x), b = widen(y);
+    const auto one = [op](float64x2_t p, float64x2_t q, float64x2_t r) {
+        switch (op) {
+        case HostOp::Add: return vaddq_f64(p, q);
+        case HostOp::Subtract: return vsubq_f64(p, q);
+        case HostOp::Multiply: return vmulq_f64(p, q);
+        case HostOp::Fused: return vaddq_f64(vmulq_f64(p, q), r);
+        case HostOp::FusedNegateProduct: return vsubq_f64(r, vmulq_f64(p, q));
+        case HostOp::FusedNegateAddend: return vsubq_f64(vmulq_f64(p, q), r);
+        }
+        return p;
+    };
+    const Wide c = op == HostOp::Add || op == HostOp::Subtract || op == HostOp::Multiply ? a : widen(z);
+    return narrow({one(a.low, b.low, c.low), one(a.high, b.high, c.high)});
+}
 QILIN_SPU_INLINE SpuReg host_result(float32x4_t result, uint32x4_t bad_operands, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
     const uint32x4_t r = vreinterpretq_u32_f32(result);
     const uint32x4_t e = exponents(r);
@@ -317,22 +424,37 @@ QILIN_SPU_INLINE SpuReg host_result(float32x4_t result, uint32x4_t bad_operands,
     const uint32x4_t out = vbicq_u32(r, vceqzq_u32(e));
     if (vmaxvq_u32(bad)) {
         const uint32x4_t lane_bits = {1, 2, 4, 8};
-        return vec(exact_lanes(out, a.v, b.v, c.v, static_cast<int>(vaddvq_u32(vandq_u32(bad, lane_bits))), op));
+        return vec(wide_lanes(a.v, b.v, c.v, static_cast<int>(vaddvq_u32(vandq_u32(bad, lane_bits))), op));
     }
     return vec(out);
 }
 QILIN_SPU_INLINE SpuReg plus_zero(float32x4_t r) { return vec(vbicq_u32(vreinterpretq_u32_f32(r), vceqzq_f32(r))); }
+// (As x86-64's, above: the word shifted left by one, the sign gone, is above 0xFDFFFFFF when the exponent is 254 or 255.)
+QILIN_SPU_INLINE SpuReg relaxed_result(float32x4_t result, uint32x4_t check, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
+    const SpuReg out = plus_zero(result);
+    const uint32x4_t top = vcgtq_u32(vshlq_n_u32(check, 1), vdupq_n_u32(0xfdffffffu));
+    if (vmaxvq_u32(top)) [[unlikely]] {
+        const uint32x4_t lane_bits = {1, 2, 4, 8};
+        return vec(wide_lanes(a.v, b.v, c.v, static_cast<int>(vaddvq_u32(vandq_u32(top, lane_bits))), op));
+    }
+    return out;
+}
+QILIN_SPU_INLINE SpuReg relaxed_two(float32x4_t result, HostOp op, const SpuReg& a, const SpuReg& b) {
+    return relaxed_result(result, vreinterpretq_u32_f32(result), op, a, b, b);
+}
+QILIN_SPU_INLINE bool host_nan(const SpuReg& a, const SpuReg& b) { return vminvq_u32(vandq_u32(vceqq_f32(f32(a), f32(a)), vceqq_f32(f32(b), f32(b)))) == 0; }
 // ARM64's fused multiply-add rounds once, as the SPU's does: exact and relaxed alike.
 QILIN_SPU_INLINE float32x4_t fused_exact(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend) {
     if (negate_product) return vfmsq_f32(f32(c), f32(a), f32(b));
     return vfmaq_f32(negate_addend ? vnegq_f32(f32(c)) : f32(c), f32(a), f32(b));
 }
-QILIN_SPU_INLINE float32x4_t fused_relaxed(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend) {
-    return fused_exact(a, b, c, negate_product, negate_addend);
+QILIN_SPU_INLINE SpuReg fused_relaxed(const SpuReg& a, const SpuReg& b, const SpuReg& c, bool negate_product, bool negate_addend, HostOp op) {
+    const float32x4_t r = fused_exact(a, b, c, negate_product, negate_addend);
+    return relaxed_result(r, vreinterpretq_u32_f32(r), op, a, b, c);
 }
 #endif
 // The exact ways, out of line: `exact`'s float unit put right, or `whole`'s whole numbers. Each instruction's inline
-// form is play's, `relaxed`, a few instructions; the others are a call (a test and a branch the processor predicts, the
+// form is play's, `relaxed`, a few instructions and a test of the result; the others are a call (a test and a branch the processor predicts, the
 // way being the same all through). Inline as well, they made the lifted SPU code's largest file take MSVC 60% longer
 // to compile and a third more memory, for the ways play doesn't use.
 template <HostOp op>
@@ -350,17 +472,17 @@ QILIN_SPU_NOINLINE HostVector QILIN_SPU_VECTORCALL exact_single(HostVector x, Ho
 QILIN_SPU_INLINE SpuReg fa(const SpuReg& a, const SpuReg& b) {
     if (float_mode() != FloatMode::relaxed) [[unlikely]]
         return vec(exact_single<HostOp::Add>(a.v, b.v, b.v));
-    return plus_zero(host_add(f32(a), f32(b)));
+    return relaxed_two(host_add(f32(a), f32(b)), HostOp::Add, a, b);
 }
 QILIN_SPU_INLINE SpuReg fs(const SpuReg& a, const SpuReg& b) {
     if (float_mode() != FloatMode::relaxed) [[unlikely]]
         return vec(exact_single<HostOp::Subtract>(a.v, b.v, b.v));
-    return plus_zero(host_subtract(f32(a), f32(b)));
+    return relaxed_two(host_subtract(f32(a), f32(b)), HostOp::Subtract, a, b);
 }
 QILIN_SPU_INLINE SpuReg fm(const SpuReg& a, const SpuReg& b) {
     if (float_mode() != FloatMode::relaxed) [[unlikely]]
         return vec(exact_single<HostOp::Multiply>(a.v, b.v, b.v));
-    return plus_zero(host_multiply(f32(a), f32(b)));
+    return relaxed_two(host_multiply(f32(a), f32(b)), HostOp::Multiply, a, b);
 }
 // a * b + c, the product exact; with `negate_product` c - a * b, with `negate_addend` a * b - c.
 template <bool negate_product, bool negate_addend>
@@ -368,7 +490,7 @@ QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c)
     constexpr HostOp op = negate_product ? HostOp::FusedNegateProduct : negate_addend ? HostOp::FusedNegateAddend : HostOp::Fused;
     if (float_mode() != FloatMode::relaxed) [[unlikely]]
         return vec(exact_single<op>(a.v, b.v, c.v));
-    return plus_zero(fused_relaxed(a, b, c, negate_product, negate_addend));
+    return fused_relaxed(a, b, c, negate_product, negate_addend, op);
 }
 #else
 inline SpuReg fa(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return add32(p, q, false); }); }
@@ -392,7 +514,8 @@ inline int64_t ordered(uint32_t w) {
 }
 #if QILIN_SPU_HOST_SINGLE
 // The exact compares (both exact ways), out of line as the arithmetic's are: the same order as signed words, zero for a
-// zero exponent and the magnitude with the sign's (as ordered()). `relaxed` compares as the host's floats do.
+// zero exponent and the magnitude with the sign's (as ordered()). `relaxed` compares as the host's floats do, but for
+// operands of which a lane is a NaN to the host: those are compared exactly (an infinity is ordered as the SPU orders it).
 enum class Compare : uint8_t { equal, greater, magnitude_equal, magnitude_greater };
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128i ordered_words(__m128i w, bool magnitude) {
@@ -435,7 +558,7 @@ QILIN_SPU_INLINE uint32x4_t relaxed_magnitude_greater(const SpuReg& a, const Spu
 #endif
 #define QILIN_SPU_COMPARE(name, kind)                                                       \
     QILIN_SPU_INLINE SpuReg name(const SpuReg& a, const SpuReg& b) {                        \
-        if (float_mode() != FloatMode::relaxed) [[unlikely]]                                \
+        if (float_mode() != FloatMode::relaxed || host_nan(a, b)) [[unlikely]]              \
             return vec(exact_compare<Compare::kind>(a.v, b.v));                             \
         return vec(relaxed_##kind(a, b));                                                   \
     }

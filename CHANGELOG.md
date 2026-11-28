@@ -4,10 +4,21 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
+
+### Changed
+
+- SPU single precision, relaxed way: a lane whose result has exponent 254 or 255 is made exact (the SPU's extended range and saturation; `0 * 0x7FFFFFFF` is 0, not a NaN), and a compare with a NaN to the host is exact. Lanes past the host's range, in both host ways, are done in double precision four at a time (`wide_lanes`, SSE2 and NEON): 10.7 ns for such an `fma` where the whole numbers took 24. `check_relaxed` adds 500,000 vectors of words of every kind.
+
+### Fixed
+
+- The race's sound: the SPU lifter took `brsl $126, .+4` (how SPU code reads its own address, about 140 sites in the 42 programs' soft-float routines) for a call, so the routine ran twice; the sound core's division of doubles gave infinity and its sound went NaN (relaxed) or fell behind on saturated numbers (exact: 912 blocks missed). Now a race plays 61,853 blocks with none missed or clipped. The differential test's random programs read the program counter so.
+
 ## [0.14.0] - 2026-11-28
 
 ### Added
-- `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
 - `RR7_FRAME_TIMES=<n>`: every n flips, the flips a second, the vertical blanks between flips, where the RSX's thread's time went (busy and each wait), the renderer's parts and the vertical blank handler's lateness (`docs/runtime.md`). A stop for a command the RSX can't read now gives its last jumps and the words around it.
 - Downloads for players (`tools/player-kit/`, `.github/workflows/player-kit*.yml`): Windows (x64, cross-compiled with LLVM-MinGW, which it bundles), Linux (x86-64 and ARM64, built with the zig it bundles) and macOS (universal, built with Apple's Clang, MoltenVK in the app). Each holds the launcher (`Play Ridge Racer 7`, Toy Commander's launcher 4, copied unchanged into `tools/player-kit/launcher/`), the recompiler, the game's runtime as archives and its licences; the launcher checks the player's disc folder, lifts their `EBOOT.elf`, translates its shaders and compiles the game on their computer. Tags `vX.Y.Z` attach them to a release.
 - `qilin identify <disc folder> --json`, the launcher's check (`recomp/src/identify.*`, `qilin_identify_test`): `PARAM.SFO`'s title id and version, `EBOOT.BIN`'s hash, the decrypted `EBOOT.elf` by the hash of its loaded segments (what any correct decryption holds) and its headers, and the console's fonts; when `EBOOT.elf` or the fonts are missing it says what to do in RPCS3.
@@ -88,7 +99,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `QILIN_FP_EXACT` (CMake, off by default): builds the runtime and the game in the exact floating-point mode the differential test uses; the default is the relaxed mode, for play.
 
 ### Changed
-- SPU single precision, relaxed way: a lane whose result has exponent 254 or 255 is made exact (the SPU's extended range and saturation; `0 * 0x7FFFFFFF` is 0, not a NaN), and a compare with a NaN to the host is exact. Lanes past the host's range, in both host ways, are done in double precision four at a time (`wide_lanes`, SSE2 and NEON): 10.7 ns for such an `fma` where the whole numbers took 24. `check_relaxed` adds 500,000 vectors of words of every kind.
 - The race at the game's own 60 flips a second for most of a lap, from about 31 (`docs/runtime.md`, "The race at 60"): a cube map whose six faces are surfaces the renderer holds is copied from them on the GPU (the race's reflections ended a batch and wrote six surfaces back on the RSX's thread each frame), and a texture is copied from a surface again only when the surface has changed; textures unchanged at two uses in a row have their guest pages made read-only and aren't hashed while no write faults there (30-37 MB a race frame, `RR7_HASH_TEXTURES=1` to hash them); at a vertical blank the RSX's thread waits for, the game's handler is called once the RSX has gone on from the flip (the game's thread, woken first, slept 5 ms polling for the flip's label). The RSX's thread is busy 8.7 to 11.4 ms a race frame, from 19.6 to 19.9.
 - The window takes the GPU queue's lock only while it uses the queue (`Display::set_queue_lock`), not while it waits for the screen: the RSX's submissions no longer wait for the window's vsync.
 - SPU lifter: a register's preferred word has a local of its own where it is read, made from the operands' words where that is cheaper, and a pointer followed (`lqd`, then `rotqby` by the same address) is one load: `SmokeCreateVertex_r.elf`'s benchmark from 4.1 ms to 2.4. The SPU's exact float ways are out of line (the largest lifted file compiles in 35 s and 0.54 GB, from 55 s and 1.1 GB); the mode is a process-wide value, not a thread-local; `cg`, `bg`, the multiplies, `avgb`, `absdb`, `sumb`, `xswd` and the whole-register bit shifts are SSE2, and `shufb` takes 12 SSSE3 instructions, from 18; the local store's copies swap sixteen bytes at a time.
@@ -122,7 +132,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - On the owner's PC: the game starts its sound core (`bnusCoreSpu.elf`) as an SPU thread, which runs; it reads and unpacks its first packs of `RR7.DAT`, and runs on to its first drawing: it stops at the RSX method that loads a vertex program. 110 of its 248 imports and 54 of its 78 system calls are provided.
 
 ### Fixed
-- The race's sound: the SPU lifter took `brsl $126, .+4` (how SPU code reads its own address, about 140 sites in the 42 programs' soft-float routines) for a call, so the routine ran twice; the sound core's division of doubles gave infinity and its sound went NaN (relaxed) or fell behind on saturated numbers (exact: 912 blocks missed). Now a race plays 61,853 blocks with none missed or clipped. The differential test's random programs read the program counter so.
 - FFmpeg's decoders were handed films' access units and the music's frames with nothing after their last byte, though they may read up to 64 bytes past a packet's end: each now has those bytes, zeroed.
 - A film's sound stream reset (`cellDmuxResetEs`) while the demultiplexer's thread waited for room in the stream's ring left that thread reading past the end of what it had pending; it now drops it, as the reset meant.
 - Building the game no longer needs 10 GB for one file: the SPU helpers that loop over sixteen bytes are left to MSVC's own inlining (`QILIN_SPU_BULKY`), which brings the heaviest file (`spu_p24`) to 4 GB and two minutes from six and a half. The build scripts count 5 GB per compiler.

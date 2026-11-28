@@ -58,6 +58,9 @@ struct SurfaceEntry {
     bool pending = false;
     uint64_t page_from = 0, page_to = 0;
     uint64_t staging_batch = UINT64_MAX;  // the batch (a count of flushes) whose upload last read its staging buffer
+    // Counts the changes to what its image holds (a draw or clear recorded to it, an upload, the image made again): a
+    // texture copied from it is copied again only once this has moved on (renderer_draw).
+    uint64_t version = 0;
     // The pixels drawn or cleared since it was last written back: [x0, x1) by [y0, y1) (empty: x0 >= x1). Only these
     // go back to guest memory, as only these would the RSX have written: the rest of the image is a copy of guest
     // memory from when a batch began, which the game may have written since (its command buffers have lain under the
@@ -125,7 +128,112 @@ struct CachedTexture {
     uint64_t checked = UINT64_MAX;  // the batch its hash was last taken in
     uint32_t address = 0;           // and the guest bytes hashed then
     uint64_t bytes = 0;
+    // The surfaces its image was last copied from on the GPU (a face each), and their versions then; none if its texels
+    // were last decoded from guest memory.
+    std::array<const SurfaceEntry*, 6> copied{};
+    std::array<uint64_t, 6> copied_version{};
+    // Watched (write_watch below): its guest pages are read-only, and nothing has written them since its bytes hashed as
+    // `hash`, so it isn't hashed again. Cleared by renderer_fault, on whichever thread writes there.
+    std::atomic<bool> watched{false};
+    bool registered = false;              // its pages are in g_watched_pages (the RSX's thread, with g_watch_mutex)
+    uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
+    uint32_t unchanged = 0;               // uses in a row its bytes hashed as before
+    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
 };
+
+// ---- textures' pages kept read-only ----
+// Hashing every texture a frame draws with, once a batch, read 30-37 MB a race frame (2.7 ms of the RSX's thread at
+// 12 GB/s; at 6 GB/s when the cube map's faces were written back and read again). Most of it never changes. So a texture
+// whose bytes hashed the same at kUnchangedToWatch uses in a row has its guest pages made read-only (guest_protect_writes),
+// and isn't hashed while they stay so. A write there, by any thread, faults: renderer_fault marks every texture on the page
+// changed (hashed again at its next use) and makes the page writable. A texture written kMostWatchFaults times while
+// watched (the game rewrites it, or something else shares its pages) is not watched again. Pages of a surface still to be
+// written back are never watched (they are unreadable; and the GPU's picture will be written there): a surface becoming
+// pending unwatches its pages first, as does host code about to write guest memory (renderer_guest_access).
+constexpr uint32_t kUnchangedToWatch = 2, kMostWatchFaults = 4;
+std::mutex g_watch_mutex;  // (taken after g_pending_mutex, never before)
+std::map<uint64_t, std::vector<CachedTexture*>> g_watched_pages;  // read-only pages, by number, and the textures watching each
+std::atomic<uint64_t> g_watch_faults{0};
+bool write_watch() {
+    static const bool on = faults_handled() && !std::getenv("RR7_HASH_TEXTURES");
+    return on;
+}
+
+// Pages [from, to) (numbers) made writable again, and removed: g_watch_mutex held.
+void release_pages(std::map<uint64_t, std::vector<CachedTexture*>>::iterator first, std::map<uint64_t, std::vector<CachedTexture*>>::iterator last) {
+    const uint64_t page = guest_page_size();
+    while (first != last) {
+        // (Runs of consecutive pages at once.)
+        uint64_t run_from = first->first, run_to = run_from + 1;
+        for (CachedTexture* t : first->second) t->watched.store(false, std::memory_order_release);
+        first = g_watched_pages.erase(first);
+        while (first != last && first->first == run_to) {
+            for (CachedTexture* t : first->second) t->watched.store(false, std::memory_order_release);
+            first = g_watched_pages.erase(first), ++run_to;
+        }
+        guest_protect(run_from * page, run_to * page, true);
+    }
+}
+
+// Every texture watching a page of guest bytes [from, to) is changed, and those pages writable. Any thread.
+void unwatch_bytes(uint64_t from, uint64_t to) {
+    const uint64_t page = guest_page_size();
+    const std::lock_guard lock(g_watch_mutex);
+    if (g_watched_pages.empty()) return;
+    release_pages(g_watched_pages.lower_bound(from / page), g_watched_pages.lower_bound((to + page - 1) / page));
+}
+
+// A texture no longer watched: off its pages (each writable again once no texture watches it). The RSX's thread.
+void unwatch_texture(CachedTexture& t) {
+    if (!t.registered) return;
+    const uint64_t page = guest_page_size();
+    const std::lock_guard lock(g_watch_mutex);
+    t.watched.store(false, std::memory_order_release);
+    t.registered = false;
+    for (auto it = g_watched_pages.lower_bound(t.watch_from); it != g_watched_pages.end() && it->first < t.watch_to;) {
+        std::erase(it->second, &t);
+        if (!it->second.empty()) {
+            ++it;
+            continue;
+        }
+        guest_protect(it->first * page, (it->first + 1) * page, true);
+        it = g_watched_pages.erase(it);
+    }
+}
+
+// The surfaces drawn and not yet written back (SurfaceEntry::pending), and their lock (more below, by the write-backs).
+std::vector<SurfaceEntry*> g_pending;
+std::mutex g_pending_mutex;
+
+// Watches a texture whose guest bytes [address, address + bytes) its image holds as they are now. The RSX's thread.
+void watch_texture(CachedTexture& t, uint32_t address, uint64_t bytes) {
+    const uint64_t page = guest_page_size();
+    const uint64_t from = address / page, to = (address + bytes + page - 1) / page;
+    const std::lock_guard pending_lock(g_pending_mutex);
+    for (const SurfaceEntry* s : g_pending)
+        if (s->page_from < to * page && from * page < s->page_to) return;  // (a surface still to be written back there)
+    const std::lock_guard lock(g_watch_mutex);
+    for (uint64_t p = from; p < to;) {
+        // (Pages no texture watched yet are made read-only a run at a time.)
+        uint64_t run_to = p;
+        while (run_to < to && !g_watched_pages.contains(run_to)) g_watched_pages[run_to].push_back(&t), ++run_to;
+        if (run_to > p) guest_protect_writes(p * page, run_to * page), p = run_to;
+        else g_watched_pages[p].push_back(&t), ++p;
+    }
+    t.registered = true, t.watch_from = from, t.watch_to = to;
+    t.watched.store(true, std::memory_order_release);
+}
+
+// A write fault at this page (number): every texture watching it changed, the page writable. Any thread.
+bool watch_fault(uint64_t page_number) {
+    const std::lock_guard lock(g_watch_mutex);
+    const auto it = g_watched_pages.find(page_number);
+    if (it == g_watched_pages.end()) return false;
+    for (CachedTexture* t : it->second) t->watch_faults.fetch_add(1, std::memory_order_relaxed);
+    release_pages(it, std::next(it));
+    g_watch_faults.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 // A hash of guest bytes (not for security: to see that a texture or surface has changed), in eight lanes of eight bytes
 // the CPU runs side by side, each a multiply and a shift (eight lanes, against four, took it from 12 to 21 GB/s on bytes in
@@ -330,19 +438,27 @@ struct Stats {
     std::atomic<uint64_t> draw_ns{0}, texture_ns{0}, upload_ns{0}, flush_ns{0}, wait_ns{0}, writeback_ns{0};
     std::atomic<uint64_t> gpu_draw_ns{0}, gpu_copy_ns{0};  // the GPU's own time: the batch's commands, and its copies back
     std::atomic<uint64_t> on_demand{0}, on_demand_ns{0};  // surfaces written back when touched
+    std::atomic<uint64_t> on_demand_rsx{0}, on_demand_rsx_ns{0};  // ...of which by the RSX's thread
+    std::atomic<uint64_t> hash_ns{0}, hash_bytes{0}, decode_ns{0};  // textures' guest bytes hashed, and decoded
+    std::atomic<uint64_t> program_ns{0}, vertex_ns{0}, constant_ns{0};  // a draw's programs found, vertices and indices, constants (parts_timed)
+    std::atomic<uint64_t> watched_bytes{0};  // textures' bytes not hashed, their pages read-only and unwritten
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
 };
 Stats g_stats;
+// Whether a draw's parts are timed too (RR7_FRAME_TIMES, rsx.cpp: three more clock reads a draw).
+bool parts_timed() {
+    static const bool timed = std::getenv("RR7_FRAME_TIMES") != nullptr;
+    return timed;
+}
+thread_local bool t_rsx_thread = false;  // (renderer_on_rsx_thread)
 std::mutex g_flush_reasons_mutex;
 std::map<std::string, uint64_t, std::less<>> g_flush_reasons;  // flushes with work in them, by what asked for them (found without a string made)
 uint64_t since(Clock::time_point t) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
 
-// The surfaces drawn and not yet written back (SurfaceEntry::pending). The lock is held while the GPU may write their
-// staging buffers (a flush's submission to its fence) and while one is written back, on whichever thread touched it.
-std::mutex g_pending_mutex;
-std::vector<SurfaceEntry*> g_pending;
+// g_pending_mutex (above, with the textures' watch) is held while the GPU may write the pending surfaces' staging buffers
+// (a flush's submission to its fence) and while one is written back, on whichever thread touched it.
 thread_local bool t_holding_pending = false;  // (a fault on a pending page with the lock held would never be resolved)
 // Whether write-back waits to be touched: decided at the first flush, by when the game runs and faults reach
 // renderer_fault.
@@ -351,6 +467,7 @@ bool lazy_writeback() {
     return lazy;
 }
 std::mutex g_present_mutex;
+std::mutex g_frames_mutex;  // (renderer_frames_mutex)
 std::function<void(const Frame&)> g_present;
 
 uint64_t fnv(const std::vector<uint8_t>& bytes) {
@@ -574,12 +691,19 @@ uint64_t surface_hash(const Surface& d) {
     return h;
 }
 
-// Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than `except`).
-bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, const SurfaceEntry* except) {
+// Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than those `except` lists).
+bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, std::span<SurfaceEntry* const> except) {
     for (const SurfaceEntry* s : r.touched)
-        if (s != except && overlaps(address, bytes, s->desc.address, surface_bytes(s->desc))) return true;
+        if (std::ranges::find(except, s) == except.end() && overlaps(address, bytes, s->desc.address, surface_bytes(s->desc))) return true;
     return false;
 }
+bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, SurfaceEntry* except) {
+    return touched_overlap(r, address, bytes, std::span<SurfaceEntry* const>(&except, except ? 1 : 0));
+}
+
+// The colour surface at `address` that a plain A8R8G8B8 texture (or a cube map's face) of these fields is the pixels of,
+// if the renderer holds it on the GPU drawn in the batch or newer than guest memory (not yet written back); else null.
+SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address);
 
 // A development aid: the first 40 times a draw's surface or texture overlaps a surface drawn in the batch (each one a
 // flush), what each is, so that the cases worth keeping on the GPU are known.
@@ -716,8 +840,10 @@ void write_back_pages(uint64_t from, uint64_t to) {
         guest_protect(s->page_from, s->page_to, true);
     }
     for (SurfaceEntry* s : due) s->written_hash = surface_to_guest(*s);
+    const uint64_t took = since(start);
     g_stats.on_demand += due.size();
-    g_stats.on_demand_ns += since(start);
+    g_stats.on_demand_ns += took;
+    if (t_rsx_thread) g_stats.on_demand_rsx += due.size(), g_stats.on_demand_rsx_ns += took;
 }
 
 void finish_batch_numbered(Renderer& r, uint64_t number);
@@ -729,6 +855,7 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
     const VkImageLayout ready = s.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (discard) {
         host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, ready, aspects(s));
+        ++s.version;
         return;
     }
     // (Still to be written back, it can't have changed in guest memory: nothing can write there unseen.)
@@ -742,6 +869,7 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
         return;
     }
     ++g_stats.uploads;
+    ++s.version;
     // (Its staging buffer is written here: a batch still in flight that read it is waited for.)
     finish_batch_numbered(*g_renderer, s.staging_batch);
     s.staging_batch = g_renderer->flushes;
@@ -794,6 +922,7 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
     e.staging = {};
     e.desc.width = std::max(e.desc.width, width), e.desc.height = std::max(e.desc.height, height);
     e.resident = false, e.written_hash = 0, e.staging_batch = UINT64_MAX;
+    ++e.version;
     e.clean();
     e.drawn_x0 = e.drawn_y0 = UINT32_MAX, e.drawn_x1 = e.drawn_y1 = 0;
 }
@@ -1040,6 +1169,7 @@ void renderer_flush(const char* why) {
             const uint64_t end = s->desc.address + uint64_t{s->dirty_y1 - 1} * s->desc.pitch + uint64_t{s->dirty_x1} * 4;
             s->page_from = first / page * page;
             s->page_to = (end + page - 1) / page * page;
+            unwatch_bytes(s->page_from, s->page_to);  // (textures there change with the picture written back)
             guest_protect(s->page_from, s->page_to, false);
             g_pending.push_back(s);
         } else if (s->pending) {
@@ -1049,6 +1179,7 @@ void renderer_flush(const char* why) {
             const uint64_t from = first / page * page, to = (end + page - 1) / page * page;
             if (from < s->page_from || to > s->page_to) {
                 s->page_from = std::min(s->page_from, from), s->page_to = std::max(s->page_to, to);
+                unwatch_bytes(s->page_from, s->page_to);
                 guest_protect(s->page_from, s->page_to, false);
             }
         }
@@ -1068,6 +1199,7 @@ void renderer_flush(const char* why) {
     if (r.textures.size() > 1024) {
         for (auto it = r.textures.begin(); it != r.textures.end();) {
             if (r.flushes - it->second.used > 300) {  // (unsigned: one never used, UINT64_MAX, counts as long unused)
+                unwatch_texture(it->second);
                 it->second.image.destroy(gpu);
                 it = r.textures.erase(it);
             } else {
@@ -1098,14 +1230,18 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
 }
 
 void renderer_guest_access(uint32_t address, uint64_t bytes) {
-    if (bytes == 0 || !renderer_started() || !lazy_writeback()) return;
+    if (bytes == 0 || !renderer_started()) return;
+    if (write_watch()) unwatch_bytes(address, uint64_t{address} + bytes);
+    if (!lazy_writeback()) return;
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_pending_mutex);
     write_back_pages(address / page * page, (address + bytes + page - 1) / page * page);
 }
 
 bool renderer_fault(uint32_t address) {
-    if (!renderer_started() || !lazy_writeback()) return false;
+    if (!renderer_started()) return false;
+    if (write_watch() && watch_fault(address / guest_page_size())) return true;  // (a write to a watched texture's page)
+    if (!lazy_writeback()) return false;
     if (t_holding_pending) fatal("the renderer touched guest memory at %08x, on a page of a surface not yet written back, while writing surfaces back", address);
     const uint64_t page = guest_page_size(), from = address / page * page;
     {
@@ -1162,6 +1298,22 @@ RendererCounters renderer_counters() {
     return {g_stats.draws.load(), pipelines.ahead, pipelines.drawing, pipelines.waited, g_stats.arena_bytes.load(), g_stats.copied_bytes.load()};
 }
 
+RendererTimes renderer_times() {
+    RendererTimes t;
+    t.draws = g_stats.draws, t.draw_ns = g_stats.draw_ns, t.texture_ns = g_stats.texture_ns;
+    t.hash_ns = g_stats.hash_ns, t.hash_bytes = g_stats.hash_bytes, t.decode_ns = g_stats.decode_ns, t.decode_bytes = g_stats.texture_bytes;
+    t.surface_textures = g_stats.surface_textures, t.upload_ns = g_stats.upload_ns;
+    t.flushes = g_stats.flushes, t.flush_ns = g_stats.flush_ns, t.gpu_wait_ns = g_stats.wait_ns;
+    t.writebacks_rsx = g_stats.on_demand_rsx, t.writeback_rsx_ns = g_stats.on_demand_rsx_ns;
+    t.writebacks_other = g_stats.on_demand - t.writebacks_rsx, t.writeback_other_ns = g_stats.on_demand_ns - t.writeback_rsx_ns;
+    t.gpu_draw_ns = g_stats.gpu_draw_ns;
+    t.program_ns = g_stats.program_ns, t.vertex_ns = g_stats.vertex_ns, t.constant_ns = g_stats.constant_ns;
+    t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
+    return t;
+}
+
+void renderer_on_rsx_thread() { t_rsx_thread = true; }
+
 void renderer_pipelines_wait() {
     if (g_renderer) g_renderer->cache.wait_ahead();
 }
@@ -1170,6 +1322,19 @@ void renderer_pipelines_save() {
     if (g_renderer) g_renderer->cache.save(true);
 }
 
+namespace {
+SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) {
+    const auto found = r.surfaces.find({address, 8u, t.control3 & 0xfffff, 0u});
+    if (found == r.surfaces.end() || !found->second.image.image || (t.rect >> 16) > found->second.desc.width || (t.rect & 0xffff) > found->second.desc.height)
+        return nullptr;
+    SurfaceEntry& s = found->second;
+    if (s.touched) return &s;
+    if (!lazy_writeback()) return nullptr;
+    const std::lock_guard lock(g_pending_mutex);
+    return s.pending ? &s : nullptr;
+}
+}  // namespace
+
 void renderer_draw(const Draw& d) {
     if (!g_renderer) fatal("the game draws, and there is no renderer (no window)");
     const Clock::time_point draw_start = Clock::now();
@@ -1177,6 +1342,8 @@ void renderer_draw(const Draw& d) {
     const host::Gpu& gpu = *r.gpu;
     const qilin::rt::TranslatedShader& vs = find_shader(d.vertex_program, true);
     const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
+    const bool timing = parts_timed();
+    if (timing) g_stats.program_ns += since(draw_start);
     if (d.logged) {
         // Which compiled programs (their addresses in the program, as `qilin shaders` lists them), and the vertex
         // constants the game sets that aren't zero, past the matrices.
@@ -1268,9 +1435,12 @@ void renderer_draw(const Draw& d) {
         bool ahead;     // ...and its image not used earlier in the batch: uploaded ahead of the batch's draws
         Texels texels;  // when decoded
         VkSampler sampler;
-        // A colour surface the renderer holds whose pixels the texture is (texture_is_plain_argb): copied from its image on
-        // the GPU, not read from guest memory (where they may not be yet).
-        SurfaceEntry* surface;
+        // The colour surfaces the renderer holds whose pixels the texture is (texture_surface_faces: one, or a cube map's
+        // six faces): copied from their images on the GPU, not read from guest memory (where they may not be yet); `copy`
+        // unless the texture's image holds them as they are already.
+        uint32_t faces;
+        std::array<SurfaceEntry*, 6> surfaces;
+        bool copy;
     };
     static std::vector<Upload> uploads;  // (kept between draws, emptied below: only the RSX's thread draws)
     const Clock::time_point texture_start = Clock::now();
@@ -1284,28 +1454,22 @@ void renderer_draw(const Draw& d) {
             const auto extent = texture_extent(t);
             if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
             const size_t bytes = *extent;
-            // A picture the renderer drew and holds (in this batch, or not yet written back): copied on the GPU.
-            SurfaceEntry* surface = nullptr;
-            if (texture_is_plain_argb(t)) {
-                const auto found = r.surfaces.find({t.address, 8u, t.control3 & 0xfffff, 0u});
-                if (found != r.surfaces.end() && found->second.image.image && (t.rect >> 16) <= found->second.desc.width &&
-                    (t.rect & 0xffff) <= found->second.desc.height) {
-                    SurfaceEntry& held = found->second;
-                    bool pending = false;
-                    if (lazy_writeback()) {
-                        const std::lock_guard lock(g_pending_mutex);
-                        pending = held.pending;
-                    }
-                    if (held.touched || pending) surface = &held;
-                }
-            }
-            if (touched_overlap(r, t.address, bytes, surface)) {
+            // A picture the renderer drew and holds (in this batch, or not yet written back): copied on the GPU. Likewise a
+            // cube map whose six faces are such pictures (the game draws its reflections' six faces as surfaces, one after
+            // another, and samples them as a cube): read from guest memory, it ended the batch and wrote all six back.
+            std::array<SurfaceEntry*, 6> surfaces{};
+            size_t face_bytes = 0;
+            const uint32_t faces = texture_surface_faces(t, &face_bytes);
+            uint32_t held = 0;
+            while (held < faces && (surfaces[held] = held_surface(r, t, static_cast<uint32_t>(t.address + held * face_bytes)))) ++held;
+            if (held != faces) surfaces = {}, held = 0;  // (all or none: a face guest memory holds is read with the rest from there)
+            if (touched_overlap(r, t.address, bytes, std::span<SurfaceEntry* const>(surfaces.data(), held))) {
                 overlap = true;
                 log_conflict(r, "texture", t.address, t.format, t.rect >> 16, t.rect & 0xffff, t.control3 & 0xfffff);
             }
             Upload& up = uploads.emplace_back();
             up.unit = u;
-            up.surface = surface;
+            up.faces = held, up.surfaces = surfaces, up.copy = false;
             up.cached = &r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
             if (((fs.cube_textures >> u) & 1) != ((t.format >> 2) & 1))
                 fatal("the fragment program at %08x samples texture %u as %s, and it is %s", fs.address, u, (fs.cube_textures >> u) & 1 ? "a cube map" : "2D",
@@ -1313,15 +1477,33 @@ void renderer_draw(const Draw& d) {
             // Its bytes are hashed once a batch. Within one the game can't change a texture the batch has drawn with: it can't
             // know the RSX is done with it without a label, a wait or a flip, each of which ends the batch. (The texture
             // cache's invalidation doesn't change that, and the game sends one before nearly every draw.)
-            if (surface) {
-                // (Its texels are the surface's from now: read from guest memory again only when next it is no surface's.)
+            if (held) {
+                // (Its texels are the surfaces' from now: read from guest memory again only when next they are no surfaces'.)
+                unwatch_texture(*up.cached);
+                up.cached->unchanged = 0;
                 up.decode = false;
                 up.cached->hash = 0, up.cached->checked = UINT64_MAX;
-                up.texels.width = t.rect >> 16, up.texels.height = t.rect & 0xffff, up.texels.levels = 1, up.texels.faces = 1;
-                ++g_stats.surface_textures;
+                up.texels.width = t.rect >> 16, up.texels.height = t.rect & 0xffff, up.texels.levels = 1, up.texels.faces = held;
+                // (Copied again only if a face has changed since its image was copied from it: a texture sampled by many
+                // draws, the surface unchanged between them, is copied once.)
+                for (uint32_t k = 0; k < held; ++k)
+                    up.copy = up.copy || !up.cached->image.image || up.cached->copied[k] != surfaces[k] || up.cached->copied_version[k] != surfaces[k]->version;
+                if (up.copy) ++g_stats.surface_textures;
+            } else if (up.cached->image.image && up.cached->checked != r.flushes && up.cached->watched.load(std::memory_order_acquire)) {
+                // (Its pages read-only, and unwritten since its bytes hashed as its image holds them.)
+                up.decode = false;
+                up.cached->checked = r.flushes;
+                g_stats.watched_bytes += bytes;
             } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
+                unwatch_texture(*up.cached);  // (if it was: written since)
+                const Clock::time_point hash_start = Clock::now();
                 const uint64_t hash = hash_bytes(guest_memory() + t.address, bytes);
+                g_stats.hash_ns += since(hash_start), g_stats.hash_bytes += bytes;
                 up.decode = !up.cached->image.image || up.cached->hash != hash;
+                if (up.decode) up.cached->copied = {};
+                up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
+                if (write_watch() && up.cached->unchanged >= kUnchangedToWatch && up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults)
+                    watch_texture(*up.cached, t.address, bytes);
                 up.cached->hash = hash;
                 up.cached->checked = r.flushes;
                 up.cached->address = t.address, up.cached->bytes = bytes;
@@ -1339,15 +1521,17 @@ void renderer_draw(const Draw& d) {
     }
     for (Upload& up : uploads) {
         if (!up.decode) continue;
+        const Clock::time_point decode_start = Clock::now();
         const TextureUnit& t = d.textures[up.unit];
         auto texels = decode_texture(t, guest_memory());
         if (!texels) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, texels.error().c_str());
         up.texels = std::move(*texels);
         ++g_stats.textures, g_stats.texture_bytes += up.texels.rgba.size();
+        g_stats.decode_ns += since(decode_start);
     }
     g_stats.texture_ns += since(texture_start);
     bool any_decoded = false;  // (or copied from a surface: either is done outside a rendering instance, but uploads ahead)
-    for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.surface;
+    for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.copy;
 
     // What the draw takes from the arena (a fragment program's inline constants as much as set 0's range), and a descriptor
     // set: if the batch hasn't room, it is flushed first.
@@ -1395,6 +1579,7 @@ void renderer_draw(const Draw& d) {
 
     // The vertices: every attribute the program reads, in its own format where the GPU reads that (its components' bytes
     // put in the host's order, no more), else as four floats.
+    const Clock::time_point vertex_start = timing ? Clock::now() : Clock::time_point{};
     std::array<VkDeviceSize, 16> offsets{};  // each attribute read's place in the arena, by slot
     const VkDeviceSize vertex_at = arena_take(r, std::max<VkDeviceSize>(16, vertex_bytes));
     VkDeviceSize run = 0;  // (the next attribute's run, from vertex_at)
@@ -1428,6 +1613,8 @@ void renderer_draw(const Draw& d) {
         index_at = arena_take(r, index_list.size() * 4);
         std::memcpy(arena_at(r, index_at), index_list.data(), index_list.size() * 4);
     }
+    const Clock::time_point constant_start = timing ? Clock::now() : Clock::time_point{};
+    if (timing) g_stats.vertex_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(constant_start - vertex_start).count());
     // The constants.
     // (The vertex constants the program reads, at their places in a block of all 468 whose start is the descriptor's offset:
     // copied again only when the game has changed them since the batch's last copy, or the program reads some it hasn't,
@@ -1458,6 +1645,7 @@ void renderer_draw(const Draw& d) {
                 qilin::rt::log("(draw)   fragment constant %zu (at byte %u): %g %g %g %g", i, static_cast<unsigned>(fs.constant_slots[i]), v[0], v[1], v[2], v[3]);
             }
     }
+    if (timing) g_stats.constant_ns += since(constant_start);
     // Set 0's offsets: the batch's set, at the draw's blocks.
     const std::array<uint32_t, 2> constant_offsets{static_cast<uint32_t>(vertex_constants_at), static_cast<uint32_t>(fragment_constants_at)};
 
@@ -1472,18 +1660,23 @@ void renderer_draw(const Draw& d) {
             host::Image& image = up.cached->image;
             if (!image.image) image = texture_image(gpu, up.texels);
             images[i] = {up.sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            if (up.surface) {
-                // The surface's image into the texture's. (A surface drawn in this batch is a colour attachment until its
-                // flush; one waiting to be written back is as its flush left it.)
-                SurfaceEntry& from = *up.surface;
-                if (from.touched) host::transition(cmd, from.image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            if (up.faces) {
+                // The surfaces' images into the texture's, a face (a layer) each. (A surface drawn in this batch is a colour
+                // attachment until its flush; one waiting to be written back is as its flush left it.)
+                if (!up.copy) continue;
                 transition_texture(cmd, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                VkImageCopy copy{};
-                copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                copy.extent = {up.texels.width, up.texels.height, 1};
-                vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                for (uint32_t k = 0; k < up.faces; ++k) {
+                    SurfaceEntry& from = *up.surfaces[k];
+                    if (from.touched) host::transition(cmd, from.image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    VkImageCopy copy{};
+                    copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
+                    copy.extent = {up.texels.width, up.texels.height, 1};
+                    vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                    if (from.touched) host::transition(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    up.cached->copied[k] = &from, up.cached->copied_version[k] = from.version;
+                }
                 transition_texture(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                if (from.touched) host::transition(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 continue;
             }
             if (!up.decode) continue;
@@ -1595,12 +1788,12 @@ void renderer_draw(const Draw& d) {
     } else {
         vkCmdDraw(cmd, d.count, 1, 0, 0);
     }
-    target.written = true;
+    target.written = true, ++target.version;
     target.add_drawn(window.x0, window.y0, window.x1, window.y1);
     // (A depth-stencil surface is written by depth writes, and by a stencil test that may change it.)
     const auto changes = [](const Draw::Stencil& st) { return st.write_mask && (st.fail != 0x1e00 || st.zfail != 0x1e00 || st.zpass != 0x1e00); };
     if (depth && (d.depth_write || (d.stencil_test && (changes(d.stencil_front) || changes(d.stencil_back))))) {
-        depth->written = true;
+        depth->written = true, ++depth->version;
         depth->add_drawn(window.x0, window.y0, window.x1, window.y1);
     }
     ++r.draws;
@@ -1655,8 +1848,8 @@ void renderer_clear(const Clear& c) {
     const uint32_t x1 = std::min(c.x1, r.area_width), y1 = std::min(c.y1, r.area_height);
     const VkClearRect rect{{{static_cast<int32_t>(c.x0), static_cast<int32_t>(c.y0)}, {x1 > c.x0 ? x1 - c.x0 : 0u, y1 > c.y0 ? y1 - c.y0 : 0u}}, 0, 1};
     if (n && rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(r.cmd, n, clears, 1, &rect);
-    if (target) target->written = true, target->add_drawn(c.x0, c.y0, c.x1, c.y1);
-    if (depth) depth->written = true, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);
+    if (target) target->written = true, ++target->version, target->add_drawn(c.x0, c.y0, c.x1, c.y1);
+    if (depth) depth->written = true, ++depth->version, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);
 }
 
 // The flip command buffer, ready to record: what it last did finished. g_pending_mutex held.
@@ -1697,7 +1890,8 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         r.next_frame = (r.next_frame + 1) % r.frames.size();
         Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
         if (f.image.image && (f.image.width != width || f.image.height != height)) {
-            // (A new size: rare. The window may still be showing the old one.)
+            // (A new size: rare. The window may still be showing the old one, or about to.)
+            const std::lock_guard frames_lock(g_frames_mutex);
             {
                 const std::lock_guard queue_lock(*r.queue);
                 host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
@@ -1734,6 +1928,8 @@ void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view) {
     const Renderer::FrameImage& f = g_renderer->frames.at(static_cast<size_t>(gpu_frame));
     image = f.image.image, view = f.opaque;
 }
+
+std::mutex& renderer_frames_mutex() { return g_frames_mutex; }
 
 void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     Renderer& r = *g_renderer;

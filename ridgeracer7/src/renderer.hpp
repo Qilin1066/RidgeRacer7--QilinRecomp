@@ -140,7 +140,8 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
 // still to be written back there is written back first, since the system can't take a fault for it as code can.
 void renderer_guest_access(uint32_t address, uint64_t bytes);
 // A fault at this guest address (fault.cpp): true if it was on a page of a surface still to be written back, which
-// now has been, so the access can be made again.
+// now has been, or a write to a page kept read-only for the textures on it (renderer.cpp), now writable, so the access
+// can be made again.
 bool renderer_fault(uint32_t address);
 // Where the renderer's time has gone (a development aid: logged when a timed run ends).
 void renderer_report();
@@ -152,6 +153,21 @@ struct RendererCounters {
     uint64_t copied_bytes = 0;  // copied by the GPU between buffers and images
 };
 RendererCounters renderer_counters();
+// The renderer's time so far, by part, in nanoseconds (a development aid: RR7_FRAME_TIMES, rsx.cpp, reports it a flip at
+// a time). Write-backs when touched are counted by whether the RSX's thread touched (renderer_on_rsx_thread) or another.
+struct RendererTimes {
+    uint64_t draws = 0, draw_ns = 0, texture_ns = 0;  // renderer_draw, and its textures' part (hashing, decoding, waiting for write-backs)
+    uint64_t hash_ns = 0, hash_bytes = 0, decode_ns = 0, decode_bytes = 0, surface_textures = 0;
+    uint64_t upload_ns = 0;  // surfaces from guest memory
+    uint64_t flushes = 0, flush_ns = 0, gpu_wait_ns = 0;
+    uint64_t writebacks_rsx = 0, writeback_rsx_ns = 0, writebacks_other = 0, writeback_other_ns = 0;
+    uint64_t gpu_draw_ns = 0;  // the GPU's own time on the batches finished
+    uint64_t program_ns = 0, vertex_ns = 0, constant_ns = 0;  // parts of draw_ns: the programs found, the vertices and indices, the constants
+    uint64_t watched_bytes = 0, watch_faults = 0;  // textures' bytes not hashed (their pages read-only), and writes to such pages
+};
+RendererTimes renderer_times();
+// The calling thread is the RSX's (for renderer_times).
+void renderer_on_rsx_thread();
 // Waits until the pipelines recorded by an earlier run are made (a development aid, for the bench); writes the pipelines
 // to disk now (they are written by themselves when the game has made none for a while).
 void renderer_pipelines_wait();
@@ -174,6 +190,9 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
 // A picture renderer_flip made: its image (TRANSFER_SRC_OPTIMAL, sampled; its copy submitted to the queue before the
 // flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later.
 void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view);
+// Held from renderer_frame_image until the picture is presented: a flip of a new size, which makes its picture's image
+// again, waits for it.
+std::mutex& renderer_frames_mutex();
 // Its pixels, read back (RGBA8, rows packed): a development aid, for pictures saved to files.
 void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba);
 

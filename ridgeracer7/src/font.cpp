@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -200,8 +201,8 @@ void cellFontOpenFontset(Cpu& c) {
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
-        std::FILE* file = std::fopen(path.string().c_str(), "rb");
-        if (!file) fatal("%s is not there: the console's fonts are needed whole", path.string().c_str());
+        std::FILE* file = qilin::open_file(path, "rb");
+        if (!file) fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         std::vector<uint8_t> bytes;
         uint8_t block[65536];
         for (size_t n; (n = std::fread(block, 1, sizeof block, file)) > 0;) bytes.insert(bytes.end(), block, block + n);

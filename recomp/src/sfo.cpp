@@ -1,6 +1,7 @@
 #include "sfo.hpp"
 
 #include "bytes.hpp"
+#include "qilin/path.hpp"
 #include "elf.hpp"
 
 namespace qilin {
@@ -9,7 +10,7 @@ std::expected<Sfo, std::string> Sfo::load(const std::filesystem::path& path) {
     auto bytes = read_file(path);
     if (!bytes) return std::unexpected(bytes.error());
     auto sfo = parse(*bytes);
-    if (!sfo) return std::unexpected(path.string() + ": " + sfo.error());
+    if (!sfo) return std::unexpected(utf8_path(path) + ": " + sfo.error());
     return sfo;
 }
 

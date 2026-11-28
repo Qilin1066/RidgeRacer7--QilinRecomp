@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "gcm.hpp"
+#include "guest_thread.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -40,6 +41,8 @@
 #include "qilin/host/pad.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/command_line.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/lifted.hpp"
 #include "qilin/rt/report.hpp"
 #include "sfo.hpp"
@@ -89,7 +92,7 @@ rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::
     rr7::ControlTable t = rr7::control_table(settings, [&](const std::string& name) { return display.key_code(name.c_str()); }, unknown);
     if (!unknown.empty())
         qilin::rt::fatal("%s: [controls] names a key the window system doesn't know: \"%s\" (SDL's key names: A, 1, Return, Left Shift, Keypad 8...)",
-                         rr7::settings_file(folder).string().c_str(), unknown.front().c_str());
+                         qilin::utf8_path(rr7::settings_file(folder)).c_str(), unknown.front().c_str());
     return t;
 }
 
@@ -144,22 +147,27 @@ std::vector<Press> presses_asked() {
 
 int main(int argc, char** argv) {
     using qilin::rt::fatal;
+    // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
+    // Japanese, or one with accents the code page lacks).
+    const qilin::CommandLine command_line(argc, argv);
+    argc = command_line.count();
+    argv = command_line.values();
     if (argc != 2 && !(argc == 4 && std::strcmp(argv[2], "--flash") == 0)) {
         std::fprintf(stderr, "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n");
         return 2;
     }
-    const auto files = qilin::find_game(argv[1]);
+    const auto files = qilin::find_game(qilin::native_path(argv[1]));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
     if (!elf) fatal("%s", elf.error().c_str());
     if (elf->sha256() != qilin::rt::kLiftedFrom)
         fatal("%s is not the program this executable was built from (its SHA-256 is %s, and the lifted code's program's is %s): build again from this copy",
-              files->elf.string().c_str(), elf->sha256().c_str(), qilin::rt::kLiftedFrom);
+              qilin::utf8_path(files->elf).c_str(), elf->sha256().c_str(), qilin::rt::kLiftedFrom);
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
     if (argc == 4) {
-        info.flash = argv[3];
+        info.flash = qilin::native_path(argv[3]);
         if (!std::filesystem::is_directory(info.flash / "data" / "font")) fatal("%s holds no data/font folder: it is not a PS3's system software", argv[3]);
     } else {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
@@ -169,7 +177,7 @@ int main(int argc, char** argv) {
     {
         std::error_code error;
         std::filesystem::create_directories(info.hdd / "game", error);
-        if (error) fatal("can't create %s: %s", (info.hdd / "game").string().c_str(), error.message().c_str());
+        if (error) fatal("can't create %s: %s", qilin::utf8_path(info.hdd / "game").c_str(), error.message().c_str());
     }
     // The settings file (ridgeracer7.ini), in the data folder with the saves; the console's settings the game reads from it.
     const std::filesystem::path data_folder = qilin::host::user_folder();
@@ -180,7 +188,7 @@ int main(int argc, char** argv) {
     if (!sfo) fatal("%s", sfo.error().c_str());
     info.title_id = sfo->text("TITLE_ID").value_or("");
     info.parental_level = sfo->number("PARENTAL_LEVEL").value_or(0);
-    if (info.title_id.empty()) fatal("%s names no title id", files->sfo.string().c_str());
+    if (info.title_id.empty()) fatal("%s names no title id", qilin::utf8_path(files->sfo).c_str());
     // A development aid: RR7_QUIET=1 runs with no window (headless), no sound and no controller but RR7_PRESS's, so that a
     // test run disturbs nobody at the computer. Its dialogs must be answered by RR7_ANSWER.
     const bool quiet = std::getenv("RR7_QUIET") != nullptr;
@@ -249,7 +257,8 @@ int main(int argc, char** argv) {
     });
     static rr7::GameInfo game_info = std::move(info);
     static const qilin::Elf* program = &*elf;
-    std::thread([] {
+    // The game's first thread, on a stack of kGuestStackBytes (this thread, the window's, runs none of its code).
+    rr7::GuestThread([] {
         rr7::run(*program, {qilin::rt::kLiftedFunctions, qilin::rt::kLiftedFunctionCount}, {qilin::rt::kLiftedSpuPrograms, qilin::rt::kLiftedSpuProgramCount}, std::move(game_info));
     }).detach();
     // Until the game's first flip, black.

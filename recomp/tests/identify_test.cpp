@@ -1,18 +1,32 @@
 // `qilin identify` (recomp/src/identify.hpp) on game folders made in memory (elf_builder.hpp): the supported build, the
 // decrypted program or the fonts missing, another game, another version, another program, and what can't be read. No
 // game files are needed: the tests give a supported build of their own, hashed from the synthetic files.
+// `qilin_identify_test --qilin <qilin>` runs the real qilin instead, on a game folder whose name no ANSI code page holds.
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <print>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "elf.hpp"
 #include "elf_builder.hpp"
 #include "identify.hpp"
 #include "sha256.hpp"
 #include "title.hpp"
+#include "qilin/command_line.hpp"
+#include "qilin/path.hpp"
+
+#if defined(_WIN32)
+#undef near  // (<windows.h>'s, from command_line.hpp)
+#undef far
+#else
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 using namespace qilin;
 using namespace elfb;
@@ -56,9 +70,119 @@ fs::path flash_in_game(const GameFiles& files) {
     return holds_game_fonts(flash) ? flash : fs::path();
 }
 
+// Runs a program with these arguments (none parsed by a shell), its standard output to `out`: its exit code, or -1 if it
+// couldn't be run.
+int run_program(const fs::path& program, const std::vector<fs::path>& args, const fs::path& out) {
+#if defined(_WIN32)
+    // Quoted as CommandLineToArgvW reads it back.
+    auto quote = [](const std::wstring& text) {
+        std::wstring q = L"\"";
+        size_t slashes = 0;
+        for (const wchar_t ch : text) {
+            if (ch == L'\\') {
+                ++slashes;
+            } else {
+                if (ch == L'"') q.append(slashes + 1, L'\\');
+                slashes = 0;
+            }
+            q += ch;
+        }
+        q.append(slashes, L'\\');
+        return q + L"\"";
+    };
+    std::wstring line = quote(program.native());
+    for (const fs::path& a : args) line += L" " + quote(a.native());
+    SECURITY_ATTRIBUTES inherit{sizeof inherit, nullptr, TRUE};
+    const HANDLE file = CreateFileW(out.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = file;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
+    CloseHandle(file);
+    if (!started) return -1;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+#else
+    std::vector<std::string> strings{program.string()};
+    for (const fs::path& a : args) strings.push_back(a.string());
+    std::vector<char*> argv;
+    for (std::string& text : strings) argv.push_back(text.data());
+    argv.push_back(nullptr);
+    const pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0 || dup2(fd, 1) < 0) _exit(127);
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+std::string file_text(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// The real qilin, as the launcher runs it, on a game folder whose name no single ANSI code page holds (Japanese and
+// accents together): it must read its arguments in UTF-8 from the UTF-16 command line on Windows, and every path it
+// makes from one, or finds in the folder, must stay Unicode.
+int test_command_line(const fs::path& qilin_exe) {
+    const fs::path root = fs::temp_directory_path() / u8"qilin-rr7-\u30ea\u30c3\u30b8 \u00e9t\u00e9";
+    const fs::path game = root / u8"\u30ea\u30c3\u30b8\u30ec\u30fc\u30b5\u30fc7 \u00e9t\u00e9 \u00fc";
+    make_game(game, make_elf(), "BLUS30001", "01.02", true, true);
+    write(game / "PS3_GAME" / "USRDIR" / u8"\u4fdd\u5b58 \u00e9.txt", Bytes{1});  // (a file the search for EBOOT.BIN passes)
+    const fs::path out = root / u8"identify \u00e9.json";
+
+    // The fixture's PARAM.SFO names the supported build; its EBOOT.BIN is no disc's: exit 3, the folder read through.
+    CHECK(run_program(qilin_exe, {"identify", game, "--json"}, out) == 3);
+    const std::string json = file_text(out);
+    CHECK(has(json, "\"id\": \"BLUS30001\"") && has(json, "\"version\": \"01.02\""));
+    CHECK(has(json, "EBOOT.BIN isn't the one on the disc"));
+    if (failures) std::println(stderr, "  qilin identify said: {}", json);
+    // A name that isn't there is told apart (so the case above did find the folder).
+    CHECK(run_program(qilin_exe, {"identify", game / u8"\u4fdd", "--json"}, out) == 2);
+
+    // A file read and one written (--json), both named by arguments.
+    const fs::path info = root / u8"info \u4fdd\u5b58 \u00e9.json";
+    CHECK(run_program(qilin_exe, {"info", game / "PS3_GAME" / "PARAM.SFO", "--json", info}, root / "info.txt") == 0);
+    CHECK(has(file_text(info), "\"TITLE_ID\": \"BLUS30001\""));
+    if (failures) std::println(stderr, "  qilin info said: {}", file_text(root / "info.txt"));
+
+    // lift's output folder (--out), the program found in the game folder.
+    const fs::path gen = root / u8"gen 保存 é";
+    CHECK(run_program(qilin_exe, {"lift", game, "--out", gen}, root / "lift.txt") == 0);
+    CHECK(fs::exists(gen / "functions.hpp") && fs::exists(gen / "table.cpp"));
+    if (failures) std::println(stderr, "  qilin lift said: {}", file_text(root / "lift.txt"));
+
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    if (failures) {
+        std::println(stderr, "{} checks failed", failures);
+        return 1;
+    }
+    std::println("qilin's command line: all checks passed");
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const CommandLine command_line(argc, argv);
+    if (command_line.count() == 3 && std::string_view(command_line.values()[1]) == "--qilin")
+        return test_command_line(native_path(command_line.values()[2]));
     const fs::path root = fs::temp_directory_path() / "qilin-rr7-identify-test";
     const fs::path game = root / "Ridge Racer 7 (USA)";
     const Bytes elf = make_elf();

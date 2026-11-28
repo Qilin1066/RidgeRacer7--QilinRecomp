@@ -288,4 +288,75 @@ private:
     std::atomic<uint64_t> wakeups_{0}, rings_{0};
 };
 
+// A hold: one thread (the RSX's) waits at a point in a stream until another (the game's) lets it go by a plain store to a
+// word, and the other may then write over what the held thread has still to read (the game reuses a command buffer once
+// the RSX is let go from the semaphore at its end). Likewise a report: the held thread writes a word (a label) the other
+// acts on at once, perhaps by writing over the commands just after it. A console's RSX goes on within microseconds; a
+// host thread may not run for milliseconds, and then reads words already written over. So the order is made: a thread
+// that calls into the system while a hold is let go (or a report made) and the held thread hasn't gone on from it waits
+// until it has. Going on: the held thread has read the next step (a command's header) and it is no hold, or waits for
+// something else, or blocks in a later hold not let go. One held thread (begin, report, gone_on, blocked); any number of
+// others (catch_up).
+class Hold {
+public:
+    // The held thread: a hold begins, let go once the word at `address` is `value` (with `equal`) or isn't (without).
+    void begin(uint32_t address, uint32_t value, bool equal) { start(address, value, equal, false); }
+    // The held thread has written a word the others may act on at once.
+    void report() { start(0, 0, false, true); }
+    // The held thread has read a step that is no hold, or waits for something other than a hold: it has gone on from
+    // every one before. Two loads when none is outstanding.
+    void gone_on() { set_gone(begun_.load(std::memory_order_relaxed)); }
+    // The held thread blocks in its newest hold, not yet let go: it has gone on from every one before that.
+    void blocked() { set_gone(begun_.load(std::memory_order_relaxed) - 1); }
+    // Any other thread: while a hold is outstanding and let go now (`word(address)` as wanted), or a report is outstanding,
+    // `wake()` and wait until the held thread has gone on from it. True if it waited. Two loads when none is outstanding.
+    template <class Word, class Wake>
+    bool catch_up(Word&& word, Wake&& wake) {
+        if (gone_.load(std::memory_order_acquire) >= begun_.load(std::memory_order_acquire)) return false;
+        bool waited = false;
+        std::unique_lock lock(mutex_);  // (the hold's word, as the held thread began it)
+        for (;;) {
+            const uint64_t hold = begun_.load(std::memory_order_relaxed);
+            if (gone_.load(std::memory_order_acquire) >= hold) return waited;
+            if (!report_ && (word(address_) == value_) != equal_) return waited;
+            wake();
+            const auto since = std::chrono::steady_clock::now();
+            while (gone_.load(std::memory_order_acquire) < hold && begun_.load(std::memory_order_relaxed) == hold) {
+                cv_.wait_for(lock, std::chrono::milliseconds(100));
+                if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) stuck();
+            }
+            if (!waited) caught_up_.fetch_add(1, std::memory_order_relaxed);
+            waited = true;  // (and a later hold, begun meanwhile, looked at in turn)
+        }
+    }
+    // How many times catch_up has waited (for tests and reports).
+    uint64_t caught_up() const { return caught_up_.load(std::memory_order_relaxed); }
+
+private:
+    void start(uint32_t address, uint32_t value, bool equal, bool report) {
+        {
+            const std::lock_guard lock(mutex_);
+            address_ = address, value_ = value, equal_ = equal, report_ = report;
+            begun_.store(begun_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
+        cv_.notify_all();  // (a catch_up waiting for the last one: this one is now the one to look at)
+    }
+    void set_gone(uint64_t done) {
+        if (gone_.load(std::memory_order_relaxed) >= done) return;
+        gone_.store(done, std::memory_order_release);
+        notify();
+    }
+    void notify() {
+        { const std::lock_guard lock(mutex_); }  // (a catch_up between its look and its wait sees the store, or is woken)
+        cv_.notify_all();
+    }
+    [[noreturn]] void stuck() const;  // stops the game: a hold let go (or a report made) and not gone on from in 30 s
+
+    std::atomic<uint64_t> begun_{0}, gone_{0}, caught_up_{0};
+    uint32_t address_ = 0, value_ = 0;  // the newest hold's word (with mutex_)
+    bool equal_ = false, report_ = false;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+};
+
 }  // namespace rr7

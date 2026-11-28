@@ -66,9 +66,21 @@ VblankTimes take_vblank_times();
 // RSX began waiting for it. Returns the word.
 uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
-// A guest thread calls into the system (kernel.cpp): if the RSX waits for a word that has come, it is woken. One load
-// when the RSX isn't waiting.
+// The same for a hold (a semaphore the RSX acquires, a jump to itself): the game lets the RSX go by a store and may then
+// write over the commands after it, as a console's RSX, going on within microseconds, has read them. Likewise a report
+// (rsx_reported: a label or the reference written), which the game may act on at once. So until the RSX has gone on (it
+// has read the next command's header and it is no hold, rsx_reads_on; or waits for something else; or blocks in a later
+// hold), a guest thread's call into the system that finds a hold let go, or a report made, waits for it (rsx_poke;
+// kernel_sched.hpp's Hold).
+uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
+                       std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+void rsx_reported();
+void rsx_reads_on();
+// A guest thread calls into the system (kernel.cpp): if the RSX waits for a word that has come, it is woken; if the RSX is
+// let go from a hold, the thread waits until it has gone on. A few loads when the RSX isn't waiting.
 void rsx_poke();
+// Logs where the RSX is (get, put) and what it last waited for: the end of a timed run (RR7_SECONDS, main.cpp).
+void rsx_report();
 // The RSX has moved `get` by a jump, call or return, or run out of commands: the command buffer's callback, if it waits
 // for the RSX to leave a piece of the buffer, looks again.
 void rsx_get_moved();

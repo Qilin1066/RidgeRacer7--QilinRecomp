@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 
@@ -325,6 +326,11 @@ Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
 constexpr std::chrono::microseconds kRsxAfterBlank{1000};
 constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yielding = kRsxAfterBlank, .park = kRsxAfterBlank};
 
+// The RSX's holds (a semaphore it acquires, a jump to itself) and reports (a label or reference it writes). The game lets
+// it go from a hold by a store, or acts on a report at once, and may then write over the commands after it
+// (kernel_sched.hpp's Hold): at its next call into the system it waits until the RSX has gone on.
+Hold g_hold;
+
 // The RSX's thread reaches a wait: whatever it did after the blank it last waited for is done.
 void rsx_reaches_wait() {
     const uint64_t n = g_rsx_blank.load(std::memory_order_relaxed);
@@ -405,6 +411,7 @@ uint64_t next_vertical_blank() {
 }
 
 void wait_for_vertical_blank(uint64_t n) {
+    g_hold.gone_on();
     rsx_reaches_wait();
     g_rsx_blank.store(n, std::memory_order_release);
     sleep_until_precisely(vblank_time(n));
@@ -422,11 +429,12 @@ VblankTimes take_vblank_times() {
     return t;
 }
 
-uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
-                       std::chrono::steady_clock::time_point until) {
-    rsx_reaches_wait();
+namespace {
+uint32_t wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until,
+                   bool hold) {
     uint32_t word = load32(address);
     if ((word == value) == equal) return word;
+    if (hold) g_hold.blocked();  // (held, and not let go yet: gone on from everything before)
     // (Set before the doorbell is marked waited on, which rsx_poke looks at first.)
     g_rsx_address.store(address, std::memory_order_relaxed);
     g_rsx_value.store(value, std::memory_order_relaxed);
@@ -434,11 +442,42 @@ uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono
     g_rsx_bell.wait([&] { return ((word = load32(address)) == value) == equal; }, since, until);
     return word;
 }
+}  // namespace
+
+uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
+                       std::chrono::steady_clock::time_point until) {
+    g_hold.gone_on();
+    rsx_reaches_wait();
+    return wait_word(address, value, equal, since, until, false);
+}
+
+uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
+                       std::chrono::steady_clock::time_point until) {
+    g_hold.begin(address, value, equal);  // (before anything before it is marked gone on from: see Hold)
+    rsx_reaches_wait();
+    return wait_word(address, value, equal, since, until, true);
+}
+
+void rsx_reported() { g_hold.report(); }
+void rsx_reads_on() { g_hold.gone_on(); }
 
 void rsx_poke() {
-    if (!g_rsx_bell.waited_on()) return;
-    if ((load32(g_rsx_address.load(std::memory_order_relaxed)) == g_rsx_value.load(std::memory_order_relaxed)) == g_rsx_equal.load(std::memory_order_relaxed))
+    if (g_rsx_bell.waited_on() &&
+        (load32(g_rsx_address.load(std::memory_order_relaxed)) == g_rsx_value.load(std::memory_order_relaxed)) == g_rsx_equal.load(std::memory_order_relaxed))
         g_rsx_bell.ring();
+    g_hold.catch_up([](uint32_t address) { return load32(address); }, [] { g_rsx_bell.ring(); });
+}
+
+void rsx_report() {
+    const uint32_t control = g.setup.control;
+    if (!control) return;
+    const uint32_t address = g_rsx_address.load(std::memory_order_relaxed);
+    char wait[160] = "none";
+    if (address)
+        std::snprintf(wait, sizeof wait, "for the word at %08x to be %s%08x (it is %08x)%s", address, g_rsx_equal.load(std::memory_order_relaxed) ? "" : "other than ",
+                      g_rsx_value.load(std::memory_order_relaxed), load32(address), g_rsx_bell.waited_on() ? ", parked there now" : "");
+    qilin::rt::log("the RSX: get %08x, put %08x; its last wait that didn't end at once %s; guest threads waited %llu times for it to go on from a hold", load32(control + 4),
+                   load32(control), wait, static_cast<unsigned long long>(g_hold.caught_up()));
 }
 
 void rsx_get_moved() { g_get_bell.ring(); }

@@ -513,4 +513,10 @@ void Doorbell::park(Clock::time_point when) {
     wakeups_.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Hold::stuck() const {
+    // (mutex_ held, by catch_up)
+    if (report_) qilin::rt::fatal("a thread made a report 30 seconds ago and hasn't gone on from it");
+    qilin::rt::fatal("a thread was let go from its hold on the word at %08x (to be %s%08x) 30 seconds ago and hasn't gone on", address_, equal_ ? "" : "other than ", value_);
+}
+
 }  // namespace rr7

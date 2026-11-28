@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Added
 
 - `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
+- `RR7_RSX_LATE=<us>`: the RSX's thread that late after each hold (a development aid); a timed run's end logs where the RSX is and what it last waited for. `ridgeracer7_sched_test hold`.
 
 ### Changed
 
@@ -14,6 +15,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The RSX reading the next frame's commands at the end of the last: the game writes over the buffer the RSX is leaving as soon as it lets the RSX go from the semaphore at a frame's end, and the RSX's thread, if the host took its core then, read a word of the new frame (the rare stop for a command it can't read, `10030303`; suspected also the rare stop of the flips with the game running on). A guest thread's call into the system now waits until the RSX has gone on from a hold it let go, or a label it was just given (`Hold`, `docs/runtime.md`). With the RSX 150 us late after each hold the game stopped in its first second before; 3 ms late, it ran 150 seconds clean.
+- A texture about to be watched has its pages made read-only before its bytes are hashed, not after (a write between the two went unseen).
 - The race's sound: the SPU lifter took `brsl $126, .+4` (how SPU code reads its own address, about 140 sites in the 42 programs' soft-float routines) for a call, so the routine ran twice; the sound core's division of doubles gave infinity and its sound went NaN (relaxed) or fell behind on saturated numbers (exact: 912 blocks missed). Now a race plays 61,853 blocks with none missed or clipped. The differential test's random programs read the program counter so.
 
 ## [0.14.0] - 2026-11-28

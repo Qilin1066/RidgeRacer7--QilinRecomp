@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -28,6 +29,8 @@ std::mutex gate_mutex;
 std::condition_variable gate_changed;
 bool entered = false, released = false;
 std::atomic<bool> block_read{false};
+std::atomic<bool> measure_stack{false};  // the "stack" case: the guest thread measures and uses its host stack
+std::atomic<size_t> guest_stack{0}, stack_used{0};
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -147,6 +150,29 @@ void wait_removed(uint32_t id) {
         std::this_thread::yield();
     }
 }
+// Uses `frames` times 64 KiB of the stack, as lifted calls nesting deeply do (each frame's address passed down, so none
+// is folded into another).
+size_t use_stack(size_t frames, volatile uint8_t* above) {
+    volatile uint8_t block[64 * 1024];
+    block[0] = static_cast<uint8_t>(frames);
+    block[sizeof block - 1] = static_cast<uint8_t>(above ? above[0] : 0);
+    const size_t below = frames ? use_stack(frames - 1, block) : 0;
+    return below + sizeof block;
+}
+// A guest thread's host stack is kGuestStackBytes on every system (guest_thread.hpp), not the system's default (512 KB
+// for a secondary thread on macOS, 1 MB with MSVC), and 6 MB of it can be used.
+void stack() {
+    measure_stack = true;
+    const uint32_t id = create_thread(true);
+    release();
+    Cpu cpu;
+    cpu.r[3] = id; cpu.r[4] = 0x5300;
+    thread_call(44)(cpu);
+    check(cpu.r[3] == rr7::kOk, "join the measuring thread");
+    std::fprintf(stderr, "a guest thread's host stack: %zu bytes, %zu of them used\n", guest_stack.load(), stack_used.load());
+    check(guest_stack >= rr7::kGuestStackBytes, "a guest thread's host stack is smaller than kGuestStackBytes");
+    check(stack_used >= (size_t{6} << 20), "6 MB of a guest thread's host stack were not used");
+}
 void threads() {
     uint32_t id = create_thread(true);
     Cpu cpu;
@@ -187,7 +213,14 @@ uint32_t allocate(uint32_t size, uint32_t alignment) {
     return at;
 }
 void commit(uint32_t, uint32_t) {}  // the synthetic worker never uses its stack
-void call_guest(Cpu& cpu, uint32_t) { park(); cpu.r[3] = 42; }
+void call_guest(Cpu& cpu, uint32_t) {
+    if (measure_stack) {
+        guest_stack = current_stack_bytes();
+        stack_used = use_stack(96, nullptr);
+    }
+    park();
+    cpu.r[3] = 42;
+}
 }  // namespace rr7
 
 namespace qilin::rt {
@@ -196,7 +229,7 @@ void log(const char*, ...) {}
 }  // namespace qilin::rt
 
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close or threads");
+    check(argc == 2, "select open, read-close, threads or stack");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -205,6 +238,7 @@ int main(int argc, char** argv) {
     if (mode == "open") full_table();
     else if (mode == "read-close") read_close();
     else if (mode == "threads") threads();
+    else if (mode == "stack") stack();
     else check(false, "unknown test case");
     std::filesystem::remove_all(info.hdd);
     std::puts("runtime I/O regression passed");

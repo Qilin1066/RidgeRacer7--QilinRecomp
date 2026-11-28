@@ -20,6 +20,7 @@
 #include <mutex>
 #include <thread>
 
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "pause.hpp"
 #include "qilin/rt/report.hpp"
@@ -376,7 +377,7 @@ void vblank_thread() {
 // cellGcmSetVBlankHandler(handler): a function of the game's to call at every vertical blank; null for none.
 void cellGcmSetVBlankHandler(Cpu& c) {
     g_vblank_handler.store(static_cast<uint32_t>(c.r[3]));
-    std::call_once(g_vblank_started, [] { std::thread(vblank_thread).detach(); });
+    std::call_once(g_vblank_started, [] { GuestThread(vblank_thread).detach(); });  // (it calls the game's handler)
 }
 
 constexpr NativeImport kImports[] = {

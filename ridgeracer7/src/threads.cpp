@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "qilin/rt/report.hpp"
@@ -34,7 +35,7 @@ struct Thread {
     int32_t priority = 0;
     bool joinable = false, finished = false, joined = false;
     uint64_t exit_value = 0;
-    std::thread host;
+    GuestThread host;  // (kGuestStackBytes of stack, not the system's default)
 };
 std::mutex g_mutex;
 std::condition_variable g_finished;
@@ -129,7 +130,7 @@ void sys_ppu_thread_create(Cpu& c) {
     thread.joinable = (flags & kJoinable) != 0;
     store64(out, start.id);
     start.sched = new_sched_thread(start.id, priority);
-    thread.host = std::thread(run_thread, start);
+    thread.host = GuestThread([start] { run_thread(start); });
     c.r[3] = kOk;
 }
 
@@ -146,7 +147,7 @@ void sys_ppu_thread_join(Cpu& c) {
         c.r[3] = kEdeadlk;
         return;
     }
-    std::thread host;
+    GuestThread host;
     uint64_t value = 0;
     {
         Blocking blocking;  // (declared first: the token is taken back after the lock is let go)

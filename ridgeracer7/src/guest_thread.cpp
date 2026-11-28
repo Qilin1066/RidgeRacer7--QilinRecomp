@@ -1,0 +1,115 @@
+// Host threads that run the game's code (guest_thread.hpp): _beginthreadex with the size as the reservation on
+// Windows (as the linker's /STACK and --stack set the main thread's), pthread attributes elsewhere.
+#include "guest_thread.hpp"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <utility>
+
+#include "qilin/rt/report.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#endif
+
+namespace rr7 {
+
+namespace {
+
+#if defined(_WIN32)
+unsigned __stdcall entry(void* arg) {
+#else
+void* entry(void* arg) {
+#endif
+    const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+    (*fn)();
+    return {};
+}
+
+}  // namespace
+
+GuestThread::GuestThread(std::function<void()> fn) {
+    auto arg = std::make_unique<std::function<void()>>(std::move(fn));
+#if defined(_WIN32)
+    const uintptr_t h = _beginthreadex(nullptr, static_cast<unsigned>(kGuestStackBytes), entry, arg.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    if (!h) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(errno));
+    handle_ = reinterpret_cast<void*>(h);
+#else
+    pthread_attr_t attr;
+    if (const int e = pthread_attr_init(&attr)) qilin::rt::fatal("pthread_attr_init: %s", std::strerror(e));
+    int e = pthread_attr_setstacksize(&attr, kGuestStackBytes);
+    if (!e) e = pthread_create(&handle_, &attr, entry, arg.get());
+    pthread_attr_destroy(&attr);
+    if (e) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(e));
+#endif
+    arg.release();  // the thread owns it now
+    joinable_ = true;
+}
+
+GuestThread::GuestThread(GuestThread&& other) noexcept : handle_(std::exchange(other.handle_, {})), joinable_(std::exchange(other.joinable_, false)) {}
+
+GuestThread& GuestThread::operator=(GuestThread&& other) noexcept {
+    if (joinable_) std::terminate();  // as std::thread's
+    handle_ = std::exchange(other.handle_, {});
+    joinable_ = std::exchange(other.joinable_, false);
+    return *this;
+}
+
+GuestThread::~GuestThread() {
+    if (joinable_) std::terminate();  // as std::thread's
+}
+
+void GuestThread::join() {
+    if (!joinable_) qilin::rt::fatal("a host thread is joined that can't be");
+#if defined(_WIN32)
+    WaitForSingleObject(handle_, INFINITE);
+    CloseHandle(handle_);
+#else
+    if (const int e = pthread_join(handle_, nullptr)) qilin::rt::fatal("pthread_join: %s", std::strerror(e));
+#endif
+    handle_ = {};
+    joinable_ = false;
+}
+
+void GuestThread::detach() {
+    if (!joinable_) qilin::rt::fatal("a host thread is detached that can't be");
+#if defined(_WIN32)
+    CloseHandle(handle_);
+#else
+    if (const int e = pthread_detach(handle_)) qilin::rt::fatal("pthread_detach: %s", std::strerror(e));
+#endif
+    handle_ = {};
+    joinable_ = false;
+}
+
+size_t current_stack_bytes() {
+#if defined(_WIN32)
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    return static_cast<size_t>(high - low);
+#elif defined(__APPLE__)
+    return pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__)
+    pthread_attr_t attr;
+    if (pthread_getattr_np(pthread_self(), &attr)) return 0;
+    void* low = nullptr;
+    size_t size = 0;
+    if (pthread_attr_getstack(&attr, &low, &size)) size = 0;
+    pthread_attr_destroy(&attr);
+    return size;
+#else
+    return 0;
+#endif
+}
+
+}  // namespace rr7

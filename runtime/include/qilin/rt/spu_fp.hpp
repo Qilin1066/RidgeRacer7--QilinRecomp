@@ -280,7 +280,7 @@ QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL exact_lanes(HostVector res
 // truncating, a sum or a fused result is truncated to 53 bits and then to 24, which is truncating it once; and the way
 // back to a single gives the SPU's extended range (an exponent of 255) and its saturation. The same results bit for bit
 // as the whole numbers' (the differential test runs it in the `exact` way), at a few dozen vector instructions where
-// the whole numbers took a few hundred: the sound core meets such lanes some ten million times a second in a race.
+// the whole numbers took a few hundred: a race meets about a million such lanes a second (SPU_Sound_r.elf most).
 QILIN_SPU_INLINE void count_redone(int lanes) {
     g_lanes_redone += static_cast<uint64_t>(std::popcount(static_cast<unsigned>(lanes)));
 }

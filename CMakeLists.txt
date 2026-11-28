@@ -85,6 +85,13 @@ function(qilin_tool target)
     endif()
 endfunction()
 
+# ---- UTF-8 paths and command lines (runtime/include/qilin/path.hpp, command_line.hpp) ----
+add_library(qilin_paths INTERFACE)
+target_include_directories(qilin_paths INTERFACE runtime/include)
+if(WIN32)
+    target_link_libraries(qilin_paths INTERFACE shell32)  # CommandLineToArgvW: the UTF-16 command line
+endif()
+
 # ---- The game's files: runtime code too (no std::format) ----
 # The program (ELF), the disc's encrypted copy of it (SELF, its plain header
 # only), PARAM.SFO, and finding them in the player's copy.
@@ -100,7 +107,7 @@ add_library(qilin_game STATIC
     recomp/src/title.cpp
 )
 target_include_directories(qilin_game PUBLIC recomp/src)
-target_link_libraries(qilin_game PRIVATE qilin_warnings)
+target_link_libraries(qilin_game PUBLIC qilin_paths PRIVATE qilin_warnings)
 
 # ---- The recompiler's own parts: tools only (std::format is fine) ----
 add_library(qilin_recomp STATIC
@@ -150,15 +157,15 @@ find_package(Threads REQUIRED)
 set(QILIN_LAUNCHER_QILIN qilin)
 include(tools/player-kit/launcher/launcher.cmake)
 add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
-    ridgeracer7/src/fs.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/kernel_sched.cpp)
+    ridgeracer7/src/fs.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_warnings Threads::Threads)
-foreach(case open read-close threads)
+foreach(case open read-close threads stack)
     add_test(NAME ridgeracer7_runtime_io_${case} COMMAND ridgeracer7_runtime_io_test ${case})
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 20)
 endforeach()
 # SPU threads and SPURS tasks (spu.cpp) with made-up programs, no game.
-add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp)
+add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp ridgeracer7/src/guest_thread.cpp)
 target_include_directories(ridgeracer7_spu_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spu_test PRIVATE qilin_game qilin_host qilin_warnings Threads::Threads)  # (qilin_host: the sound core's thread priority)
 foreach(case tasks group)
@@ -205,6 +212,8 @@ target_include_directories(qilin_identify_test PRIVATE recomp/tests)
 target_link_libraries(qilin_identify_test PRIVATE qilin_game qilin_recomp qilin_warnings)
 qilin_tool(qilin_identify_test)
 add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
+# The real qilin on a game folder named in Japanese and accents (no ANSI code page holds both).
+add_test(NAME qilin_command_line_test COMMAND qilin_identify_test --qilin $<TARGET_FILE:qilin>)
 # qilin's exit codes: a usage error is 2, a missing file 1, the version 0.
 add_test(NAME qilin_version COMMAND qilin --version)
 add_test(NAME qilin_missing_file COMMAND qilin info no-such-folder)
@@ -289,7 +298,7 @@ if(QILIN_HOST)
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/audio.cpp host/src/paths.cpp)
     target_include_directories(qilin_host PUBLIC host/include)
-    target_link_libraries(qilin_host PUBLIC qilin_volk PRIVATE SDL3::SDL3-static qilin_warnings)
+    target_link_libraries(qilin_host PUBLIC qilin_volk qilin_paths PRIVATE SDL3::SDL3-static qilin_warnings)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
     # (On the sources, so it comes after -Wextra on the command line.)
     if(NOT QILIN_REAL_MSVC)  # (clang-cl too)
@@ -344,6 +353,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/fs.cpp
     ridgeracer7/src/gamedata.cpp
     ridgeracer7/src/gcm.cpp
+    ridgeracer7/src/guest_thread.cpp
     ridgeracer7/src/imports.cpp
     ridgeracer7/src/kernel.cpp
     ridgeracer7/src/kernel_sched.cpp

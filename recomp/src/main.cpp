@@ -58,6 +58,8 @@
 #include "identify.hpp"
 #include "import_names.hpp"
 #include "lift.hpp"
+#include "qilin/command_line.hpp"
+#include "qilin/path.hpp"
 #include "media.hpp"
 #include "ppu.hpp"
 #include "self.hpp"
@@ -163,7 +165,7 @@ Args parse_args(std::span<char*> argv) {
 }
 
 GameFiles files_of(const Args& a) {
-    auto files = find_game(a.input);
+    auto files = find_game(native_path(a.input));
     if (!files) throw Failure{files.error()};
     return *files;
 }
@@ -279,7 +281,7 @@ void write_json(const std::string& path, const std::optional<Sfo>& sfo, const st
         j += "]\n  }";
     }
     j += "\n}\n";
-    std::ofstream f(path, std::ios::binary);
+    std::ofstream f(native_path(path), std::ios::binary);
     f << j;
     f.close();
     if (!f) throw Failure{std::format("cannot write {}", path)};
@@ -292,7 +294,7 @@ int cmd_info(const Args& a) {
         auto read = Sfo::load(files.sfo);
         if (!read) throw Failure{read.error()};
         sfo = std::move(*read);
-        std::println("{}", files.sfo.string());
+        std::println("{}", utf8_path(files.sfo));
         std::println("  title          {}", sfo->text("TITLE").value_or("(none)"));
         std::println("  title id       {}", sfo->text("TITLE_ID").value_or("(none)"));
         std::println("  version        {}", sfo->text("VERSION").value_or("(none)"));
@@ -305,7 +307,7 @@ int cmd_info(const Args& a) {
         auto read = Self::load(files.self);
         if (!read) throw Failure{read.error()};
         self = std::move(*read);
-        std::println("{}", files.self.string());
+        std::println("{}", utf8_path(files.self));
         std::println("  SHA-256        {}", self->sha256);
         std::println("  {}", known(self->sha256, true));
         std::println("  SELF: {} bytes, key revision {:#x}, type {}, authentication id {:#018x}", self->file_size, self->key_revision,
@@ -325,7 +327,7 @@ int cmd_info(const Args& a) {
         throw Failure{how_to_decrypt(files.self)};
     }
     const Elf elf = elf_of(files);
-    std::println("{}", files.elf.string());
+    std::println("{}", utf8_path(files.elf));
     std::println("  SHA-256        {}", elf.sha256());
     std::println("  {}", known(elf.sha256(), false));
     if (self) std::println("  the same program as EBOOT.BIN's plain headers describe");
@@ -446,7 +448,7 @@ int cmd_insns(const Args& a) {
 }
 
 int cmd_disasm(const Args& a) {
-    const auto file = read_file(a.input);
+    const auto file = read_file(native_path(a.input));
     if (!file) throw Failure{file.error()};
     if (file->size() % 4) throw Failure{std::format("{} is {} bytes: not a whole number of words", a.input, file->size())};
     print_insns({a.base, *file});
@@ -533,7 +535,7 @@ int cmd_data(const Args& a) {
         return s;
     };
     for (const fs::path& path : paths) {
-        const std::string name = path.filename().string(), kind = lower(path.extension().string());
+        const std::string name = utf8_path(path.filename()), kind = lower(utf8_path(path.extension()));
         std::println("{:20} {:13} bytes", name, fs::file_size(path));
         if (kind == ".nub") {
             const auto bank = NubBank::load(path);
@@ -638,9 +640,9 @@ int cmd_archive(const Args& a) {
         std::error_code ec;
         const fs::path dat = files.usrdir / "RR7.DAT";
         const uint64_t size = fs::file_size(dat, ec);
-        if (ec) throw Failure{std::format("{} isn't there", dat.string())};
-        if (size != archive.size()) throw Failure{std::format("{} is {} bytes, and the program's directory describes {}", dat.string(), size, archive.size())};
-        std::println("{} is that size", dat.string());
+        if (ec) throw Failure{std::format("{} isn't there", utf8_path(dat))};
+        if (size != archive.size()) throw Failure{std::format("{} is {} bytes, and the program's directory describes {}", utf8_path(dat), size, archive.size())};
+        std::println("{} is that size", utf8_path(dat));
     }
     if (a.list_files) {
         for (const ArchivePack& p : archive.packs) {
@@ -803,7 +805,7 @@ int cmd_shaders(const Args& a) {
     std::println("translated to SPIR-V: {} of {}, with {} other forms for draw state", translated, programs->size(), variants);
     for (const auto& [why, n] : refusals) std::println("  {:4}  refused: {}", n, why);
     if (a.out) {
-        const fs::path folder = *a.out;
+        const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
         std::string text = "// Translated from the game's shaders by qilin: do not share.\n#include <iterator>\n#include \"qilin/rt/shaders.hpp\"\n\nnamespace {\n";
@@ -812,7 +814,7 @@ int cmd_shaders(const Args& a) {
         std::ofstream f(folder / "shaders.cpp", std::ios::binary);
         f << text;
         if (!f) throw Failure{"cannot write shaders.cpp"};
-        std::println("written to {}", (folder / "shaders.cpp").string());
+        std::println("written to {}", utf8_path(folder / "shaders.cpp"));
     }
     if (translated != programs->size()) return 1;
     std::println("what the programs use, in how many:");
@@ -836,7 +838,7 @@ void print_spu_insns(uint32_t address, std::span<const uint8_t> bytes, bool igno
 }
 
 int cmd_spu_disasm(const Args& a) {
-    const auto file = read_file(a.input);
+    const auto file = read_file(native_path(a.input));
     if (!file) throw Failure{file.error()};
     if (file->size() % 4) throw Failure{std::format("{} is {} bytes: not a whole number of words", a.input, file->size())};
     print_spu_insns(a.base, *file, a.ignore_reserved);
@@ -1077,7 +1079,7 @@ int cmd_lift(const Args& a) {
             std::println("  {:6}  {} (first at {:#x})", spu_reasons[i].functions, spu_reasons[i].why, spu_reasons[i].first);
     }
     if (a.out) {
-        const fs::path folder = *a.out;
+        const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
         // A file that already says the same is left alone, so that a build compiles only what changed.
@@ -1087,7 +1089,7 @@ int cmd_lift(const Args& a) {
             std::ofstream f(path, std::ios::binary);
             f << text;
             f.close();
-            if (!f) throw Failure{std::format("cannot write {}", path.string())};
+            if (!f) throw Failure{std::format("cannot write {}", utf8_path(path))};
             ++rewritten;
         };
         write(folder / "functions.hpp", "// Lifted from the game's program by qilin: do not share.\n#pragma once\n#include <atomic>\n#include <bit>\n#include <cstdint>\n"
@@ -1110,17 +1112,17 @@ int cmd_lift(const Args& a) {
         std::vector<fs::path> stale;
         std::error_code listing;
         for (fs::directory_iterator it(folder, listing), end; !listing && it != end; it.increment(listing)) {
-            const std::string name = it->path().filename().string();
+            const std::string name = utf8_path(it->path().filename());
             if (!name.starts_with("lifted_") || !name.ends_with(".cpp")) continue;
             const std::string_view digits = std::string_view(name).substr(7, name.size() - 11);
             size_t n = 0;
             const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
             if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= files) stale.push_back(it->path());
         }
-        if (listing) throw Failure{std::format("cannot list {}: {}", folder.string(), listing.message())};
+        if (listing) throw Failure{std::format("cannot list {}: {}", utf8_path(folder), listing.message())};
         for (const fs::path& old : stale) {
             std::error_code gone;
-            if (!fs::remove(old, gone) || gone) throw Failure{std::format("cannot remove {}, an earlier lift's file", old.string())};
+            if (!fs::remove(old, gone) || gone) throw Failure{std::format("cannot remove {}, an earlier lift's file", utf8_path(old))};
         }
         const size_t removed = stale.size();
         write(folder / "stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"functions.hpp\"\n\n" + stubs);
@@ -1134,7 +1136,7 @@ int cmd_lift(const Args& a) {
                                                     "namespace qilin::rt {{\nconst LiftedSpuProgram kLiftedSpuPrograms[] = {{\n{}}};\n"
                                                     "const size_t kLiftedSpuProgramCount = {};\n}}  // namespace qilin::rt\n",
                                                     spu_declarations, spu_table, images->size()));
-        std::println("{} functions written to {} in {} files, with {} that stop if called, and the table of all {}", code.size(), folder.string(), files,
+        std::println("{} functions written to {} in {} files, with {} that stop if called, and the table of all {}", code.size(), utf8_path(folder), files,
                      cfg->functions().size() - code.size(), cfg->functions().size());
         std::println("{} files were new or changed, {} of an earlier lift's removed", rewritten, removed);
     }
@@ -1157,7 +1159,7 @@ int cmd_identify(std::span<char*> argv) {
     }
     Identity id;
     try {
-        id = identify(argv[2], {.want = build});
+        id = identify(native_path(argv[2]), {.want = build});
     } catch (const std::exception& e) {
         std::println(stderr, "qilin identify: {}", e.what());
         id = Identity{2, false, "", "", "", "The game folder can't be read (" + std::string(e.what()) + ")."};
@@ -1170,6 +1172,11 @@ int cmd_identify(std::span<char*> argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
+    // Japanese, or one with accents the code page lacks). Every argument naming a file goes through native_path.
+    const CommandLine command_line(argc, argv);
+    argc = command_line.count();
+    argv = command_line.values();
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::println("qilin " QILIN_VERSION);
         return 0;

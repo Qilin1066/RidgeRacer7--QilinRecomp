@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include "bytes.hpp"
+#include "qilin/path.hpp"
 #include "elf.hpp"  // hex()
 
 namespace qilin {
@@ -31,12 +32,12 @@ uint64_t read_be48(const uint8_t* p) { return uint64_t(read_be16(p)) << 32 | rea
 
 std::expected<std::vector<uint8_t>, std::string> read_file_part(const std::filesystem::path& path, uint64_t offset, size_t size) {
     std::ifstream f(path, std::ios::binary);
-    if (!f) return fail("cannot open " + path.string());
+    if (!f) return fail("cannot open " + utf8_path(path));
     std::vector<uint8_t> bytes(size);
     f.seekg(static_cast<std::streamoff>(offset));
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
     if (!f || static_cast<size_t>(f.gcount()) != size)
-        return fail(path.string() + ": cannot read " + hex(size) + " bytes at " + hex(offset));
+        return fail(utf8_path(path) + ": cannot read " + hex(size) + " bytes at " + hex(offset));
     return bytes;
 }
 
@@ -122,16 +123,16 @@ std::expected<NubBank, std::string> NubBank::parse(std::span<const uint8_t> head
 std::expected<NubBank, std::string> NubBank::load(const std::filesystem::path& path) {
     std::error_code ec;
     const uint64_t size = std::filesystem::file_size(path, ec);
-    if (ec) return fail("cannot open " + path.string());
+    if (ec) return fail("cannot open " + utf8_path(path));
     const auto first = read_file_part(path, 0, static_cast<size_t>(std::min<uint64_t>(size, kNubHeader)));
     if (!first) return fail(first.error());
     const auto headers = headers_size(*first);
-    if (!headers) return fail(path.string() + ": " + headers.error());
-    if (*headers > size) return fail(path.string() + ": sound bank: its data starts past the file's end");
+    if (!headers) return fail(utf8_path(path) + ": " + headers.error());
+    if (*headers > size) return fail(utf8_path(path) + ": sound bank: its data starts past the file's end");
     const auto head = read_file_part(path, 0, *headers);
     if (!head) return fail(head.error());
     auto bank = parse(*head, size);
-    if (!bank) return fail(path.string() + ": " + bank.error());
+    if (!bank) return fail(utf8_path(path) + ": " + bank.error());
     return bank;
 }
 
@@ -198,11 +199,11 @@ std::expected<Pamf, std::string> Pamf::parse(std::span<const uint8_t> head, uint
 std::expected<Pamf, std::string> Pamf::load(const std::filesystem::path& path) {
     std::error_code ec;
     const uint64_t size = std::filesystem::file_size(path, ec);
-    if (ec) return fail("cannot open " + path.string());
+    if (ec) return fail("cannot open " + utf8_path(path));
     const auto head = read_file_part(path, 0, static_cast<size_t>(std::min<uint64_t>(size, kPamfHeaderRead)));
     if (!head) return fail(head.error());
     auto film = parse(*head, size);
-    if (!film) return fail(path.string() + ": " + film.error());
+    if (!film) return fail(utf8_path(path) + ": " + film.error());
     return film;
 }
 

@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include "bytes.hpp"
+#include "qilin/path.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -17,13 +18,13 @@ std::string hex(uint64_t value) {
 
 std::expected<std::vector<uint8_t>, std::string> read_file(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) return std::unexpected("cannot open " + path.string());
+    if (!f) return std::unexpected("cannot open " + utf8_path(path));
     const std::streamoff size = f.tellg();
-    if (size < 0) return std::unexpected("cannot read " + path.string());
+    if (size < 0) return std::unexpected("cannot read " + utf8_path(path));
     std::vector<uint8_t> bytes(static_cast<size_t>(size));
     f.seekg(0);
     if (size > 0) f.read(reinterpret_cast<char*>(bytes.data()), size);
-    if (!f) return std::unexpected("cannot read " + path.string());
+    if (!f) return std::unexpected("cannot read " + utf8_path(path));
     return bytes;
 }
 
@@ -110,7 +111,7 @@ std::expected<Elf, std::string> Elf::load(const std::filesystem::path& path) {
     auto bytes = read_file(path);
     if (!bytes) return std::unexpected(bytes.error());
     auto elf = parse(std::move(*bytes));
-    if (!elf) return std::unexpected(path.string() + ": " + elf.error());
+    if (!elf) return std::unexpected(utf8_path(path) + ": " + elf.error());
     return elf;
 }
 

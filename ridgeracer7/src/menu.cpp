@@ -123,8 +123,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         qilin::rt::log("the settings menu can't start (its Vulkan side)");
         return;
     }
-    // Drawn inside the window's presentation, which the main loop calls holding the queue's lock: the backend's own
-    // submissions (its font texture's uploads) are made under it too.
+    // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock): the
+    // backend's own submissions (its font texture's uploads) are made under it too.
     display.set_overlay([this](VkCommandBuffer cb) {
         if (drawn_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });

@@ -3,7 +3,8 @@
 //   ridgeracer7 <game> [--flash <dev_flash>]
 //     <game>: your copy: the disc's folder (the one holding PS3_GAME), or EBOOT.elf
 //     --flash: a PS3's system software, for the console's own fonts (the dev_flash folder RPCS3 makes when it
-//              installs Sony's system software file). Without it, an RPCS3 folder beside the game's is looked in.
+//              installs Sony's system software file). Without it, it is looked for beside the game and in RPCS3's own
+//              folder (title.hpp's flash_candidates).
 //
 // The executable is built from your own copy of the game (tools/build-ridgeracer7.ps1):
 // it holds the lifted code of that copy's program, and at start-up checks
@@ -159,11 +160,9 @@ int main(int argc, char** argv) {
     if (argc == 4) {
         info.flash = argv[3];
         if (!std::filesystem::is_directory(info.flash / "data" / "font")) fatal("%s holds no data/font folder: it is not a PS3's system software", argv[3]);
-    } else if (!files->usrdir.empty()) {
-        // <disc>/PS3_GAME/USRDIR -> the folder the disc's folder is in, then RPCS3/dev_flash.
-        std::error_code error;
-        const auto beside = std::filesystem::weakly_canonical(files->usrdir, error).parent_path().parent_path().parent_path() / "RPCS3" / "dev_flash";
-        if (!error && std::filesystem::is_directory(beside / "data" / "font", error)) info.flash = beside;
+    } else {
+        // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
+        info.flash = qilin::find_flash(*files);
     }
     info.hdd = qilin::host::user_folder() / "dev_hdd0";
     {
@@ -202,6 +201,10 @@ int main(int argc, char** argv) {
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     static std::mutex queue;  // the GPU's queue: the renderer's draws and the window's presentation take turns on it
+    // (The window takes it only while it uses the queue, not while it waits for the screen: the RSX's thread, flushing the
+    // game's next frame, would otherwise wait a refresh for the window's present each frame, on top of the game's own
+    // pacing to the vertical blank.)
+    display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
@@ -250,10 +253,7 @@ int main(int argc, char** argv) {
     }).detach();
     // Until the game's first flip, black.
     const uint8_t black[4] = {0, 0, 0, 255};
-    {
-        const std::lock_guard lock(queue);
-        display.present(1, 1, black, 16.0f / 9.0f, 1080);
-    }
+    display.present(1, 1, black, 16.0f / 9.0f, 1080);
     uint64_t shown = 0;
     std::vector<uint8_t> picture;
     const std::vector<Press> presses = presses_asked();
@@ -331,17 +331,16 @@ int main(int argc, char** argv) {
                 width = frame_width, height = frame_height;
                 shown = flips;
             }
-            const std::lock_guard lock(queue);
             if (on_gpu >= 0) {
                 VkImage image = VK_NULL_HANDLE;
                 VkImageView view = VK_NULL_HANDLE;
+                const std::lock_guard frames(rr7::renderer_frames_mutex());
                 rr7::renderer_frame_image(on_gpu, image, view);
                 display.present_image(image, view, width, height, 16.0f / 9.0f, height);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
         } else {
-            const std::lock_guard lock(queue);
             display.present_again();
         }
     }

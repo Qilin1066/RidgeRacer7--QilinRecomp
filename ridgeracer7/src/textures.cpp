@@ -129,15 +129,22 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     return at;
 }
 
-bool texture_is_plain_argb(const TextureUnit& t) {
+uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
     const uint32_t f = (t.format >> 8) & 0x1f, levels = (t.format >> 16) & 0xffff;
     const bool linear = (t.format >> 13) & 1, cube = (t.format & 4) != 0;
-    if (f != kA8R8G8B8 || !linear || cube || levels != 1 || ((t.format >> 4) & 0xf) != 2 || ((t.format >> 14) & 1) || (t.control3 >> 20) != 1) return false;
+    if (f != kA8R8G8B8 || !linear || levels != 1 || ((t.format >> 4) & 0xf) != 2 || ((t.format >> 14) & 1) || (t.control3 >> 20) != 1) return 0;
     // The remap as stored: each output (A, R, G, B) its own input.
     for (unsigned c = 0; c < 4; ++c)
-        if (((t.remap >> (2 * c)) & 3) != c || ((t.remap >> (8 + 2 * c)) & 3) != 2) return false;
-    return (t.remap >> 16) == 0;
+        if (((t.remap >> (2 * c)) & 3) != c || ((t.remap >> (8 + 2 * c)) & 3) != 2) return 0;
+    if (t.remap >> 16) return 0;
+    const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
+    if (!width || !height || pitch < width * 4 || (cube && width != height)) return 0;
+    // (Each face begins on 128 bytes, as texture_extent lays them out.)
+    if (face_bytes) *face_bytes = (size_t{pitch} * height + 127) & ~size_t{127};
+    return cube ? 6 : 1;
 }
+
+bool texture_is_plain_argb(const TextureUnit& t) { return (t.format & 4) == 0 && texture_surface_faces(t) == 1; }
 
 std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory) {
     if (const auto extent = texture_extent(t); !extent) return std::unexpected(extent.error());

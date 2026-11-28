@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,14 @@ public:
         double wait_ms = 0;  // in all
     };
     PresentStats take_present_stats();
+    // The lock every use of the GPU's queue takes, when other threads use it
+    // too (a renderer submitting its own work): from then on the display
+    // takes it only while it uses the queue (recording, submitting and
+    // presenting a picture; waiting for the device to be idle), never while
+    // it waits for the screen (the last present to be shown, a swapchain
+    // image, its own fence), so that the others' submissions don't wait for
+    // the screen's refresh. Without one, the caller locks as it sees fit.
+    void set_queue_lock(std::mutex* lock);
     Gpu& gpu();
     // Headless: the last frame presented, as RGBA8 at the target's size.
     std::vector<uint8_t> read_back();

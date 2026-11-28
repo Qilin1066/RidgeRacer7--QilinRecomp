@@ -574,6 +574,14 @@ private:
         }
         case Op::brsl: case Op::brasl: {
             const uint32_t target = direct_target(in, pc);
+            // A branch and link to the next instruction is how SPU code reads its own address (`brsl $126, .+4`, the sound
+            // core's position-independent code): the register is set and execution goes on there, once. Not a call: as
+            // one, the code after it ran twice, the second time on the first's results (the sound core's division of
+            // doubles gave infinity for 1 / 8, and the race's sound was NaNs, then saturated, until round 4).
+            if (target == pc + 4) {
+                line(std::format("{} = {};", D(t), link));
+                return true;
+            }
             if (!cfg_->functions().contains(target)) return fail(std::format("a call to {:05X}, which is not a function", target));
             line(std::format("{} = {};{} {}(s);{}", D(t), link, kOut, spu_fn_name(target), kIn));
             known_.clear();  // (the callee may change any register, and the local store)

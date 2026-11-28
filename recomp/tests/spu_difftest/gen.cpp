@@ -1,8 +1,8 @@
 // qilin_spu_difftest_gen: writes the SPU lifter's output for random
 // encodings of every instruction in its slice that is not a branch, each as
 // a function of its own, for qilin_spu_difftest to run against the
-// reference (ref.cpp); and 200 small random programs of two functions (a
-// loop, branches over code, a call, a conditional return, a constant split
+// reference (ref.cpp); and 200 small random programs of two functions and a third (a
+// loop, branches over code, a call, a read of the program counter (`brsl` to the next instruction), a conditional return, a constant split
 // by a label, a pointer followed twice), lifted whole, for what the lifter
 // does around branches and calls (its registers in locals, and their
 // preferred words' own). (The switch is tested by the game's own programs
@@ -89,7 +89,9 @@ uint32_t random_insn(std::mt19937& rng) {
 }
 
 // A program of two functions, made to exercise what the lifter does around branches and calls: the first loops a few
-// times over a block that branches over code and calls the second; the second returns early on a condition. Constants
+// times over a block that branches over code and calls the second; the second reads its own address halfway (`brsl`
+// to the next instruction, which makes the rest a third function to the control-flow pass) and returns early on a
+// condition. Constants
 // are set before a label and completed after it (an `ilhu` the branch may skip, then an `iohl`).
 struct Made {
     std::vector<uint32_t> words;
@@ -133,7 +135,11 @@ Made make_program(std::mt19937& rng) {
     w.push_back(indirect(0x1a8, 0, 0));                                                // bi $0
     const uint32_t second = pc();
     w[call_at] = branch_rt(0x066, 0, 0x3000u + 4 * static_cast<uint32_t>(call_at), second);
-    block(3 + rng() % 6);
+    block(1 + rng() % 3);
+    // The way SPU code reads its own address: a branch and link to the next instruction (which starts a function of its
+    // own to the control-flow pass), run on into once, not called.
+    w.push_back(branch_rt(0x066, 126, pc(), pc() + 4));  // brsl $126, .+4
+    block(2 + rng() % 6);
     w.push_back(indirect(kReturns[rng() % 4], any(), 0));  // a conditional return
     block(2 + rng() % 6);
     w.push_back(indirect(0x1a8, 0, 0));  // bi $0
@@ -155,8 +161,8 @@ bool lift_programs(std::mt19937& rng, int count, std::string& code, std::string&
             std::println(stderr, "spu_difftest_gen: program {}: {}", k, cfg.error());
             return false;
         }
-        if (cfg->functions().size() != 2 || !cfg->functions().contains(0x3000)) {
-            std::println(stderr, "spu_difftest_gen: program {} has {} functions, not the two it was made with", k, cfg->functions().size());
+        if (cfg->functions().size() != 3 || !cfg->functions().contains(0x3000)) {
+            std::println(stderr, "spu_difftest_gen: program {} has {} functions, not the three it was made with", k, cfg->functions().size());
             return false;
         }
         std::string declarations, definitions;

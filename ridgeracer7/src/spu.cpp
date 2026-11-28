@@ -48,6 +48,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "events.hpp"
@@ -95,6 +96,7 @@ struct Program {
     std::array<uint8_t, 52> header{};                     // the ELF header as parsed: where the two tables are
     std::vector<uint8_t> segments, sections;              // the program and section headers as parsed
     std::atomic<uint64_t> runs{0}, ns{0};                 // as SPURS tasks, for spu_report
+    std::atomic<uint64_t> redone{0};                      // float lanes the host's unit couldn't stand in for (spu_fp.hpp's exact_lanes)
 };
 std::mutex g_programs_mutex;
 std::map<uint32_t, std::shared_ptr<Program>> g_programs;  // by address
@@ -227,7 +229,31 @@ struct Thread {
     // A SPURS task (no group): how it was started.
     bool task = false;
     SpuTaskSetup setup;
+
+    // A group's thread's time between its waits for the game (spu_report): for the sound core, what each sound period
+    // costs it. Written by its own host thread only.
+    Clock::time_point busy_since{};
+    std::atomic<uint64_t> busy_ns{0}, waits{0}, worst_busy_ns{0};
 };
+
+// The float lanes the thread's host float unit couldn't stand in for (spu_fp.hpp's count, kept by the host thread), added
+// to its program's: as a task ends, and as a group's thread waits.
+void gather_redone(const Thread& t) {
+    if (const uint64_t lanes = std::exchange(qilin::rt::spu::g_lanes_redone, 0)) t.program->redone.fetch_add(lanes, std::memory_order_relaxed);
+}
+
+// The thread is about to wait for the game, or has been woken.
+void waiting(Thread& t) {
+    if (t.task) return;
+    gather_redone(t);
+    const uint64_t ns = since_ns(t.busy_since);
+    t.busy_ns.fetch_add(ns, std::memory_order_relaxed);
+    t.waits.fetch_add(1, std::memory_order_relaxed);
+    if (ns > t.worst_busy_ns.load(std::memory_order_relaxed)) t.worst_busy_ns.store(ns, std::memory_order_relaxed);
+}
+void woken(Thread& t) {
+    if (!t.task) t.busy_since = Clock::now();
+}
 
 struct Group {
     uint32_t id = 0;
@@ -401,7 +427,11 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
     case 27: return t.atomic_status;
     case 29: {  // the mailbox in: waits for a word
         std::unique_lock lock(t.mutex);
-        t.arrived.wait(lock, [&] { return !t.in_mailbox.empty(); });
+        if (t.in_mailbox.empty()) {
+            waiting(t);
+            t.arrived.wait(lock, [&] { return !t.in_mailbox.empty(); });
+            woken(t);
+        }
         const uint32_t value = t.in_mailbox.front();
         t.in_mailbox.pop_front();
         return value;
@@ -460,7 +490,9 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
             if (const auto it = t.queues.find(word); it != t.queues.end()) queue = it->second;
         }
         Event event;
+        waiting(t);
         const uint64_t result = queue ? receive_event(queue, event) : kEinval;
+        woken(t);
         const std::lock_guard lock(t.mutex);
         t.in_mailbox.push_back(static_cast<uint32_t>(result));
         if (result == kOk) {
@@ -523,13 +555,16 @@ void run_thread(std::shared_ptr<Thread> thread) {
     // The sound core runs every sound period (5.33 ms), on the sound's critical path: above the other threads.
     if (t.program->image.name == "bnusCoreSpu.elf") qilin::host::set_audio_thread_priority(qilin::host::AudioThread::worker);
     qilin::rt::spu::enter_single_mode();  // (the host's float unit for its single precision: spu_fp.hpp)
+    qilin::rt::spu::g_lanes_redone = 0;  // (counted again for this program: gather_redone)
     const Clock::time_point started = Clock::now();
+    t.busy_since = started;
     // (A task's time, from its start to its end, however it ends.)
     struct Timed {
         const Thread& t;
         Clock::time_point started;
         ~Timed() {
             if (!t.task) return;
+            gather_redone(t);
             t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
             t.program->runs.fetch_add(1, std::memory_order_relaxed);
         }
@@ -982,21 +1017,38 @@ void start_spu_task(const SpuTaskSetup& setup) {
 void spu_report() {
     qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them)", static_cast<unsigned long long>(g_tasks_started.load()),
                    static_cast<double>(g_task_setup_ns.load()) / 1e6);
+    using ull = unsigned long long;
     struct Times {
         std::string name;
-        uint64_t runs, ns;
+        uint64_t runs, ns, redone;
     };
     std::vector<Times> top;
+    std::vector<Times> redone;  // (programs run as threads of a group, with lanes redone)
     {
         const std::lock_guard lock(g_programs_mutex);
-        for (const auto& [address, program] : g_programs)
+        for (const auto& [address, program] : g_programs) {
+            const uint64_t lanes = program->redone.load(std::memory_order_relaxed);
             if (const uint64_t runs = program->runs.load(std::memory_order_relaxed))
-                top.push_back({program->image.name, runs, program->ns.load(std::memory_order_relaxed)});
+                top.push_back({program->image.name, runs, program->ns.load(std::memory_order_relaxed), lanes});
+            else if (lanes)
+                redone.push_back({program->image.name, 0, 0, lanes});
+        }
     }
     std::ranges::sort(top, std::ranges::greater{}, &Times::ns);
     for (size_t i = 0; i < top.size() && i < 12; ++i)
-        qilin::rt::log("spu: task %s: %llu runs, %.0f ms in all, %.3f ms each", top[i].name.c_str(), static_cast<unsigned long long>(top[i].runs), static_cast<double>(top[i].ns) / 1e6,
-                       static_cast<double>(top[i].ns) / 1e6 / static_cast<double>(top[i].runs));
+        qilin::rt::log("spu: task %s: %llu runs, %.0f ms in all, %.3f ms each; %llu float lanes done again the exact way", top[i].name.c_str(), ull{top[i].runs},
+                       static_cast<double>(top[i].ns) / 1e6, static_cast<double>(top[i].ns) / 1e6 / static_cast<double>(top[i].runs), ull{top[i].redone});
+    for (const Times& t : redone) qilin::rt::log("spu: program %s: %llu float lanes done again the exact way", t.name.c_str(), ull{t.redone});
+    // A group's threads: how long each ran between its waits for the game (the sound core: once a sound period, 5.33 ms).
+    const std::lock_guard lock(g_mutex);
+    for (const auto& [id, thread] : g_threads) {
+        if (thread->task) continue;
+        if (const uint64_t waits = thread->waits.load(std::memory_order_relaxed)) {
+            const double busy = static_cast<double>(thread->busy_ns.load(std::memory_order_relaxed)) / 1e6;
+            qilin::rt::log("spu: thread %s: waited %llu times for the game, busy %.0f ms in all, %.3f ms between waits on average, %.2f ms at most", thread->name.c_str(),
+                           ull{waits}, busy, busy / static_cast<double>(waits), static_cast<double>(thread->worst_busy_ns.load(std::memory_order_relaxed)) / 1e6);
+        }
+    }
 }
 
 std::mutex& spu_atomic_mutex() { return g_atomic; }

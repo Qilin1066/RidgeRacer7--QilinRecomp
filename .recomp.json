@@ -1,0 +1,46 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Ridge Racer 7",
+  "wikidata": "Q2708202",
+  "system": "PS3",
+  "type": "recomp",
+  "original": {
+    "region": "USA",
+    "revision": "01.02",
+    "serial": "BLUS30001",
+    "sha1": "e8c7e128ca9de0ae03549c35e123f47fb17770e6"
+  },
+  "project": "RidgeRacer7--QilinRecomp",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "Linux",
+    "macOS"
+  ],
+  "maintainers": [
+    {
+      "name": "Qilin1066",
+      "link": "https://github.com/Qilin1066"
+    }
+  ],
+  "links": [
+    {
+      "label": "Downloads",
+      "url": "https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/releases"
+    }
+  ],
+  "launchers": [
+    {
+      "path": "RidgeRacer7--QilinRecomp/kit/game.txt",
+      "in": "release",
+      "format": "qilin-game.txt"
+    }
+  ],
+  "help": [
+    "Raspberry Pi testing"
+  ],
+  "tags": [
+    "in-progress"
+  ],
+  "notes": "Runs from start-up through its logos, title film and menus to its first race, with music, films, a controller and saves; some drawing is still wrong, and so far it has only been built and run on Windows. The Linux ARM64 download is for the Raspberry Pi."
+}

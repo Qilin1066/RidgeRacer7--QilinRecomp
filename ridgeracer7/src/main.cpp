@@ -28,6 +28,7 @@
 #include <thread>
 #include <vector>
 
+#include "gcm.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -277,6 +278,7 @@ int main(int argc, char** argv) {
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
+            rr7::rsx_report();
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)

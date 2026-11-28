@@ -1,6 +1,7 @@
 // The scheduler's core tokens and the synchronisation objects' waking orders, with guest memory stood in. No game files,
 // window or GPU are needed. Each case runs in its own process (the scheduler is set up once per process).
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -793,6 +794,56 @@ void stress() {
     check(rr7::free_core_tokens() == 2 && rr7::threads_waiting_for_core() == 0 && rr7::lent_tokens() == 0, "both tokens back, none lent");
 }
 
+// ---------------------------------------------------------------- the RSX's holds
+
+// kernel_sched.hpp's Hold, as the game and the RSX use it at the end of each frame: the RSX writes a label (a report),
+// then waits at a semaphore (a hold) for the game to set it to 0. The game, seeing the label, writes the jump to the next
+// frame into the word after the hold, lets the RSX go, calls into the system (where the runtime catches it up) and then
+// writes over that word (the next frame's commands, in the buffer just let go). Here the RSX is late at the two worst
+// moments, as a host thread the host has taken the core from: between the report and reading the hold, and after being
+// let go. Each frame it must still read that frame's jump, never what the game wrote over it.
+void hold() {
+    rr7::Hold h;
+    std::array<std::atomic<uint32_t>, 2> words{};  // the label; the word after the hold
+    const auto word = [&](uint32_t address) { return words[address].load(); };
+    constexpr uint32_t kFrames = 40, kOverwritten = 0xdeadbeefu;
+    std::atomic<uint32_t> wrong{0}, blocked{0};
+    std::thread rsx([&] {
+        for (uint32_t frame = 1; frame <= kFrames; ++frame) {
+            h.report();  // (before the label: the game may act on it at once)
+            words[0].store(1);
+            if (frame % 2) std::this_thread::sleep_for(2ms);  // (late before reading the hold)
+            h.begin(0, 0, true);
+            if (words[0].load() != 0) {
+                h.blocked();
+                ++blocked;
+                while (words[0].load() != 0) std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(frame % 3 ? 1ms : 3ms);  // (late after being let go)
+            const uint32_t next = words[1].load();  // the next command's header: no hold
+            h.gone_on();
+            if (next != frame) ++wrong;
+        }
+    });
+    for (uint32_t frame = 1; frame <= kFrames; ++frame) {
+        until([&] { return words[0].load() == 1; }, "the RSX's label");
+        if (frame % 4 == 0) std::this_thread::sleep_for(4ms);  // (sometimes after the RSX has blocked in the hold)
+        words[1].store(frame);  // the jump on to the next frame
+        words[0].store(0);      // the RSX let go
+        h.catch_up(word, [] {});
+        words[1].store(kOverwritten);  // the next frame's commands over the buffer
+    }
+    rsx.join();
+    std::printf("hold: %u frames, the game caught up %llu times, the RSX blocked %u times\n", kFrames, static_cast<unsigned long long>(h.caught_up()), blocked.load());
+    check(wrong.load() == 0, "the RSX read what the game wrote over the word after its hold");
+    check(h.caught_up() > 0 && blocked.load() > 0, "both orders seen: the game catching up, and the RSX blocked before being let go");
+    // A hold not let go, or none outstanding: no wait.
+    h.begin(0, 5, true);
+    check(!h.catch_up(word, [] {}), "a hold not let go keeps nobody waiting");
+    h.gone_on();
+    check(!h.catch_up(word, [] {}), "no hold outstanding, no wait");
+}
+
 }  // namespace
 
 namespace rr7 {
@@ -860,6 +911,7 @@ int main(int argc, char** argv) {
     else if (name == "events-priority") events_order(rr7::kSyncPriority);
     else if (name == "events-cancel") events_cancel();
     else if (name == "stress") stress();
+    else if (name == "hold") hold();
     else check(false, "no such case");
     std::printf("scheduler case %s passed\n", name.c_str());
     return 0;

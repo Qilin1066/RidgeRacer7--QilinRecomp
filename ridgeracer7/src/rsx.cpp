@@ -392,6 +392,26 @@ std::string words_at(uint32_t offset, unsigned count) {
     return out;
 }
 
+// A development aid, never a way to play: RR7_RSX_LATE=<us> has the RSX's thread, let go from a hold (a semaphore it
+// acquires, a jump to itself written over), sleep that long before it reads on: the host taking its core at the worst
+// moment, to show that the game can't write over what follows the hold first (gcm.hpp's rsx_hold_word).
+void late_after_hold() {
+    static const long long late = [] {
+        const char* text = std::getenv("RR7_RSX_LATE");
+        return text ? std::strtoll(text, nullptr, 10) : 0;
+    }();
+    if (late > 0) std::this_thread::sleep_for(std::chrono::microseconds(late));
+}
+
+// Whether a command may hold the RSX (gcm.hpp's rsx_hold_word): a jump to itself, or a header whose methods reach
+// NV406E_SEMAPHORE_ACQUIRE.
+bool may_hold(uint32_t header, uint32_t at) {
+    if ((header & 0xe0000003u) == 0x20000000u) return (header & 0x1ffffffcu) == at;
+    if (header & 0xa0030003u) return false;  // (another jump, a call or return, or no command)
+    const uint32_t method = header & 0x1ffc, count = (header >> 18) & 0x7ff;
+    return (header & 0x40000000u) ? method == 0x0068 : method <= 0x0068 && 0x0068 < method + 4 * count;
+}
+
 // A method that acts, or one not provided (rsx_state.hpp's run_method has the state methods, the vertex programs and
 // constants, and SET_BEGIN_END's ranges).
 void act(uint32_t method, uint32_t argument, uint32_t at) {
@@ -399,6 +419,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
     // (Before every label, reference or wait, everything drawn so far is written back to guest memory: renderer.hpp.)
     case 0x0050:  // NV406E_SET_REFERENCE: the game's own mark of how far the RSX has got, readable beside put and get
         renderer_flush("a reference");
+        rsx_reported();  // (before the word: the game may act on it at once)
         store32(rsx_setup().control + 8, argument);
         return;
     case 0x0100:  // NO_OPERATION
@@ -410,19 +431,23 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         return;
     case 0x006c:  // NV406E_SEMAPHORE_RELEASE: write it
         renderer_flush("a semaphore release");
+        rsx_reported();
         store32(label_address(r.label, at), argument);
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
         renderer_flush("a semaphore wait");
-        timed(g_times.wait_label_ns, [&] { return rsx_wait_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
+        timed(g_times.wait_label_ns, [&] { return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
+        late_after_hold();
         return;
     case 0x1d70:  // BACK_END_WRITE_SEMAPHORE_RELEASE: write the label at SET_SEMAPHORE_OFFSET once everything drawn so far is in the surface.
         renderer_flush("a back-end semaphore");
+        rsx_reported();
         // The chip writes the argument's red and blue bytes exchanged (the game's library exchanges them first, so the label reads as meant).
         store32(label_address(state(0x1d6c), at), (argument & 0xff00ff00u) | ((argument & 0xff) << 16) | ((argument >> 16) & 0xff));
         return;
     case 0x1d74:  // TEXTURE_READ_SEMAPHORE_RELEASE: the same label, as given, once every texture read so far is done
         renderer_flush("a texture-read semaphore");
+        rsx_reported();
         store32(label_address(state(0x1d6c), at), argument);
         return;
     case kMethodWaitFlip:  // (the runtime's own) wait until the last flip has been shown
@@ -537,6 +562,7 @@ void serve() {
         const uint32_t address = rsx_io_address(r.get);
         if (!address) fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load32(address);
+        if (!may_hold(header, r.get)) rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
         // A zero word where a jump lands: the game's trampoline (it ends each frame's commands with a jump to 0x1b00,
         // and writes there a jump on to the next frame's) not yet visible to this thread, though put has moved past it.
         // Executed, its zeroes run on as no-ops through whatever memory follows. It is waited for, a while: what it
@@ -562,8 +588,9 @@ void serve() {
                 renderer_flush("a jump to itself");
                 if (g_survey && std::chrono::steady_clock::now() > g_survey_ends) end_survey();
                 timed(g_times.wait_jump_ns, [&] {
-                    return rsx_wait_word(address, header, false, std::chrono::steady_clock::now(), g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
+                    return rsx_hold_word(address, header, false, std::chrono::steady_clock::now(), g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
                 });
+                late_after_hold();
                 continue;
             }
         } else if ((header & 3) == 1) {  // a jump, as made later

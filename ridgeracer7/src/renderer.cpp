@@ -1496,14 +1496,18 @@ void renderer_draw(const Draw& d) {
                 g_stats.watched_bytes += bytes;
             } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
                 unwatch_texture(*up.cached);  // (if it was: written since)
+                // Watched if this hash finds it unchanged once more: its pages made read-only before it is hashed, so that a
+                // write between the two faults rather than going unseen (and the watch dropped if the hash has changed).
+                const bool may_watch = write_watch() && up.cached->image.image && up.cached->unchanged + 1 >= kUnchangedToWatch &&
+                                       up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
+                if (may_watch) watch_texture(*up.cached, t.address, bytes);
                 const Clock::time_point hash_start = Clock::now();
                 const uint64_t hash = hash_bytes(guest_memory() + t.address, bytes);
                 g_stats.hash_ns += since(hash_start), g_stats.hash_bytes += bytes;
                 up.decode = !up.cached->image.image || up.cached->hash != hash;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
-                if (write_watch() && up.cached->unchanged >= kUnchangedToWatch && up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults)
-                    watch_texture(*up.cached, t.address, bytes);
+                if (may_watch && up.decode) unwatch_texture(*up.cached);
                 up.cached->hash = hash;
                 up.cached->checked = r.flushes;
                 up.cached->address = t.address, up.cached->bytes = bytes;

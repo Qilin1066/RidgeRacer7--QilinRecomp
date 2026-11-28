@@ -293,6 +293,11 @@ bool protect_read_only(uint64_t from, uint64_t to, bool read_only) {
 }
 }  // namespace
 
+void guest_protect_writes(uint64_t from, uint64_t to) {
+    if (!protect_read_only(from, to, true))
+        qilin::rt::fatal("the host refused to make guest pages %08llx to %08llx read-only", static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
+}
+
 void guest_protect(uint64_t from, uint64_t to, bool access) {
     void* const at = guest_memory() + from;
 #if defined(_WIN32)

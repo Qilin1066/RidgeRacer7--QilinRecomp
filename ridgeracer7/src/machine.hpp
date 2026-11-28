@@ -124,6 +124,8 @@ bool faults_handled();
 // The host's page size, and guest pages [from, to) (page-aligned) made unreadable, or readable and writable again.
 uint32_t guest_page_size();
 void guest_protect(uint64_t from, uint64_t to, bool access);
+// Guest pages [from, to) (page-aligned) made read-only: a write there faults, and goes to renderer_fault as above.
+void guest_protect_writes(uint64_t from, uint64_t to);
 
 // The guest's memory, for native code: plain host memory at base + address.
 uint8_t* guest_memory();

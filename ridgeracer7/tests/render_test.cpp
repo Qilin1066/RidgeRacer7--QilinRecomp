@@ -199,6 +199,19 @@ void test_surfaces_as_textures() {
     CHECK(!rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, 0xa1e4)));
     CHECK(!rr7::texture_is_plain_argb(unit(kA8R8G8B8, 16, 1, 64, kIdentity)));
     CHECK(!rr7::texture_is_plain_argb(unit(kR5G6B5 | kLinear, 16, 1, 64, kIdentity)));
+    // A cube map of six such faces (the game's reflections, drawn a face at a time): each face's pitch times its height
+    // apart, on 128 bytes (as texture_extent lays the faces out).
+    TextureUnit cube = unit(kA8R8G8B8 | kLinear, 256, 256, 1024, kIdentity);
+    cube.format |= 4;
+    size_t face_bytes = 0;
+    CHECK(!rr7::texture_is_plain_argb(cube));
+    CHECK(rr7::texture_surface_faces(cube, &face_bytes) == 6 && face_bytes == 256u * 1024u);
+    CHECK(rr7::texture_extent(cube) == 6u * 256u * 1024u);
+    TextureUnit odd = unit(kA8R8G8B8 | kLinear, 5, 5, 20, kIdentity);
+    odd.format |= 4;
+    CHECK(rr7::texture_surface_faces(odd, &face_bytes) == 6 && face_bytes == 128u && rr7::texture_extent(odd) == 5u * 128u + 100u);
+    CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)) == 1);
+    CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8, 16, 1, 64, kIdentity)) == 0);
 }
 
 void test_format_word() {

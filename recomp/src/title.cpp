@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "qilin/path.hpp"
 #include "self.hpp"
 
 namespace qilin {
@@ -23,14 +24,14 @@ bool same_nocase(std::string_view a, std::string_view b) {
 fs::path file_in(const fs::path& folder, std::string_view name) {
     std::error_code ec;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec) && same_nocase(it->path().filename().string(), name)) return it->path();
+        if (it->is_regular_file(ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
     return {};
 }
 
 fs::path folder_in(const fs::path& folder, std::string_view name) {
     std::error_code ec;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_directory(ec) && same_nocase(it->path().filename().string(), name)) return it->path();
+        if (it->is_directory(ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
     return {};
 }
 
@@ -53,7 +54,7 @@ const KnownBuild* known_build(std::string_view sha256) {
 }
 
 std::string how_to_decrypt(const fs::path& self) {
-    return self.string() +
+    return utf8_path(self) +
            " is the game's program as the disc holds it: encrypted. This project has no PS3 keys and can't decrypt it.\n"
            "Make the decrypted program from your own disc once: in RPCS3, Utilities > Decrypt PS3 Binaries, choose this\n"
            "EBOOT.BIN, and it writes EBOOT.elf. Put EBOOT.elf beside EBOOT.BIN (in USRDIR) and run this again.";
@@ -76,13 +77,13 @@ std::expected<GameFiles, std::string> find_game(const fs::path& game) {
         files.elf = file_in(usrdir, "EBOOT.elf");
         files.sfo = file_in(ps3_game, "PARAM.SFO");
         if (files.self.empty() && files.elf.empty())
-            return std::unexpected("no EBOOT.BIN or EBOOT.elf in " + usrdir.string() +
+            return std::unexpected("no EBOOT.BIN or EBOOT.elf in " + utf8_path(usrdir) +
                                    " (give the disc's folder, the one holding PS3_GAME)");
         return files;
     }
-    if (!fs::is_regular_file(game, ec)) return std::unexpected("cannot open " + game.string());
+    if (!fs::is_regular_file(game, ec)) return std::unexpected("cannot open " + utf8_path(game));
     const fs::path folder = game.parent_path();
-    if (same_nocase(game.filename().string(), "PARAM.SFO")) {
+    if (same_nocase(utf8_path(game.filename()), "PARAM.SFO")) {
         files.sfo = game;
         return files;
     }
@@ -102,17 +103,6 @@ std::expected<GameFiles, std::string> find_game(const fs::path& game) {
 
 namespace {
 
-// An environment variable as a path (on Windows read as UTF-16, so a name with any letters survives); empty if unset.
-fs::path env_path(const char* name) {
-#if defined(_WIN32)
-    const std::wstring wide(name, name + std::strlen(name));
-    const wchar_t* value = _wgetenv(wide.c_str());
-#else
-    const char* value = std::getenv(name);
-#endif
-    return value && *value ? fs::path(value) : fs::path();
-}
-
 // The disc's folder (the one holding PS3_GAME), from the game's own files' folder.
 fs::path disc_folder(const GameFiles& files) {
     if (files.usrdir.empty()) return {};
@@ -120,7 +110,7 @@ fs::path disc_folder(const GameFiles& files) {
     fs::path usrdir = fs::weakly_canonical(files.usrdir, ec);
     if (ec) usrdir = files.usrdir;
     const fs::path ps3_game = usrdir.parent_path();
-    return same_nocase(ps3_game.filename().string(), "PS3_GAME") ? ps3_game.parent_path() : usrdir;
+    return same_nocase(utf8_path(ps3_game.filename()), "PS3_GAME") ? ps3_game.parent_path() : usrdir;
 }
 
 // This port's data folder, as qilin::host::user_folder (host/src/paths.cpp) finds it, without making it.
@@ -205,7 +195,7 @@ std::expected<Elf, std::string> load_game_elf(const GameFiles& files) {
         auto self = Self::load(files.self);
         if (!self) return std::unexpected(self.error());
         if (const std::string what = differs_from(*self, elf->layout()); !what.empty())
-            return std::unexpected(files.elf.string() + " is not the program in " + files.self.string() + ": they differ in " + what);
+            return std::unexpected(utf8_path(files.elf) + " is not the program in " + utf8_path(files.self) + ": they differ in " + what);
     }
     return elf;
 }

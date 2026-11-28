@@ -32,6 +32,7 @@
 #include <thread>
 #include <vector>
 
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -274,7 +275,7 @@ struct Demuxer {
     std::deque<std::pair<uint32_t, uint32_t>> chunks;  // address, size
     bool closing = false;
     std::condition_variable changed;
-    std::thread thread;
+    GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<Demuxer>> g_demuxers;
 std::map<uint32_t, std::shared_ptr<Es>> g_es;
@@ -431,7 +432,7 @@ void cellDmuxOpen(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_demuxers[d->handle] = d;
-    d->thread = std::thread(demuxer_thread, d);
+    d->thread = GuestThread([d] { demuxer_thread(d); });
     store32(static_cast<uint32_t>(c.r[6]), d->handle);
     c.r[3] = kOk;
 }
@@ -563,7 +564,7 @@ struct Decoder {
     std::deque<Picture> pictures;
     bool closing = false;
     std::condition_variable changed;
-    std::thread thread;
+    GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
@@ -641,7 +642,7 @@ void cellVdecOpen(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_decoders[d->handle] = d;
-    d->thread = std::thread(decoder_thread, d);
+    d->thread = GuestThread([d] { decoder_thread(d); });
     store32(static_cast<uint32_t>(c.r[6]), d->handle);
     c.r[3] = kOk;
 }
@@ -773,7 +774,7 @@ struct SoundDecoder {
     std::deque<Pcm> pcm;
     bool closing = false;
     std::condition_variable changed;
-    std::thread thread;
+    GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<SoundDecoder>> g_sound;
 
@@ -868,7 +869,7 @@ void cellAdecOpen(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_sound[d->handle] = d;
-    d->thread = std::thread(sound_thread, d);
+    d->thread = GuestThread([d] { sound_thread(d); });
     store32(static_cast<uint32_t>(c.r[6]), d->handle);
     c.r[3] = kOk;
 }

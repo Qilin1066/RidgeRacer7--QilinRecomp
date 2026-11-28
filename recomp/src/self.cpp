@@ -1,6 +1,7 @@
 #include "self.hpp"
 
 #include "bytes.hpp"
+#include "qilin/path.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
@@ -52,7 +53,7 @@ std::expected<Self, std::string> Self::load(const std::filesystem::path& path) {
     auto bytes = read_file(path);
     if (!bytes) return std::unexpected(bytes.error());
     auto self = parse(*bytes);
-    if (!self) return std::unexpected(path.string() + ": " + self.error());
+    if (!self) return std::unexpected(utf8_path(path) + ": " + self.error());
     return self;
 }
 

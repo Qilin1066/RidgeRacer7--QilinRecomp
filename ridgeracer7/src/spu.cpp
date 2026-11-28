@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "events.hpp"
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
 #include "qilin/host/audio.hpp"
@@ -211,7 +212,7 @@ struct Thread {
     uint64_t arguments[4] = {};
     LocalStore ls;
     Spu spu;
-    std::thread host;
+    GuestThread host;  // (kGuestStackBytes of stack, not the system's default)
 
     std::mutex mutex;  // the mailboxes, the ports
     std::condition_variable arrived;
@@ -598,7 +599,7 @@ public:
                 return;
             }
         }
-        std::thread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
+        GuestThread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
     }
 
 private:
@@ -830,7 +831,7 @@ void sys_spu_thread_group_start(Cpu& c) {
     for (const auto& thread : group->threads) {
         if (thread->host.joinable()) thread->host.join();  // (its last run, long over)
         prepare(*thread);
-        thread->host = std::thread(run_thread, thread);
+        thread->host = GuestThread([thread] { run_thread(thread); });
     }
     c.r[3] = kOk;
 }

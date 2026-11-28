@@ -43,9 +43,18 @@ DisplayBuffer display_buffer(uint32_t id);
 // The flip mode the game set (cellGcmSetFlipMode): 1 shows a flip at once, 2 and 3 at the next vertical blank.
 uint32_t flip_mode();
 // The vertical blanks (59.94 a second, on the clock the vertical blank handler's thread keeps): the number of the next
-// one to come, and a wait until the nth has come.
+// one to come, and the RSX's wait until the nth has come (to show a flip: the vertical blank's thread then calls the
+// game's handler only once the RSX has gone on from it to its next wait, or a millisecond has passed, as a console's
+// RSX goes on from a flip before the PPU hears of the blank).
 uint64_t next_vertical_blank();
 void wait_for_vertical_blank(uint64_t n);
+// How late the vertical blank's thread finished calling the game's handler, after each blank, since last taken (a
+// development aid: RR7_FRAME_TIMES, rsx.cpp).
+struct VblankTimes {
+    uint64_t blanks = 0, late_ns = 0, late_max_ns = 0, late_over_1ms = 0;
+    uint64_t rsx_waits = 0, rsx_wait_ns = 0, rsx_timeouts = 0;  // blanks at which it first waited for the RSX's flip to be done (gcm.cpp)
+};
+VblankTimes take_vblank_times();
 
 // The RSX's thread waits without spinning (gcm.cpp). What it waits for is a word in guest memory the game's own code
 // writes (put, a label, a jump being written over), so it can't be told of each store: it spins 20 us,

@@ -12,6 +12,7 @@
 // pieces of which the context holds one at a time.
 #include "gcm.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -308,6 +309,31 @@ std::once_flag g_vblank_started;
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
 std::chrono::steady_clock::time_point vblank_time(uint64_t n) { return g_vblank_origin + std::chrono::nanoseconds(n * 1001000000ull / 60); }
 
+// How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
+std::atomic<uint64_t> g_vblank_count{0}, g_vblank_late_ns{0}, g_vblank_late_max_ns{0}, g_vblank_late_1ms{0};
+std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_rsx_timeouts{0};
+
+// The order at a vertical blank. On a console the flip happens at the blank, and the RSX, held until then by a wait for
+// the flip, goes straight on (here: the game's back-end label written after it) while the PPU is still being told of the
+// blank; the game's handler, and the thread it wakes, find that done. Here both threads wake at the same instant, and
+// the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
+// vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
+// (rsx_wait_word, or the next blank's), at most kRsxAfterBlank.
+std::atomic<uint64_t> g_rsx_blank{0};       // the last blank the RSX's thread waited for (wait_for_vertical_blank)
+std::atomic<uint64_t> g_rsx_past_blank{0};  // the last such blank after which it has reached a wait again
+Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
+constexpr std::chrono::microseconds kRsxAfterBlank{1000};
+constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yielding = kRsxAfterBlank, .park = kRsxAfterBlank};
+
+// The RSX's thread reaches a wait: whatever it did after the blank it last waited for is done.
+void rsx_reaches_wait() {
+    const uint64_t n = g_rsx_blank.load(std::memory_order_relaxed);
+    if (n && g_rsx_past_blank.load(std::memory_order_relaxed) < n) {
+        g_rsx_past_blank.store(n, std::memory_order_release);
+        g_blank_bell.ring();
+    }
+}
+
 void vblank_thread() {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
@@ -319,10 +345,25 @@ void vblank_thread() {
         sleep_until_precisely(vblank_time(n));  // (a plain sleep on Windows is late by up to a millisecond or more)
         rsx_poke();  // (a RSX parked waiting for put, which the game moves by its own stores, looks at least once a blank)
         g_vblanks.store(n, std::memory_order_relaxed);
+        // (The RSX's flip at this blank, and what follows it, first: see g_rsx_blank.)
+        if (g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n) {
+            const auto from = std::chrono::steady_clock::now();
+            if (!g_blank_bell.wait([n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; }, from, from + kRsxAfterBlank, kAfterBlankPlan))
+                g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
+            g_vblank_rsx_waits.fetch_add(1, std::memory_order_relaxed);
+            g_vblank_rsx_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()),
+                                           std::memory_order_relaxed);
+        }
         if (const uint32_t handler = g_vblank_handler.load()) {
             cpu.r[3] = 1;
             call_descriptor(cpu, handler);
         }
+        // (How late the handler's call ended, after the blank it was for: for RR7_FRAME_TIMES, rsx.cpp.)
+        const uint64_t late = static_cast<uint64_t>(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - vblank_time(n)).count()));
+        g_vblank_count.fetch_add(1, std::memory_order_relaxed);
+        g_vblank_late_ns.fetch_add(late, std::memory_order_relaxed);
+        if (late > g_vblank_late_max_ns.load(std::memory_order_relaxed)) g_vblank_late_max_ns.store(late, std::memory_order_relaxed);
+        if (late > 1000000) g_vblank_late_1ms.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -363,10 +404,27 @@ uint64_t next_vertical_blank() {
     return static_cast<uint64_t>(since) * 60 / 1001000000ull + 1;
 }
 
-void wait_for_vertical_blank(uint64_t n) { sleep_until_precisely(vblank_time(n)); }
+void wait_for_vertical_blank(uint64_t n) {
+    rsx_reaches_wait();
+    g_rsx_blank.store(n, std::memory_order_release);
+    sleep_until_precisely(vblank_time(n));
+}
+
+VblankTimes take_vblank_times() {
+    VblankTimes t;
+    t.blanks = g_vblank_count.exchange(0, std::memory_order_relaxed);
+    t.late_ns = g_vblank_late_ns.exchange(0, std::memory_order_relaxed);
+    t.late_max_ns = g_vblank_late_max_ns.exchange(0, std::memory_order_relaxed);
+    t.late_over_1ms = g_vblank_late_1ms.exchange(0, std::memory_order_relaxed);
+    t.rsx_waits = g_vblank_rsx_waits.exchange(0, std::memory_order_relaxed);
+    t.rsx_wait_ns = g_vblank_rsx_wait_ns.exchange(0, std::memory_order_relaxed);
+    t.rsx_timeouts = g_vblank_rsx_timeouts.exchange(0, std::memory_order_relaxed);
+    return t;
+}
 
 uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
                        std::chrono::steady_clock::time_point until) {
+    rsx_reaches_wait();
     uint32_t word = load32(address);
     if ((word == value) == equal) return word;
     // (Set before the doorbell is marked waited on, which rsx_poke looks at first.)

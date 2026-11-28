@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "qilin/host/layout.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -317,8 +318,15 @@ struct Display::Impl {
         swap_views.clear();
     }
 
+    // The queue's lock (set_queue_lock), held for what follows; none if there is no lock.
+    std::mutex* queue_lock = nullptr;
+    std::unique_lock<std::mutex> lock_queue() { return queue_lock ? std::unique_lock<std::mutex>(*queue_lock) : std::unique_lock<std::mutex>(); }
+
     void build_swapchain() {
-        vkDeviceWaitIdle(gpu.device);
+        {
+            const auto q = lock_queue();
+            vkDeviceWaitIdle(gpu.device);
+        }
         VkSurfaceCapabilitiesKHR caps;
         check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
@@ -537,7 +545,10 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 Display::~Display() {
     Impl& d = *impl_;
     if (d.gpu.device) {
-        vkDeviceWaitIdle(d.gpu.device);
+        {
+            const auto q = d.lock_queue();
+            vkDeviceWaitIdle(d.gpu.device);
+        }
         d.staging.destroy(d.gpu);
         d.frame.destroy(d.gpu);
         d.staging2.destroy(d.gpu);
@@ -767,6 +778,8 @@ void Display::Impl::show(const Src& main, const Src* second) {
     }
     vkUpdateDescriptorSets(d.gpu.device, second ? 2 : 1, wr, 0, nullptr);
 
+    // (From here to the present, the queue is in use: the overlay's own submissions too, a font's upload.)
+    const auto q = d.lock_queue();
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -867,6 +880,7 @@ Display::PresentStats Display::take_present_stats() {
     return s;
 }
 const FrameTimes& Display::frame_times() const { return impl_->times; }
+void Display::set_queue_lock(std::mutex* lock) { impl_->queue_lock = lock; }
 
 void Display::present_again() {
     Impl& d = *impl_;
@@ -902,7 +916,10 @@ std::vector<uint8_t> Display::read_back() {
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    {
+        const auto q = d.lock_queue();
+        check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
     std::vector<uint8_t> pixels(p, p + out.size);

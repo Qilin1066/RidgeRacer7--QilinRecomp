@@ -264,13 +264,13 @@ void become_guest_thread(Cpu& c, uint32_t stack_size, int32_t priority) {
 
 void call_descriptor(Cpu& c, uint32_t descriptor) {
     // The game's code runs on a token; a host thread of the runtime's (a handler's) takes one for the call and gives it back after.
-    struct Hold {
+    struct TokenForCall {  // (not Hold: that is kernel_sched's, and GCC's -Wshadow refuses the local name)
         bool taken = !holds_core();
-        Hold() { take_core(); }
-        ~Hold() {
+        TokenForCall() { take_core(); }
+        ~TokenForCall() {
             if (taken) give_up_core();
         }
-    } hold;
+    } token;
     c.r[2] = load32(descriptor + 4);
     c.lr = kReturnToHost;
     call_guest(c, load32(descriptor));

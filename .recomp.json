@@ -42,5 +42,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "Runs from start-up through its logos, title film and menus to its first race, with music, films, a controller and saves; some drawing is still wrong, and so far it has only been built and run on Windows. The Linux ARM64 download is for the Raspberry Pi."
+  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi."
 }

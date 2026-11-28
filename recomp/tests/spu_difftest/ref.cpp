@@ -363,7 +363,8 @@ bool step(State& s, const Insn& in, uint32_t pc) {
 
 // Branches, from the definition: a relative branch's target is pc plus four times its 16-bit field; brz and brnz
 // test the preferred word, brhz and brhnz its lower halfword; brsl puts pc + 4 in rt's preferred word (the rest zero).
-// A `bi $0` is taken as the return the lifter takes it for (a stack of the calls made), not as a jump to $0.
+// A `bi $0` is taken as the return the lifter takes it for (a stack of the calls made through $0), not as a jump to $0;
+// a brsl into another register (as to the next instruction, to read the program counter) only links and branches.
 bool run_program(State& s, const uint32_t* words, size_t count) {
     std::vector<uint32_t> returns;
     uint32_t pc = 0x3000;
@@ -386,7 +387,7 @@ bool run_program(State& s, const uint32_t* words, size_t count) {
         case Op::brsl:
             std::memset(s.r[in.rt()], 0, 16);
             set(s.r[in.rt()], 4, 0, pc + 4);
-            returns.push_back(pc + 4);
+            if (in.rt() == 0) returns.push_back(pc + 4);
             pc = in.relative(pc);
             break;
         case Op::bi:

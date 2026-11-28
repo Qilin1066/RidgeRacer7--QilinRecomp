@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-28
+
 ### Added
 - `RR7_FRAME_TIMES=<n>`: every n flips, the flips a second, the vertical blanks between flips, where the RSX's thread's time went (busy and each wait), the renderer's parts and the vertical blank handler's lateness (`docs/runtime.md`). A stop for a command the RSX can't read now gives its last jumps and the words around it.
 - Downloads for players (`tools/player-kit/`, `.github/workflows/player-kit*.yml`): Windows (x64, cross-compiled with LLVM-MinGW, which it bundles), Linux (x86-64 and ARM64, built with the zig it bundles) and macOS (universal, built with Apple's Clang, MoltenVK in the app). Each holds the launcher (`Play Ridge Racer 7`, Toy Commander's launcher 4, copied unchanged into `tools/player-kit/launcher/`), the recompiler, the game's runtime as archives and its licences; the launcher checks the player's disc folder, lifts their `EBOOT.elf`, translates its shaders and compiles the game on their computer. Tags `vX.Y.Z` attach them to a release.

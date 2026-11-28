@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-28
+
 ### Added
 - `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
 - `RR7_FRAME_TIMES=<n>`: every n flips, the flips a second, the vertical blanks between flips, where the RSX's thread's time went (busy and each wait), the renderer's parts and the vertical blank handler's lateness (`docs/runtime.md`). A stop for a command the RSX can't read now gives its last jumps and the words around it.

@@ -173,6 +173,7 @@ private:
     SDL_Window* window_;
     Kit kit_;
     Screen screen_ = Screen::Starting;
+    Screen drawn_screen_ = Screen::Starting;
     std::string identity_;
     std::optional<fs::path> disc_;
     std::string notice_;   // a line under the title: what the last disc check or step said
@@ -190,6 +191,7 @@ private:
     std::optional<Process> game_;
 
     UpdateState update_ = UpdateState::Idle;
+    UpdateState drawn_update_ = UpdateState::Idle;
     std::string update_message_;
     std::optional<Release> release_;
     UpdateProgress download_;
@@ -396,7 +398,7 @@ private:
     std::string another_label() const { return "Choose another " + kit_.input_noun; }
     const char* thing() const { return kit_.input == InputKind::Folder ? "folder" : "file"; }
 
-    void draw_disc_prompt();
+    void draw_disc_prompt(bool focus = false);
     void draw_update();
 };
 
@@ -420,9 +422,10 @@ const ImVec4 kWarning(1.0f, 0.75f, 0.35f, 1.0f);
 const ImVec4 kGood(0.55f, 0.9f, 0.55f, 1.0f);
 const ImVec4 kQuiet(0.7f, 0.7f, 0.7f, 1.0f);
 
-void App::draw_disc_prompt() {
+void App::draw_disc_prompt(bool focus) {
     wrapped("This download builds the game from your own " + kit_.input_noun + ": " + kit_.wanted() + ". " + kit_.input_hint);
     ImGui::Spacing();
+    if (focus) ImGui::SetKeyboardFocusHere();
     if (big_button(choose_label().c_str())) choose_disc();
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
@@ -447,12 +450,14 @@ void App::draw_disc_prompt() {
 void App::draw_update() {
     ImGui::Separator();
     const bool idle = !busy_;
+    const bool focus_update = idle && std::exchange(drawn_update_, update_) != update_;
     switch (update_) {
         case UpdateState::Offered: {
             std::string label = "Download and install";
             if (release_ && release_->asset_size > 0) label += " (" + show_bytes(static_cast<std::uintmax_t>(release_->asset_size)) + ")";
             wrapped(update_message_);
             ImGui::BeginDisabled(!idle || screen_ == Screen::Building);
+            if (focus_update) ImGui::SetKeyboardFocusHere();
             if (ImGui::Button(label.c_str())) install();
             ImGui::SameLine();
             if (ImGui::Button("Not now")) update_ = UpdateState::Idle;
@@ -513,10 +518,14 @@ void App::draw() {
     }
 #endif
 
+    // The window stays open as its contents change, so give the new screen
+    // a primary action even when no mouse has been used.
+    const bool focus_primary = !busy_ && std::exchange(drawn_screen_, screen_) != screen_;
     switch (screen_) {
         case Screen::Broken:
             coloured(kWarning, failure_);
             ImGui::Spacing();
+            if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (big_button("Quit")) quit_ = true;
             break;
         case Screen::Starting: wrapped("Checking the download and your " + kit_.input_noun + "..."); break;
@@ -526,7 +535,7 @@ void App::draw() {
                 ImGui::Spacing();
             }
             ImGui::BeginDisabled(busy_);
-            draw_disc_prompt();
+            draw_disc_prompt(focus_primary);
             ImGui::EndDisabled();
             break;
         case Screen::Building: {
@@ -571,8 +580,11 @@ void App::draw() {
             coloured(kWarning, failure_);
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
-            if (disc_ && big_button("Try again")) start_build(true);
-            ImGui::SameLine();
+            if (focus_primary) ImGui::SetKeyboardFocusHere();
+            if (disc_) {
+                if (big_button("Try again")) start_build(true);
+                ImGui::SameLine();
+            }
             if (big_button("Show build.log")) open_build_log();
             ImGui::Spacing();
             draw_disc_prompt();
@@ -584,6 +596,7 @@ void App::draw() {
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
             ImGui::PushFont(nullptr, style.FontSizeBase * 1.4f);
+            if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (big_button("  Play  ")) play();
             ImGui::PopFont();
             ImGui::Spacing();
@@ -624,6 +637,7 @@ void App::draw() {
             }
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
+            if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (big_button("Play again")) play();
             ImGui::SameLine();
             if (big_button(another_label().c_str())) choose_disc();
@@ -651,6 +665,7 @@ int main(int, char**) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "QilinRecomp", SDL_GetError(), nullptr);
         return 1;
     }
+    const bool gamepad_enabled = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     float scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     if (!(scale > 0.5f)) scale = 1.0f;
     const int width = static_cast<int>(780 * scale), height = static_cast<int>(500 * scale);
@@ -683,6 +698,7 @@ int main(int, char**) {
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    if (gamepad_enabled) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowPadding = ImVec2(20, 18);
@@ -716,6 +732,8 @@ int main(int, char**) {
     }
     style.FontSizeBase = 19.0f;
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
+    // Steam Input can supply a virtual controller alongside a physical one.
+    if (gamepad_enabled) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
     ImGui_ImplSDLRenderer3_Init(renderer);
 
     App app(window);
@@ -723,8 +741,11 @@ int main(int, char**) {
     bool running = true;
     while (running) {
         SDL_Event event;
-        // Asleep until something happens, a few times a second while busy.
-        if (SDL_WaitEventTimeout(&event, app.busy() ? 100 : 500)) {
+        // ImGui polls controller state, so sample short taps and held directions
+        // at display speed while the launcher is visible.
+        const bool poll_gamepad = !app.playing() && gamepad_enabled && SDL_HasGamepad();
+        const int wait_ms = poll_gamepad ? 16 : (app.busy() ? 100 : 500);
+        if (SDL_WaitEventTimeout(&event, wait_ms)) {
             do {
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT ||
@@ -738,6 +759,7 @@ int main(int, char**) {
         if (!running || app.playing()) continue;
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        io.ConfigNavCursorVisibleAlways = (io.BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
         ImGui::NewFrame();
         app.draw();
         ImGui::Render();

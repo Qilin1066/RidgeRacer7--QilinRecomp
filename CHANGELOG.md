@@ -4,8 +4,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-11-29
+
 ### Added
 
+- The launcher supports controller navigation. Use the D-pad or left stick to move and A/Cross to select Play, build options, or updates.
 - `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
 - `RR7_RSX_LATE=<us>`: the RSX's thread that late after each hold (a development aid); a timed run's end logs where the RSX is and what it last waited for. `ridgeracer7_sched_test hold`.
 

@@ -17,7 +17,7 @@ import struct
 import sys
 
 KINDS = {1: "Enter", 2: "Leave", 3: "TokenTake", 4: "TokenWait", 5: "TokenGot", 6: "TokenGive", 7: "RsxWait", 8: "RsxDone", 9: "Flip",
-         10: "TaskStart", 11: "TaskEnd", 12: "SpuWait", 13: "SpuWake", 14: "CatchUp", 15: "Thread", 16: "Part"}
+         10: "TaskStart", 11: "TaskEnd", 12: "SpuWait", 13: "SpuWake", 14: "CatchUp", 15: "Thread", 16: "Part", 17: "Label"}
 # Part's keys (trace.hpp's kPart...): the renderer's parts of the frame handed on at a flip.
 PARTS = {1: "draws", 2: "renderer's draws", 3: "vertices", 4: "textures", 5: "programs found", 6: "constants", 7: "flushes",
          8: "pipelines made", 9: "KB written to the arenas", 10: "draws gathered (the RSX's own part)", 11: "the GPU's time", 12: "textures decoded",
@@ -157,9 +157,16 @@ def main():
         if k == "Enter":
             depth[thread].append((key, arg, tm))
         elif k == "Leave":
-            if depth[thread]:
-                key0, arg0, since = depth[thread].pop()
-                if not depth[thread]:
+            # (Matched by key: calls left without a Leave, above the one returning, are dropped; a Leave whose Enter was
+            # before the trace began matches nothing.)
+            stack = depth[thread]
+            at = next((i for i in range(len(stack) - 1, -1, -1) if stack[i][0] == key), None)
+            if at is None and key == 0 and stack:  # (a trace from before Leave carried its key: the innermost call)
+                at = len(stack) - 1
+            if at is not None:
+                key0, arg0, since = stack[at]
+                del stack[at:]
+                if not stack:
                     waits_by_object[(thread, call_name(key0), arg0)] += tm - since
         elif k == "TokenTake":
             holding[thread] = tm

@@ -489,10 +489,12 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         renderer_flush("a semaphore release");
         rsx_reported();
         store32(label_address(r.label, at), argument);
+        trace::note(trace::Kind::Label, label_address(r.label, at), argument);
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
         renderer_flush("a semaphore wait");
         timed(g_times.wait_label_ns, trace::kRsxLabel, [&] { return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
+        trace::note(trace::Kind::Label, label_address(r.label, at), argument, 1);
         late_after_hold();
         return;
     case 0x1d70:  // BACK_END_WRITE_SEMAPHORE_RELEASE: write the label at SET_SEMAPHORE_OFFSET once everything drawn so far is in the surface.
@@ -500,11 +502,13 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         rsx_reported();
         // The chip writes the argument's red and blue bytes exchanged (the game's library exchanges them first, so the label reads as meant).
         store32(label_address(state(0x1d6c), at), (argument & 0xff00ff00u) | ((argument & 0xff) << 16) | ((argument >> 16) & 0xff));
+        trace::note(trace::Kind::Label, label_address(state(0x1d6c), at), argument);
         return;
     case 0x1d74:  // TEXTURE_READ_SEMAPHORE_RELEASE: the same label, as given, once every texture read so far is done
         renderer_flush("a texture-read semaphore");
         rsx_reported();
         store32(label_address(state(0x1d6c), at), argument);
+        trace::note(trace::Kind::Label, label_address(state(0x1d6c), at), argument);
         return;
     case kMethodWaitFlip:  // (the runtime's own) wait until the last flip has been shown
         if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });

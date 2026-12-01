@@ -21,7 +21,7 @@ KINDS = {1: "Enter", 2: "Leave", 3: "TokenTake", 4: "TokenWait", 5: "TokenGot", 
 # Part's keys (trace.hpp's kPart...): the renderer's parts of the frame handed on at a flip.
 PARTS = {1: "draws", 2: "renderer's draws", 3: "vertices", 4: "textures", 5: "programs found", 6: "constants", 7: "flushes",
          8: "pipelines made", 9: "KB written to the arenas", 10: "draws gathered (the RSX's own part)", 11: "the GPU's time", 12: "textures decoded",
-         40: "the RSX's thread's processor time"}
+         40: "the RSX's thread's processor time", 41: "new textures' images made", 42: "textures let go"}
 for i, step in enumerate(("setup", "surfaces", "room in the batch", "textures' uploads", "texture sets", "rendering opened", "pipeline found",
                           "commands recorded")):
     PARTS[13 + i] = f"draw step: {step}"

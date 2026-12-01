@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -125,6 +126,8 @@ host::Buffer readback_buffer(const host::Gpu& gpu, VkDeviceSize size, bool& cohe
 
 // A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
 // covers hash differently.
+// The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
+inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 8;
 struct CachedTexture {
     host::Image image;
     uint64_t hash = 0;
@@ -449,6 +452,8 @@ struct Stats {
     std::atomic<uint64_t> watched_bytes{0};  // textures' bytes not hashed, their pages read-only and unwritten
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
+    std::atomic<uint64_t> images{0}, image_ns{0};         // new textures' images made, and the time
+    std::atomic<uint64_t> evicted{0}, evict_ns{0};        // textures let go at flushes, and the time
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
 };
 Stats g_stats;
@@ -463,6 +468,9 @@ Stats g_stats;
 // moves get, and the command buffer's callback reuses what get has left: renderer_vertices_read). A console's RSX reads a
 // draw's vertices as it draws; the game can't change them before one of those, so the bytes converted are the same.
 // (RR7_VERTEX_JOB_BYTES, a development aid, sets the size: 0 sends every run to the workers, as the bench's test does.)
+// A texture's texels are decoded the same way, into the place its upload takes in the arena (texture_layout, on the RSX's
+// thread, checks it and places its levels; decode_texels, which can't fail, is the job): when new scenery comes into view
+// a frame decodes 15 MB of them, which on the RSX's thread alone made two frames late.
 uint64_t vertex_job_bytes() {
     static const uint64_t bytes = [] {
         const char* const asked = std::getenv("RR7_VERTEX_JOB_BYTES");
@@ -475,8 +483,9 @@ public:
     struct Job {
         uint8_t f;  // as the GPU is given it (render_formats.hpp)
         uint32_t format_word, stride, count;
-        const uint8_t* from;
+        const uint8_t* from;  // (for a texture: guest memory)
         uint8_t* out;
+        const TextureLayout* texture = nullptr;  // a texture's texels instead (held by add_texture until finish)
     };
     // Workers made at the first use, by the host's cores (none with two or fewer: then every run is converted at once).
     bool on() {
@@ -496,6 +505,14 @@ public:
         }
         ready_.notify_one();
     }
+    void add_texture(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
+        {
+            const std::lock_guard lock(mutex_);
+            const TextureLayout& held = layouts_.emplace_back(layout);  // (a deque's elements stay where they are)
+            queue_.push_back(Job{0, 0, 0, 0, memory, out, &held});
+        }
+        ready_.notify_one();
+    }
     // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
     void finish() {
         std::unique_lock lock(mutex_);
@@ -507,9 +524,15 @@ public:
             lock.lock();
         }
         done_.wait(lock, [this] { return busy_ == 0; });
+        layouts_.clear();
     }
     static void run(const Job& j) {
-        if (j.f != kVertexFloats) encode_attributes(j.f, j.from, j.stride, j.count, j.out);
+        if (j.texture) {
+            const auto start = std::chrono::steady_clock::now();
+            decode_texels(*j.texture, j.from, j.out);
+            g_stats.decode_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        }
+        else if (j.f != kVertexFloats) encode_attributes(j.f, j.from, j.stride, j.count, j.out);
         else decode_attributes(j.format_word, j.from, j.stride, j.count, reinterpret_cast<float*>(j.out));  // (its type checked when given)
     }
 
@@ -532,6 +555,7 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_, done_;
     std::deque<Job> queue_;
+    std::deque<TextureLayout> layouts_;  // the textures' jobs', until finish
     unsigned busy_ = 0;
 };
 // (Never destroyed: its threads wait on it as the process ends.)
@@ -633,7 +657,7 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
 }
 
 // A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make).
-host::Image texture_image(const host::Gpu& gpu, const Texels& t) {
+host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t) {
     if (t.faces == 1)
         return host::Image::create(gpu, t.width, t.height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, t.levels);
     host::Image im;
@@ -1290,17 +1314,24 @@ void renderer_flush(const char* why) {
     }
     r.touched.clear();
     g_stats.writeback_ns += since(writeback_start);
-    // Textures unused for a while can go. (Unused in the last 300 batches: those that used them are no longer in flight.)
-    if (r.textures.size() > 1024) {
-        for (auto it = r.textures.begin(); it != r.textures.end();) {
-            if (r.flushes - it->second.used > 300) {  // (unsigned: one never used, UINT64_MAX, counts as long unused)
-                unwatch_texture(it->second);
-                it->second.image.destroy(gpu);
-                it = r.textures.erase(it);
-            } else {
-                ++it;
-            }
+    // Textures unused for a while can go (unused in the last 300 batches: those that used them are no longer in flight),
+    // the longest unused first, a few a flush. (All of them at once, when new scenery took the cache past its size, was
+    // a 232 ms flush: hundreds of images' memory freed and their pages' watches undone, a system call a page.)
+    if (r.textures.size() > kMostTextures) {
+        const Clock::time_point evict_start = Clock::now();
+        using Entry = std::pair<uint64_t, decltype(r.textures)::iterator>;  // (batches unused, the texture)
+        static std::vector<Entry> unused;  // (kept between flushes: the RSX's thread)
+        unused.clear();
+        for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
+            if (r.flushes - it->second.used > 300) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
+        const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerFlush});
+        std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
+        for (size_t i = 0; i < n; ++i) {
+            unwatch_texture(unused[i].second->second);
+            unused[i].second->second.image.destroy(gpu);
+            r.textures.erase(unused[i].second);  // (the others' iterators stay good)
         }
+        g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
     }
     // The pipelines to disk once the game has made none for three seconds (on the cache's worker thread).
     if (const uint64_t made = r.cache.counts().drawing; made != r.pipelines_seen) r.pipelines_seen = made, r.pipelines_grew = Clock::now();
@@ -1407,6 +1438,8 @@ RendererTimes renderer_times() {
     t.program_ns = g_stats.program_ns, t.vertex_ns = g_stats.vertex_ns, t.constant_ns = g_stats.constant_ns;
     t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
     t.arena_bytes = g_stats.arena_bytes;
+    t.images = g_stats.images, t.image_ns = g_stats.image_ns;
+    t.evicted = g_stats.evicted, t.evict_ns = g_stats.evict_ns;
     for (size_t i = 0; i < kDrawSteps; ++i) t.step_ns[i] = g_stats.step_ns[i];
     if (g_renderer) t.pipeline_ns = g_renderer->cache.counts().drawing_ns;
     return t;
@@ -1546,7 +1579,7 @@ void renderer_draw(const Draw& d) {
         CachedTexture* cached;
         bool decode;    // its texels changed (or are new): decoded, and uploaded in this draw
         bool ahead;     // ...and its image not used earlier in the batch: uploaded ahead of the batch's draws
-        Texels texels;  // when decoded
+        TextureLayout texels;  // when decoded: its layout (decoded into the arena below); copied from surfaces: its sides and faces
         VkSampler sampler;
         // The colour surfaces the renderer holds whose pixels the texture is (texture_surface_faces: one, or a cube map's
         // six faces): copied from their images on the GPU, not read from guest memory (where they may not be yet); `copy`
@@ -1597,6 +1630,7 @@ void renderer_draw(const Draw& d) {
                 up.cached->unchanged = 0;
                 up.decode = false;
                 up.cached->hash = 0, up.cached->checked = UINT64_MAX;
+                up.texels = {};
                 up.texels.width = t.rect >> 16, up.texels.height = t.rect & 0xffff, up.texels.levels = 1, up.texels.faces = held;
                 // (Copied again only if a face has changed since its image was copied from it: a texture sampled by many
                 // draws, the surface unchanged between them, is copied once.)
@@ -1639,13 +1673,11 @@ void renderer_draw(const Draw& d) {
     }
     for (Upload& up : uploads) {
         if (!up.decode) continue;
-        const Clock::time_point decode_start = Clock::now();
         const TextureUnit& t = d.textures[up.unit];
-        auto texels = decode_texture(t, guest_memory());
-        if (!texels) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, texels.error().c_str());
-        up.texels = std::move(*texels);
-        ++g_stats.textures, g_stats.texture_bytes += up.texels.rgba.size();
-        g_stats.decode_ns += since(decode_start);
+        auto layout = texture_layout(t);
+        if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
+        up.texels = *layout;
+        ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
     }
     g_stats.texture_ns += since(texture_start);
     restart();
@@ -1666,7 +1698,7 @@ void renderer_draw(const Draw& d) {
             vertex_bytes += (in.per_instance ? 16 : (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16), ++attributes;
         }
     VkDeviceSize needed = r.align * 8 + vertex_bytes + index_list.size() * 4 + kVertexConstants * 16 + r.fragment_range;
-    for (const Upload& up : uploads) needed += up.decode ? up.texels.rgba.size() + r.align : 0;
+    for (const Upload& up : uploads) needed += up.decode ? up.texels.bytes + r.align : 0;
     begin_batch(r);
     if (needed > r.arena.size) {
         // A draw larger than the arena: the batch is flushed and the next one's arena made big enough (a power of two;
@@ -1682,7 +1714,7 @@ void renderer_draw(const Draw& d) {
         r.arena = arena;
         write_constants_set(r);  // (on the new arena: nothing in the batch has used it yet)
         size_t texels = 0;
-        for (const Upload& up : uploads) texels += up.decode ? up.texels.rgba.size() : 0;
+        for (const Upload& up : uploads) texels += up.decode ? up.texels.bytes : 0;
         qilin::rt::log("the renderer's arena grows to %llu MB for a draw of %llu MB: %u vertices from %u (%s, %zu indices), %u attributes, %zu MB of texels",
                        static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(needed >> 20), d.count, d.first, d.indexed ? "indexed" : "arrays",
                        d.indices.size(), attributes, texels >> 20);
@@ -1780,7 +1812,11 @@ void renderer_draw(const Draw& d) {
         for (size_t i = 0; i < uploads.size(); ++i) {
             Upload& up = uploads[i];
             host::Image& image = up.cached->image;
-            if (!image.image) image = texture_image(gpu, up.texels);
+            if (!image.image) {
+                const Clock::time_point image_start = Clock::now();
+                image = texture_image(gpu, up.texels);
+                ++g_stats.images, g_stats.image_ns += since(image_start);
+            }
             images[i] = {up.sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             if (up.faces) {
                 // The surfaces' images into the texture's, a face (a layer) each. (A surface drawn in this batch is a colour
@@ -1805,8 +1841,10 @@ void renderer_draw(const Draw& d) {
             // (Draws earlier in the batch that sampled it are ordered before this copy by the transition's barrier. With none,
             // the copy goes ahead of the batch's draws, where it ends no rendering instance; earlier batches' are ordered
             // before it all the same, by the queue.)
-            const VkDeviceSize at = arena_take(r, up.texels.rgba.size());
-            std::memcpy(arena_at(r, at), up.texels.rgba.data(), up.texels.rgba.size());
+            // (Decoded straight into the arena: by a worker when large, before the batch is submitted, like the vertices.)
+            const VkDeviceSize at = arena_take(r, up.texels.bytes);
+            if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at));
+            else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels});
             const VkCommandBuffer copy_cmd = up.ahead ? r.uploads : cmd;
             if (up.ahead && !r.uploads_begun) {
                 host::check(vkResetCommandBuffer(r.uploads, 0), "vkResetCommandBuffer");
@@ -1826,7 +1864,7 @@ void renderer_draw(const Draw& d) {
                     c.imageExtent = {std::max(1u, up.texels.width >> l), std::max(1u, up.texels.height >> l), 1};
                 }
             vkCmdCopyBufferToImage(copy_cmd, r.arena.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(levels.size()), levels.data());
-            g_stats.copied_bytes += up.texels.rgba.size();
+            g_stats.copied_bytes += up.texels.bytes;
             transition_texture(copy_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }

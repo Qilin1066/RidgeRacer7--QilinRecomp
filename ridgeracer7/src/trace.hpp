@@ -47,6 +47,8 @@ enum : uint32_t {
     kPartDraws = 1, kPartDrawNs, kPartVertexNs, kPartTextureNs, kPartProgramNs, kPartConstantNs, kPartFlushNs, kPartPipelineNs, kPartArena,
     kPartGatherNs, kPartGpuNs, kPartDecodeNs,
     kPartStepNs = 13,  // 13 on: a draw's steps (renderer.hpp's DrawStep), in their order
+    kPartImageNs = 41,  // new textures' images made (renderer.hpp's RendererTimes::image_ns)
+    kPartEvictNs = 42,  // textures let go at flushes (RendererTimes::evict_ns)
     kPartCpuNs = 40,   // the RSX's thread's own processor time (Windows counts it in 15.6 ms ticks: meaningful only over many flips)
 };
 

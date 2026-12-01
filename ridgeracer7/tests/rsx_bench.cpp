@@ -564,6 +564,7 @@ void stub_vulkan() {
         digest_draw(highest + 1);
     };
     vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer b, VkImage, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
+        rr7::renderer_vertices_read();  // (texels decoded off the RSX's thread: in the arena by the time the GPU copies them)
         const FakeBuffer* from = g_buffers.at(b);
         for (uint32_t i = 0; i < count; ++i) digest(from->memory + copies[i].bufferOffset, size_t{copies[i].imageExtent.width} * copies[i].imageExtent.height * 4);
     };

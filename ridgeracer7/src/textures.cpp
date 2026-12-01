@@ -146,94 +146,110 @@ uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
 
 bool texture_is_plain_argb(const TextureUnit& t) { return (t.format & 4) == 0 && texture_surface_faces(t) == 1; }
 
-std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory) {
-    if (const auto extent = texture_extent(t); !extent) return std::unexpected(extent.error());
-    const uint32_t f = (t.format >> 8) & 0x1f;
-    const bool linear = (t.format >> 13) & 1;
+std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
+    const auto extent = texture_extent(t);
+    if (!extent) return std::unexpected(extent.error());
+    TextureLayout out;
+    out.format = (t.format >> 8) & 0x1f;
+    out.linear = (t.format >> 13) & 1;
     // (Checked by texture_extent.)
-    const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, levels = (t.format >> 16) & 0xffff, pitch = t.control3 & 0xfffff;
+    out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
+    out.faces = (t.format & 4) ? 6 : 1;
+    out.address = t.address, out.guest_bytes = *extent;
+    if (out.levels > kMostTextureLevels) return std::unexpected(what("a texture of %u levels", out.levels));
     // The remap: each output (A, R, G, B) zero, one, or one of the inputs (A, R, G, B).
     uint32_t source[4], kind[4];
     for (unsigned c = 0; c < 4; ++c) source[c] = (t.remap >> (2 * c)) & 3, kind[c] = (t.remap >> (8 + 2 * c)) & 3;
     for (unsigned c = 0; c < 4; ++c)
         if (kind[c] == 3) return std::unexpected(what("texture remap %08x", t.remap));
     if (t.remap >> 17) return std::unexpected(what("texture remap %08x", t.remap));
-    if (f == kB8)
+    if (out.format == kB8)
         for (unsigned c = 0; c < 4; ++c)
             if (kind[c] == 2 && source[c] != 3) return std::unexpected(what("a B8 texture's remap %08x, which reads a channel other than B", t.remap));
-    // Each channel out (R, G, B, A, as the image holds them) as an index into {A, R, G, B, 0, 255}: output R is the remap's
-    // channel 1, G 2, B 3, A 0.
-    std::array<uint8_t, 4> pick{};
+    // Output R is the remap's channel 1, G 2, B 3, A 0.
     for (unsigned c = 0; c < 4; ++c) {
         const unsigned o = c == 3 ? 0 : c + 1;
-        pick[c] = static_cast<uint8_t>(kind[o] == 0 ? 4 : kind[o] == 1 ? 5 : source[o]);
+        out.pick[c] = static_cast<uint8_t>(kind[o] == 0 ? 4 : kind[o] == 1 ? 5 : source[o]);
     }
-    const bool as_stored = pick == std::array<uint8_t, 4>{1, 2, 3, 0};  // R, G, B, A as they are
+    out.as_stored = out.pick == std::array<uint8_t, 4>{1, 2, 3, 0};  // R, G, B, A as they are
+    for (uint32_t face = 0; face < out.faces; ++face)
+        for (uint32_t l = 0; l < out.levels; ++l) {
+            out.level_offset[size_t{face} * out.levels + l] = out.bytes;
+            out.bytes += size_t{std::max(1u, out.width >> l)} * std::max(1u, out.height >> l) * 4;
+        }
+    return out;
+}
 
-    const uint32_t faces = (t.format & 4) ? 6 : 1;
-    Texels out{width, height, levels, faces, {}, {}};
+void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
+    const uint32_t f = layout.format, width = layout.width, height = layout.height, pitch = layout.pitch;
+    const bool linear = layout.linear;
+    const std::array<uint8_t, 4> pick = layout.pick;
     size_t at = 0;  // in guest memory, from the texture's start
-    for (uint32_t face = 0; face < faces; ++face) {
-    if (faces > 1) at = (at + 127) & ~size_t{127};
-    for (uint32_t l = 0; l < levels; ++l) {
-        const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
-        out.level_offset.push_back(out.rgba.size());
-        const size_t base = out.rgba.size();
-        out.rgba.resize(base + size_t{w} * h * 4);
-        uint8_t* rgba = out.rgba.data() + base;
-        const uint8_t* level = memory + t.address + at;
-        const auto put = [&](uint32_t x, uint32_t y, const uint8_t* argb) {
-            const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
-            uint8_t* q = rgba + (size_t{y} * w + x) * 4;
-            for (unsigned c = 0; c < 4; ++c) q[c] = choices[pick[c]];
-        };
-        if (compressed(f)) {
-            const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * unit_bytes(f);
-            const uint32_t stride = linear && pitch && l == 0 ? pitch : row;
-            if (stride < row) return std::unexpected(what("a compressed texture's pitch %u", pitch));
-            for (uint32_t by = 0; by < bh; ++by)
-                for (uint32_t bx = 0; bx < bw; ++bx) {
-                    uint8_t argb[16][4] = {};
-                    block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
-                    for (uint32_t i = 0; i < 16; ++i) {
-                        const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
-                        if (x < w && y < h) put(x, y, argb[i]);
+    for (uint32_t face = 0; face < layout.faces; ++face) {
+        if (layout.faces > 1) at = (at + 127) & ~size_t{127};
+        for (uint32_t l = 0; l < layout.levels; ++l) {
+            const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
+            uint8_t* const rgba = out + layout.level_offset[size_t{face} * layout.levels + l];
+            const uint8_t* level = memory + layout.address + at;
+            const auto put = [&](uint32_t x, uint32_t y, const uint8_t* argb) {
+                const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
+                uint8_t* q = rgba + (size_t{y} * w + x) * 4;
+                for (unsigned c = 0; c < 4; ++c) q[c] = choices[pick[c]];
+            };
+            if (compressed(f)) {
+                const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * unit_bytes(f);
+                const uint32_t stride = linear && pitch && l == 0 ? pitch : row;  // (not below a row: texture_extent)
+                for (uint32_t by = 0; by < bh; ++by)
+                    for (uint32_t bx = 0; bx < bw; ++bx) {
+                        uint8_t argb[16][4] = {};
+                        block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
+                        for (uint32_t i = 0; i < 16; ++i) {
+                            const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
+                            if (x < w && y < h) put(x, y, argb[i]);
+                        }
                     }
-                }
-            at += size_t{stride} * bh;
-        } else {
-            const uint32_t bytes = unit_bytes(f);
-            if (linear && pitch < w * bytes) return std::unexpected(what("a linear texture's pitch %u", pitch));
-            const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-            // A texel's place in guest memory, as a column's part and a row's: swizzled, x's bits and y's never share a
-            // place, so the offset of (x, y) is that of (x, 0) plus that of (0, y).
-            std::vector<size_t> xs(w), ys(h);
-            for (uint32_t x = 0; x < w; ++x) xs[x] = linear ? size_t{x} * bytes : size_t{swizzled(x, 0, lw, lh)} * bytes;
-            for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
-            for (uint32_t y = 0; y < h; ++y) {
-                const uint8_t* row = level + ys[y];
-                if (f == kA8R8G8B8 && as_stored) {
-                    // A, R, G, B in memory to R, G, B, A: a word turned by a byte (on a little-endian host, as load32 assumes).
-                    uint8_t* q = rgba + size_t{y} * w * 4;
+                at += size_t{stride} * bh;
+            } else {
+                const uint32_t bytes = unit_bytes(f);
+                const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+                // A texel's place in guest memory, as a column's part and a row's: swizzled, x's bits and y's never share a
+                // place, so the offset of (x, y) is that of (x, 0) plus that of (0, y). (A linear texture's pitch is at
+                // least a row: texture_extent.)
+                std::vector<size_t> xs(w), ys(h);
+                for (uint32_t x = 0; x < w; ++x) xs[x] = linear ? size_t{x} * bytes : size_t{swizzled(x, 0, lw, lh)} * bytes;
+                for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t* row = level + ys[y];
+                    if (f == kA8R8G8B8 && layout.as_stored) {
+                        // A, R, G, B in memory to R, G, B, A: a word turned by a byte (on a little-endian host, as load32 assumes).
+                        uint8_t* q = rgba + size_t{y} * w * 4;
+                        for (uint32_t x = 0; x < w; ++x) {
+                            uint32_t v;
+                            std::memcpy(&v, row + xs[x], 4);
+                            v = std::rotr(v, 8);
+                            std::memcpy(q + 4 * size_t{x}, &v, 4);
+                        }
+                        continue;
+                    }
                     for (uint32_t x = 0; x < w; ++x) {
-                        uint32_t v;
-                        std::memcpy(&v, row + xs[x], 4);
-                        v = std::rotr(v, 8);
-                        std::memcpy(q + 4 * size_t{x}, &v, 4);
+                        uint8_t argb[4] = {};  // (every format texel() takes fills all four)
+                        texel(f, row + xs[x], argb);
+                        put(x, y, argb);
                     }
-                    continue;
                 }
-                for (uint32_t x = 0; x < w; ++x) {
-                    uint8_t argb[4] = {};  // (every format texel() takes fills all four)
-                    texel(f, row + xs[x], argb);
-                    put(x, y, argb);
-                }
+                at += linear ? size_t{pitch} * h : size_t{w} * h * bytes;
             }
-            at += linear ? size_t{pitch} * h : size_t{w} * h * bytes;
         }
     }
-    }
-    out.guest_bytes = at;
+}
+
+std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory) {
+    const auto layout = texture_layout(t);
+    if (!layout) return std::unexpected(layout.error());
+    const size_t placed = size_t{layout->faces} * layout->levels;
+    Texels out{layout->width, layout->height, layout->levels, layout->faces, std::vector<uint8_t>(layout->bytes),
+               std::vector<size_t>(layout->level_offset.begin(), layout->level_offset.begin() + static_cast<std::ptrdiff_t>(placed)), layout->guest_bytes};
+    decode_texels(*layout, memory, out.rgba.data());
     return out;
 }
 

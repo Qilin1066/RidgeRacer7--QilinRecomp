@@ -25,6 +25,7 @@
 
 #include "kernel.hpp"
 #include "render_formats.hpp"
+#include "render_pool.hpp"
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
 #include "machine.hpp"
@@ -124,12 +125,65 @@ host::Buffer readback_buffer(const host::Gpu& gpu, VkDeviceSize size, bool& cohe
     return b;
 }
 
-// A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
-// covers hash differently.
+// Textures' images in a few large blocks of the GPU's memory (render_pool.hpp says why): an image is bound at a place
+// in a block of a memory type it takes, a new block made when none has room; one larger than a quarter of a block has
+// memory of its own, as before. The RSX's thread only (images are made in draws and let go at flushes).
+class TexturePool {
+public:
+    static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{64} << 20;
+    struct Slot {
+        int32_t block = -1;  // -1: the image's own memory (host::Image::memory), or none yet
+        VkDeviceSize at = 0, bytes = 0;
+    };
+    // Memory for the image: bound in a block (returned), or of its own (in `own`, the slot's block -1).
+    Slot bind(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own) {
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(gpu.device, image, &req);
+        if (req.size <= kBlockBytes / 4) {
+            for (size_t i = 0; i <= blocks_.size(); ++i) {
+                if (i == blocks_.size()) {
+                    const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    mai.allocationSize = kBlockBytes, mai.memoryTypeIndex = type;
+                    VkDeviceMemory memory = VK_NULL_HANDLE;
+                    if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) break;  // (no room for a block: its own, below)
+                    blocks_.push_back(Block{memory, type, BlockSpace(kBlockBytes)});
+                }
+                Block& b = blocks_[i];
+                if (!((req.memoryTypeBits >> b.type) & 1)) continue;
+                if (const auto at = b.space.take(req.size, req.alignment)) {
+                    host::check(vkBindImageMemory(gpu.device, image, b.memory, *at), "vkBindImageMemory");
+                    return {static_cast<int32_t>(i), *at, req.size};
+                }
+            }
+        }
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &own), "vkAllocateMemory");
+        host::check(vkBindImageMemory(gpu.device, image, own, 0), "vkBindImageMemory");
+        return {};
+    }
+    // The place a slot held, free again (its image destroyed first, and no batch in flight using it).
+    void release(const Slot& s) {
+        if (s.block >= 0) blocks_[static_cast<size_t>(s.block)].space.give(s.at, s.bytes);
+    }
+
+private:
+    struct Block {
+        VkDeviceMemory memory;
+        uint32_t type;
+        BlockSpace space;
+    };
+    std::vector<Block> blocks_;  // (never freed: the game's textures come and go within them)
+};
+
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
 inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 8;
+// A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
+// covers hash differently.
 struct CachedTexture {
     host::Image image;
+    TexturePool::Slot slot;  // where its image's memory is (image.memory is null when in a block)
     uint64_t hash = 0;
     uint64_t used = UINT64_MAX;  // the batch it was last used in (none yet)
     uint64_t checked = UINT64_MAX;  // the batch its hash was last taken in
@@ -425,6 +479,7 @@ struct Renderer {
         DynamicState dynamic;  // the state set per draw (renderer_pipelines.hpp)
     } bound;
     std::unordered_map<std::array<uint32_t, 6>, CachedTexture, WordsHash> textures;  // by address, format, size, pitch, remap and cube
+    TexturePool texture_pool;  // their images' memory
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
@@ -656,27 +711,23 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
     return *it->second;
 }
 
-// A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make).
-host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t) {
-    if (t.faces == 1)
-        return host::Image::create(gpu, t.width, t.height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, t.levels);
+// A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make); its memory from
+// the pool (`slot` says where).
+host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TexturePool& pool, TexturePool::Slot& slot) {
     host::Image im;
     im.format = VK_FORMAT_R8G8B8A8_UNORM, im.width = t.width, im.height = t.height, im.levels = t.levels;
+    const bool cube = t.faces == 6;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    ici.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ici.flags = cube ? VkImageCreateFlags{VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT} : VkImageCreateFlags{0};
     ici.imageType = VK_IMAGE_TYPE_2D, ici.format = im.format, ici.extent = {t.width, t.height, 1};
-    ici.mipLevels = t.levels, ici.arrayLayers = 6, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.mipLevels = t.levels, ici.arrayLayers = cube ? 6u : 1u, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    VkMemoryRequirements req;
-    vkGetImageMemoryRequirements(gpu.device, im.image, &req);
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &im.memory), "vkAllocateMemory");
-    host::check(vkBindImageMemory(gpu.device, im.image, im.memory, 0), "vkBindImageMemory");
+    slot = pool.bind(gpu, im.image, im.memory);
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vci.image = im.image, vci.viewType = VK_IMAGE_VIEW_TYPE_CUBE, vci.format = im.format;
-    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, 6};
+    vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = im.format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, cube ? 6u : 1u};
     host::check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
     return im;
 }
@@ -1328,7 +1379,8 @@ void renderer_flush(const char* why) {
         std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
         for (size_t i = 0; i < n; ++i) {
             unwatch_texture(unused[i].second->second);
-            unused[i].second->second.image.destroy(gpu);
+            unused[i].second->second.image.destroy(gpu);  // (its memory, if a block's, isn't the image's to free)
+            r.texture_pool.release(unused[i].second->second.slot);
             r.textures.erase(unused[i].second);  // (the others' iterators stay good)
         }
         g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
@@ -1814,7 +1866,7 @@ void renderer_draw(const Draw& d) {
             host::Image& image = up.cached->image;
             if (!image.image) {
                 const Clock::time_point image_start = Clock::now();
-                image = texture_image(gpu, up.texels);
+                image = texture_image(gpu, up.texels, r.texture_pool, up.cached->slot);
                 ++g_stats.images, g_stats.image_ns += since(image_start);
             }
             images[i] = {up.sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};

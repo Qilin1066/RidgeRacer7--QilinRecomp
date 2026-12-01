@@ -42,6 +42,25 @@ uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes = nullpt
 // Reads a texture's texels from `memory` (guest memory); or what isn't taken, and the texture is not read.
 std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory);
 
+// The same in two steps, for decoding into memory of the caller's (the renderer's arena, on a worker thread): the layout,
+// which checks the texture and places its levels without reading it, and the texels, written at `out` (layout.bytes of
+// them), which can't fail. The layout holds all the decode needs of the unit.
+inline constexpr uint32_t kMostTextureLevels = 16;
+struct TextureLayout {
+    uint32_t width = 0, height = 0, levels = 0;
+    uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
+    size_t bytes = 0;    // the RGBA8 texels, every level one after the other
+    std::array<size_t, 6 * kMostTextureLevels> level_offset{};
+    size_t guest_bytes = 0;  // how much of guest memory the texture covers
+    // What decode_texels reads: the texels' address, format, pitch, and each channel out (R, G, B, A) as an index into
+    // {A, R, G, B, 0, 255}.
+    uint32_t address = 0, format = 0, pitch = 0;
+    bool linear = false, as_stored = false;
+    std::array<uint8_t, 4> pick{};
+};
+std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);
+void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out);
+
 // The sampler's fields, decoded: filters (0 nearest, 1 linear), the mip mode (0 none, 1 nearest, 2 linear), the three wrap
 // modes (the RSX's numbers), the LOD bias and range, the anisotropy (1 to 16) and the border colour (A, R, G, B in bytes).
 struct SamplerFields {

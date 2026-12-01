@@ -133,8 +133,9 @@ struct Clear {
 void renderer_clear(const Clear& c);
 // `why`: what asked for it, a short phrase (a timed run's report counts flushes by it).
 void renderer_flush(const char* why);
-// Every draw's vertices so far read from guest memory (some are converted off the RSX's thread, renderer.cpp): before the
-// RSX's get moves past a jump, call or return, or it runs out of commands (flushes see to it themselves).
+// Every draw's vertices and new textures' texels so far read from guest memory (some are converted off the RSX's thread,
+// renderer.cpp): before the RSX's get moves past a jump, call or return, or it runs out of commands (flushes see to it
+// themselves).
 void renderer_vertices_read();
 // The RSX is about to write these guest bytes itself (an inline transfer): the batch is flushed first only if a surface
 // drawn in it overlaps them (so the bytes land after what was drawn); otherwise textures the batch has read from them
@@ -176,6 +177,8 @@ struct RendererTimes {
     uint64_t watched_bytes = 0, watch_faults = 0;  // textures' bytes not hashed (their pages read-only), and writes to such pages
     uint64_t pipeline_ns = 0;  // pipelines made when a draw needed them (part of draw_ns)
     uint64_t arena_bytes = 0;  // written by the CPU into the arenas (vertices, indices, constants, texels)
+    uint64_t evicted = 0, evict_ns = 0;  // textures let go at flushes (a few a flush, once the cache is past its size), and the time
+    uint64_t images = 0, image_ns = 0;  // new textures' images made (vkCreateImage, its memory and view), and the time (part of draw_ns)
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();

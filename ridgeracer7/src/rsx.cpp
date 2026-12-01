@@ -171,15 +171,17 @@ void FrameTimes::report(uint64_t flips) {
                    "draws gathered %.2f ms, clears %.2f ms",
                    wall / count - per(waits), per(waits), per(wait_put_ns), per(wait_label_ns), per(wait_jump_ns), per(wait_shown_ns), per(flip_ns),
                    per(draw_ns) - per(now.draw_ns - renderer.draw_ns), per(clear_ns));
-    qilin::rt::log("frames:   renderer a flip: %.0f draws %.2f ms, of which textures %.2f (hashing %.2f ms for %.1f MB, decoding %.2f ms for %.1f MB, %.1f copied from surfaces), surfaces in %.2f",
+    qilin::rt::log("frames:   renderer a flip: %.0f draws %.2f ms, of which textures %.2f (hashing %.2f ms for %.1f MB, decoding %.2f ms for %.1f MB, %.1f copied from surfaces, %.1f images made in %.2f ms), surfaces in %.2f",
                    each(now.draws - was.draws), per(now.draw_ns - was.draw_ns), per(now.texture_ns - was.texture_ns), per(now.hash_ns - was.hash_ns),
                    static_cast<double>(now.hash_bytes - was.hash_bytes) / 1e6 / count, per(now.decode_ns - was.decode_ns),
-                   static_cast<double>(now.decode_bytes - was.decode_bytes) / 1e6 / count, each(now.surface_textures - was.surface_textures), per(now.upload_ns - was.upload_ns));
+                   static_cast<double>(now.decode_bytes - was.decode_bytes) / 1e6 / count, each(now.surface_textures - was.surface_textures), each(now.images - was.images),
+                   per(now.image_ns - was.image_ns), per(now.upload_ns - was.upload_ns));
     qilin::rt::log("frames:   of the draws, programs found %.2f ms, vertices %.2f ms, constants %.2f ms; textures not hashed (read-only pages) %.1f MB, writes to those pages %.1f",
                    per(now.program_ns - was.program_ns), per(now.vertex_ns - was.vertex_ns), per(now.constant_ns - was.constant_ns),
                    static_cast<double>(now.watched_bytes - was.watched_bytes) / 1e6 / count, each(now.watch_faults - was.watch_faults));
-    qilin::rt::log("frames:   %.1f flushes %.2f ms (waiting for the GPU %.2f); written back when touched, by the RSX %.1f (%.2f ms), by others %.1f (%.2f ms); GPU %.2f ms",
-                   each(now.flushes - was.flushes), per(now.flush_ns - was.flush_ns), per(now.gpu_wait_ns - was.gpu_wait_ns), each(now.writebacks_rsx - was.writebacks_rsx),
+    qilin::rt::log("frames:   %.1f flushes %.2f ms (waiting for the GPU %.2f; %.1f textures let go, %.2f ms); written back when touched, by the RSX %.1f (%.2f ms), by others %.1f (%.2f ms); GPU %.2f ms",
+                   each(now.flushes - was.flushes), per(now.flush_ns - was.flush_ns), per(now.gpu_wait_ns - was.gpu_wait_ns), each(now.evicted - was.evicted),
+                   per(now.evict_ns - was.evict_ns), each(now.writebacks_rsx - was.writebacks_rsx),
                    per(now.writeback_rsx_ns - was.writeback_rsx_ns), each(now.writebacks_other - was.writebacks_other), per(now.writeback_other_ns - was.writeback_other_ns),
                    per(now.gpu_draw_ns - was.gpu_draw_ns));
     qilin::rt::log("frames:   the vertical blank's handler done %.3f ms after the blank on average, at worst %.3f ms; %llu of %llu over 1 ms; "
@@ -207,6 +209,8 @@ void trace_parts() {
     part(trace::kPartArena, (now.arena_bytes - was.arena_bytes) >> 10);
     part(trace::kPartGpuNs, now.gpu_draw_ns - was.gpu_draw_ns);
     part(trace::kPartDecodeNs, now.decode_ns - was.decode_ns);
+    part(trace::kPartImageNs, now.image_ns - was.image_ns);
+    part(trace::kPartEvictNs, now.evict_ns - was.evict_ns);
     for (size_t i = 0; i < kDrawSteps; ++i) part(trace::kPartStepNs + static_cast<uint32_t>(i), now.step_ns[i] - was.step_ns[i]);
     static uint64_t cpu_was = trace::thread_cpu_ns();
     const uint64_t cpu = trace::thread_cpu_ns();

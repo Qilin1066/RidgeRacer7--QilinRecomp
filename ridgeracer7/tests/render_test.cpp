@@ -173,6 +173,31 @@ void test_swizzled() {
     CHECK(texel(t, 1, 0)[0] == 1 && texel(t, 0, 1)[0] == 2 && texel(t, 1, 1)[0] == 3 && texel(t, 2, 0)[0] == 4 && texel(t, 3, 1)[0] == 7);
 }
 
+// The layout the renderer decodes into its arena by: levels and faces one after the other, each w * h * 4 bytes; the
+// texels decode_texels writes there the ones decode_texture gives; more levels than taken refused.
+void test_texture_layout() {
+    TextureUnit t = unit(kDxt1, 16, 8, 0, kIdentity);
+    t.format = (t.format & 0xffffu) | (4u << 16);  // four levels: 16 by 8, 8 by 4, 4 by 2, 2 by 1
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->levels == 4 && layout->faces == 1);
+    CHECK(layout && layout->bytes == (16 * 8 + 8 * 4 + 4 * 2 + 2 * 1) * 4);
+    CHECK(layout && layout->level_offset[1] == 16 * 8 * 4 && layout->level_offset[3] == (16 * 8 + 8 * 4 + 4 * 2) * 4);
+    std::vector<uint8_t> memory(256);
+    for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 29 + 3);
+    if (layout) {
+        std::vector<uint8_t> into(layout->bytes, 0xcd);
+        rr7::decode_texels(*layout, memory.data(), into.data());
+        CHECK(into == decode(t, memory).rgba);
+    }
+    TextureUnit cube = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
+    cube.format |= 4;  // a cube map: six faces of one level
+    const auto faces = rr7::texture_layout(cube);
+    CHECK(faces && faces->faces == 6 && faces->bytes == 6 * 4 * 4 * 4 && faces->level_offset[5] == 5 * 4 * 4 * 4);
+    TextureUnit deep = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
+    deep.format = (deep.format & 0xffffu) | (17u << 16);
+    CHECK(!rr7::texture_layout(deep));
+}
+
 void test_surfaces_as_textures() {
     // A colour surface's pixels as its image holds them are a linear A8R8G8B8 texture's of the same bytes with the remap as
     // stored: the renderer copies one to the other on the GPU (texture_is_plain_argb), so the two orders must agree.
@@ -480,6 +505,7 @@ int main() {
     test_b8();
     test_dxt();
     test_swizzled();
+    test_texture_layout();
     test_surfaces_as_textures();
     test_format_word();
     test_attributes();

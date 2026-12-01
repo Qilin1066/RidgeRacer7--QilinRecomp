@@ -12,6 +12,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - The race's vertices (20 to 60 MB a frame) are converted by worker threads beside the RSX's, finished before anything the game could see; draws with indices and no restart skip the search for one.
 - New textures are decoded by the same workers, straight into the GPU's upload memory in one pass (no growing buffer copied level by level, no second copy): the hitch where new scenery comes into view.
+- Old textures are let go a few at a flush, not hundreds at once: the flush where new scenery took the cache past its size went from 232 ms to 4 ms (Lakeshore Drive, the frame it happened in from 261 ms to 29 ms).
 
 ## [0.14.1] - 2026-11-29
 

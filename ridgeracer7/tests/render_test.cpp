@@ -17,6 +17,7 @@
 
 #include "render_formats.hpp"
 #include "render_state.hpp"
+#include "render_pool.hpp"
 #include "textures.hpp"
 
 namespace {
@@ -196,6 +197,23 @@ void test_texture_layout() {
     TextureUnit deep = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
     deep.format = (deep.format & 0xffffu) | (17u << 16);
     CHECK(!rr7::texture_layout(deep));
+}
+
+// The texture pool's room in a block: aligned places, pieces given back joining their neighbours, a full block refusing.
+void test_block_space() {
+    rr7::BlockSpace b(1024);
+    const auto x = b.take(100, 64), y = b.take(100, 256), z = b.take(600, 64);
+    CHECK(x && *x == 0 && y && *y == 256 && z && *z == 384);
+    CHECK(!b.take(200, 64));                    // (free: 100 to 256, 356 to 384, 984 to 1024: none holds 200 at 64)
+    CHECK(b.free_bytes() == 1024 - 800);
+    b.give(*y, 100);
+    const auto again = b.take(128, 128);        // (256 is free again: 128 bytes at 256)
+    CHECK(again && *again == 128);
+    b.give(*again, 128), b.give(*x, 100), b.give(*z, 600);
+    CHECK(b.free_bytes() == 1024);
+    const auto all = b.take(1024, 1024);        // (every piece joined into one)
+    CHECK(all && *all == 0 && !b.take(1, 1));
+    CHECK(!b.take(0, 16) && !b.take(16, 3));    // (nothing, or an alignment no power of two)
 }
 
 void test_surfaces_as_textures() {
@@ -505,6 +523,7 @@ int main() {
     test_b8();
     test_dxt();
     test_swizzled();
+    test_block_space();
     test_texture_layout();
     test_surfaces_as_textures();
     test_format_word();

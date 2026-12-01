@@ -24,7 +24,7 @@ namespace rr7::trace {
 
 enum class Kind : uint16_t {
     Enter = 1,     // a call into the system: key a system call's number, or kImport | the import's index; arg r3
-    Leave,         // its return
+    Leave,         // its return (key as its Enter's: a call left without returning, its Leave missing, is then plain)
     TokenTake,     // a core token taken at once
     TokenWait,     // waiting for one (queued)
     TokenGot,      // given one after waiting (arg 1: lent)
@@ -39,6 +39,7 @@ enum class Kind : uint16_t {
     CatchUp,       // a guest thread waited for the RSX to go on from a hold (arg: how long, in ns; ends at t)
     Thread,        // a scheduled guest thread begins (key: its priority)
     Part,          // the RSX's thread at a flip: a part of the frame just handed on (key: kPart..., arg: its amount)
+    Label,         // the RSX writes a label (key: its guest address, arg: the value), or goes on from an acquire (flags 1: the value it waited for)
 };
 
 // Part's keys: the renderer's parts of the frame (ns, but kPartDraws a count and kPartArena KB).
@@ -46,7 +47,7 @@ enum : uint32_t {
     kPartDraws = 1, kPartDrawNs, kPartVertexNs, kPartTextureNs, kPartProgramNs, kPartConstantNs, kPartFlushNs, kPartPipelineNs, kPartArena,
     kPartGatherNs, kPartGpuNs, kPartDecodeNs,
     kPartStepNs = 13,  // 13 on: a draw's steps (renderer.hpp's DrawStep), in their order
-    kPartCpuNs = 40,   // the RSX's thread's own processor time
+    kPartCpuNs = 40,   // the RSX's thread's own processor time (Windows counts it in 15.6 ms ticks: meaningful only over many flips)
 };
 
 // RsxWait's keys.
@@ -95,7 +96,7 @@ void at_flip(uint64_t flip);
 void write();
 // A name for the trace's table (a SPURS task's program), by its number: the same text, the same number.
 uint32_t name(const char* text);
-// The calling thread's processor time, in ns.
+// The calling thread's processor time, in ns (on Windows in steps of the scheduler's tick, 15.6 ms).
 uint64_t thread_cpu_ns();
 
 }  // namespace rr7::trace

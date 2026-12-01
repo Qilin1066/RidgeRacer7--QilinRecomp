@@ -71,7 +71,7 @@ void on_call(Cpu& c, uint32_t target) {
         const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
         import.handler(c);
         thread_leaves();
-        trace::note(trace::Kind::Leave);
+        trace::note(trace::Kind::Leave, trace::kImport | (target - kImportCode) / 4);
         if (logged)
             log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, to %08x", current_thread(), import.name.c_str(), static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
                 static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), static_cast<uint32_t>(c.lr));
@@ -99,7 +99,7 @@ void on_system_call(Cpu& c, uint32_t pc) {
         const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
         handler(c);
         thread_leaves();
-        trace::note(trace::Kind::Leave);
+        trace::note(trace::Kind::Leave, number);
         if (logged) {
             const qilin::SystemCallName* called = qilin::system_call_name(number);
             log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, at %08x", current_thread(), called ? std::string(called->name).c_str() : "?", static_cast<unsigned long long>(a0),

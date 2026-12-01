@@ -88,6 +88,11 @@ float half_float(const uint8_t* p);
 // by its format word (SET_VERTEX_DATA_ARRAY_FORMAT: the type in bits 0 to 3, CELL_GCM_VERTEX_...; the size in 4 to 7), its
 // components big-endian. False for a type not taken (nothing is written then).
 bool decode_attributes(uint32_t format, const uint8_t* p, size_t stride, uint32_t count, float* out);
+// Whether decode_attributes takes an attribute of this format word (any, of size 0).
+inline bool decodable_attribute(uint32_t format) {
+    const uint32_t type = format & 0xf, size = (format >> 4) & 0xf;
+    return size == 0 || (type >= 1 && type <= 7 && type != 6);
+}
 
 // How a vertex attribute is given to the GPU, as a byte (the renderer's pipeline keys hold one for each attribute): its own
 // format, the RSX's type | size << 4 (type 1 to 7 but 6, size 1 to 4), each component in the GPU's format of the same kind

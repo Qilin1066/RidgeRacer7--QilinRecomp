@@ -26,6 +26,7 @@
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "qilin/rt/spu.hpp"
+#include "trace.hpp"
 
 namespace {
 
@@ -305,6 +306,7 @@ void spurs_task_wait_signal(const SpuTaskSetup&) {}
 bool holds_core() { return false; }
 void give_up_core() {}
 void take_core() {}
+uint32_t trace::name(const char*) { return 1; }
 }  // namespace rr7
 
 namespace qilin::rt {

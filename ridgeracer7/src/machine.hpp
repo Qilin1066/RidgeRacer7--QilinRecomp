@@ -119,6 +119,8 @@ void profile_report();
 void spu_report();
 // The lifted function a guest address is in (its start), or 0 (fault.cpp: from the table report_faults is given).
 uint32_t lifted_function_at(uint32_t address);
+// The name of the program's import by its index in the import table (its stub's slot), for RR7_TRACE's file.
+std::string import_name(uint32_t index);
 // Whether report_faults has run: from then on a fault on a page made unreadable with guest_protect goes to renderer_fault.
 bool faults_handled();
 // The host's page size, and guest pages [from, to) (page-aligned) made unreadable, or readable and writable again.

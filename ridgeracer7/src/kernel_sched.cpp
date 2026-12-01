@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "qilin/rt/report.hpp"
+#include "trace.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -138,8 +139,10 @@ void hurry_waiters() {
         if (borrow_time(other) < other->wake_at) other->parker.unpark();
 }
 
-// Waits, queued, until `t` is given a token (or lent one). Under g_mutex.
+// Waits, queued, until `t` is given a token (or lent one). Under g_mutex. RR7_TRACE has the wait and how it ended.
 void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
+    trace::note(trace::Kind::TokenWait);
+    uint16_t lent_one = 0;
     while (!t->granted) {
         // (Asked before waiting at all, so that a thread outranking a holder runs at once, and again after each wait: it
         // wakes when given a token, when it may borrow one, and when hurry_waiters says that time has come sooner.)
@@ -172,8 +175,10 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
                            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count()), holders.empty() ? " none" : holders.c_str(),
                            lent == kLentLogged ? " (no more of these are logged)" : "");
         }
+        lent_one = 1;
         break;
     }
+    trace::note(trace::Kind::TokenGot, 0, 0, lent_one);
     t->granted = false;
     t->wake_at = std::chrono::steady_clock::time_point::max();
     t->holding.store(true, std::memory_order_relaxed);
@@ -208,6 +213,7 @@ void give_way(SchedThread* t, bool equal) {
     // (One waiting fewer, one more: the word doesn't change.)
     SchedThread* const next = *it;
     t->holding.store(false, std::memory_order_relaxed);
+    trace::note(trace::Kind::TokenGive);
     t->seq = equal ? ++g_back_seq : --g_front_seq;
     enqueue(t);
     grant(next);
@@ -237,6 +243,7 @@ SchedThread* new_sched_thread(uint32_t id, int32_t priority) {
 void bind_sched_thread(SchedThread* thread) {
     if (t_self) end_sched_thread();  // (a host thread that becomes another guest thread)
     t_self = thread;
+    trace::note(trace::Kind::Thread, static_cast<uint32_t>(thread->priority.load(std::memory_order_relaxed)));
 }
 
 void end_sched_thread() {
@@ -257,7 +264,10 @@ void take_core() {
     t->holding.store(true, std::memory_order_seq_cst);
     uint64_t s = g_state.load(std::memory_order_relaxed);
     while (free_of(s) > 0 && waiting_of(s) == 0)
-        if (g_state.compare_exchange_weak(s, pack(free_of(s) - 1, 0), std::memory_order_seq_cst, std::memory_order_relaxed)) return;
+        if (g_state.compare_exchange_weak(s, pack(free_of(s) - 1, 0), std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            trace::note(trace::Kind::TokenTake);
+            return;
+        }
     std::unique_lock lock(g_mutex);
     t->holding.store(false, std::memory_order_relaxed);
     s = g_state.load();
@@ -265,6 +275,7 @@ void take_core() {
         if (free_of(s) > 0 && waiting_of(s) == 0) {
             if (g_state.compare_exchange_weak(s, pack(free_of(s) - 1, 0))) {
                 t->holding.store(true, std::memory_order_relaxed);
+                trace::note(trace::Kind::TokenTake);
                 return;
             }
             continue;
@@ -280,6 +291,7 @@ void give_up_core() {
     SchedThread* const t = t_self;
     if (!t || !t->holding.load(std::memory_order_relaxed)) return;
     t->holding.store(false, std::memory_order_relaxed);
+    trace::note(trace::Kind::TokenGive);
     give_back();
 }
 

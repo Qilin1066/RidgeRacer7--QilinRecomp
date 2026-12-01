@@ -23,6 +23,7 @@
 #include "kernel.hpp"
 #include "pause.hpp"
 #include "qilin/rt/report.hpp"
+#include "trace.hpp"
 
 namespace rr7 {
 
@@ -465,7 +466,11 @@ void rsx_poke() {
     if (g_rsx_bell.waited_on() &&
         (load32(g_rsx_address.load(std::memory_order_relaxed)) == g_rsx_value.load(std::memory_order_relaxed)) == g_rsx_equal.load(std::memory_order_relaxed))
         g_rsx_bell.ring();
-    g_hold.catch_up([](uint32_t address) { return load32(address); }, [] { g_rsx_bell.ring(); });
+    const uint64_t since = trace::on() ? trace::now_ns() : 0;
+    if (g_hold.catch_up([](uint32_t address) { return load32(address); }, [] { g_rsx_bell.ring(); }) && since) {
+        const uint64_t t = trace::now_ns();
+        trace::note_at(t, trace::Kind::CatchUp, 0, static_cast<uint32_t>(std::min<uint64_t>(t - since, UINT32_MAX)));
+    }
 }
 
 void rsx_report() {

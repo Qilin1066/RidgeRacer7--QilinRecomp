@@ -36,8 +36,9 @@ struct Assembly {
 // polygon's triangles about its first vertex (*the diagonals are a stated choice*), a strip's keeping their alternate
 // windings. With primitive restart every piece is made into a list. With flat shading every primitive is made into a list
 // whose first vertex is the RSX's provoking one, its winding kept (a quad's diagonal then runs from the provoking vertex).
+// `may_restart` false: the caller knows the order holds no kRestart (gather_draw found none), and it isn't looked for.
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices);
+                                              std::vector<uint32_t>& indices, bool may_restart = true);
 
 // How polygons are rasterised: their faces' polygon mode (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE: OpenGL's POINT 0x1B00,
 // LINE 0x1B01, FILL 0x1B02, and 0, as the system leaves it, taken as FILL) and whether polygon offset applies (the

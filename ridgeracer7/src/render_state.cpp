@@ -66,10 +66,10 @@ Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::p
 }  // namespace
 
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices) {
+                                              std::vector<uint32_t>& indices, bool may_restart) {
     indices.clear();
     if (primitive < 1 || primitive > 10 || primitive == 3) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
-    const bool restart = given_indexed && std::ranges::find(order, kRestart) != order.end();  // (0, 1, 2... has none)
+    const bool restart = given_indexed && may_restart && std::ranges::find(order, kRestart) != order.end();  // (0, 1, 2... has none)
     if (!restart && provoking == Provoking::any) {
         switch (primitive) {
         case 1: return Assembly{Topology::points, given_indexed, false};
@@ -79,6 +79,10 @@ std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<cons
         case 6: return Assembly{Topology::triangle_strip, given_indexed, false};
         default: break;  // fans, quads, quad strips and polygons: made into triangles
         }
+    }
+    if (!restart) {
+        list_of(primitive, order, provoking, indices);
+        return Assembly{list_topology(primitive), true, true};
     }
     for (size_t a = 0; a <= order.size();) {
         size_t b = a;

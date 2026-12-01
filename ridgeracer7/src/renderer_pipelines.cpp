@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -450,7 +451,9 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
     }
     pipelines_.emplace(key, VK_NULL_HANDLE);
     lock.unlock();
+    const auto making = std::chrono::steady_clock::now();
     const VkPipeline p = make(key, false);
+    made_drawing_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - making).count());
     lock.lock();
     pipelines_[key] = p;
     made_.notify_all();

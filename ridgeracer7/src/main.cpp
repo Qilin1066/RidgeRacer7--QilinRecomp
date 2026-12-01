@@ -44,6 +44,7 @@
 #include "qilin/rt/report.hpp"
 #include "sfo.hpp"
 #include "title.hpp"
+#include "trace.hpp"
 
 // A picture as a 32-bit BMP (bottom row first, B, G, R, A).
 void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height) {
@@ -279,6 +280,7 @@ int main(int argc, char** argv) {
             rr7::profile_report();
             rr7::spu_report();
             rr7::rsx_report();
+            rr7::trace::write();
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)

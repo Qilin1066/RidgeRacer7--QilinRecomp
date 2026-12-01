@@ -44,6 +44,7 @@ struct Draw {
     uint32_t primitive = 0, first = 0, count = 0;  // the vertices fetched: [first, first + count)
     bool indexed = false;
     std::vector<uint32_t> indices;  // when indexed: the order the vertices are drawn in, from 0 for `first`; kRestart ends a primitive
+    bool restarts = false;          // ...and some kRestart is among them
     // Vertex attributes: the raw format word (SET_VERTEX_DATA_ARRAY_FORMAT) and the address of the first vertex's.
     std::array<uint32_t, 16> attribute_format{}, attribute_address{};
     const float* vertex_constants = nullptr;  // 468 vec4
@@ -132,6 +133,9 @@ struct Clear {
 void renderer_clear(const Clear& c);
 // `why`: what asked for it, a short phrase (a timed run's report counts flushes by it).
 void renderer_flush(const char* why);
+// Every draw's vertices so far read from guest memory (some are converted off the RSX's thread, renderer.cpp): before the
+// RSX's get moves past a jump, call or return, or it runs out of commands (flushes see to it themselves).
+void renderer_vertices_read();
 // The RSX is about to write these guest bytes itself (an inline transfer): the batch is flushed first only if a surface
 // drawn in it overlaps them (so the bytes land after what was drawn); otherwise textures the batch has read from them
 // are read again at their next use.
@@ -155,6 +159,12 @@ struct RendererCounters {
 RendererCounters renderer_counters();
 // The renderer's time so far, by part, in nanoseconds (a development aid: RR7_FRAME_TIMES, rsx.cpp, reports it a flip at
 // a time). Write-backs when touched are counted by whether the RSX's thread touched (renderer_on_rsx_thread) or another.
+// A draw's steps, timed with RR7_FRAME_TIMES besides the programs, textures, vertices and constants: what comes before the
+// surfaces (the forms, the primitive's assembly, the rasterisation), the surfaces' entries and overlaps, room in the batch
+// (a flush if full), the textures' uploads and copies, their descriptor set, the rendering instance opened, the pipeline
+// found, the commands recorded.
+enum class DrawStep : uint8_t { setup, surfaces, room, uploads, texture_sets, rendering, pipeline, commands, count };
+inline constexpr size_t kDrawSteps = static_cast<size_t>(DrawStep::count);
 struct RendererTimes {
     uint64_t draws = 0, draw_ns = 0, texture_ns = 0;  // renderer_draw, and its textures' part (hashing, decoding, waiting for write-backs)
     uint64_t hash_ns = 0, hash_bytes = 0, decode_ns = 0, decode_bytes = 0, surface_textures = 0;
@@ -164,6 +174,9 @@ struct RendererTimes {
     uint64_t gpu_draw_ns = 0;  // the GPU's own time on the batches finished
     uint64_t program_ns = 0, vertex_ns = 0, constant_ns = 0;  // parts of draw_ns: the programs found, the vertices and indices, the constants
     uint64_t watched_bytes = 0, watch_faults = 0;  // textures' bytes not hashed (their pages read-only), and writes to such pages
+    uint64_t pipeline_ns = 0;  // pipelines made when a draw needed them (part of draw_ns)
+    uint64_t arena_bytes = 0;  // written by the CPU into the arenas (vertices, indices, constants, texels)
+    std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();
 // The calling thread is the RSX's (for renderer_times).

@@ -354,6 +354,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/gamedata.cpp
     ridgeracer7/src/gcm.cpp
     ridgeracer7/src/guest_thread.cpp
+    ridgeracer7/src/host_profile.cpp
     ridgeracer7/src/imports.cpp
     ridgeracer7/src/kernel.cpp
     ridgeracer7/src/kernel_sched.cpp
@@ -398,6 +399,12 @@ if(NOT TARGET qilin_host)
     message(FATAL_ERROR "the game's machine needs the host layer: configure with -DQILIN_HOST=ON")
 endif()
 target_link_libraries(ridgeracer7_machine PUBLIC qilin_game qilin_rt qilin_host PRIVATE qilin_warnings freetype qilin_ffmpeg)
+if(WIN32)
+    target_link_libraries(ridgeracer7_machine PRIVATE dbghelp)  # (RR7_PROFILE's host threads' names: host_profile.cpp)
+endif()
+# RR7_PROFILE names the host's functions by the program's symbols: with RR7_HOST_SYMBOLS (MSVC), the runtime is compiled
+# with them and the game linked with a PDB, as fast as without (references and identical functions still folded).
+option(RR7_HOST_SYMBOLS "MSVC: symbols for the runtime and a PDB for the game (RR7_PROFILE's host threads)" OFF)
 # FreeType's headers are not ours to warn about.
 target_include_directories(ridgeracer7_machine SYSTEM PRIVATE $<TARGET_PROPERTY:freetype,INTERFACE_INCLUDE_DIRECTORIES>)
 # The settings menu (Dear ImGui over the window): built always, so that CI compiles it.
@@ -412,9 +419,13 @@ endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
 add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
-    ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp)
+    ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
+    ridgeracer7/src/host_profile.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
+if(WIN32)
+    target_link_libraries(ridgeracer7_rsx_bench PRIVATE dbghelp)
+endif()
 if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
@@ -492,6 +503,10 @@ if(QILIN_GEN_DIR)
         target_compile_options(ridgeracer7 PRIVATE /MP)  # the lifted files side by side (Ninja runs clang-cl's in parallel itself)
     endif()
     qilin_game_target(ridgeracer7)
+    if(RR7_HOST_SYMBOLS AND MSVC)
+        target_compile_options(ridgeracer7_machine PRIVATE /Zi)
+        target_link_options(ridgeracer7 PRIVATE /DEBUG /OPT:REF /OPT:ICF)
+    endif()
 endif()
 
 # ---- The player kit: everything the game needs but the code lifted and translated from the player's EBOOT.elf ----

@@ -114,6 +114,11 @@ void report_faults(std::span<const qilin::rt::LiftedFunction> functions);
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();
 void profile_report();
+// And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
+// between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
+void profile_host_thread(const char* name);
+void profile_flip(uint64_t flip);
+void host_profile_report();
 // SPURS tasks: how many started, the time spent starting them, and each program's time running (spu.cpp; logged with
 // the profile).
 void spu_report();

@@ -279,6 +279,7 @@ DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Ra
 
 void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic) {
     if (!have || have->topology != want.topology) vkCmdSetPrimitiveTopology(cmd, want.topology);
+    if (!have || have->restart != want.restart) vkCmdSetPrimitiveRestartEnable(cmd, want.restart);
     if (!have || have->cull != want.cull) vkCmdSetCullMode(cmd, want.cull);
     if (!have || have->front != want.front) vkCmdSetFrontFace(cmd, want.front);
     if (!have || have->depth_test != want.depth_test) vkCmdSetDepthTestEnable(cmd, want.depth_test);
@@ -405,11 +406,11 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     VkPipelineColorBlendStateCreateInfo blending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     blending.attachmentCount = 1, blending.pAttachments = &blend;
     if (logic_on) blending.logicOpEnable = VK_TRUE, blending.logicOp = static_cast<VkLogicOp>(k[11]);
-    // Everything extended dynamic state 1 and 2 set per draw (set_dynamic_state), but primitive restart, which is never on (render_state.hpp: assemble makes
-    // lists of a draw that restarts); the depth bounds only where the GPU has the test.
+    // Everything extended dynamic state 1 and 2 set per draw (set_dynamic_state), primitive restart among them (on for a strip
+    // that restarts: render_state.hpp's assemble); the depth bounds only where the GPU has the test.
     std::array<VkDynamicState, 20> dynamic_states{};
     uint32_t dynamic_count = 0;
-    for (const VkDynamicState s : {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_CULL_MODE,
+    for (const VkDynamicState s : {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_CULL_MODE,
                                    VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
                                    VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
                                    VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE})

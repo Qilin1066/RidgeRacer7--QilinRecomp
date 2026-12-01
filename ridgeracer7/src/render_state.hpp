@@ -27,6 +27,7 @@ struct Assembly {
     Topology topology = Topology::triangles;
     bool indexed = false;  // drawn through indices
     bool made = false;     // ...those assemble() made (in its `indices`), not the order it was given
+    bool restart = false;  // ...the order given, kRestart in it, drawn with Vulkan's primitive restart (strips: kRestart is its index)
 };
 
 // The RSX's primitive (OpenGL's numbers plus one: 1 points, 2 lines, 4 a line strip, 5 triangles, 6 a triangle strip, 7 a fan,
@@ -34,7 +35,8 @@ struct Assembly {
 // `given_indexed`: the order is the game's indices, not 0, 1, 2...), as Vulkan draws it. Those Vulkan lacks, or may lack
 // (fans, on portability devices), become lists of triangles: a quad (a, b, c, d) as (a, b, c) and (a, c, d), a fan's or
 // polygon's triangles about its first vertex (*the diagonals are a stated choice*), a strip's keeping their alternate
-// windings. With primitive restart every piece is made into a list. With flat shading every primitive is made into a list
+// windings. With primitive restart a strip is drawn as it is, with Vulkan's (whose restart index for 32-bit indices is
+// kRestart), and every piece of anything else made into a list. With flat shading every primitive is made into a list
 // whose first vertex is the RSX's provoking one, its winding kept (a quad's diagonal then runs from the provoking vertex).
 // `may_restart` false: the caller knows the order holds no kRestart (gather_draw found none), and it isn't looked for.
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,

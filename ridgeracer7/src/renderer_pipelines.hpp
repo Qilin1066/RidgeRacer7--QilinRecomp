@@ -81,6 +81,7 @@ inline constexpr uint32_t kPipelineKeyVersion = 1;
 // The state a draw sets per draw rather than fixes in its pipeline, as Vulkan takes it.
 struct DynamicState {
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkBool32 restart = VK_FALSE;  // primitive restart (render_state.hpp's Assembly::restart)
     VkCullModeFlags cull = VK_CULL_MODE_NONE;
     VkFrontFace front = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkBool32 depth_test = VK_FALSE, depth_write = VK_FALSE;

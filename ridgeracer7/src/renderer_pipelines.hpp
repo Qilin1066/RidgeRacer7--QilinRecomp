@@ -126,8 +126,9 @@ public:
         uint64_t ahead = 0;    // pipelines made by the worker from the keys of an earlier run
         uint64_t drawing = 0;  // made when a draw needed them
         uint64_t waited = 0;   // draws that waited for the worker
+        uint64_t drawing_ns = 0;  // the time making those a draw needed took
     };
-    Counts counts() const { return {made_ahead_.load(), made_drawing_.load(), waited_.load()}; }
+    Counts counts() const { return {made_ahead_.load(), made_drawing_.load(), waited_.load(), made_drawing_ns_.load()}; }
     // When the last pipeline was made for a draw, as a count of saves asked for (renderer.cpp asks at quiet times).
     uint64_t made_since_save() const { return made_since_save_.load(); }
 
@@ -162,7 +163,7 @@ private:
     std::condition_variable work_;
     std::thread thread_;
     std::mutex files_mutex_;  // (one writer of the files at a time)
-    std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0};
+    std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0}, made_drawing_ns_{0};
 
     std::array<bool, 256> native_{};  // the attributes' own formats the GPU reads, by vertex_format's byte
     std::unordered_map<std::array<uint32_t, 12>, VkSampler, WordsHash> samplers_;  // by the fields they're made from

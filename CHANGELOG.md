@@ -6,11 +6,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Added
 
+- `RR7_TRACE=<first>-<last>` and `tools/frame_trace.py`: a record of every thread's time, flip by flip (calls into the system, core tokens, the RSX's waits, SPURS tasks, SPU groups), to find why a race frame is late. `RR7_FRAME_TIMES` adds the slowest second's flips and a draw's steps.
 - `spu_report`: each SPU program's float lanes done again the exact way, and a group's thread's time between its waits for the game (the sound core's cost of a 5.33 ms period).
 - `RR7_RSX_LATE=<us>`: the RSX's thread that late after each hold (a development aid); a timed run's end logs where the RSX is and what it last waited for. `ridgeracer7_sched_test hold`.
 
 ### Changed
 
+- The race's vertices (20 to 60 MB a frame) are converted by worker threads beside the RSX's, finished before anything the game could see; draws with indices and no restart skip the search for one.
 - SPU single precision, relaxed way: a lane whose result has exponent 254 or 255 is made exact (the SPU's extended range and saturation; `0 * 0x7FFFFFFF` is 0, not a NaN), and a compare with a NaN to the host is exact. Lanes past the host's range, in both host ways, are done in double precision four at a time (`wide_lanes`, SSE2 and NEON): 10.7 ns for such an `fma` where the whole numbers took 24. `check_relaxed` adds 500,000 vectors of words of every kind.
 
 ### Fixed

@@ -381,17 +381,20 @@ void test_assembly() {
         CHECK(assemble(7, iota(5), false, Provoking::any, made) && made == (Indices{0, 1, 2, 0, 2, 3, 0, 3, 4}));
         CHECK(assemble(10, iota(5), false, Provoking::any, made) && made == (Indices{0, 1, 2, 0, 2, 3, 0, 3, 4}));
     }
-    // Primitive restart: each piece its own primitive, a strip's triangles keeping their alternate windings.
+    // Primitive restart: a strip drawn as it is with Vulkan's; anything else each piece its own primitive in a list, a strip
+    // made one when flat (its triangles keeping their alternate windings).
     {
         const Indices order{0, 1, 2, 3, kRestart, 4, 5, 6};
         const auto a = assemble(6, order, true, Provoking::any, made);
-        CHECK(a && a->topology == Topology::triangles && a->made && made == (Indices{0, 1, 2, 2, 1, 3, 4, 5, 6}));
+        CHECK(a && a->topology == Topology::triangle_strip && !a->made && a->restart && made.empty());
+        const auto flat = assemble(6, order, true, Provoking::first, made);
+        CHECK(flat && flat->topology == Topology::triangles && flat->made && !flat->restart && made == (Indices{0, 1, 2, 1, 3, 2, 4, 5, 6}));
         // Pieces too short for a triangle make nothing (and never hand the GPU a restart index).
         const auto none = assemble(5, Indices{0, 1, kRestart, 2}, true, Provoking::any, made);
         CHECK(none && none->made && made.empty());
-        // Lines and points with restarts: lists.
+        // A line strip as a triangle strip; points with restarts: a list.
         const auto lines = assemble(4, Indices{0, 1, 2, kRestart, 3, 4}, true, Provoking::any, made);
-        CHECK(lines && lines->topology == Topology::lines && made == (Indices{0, 1, 1, 2, 3, 4}));
+        CHECK(lines && lines->topology == Topology::line_strip && lines->restart && !lines->made);
         const auto points = assemble(1, Indices{0, kRestart, 1}, true, Provoking::any, made);
         CHECK(points && points->topology == Topology::points && made == (Indices{0, 1}));
     }
@@ -503,9 +506,12 @@ void test_provoking() {
         for (const Provoking p : {Provoking::first, Provoking::last}) {
             Indices smooth;
             CHECK(assemble(primitive, iota(14), false, Provoking::any, smooth));
-            if (smooth.empty()) {  // (drawn as they are: made here as Vulkan would take them)
-                CHECK(assemble(primitive, Indices{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, rr7::kRestart}, true, Provoking::any, smooth));
-            }
+            if (smooth.empty())  // (drawn as they are: made here as Vulkan takes them, a strip's triangle v (v - 2, v - 1, v) or, odd, (v - 1, v - 2, v))
+                for (uint32_t v = 2; v < 14; ++v) {
+                    if (primitive == 5 && v % 3 != 2) continue;
+                    if (primitive == 5 || v % 2 == 0) smooth.insert(smooth.end(), {v - 2, v - 1, v});
+                    else smooth.insert(smooth.end(), {v - 1, v - 2, v});
+                }
             CHECK(assemble(primitive, iota(14), false, p, made) && made.size() == smooth.size());
             bool kept = made.size() == smooth.size();
             for (size_t t = 0; kept && t + 3 <= made.size(); t += 3) kept = same_winding(&made[t], &smooth[t]);

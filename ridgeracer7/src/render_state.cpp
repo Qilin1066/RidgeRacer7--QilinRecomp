@@ -80,6 +80,10 @@ std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<cons
         default: break;  // fans, quads, quad strips and polygons: made into triangles
         }
     }
+    // (Strips restart in Vulkan as on the RSX: most of the game's scenery is drawn so, and made into lists it was a tenth of
+    // the RSX's thread's time.)
+    if (restart && provoking == Provoking::any && (primitive == 4 || primitive == 6))
+        return Assembly{primitive == 4 ? Topology::line_strip : Topology::triangle_strip, true, false, true};
     if (!restart) {
         list_of(primitive, order, provoking, indices);
         return Assembly{list_topology(primitive), true, true};

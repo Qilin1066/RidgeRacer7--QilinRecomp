@@ -188,6 +188,7 @@ void start_profile() {
 
 void profile_report() {
     if (!g_profiling) return;
+    host_profile_report();
     const std::lock_guard lock(g_profile_mutex);
     for (const auto& [thread, places] : g_profile) {
         uint64_t total = 0;

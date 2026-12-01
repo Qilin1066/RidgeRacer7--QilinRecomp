@@ -7,12 +7,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Added
 
 - `RR7_TRACE=<first>-<last>` and `tools/frame_trace.py`: a record of every thread's time, flip by flip (calls into the system, core tokens, the RSX's waits, SPURS tasks, SPU groups), to find why a race frame is late. `RR7_FRAME_TIMES` adds the slowest second's flips and a draw's steps.
+- `RR7_PROFILE` also samples the host's own threads (the RSX's, the vertical blank's, the vertex workers'), by their call stacks on Windows x64, and `RR7_PROFILE=<first>-<last>` limits it to those flips. CMake's `RR7_HOST_SYMBOLS` (MSVC) builds with the symbols that name every function in its report.
 
 ### Changed
 
 - The race's vertices (20 to 60 MB a frame) are converted by worker threads beside the RSX's, finished before anything the game could see; draws with indices and no restart skip the search for one.
 - New textures are decoded by the same workers, straight into the GPU's upload memory in one pass (no growing buffer copied level by level, no second copy): the hitch where new scenery comes into view.
 - Textures' images share a few 64 MB blocks of the GPU's memory instead of each asking the driver for its own (a third of a millisecond to make one, as much to let one go; 17 made in the frame new scenery appears).
+- The RSX's thread does 44% less work a race frame (9.3 ms to 5.2 ms on Lakeshore Drive, with 11.5 ms of each frame to spare where it had 7.4): strips that restart are drawn with Vulkan's primitive restart instead of being made into lists of triangles on the CPU; an inline transfer (one a draw or more) no longer goes through every texture kept, only those hashed in the batch, and waits for the vertex workers only when they are reading the bytes it writes; the workers spin a moment before they sleep and are woken only when asleep (waking them cost more than the work they took).
 - Old textures are let go a few at a flush, not hundreds at once: the flush where new scenery took the cache past its size went from 232 ms to 4 ms (Lakeshore Drive, the frame it happened in from 261 ms to 29 ms).
 
 ## [0.14.1] - 2026-11-29

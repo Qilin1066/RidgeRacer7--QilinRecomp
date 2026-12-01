@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "kernel_sched.hpp"
 #include "render_formats.hpp"
 #include "render_pool.hpp"
 #include "render_state.hpp"
@@ -480,6 +481,10 @@ struct Renderer {
     } bound;
     std::unordered_map<std::array<uint32_t, 6>, CachedTexture, WordsHash> textures;  // by address, format, size, pitch, remap and cube
     TexturePool texture_pool;  // their images' memory
+    // The textures hashed (or found watched) in the batch checked_batch: those a write to guest memory may make hash again
+    // (renderer_guest_written), without going through them all.
+    std::vector<CachedTexture*> checked_now;
+    uint64_t checked_batch = UINT64_MAX;
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
@@ -548,37 +553,63 @@ public:
             const unsigned cores = std::thread::hardware_concurrency();
             const char* const asked = std::getenv("RR7_VERTEX_JOBS");  // (a development aid: the workers' number, 0 for none)
             const unsigned n = asked ? static_cast<unsigned>(std::strtoul(asked, nullptr, 10)) : cores <= 2 ? 0 : std::clamp(cores / 4, 1u, 3u);
-            for (unsigned i = 0; i < n; ++i) std::thread([this] { work(); }).detach();
+            for (unsigned i = 0; i < n; ++i) std::thread([this] {
+                profile_host_thread("vertex jobs");
+                work();
+            }).detach();
             workers_ = n;
         });
         return workers_ != 0;
     }
-    void add(const Job& job) {
+    // `reads` bytes from `job.from` on are read by it (finish_if_reads).
+    void add(const Job& job, size_t reads) {
+        bool wake;
         {
             const std::lock_guard lock(mutex_);
             queue_.push_back(job);
+            ++queued_;
+            note_reads(job.from, reads);
+            wake = sleeping_ != 0;
         }
-        ready_.notify_one();
+        // (Only a worker asleep is woken: one still spinning takes it. A wake is a call into the system, which a job a draw
+        // made cost more than the jobs saved.)
+        if (wake) ready_.notify_one();
     }
     void add_texture(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
+        bool wake;
         {
             const std::lock_guard lock(mutex_);
             const TextureLayout& held = layouts_.emplace_back(layout);  // (a deque's elements stay where they are)
             queue_.push_back(Job{0, 0, 0, 0, memory, out, &held});
+            ++queued_;
+            note_reads(memory + layout.address, layout.guest_bytes);
+            wake = sleeping_ != 0;
         }
-        ready_.notify_one();
+        if (wake) ready_.notify_one();
+    }
+    // finish, if a run given (not yet finished) reads any of [from, from + bytes): guest memory about to be written.
+    void finish_if_reads(const uint8_t* from, size_t bytes) {
+        {
+            const std::lock_guard lock(mutex_);
+            if (!reads_to_ || from >= reads_to_ || from + bytes <= reads_from_) return;
+        }
+        finish();
     }
     // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
     void finish() {
         std::unique_lock lock(mutex_);
+        reads_from_ = reads_to_ = nullptr;
         while (!queue_.empty()) {
             const Job job = queue_.back();
             queue_.pop_back();
+            --queued_;
             lock.unlock();
             run(job);
             lock.lock();
         }
+        ++waiting_;
         done_.wait(lock, [this] { return busy_ == 0; });
+        --waiting_;
         layouts_.clear();
     }
     static void run(const Job& j) {
@@ -595,23 +626,44 @@ private:
     void work() {
         std::unique_lock lock(mutex_);
         for (;;) {
-            ready_.wait(lock, [this] { return !queue_.empty(); });
+            if (queue_.empty()) {
+                // A while spinning first (the RSX's thread gives a job a draw or so while it draws: asleep, each would be
+                // a wake), then asleep until woken.
+                lock.unlock();
+                const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(kSpinUs);
+                for (unsigned i = 1; queued_.load(std::memory_order_relaxed) == 0; ++i) {
+                    cpu_relax();
+                    if (i % 64 == 0 && std::chrono::steady_clock::now() >= spin_until) break;
+                }
+                lock.lock();
+                ++sleeping_;
+                ready_.wait(lock, [this] { return !queue_.empty(); });
+                --sleeping_;
+            }
             const Job job = queue_.front();
             queue_.pop_front();
+            --queued_;
             ++busy_;
             lock.unlock();
             run(job);
             lock.lock();
-            if (--busy_ == 0 && queue_.empty()) done_.notify_all();
+            if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
         }
     }
+    void note_reads(const uint8_t* from, size_t bytes) {
+        if (!reads_to_) reads_from_ = from, reads_to_ = from + bytes;
+        else reads_from_ = std::min(reads_from_, from), reads_to_ = std::max(reads_to_, from + bytes);
+    }
+    static constexpr int kSpinUs = 200;
     std::once_flag started_;
     unsigned workers_ = 0;
     std::mutex mutex_;
     std::condition_variable ready_, done_;
     std::deque<Job> queue_;
     std::deque<TextureLayout> layouts_;  // the textures' jobs', until finish
-    unsigned busy_ = 0;
+    unsigned busy_ = 0, sleeping_ = 0, waiting_ = 0;
+    std::atomic<unsigned> queued_{0};  // queue_'s size, read by a spinning worker without the lock
+    const uint8_t *reads_from_ = nullptr, *reads_to_ = nullptr;  // what the runs given since finish read, all within (none: null)
 };
 // (Never destroyed: its threads wait on it as the process ends.)
 VertexJobs& vertex_jobs() {
@@ -1202,6 +1254,14 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     r.rendering_depth = depth;
 }
 
+// A texture's hash taken (or its watch found unbroken) in the batch being recorded. (Those in the list are all used in this
+// batch, so none is let go while it is this batch's: eviction takes only those long unused.)
+void mark_checked(Renderer& r, CachedTexture& t) {
+    if (r.checked_batch != r.flushes) r.checked_now.clear(), r.checked_batch = r.flushes;
+    t.checked = r.flushes;
+    r.checked_now.push_back(&t);
+}
+
 // Waits for a batch in flight: its fence, and its GPU times (renderer_report).
 void finish_batch(Renderer& r, Renderer::Batch& b) {
     if (!b.submitted) return;
@@ -1396,17 +1456,20 @@ void renderer_flush(const char* why) {
 
 
 void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
-    // (The RSX writes guest memory itself here: draws before it read their vertices first, as a console's would.)
-    vertex_jobs().finish();
+    // (The RSX writes guest memory itself here: draws before it read their vertices first, as a console's would. Only
+    // those still being read there are waited for: the game's inline transfers, one a draw or more, rarely are.)
+    vertex_jobs().finish_if_reads(guest_memory() + address, static_cast<size_t>(bytes));
     if (!g_renderer || !g_renderer->recording) return;
     Renderer& r = *g_renderer;
     if (touched_overlap(r, address, bytes, nullptr)) {
         renderer_flush(why);
         return;
     }
-    // Textures already hashed in this batch are hashed again at their next use, if these bytes are theirs.
-    for (auto& [key, cached] : r.textures)
-        if (cached.checked == r.flushes && overlaps(address, bytes, cached.address, cached.bytes)) cached.checked = UINT64_MAX;
+    // Textures already hashed in this batch are hashed again at their next use, if these bytes are theirs. (The game sends
+    // an inline transfer or more a draw: going through every texture kept, a thousand, was an eighth of the RSX's time.)
+    if (r.checked_batch == r.flushes)
+        for (CachedTexture* cached : r.checked_now)
+            if (cached->checked == r.flushes && overlaps(address, bytes, cached->address, cached->bytes)) cached->checked = UINT64_MAX;
 }
 
 void renderer_guest_access(uint32_t address, uint64_t bytes) {
@@ -1692,7 +1755,7 @@ void renderer_draw(const Draw& d) {
             } else if (up.cached->image.image && up.cached->checked != r.flushes && up.cached->watched.load(std::memory_order_acquire)) {
                 // (Its pages read-only, and unwritten since its bytes hashed as its image holds them.)
                 up.decode = false;
-                up.cached->checked = r.flushes;
+                mark_checked(r, *up.cached);
                 g_stats.watched_bytes += bytes;
             } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
                 unwatch_texture(*up.cached);  // (if it was: written since)
@@ -1709,7 +1772,7 @@ void renderer_draw(const Draw& d) {
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (may_watch && up.decode) unwatch_texture(*up.cached);
                 up.cached->hash = hash;
-                up.cached->checked = r.flushes;
+                mark_checked(r, *up.cached);
                 up.cached->address = t.address, up.cached->bytes = bytes;
             } else {
                 up.decode = false;
@@ -1807,7 +1870,7 @@ void renderer_draw(const Draw& d) {
         const uint8_t* from = guest_memory() + d.attribute_address[a] + size_t{d.first} * stride;
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
-        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job);
+        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(VkDeviceSize{in.stride} * d.count));
         else VertexJobs::run(job);
         if (d.logged && d.count)
             qilin::rt::log("(draw)   attribute %u format %08x, given as %02x: first vertex's bytes %02x %02x %02x %02x, as given %02x %02x %02x %02x", a, format_word, f, from[0],
@@ -1961,7 +2024,8 @@ void renderer_draw(const Draw& d) {
     if (const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats)); pipeline != bound.pipeline)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
     lap(DrawStep::pipeline);
-    const DynamicState dynamic = dynamic_state(d, topology, *raster, gpu.depth_bounds);
+    DynamicState dynamic = dynamic_state(d, topology, *raster, gpu.depth_bounds);
+    dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, r.cache.bounds_dynamic());
     bound.dynamic = dynamic, bound.have_dynamic = true;
     const VkViewport viewport{0, 0, static_cast<float>(d.color.width), static_cast<float>(d.color.height), 0.0f, 1.0f};

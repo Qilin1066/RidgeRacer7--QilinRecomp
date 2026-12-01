@@ -379,6 +379,7 @@ void flip(uint32_t id, uint32_t at) {
         }
     }
     ++g_flips;
+    profile_flip(g_flips);
     if (!g_busy_frame && g_frame_draws > 300 && g_frame_main_memory) g_busy_frame = g_flips;
     g_frame_draws = 0, g_frame_main_memory = false;
     renderer_flush("a flip");
@@ -569,6 +570,7 @@ struct Acts {
 };
 
 void serve() {
+    profile_host_thread("RSX");
     const uint32_t control = rsx_setup().control;
     r.get = load32(control + 4);
     // The state the system's start-up leaves, which the game relies on without setting: the depth surface in the RSX's own

@@ -5,8 +5,10 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -16,7 +18,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
+#include <vector>
 
 #include "kernel.hpp"
 #include "render_formats.hpp"
@@ -441,12 +445,100 @@ struct Stats {
     std::atomic<uint64_t> on_demand_rsx{0}, on_demand_rsx_ns{0};  // ...of which by the RSX's thread
     std::atomic<uint64_t> hash_ns{0}, hash_bytes{0}, decode_ns{0};  // textures' guest bytes hashed, and decoded
     std::atomic<uint64_t> program_ns{0}, vertex_ns{0}, constant_ns{0};  // a draw's programs found, vertices and indices, constants (parts_timed)
+    std::array<std::atomic<uint64_t>, kDrawSteps> step_ns{};               // a draw's other steps (parts_timed: RendererTimes::step_ns)
     std::atomic<uint64_t> watched_bytes{0};  // textures' bytes not hashed, their pages read-only and unwritten
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
 };
 Stats g_stats;
+
+// ---- vertices converted off the RSX's thread ----
+// A race frame's draws convert 20 to 60 MB of vertices from guest memory into the arena, 2 to 6 ms of the RSX's thread
+// (which must finish a frame within a vertical blank: the game drops to 30 frames a second for a second whenever it
+// doesn't). An attribute's run of more than kVertexJobBytes is converted by one of a few worker threads instead, into the
+// place in the arena the draw has taken for it, while the RSX's thread goes on. Every run is converted before the batch is
+// submitted (renderer_flush) and before anything the game could take to mean that the RSX has read those vertices: a label
+// or a report, a wait, a flip (each a flush), the RSX running out of commands or reaching a jump, call or return (which
+// moves get, and the command buffer's callback reuses what get has left: renderer_vertices_read). A console's RSX reads a
+// draw's vertices as it draws; the game can't change them before one of those, so the bytes converted are the same.
+// (RR7_VERTEX_JOB_BYTES, a development aid, sets the size: 0 sends every run to the workers, as the bench's test does.)
+uint64_t vertex_job_bytes() {
+    static const uint64_t bytes = [] {
+        const char* const asked = std::getenv("RR7_VERTEX_JOB_BYTES");
+        return asked ? std::strtoull(asked, nullptr, 10) : uint64_t{4096};
+    }();
+    return bytes;
+}
+class VertexJobs {
+public:
+    struct Job {
+        uint8_t f;  // as the GPU is given it (render_formats.hpp)
+        uint32_t format_word, stride, count;
+        const uint8_t* from;
+        uint8_t* out;
+    };
+    // Workers made at the first use, by the host's cores (none with two or fewer: then every run is converted at once).
+    bool on() {
+        std::call_once(started_, [this] {
+            const unsigned cores = std::thread::hardware_concurrency();
+            const char* const asked = std::getenv("RR7_VERTEX_JOBS");  // (a development aid: the workers' number, 0 for none)
+            const unsigned n = asked ? static_cast<unsigned>(std::strtoul(asked, nullptr, 10)) : cores <= 2 ? 0 : std::clamp(cores / 4, 1u, 3u);
+            for (unsigned i = 0; i < n; ++i) std::thread([this] { work(); }).detach();
+            workers_ = n;
+        });
+        return workers_ != 0;
+    }
+    void add(const Job& job) {
+        {
+            const std::lock_guard lock(mutex_);
+            queue_.push_back(job);
+        }
+        ready_.notify_one();
+    }
+    // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
+    void finish() {
+        std::unique_lock lock(mutex_);
+        while (!queue_.empty()) {
+            const Job job = queue_.back();
+            queue_.pop_back();
+            lock.unlock();
+            run(job);
+            lock.lock();
+        }
+        done_.wait(lock, [this] { return busy_ == 0; });
+    }
+    static void run(const Job& j) {
+        if (j.f != kVertexFloats) encode_attributes(j.f, j.from, j.stride, j.count, j.out);
+        else decode_attributes(j.format_word, j.from, j.stride, j.count, reinterpret_cast<float*>(j.out));  // (its type checked when given)
+    }
+
+private:
+    void work() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            ready_.wait(lock, [this] { return !queue_.empty(); });
+            const Job job = queue_.front();
+            queue_.pop_front();
+            ++busy_;
+            lock.unlock();
+            run(job);
+            lock.lock();
+            if (--busy_ == 0 && queue_.empty()) done_.notify_all();
+        }
+    }
+    std::once_flag started_;
+    unsigned workers_ = 0;
+    std::mutex mutex_;
+    std::condition_variable ready_, done_;
+    std::deque<Job> queue_;
+    unsigned busy_ = 0;
+};
+// (Never destroyed: its threads wait on it as the process ends.)
+VertexJobs& vertex_jobs() {
+    static VertexJobs& jobs = *new VertexJobs;
+    return jobs;
+}
 // Whether a draw's parts are timed too (RR7_FRAME_TIMES, rsx.cpp: three more clock reads a draw).
 bool parts_timed() {
     static const bool timed = std::getenv("RR7_FRAME_TIMES") != nullptr;
@@ -1099,8 +1191,11 @@ void begin_batch(Renderer& r) {
 
 // The batch: everything drawn since the last flush is submitted, and its surfaces written back to guest memory (when
 // touched: then nothing waits for it here).
+void renderer_vertices_read() { vertex_jobs().finish(); }
+
 void renderer_flush(const char* why) {
     if (!g_renderer || !g_renderer->recording) return;
+    vertex_jobs().finish();  // (the batch's vertices in the arena before it is submitted)
     const Clock::time_point flush_start = Clock::now();
     {
         const std::lock_guard lock(g_flush_reasons_mutex);
@@ -1218,6 +1313,8 @@ void renderer_flush(const char* why) {
 
 
 void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
+    // (The RSX writes guest memory itself here: draws before it read their vertices first, as a console's would.)
+    vertex_jobs().finish();
     if (!g_renderer || !g_renderer->recording) return;
     Renderer& r = *g_renderer;
     if (touched_overlap(r, address, bytes, nullptr)) {
@@ -1309,6 +1406,9 @@ RendererTimes renderer_times() {
     t.gpu_draw_ns = g_stats.gpu_draw_ns;
     t.program_ns = g_stats.program_ns, t.vertex_ns = g_stats.vertex_ns, t.constant_ns = g_stats.constant_ns;
     t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
+    t.arena_bytes = g_stats.arena_bytes;
+    for (size_t i = 0; i < kDrawSteps; ++i) t.step_ns[i] = g_stats.step_ns[i];
+    if (g_renderer) t.pipeline_ns = g_renderer->cache.counts().drawing_ns;
     return t;
 }
 
@@ -1344,6 +1444,18 @@ void renderer_draw(const Draw& d) {
     const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
     const bool timing = parts_timed();
     if (timing) g_stats.program_ns += since(draw_start);
+    // (The other steps' times, each from the end of the one before: `lap` adds one and starts the next; `restart` starts the
+    // next after a step timed on its own.)
+    Clock::time_point mark = draw_start;
+    const auto lap = [&](DrawStep step) {
+        if (!timing) return;
+        const Clock::time_point now = Clock::now();
+        g_stats.step_ns[static_cast<size_t>(step)] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+        mark = now;
+    };
+    const auto restart = [&] {
+        if (timing) mark = Clock::now();
+    };
     if (d.logged) {
         // Which compiled programs (their addresses in the program, as `qilin shaders` lists them), and the vertex
         // constants the game sets that aren't zero, past the matrices.
@@ -1400,7 +1512,7 @@ void renderer_draw(const Draw& d) {
         if (!vs.variant_spirv[1]) fatal("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
     }
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)
-    const auto assembly = assemble(d.primitive, order, d.indexed, provoking, made);
+    const auto assembly = assemble(d.primitive, order, d.indexed, provoking, made, d.restarts);
     if (!assembly) fatal("%s", assembly.error().c_str());
     const bool indexed = assembly->indexed;
     // What the GPU is given: the lists made here, or the game's own indices as they are.
@@ -1413,6 +1525,7 @@ void renderer_draw(const Draw& d) {
     uint32_t pixel_bytes = 0;
     const VkFormat format = surface_format(d.color.format, pixel_bytes);
 
+    lap(DrawStep::setup);
     // The surface: kept on the GPU for the batch. One that overlaps another drawn in this batch (the same memory seen as
     // another surface) first has the batch written back.
     SurfaceEntry& target = colour_entry(r, d.color);
@@ -1443,6 +1556,7 @@ void renderer_draw(const Draw& d) {
         bool copy;
     };
     static std::vector<Upload> uploads;  // (kept between draws, emptied below: only the RSX's thread draws)
+    lap(DrawStep::surfaces);
     const Clock::time_point texture_start = Clock::now();
     for (int pass = 0; pass < 2; ++pass) {
         uploads.clear();
@@ -1534,6 +1648,7 @@ void renderer_draw(const Draw& d) {
         g_stats.decode_ns += since(decode_start);
     }
     g_stats.texture_ns += since(texture_start);
+    restart();
     bool any_decoded = false;  // (or copied from a surface: either is done outside a rendering instance, but uploads ahead)
     for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.copy;
 
@@ -1580,6 +1695,7 @@ void renderer_draw(const Draw& d) {
     // again doesn't upload it ahead of this one.)
     for (const Upload& up : uploads) up.cached->used = r.flushes;
     VkCommandBuffer cmd = r.cmd;
+    lap(DrawStep::room);
 
     // The vertices: every attribute the program reads, in its own format where the GPU reads that (its components' bytes
     // put in the host's order, no more), else as four floats.
@@ -1605,9 +1721,10 @@ void renderer_draw(const Draw& d) {
             continue;
         }
         const uint8_t* from = guest_memory() + d.attribute_address[a] + size_t{d.first} * stride;
-        if (f != kVertexFloats) encode_attributes(f, from, stride, d.count, out);
-        else if (!decode_attributes(format_word, from, stride, d.count, reinterpret_cast<float*>(out)))
-            fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
+        if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
+        const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
+        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job);
+        else VertexJobs::run(job);
         if (d.logged && d.count)
             qilin::rt::log("(draw)   attribute %u format %08x, given as %02x: first vertex's bytes %02x %02x %02x %02x, as given %02x %02x %02x %02x", a, format_word, f, from[0],
                            from[1], from[2], from[3], out[0], out[1], out[2], out[3]);
@@ -1650,6 +1767,7 @@ void renderer_draw(const Draw& d) {
             }
     }
     if (timing) g_stats.constant_ns += since(constant_start);
+    restart();
     // Set 0's offsets: the batch's set, at the draw's blocks.
     const std::array<uint32_t, 2> constant_offsets{static_cast<uint32_t>(vertex_constants_at), static_cast<uint32_t>(fragment_constants_at)};
 
@@ -1712,6 +1830,7 @@ void renderer_draw(const Draw& d) {
             transition_texture(copy_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
+    lap(DrawStep::uploads);
     // Set 1, the textures: the set bound already if it holds the same images and samplers at the same units (new texels
     // in the same image are ordered by its upload's barriers), else the batch's set that holds them, else a new one.
     Renderer::Bound& bound = r.bound;
@@ -1738,6 +1857,7 @@ void renderer_draw(const Draw& d) {
         set1 = held;
         bound.textures_held = wanted;
     }
+    lap(DrawStep::texture_sets);
     // The surfaces from guest memory, as the batch begins with them, and a rendering instance on them.
     open_rendering(r, &target, depth, false, false);
 
@@ -1745,10 +1865,12 @@ void renderer_draw(const Draw& d) {
     const WindowMapping window = window_mapping(d);
     const VkRect2D scissor{{static_cast<int32_t>(window.x0), static_cast<int32_t>(window.y0)}, {window.x1 - window.x0, window.y1 - window.y0}};
 
+    lap(DrawStep::rendering);
     // What the draw binds and sets, where it differs from what the command buffer has.
     const VkPrimitiveTopology topology = vulkan_topology(assembly->topology);
     if (const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats)); pipeline != bound.pipeline)
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
+    lap(DrawStep::pipeline);
     const DynamicState dynamic = dynamic_state(d, topology, *raster, gpu.depth_bounds);
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, r.cache.bounds_dynamic());
     bound.dynamic = dynamic, bound.have_dynamic = true;
@@ -1800,6 +1922,7 @@ void renderer_draw(const Draw& d) {
         depth->written = true, ++depth->version;
         depth->add_drawn(window.x0, window.y0, window.x1, window.y1);
     }
+    lap(DrawStep::commands);
     ++r.draws;
     ++g_stats.draws;
     g_stats.draw_ns += since(draw_start);

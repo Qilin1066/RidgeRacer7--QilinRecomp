@@ -60,6 +60,7 @@
 #include "qilin/rt/spu.hpp"
 #include "qilin/rt/spu_fp.hpp"
 #include "spu_image.hpp"
+#include "trace.hpp"
 
 namespace rr7 {
 
@@ -98,7 +99,15 @@ struct Program {
     std::vector<uint8_t> segments, sections;              // the program and section headers as parsed
     std::atomic<uint64_t> runs{0}, ns{0};                 // as SPURS tasks, for spu_report
     std::atomic<uint64_t> redone{0};                      // float lanes the host's unit couldn't stand in for (spu_fp.hpp's exact_lanes)
+    std::atomic<uint32_t> trace_name{0};                  // its name's number in RR7_TRACE's table (0: not yet asked)
 };
+
+// The program's name's number in RR7_TRACE's table.
+uint32_t trace_name(Program& p) {
+    uint32_t n = p.trace_name.load(std::memory_order_relaxed);
+    if (!n) p.trace_name.store(n = trace::name(p.image.name.c_str()), std::memory_order_relaxed);
+    return n;
+}
 std::mutex g_programs_mutex;
 std::map<uint32_t, std::shared_ptr<Program>> g_programs;  // by address
 
@@ -246,6 +255,7 @@ void gather_redone(const Thread& t) {
 // The thread is about to wait for the game, or has been woken.
 void waiting(Thread& t) {
     if (t.task) return;
+    trace::note(trace::Kind::SpuWait);
     gather_redone(t);
     const uint64_t ns = since_ns(t.busy_since);
     t.busy_ns.fetch_add(ns, std::memory_order_relaxed);
@@ -253,7 +263,9 @@ void waiting(Thread& t) {
     if (ns > t.worst_busy_ns.load(std::memory_order_relaxed)) t.worst_busy_ns.store(ns, std::memory_order_relaxed);
 }
 void woken(Thread& t) {
-    if (!t.task) t.busy_since = Clock::now();
+    if (t.task) return;
+    t.busy_since = Clock::now();
+    trace::note(trace::Kind::SpuWake);
 }
 
 struct Group {
@@ -565,11 +577,13 @@ void run_thread(std::shared_ptr<Thread> thread) {
         Clock::time_point started;
         ~Timed() {
             if (!t.task) return;
+            if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
             gather_redone(t);
             t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
             t.program->runs.fetch_add(1, std::memory_order_relaxed);
         }
     } timed{t, started};
+    if (t.task && trace::on()) trace::note(trace::Kind::TaskStart, trace_name(*t.program), t.setup.id);
     try {
         const uint32_t entry = t.program->image.entry;
         t.program->lifted->call(t.spu, entry, entry);

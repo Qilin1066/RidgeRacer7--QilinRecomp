@@ -352,6 +352,14 @@ void test_assembly() {
         const auto points = assemble(1, Indices{0, kRestart, 1}, true, Provoking::any, made);
         CHECK(points && points->topology == Topology::points && made == (Indices{0, 1}));
     }
+    // Told there is no restart (gather_draw found none): the same lists, the order not searched.
+    {
+        Indices with;
+        CHECK(assemble(8, iota(8), true, Provoking::any, with) && assemble(8, iota(8), true, Provoking::any, made, false) && made == with);
+        CHECK(assemble(6, iota(5), true, Provoking::last, with) && assemble(6, iota(5), true, Provoking::last, made, false) && made == with);
+        const auto strip = assemble(6, iota(5), true, Provoking::any, made, false);
+        CHECK(strip && strip->topology == Topology::triangle_strip && !strip->made);
+    }
     // Line loops (3) and numbers past polygons aren't taken.
     CHECK(!assemble(3, iota(4), false, Provoking::any, made));
     CHECK(!assemble(11, iota(4), false, Provoking::any, made));

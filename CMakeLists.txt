@@ -384,6 +384,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/sysutil.cpp
     ridgeracer7/src/threads.cpp
     ridgeracer7/src/timers.cpp
+    ridgeracer7/src/trace.cpp
     ridgeracer7/src/tty.cpp
     ridgeracer7/src/usbd.cpp
     ridgeracer7/src/video.cpp
@@ -418,6 +419,9 @@ if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+# The same with every vertex attribute's run converted off the RSX's thread (renderer.cpp: VertexJobs): the same digest.
+add_test(NAME ridgeracer7_rsx_bench_vertex_jobs COMMAND ridgeracer7_rsx_bench --frames 2)
+set_tests_properties(ridgeracer7_rsx_bench_vertex_jobs PROPERTIES ENVIRONMENT "RR7_VERTEX_JOB_BYTES=0;RR7_VERTEX_JOBS=2")
 # The pipelines a run makes recorded in a folder, and made ahead by the next run from there: none made for a draw.
 set(rsx_bench_pipelines "${CMAKE_CURRENT_BINARY_DIR}/rsx_bench_pipelines")
 add_test(NAME ridgeracer7_rsx_bench_pipelines_clean COMMAND ${CMAKE_COMMAND} -E rm -rf "${rsx_bench_pipelines}")

@@ -21,6 +21,7 @@
 #include "machine.hpp"
 #include "qilin/rt/report.hpp"
 #include "syscall_names.hpp"
+#include "trace.hpp"
 
 namespace rr7 {
 
@@ -68,6 +69,7 @@ thread_local EndOnExit t_end_on_exit;
 uint32_t current_thread() { return t_thread; }
 void set_current_thread(uint32_t id) {
     t_thread = id;
+    trace::t_thread = id;
     static_cast<void>(&t_end_on_exit);  // (made, so that it is destroyed with the thread)
     const std::lock_guard lock(g_where_mutex);
     // A host thread that becomes another guest thread (a SPURS task's kept host thread) keeps its record; a new one

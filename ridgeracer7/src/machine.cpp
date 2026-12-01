@@ -17,6 +17,7 @@
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "syscall_names.hpp"
+#include "trace.hpp"
 
 namespace rr7 {
 
@@ -64,12 +65,14 @@ void on_call(Cpu& c, uint32_t target) {
         if (!import.handler)
             fatal("the game called %s (%s, id %08x), which this runtime doesn't provide yet; it would return to %08x", import.name.empty() ? "a function with no name" : import.name.c_str(),
                   import.library.c_str(), import.id, static_cast<uint32_t>(c.lr));
+        trace::note(trace::Kind::Enter, trace::kImport | (target - kImportCode) / 4, static_cast<uint32_t>(c.r[3]));
         thread_enters(import.name.c_str(), 0, static_cast<uint32_t>(c.lr));
-        const bool trace = traced();
+        const bool logged = traced();
         const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
         import.handler(c);
         thread_leaves();
-        if (trace)
+        trace::note(trace::Kind::Leave);
+        if (logged)
             log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, to %08x", current_thread(), import.name.c_str(), static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
                 static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), static_cast<uint32_t>(c.lr));
         if (g_log_errors && (c.r[3] >> 16) == 0x8001u) log("(errors) %s returned %08x to %08x", import.name.c_str(), static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(c.lr));
@@ -90,12 +93,14 @@ void on_call(Cpu& c, uint32_t target) {
 void on_system_call(Cpu& c, uint32_t pc) {
     const uint32_t number = static_cast<uint32_t>(c.r[11]);
     if (const auto handler = find_native_system_call(number)) {
+        trace::note(trace::Kind::Enter, number, static_cast<uint32_t>(c.r[3]));
         thread_enters("a system call", number, pc);
-        const bool trace = traced();
+        const bool logged = traced();
         const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
         handler(c);
         thread_leaves();
-        if (trace) {
+        trace::note(trace::Kind::Leave);
+        if (logged) {
             const qilin::SystemCallName* called = qilin::system_call_name(number);
             log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, at %08x", current_thread(), called ? std::string(called->name).c_str() : "?", static_cast<unsigned long long>(a0),
                 static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), pc);
@@ -142,6 +147,7 @@ extern "C" void __gcov_dump(void);
 #endif
 
 void exit_process(int code) {
+    trace::write();
     audio_report();
     log("the process ended with code %d", code);
     // A build counting for profile-guided optimisation (cmake/toolchain.cmake) writes its counts now: _Exit runs no
@@ -156,6 +162,12 @@ void exit_process(int code) {
 }
 
 const qilin::rt::CpuHooks& guest_hooks() { return kHooks; }
+
+std::string import_name(uint32_t index) {
+    if (!g_machine || index >= g_machine->imports.size()) return "an import";
+    const Import& import = g_machine->imports[index];
+    return import.name.empty() ? "an import of " + import.library : import.name;
+}
 
 // Runs lifted code for the runtime. A C++ exception of the game's that no lifted function on the way took (its
 // landing pad's frame isn't on this stack, cpu.hpp) stops the game here, by name.
@@ -291,6 +303,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     }
     start_watch();
     start_profile();
+    trace::start();
     g_log_errors = std::getenv("RR7_ERRORS") != nullptr;
     if (const char* const who = std::getenv("RR7_CALLS")) {
         g_trace_all = std::string(who) == "all";

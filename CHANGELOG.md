@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- `RR7_TRACE=<first>-<last>` and `tools/frame_trace.py`: a record of every thread's time, flip by flip (calls into the system, core tokens, the RSX's waits, SPURS tasks, SPU groups), to find why a race frame is late. `RR7_FRAME_TIMES` adds the slowest second's flips and a draw's steps.
+
+### Changed
+
+- The race's vertices (20 to 60 MB a frame) are converted by worker threads beside the RSX's, finished before anything the game could see; draws with indices and no restart skip the search for one.
+
 ## [0.14.1] - 2026-11-29
 
 ### Added

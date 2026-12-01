@@ -251,6 +251,7 @@ std::array<float, 4> read_attribute(VkFormat format, const uint8_t* p) {
 // the GPU reads them through the pipeline's formats) and constants.
 void digest_draw(uint32_t vertices) {
     if (!g_digesting) return;
+    rr7::renderer_vertices_read();  // (the vertices converted off the RSX's thread: in the arena by the time the GPU reads it)
     const PipelineRecord& p = *g_bound.pipeline;
     GpuState s = p.state;
     const GpuState& d = g_bound.dynamic;
@@ -554,6 +555,7 @@ void stub_vulkan() {
     vkCmdDrawIndexed = [](VkCommandBuffer, uint32_t indices, uint32_t, uint32_t, int32_t, uint32_t) {
         ++g_vk_draws;
         if (!g_digesting) return;
+        rr7::renderer_vertices_read();
         digest_value(indices);
         const auto* list = reinterpret_cast<const uint32_t*>(g_bound.indices);
         digest(list, size_t{indices} * 4);

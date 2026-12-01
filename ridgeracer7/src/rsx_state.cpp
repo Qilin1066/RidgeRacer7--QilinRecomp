@@ -137,7 +137,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
         } else {
             for (uint32_t i = 0; i < count; ++i)
-                if (out[i] == restart_index) out[i] = kRestart;
+                if (out[i] == restart_index) out[i] = kRestart, d.restarts = true;
                 else lowest = std::min(lowest, out[i]), highest = std::max(highest, out[i]);
             if (lowest > highest) return false;  // (nothing but restarts)
             for (uint32_t i = 0; i < count; ++i)

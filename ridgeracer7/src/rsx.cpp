@@ -15,7 +15,9 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
+#include <deque>
 #include <vector>
 #include <chrono>
 #include <cstdlib>
@@ -29,6 +31,7 @@
 #include "video.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "trace.hpp"
 
 namespace rr7 {
 
@@ -102,6 +105,10 @@ struct FrameTimes {
     uint64_t first_flip = 0;
     uint64_t wait_put_ns = 0, wait_label_ns = 0, wait_jump_ns = 0, wait_shown_ns = 0, flip_ns = 0, draw_ns = 0, clear_ns = 0;
     uint64_t gaps[4] = {};  // vertical blanks between one flip and the next shown: 1, 2, 3, more
+    // The flips in the last second (their times), and the fewest any second ending at a flip held since the last report.
+    std::deque<Clock::time_point> last_second;
+    Clock::time_point first_ever{};
+    size_t slowest_second = SIZE_MAX;
     RendererTimes renderer{};
     void begin(uint64_t flips) {
         start = Clock::now(), first_flip = flips;
@@ -111,20 +118,37 @@ struct FrameTimes {
         take_vblank_times();
     }
     void report(uint64_t flips);
+    void flipped() {
+        const Clock::time_point now = Clock::now();
+        if (last_second.empty()) first_ever = now;
+        last_second.push_back(now);
+        while (now - last_second.front() >= std::chrono::seconds(1)) last_second.pop_front();
+        if (now - first_ever >= std::chrono::seconds(1)) slowest_second = std::min(slowest_second, last_second.size());
+    }
 };
 FrameTimes g_times;
 uint64_t ns_since(std::chrono::steady_clock::time_point t) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count());
 }
-// Runs f, its time added to `ns` when frame times are asked for.
+// Runs f, its time added to `ns` when frame times are asked for, and its start and end in RR7_TRACE's record as `what`
+// (trace.hpp's kRsx..., 0 for none).
 template <class F>
-auto timed(uint64_t& ns, F&& f) {
-    if (!g_times.every) return f();
+auto timed(uint64_t& ns, uint32_t what, F&& f) {
+    if (!g_times.every && !trace::on()) return f();
     struct Add {
         uint64_t& ns;
+        uint32_t what;
         std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
-        ~Add() { ns += ns_since(t); }
-    } add{ns};
+        Add(uint64_t& n, uint32_t w) : ns(n), what(w) {
+            if (what) trace::note(trace::Kind::RsxWait, what);
+        }
+        Add(const Add&) = delete;
+        Add& operator=(const Add&) = delete;
+        ~Add() {
+            ns += ns_since(t);
+            if (what) trace::note(trace::Kind::RsxDone, what);
+        }
+    } add{ns, what};
     return f();
 }
 
@@ -138,9 +162,11 @@ void FrameTimes::report(uint64_t flips) {
     const RendererTimes& was = renderer;
     const uint64_t waits = wait_put_ns + wait_label_ns + wait_jump_ns + wait_shown_ns;
     using ull = unsigned long long;
-    qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each); vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu", static_cast<ull>(first_flip),
-                   static_cast<ull>(flips), count * 1000.0 / wall, wall / count, static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]), static_cast<ull>(gaps[2]),
-                   static_cast<ull>(gaps[3]));
+    qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each), %llu in the slowest second; vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu",
+                   static_cast<ull>(first_flip), static_cast<ull>(flips), count * 1000.0 / wall, wall / count,
+                   static_cast<ull>(slowest_second == SIZE_MAX ? 0 : slowest_second), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
+                   static_cast<ull>(gaps[2]), static_cast<ull>(gaps[3]));
+    slowest_second = SIZE_MAX;
     qilin::rt::log("frames:   the RSX's thread a flip: busy %.2f ms, waiting %.2f ms (for commands %.2f, a label %.2f, a jump %.2f, the last flip shown %.2f); the flip itself %.2f ms, "
                    "draws gathered %.2f ms, clears %.2f ms",
                    wall / count - per(waits), per(waits), per(wait_put_ns), per(wait_label_ns), per(wait_jump_ns), per(wait_shown_ns), per(flip_ns),
@@ -162,6 +188,36 @@ void FrameTimes::report(uint64_t flips) {
                    static_cast<ull>(vb.late_over_1ms), static_cast<ull>(vb.blanks), static_cast<ull>(vb.rsx_waits),
                    vb.rsx_waits ? static_cast<double>(vb.rsx_wait_ns) / 1e6 / static_cast<double>(vb.rsx_waits) : 0.0, static_cast<ull>(vb.rsx_timeouts));
     begin(flips);
+}
+
+// RR7_TRACE: the renderer's parts of the frame just handed on.
+void trace_parts() {
+    static RendererTimes was = renderer_times();
+    static uint64_t gathered = 0;
+    const RendererTimes now = renderer_times();
+    const auto part = [](uint32_t key, uint64_t amount) { trace::note(trace::Kind::Part, key, static_cast<uint32_t>(std::min<uint64_t>(amount, UINT32_MAX))); };
+    part(trace::kPartDraws, now.draws - was.draws);
+    part(trace::kPartDrawNs, now.draw_ns - was.draw_ns);
+    part(trace::kPartVertexNs, now.vertex_ns - was.vertex_ns);
+    part(trace::kPartTextureNs, now.texture_ns - was.texture_ns);
+    part(trace::kPartProgramNs, now.program_ns - was.program_ns);
+    part(trace::kPartConstantNs, now.constant_ns - was.constant_ns);
+    part(trace::kPartFlushNs, now.flush_ns - was.flush_ns);
+    part(trace::kPartPipelineNs, now.pipeline_ns - was.pipeline_ns);
+    part(trace::kPartArena, (now.arena_bytes - was.arena_bytes) >> 10);
+    part(trace::kPartGpuNs, now.gpu_draw_ns - was.gpu_draw_ns);
+    part(trace::kPartDecodeNs, now.decode_ns - was.decode_ns);
+    for (size_t i = 0; i < kDrawSteps; ++i) part(trace::kPartStepNs + static_cast<uint32_t>(i), now.step_ns[i] - was.step_ns[i]);
+    static uint64_t cpu_was = trace::thread_cpu_ns();
+    const uint64_t cpu = trace::thread_cpu_ns();
+    part(trace::kPartCpuNs, cpu - cpu_was);
+    cpu_was = cpu;
+    // (draws gathered: the RSX's own part of its draws, the renderer's taken out)
+    // (g_times.draw_ns starts again from 0 at each RR7_FRAME_TIMES report)
+    const uint64_t all = g_times.draw_ns >= gathered ? g_times.draw_ns - gathered : g_times.draw_ns, renderer = now.draw_ns - was.draw_ns;
+    part(trace::kPartGatherNs, all > renderer ? all - renderer : 0);
+    gathered = g_times.draw_ns;
+    was = now;
 }
 
 // One draw of vertices [first, first + count), with the state the methods have left.
@@ -436,7 +492,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
         renderer_flush("a semaphore wait");
-        timed(g_times.wait_label_ns, [&] { return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
+        timed(g_times.wait_label_ns, trace::kRsxLabel, [&] { return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
         late_after_hold();
         return;
     case 0x1d70:  // BACK_END_WRITE_SEMAPHORE_RELEASE: write the label at SET_SEMAPHORE_OFFSET once everything drawn so far is in the surface.
@@ -451,10 +507,10 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         store32(label_address(state(0x1d6c), at), argument);
         return;
     case kMethodWaitFlip:  // (the runtime's own) wait until the last flip has been shown
-        if (g_flip_shown_at) timed(g_times.wait_shown_ns, [] { wait_for_vertical_blank(g_flip_shown_at); });
+        if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
         return;
     case 0x1d94:  // CLEAR_SURFACE
-        timed(g_times.clear_ns, [&] { clear(argument, at); });
+        timed(g_times.clear_ns, trace::kRsxClear, [&] { clear(argument, at); });
         return;
     case kMethodFlip:  // (the runtime's own) show a display buffer
         // In flip modes 2 and 3 a flip is shown at the next vertical blank. One may be waiting to be shown: the RSX goes
@@ -462,12 +518,15 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         // ahead of the display. (Flips shown at once let the RSX's thread run ahead of the game: it reached the jump the
         // game ends each frame's commands with before the game had written where it leads, and ran on through zeroes.)
         if (flip_mode() != 1) {
-            if (g_flip_shown_at) timed(g_times.wait_shown_ns, [] { wait_for_vertical_blank(g_flip_shown_at); });
+            if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
             const uint64_t shown_at = next_vertical_blank();
             if (g_times.every && g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
             g_flip_shown_at = shown_at;
         }
-        timed(g_times.flip_ns, [&] { flip(argument, at); });
+        timed(g_times.flip_ns, trace::kRsxFlip, [&] { flip(argument, at); });
+        trace::at_flip(g_flips);
+        if (trace::on()) trace_parts();
+        if (g_times.every) g_times.flipped();
         if (g_times.every && g_flips - g_times.first_flip >= g_times.every) g_times.report(g_flips);
         return;
     case 0x1710:  // INVALIDATE_VERTEX_CACHE_FILE
@@ -495,7 +554,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
 struct Acts {
     bool trace = false;  // RR7_RSX_TRACE
     void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
-        timed(g_times.draw_ns, [&] { rr7::draw(first, count, indexed, at); });
+        timed(g_times.draw_ns, 0, [&] { rr7::draw(first, count, indexed, at); });
     }
     void inline_word(uint32_t index, uint32_t word, uint32_t at) { rr7::inline_word(index, word, at); }
     void method(uint32_t method, uint32_t argument, uint32_t at) { act(method, argument, at); }
@@ -518,6 +577,7 @@ void serve() {
     r.s.state[0x1454 / 4] = 1;
     g_survey = std::getenv("RR7_RSX_SURVEY") != nullptr;
     renderer_on_rsx_thread();
+    trace::t_thread = trace::kRsxThread;
     if (const char* every = std::getenv("RR7_FRAME_TIMES")) {
         g_times.every = std::strtoull(every, nullptr, 10);
         if (!g_times.every) g_times.every = 300;
@@ -551,8 +611,9 @@ void serve() {
             if (g_survey && std::chrono::steady_clock::now() > g_survey_ends) end_survey();
             // Nothing to do. (The console's RSX is told when put moves; here the game's own code moves it in memory, so it is
             // waited for as rsx_wait_word does it, gcm.hpp: woken when it moves, or soon after; until the idle flush is due.)
+            if (idle == 0) renderer_vertices_read();
             if (idle++ == 0) rsx_get_moved();  // (the command buffer's callback may wait for the RSX to have stopped)
-            timed(g_times.wait_put_ns, [&] {
+            timed(g_times.wait_put_ns, trace::kRsxPut, [&] {
                 return rsx_wait_word(control, put, false, idle_since,
                                      !idle_flushed ? idle_since + std::chrono::milliseconds(2) : g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
             });
@@ -570,7 +631,7 @@ void serve() {
         if (header == 0 && after_transfer) {
             const auto from = std::chrono::steady_clock::now();
             uint32_t now = 0;
-            now = timed(g_times.wait_jump_ns, [&] { return rsx_wait_word(address, 0, false, from, from + std::chrono::milliseconds(250)); });
+            now = timed(g_times.wait_jump_ns, trace::kRsxJump, [&] { return rsx_wait_word(address, 0, false, from, from + std::chrono::milliseconds(250)); });
             static int logged = 0;
             if (logged < 20) {
                 ++logged;
@@ -587,7 +648,7 @@ void serve() {
             if (next == r.get) {  // to itself: the game's way of holding the RSX here until it writes over it
                 renderer_flush("a jump to itself");
                 if (g_survey && std::chrono::steady_clock::now() > g_survey_ends) end_survey();
-                timed(g_times.wait_jump_ns, [&] {
+                timed(g_times.wait_jump_ns, trace::kRsxJump, [&] {
                     return rsx_hold_word(address, header, false, std::chrono::steady_clock::now(), g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
                 });
                 late_after_hold();
@@ -623,6 +684,7 @@ void serve() {
         }
         after_transfer = transferred;
         r.get = next;
+        if (transferred) renderer_vertices_read();  // (before get leaves a piece of the buffer: the game may reuse it)
         store32(control + 4, next);
         if (transferred) rsx_get_moved();  // (the command buffer's callback may wait for get to leave a piece)
     }

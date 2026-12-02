@@ -677,6 +677,10 @@ void Menu::display_page() {
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
         if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
         ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
+        static const char* const kAspects[] = {"16:9 (the game's)", "21:9", "32:9"};
+        int aspect = s_.aspect_ratio == "21:9" ? 1 : s_.aspect_ratio == "32:9" ? 2 : 0;
+        if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 3)) s_.aspect_ratio = aspect == 1 ? "21:9" : aspect == 2 ? "32:9" : "16:9";
+        ImGui::TextDisabled("From the next start. Wider: the race seen wider, menus and the dashboard kept in the middle.");
     }
 
     ImGui::SeparatorText("Sound");

@@ -53,6 +53,10 @@ struct SurfaceEntry {
     // At a render resolution above the game's (Renderer::scale): an image of the game's size, through which guest memory
     // is loaded (blitted up into `image`) and written back (blitted down from it).
     host::Image native;
+    // Its image's pixels across to the game's (Renderer::scale; more when made wide: renderer_set_widescreen).
+    float xk = 1.0f;
+    bool wide = false;
+    uint32_t hx(uint32_t x) const { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); }
     VkImageView attachment_view = VK_NULL_HANDLE;  // a depth surface's view of both its aspects, to attach for depth and stencil
     host::Buffer staging;  // colour: RGBA rows; depth: the depth aspect's words, then the stencil aspect's bytes
     bool depth = false;
@@ -672,6 +676,8 @@ struct Renderer {
     uint32_t area_width = 0, area_height = 0;  // and its area
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
+    float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
+    float area_xk = 1.0f;  // the rendering instance's image pixels across to the game's
     uint64_t draws = 0, flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
@@ -1111,6 +1117,12 @@ void renderer_reload_texture_packs() {
     if (g_renderer) g_renderer->packs.reload();
 }
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
+std::atomic<float> g_widescreen{1.0f};
+std::atomic<uint32_t> g_display_width{0}, g_display_height{0};
+void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
+void renderer_set_display_size(uint32_t width, uint32_t height) {
+    g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
+}
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
@@ -1203,6 +1215,10 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         if (why) qilin::rt::log("the renderer draws at the game's own resolution, not %ux: %s", asked, why);
         else qilin::rt::log("the renderer draws at %ux the game's resolution", asked);
     }
+    if (const float wide = g_widescreen.load(std::memory_order_relaxed); wide > 1.0f) {
+        r->wide = 1920.0f * static_cast<float>(r->scale) * wide <= static_cast<float>(gpu.properties.limits.maxImageDimension2D) ? wide : 1.0f;
+        qilin::rt::log("the renderer draws %.3f times as wide as the game", static_cast<double>(r->wide));
+    }
     VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     query.queryType = VK_QUERY_TYPE_TIMESTAMP, query.queryCount = 3;
     for (Renderer::Batch& b : r->batches) host::check(vkCreateQueryPool(gpu.device, &query, nullptr, &b.timestamps), "vkCreateQueryPool");
@@ -1285,7 +1301,7 @@ VkImageAspectFlags aspects(const SurfaceEntry& s) {
 void blit_surface(VkCommandBuffer cmd, const SurfaceEntry& s, VkImage from, VkImage to, bool up) {
     const uint32_t k = g_renderer->scale;
     const auto corner = [](uint32_t w, uint32_t h) { return VkOffset3D{static_cast<int32_t>(w), static_cast<int32_t>(h), 1}; };
-    const VkOffset3D small = corner(s.desc.width, s.desc.height), large = corner(s.desc.width * k, s.desc.height * k);
+    const VkOffset3D small = corner(s.desc.width, s.desc.height), large = corner(s.hx(s.desc.width), s.desc.height * k);
     VkImageBlit regions[2]{};
     uint32_t n = 0;
     for (const VkImageAspectFlags aspect : s.depth ? std::initializer_list<VkImageAspectFlags>{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}
@@ -1526,6 +1542,14 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
     e.drawn_x0 = e.drawn_y0 = UINT32_MAX, e.drawn_x1 = e.drawn_y1 = 0;
 }
 
+// A surface's image's pixels across to the game's: the render scale, and wider still where it is the display buffers'
+// size and the picture is wide (renderer_set_widescreen).
+void set_xk(const Renderer& r, SurfaceEntry& e) {
+    e.wide = r.wide > 1.0f && e.desc.width == g_display_width.load(std::memory_order_relaxed) &&
+             e.desc.height == g_display_height.load(std::memory_order_relaxed);
+    e.xk = static_cast<float>(r.scale) * (e.wide ? r.wide : 1.0f);
+}
+
 // The surface entry kept for a colour surface (its memory, whatever part of it is drawn now), its image made the first
 // time, or again larger.
 SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
@@ -1539,9 +1563,10 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
         // (A development aid: surfaces in main memory, where the game's commands also are, as each is first drawn.)
         if (c.address < 0xC0000000u)
             qilin::rt::log("(surface) colour at %08x %ux%u pitch %u format %u, in main memory", c.address, width, height, c.pitch, c.format);
-        e.image = host::Image::create(*r.gpu, width * r.scale, height * r.scale, format,
+        set_xk(r, e);
+        e.image = host::Image::create(*r.gpu, e.hx(width), height * r.scale, format,
                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        if (r.scale > 1) e.native = host::Image::create(*r.gpu, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (r.scale > 1 || e.wide) e.native = host::Image::create(*r.gpu, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         e.staging = readback_buffer(*r.gpu, VkDeviceSize{width} * height * 4, e.coherent);
     }
     return e;
@@ -1556,9 +1581,10 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
         const uint32_t width = std::max(e.desc.width, z.width), height = std::max(e.desc.height, z.height);
         e.desc = z, e.desc.width = width, e.desc.height = height, e.depth = true;
         if (z.address < 0xC0000000u) qilin::rt::log("(surface) depth at %08x %ux%u pitch %u, in main memory", z.address, width, height, z.pitch);
-        e.image = host::Image::create(gpu, width * r.scale, height * r.scale, r.depth_format,
+        set_xk(r, e);
+        e.image = host::Image::create(gpu, e.hx(width), height * r.scale, r.depth_format,
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        if (r.scale > 1) e.native = host::Image::create(gpu, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        if (r.scale > 1 || e.wide) e.native = host::Image::create(gpu, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         e.staging = readback_buffer(gpu, VkDeviceSize{width} * height * 5, e.coherent);
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = e.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = r.depth_format;
@@ -1616,7 +1642,11 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     uint32_t area_width = UINT32_MAX, area_height = UINT32_MAX;
     for (const SurfaceEntry* e : {target, depth})
         if (e) area_width = std::min(area_width, e->desc.width), area_height = std::min(area_height, e->desc.height);
-    rendering.renderArea = {{0, 0}, {area_width * r.scale, area_height * r.scale}};
+    uint32_t host_width = UINT32_MAX;
+    for (const SurfaceEntry* e : {target, depth})
+        if (e) host_width = std::min(host_width, e->hx(area_width));
+    r.area_xk = (target ? target : depth)->xk;
+    rendering.renderArea = {{0, 0}, {host_width, area_height * r.scale}};
     rendering.layerCount = 1;
     r.area_width = area_width, r.area_height = area_height;
     if (target) {
@@ -2550,12 +2580,13 @@ void renderer_draw(const Draw& d) {
                 for (uint32_t k = 0; k < up.faces; ++k) {
                     SurfaceEntry& from = *up.surfaces[k];
                     if (from.touched) host::transition(cmd, from.image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    if (r.scale > 1) {
-                        // (At a larger render resolution: the texture is the game's size, the surface's picture filtered down.)
+                    if (r.scale > 1 || from.wide) {
+                        // (At a larger render resolution, or wide: the texture is the game's size, the surface's picture
+                        // filtered down.)
                         VkImageBlit blit{};
                         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, k, 1};
-                        blit.srcOffsets[1] = {static_cast<int32_t>(up.texels.width * r.scale), static_cast<int32_t>(up.texels.height * r.scale), 1};
+                        blit.srcOffsets[1] = {static_cast<int32_t>(from.hx(up.texels.width)), static_cast<int32_t>(up.texels.height * r.scale), 1};
                         blit.dstOffsets[1] = {static_cast<int32_t>(up.texels.width), static_cast<int32_t>(up.texels.height), 1};
                         vkCmdBlitImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
                                        VK_FILTER_LINEAR);
@@ -2648,7 +2679,28 @@ void renderer_draw(const Draw& d) {
     // The viewport (as the translated programs take it) and the scissor, in the surface's pixels (render_state.hpp).
     const WindowMapping window = window_mapping(d);
     const uint32_t k = r.scale;  // (the render resolution: the surface's pixels are k by k of the image's)
-    const VkRect2D scissor{{static_cast<int32_t>(window.x0 * k), static_cast<int32_t>(window.y0 * k)}, {(window.x1 - window.x0) * k, (window.y1 - window.y0) * k}};
+    const float xk = r.area_xk;   // (and across, xk: k, or more when the surface is made wide)
+    const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); };
+    VkRect2D scissor{{static_cast<int32_t>(across(window.x0)), static_cast<int32_t>(window.y0 * k)},
+                     {across(window.x1) - across(window.x0), (window.y1 - window.y0) * k}};
+    // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
+    // stretched. rsx_spirv.hpp.)
+    std::array<float, 8> vertex_push = window.push;
+    if (target.wide) {
+        vertex_push[6] = 1.0f - 1.0f / r.wide;
+        bool from_memory = false;
+        for (const Upload& up : uploads) from_memory |= !up.faces;
+        // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
+        const bool flat = vs.constants_end - vs.constants_first < 4;
+        vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
+        if (flat && from_memory) {
+            // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
+            const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
+            const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
+            const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
+            scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+        }
+    }
 
     lap(DrawStep::rendering);
     // What the draw binds and sets, where it differs from what the command buffer has.
@@ -2660,7 +2712,7 @@ void renderer_draw(const Draw& d) {
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, r.cache.bounds_dynamic());
     bound.dynamic = dynamic, bound.have_dynamic = true;
-    const VkViewport viewport{0, 0, static_cast<float>(d.color.width * k), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
+    const VkViewport viewport{0, 0, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
     if (!bound.have_viewport || bound.viewport.width != viewport.width || bound.viewport.height != viewport.height) {
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         bound.viewport = viewport;
@@ -2671,10 +2723,10 @@ void renderer_draw(const Draw& d) {
         bound.scissor = scissor;
     }
     bound.have_viewport = true;
-    if (!bound.have_push || bound.vertex_push != window.push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof window.push, window.push.data());
+    if (!bound.have_push || bound.vertex_push != vertex_push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vertex_push, vertex_push.data());
     if (!bound.have_push || bound.fragment_push != d.alpha_test)
         vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof d.alpha_test, d.alpha_test.data());
-    bound.have_push = true, bound.vertex_push = window.push, bound.fragment_push = d.alpha_test;
+    bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
     if (constant_offsets != bound.constant_offsets) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.constants_set, 2, constant_offsets.data());
         bound.constant_offsets = constant_offsets;
@@ -2761,7 +2813,9 @@ void renderer_clear(const Clear& c) {
     // (Within the rendering's area: there are no pixels past it.)
     const uint32_t x1 = std::min(c.x1, r.area_width), y1 = std::min(c.y1, r.area_height);
     const uint32_t k = r.scale;
-    const VkClearRect rect{{{static_cast<int32_t>(c.x0 * k), static_cast<int32_t>(c.y0 * k)}, {x1 > c.x0 ? (x1 - c.x0) * k : 0u, y1 > c.y0 ? (y1 - c.y0) * k : 0u}}, 0, 1};
+    const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * r.area_xk)); };
+    const VkClearRect rect{{{static_cast<int32_t>(across(c.x0)), static_cast<int32_t>(c.y0 * k)},
+                            {x1 > c.x0 ? across(x1) - across(c.x0) : 0u, y1 > c.y0 ? (y1 - c.y0) * k : 0u}}, 0, 1};
     if (n && rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(r.cmd, n, clears, 1, &rect);
     if (target) target->written = true, ++target->version, target->add_drawn(c.x0, c.y0, c.x1, c.y1);
     if (depth) depth->written = true, ++depth->version, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);
@@ -2796,8 +2850,8 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     const auto found = r.surfaces.find({address, 8u, pitch, 0u});
     if (found == r.surfaces.end() || !found->second.image.image || width > found->second.desc.width || height > found->second.desc.height) return false;
     const SurfaceEntry& surface = found->second;
-    // (Shown as drawn: at a larger render resolution, the picture that many times larger.)
-    width *= r.scale, height *= r.scale;
+    // (Shown as drawn: at a larger render resolution, the picture that many times larger; wider when made wide.)
+    width = surface.hx(width), height *= r.scale;
     int index = -1;
     {
         const std::lock_guard lock(g_pending_mutex);

@@ -24,6 +24,7 @@
 #include "kernel.hpp"
 #include "machine.hpp"
 #include "pause.hpp"
+#include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
 
@@ -229,6 +230,7 @@ void cellGcmSetDisplayBuffer(Cpu& c) {
     }
     const std::lock_guard lock(g.mutex);
     g.displays[id] = {static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]), true};
+    renderer_set_display_size(static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]));
     c.r[3] = kOk;
 }
 

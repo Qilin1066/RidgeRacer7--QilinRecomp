@@ -121,6 +121,12 @@ void renderer_set_anisotropy(uint32_t at_least);
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
+// Widescreen: pictures `wide` times as wide as the game's (1: none; from the next renderer_start), its display buffers'
+// size (cellGcmSetDisplayBuffer: the surfaces that size are made wider). The game's 3D is widened by its own projection
+// (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
+// over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
+void renderer_set_widescreen(float wide);
+void renderer_set_display_size(uint32_t width, uint32_t height);
 // Texture packs (texture_packs.hpp): replacements read from `load`, every texture decoded saved to `dump` (either empty:
 // none); or the load folder read again. Any thread, after renderer_start; taken up at the next batch.
 void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);

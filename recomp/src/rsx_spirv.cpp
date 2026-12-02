@@ -254,7 +254,27 @@ public:
                 const uint32_t s = m.op(OpCompositeExtract, f32, {scale_vec, si}), o = m.op(OpCompositeExtract, f32, {offset_vec, oi});
                 return m.op(OpFAdd, f32, {m.op(OpFMul, f32, {v, s}), m.op(OpFMul, f32, {pw, o})});
             };
-            const uint32_t clip = m.op(OpCompositeConstruct, vec4, {part(p, 0, xy, 0, xy, 2), part(p, 1, xy, 1, xy, 3), part(p, 2, z, 0, z, 1), pw});
+            // A wider picture than the game's (the renderer's widescreen): the game's 3D is drawn wider by its own
+            // projection, its 2D narrowed back by clip_z.z (1 less the factor: 0 leaves it) into the middle. 2D: w 1
+            // (within 0.001), or every vertex where clip_z.w is 2 or more (the renderer's word for the draw); but a corner of
+            // the picture stays one where clip_z.w is 1 or 3 (a quad over the whole picture, stretched to the edges).
+            uint32_t cx = part(p, 0, xy, 0, xy, 2);
+            const uint32_t cy = part(p, 1, xy, 1, xy, 3);
+            {
+                const uint32_t less = m.op(OpCompositeExtract, f32, {z, 2}), corners = m.op(OpCompositeExtract, f32, {z, 3});
+                const uint32_t edge = m.constant_float(0.999f);
+                const uint32_t at_corner = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cx}), edge}),
+                                                                  m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cy}), edge})});
+                const uint32_t flat = m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(1.5f)});
+                const uint32_t stretch = m.op(OpLogicalOr, b, {m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(0.5f)}),
+                                                                                    m.op(OpFOrdLessThan, b, {corners, m.constant_float(1.5f)})}),
+                                                               m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(2.5f)})});
+                const uint32_t three_d = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {m.ext(f32, GlslFAbs, {m.op(OpFSub, f32, {pw, one})}), m.constant_float(1e-3f)}),
+                                                                m.op(OpLogicalNot, b, {flat})});
+                const uint32_t kept = m.op(OpLogicalOr, b, {three_d, m.op(OpLogicalAnd, b, {at_corner, stretch})});
+                cx = m.op(OpSelect, f32, {kept, cx, m.op(OpFSub, f32, {cx, m.op(OpFMul, f32, {cx, less})})});
+            }
+            const uint32_t clip = m.op(OpCompositeConstruct, vec4, {cx, cy, part(p, 2, z, 0, z, 1), pw});
             m.emit(OpStore, {position_, clip});
         }
         if (point_size_) m.emit(OpStore, {point_size_, x(m.op(OpLoad, vec4, {outputs_local_[kPointSize]}))});

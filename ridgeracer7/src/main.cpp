@@ -200,6 +200,8 @@ int main(int argc, char** argv) {
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
     rr7::renderer_set_render_scale(settings.render_resolution);
+    rr7::renderer_set_widescreen(rr7::widescreen_factor(settings));
+    rr7::set_aspect_patch(rr7::widescreen_factor(settings));
     {
         std::error_code ec;  // (where texture packs go, made for the player to find)
         std::filesystem::create_directories(data_folder / "textures" / "load", ec);

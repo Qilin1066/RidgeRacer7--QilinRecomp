@@ -7,7 +7,9 @@
 //   - inputs: attribute n at location n (a vec4), for each the program reads;
 //   - constants: set 0, binding 0, a uniform block of 468 vec4 (c[0] to c[467]);
 //   - push constants, offset 0: vec4 `clip_xy` and vec4 `clip_z`, the RSX's viewport turned into Vulkan's: the
-//     position written is (x * clip_xy.x + w * clip_xy.z, y * clip_xy.y + w * clip_xy.w, z * clip_z.x + w * clip_z.y, w);
+//     position written is (x * clip_xy.x + w * clip_xy.z, y * clip_xy.y + w * clip_xy.w, z * clip_z.x + w * clip_z.y, w),
+//     its x then narrowed for a picture wider than the game's: x - x * clip_z.z where w is 1 (within 0.001) or everywhere when clip_z.w
+//     is 2 or more (a 2D draw), except at a corner of the picture when clip_z.w is 1 or 3 (0 and 0: as it was);
 //   - outputs: o[POS] as the position, o[PSZ] as the point size, every other output register n written at location n.
 //     A component of an output the program doesn't write is (0, 0, 0, 1)'s: *a stated choice*.
 // Fragment programs

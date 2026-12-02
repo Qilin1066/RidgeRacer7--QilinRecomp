@@ -50,6 +50,7 @@ struct Machine {
 Machine* g_machine = nullptr;
 // A development aid: with RR7_ERRORS in the environment, every error code the system hands the game is logged (a game may ignore one).
 bool g_log_errors = false;
+float g_aspect_patch = 1.0f;
 // Another: with RR7_CALLS=<a thread's id in hex, or "all">, every call that thread makes to the system is logged with its first arguments and its result.
 uint32_t g_trace_thread = 0;
 bool g_trace_all = false;
@@ -146,6 +147,8 @@ extern "C" int __llvm_profile_write_file(void);
 extern "C" void __gcov_dump(void);
 #endif
 
+void set_aspect_patch(float wide) { g_aspect_patch = wide; }
+
 void exit_process(int code) {
     trace::write();
     audio_report();
@@ -241,6 +244,19 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
         const auto bytes = elf.bytes_at(s.address, s.file_size);
         if (s.file_size && bytes.empty()) fatal("the program's segment at %08x isn't in the file", static_cast<uint32_t>(s.address));
         std::memcpy(memory + s.address, bytes.data(), bytes.size());
+    }
+    // Widescreen: the 16:9 the game's cameras are made with: the race's views (fn_000CBD08, fn_000CC078) and a view's
+    // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,
+    // x as cot(fov / 2) / aspect: a wider aspect sees wider, the height kept. Checked to be the game's own first.
+    if (g_aspect_patch > 1.0f) {
+        const float aspect = 16.0f / 9.0f * g_aspect_patch;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &aspect, 4);
+        for (const uint32_t at : {0x004B17A8u, 0x004B18D4u}) {
+            if (load32(at) != 0x3FE38E39u) fatal("the game's camera aspect isn't at %08x: widescreen can't be had", at);
+            store32(at, bits);
+        }
+        qilin::rt::log("widescreen: the game's cameras made with an aspect of %.4f", static_cast<double>(aspect));
     }
 
     // The imports: each slot is given a descriptor whose code address is the import's own, in a

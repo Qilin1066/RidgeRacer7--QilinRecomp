@@ -286,6 +286,9 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 else return fail("scaling is integer, fit or stretch");
             } else if (name == "smooth") {
                 if (!boolean(s.smooth)) return false;
+            } else if (name == "aspect_ratio") {
+                if (v != "16:9" && v != "21:9" && v != "32:9") return fail("aspect_ratio is 16:9, 21:9 or 32:9");
+                s.aspect_ratio = v;
             } else if (name == "render_resolution") {
                 if (!number(s.render_resolution, 1, 4)) return false;
             } else if (name == "anisotropy") {
@@ -322,7 +325,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth render_resolution anisotropy texture_packs dump_textures smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio anisotropy texture_packs dump_textures smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -417,6 +420,9 @@ std::string settings_text(const Settings& s) {
         "# render_resolution: the game drawn 1 to 4 times its own resolution each way (2: 3840 by 2160), from the next\n"
         "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
+        "# aspect_ratio: 16:9 (the game's), or 21:9 or 32:9 for a wider monitor: the race seen wider, its 2D kept in\n"
+        "# the middle. From the next start.\n"
+        "aspect_ratio = " + s.aspect_ratio + "\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# texture_packs: PNG files named <width>x<height>_<hash>.png in textures/load in the data folder (or in folders in\n"
         "# it) are drawn in their textures' place, at any size. dump_textures: every texture drawn is saved there, so named,\n"
@@ -502,6 +508,12 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     std::error_code ec;
     std::filesystem::rename(tmp, file, ec);
     return !ec;
+}
+
+float widescreen_factor(const Settings& s) {
+    if (s.aspect_ratio == "21:9") return (21.0f / 9.0f) / (16.0f / 9.0f);
+    if (s.aspect_ratio == "32:9") return 2.0f;
+    return 1.0f;
 }
 
 Settings load_settings(const std::filesystem::path& folder) {

@@ -296,6 +296,7 @@ int main(int argc, char** argv) {
         if (menu.take_controls_changed()) controls = control_table(display, settings, data_folder);
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
         rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
+        display.set_stick_deadzone(settings.stick_deadzone);
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);

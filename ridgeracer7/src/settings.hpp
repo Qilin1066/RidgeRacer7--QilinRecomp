@@ -90,6 +90,7 @@ struct Settings {
     bool mute_unfocused = false;      // silent while another window has the keyboard
     std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
     // [controls]
+    unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     std::array<std::vector<Binding>, kControlCount> controls;
     // [console]: what the game reads as the console's own settings (from the next start)
     std::string language = "english";  // english or japanese (this disc's two)

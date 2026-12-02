@@ -81,6 +81,7 @@ int main() {
     changed.vsync = false, changed.low_latency = false, changed.match_refresh = false, changed.variable_refresh = true;
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
+    changed.stick_deadzone = 10;
     changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
     changed.language = "japanese";
     changed.enter_button = "circle";
@@ -97,6 +98,7 @@ int main() {
           "the window and the picture");
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
+    check(back.stick_deadzone == 10, "the sticks' dead zone");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
     const ConsoleSettings console = console_of(back);

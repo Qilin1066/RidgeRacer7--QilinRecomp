@@ -403,6 +403,12 @@ void Menu::controls_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(the game never asks for it: it came out before the DualShock 3, and sets no controller's motors)");
 
+    {
+        int zone = int(s_.stick_deadzone);
+        if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = unsigned(zone);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(how far a stick moves before it steers)");
+    }
     ImGui::SeparatorText("The DualShock 3's controls (a controller's sticks are its sticks)");
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {

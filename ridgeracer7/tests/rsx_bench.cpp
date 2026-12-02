@@ -552,12 +552,12 @@ void stub_vulkan() {
         digest_value(vertices);
         digest_draw(vertices);
     };
-    vkCmdDrawIndexed = [](VkCommandBuffer, uint32_t indices, uint32_t, uint32_t, int32_t, uint32_t) {
+    vkCmdDrawIndexed = [](VkCommandBuffer, uint32_t indices, uint32_t, uint32_t first_index, int32_t, uint32_t) {
         ++g_vk_draws;
         if (!g_digesting) return;
         rr7::renderer_vertices_read();
         digest_value(indices);
-        const auto* list = reinterpret_cast<const uint32_t*>(g_bound.indices);
+        const auto* list = reinterpret_cast<const uint32_t*>(g_bound.indices) + first_index;  // (32-bit indices, as the renderer's)
         digest(list, size_t{indices} * 4);
         uint32_t highest = 0;
         for (uint32_t i = 0; i < indices; ++i) highest = std::max(highest, list[i]);

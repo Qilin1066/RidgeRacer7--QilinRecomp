@@ -603,6 +603,7 @@ struct Renderer {
         std::array<float, 8> vertex_push{}, fragment_push{};
         bool have_dynamic = false;
         DynamicState dynamic;  // the state set per draw (renderer_pipelines.hpp)
+        VkBuffer index_buffer = VK_NULL_HANDLE;  // bound at offset 0: a draw's indices found by their first's number
     } bound;
     std::unordered_map<std::array<uint32_t, 6>, CachedTexture, WordsHash> textures;  // by address, format, size, pitch, remap and cube
     TexturePool texture_pool;  // their images' memory
@@ -2345,8 +2346,9 @@ void renderer_draw(const Draw& d) {
     }
     if (indexed) {
         if (!index_list.empty()) {
-            vkCmdBindIndexBuffer(cmd, r.arena.buffer, index_at, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(cmd, static_cast<uint32_t>(index_list.size()), 1, 0, 0, 0);
+            // (The arena bound once a batch, each draw's indices from their place in it: a call a draw fewer.)
+            if (bound.index_buffer != r.arena.buffer) vkCmdBindIndexBuffer(cmd, r.arena.buffer, 0, VK_INDEX_TYPE_UINT32), bound.index_buffer = r.arena.buffer;
+            vkCmdDrawIndexed(cmd, static_cast<uint32_t>(index_list.size()), 1, static_cast<uint32_t>(index_at / 4), 0, 0);
         }
     } else {
         vkCmdDraw(cmd, d.count, 1, 0, 0);

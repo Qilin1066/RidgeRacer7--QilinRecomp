@@ -117,6 +117,11 @@ void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesys
 // Anisotropic filtering at least this (1, 2, 4, 8 or 16; the settings' `anisotropy`) for the game's mipmapped, filtered
 // textures, where the GPU has it: the game's own asks are kept where higher. Any thread; from the next draw.
 void renderer_set_anisotropy(uint32_t at_least);
+// Interpolated frames (the settings' interpolate): at each flip a frame halfway between the game's last and this one is
+// drawn and shown first (Frame::between), for twice the game's frame rate where the display refreshes that fast. The game's
+// draws again, with their vertex constants (the matrices that place things) halfway; roughly twice the GPU's work. Any
+// thread; from the next flip.
+void renderer_set_interpolation(bool on);
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
@@ -214,10 +219,12 @@ void renderer_pipelines_save();
 
 // A flip's picture: RGBA8 pixels, `width` by `height`, rows packed; or (rgba null) one the renderer keeps on the GPU,
 // numbered `gpu_frame` (renderer_frame_image).
+// `between`: an interpolated frame (renderer_set_interpolation), to be shown half a frame before the flip that follows it.
 struct Frame {
     const uint8_t* rgba = nullptr;
     int gpu_frame = -1;
     uint32_t width = 0, height = 0;
+    bool between = false;
 };
 // Where a flip's picture goes (main.cpp: the window).
 void set_present_sink(std::function<void(const Frame&)> sink);
@@ -227,7 +234,8 @@ void present_frame(const Frame& frame);
 // passing through guest memory; false if guest memory holds it (the caller shows it from there).
 bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height);
 // A picture renderer_flip made: its image (TRANSFER_SRC_OPTIMAL, sampled; its copy submitted to the queue before the
-// flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later.
+// flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later (and the frames
+// between them).
 void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view);
 // Held from renderer_frame_image until the picture is presented: a flip of a new size, which makes its picture's image
 // again, waits for it.

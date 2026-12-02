@@ -623,6 +623,9 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Save the textures drawn", &s_.dump_textures);
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
+    if (ImGui::Checkbox("Interpolated frames (120 fps)", &s_.interpolate)) renderer_set_interpolation(s_.interpolate);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(a frame between each two of the game's, for a 120 Hz display; twice the graphics work)");
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::SameLine();
     ImGui::TextDisabled("(smooths jagged edges)");

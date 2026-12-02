@@ -14,11 +14,13 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <iterator>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "gcm.hpp"
 #include "kernel.hpp"
+#include "machine.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -147,7 +149,12 @@ void print_guest_stack(const uintptr_t* frames, size_t count) {
         std::fprintf(stderr, "  %s the game's function %08x\n", shown == 0 ? "in" : "called from", it->guest);
         ++shown;
     }
-    if (shown == 0) std::fprintf(stderr, "  (not in the game's code: in the runtime's own)\n");
+    if (shown == 0) {
+        std::fprintf(stderr, "  (not in the game's code: in the runtime's own)\n");
+        // (Its functions, where the program has symbols for them.)
+        for (size_t i = 0; i < count && i < 12; ++i)
+            if (const std::string place = host_place(frames[i]); !place.empty()) std::fprintf(stderr, "  %s %s\n", i ? "called from" : "in", place.c_str());
+    }
 }
 
 void describe(const char* what, uintptr_t address, bool has_address) {

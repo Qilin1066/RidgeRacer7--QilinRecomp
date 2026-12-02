@@ -297,6 +297,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.texture_packs)) return false;
             } else if (name == "dump_textures") {
                 if (!boolean(s.dump_textures)) return false;
+            } else if (name == "interpolate") {
+                if (!boolean(s.interpolate)) return false;
             } else if (name == "smaa") {
                 if (!boolean(s.smaa)) return false;
             } else if (name == "fsr") {
@@ -325,7 +327,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio anisotropy texture_packs dump_textures smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio anisotropy texture_packs dump_textures interpolate smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -429,6 +431,10 @@ std::string settings_text(const Settings& s) {
         "# to textures/dump, once.\n"
         "texture_packs = " + b(s.texture_packs) + "\n"
         "dump_textures = " + b(s.dump_textures) + "\n"
+        "# interpolate: a frame drawn between each two of the game's, the matrices that place things halfway: 120 frames a\n"
+        "# second for a display that refreshes that fast (with vsync), for about twice the graphics card's work and half a\n"
+        "# frame's more latency.\n"
+        "interpolate = " + b(s.interpolate) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
         "smaa = " + b(s.smaa) + "\n"

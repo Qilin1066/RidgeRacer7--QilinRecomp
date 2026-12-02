@@ -206,6 +206,14 @@ void profile_host_thread([[maybe_unused]] const char* name) {
 #endif
 }
 
+std::string host_place([[maybe_unused]] uintptr_t pc) {
+#ifdef RR7_HOST_PROFILE
+    return line_of(pc);
+#else
+    return {};
+#endif
+}
+
 void profile_flip(uint64_t flip) { g_flip.store(flip, std::memory_order_relaxed); }
 
 void host_profile_report() {

@@ -5,6 +5,7 @@
 // runs in both exact ways of single precision (spu_fp.hpp: `whole`, and
 // `exact` with the host's float unit set for it), every other run each. The
 // relaxed way is checked apart, against the exact one (check_relaxed).
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -206,6 +207,37 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size
                 const double unit = std::ldexp(1.0, x - 24);
                 if ((!kHostFusedTwice || past_range || !(std::fabs(value(e) - value(r)) <= 2 * unit + 0x1p-125)) && broken++ < 10)
                     std::printf("FAIL relaxed fused form %u of %08x %08x %08x: exact %08x, relaxed %08x\n", k, a.w[i], b.w[i], c.w[i], e, r);
+            }
+        }
+    }
+    // The conversions with whole numbers, the same bit for bit on every word, at scales across their range (each an
+    // instruction's immediate: the lifted code passes a constant).
+    static constexpr int kScales[] = {0, 1, 2, 7, 8, 15, 16, 23, 24, 30, 31, 32, 33, 64, 100, 125, 126, 127};
+    for (const int scale : kScales) {
+        const auto convert = [scale](fp::FloatMode mode, const SpuReg& a) {
+            const fp::FloatControl saved = fp::float_control();
+            fp::enter_single_mode(mode);
+            const SpuReg x = fp::pinned(a);
+            const std::array<SpuReg, 2> r{fp::pinned(fp::csflt(x, scale)), fp::pinned(fp::cflts(x, scale))};
+            fp::set_float_control(saved);
+            return r;
+        };
+        for (size_t n = 0; n < count / 8; ++n) {
+            SpuReg a;
+            for (unsigned i = 0; i < 4; ++i) {
+                switch (rng() % 4) {
+                case 0: a.w[i] = any_word(); break;  // as a single (cflts), as a whole number (csflt)
+                case 1: a.w[i] = static_cast<uint32_t>(static_cast<int32_t>(rng()) >> (rng() % 32)); break;  // whole numbers of every size
+                case 2: a.w[i] = (rng() & 0x80000000u) | ((127u + static_cast<uint32_t>(rng() % 40) - scale) << 23) | (rng() & 0x007fffffu); break;  // near 2^31 once scaled
+                default: a.w[i] = ordinary(); break;
+                }
+            }
+            const auto exact = convert(fp::FloatMode::whole, a), relaxed = convert(fp::FloatMode::relaxed, a);
+            for (unsigned i = 0; i < 4; ++i) {
+                if (exact[0].w[i] != relaxed[0].w[i] && broken++ < 10)
+                    std::printf("FAIL relaxed csflt %d of %08x: exact %08x, relaxed %08x\n", scale, a.w[i], exact[0].w[i], relaxed[0].w[i]);
+                if (exact[1].w[i] != relaxed[1].w[i] && broken++ < 10)
+                    std::printf("FAIL relaxed cflts %d of %08x: exact %08x, relaxed %08x\n", scale, a.w[i], exact[1].w[i], relaxed[1].w[i]);
             }
         }
     }

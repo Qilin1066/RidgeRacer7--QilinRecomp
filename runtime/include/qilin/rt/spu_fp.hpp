@@ -100,7 +100,16 @@ namespace qilin::rt::spu {
 // ---- the way single precision is done (see the top) ----
 enum class FloatMode : uint8_t { whole, exact, relaxed };
 inline std::atomic<FloatMode> g_float_mode{FloatMode::whole};
-QILIN_SPU_INLINE FloatMode float_mode() { return g_float_mode.load(std::memory_order_relaxed); }
+// (MSVC stops inlining in a function as large as some lifted ones, and std::atomic's load is not forced inline: there it
+// was a call before every float instruction. Its volatile load intrinsic is what that load is, inline always.)
+static_assert(sizeof(std::atomic<FloatMode>) == sizeof(FloatMode));
+QILIN_SPU_INLINE FloatMode float_mode() {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return static_cast<FloatMode>(__iso_volatile_load8(reinterpret_cast<const volatile char*>(&g_float_mode)));
+#else
+    return g_float_mode.load(std::memory_order_relaxed);
+#endif
+}
 // The way play uses: QILIN_SPU_FLOAT's, or the build's default.
 inline FloatMode play_float_mode() {
     if (const char* const text = std::getenv("QILIN_SPU_FLOAT")) {
@@ -579,7 +588,8 @@ inline SpuReg fcmgt(const SpuReg& a, const SpuReg& b) {
 #endif
 
 // ---- conversions with whole numbers: `scale` is the number of bits after the binary point (0 to 127) ----
-inline SpuReg csflt(const SpuReg& a, int scale) {
+// Word by word, in whole numbers (`whole`'s way, and a scale past the host's range); below, the host's float unit.
+inline SpuReg csflt_words(const SpuReg& a, int scale) {
     return words(a, [scale](uint32_t w) {
         const bool negative = (w >> 31) != 0;
         return pack(negative, negative ? uint64_t{0u - w} : uint64_t{w}, -scale);
@@ -593,7 +603,7 @@ inline uint64_t whole(const Single& x, int scale) {
     if (up >= 0) return uint64_t{x.mantissa} << up;
     return up <= -32 ? 0 : uint64_t{x.mantissa} >> -up;
 }
-inline SpuReg cflts(const SpuReg& a, int scale) {
+inline SpuReg cflts_words(const SpuReg& a, int scale) {
     return words(a, [scale](uint32_t w) -> uint32_t {
         const Single x = unpack(w);
         if (x.zero) return 0;
@@ -602,6 +612,47 @@ inline SpuReg cflts(const SpuReg& a, int scale) {
         return magnitude > 0x7fffffffu ? 0x7fffffffu : static_cast<uint32_t>(magnitude);
     });
 }
+#if QILIN_SPU_HOST_SINGLE
+// With the float unit set for the SPU (round toward zero, denormals zero in and out), the host's own conversions give
+// the SPU's results bit for bit (the differential test checks them in the relaxed way). A whole number to a single is
+// truncated as the SPU truncates it, and the scale is a power of two, exact (a result too small is flushed to zero, as
+// the SPU's is: only its sign is put right). A single to a whole number: scaled (exact, or saturated, which converts
+// as out of range), then truncated; out of range (and an operand with exponent 255, a NaN or an infinity to the host)
+// is 0x80000000 to SSE, made 0x7FFFFFFF for a positive word; ARM64's saturates itself, but for a NaN.
+// (Each was a call, a lane at a time, in the sound core's resampling loop: 7% of its time.)
+QILIN_SPU_INLINE SpuReg csflt(const SpuReg& a, int scale) {
+    if (float_mode() == FloatMode::whole || scale > 126) [[unlikely]]
+        return csflt_words(a, scale);
+#if QILIN_SPU_SSE2
+    __m128 r = _mm_cvtepi32_ps(a.v);
+    if (scale) r = _mm_mul_ps(r, _mm_castsi128_ps(_mm_set1_epi32((127 - scale) << 23)));
+#else
+    float32x4_t r = vcvtq_f32_s32(vreinterpretq_s32_u32(a.v));
+    if (scale) r = vmulq_f32(r, vreinterpretq_f32_u32(vdupq_n_u32(static_cast<uint32_t>(127 - scale) << 23)));
+#endif
+    return plus_zero(r);
+}
+QILIN_SPU_INLINE SpuReg cflts(const SpuReg& a, int scale) {
+    if (float_mode() == FloatMode::whole) [[unlikely]]
+        return cflts_words(a, scale);
+#if QILIN_SPU_SSE2
+    __m128 x = f32(a);
+    if (scale) x = _mm_mul_ps(x, _mm_castsi128_ps(_mm_set1_epi32((127 + scale) << 23)));
+    const __m128i r = _mm_cvttps_epi32(x);
+    const __m128i positive_out = _mm_and_si128(_mm_cmpeq_epi32(r, _mm_set1_epi32(INT32_MIN)), _mm_cmpgt_epi32(a.v, _mm_set1_epi32(-1)));
+    return vec(_mm_add_epi32(r, positive_out));  // (0x80000000 - 1)
+#else
+    float32x4_t x = f32(a);
+    if (scale) x = vmulq_f32(x, vreinterpretq_f32_u32(vdupq_n_u32(static_cast<uint32_t>(127 + scale) << 23)));
+    const uint32x4_t r = vreinterpretq_u32_s32(vcvtq_s32_f32(x));
+    const uint32x4_t saturated = veorq_u32(vdupq_n_u32(0x7fffffffu), vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(a.v), 31)));
+    return vec(vbslq_u32(vmvnq_u32(vceqq_f32(x, x)), saturated, r));
+#endif
+}
+#else
+inline SpuReg csflt(const SpuReg& a, int scale) { return csflt_words(a, scale); }
+inline SpuReg cflts(const SpuReg& a, int scale) { return cflts_words(a, scale); }
+#endif
 inline SpuReg cfltu(const SpuReg& a, int scale) {
     return words(a, [scale](uint32_t w) -> uint32_t {
         const Single x = unpack(w);

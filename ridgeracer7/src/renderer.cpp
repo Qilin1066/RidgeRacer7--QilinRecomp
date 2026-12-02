@@ -1304,8 +1304,10 @@ void blit_surface(VkCommandBuffer cmd, const SurfaceEntry& s, VkImage from, VkIm
     const VkOffset3D small = corner(s.desc.width, s.desc.height), large = corner(s.hx(s.desc.width), s.desc.height * k);
     VkImageBlit regions[2]{};
     uint32_t n = 0;
-    for (const VkImageAspectFlags aspect : s.depth ? std::initializer_list<VkImageAspectFlags>{VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}
-                                                   : std::initializer_list<VkImageAspectFlags>{VK_IMAGE_ASPECT_COLOR_BIT}) {
+    const VkImageAspectFlags aspects_of[2] = {s.depth ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT},
+                                              VK_IMAGE_ASPECT_STENCIL_BIT};
+    for (uint32_t i = 0; i < (s.depth ? 2u : 1u); ++i) {
+        const VkImageAspectFlags aspect = aspects_of[i];
         VkImageBlit& b = regions[n++];
         b.srcSubresource = b.dstSubresource = {aspect, 0, 0, 1};
         b.srcOffsets[1] = up ? small : large, b.dstOffsets[1] = up ? large : small;

@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "textures.hpp"
@@ -183,6 +184,9 @@ struct RendererTimes {
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();
+// The Vulkan recording calls made since the last time asked, each's count a flip over `flips` flips, most first (counted
+// only with RR7_FRAME_TIMES).
+std::string renderer_vulkan_calls(double flips);
 // The calling thread is the RSX's (for renderer_times).
 void renderer_on_rsx_thread();
 // Waits until the pipelines recorded by an earlier run are made (a development aid, for the bench); writes the pipelines

@@ -455,6 +455,10 @@ void stub_vulkan() {
         for (uint32_t i = 0; i < info->descriptorSetCount; ++i) out[i] = fake_handle<VkDescriptorSet>(), g_sets[out[i]].clear();
         return VK_SUCCESS;
     };
+    vkFreeDescriptorSets = [](VkDevice, VkDescriptorPool, uint32_t count, const VkDescriptorSet* sets) {
+        for (uint32_t i = 0; i < count; ++i) g_sets.erase(sets[i]);
+        return VK_SUCCESS;
+    };
     vkUpdateDescriptorSets = [](VkDevice, uint32_t count, const VkWriteDescriptorSet* writes, uint32_t, const VkCopyDescriptorSet*) {
         for (uint32_t i = 0; i < count; ++i) {
             if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {

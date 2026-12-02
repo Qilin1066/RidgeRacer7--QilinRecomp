@@ -80,6 +80,14 @@ void sys_memory_allocate(Cpu& c) {
     c.r[3] = kOk;
 }
 
+uint64_t heap_room_locked(uint32_t address) {
+    auto it = g_blocks.upper_bound(address);
+    if (it == g_blocks.begin()) return UINT64_MAX;
+    --it;
+    if (address - it->first >= it->second) return UINT64_MAX;
+    return it->first + it->second - address;
+}
+
 // sys_memory_free(address): of a block sys_memory_allocate gave.
 void sys_memory_free(Cpu& c) {
     const std::lock_guard lock(g_mutex);
@@ -154,5 +162,10 @@ constexpr NativeSystemCall kCalls[] = {
 }  // namespace
 
 std::span<const NativeSystemCall> memory_system_calls() { return kCalls; }
+
+uint64_t heap_room(uint32_t address) {
+    const std::lock_guard lock(g_mutex);
+    return heap_room_locked(address);
+}
 
 }  // namespace rr7

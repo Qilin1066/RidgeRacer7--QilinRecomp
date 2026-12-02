@@ -23,7 +23,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | 🔨 priorities not honoured yet |
-| Settings menu (F1) | ✅ controls, display (scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), the console's settings; pauses the game |
+| Settings menu (F1) | ✅ controls, display (scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy; not yet tried by a player |
 
@@ -88,7 +88,7 @@ A gamepad works as the DualShock 3 in the first port. On the keyboard:
 | S | Triangle | C / V | L3 / R3 |
 | I J K L | Left stick | Keypad 8 4 2 6 | Right stick |
 
-F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times. The settings are kept in `ridgeracer7.ini`.
+F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times. The settings are kept in `ridgeracer7.ini`.
 
 Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`.
 

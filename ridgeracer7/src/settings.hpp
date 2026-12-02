@@ -85,6 +85,10 @@ struct Settings {
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     std::string gpu;                  // the graphics device's name (empty: the best one); from the next start
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
+    // [sound]
+    unsigned volume = 100;            // 0-100
+    bool mute_unfocused = false;      // silent while another window has the keyboard
+    std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
     // [controls]
     std::array<std::vector<Binding>, kControlCount> controls;
     // [console]: what the game reads as the console's own settings (from the next start)

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "pause.hpp"
+#include "qilin/host/audio.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -563,12 +564,27 @@ void Menu::display_page() {
     ImGui::BeginDisabled();
     int scale = 100;
     ImGui::SliderInt("Internal resolution", &scale, 50, 400, "%d%% (the game's own)");
-    int aniso = 1;
-    ImGui::SliderInt("Anisotropic filtering", &aniso, 1, 16, "%dx (the console's)");
     int msaa = 1;
     ImGui::SliderInt("MSAA", &msaa, 1, 8, "off");
     ImGui::EndDisabled();
     ImGui::TextDisabled("Not yet: the renderer draws at the game's own resolution, and these come when it can scale its surfaces.");
+
+    ImGui::SeparatorText("Sound");
+    int volume = int(s_.volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
+    ImGui::Checkbox("Silent while another window is in front", &s_.mute_unfocused);
+    {
+        // (The devices listed when the menu first shows them: asking the system each frame is slow.)
+        static std::vector<std::string> devices = qilin::host::AudioOut::playback_devices();
+        const std::string shown = s_.sound_device.empty() ? "The system's default" : s_.sound_device;
+        if (ImGui::BeginCombo("Sound device", shown.c_str())) {
+            if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
+            for (const std::string& name : devices)
+                if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;
+            ImGui::EndCombo();
+        }
+        ImGui::TextDisabled("A different device takes effect the next time the game starts.");
+    }
 
     ImGui::SeparatorText("Graphics device");
     const std::string chosen = s_.gpu.empty() ? "The best one" : s_.gpu;

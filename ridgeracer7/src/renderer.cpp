@@ -423,9 +423,12 @@ struct RunKey {
 };
 struct RunKeyHash {
     size_t operator()(const RunKey& k) const {
-        uint64_t h = ((uint64_t{k.address} << 32) | k.count) * 0x9e3779b97f4a7c15ull;
-        h ^= ((uint64_t{k.format} << 8) | k.f) * 0xc2b2ae3d27d4eb4full;
-        return static_cast<size_t>(h ^ (h >> 29));
+        // (Every bit of the key into the low bits, where the map takes its bucket: a product's low bits are only its
+        // factors': the mix before, which left most of the address out of them, put runs up to 43 to a bucket.)
+        uint64_t h = ((uint64_t{k.address} << 32) | k.count) ^ (((uint64_t{k.format} << 8) | k.f) * 0x9e3779b97f4a7c15ull);
+        h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdull;
+        h = (h ^ (h >> 33)) * 0xc4ceb9fe1a85ec53ull;
+        return static_cast<size_t>(h ^ (h >> 33));
     }
 };
 // A buffer in the GPU's own memory, for vertices copied into it (the CPU never writes it).
@@ -610,6 +613,10 @@ struct Renderer {
     // Runs of vertices kept between draws (KeptRun, above), their places, those found unchanged in the batch kept_batch
     // (renderer_guest_written), and places let go to be freed once the batch that let them go is no longer in flight.
     std::unordered_map<RunKey, KeptRun, RunKeyHash> kept_runs;
+    // The runs looked up in the batch before, in order, and in this one so far (the game draws much the same each frame:
+    // the nth lookup is first tried against the last batch's nth, or one a little after it, before the map).
+    std::vector<std::pair<RunKey, KeptRun*>> runs_before, runs_now;
+    size_t runs_cursor = 0;
     VertexKeep vertex_keep;
     std::vector<KeptRun*> kept_now;
     uint64_t kept_batch = UINT64_MAX;
@@ -1434,7 +1441,16 @@ void mark_kept(Renderer& r, KeptRun& k) {
 // converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
 // `size` what it converts to.
 KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uint64_t bytes, VkDeviceSize size, VkDeviceSize arena_offset) {
-    KeptRun& k = r.kept_runs[RunKey{address, job.format_word, job.count, job.f}];
+    const RunKey key{address, job.format_word, job.count, job.f};
+    KeptRun* found = nullptr;
+    for (size_t i = r.runs_cursor; i < r.runs_before.size() && i < r.runs_cursor + 4; ++i)
+        if (r.runs_before[i].first == key) {
+            found = r.runs_before[i].second, r.runs_cursor = i + 1;
+            break;
+        }
+    if (!found) found = &r.kept_runs[key];
+    r.runs_now.emplace_back(key, found);
+    KeptRun& k = *found;
     k.used = r.flushes;
     if (k.block >= 0 && (k.checked == r.flushes || k.watched.load(std::memory_order_acquire))) {
         if (k.checked != r.flushes) mark_kept(r, k);
@@ -1685,7 +1701,11 @@ void renderer_flush(const char* why) {
         r.vertex_keep.give(f.block, f.at, f.size);
         return true;
     });
+    // (This batch's lookups, in order, for the next to try first.)
+    std::swap(r.runs_before, r.runs_now);
+    r.runs_now.clear(), r.runs_cursor = 0;
     if (r.kept_full || r.kept_runs.size() > kMostKnownRuns) {
+        r.runs_before.clear();  // (it may name runs forgotten here)
         size_t n = 0;
         for (auto it = r.kept_runs.begin(); it != r.kept_runs.end() && n < kForgottenPerFlush;) {
             if (r.flushes - it->second.used <= 300) {

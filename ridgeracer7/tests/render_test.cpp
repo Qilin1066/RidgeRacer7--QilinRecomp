@@ -521,9 +521,51 @@ void test_provoking() {
     CHECK(assemble(5, Indices{0, 1, 2, rr7::kRestart, 3, 4, 5}, true, Provoking::last, made) && made == (Indices{2, 0, 1, 5, 3, 4}));
 }
 
+// The indices read with vector code (read_indices) as the plain loop reads them: every count to 40 and some longer, both
+// sizes, restarts on and off, at every byte alignment, over random values and values near the edges.
+void test_read_indices() {
+    uint64_t seed = 0x243f6a8885a308d3ull;
+    const auto next = [&] { return seed = seed * 6364136223846793005ull + 1442695040888963407ull, static_cast<uint32_t>(seed >> 32); };
+    std::vector<uint8_t> bytes(4 * 600 + 16);
+    std::vector<uint32_t> fast(600), plain(600);
+    int differ = 0;
+    for (uint32_t count : {0u, 1u, 3u, 4u, 5u, 7u, 8u, 9u, 15u, 16u, 17u, 31u, 33u, 40u, 255u, 600u})
+        for (const bool sixteen : {true, false})
+            for (const bool restart : {false, true})
+                for (unsigned shift = 0; shift < 4; ++shift)
+                    for (unsigned kind = 0; kind < 4; ++kind) {
+                        const uint32_t restart_index = kind == 3 ? 0x7fffffffu : sixteen ? 0xffffu : 0xffffffffu;
+                        for (uint8_t& b : bytes) b = static_cast<uint8_t>(next());
+                        for (uint32_t i = 0; i < count; ++i) {
+                            uint32_t v = next();
+                            if (kind == 1) v = (next() & 3) == 0 ? restart_index : v;  // (restarts among them)
+                            if (kind == 2) v = (next() & 1) ? 0x80000000u + (next() & 3) : 0x7ffffffeu + (next() & 3);  // (near the sign bit)
+                            if (kind == 3) v = (next() & 1) ? restart_index : 0xffffffffu - (next() & 7);
+                            if (sixteen) v &= 0xffff;
+                            uint8_t* at = bytes.data() + shift + (sixteen ? 2 : 4) * size_t{i};
+                            if (sixteen) at[0] = static_cast<uint8_t>(v >> 8), at[1] = static_cast<uint8_t>(v);
+                            else at[0] = static_cast<uint8_t>(v >> 24), at[1] = static_cast<uint8_t>(v >> 16), at[2] = static_cast<uint8_t>(v >> 8), at[3] = static_cast<uint8_t>(v);
+                        }
+                        const rr7::IndexRange a = rr7::read_indices(fast.data(), bytes.data() + shift, count, sixteen, restart, restart_index);
+                        const rr7::IndexRange b = rr7::read_indices_plain(plain.data(), bytes.data() + shift, count, sixteen, restart, restart_index);
+                        if (a.lowest != b.lowest || a.highest != b.highest || a.restarts != b.restarts ||
+                            !std::equal(fast.begin(), fast.begin() + count, plain.begin()))
+                            ++differ;
+                    }
+    CHECK(differ == 0);
+    // The plain loop's own answer, by hand: restarts made kRestart and left out of the range.
+    const uint8_t sample[] = {0x00, 0x05, 0xff, 0xff, 0x00, 0x02, 0x01, 0x00};
+    std::array<uint32_t, 4> out{};
+    const rr7::IndexRange r = rr7::read_indices(out.data(), sample, 4, true, true, 0xffff);
+    CHECK(r.lowest == 2 && r.highest == 0x100 && r.restarts && out == (std::array<uint32_t, 4>{5, rr7::kRestart, 2, 0x100}));
+    const rr7::IndexRange none = rr7::read_indices(out.data(), sample + 2, 1, true, true, 0xffff);
+    CHECK(none.lowest > none.highest);
+}
+
 }  // namespace
 
 int main() {
+    test_read_indices();
     test_a8r8g8b8();
     test_sixteen_bits();
     test_b8();

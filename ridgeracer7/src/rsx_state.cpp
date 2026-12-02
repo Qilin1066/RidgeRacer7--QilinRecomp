@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "gcm.hpp"
+#include "render_state.hpp"
 
 namespace rr7 {
 
@@ -122,27 +123,18 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         const uint32_t restart_index = state(0x1db0);
         const uint32_t size = type ? 2 : 4;
         const uint32_t base = guest_address(g, dma & 1, state(0x181c), "an index array") + first * size;
-        uint32_t lowest = UINT32_MAX, highest = 0;
         d.indices.resize(count);
         uint32_t* out = d.indices.data();
-        const uint8_t* from = g.memory + base;
-        // (Read in one pass and rebased in another, each a loop the compiler can make vector code of; a restart is only
-        // looked for where it is on.)
-        if (size == 2)
-            for (uint32_t i = 0; i < count; ++i) out[i] = uint32_t{from[2 * i]} << 8 | from[2 * i + 1];
-        else
-            load_be32s(out, from, count);
-        if (!restart) {
-            for (uint32_t i = 0; i < count; ++i) lowest = std::min(lowest, out[i]), highest = std::max(highest, out[i]);
+        // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
+        // vector code of. As loops with branches, a race's indices were a third of the draws' gathering.)
+        const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart, restart_index);
+        if (range.lowest > range.highest) return false;  // (nothing but restarts)
+        const uint32_t lowest = range.lowest, highest = range.highest;
+        d.restarts = range.restarts;
+        if (!d.restarts)
             for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
-        } else {
-            for (uint32_t i = 0; i < count; ++i)
-                if (out[i] == restart_index) out[i] = kRestart, d.restarts = true;
-                else lowest = std::min(lowest, out[i]), highest = std::max(highest, out[i]);
-            if (lowest > highest) return false;  // (nothing but restarts)
-            for (uint32_t i = 0; i < count; ++i)
-                if (out[i] != kRestart) out[i] -= lowest;
-        }
+        else
+            for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
         d.first = lowest, d.count = highest - lowest + 1;
         d.indexed = true;
     }

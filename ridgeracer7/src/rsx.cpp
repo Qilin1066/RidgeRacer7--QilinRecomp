@@ -20,8 +20,11 @@
 #include <deque>
 #include <vector>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -30,6 +33,8 @@
 #include "renderer.hpp"
 #include "video.hpp"
 #include "kernel.hpp"
+#include "kernel_sched.hpp"
+#include "machine.hpp"
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
 
@@ -81,6 +86,219 @@ GuestView guest() { return {guest_memory(), rsx_io_address}; }
 uint32_t guest_address(uint32_t location, uint32_t offset, const char* what) { return rr7::guest_address(guest(), location, offset, what); }
 
 uint32_t state(uint32_t method) { return r.s[method]; }
+
+// ---- The RSX in two threads ----
+// The commands' thread (serve, below) reads the game's commands, keeps the methods' state and gathers each draw; the
+// render thread does what touches the renderer, in the order it was handed: the draws and clears, the flushes, the
+// labels and the reference the game reads, the flips, and get as the game sees it. So the two halves of a frame's work
+// overlap: the commands of one draw are read while the one before is recorded. (In one thread the frame's draws were
+// 1.8 ms of reading and 5.2 of recording, one after the other, on the frame's critical path.)
+//
+// What the game can see stays in order. A label, the reference and get are written by the render thread once everything
+// before them is done (a label only once the commands' thread has read on past it, as a console's RSX would have:
+// gcm.hpp's Hold). Where the RSX waits (a semaphore it acquires, a jump to itself) the commands' thread first waits for
+// the render thread to finish. What the commands' thread writes itself (an inline transfer: the game patches its fragment
+// programs' constants so, a draw or more at a time) it writes at once, in order with the draws it gathers, unless the bytes
+// are a surface's or a queued draw still reads them (vertices, texels): then the render thread is finished first.
+// RR7_RSX_SPLIT=1 turns it on (a development aid, off by default: in a clean comparison it took the RSX thread's busy
+// time a flip from 4.5 ms to 3.2, but one of two runs with it stopped on a bad write as the first film started, not yet
+// explained; never with RR7_DRAWLOG or RR7_RSX_SURVEY).
+class RenderThread {
+public:
+    static constexpr uint64_t kDraws = 64;  // draws handed on and not yet done, at most
+    bool on = false;
+
+    void start() {
+        on = true;
+        rsx_waits_mark(false);  // (the render thread marks the blank, in turn: mark)
+        std::thread([this] { run(); }).detach();
+    }
+    // Where the next draw is gathered (waiting while every slot is a draw not yet done), and its vertex constants: a copy
+    // of the state's, made again only when they have changed (the state goes on changing while the draw waits).
+    Draw& next_draw() {
+        if (draws_ - draws_done_.load(std::memory_order_acquire) >= kDraws)
+            wait_for([this] { return draws_ - draws_done_.load(std::memory_order_acquire) < kDraws; });
+        return slots_[draws_ % kDraws];
+    }
+    const float* constants(const RsxState& st) {
+        if (!copies_ || st.constants_version != copied_version_) {
+            copy_ = (copy_ + 1) % kCopies;  // (reused only kCopies copies later: kDraws + 2 draws on, the draw using it done)
+            std::memcpy(copies_of_[copy_].data(), st.constants.data(), sizeof st.constants);
+            copied_version_ = st.constants_version, ++copies_;
+        }
+        return copies_of_[copy_].data();
+    }
+    // The slot just gathered into, handed on; and the guest bytes its draw reads (until it is done).
+    void push_draw() {
+        const Draw& d = slots_[draws_ % kDraws];
+        for (uint32_t a = 0; a < 16; ++a) {
+            const uint32_t format = d.attribute_format[a];
+            if (((format >> 4) & 0xf) == 0) continue;
+            const uint32_t stride = (format >> 8) & 0xff;
+            note_read(d.attribute_address[a] + stride * d.first, uint64_t{stride} * d.count + 64);
+        }
+        for (const TextureUnit& t : d.textures) {
+            if (!t.enabled() || !t.address) continue;
+            const auto layout = texture_layout(t);
+            note_read(t.address, layout ? layout->guest_bytes : uint64_t{16} << 20);
+        }
+        note_surface(d.color);
+        if (d.depth_surface) note_surface(d.depth);
+        push(Item{Kind::draw, {}, {}, 0});
+        ++draws_;
+    }
+    void push_clear(const Clear& c) {
+        if (c.color) note_surface(c.color_surface);
+        if (c.depth || c.stencil) note_surface(c.depth_surface);
+        push(Item{Kind::clear, c, {}, 0});
+    }
+    void push(std::function<void()> call) { push(Item{Kind::call, {}, std::move(call), 0}); }
+    // A mark of the blank the commands' thread last waited for (gcm.hpp's rsx_past_blank), handed on before it waits.
+    void mark() {
+        const uint64_t n = rsx_waited_blank();
+        if (n && n != marked_) marked_ = n, push([n] { rsx_past_blank(n); });
+    }
+    // Waits until the render thread has done everything handed on.
+    void drain() {
+        read_on();
+        if (done_.load(std::memory_order_acquire) != pushed_) wait_for([this] { return done_.load(std::memory_order_acquire) == pushed_; });
+        clear_reads();
+    }
+    // The commands' thread has read on past everything handed on so far (the next command's header, or a wait).
+    void read_on() { read_on_.store(pushed_, std::memory_order_release); }
+    uint64_t pushed() const { return pushed_; }
+    // The render thread, before it writes what the game may act on at once (a label): until the commands' thread has
+    // read on past it.
+    void wait_read_on(uint64_t seq) {
+        for (unsigned i = 0; read_on_.load(std::memory_order_acquire) < seq; ++i) {
+            if (i < 1000) cpu_relax();
+            else std::this_thread::yield();
+        }
+    }
+    // Whether the commands' thread may write these guest bytes now (an inline transfer): no surface is there, and no draw
+    // not yet done reads them.
+    bool may_write(uint32_t address, uint64_t bytes) {
+        if (done_.load(std::memory_order_acquire) == pushed_) clear_reads();
+        const uint64_t end = uint64_t{address} + std::max<uint64_t>(bytes, 1);
+        for (const auto& [from, to] : surfaces_)
+            if (address < to && from < end) return false;
+        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page)
+            if (read_[page >> 6] & (uint64_t{1} << (page & 63))) return false;
+        return true;
+    }
+
+private:
+    enum class Kind : uint8_t { draw, clear, call };
+    struct Item {
+        Kind kind = Kind::call;
+        Clear clear;
+        std::function<void()> call;
+        uint64_t seq = 0;
+    };
+    static constexpr unsigned kPageBits = 12;
+    static constexpr uint64_t kCopies = kDraws + 2;
+
+    void push(Item&& item) {
+        bool wake;
+        {
+            const std::lock_guard lock(mutex_);
+            item.seq = ++pushed_;
+            items_.push_back(std::move(item));
+            queued_.fetch_add(1, std::memory_order_relaxed);
+            wake = sleeping_;
+        }
+        if (wake) ready_.notify_one();
+    }
+    // The commands' thread waits (spinning a moment, then asleep until the render thread has done an item).
+    template <class Done>
+    void wait_for(Done done) {
+        for (unsigned i = 0; i < 2000; ++i) {
+            if (done()) return;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        waiting_.store(true);
+        done_cv_.wait(lock, done);
+        waiting_.store(false);
+    }
+    void run() {
+        profile_host_thread("RSX render");
+        renderer_on_rsx_thread();
+        for (;;) {
+            Item item;
+            {
+                std::unique_lock lock(mutex_);
+                if (items_.empty()) {
+                    // (A moment spinning first: the commands' thread hands on a draw every few microseconds while the game
+                    // writes its frame, and each sleep would be a wake through the system.)
+                    lock.unlock();
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+                    for (unsigned i = 1; queued_.load(std::memory_order_relaxed) == 0; ++i) {
+                        cpu_relax();
+                        if (i % 64 == 0 && std::chrono::steady_clock::now() >= until) break;
+                    }
+                    lock.lock();
+                    sleeping_ = true;
+                    ready_.wait(lock, [this] { return !items_.empty(); });
+                    sleeping_ = false;
+                }
+                item = std::move(items_.front());
+                items_.pop_front();
+                queued_.fetch_sub(1, std::memory_order_relaxed);
+            }
+            switch (item.kind) {
+            case Kind::draw:
+                renderer_draw(slots_[draws_done_.load(std::memory_order_relaxed) % kDraws]);
+                draws_done_.fetch_add(1, std::memory_order_release);
+                break;
+            case Kind::clear: renderer_clear(item.clear); break;
+            case Kind::call: item.call(); break;
+            }
+            done_.store(item.seq);
+            if (waiting_.load()) {
+                const std::lock_guard lock(mutex_);
+                done_cv_.notify_all();
+            }
+        }
+    }
+    void note_read(uint32_t address, uint64_t bytes) {
+        const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
+        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page) {
+            uint64_t& word = read_[page >> 6];
+            const uint64_t bit = uint64_t{1} << (page & 63);
+            if (!(word & bit)) word |= bit, read_pages_.push_back(static_cast<uint32_t>(page));
+        }
+    }
+    void clear_reads() {
+        for (const uint32_t page : read_pages_) read_[page >> 6] = 0;
+        read_pages_.clear();
+    }
+    void note_surface(const Surface& sf) {
+        const uint64_t from = sf.address, to = from + uint64_t{sf.pitch ? sf.pitch : sf.width * 4} * sf.height;
+        for (auto& [f, t] : surfaces_)
+            if (f == from) {
+                t = std::max(t, to);
+                return;
+            }
+        surfaces_.emplace_back(from, to);  // (every surface ever drawn: a few dozen)
+    }
+
+    std::array<Draw, kDraws> slots_;
+    std::array<std::array<float, 468 * 4>, kCopies> copies_of_{};
+    uint64_t copy_ = 0, copies_ = 0, copied_version_ = 0;
+    uint64_t draws_ = 0, pushed_ = 0, marked_ = 0;  // (the commands' thread's)
+    std::atomic<uint64_t> draws_done_{0}, done_{0}, read_on_{0};
+    std::atomic<int> queued_{0};
+    std::atomic<bool> waiting_{false};
+    std::mutex mutex_;
+    std::condition_variable ready_, done_cv_;
+    std::deque<Item> items_;
+    bool sleeping_ = false;
+    std::vector<uint64_t> read_ = std::vector<uint64_t>((uint64_t{1} << (32 - kPageBits)) / 64);  // pages a draw not yet done reads
+    std::vector<uint32_t> read_pages_;
+    std::vector<std::pair<uint64_t, uint64_t>> surfaces_;
+};
+RenderThread g_render;
 
 // A development aid: RR7_DRAWLOG=<n> logs every draw, clear and flip of the frame after the nth flip, in one line each;
 // RR7_DRAWLOG=busy, the frame after the first with more than 300 draws, some to a surface in main memory (a race's scene).
@@ -226,7 +444,8 @@ void trace_parts() {
 
 // One draw of vertices [first, first + count), with the state the methods have left.
 void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
-    static Draw d;  // (one, reused: only the RSX's thread draws)
+    static Draw one;  // (one, reused, when the RSX is one thread; else the render thread's next slot)
+    Draw& d = g_render.on ? g_render.next_draw() : one;
     if (!gather_draw(r.s, guest(), first, count, indexed, at, d)) return;
     // A development aid, never a way to play: RR7_SCENE_TEST=1 draws to main-memory surfaces (a race's scene) with no depth
     // test, culling or alpha test, to tell a fragment test's fault from the geometry's.
@@ -283,8 +502,16 @@ void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
         if (state(0x0a74)) g_logged_surfaces[d.depth.address != 0 ? d.depth.address : 0] = Surface{guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface"),
                                                                                                      state(0x022c), 0x100, state(0x0200) >> 16, state(0x0204) >> 16};
     }
-    renderer_draw(d);
+    if (!g_render.on) {
+        renderer_draw(d);
+        return;
+    }
+    d.vertex_constants = g_render.constants(r.s);  // (the state's own go on changing while the draw waits)
+    g_render.push_draw();
 }
+
+void clear_in_memory(uint32_t mask, uint32_t x0, uint32_t y0, uint32_t right, uint32_t bottom, uint32_t color_address, uint32_t color_pitch, uint32_t color_value,
+                     uint32_t depth_address, uint32_t depth_pitch, uint32_t depth_value);
 
 // CLEAR_SURFACE: the colour surface and the depth-stencil surface filled with their clear values: on the GPU, in the
 // renderer's batch, or (a clear of only some colour channels) in guest memory after a flush. The argument's bits: depth 1,
@@ -317,13 +544,27 @@ void clear(uint32_t mask, uint32_t at) {
             c.depth = (mask & 1) != 0, c.stencil = (mask & 2) != 0, c.depth_value = state(0x1d8c);
             c.depth_surface = {guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface"), state(0x022c), 2, width, height};
         }
-        renderer_clear(c);
+        if (g_render.on) g_render.push_clear(c);
+        else renderer_clear(c);
         return;
     }
-    renderer_flush("a clear");
+    // Some colour channels: in guest memory, after a flush (on the render thread, in turn, when there is one).
+    const uint32_t color_address = mask & 0xf0 ? guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface") : 0, color_pitch = state(0x020c);
+    const uint32_t color_value = state(0x1d90), depth_value = state(0x1d8c), depth_pitch = state(0x022c);
+    const uint32_t depth_address = mask & 3 ? guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface") : 0;
+    const auto fill = [=] {
+        renderer_flush("a clear");
+        clear_in_memory(mask, x0, y0, right, bottom, color_address, color_pitch, color_value, depth_address, depth_pitch, depth_value);
+    };
+    if (g_render.on) g_render.push(fill);
+    else fill();
+}
+
+void clear_in_memory(uint32_t mask, uint32_t x0, uint32_t y0, uint32_t right, uint32_t bottom, uint32_t color_address, uint32_t color_pitch, uint32_t color_value,
+                     uint32_t depth_address, uint32_t depth_pitch, uint32_t depth_value) {
     if (mask & 0xf0) {
-        const uint32_t address = guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface"), pitch = state(0x020c);
-        const uint32_t value = state(0x1d90);  // A8R8G8B8
+        const uint32_t address = color_address, pitch = color_pitch;
+        const uint32_t value = color_value;  // A8R8G8B8
         // The channels kept: a pixel is A, R, G, B in memory.
         const bool keep[4] = {!(mask & 0x80), !(mask & 0x10), !(mask & 0x20), !(mask & 0x40)};
         const uint8_t bytes[4] = {static_cast<uint8_t>(value >> 24), static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
@@ -335,8 +576,8 @@ void clear(uint32_t mask, uint32_t at) {
             }
     }
     if (mask & 3) {
-        const uint32_t address = guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface"), pitch = state(0x022c);
-        const uint32_t value = state(0x1d8c);  // depth in the top 24 bits, stencil in the bottom 8
+        const uint32_t address = depth_address, pitch = depth_pitch;
+        const uint32_t value = depth_value;  // depth in the top 24 bits, stencil in the bottom 8
         for (uint32_t y = y0; y < bottom; ++y)
             for (uint32_t x = x0; x < right; ++x) {
                 const uint32_t at_pixel = address + y * pitch + 4 * x;
@@ -382,22 +623,26 @@ void flip(uint32_t id, uint32_t at) {
     profile_flip(g_flips);
     if (!g_busy_frame && g_frame_draws > 300 && g_frame_main_memory) g_busy_frame = g_flips;
     g_frame_draws = 0, g_frame_main_memory = false;
-    renderer_flush("a flip");
     const DisplayBuffer b = display_buffer(id);
     if (!b.set) fatal("the RSX is to show display buffer %u, which the game never set (at offset %08x)", id, at);
     const VideoMode mode = video_mode();
     if (!mode.configured || mode.format != 0) fatal("a flip with the video output in format %u, which this runtime doesn't show yet", mode.format);
-    // Drawn by the renderer and still on the GPU: shown from there.
-    if (renderer_flip(kRsxLocal + b.offset, b.pitch, b.width, b.height)) return;
-    std::vector<uint8_t> rgba(size_t{b.width} * b.height * 4);
-    const uint8_t* from = guest_memory() + kRsxLocal + b.offset;
-    for (uint32_t y = 0; y < b.height; ++y)
-        for (uint32_t x = 0; x < b.width; ++x) {
-            const uint8_t* p = from + size_t{y} * b.pitch + 4 * x;  // X8R8G8B8: X, R, G, B in memory
-            uint8_t* q = rgba.data() + (size_t{y} * b.width + x) * 4;
-            q[0] = p[1], q[1] = p[2], q[2] = p[3], q[3] = 255;
-        }
-    present_frame(Frame{rgba.data(), -1, b.width, b.height});
+    const auto show = [b] {
+        renderer_flush("a flip");
+        // Drawn by the renderer and still on the GPU: shown from there.
+        if (renderer_flip(kRsxLocal + b.offset, b.pitch, b.width, b.height)) return;
+        std::vector<uint8_t> rgba(size_t{b.width} * b.height * 4);
+        const uint8_t* from = guest_memory() + kRsxLocal + b.offset;
+        for (uint32_t y = 0; y < b.height; ++y)
+            for (uint32_t x = 0; x < b.width; ++x) {
+                const uint8_t* p = from + size_t{y} * b.pitch + 4 * x;  // X8R8G8B8: X, R, G, B in memory
+                uint8_t* q = rgba.data() + (size_t{y} * b.width + x) * 4;
+                q[0] = p[1], q[1] = p[2], q[2] = p[3], q[3] = 255;
+            }
+        present_frame(Frame{rgba.data(), -1, b.width, b.height});
+    };
+    if (g_render.on) g_render.push(show);
+    else show();
 }
 
 // NV308A's image from the CPU: words given in the command stream (COLOR, 0xa400 on) written into the 2D surface from POINT,
@@ -416,8 +661,19 @@ void inline_word(uint32_t index, uint32_t word, uint32_t at) {
     if (!width || index >= width * height) fatal("an inline transfer's word %u, past its %u by %u (at offset %08x)", index, width, height, at);
     const uint32_t x = (point & 0xffff) + index % width, y = (point >> 16) + index / width;
     const uint32_t dest = guest_address(surface_location(state(0x6188)), state(0x630c), "an inline transfer's surface"), pitch = state(0x6304) >> 16;
-    if (index == 0)
-        renderer_guest_written(dest + (point >> 16) * pitch + (point & 0xffff) * 4, uint64_t{height - 1} * pitch + uint64_t{width} * 4, "an inline transfer");
+    if (index == 0) {
+        const uint32_t from = dest + (point >> 16) * pitch + (point & 0xffff) * 4;
+        const uint64_t bytes = uint64_t{height - 1} * pitch + uint64_t{width} * 4;
+        if (!g_render.on) {
+            renderer_guest_written(from, bytes, "an inline transfer");
+        } else {
+            // (Written here at once, in order with the draws gathered, unless a surface or a draw not yet done is there:
+            // then after the render thread has done everything before, its batch flushed if it drew there.)
+            const bool now = g_render.may_write(from, bytes);
+            g_render.push([from, bytes] { renderer_guest_written(from, bytes, "an inline transfer"); });
+            if (!now) g_render.drain();
+        }
+    }
     store32(dest + y * pitch + x * 4, word);
 }
 
@@ -473,15 +729,62 @@ bool may_hold(uint32_t header, uint32_t at) {
     return (header & 0x40000000u) ? method == 0x0068 : method <= 0x0068 && 0x0068 < method + 4 * count;
 }
 
+// A word the game may act on as soon as it is written (a label, the reference): after everything before it is drawn
+// and flushed (renderer.hpp), and (gcm.hpp's Hold) only once the RSX has read on past it.
+void report(const char* why, uint32_t address, uint32_t value, bool label) {
+    if (!g_render.on) {
+        renderer_flush(why);
+        rsx_reported();  // (before the word: the game may act on it at once)
+        store32(address, value);
+        if (label) trace::note(trace::Kind::Label, address, value);
+        return;
+    }
+    const uint64_t seq = g_render.pushed() + 1;  // (this one's)
+    g_render.push([why, address, value, label, seq] {
+        renderer_flush(why);
+        g_render.wait_read_on(seq);  // (gone on past it, as the Hold has it: no report outstanding)
+        store32(address, value);
+        if (label) trace::note(trace::Kind::Label, address, value);
+    });
+}
+
+// get as the game sees it, where the RSX is now, once the render thread has read everything before
+// (renderer_vertices_read). Handed on at every wait as well as at jumps: the game looks at get to know the RSX has
+// stopped (in one thread it was written after every command).
+uint32_t g_published = UINT32_MAX;  // (the last handed on)
+void publish_get(bool moved = false) {
+    if (!g_render.on || (r.get == g_published && !moved)) return;
+    g_published = r.get;
+    g_render.push([control = rsx_setup().control, get = r.get] {
+        renderer_vertices_read();
+        store32(control + 4, get);
+        rsx_get_moved();
+    });
+}
+// Before the RSX waits for what the game writes (a semaphore it acquires, a jump to itself): get where it is, everything
+// handed to the render thread done, and the blank it last waited for marked past (gcm.hpp).
+void settle() {
+    if (!g_render.on) return;
+    publish_get();
+    g_render.drain();
+    rsx_past_blank(rsx_waited_blank());
+}
+// Before it waits for anything else (put, a blank): get where it is, and the blank marked past once the render thread
+// has done what came before.
+void before_wait() {
+    if (!g_render.on) return;
+    publish_get();
+    g_render.read_on();
+    g_render.mark();
+}
+
 // A method that acts, or one not provided (rsx_state.hpp's run_method has the state methods, the vertex programs and
 // constants, and SET_BEGIN_END's ranges).
 void act(uint32_t method, uint32_t argument, uint32_t at) {
     switch (method) {
     // (Before every label, reference or wait, everything drawn so far is written back to guest memory: renderer.hpp.)
     case 0x0050:  // NV406E_SET_REFERENCE: the game's own mark of how far the RSX has got, readable beside put and get
-        renderer_flush("a reference");
-        rsx_reported();  // (before the word: the game may act on it at once)
-        store32(rsx_setup().control + 8, argument);
+        report("a reference", rsx_setup().control + 8, argument, false);
         return;
     case 0x0100:  // NO_OPERATION
         return;
@@ -491,31 +794,25 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         r.label = argument;
         return;
     case 0x006c:  // NV406E_SEMAPHORE_RELEASE: write it
-        renderer_flush("a semaphore release");
-        rsx_reported();
-        store32(label_address(r.label, at), argument);
-        trace::note(trace::Kind::Label, label_address(r.label, at), argument);
+        report("a semaphore release", label_address(r.label, at), argument, true);
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
-        renderer_flush("a semaphore wait");
+        if (g_render.on) g_render.push([] { renderer_flush("a semaphore wait"); });
+        else renderer_flush("a semaphore wait");
+        settle();
         timed(g_times.wait_label_ns, trace::kRsxLabel, [&] { return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now()); });
         trace::note(trace::Kind::Label, label_address(r.label, at), argument, 1);
         late_after_hold();
         return;
     case 0x1d70:  // BACK_END_WRITE_SEMAPHORE_RELEASE: write the label at SET_SEMAPHORE_OFFSET once everything drawn so far is in the surface.
-        renderer_flush("a back-end semaphore");
-        rsx_reported();
         // The chip writes the argument's red and blue bytes exchanged (the game's library exchanges them first, so the label reads as meant).
-        store32(label_address(state(0x1d6c), at), (argument & 0xff00ff00u) | ((argument & 0xff) << 16) | ((argument >> 16) & 0xff));
-        trace::note(trace::Kind::Label, label_address(state(0x1d6c), at), argument);
+        report("a back-end semaphore", label_address(state(0x1d6c), at), (argument & 0xff00ff00u) | ((argument & 0xff) << 16) | ((argument >> 16) & 0xff), true);
         return;
     case 0x1d74:  // TEXTURE_READ_SEMAPHORE_RELEASE: the same label, as given, once every texture read so far is done
-        renderer_flush("a texture-read semaphore");
-        rsx_reported();
-        store32(label_address(state(0x1d6c), at), argument);
-        trace::note(trace::Kind::Label, label_address(state(0x1d6c), at), argument);
+        report("a texture-read semaphore", label_address(state(0x1d6c), at), argument, true);
         return;
     case kMethodWaitFlip:  // (the runtime's own) wait until the last flip has been shown
+        if (g_flip_shown_at) before_wait();
         if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
         return;
     case 0x1d94:  // CLEAR_SURFACE
@@ -527,6 +824,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         // ahead of the display. (Flips shown at once let the RSX's thread run ahead of the game: it reached the jump the
         // game ends each frame's commands with before the game had written where it leads, and ran on through zeroes.)
         if (flip_mode() != 1) {
+            if (g_flip_shown_at) before_wait();
             if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
             const uint64_t shown_at = next_vertical_blank();
             if (g_times.every && g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
@@ -586,7 +884,9 @@ void serve() {
     // And the edge flag (SET_EDGE_FLAG) on, as OpenGL starts it (*a stated choice*: what the system leaves isn't known here).
     r.s.state[0x1454 / 4] = 1;
     g_survey = std::getenv("RR7_RSX_SURVEY") != nullptr;
-    renderer_on_rsx_thread();
+    const char* const split = std::getenv("RR7_RSX_SPLIT");
+    if (split && std::strcmp(split, "1") == 0 && !g_survey && !std::getenv("RR7_DRAWLOG")) g_render.start();
+    else renderer_on_rsx_thread();
     trace::t_thread = trace::kRsxThread;
     if (const char* every = std::getenv("RR7_FRAME_TIMES")) {
         g_times.every = std::strtoull(every, nullptr, 10);
@@ -615,14 +915,20 @@ void serve() {
             // results through a label, a wait or a flip, which flush at once; this is for one that watches get.)
             if (idle == 0) idle_since = std::chrono::steady_clock::now(), idle_flushed = false;
             if (!idle_flushed && std::chrono::steady_clock::now() - idle_since > std::chrono::milliseconds(2)) {
-                renderer_flush("the RSX idle");
+                if (g_render.on) g_render.push([] { renderer_flush("the RSX idle"); });
+                else renderer_flush("the RSX idle");
                 idle_flushed = true;
             }
             if (g_survey && std::chrono::steady_clock::now() > g_survey_ends) end_survey();
             // Nothing to do. (The console's RSX is told when put moves; here the game's own code moves it in memory, so it is
             // waited for as rsx_wait_word does it, gcm.hpp: woken when it moves, or soon after; until the idle flush is due.)
-            if (idle == 0) renderer_vertices_read();
-            if (idle++ == 0) rsx_get_moved();  // (the command buffer's callback may wait for the RSX to have stopped)
+            if (g_render.on) {
+                ++idle;
+                before_wait();  // (get as the game sees it: publish_get)
+            } else {
+                if (idle == 0) renderer_vertices_read();
+                if (idle++ == 0) rsx_get_moved();  // (the command buffer's callback may wait for the RSX to have stopped)
+            }
             timed(g_times.wait_put_ns, trace::kRsxPut, [&] {
                 return rsx_wait_word(control, put, false, idle_since,
                                      !idle_flushed ? idle_since + std::chrono::milliseconds(2) : g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
@@ -634,11 +940,13 @@ void serve() {
         if (!address) fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load32(address);
         if (!may_hold(header, r.get)) rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
+        if (g_render.on) g_render.read_on();
         // A zero word where a jump lands: the game's trampoline (it ends each frame's commands with a jump to 0x1b00,
         // and writes there a jump on to the next frame's) not yet visible to this thread, though put has moved past it.
         // Executed, its zeroes run on as no-ops through whatever memory follows. It is waited for, a while: what it
         // becomes, and after how long, are logged (the first 20), and if it stays zero it is run as it is.
         if (header == 0 && after_transfer) {
+            before_wait();
             const auto from = std::chrono::steady_clock::now();
             uint32_t now = 0;
             now = timed(g_times.wait_jump_ns, trace::kRsxJump, [&] { return rsx_wait_word(address, 0, false, from, from + std::chrono::milliseconds(250)); });
@@ -656,7 +964,12 @@ void serve() {
             next = header & 0x1ffffffcu;
             if (next != r.get) note_transfer(r.get, next);
             if (next == r.get) {  // to itself: the game's way of holding the RSX here until it writes over it
-                renderer_flush("a jump to itself");
+                if (g_render.on) {
+                    g_render.push([] { renderer_flush("a jump to itself"); });
+                    settle();
+                } else {
+                    renderer_flush("a jump to itself");
+                }
                 if (g_survey && std::chrono::steady_clock::now() > g_survey_ends) end_survey();
                 timed(g_times.wait_jump_ns, trace::kRsxJump, [&] {
                     return rsx_hold_word(address, header, false, std::chrono::steady_clock::now(), g_survey ? g_survey_ends : std::chrono::steady_clock::time_point::max());
@@ -694,6 +1007,12 @@ void serve() {
         }
         after_transfer = transferred;
         r.get = next;
+        if (g_render.on) {
+            // (get moves for the game once the render thread has read everything before: renderer_vertices_read. Between
+            // jumps the game sees it only when the RSX runs out of commands or waits.)
+            if (transferred) publish_get(true);
+            continue;
+        }
         if (transferred) renderer_vertices_read();  // (before get leaves a piece of the buffer: the game may reuse it)
         store32(control + 4, next);
         if (transferred) rsx_get_moved();  // (the command buffer's callback may wait for get to leave a piece)

@@ -76,6 +76,13 @@ uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono
                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
 void rsx_reported();
 void rsx_reads_on();
+// The RSX split in two threads (rsx.cpp): the commands' thread waits, and the render thread does what it was handed in
+// order. Whatever the RSX does after a blank it waited for is done only once the render thread has done it, so the
+// waits leave marking that (for the vertical blank's thread: g_rsx_past_blank, gcm.cpp) to the caller, which hands the
+// render thread a mark of the blank waited for at the time (rsx_waited_blank) to make in turn (rsx_past_blank).
+void rsx_waits_mark(bool mark);
+uint64_t rsx_waited_blank();
+void rsx_past_blank(uint64_t n);
 // A guest thread calls into the system (kernel.cpp): if the RSX waits for a word that has come, it is woken; if the RSX is
 // let go from a hold, the thread waits until it has gone on. A few loads when the RSX isn't waiting.
 void rsx_poke();

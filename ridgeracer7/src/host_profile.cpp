@@ -66,8 +66,12 @@ struct HostThread {
     std::string name;
     HANDLE handle;
     uint64_t samples = 0;
+    // Its processor time and the wall clock at its first sample in the window and at its last (100 ns units): how much of
+    // a core it took, whatever its samples say (a sample finds a thread in a wait as readily as at work).
+    uint64_t cpu_first = 0, cpu_last = 0, wall_first = 0, wall_last = 0;
     std::unordered_map<uint64_t, uint64_t> self;   // by address: the function it was in
     std::unordered_map<uint64_t, uint64_t> under;  // by address: a function on its stack (each address once a sample)
+    std::unordered_map<uint64_t, uint64_t> from;   // by address: where the function it was in was called from
 };
 
 std::mutex g_mutex;
@@ -110,8 +114,16 @@ void sample() {
             const int n = walk(t.handle, pcs);
             ResumeThread(t.handle);
             if (!n) continue;
+            FILETIME created, ended, kernel, user, now;
+            if (GetThreadTimes(t.handle, &created, &ended, &kernel, &user)) {
+                GetSystemTimeAsFileTime(&now);
+                const auto ticks = [](const FILETIME& f) { return (uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
+                t.cpu_last = ticks(kernel) + ticks(user), t.wall_last = ticks(now);
+                if (!t.samples) t.cpu_first = t.cpu_last, t.wall_first = t.wall_last;
+            }
             ++t.samples;
             ++t.self[pcs[0]];
+            if (n > 1) ++t.from[pcs[1] - 1];
             for (int i = 0; i < n; ++i) {
                 const uint64_t pc = i ? pcs[i] - 1 : pcs[i];  // (a return address is past its call)
                 bool again = false;
@@ -202,13 +214,16 @@ void host_profile_report() {
     const std::lock_guard lock(g_mutex);
     for (const HostThread& t : g_threads) {
         if (t.samples < 100) continue;
-        qilin::rt::log("profile: host thread %s, %llu samples; by its own time, then by the time under each:", t.name.c_str(), static_cast<unsigned long long>(t.samples));
+        const double core = t.wall_last > t.wall_first ? 100.0 * static_cast<double>(t.cpu_last - t.cpu_first) / static_cast<double>(t.wall_last - t.wall_first) : 0.0;
+        qilin::rt::log("profile: host thread %s, %llu samples, %.0f%% of a core; by its own time, then by the time under each:", t.name.c_str(),
+                       static_cast<unsigned long long>(t.samples), core);
         report("own  ", t.self, t.samples, 30);
         report("under", t.under, t.samples, 40);
         // RR7_PROFILE_LINES: by source line too (its own time, and the calls a line makes).
         if (std::getenv("RR7_PROFILE_LINES")) {
             report("line ", t.self, t.samples, 60, true);
             report("calls", t.under, t.samples, 80, true);
+            report("from ", t.from, t.samples, 40, true);  // (the line that called where it was: an inlined operation's out-of-line part's caller)
         }
     }
 #endif

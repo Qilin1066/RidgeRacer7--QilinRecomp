@@ -316,7 +316,7 @@ if(QILIN_HOST)
     endforeach()
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp host/src/audio.cpp
-                host/src/paths.cpp host/src/capture.cpp)
+                host/src/paths.cpp host/src/capture.cpp host/src/image.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
     target_link_libraries(qilin_host PUBLIC qilin_volk qilin_paths PRIVATE SDL3::SDL3-static qilin_warnings)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
@@ -402,6 +402,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/atrac.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
+    ridgeracer7/src/texture_packs.cpp
     ridgeracer7/src/spu.cpp
     ridgeracer7/src/spurs.cpp
     ridgeracer7/src/sync.cpp
@@ -445,7 +446,7 @@ endif()
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
 add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
     ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
-    ridgeracer7/src/host_profile.cpp)
+    ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
 if(WIN32)

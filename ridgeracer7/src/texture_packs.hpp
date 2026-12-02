@@ -1,0 +1,99 @@
+// Texture packs, as the other Qilin recomps have them (Toy Commander's design): each of the game's textures is known by its
+// size and a hash of what the game gave the RSX for it (its bytes, its format and its channels' remap: not its address),
+// named "<width>x<height>_<hash>.png". With dumping on, each texture decoded is saved once a run to the dump folder under
+// that name (a file already there is kept); PNG files so named in the load folder, or in folders in it, are drawn in their
+// textures' place, at any size (mipmapped where the original is and the replacement's sides are powers of two). Files are
+// read, decoded and given their levels, and dumps written, on a thread of their own: a frame never waits for the disk or
+// a PNG coder; a texture is drawn as the game has it until its replacement is ready.
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace rr7 {
+
+// "<width>x<height>_<16 hex digits>.png", and back (false for a name that isn't one).
+std::string pack_name(uint32_t width, uint32_t height, uint64_t hash);
+bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash);
+// The hash a texture is named by: its guest bytes' hash, with its format and remap.
+uint64_t pack_key(uint64_t bytes_hash, uint32_t format, uint32_t remap);
+
+// A replacement ready to upload: RGBA8 (bytes R, G, B, A), every level one after the other, from the largest.
+struct PackImage {
+    uint32_t width = 0, height = 0, levels = 1;
+    std::vector<uint32_t> pixels;
+};
+// The levels below the largest, each the average of 2x2 of the one above (a side of 1 stays 1), after it in `px`.
+void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
+
+class TexturePacks {
+public:
+    TexturePacks();
+    ~TexturePacks();
+    TexturePacks(const TexturePacks&) = delete;
+    TexturePacks& operator=(const TexturePacks&) = delete;
+
+    // Any thread: the folders (empty: none), or the load folder read again (`reload`). The RSX's thread takes it up at
+    // its next update().
+    void configure(const std::filesystem::path& load, const std::filesystem::path& dump);
+    void reload();
+
+    // ---- The RSX's thread ----
+    // Takes up a change: the load folder indexed again, what was read dropped. True when anything changed (every
+    // texture is then looked at again: generation()).
+    bool update();
+    uint64_t generation() const { return generation_; }
+    bool active() const { return !index_.empty() || !dump_.empty(); }
+    bool dumping() const { return !dump_.empty(); }
+    // Whether the load folder has a replacement for this name; the replacement, once it has been read (else null, and
+    // it is asked for, once).
+    bool has(const std::string& name) const { return index_.contains(name); }
+    bool ready(const std::string& name) const { return ready_.contains(name); }
+    const PackImage* replacement(const std::string& name, bool mipmapped);
+    // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
+    bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
+    void dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
+    uint32_t replaced() const { return replaced_; }
+
+private:
+    void run();
+
+    // Asked from any thread (configure, reload).
+    std::mutex asked_m_;
+    std::filesystem::path asked_load_, asked_dump_;
+    bool asked_ = false;
+    // The RSX's thread's.
+    std::filesystem::path load_, dump_;
+    std::unordered_map<std::string, std::filesystem::path> index_;
+    std::unordered_map<std::string, std::unique_ptr<PackImage>> ready_;
+    std::unordered_set<std::string> requested_, dumped_;
+    uint64_t generation_ = 0;
+    uint32_t replaced_ = 0;
+    // The worker: jobs in, replacements out.
+    struct Job {
+        uint64_t generation;
+        std::string name;
+        std::filesystem::path file;
+        bool mipmapped = false, save = false;
+        uint32_t width = 0, height = 0;
+        std::vector<uint32_t> pixels;
+    };
+    std::mutex m_;
+    std::condition_variable work_;
+    std::deque<Job> queue_;
+    std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
+    std::vector<uint64_t> done_generation_;
+    bool stop_ = false;
+    std::thread thread_;  // last: it starts once the rest is made
+};
+
+}  // namespace rr7

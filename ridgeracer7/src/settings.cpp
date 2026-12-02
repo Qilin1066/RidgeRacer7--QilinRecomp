@@ -290,6 +290,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.render_resolution, 1, 4)) return false;
             } else if (name == "anisotropy") {
                 if (!number(s.anisotropy, 1, 16) || (s.anisotropy & (s.anisotropy - 1))) return fail("anisotropy is 1, 2, 4, 8 or 16");
+            } else if (name == "texture_packs") {
+                if (!boolean(s.texture_packs)) return false;
+            } else if (name == "dump_textures") {
+                if (!boolean(s.dump_textures)) return false;
             } else if (name == "smaa") {
                 if (!boolean(s.smaa)) return false;
             } else if (name == "fsr") {
@@ -318,7 +322,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth render_resolution anisotropy smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution anisotropy texture_packs dump_textures smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -414,6 +418,11 @@ std::string settings_text(const Settings& s) {
         "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
+        "# texture_packs: PNG files named <width>x<height>_<hash>.png in textures/load in the data folder (or in folders in\n"
+        "# it) are drawn in their textures' place, at any size. dump_textures: every texture drawn is saved there, so named,\n"
+        "# to textures/dump, once.\n"
+        "texture_packs = " + b(s.texture_packs) + "\n"
+        "dump_textures = " + b(s.dump_textures) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
         "smaa = " + b(s.smaa) + "\n"

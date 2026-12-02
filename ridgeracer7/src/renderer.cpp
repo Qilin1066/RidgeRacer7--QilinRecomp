@@ -29,6 +29,7 @@
 #include "render_pool.hpp"
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
+#include "texture_packs.hpp"
 #include "machine.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/report.hpp"
@@ -210,6 +211,9 @@ struct CachedTexture : Watch {
     // were last decoded from guest memory.
     std::array<const SurfaceEntry*, 6> copied{};
     std::array<uint64_t, 6> copied_version{};
+    // Texture packs: the packs' generation it was last looked at in, and whether its replacement is being read.
+    uint64_t pack_generation = 0;
+    bool pack_waiting = false;
 };
 
 // ---- textures' pages kept read-only ----
@@ -621,6 +625,23 @@ struct Renderer {
         VkBuffer index_buffer = VK_NULL_HANDLE;  // bound at offset 0: a draw's indices found by their first's number
     } bound;
     std::unordered_map<std::array<uint32_t, 6>, CachedTexture, WordsHash> textures;  // by address, format, size, pitch, remap and cube
+    TexturePacks packs;  // replacements and dumps (texture_packs.hpp)
+    // Texture images let go (a replacement of another size, or the original again), with the descriptor sets that held
+    // them: freed once the batch that let them go is no longer in flight.
+    struct RetiredTexture {
+        host::Image image;
+        TexturePool::Slot slot;
+        std::vector<VkDescriptorSet> sets;
+        uint64_t batch;
+    };
+    std::vector<RetiredTexture> retired_textures;
+    // Textures decoded in the batch being recorded to dump (texture_packs.hpp), at their places in its arena.
+    struct PendingDump {
+        VkDeviceSize at;
+        uint32_t width, height;
+        std::string name;
+    };
+    std::vector<PendingDump> pending_dumps;
     TexturePool texture_pool;  // their images' memory
     // The textures hashed (or found watched) in the batch checked_batch: those a write to guest memory may make hash again
     // (renderer_guest_written), without going through them all.
@@ -1083,6 +1104,12 @@ std::string renderer_vulkan_calls(double flips) {
 
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
+void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump) {
+    if (g_renderer) g_renderer->packs.configure(load, dump);
+}
+void renderer_reload_texture_packs() {
+    if (g_renderer) g_renderer->packs.reload();
+}
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
@@ -1744,6 +1771,7 @@ void write_constants_set(Renderer& r) {
 // timestamps (waited for, if the batch that last had them is still in flight).
 void begin_batch(Renderer& r) {
     if (r.recording) return;
+    r.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     Renderer::Batch& b = r.batches[r.flushes % kBatchesInFlight];
     finish_batch(r, b);
     host::check(vkResetDescriptorPool(r.gpu->device, b.descriptors, 0), "vkResetDescriptorPool");
@@ -1782,6 +1810,20 @@ void renderer_flush(const char* why) {
     }
     Renderer& r = *g_renderer;
     const host::Gpu& gpu = *r.gpu;
+    // Texture packs: the batch's textures to dump, out of its arena (decoded there by now), to the packs' worker.
+    for (const Renderer::PendingDump& p : r.pending_dumps) {
+        std::vector<uint32_t> rgba(size_t{p.width} * p.height);
+        std::memcpy(rgba.data(), arena_at(r, p.at), rgba.size() * 4);
+        r.packs.dump(p.name, p.width, p.height, std::move(rgba));
+    }
+    r.pending_dumps.clear();
+    std::erase_if(r.retired_textures, [&](Renderer::RetiredTexture& t) {
+        if (r.flushes < t.batch + kBatchesInFlight + 1) return false;
+        if (!t.sets.empty()) vkFreeDescriptorSets(gpu.device, r.lasting_pool, static_cast<uint32_t>(t.sets.size()), t.sets.data());
+        t.image.destroy(gpu);
+        r.texture_pool.release(t.slot);
+        return true;
+    });
     end_rendering(r);
     vkCmdWriteTimestamp2(r.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, r.timestamps, 1);
     // (Written back when touched, a surface is copied off the GPU only then: write_back_pages.)
@@ -2208,6 +2250,8 @@ void renderer_draw(const Draw& d) {
         uint32_t faces;
         std::array<SurfaceEntry*, 6> surfaces;
         bool copy;
+        const PackImage* replacement = nullptr;  // texture packs: drawn in the texture's place (`texels` its layout)
+        std::string dump_name;                    // ...or the texture, as decoded, to dump under this name
     };
     static std::vector<Upload> uploads;  // (kept between draws, emptied below: only the RSX's thread draws)
     lap(DrawStep::surfaces);
@@ -2283,6 +2327,15 @@ void renderer_draw(const Draw& d) {
             } else {
                 up.decode = false;
             }
+            // Texture packs: a 2D texture from guest memory is decoded again when the packs have changed since it was last
+            // looked at, or its replacement has been read since (texture_packs.hpp).
+            if (!held && r.packs.active() && !((fs.cube_textures >> u) & 1) && up.cached->hash) {
+                if (up.cached->pack_generation != r.packs.generation())
+                    up.cached->pack_generation = r.packs.generation(), up.decode = true;
+                else if (up.cached->pack_waiting &&
+                         r.packs.ready(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
+                    up.decode = true;
+            }
             up.ahead = up.cached->used != r.flushes;
             up.cached->used = r.flushes;
             const auto fields = decode_sampler(t);
@@ -2305,6 +2358,24 @@ void renderer_draw(const Draw& d) {
         auto layout = texture_layout(t);
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
+        up.replacement = nullptr, up.dump_name.clear();
+        if (r.packs.active() && up.texels.faces == 1 && up.cached->hash) {
+            const std::string name = pack_name(up.texels.width, up.texels.height, pack_key(up.cached->hash, t.format, t.remap));
+            up.cached->pack_waiting = r.packs.has(name);
+            if (const PackImage* p = up.cached->pack_waiting ? r.packs.replacement(name, up.texels.levels > 1) : nullptr) {
+                // (Its replacement, ready: every level, one after the other, as decode_texels lays them out.)
+                up.replacement = p, up.cached->pack_waiting = false;
+                TextureLayout l;
+                l.width = p->width, l.height = p->height, l.levels = std::min(p->levels, kMostTextureLevels), l.faces = 1;
+                size_t offset = 0;
+                for (uint32_t level = 0; level < l.levels; ++level)
+                    l.level_offset[level] = offset, offset += size_t{std::max(1u, l.width >> level)} * std::max(1u, l.height >> level) * 4;
+                l.bytes = offset, l.guest_bytes = up.texels.guest_bytes;
+                up.texels = l;
+            } else if (r.packs.want_dump(name)) {
+                up.dump_name = name;
+            }
+        }
         ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
     }
     g_stats.texture_ns += since(texture_start);
@@ -2453,6 +2524,18 @@ void renderer_draw(const Draw& d) {
         for (size_t i = 0; i < uploads.size(); ++i) {
             Upload& up = uploads[i];
             host::Image& image = up.cached->image;
+            if (image.image && up.decode && !up.faces && (image.width != up.texels.width || image.height != up.texels.height || image.levels != up.texels.levels)) {
+                // (A replacement of another size, or the original again: the image let go once no batch in flight uses it,
+                // with the kept descriptor sets that hold it.)
+                Renderer::RetiredTexture gone{image, up.cached->slot, {}, r.flushes};
+                std::erase_if(r.lasting_sets, [&](const auto& entry) {
+                    for (uint32_t k = 0; k < entry.first.count; ++k)
+                        if (entry.first.views[k] == image.view) return gone.sets.push_back(entry.second.set), true;
+                    return false;
+                });
+                r.retired_textures.push_back(std::move(gone));
+                image = {}, up.cached->slot = {};  // (the next set bound holds the new image's view: a set of its own)
+            }
             if (!image.image) {
                 const Clock::time_point image_start = Clock::now();
                 image = texture_image(gpu, up.texels, r.texture_pool, up.cached->slot);
@@ -2496,8 +2579,10 @@ void renderer_draw(const Draw& d) {
             // (Decoded straight into the arena: by a worker when large, before the batch is submitted, like the vertices.)
             const VkDeviceSize at = arena_take(r, up.texels.bytes);
             arena_wrote(kArenaTexels, up.texels.bytes);
-            if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at));
+            if (up.replacement) std::memcpy(arena_at(r, at), up.replacement->pixels.data(), up.texels.bytes);
+            else if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at));
             else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels});
+            if (!up.dump_name.empty()) r.pending_dumps.push_back({at + up.texels.level_offset[0], up.texels.width, up.texels.height, up.dump_name});
             const VkCommandBuffer copy_cmd = up.ahead ? r.uploads : cmd;
             if (up.ahead) begin_uploads(r);
             transition_texture(copy_cmd, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);

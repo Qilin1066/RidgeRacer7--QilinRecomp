@@ -175,6 +175,7 @@ struct RendererTimes {
     uint64_t gpu_draw_ns = 0;  // the GPU's own time on the batches finished
     uint64_t program_ns = 0, vertex_ns = 0, constant_ns = 0;  // parts of draw_ns: the programs found, the vertices and indices, the constants
     uint64_t watched_bytes = 0, watch_faults = 0;  // textures' bytes not hashed (their pages read-only), and writes to such pages
+    uint64_t kept_vertex_bytes = 0;  // vertices' bytes drawn from a run kept between draws, not converted again
     uint64_t pipeline_ns = 0;  // pipelines made when a draw needed them (part of draw_ns)
     uint64_t arena_bytes = 0;  // written by the CPU into the arenas (vertices, indices, constants, texels)
     uint64_t evicted = 0, evict_ns = 0;  // textures let go at flushes (a few a flush, once the cache is past its size), and the time

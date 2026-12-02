@@ -180,9 +180,22 @@ private:
 
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
 inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 8;
+// The runs of vertices known (kept or not) past which those long unused are forgotten, at most kForgottenPerFlush at a flush.
+inline constexpr size_t kMostKnownRuns = 16384, kForgottenPerFlush = 256;
+// What a texture or a run of vertices kept between draws has of the watch on its guest pages (write_watch, below): while
+// `watched`, its pages are read-only and nothing has written them since its bytes hashed as it holds them, so it isn't
+// hashed again. Cleared by renderer_fault, on whichever thread writes there.
+struct Watch {
+    std::atomic<bool> watched{false};
+    bool registered = false;                // its pages are in g_watched_pages (the RSX's thread, with g_watch_mutex)
+    uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
+    uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
+    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
+};
+
 // A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
 // covers hash differently.
-struct CachedTexture {
+struct CachedTexture : Watch {
     host::Image image;
     TexturePool::Slot slot;  // where its image's memory is (image.memory is null when in a block)
     uint64_t hash = 0;
@@ -194,13 +207,6 @@ struct CachedTexture {
     // were last decoded from guest memory.
     std::array<const SurfaceEntry*, 6> copied{};
     std::array<uint64_t, 6> copied_version{};
-    // Watched (write_watch below): its guest pages are read-only, and nothing has written them since its bytes hashed as
-    // `hash`, so it isn't hashed again. Cleared by renderer_fault, on whichever thread writes there.
-    std::atomic<bool> watched{false};
-    bool registered = false;              // its pages are in g_watched_pages (the RSX's thread, with g_watch_mutex)
-    uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
-    uint32_t unchanged = 0;               // uses in a row its bytes hashed as before
-    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
 };
 
 // ---- textures' pages kept read-only ----
@@ -214,7 +220,7 @@ struct CachedTexture {
 // pending unwatches its pages first, as does host code about to write guest memory (renderer_guest_access).
 constexpr uint32_t kUnchangedToWatch = 2, kMostWatchFaults = 4;
 std::mutex g_watch_mutex;  // (taken after g_pending_mutex, never before)
-std::map<uint64_t, std::vector<CachedTexture*>> g_watched_pages;  // read-only pages, by number, and the textures watching each
+std::map<uint64_t, std::vector<Watch*>> g_watched_pages;  // read-only pages, by number, and the textures watching each
 std::atomic<uint64_t> g_watch_faults{0};
 bool write_watch() {
     static const bool on = faults_handled() && !std::getenv("RR7_HASH_TEXTURES");
@@ -222,22 +228,22 @@ bool write_watch() {
 }
 
 // Pages [from, to) (numbers) made writable again, and removed: g_watch_mutex held.
-void release_pages(std::map<uint64_t, std::vector<CachedTexture*>>::iterator first, std::map<uint64_t, std::vector<CachedTexture*>>::iterator last) {
+void release_pages(std::map<uint64_t, std::vector<Watch*>>::iterator first, std::map<uint64_t, std::vector<Watch*>>::iterator last) {
     const uint64_t page = guest_page_size();
     while (first != last) {
         // (Runs of consecutive pages at once.)
         uint64_t run_from = first->first, run_to = run_from + 1;
-        for (CachedTexture* t : first->second) t->watched.store(false, std::memory_order_release);
+        for (Watch* t : first->second) t->watched.store(false, std::memory_order_release);
         first = g_watched_pages.erase(first);
         while (first != last && first->first == run_to) {
-            for (CachedTexture* t : first->second) t->watched.store(false, std::memory_order_release);
+            for (Watch* t : first->second) t->watched.store(false, std::memory_order_release);
             first = g_watched_pages.erase(first), ++run_to;
         }
         guest_protect(run_from * page, run_to * page, true);
     }
 }
 
-// Every texture watching a page of guest bytes [from, to) is changed, and those pages writable. Any thread.
+// Everything watching a page of guest bytes [from, to) is changed, and those pages writable. Any thread.
 void unwatch_bytes(uint64_t from, uint64_t to) {
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_watch_mutex);
@@ -245,8 +251,8 @@ void unwatch_bytes(uint64_t from, uint64_t to) {
     release_pages(g_watched_pages.lower_bound(from / page), g_watched_pages.lower_bound((to + page - 1) / page));
 }
 
-// A texture no longer watched: off its pages (each writable again once no texture watches it). The RSX's thread.
-void unwatch_texture(CachedTexture& t) {
+// A texture or run no longer watched: off its pages (each writable again once nothing watches it). The RSX's thread.
+void unwatch(Watch& t) {
     if (!t.registered) return;
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_watch_mutex);
@@ -267,8 +273,8 @@ void unwatch_texture(CachedTexture& t) {
 std::vector<SurfaceEntry*> g_pending;
 std::mutex g_pending_mutex;
 
-// Watches a texture whose guest bytes [address, address + bytes) its image holds as they are now. The RSX's thread.
-void watch_texture(CachedTexture& t, uint32_t address, uint64_t bytes) {
+// Watches a texture or run whose guest bytes [address, address + bytes) it holds as they are now. The RSX's thread.
+void watch_pages(Watch& t, uint32_t address, uint64_t bytes) {
     const uint64_t page = guest_page_size();
     const uint64_t from = address / page, to = (address + bytes + page - 1) / page;
     const std::lock_guard pending_lock(g_pending_mutex);
@@ -286,12 +292,12 @@ void watch_texture(CachedTexture& t, uint32_t address, uint64_t bytes) {
     t.watched.store(true, std::memory_order_release);
 }
 
-// A write fault at this page (number): every texture watching it changed, the page writable. Any thread.
+// A write fault at this page (number): everything watching it changed, the page writable. Any thread.
 bool watch_fault(uint64_t page_number) {
     const std::lock_guard lock(g_watch_mutex);
     const auto it = g_watched_pages.find(page_number);
     if (it == g_watched_pages.end()) return false;
-    for (CachedTexture* t : it->second) t->watch_faults.fetch_add(1, std::memory_order_relaxed);
+    for (Watch* t : it->second) t->watch_faults.fetch_add(1, std::memory_order_relaxed);
     release_pages(it, std::next(it));
     g_watch_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -350,6 +356,7 @@ constexpr uint32_t kBatchesInFlight = 3;               // submitted and not wait
 // memory both the GPU's own and the CPU's to write, where there is enough of it (shared memory, as a Raspberry Pi's or an
 // integrated GPU's, or a discrete GPU's whole memory open to the CPU); else in the CPU's, which the GPU reads across the bus.
 // Never read by the CPU (it may be write-combined). Either way written in place: nothing is staged and copied.
+bool g_arenas_shared = false;  // (the arenas are in memory the GPU and the CPU share: arena_buffer)
 host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     constexpr VkBufferUsageFlags usage =
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -364,6 +371,7 @@ host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     // (Said once, the first time.)
     static bool told = false;
     const auto tell = [](bool shared_memory) {
+        g_arenas_shared = shared_memory;
         if (!told) qilin::rt::log("the renderer's arenas are in %s, written in place", shared_memory ? "memory the GPU and the CPU share" : "the CPU's memory (the GPU reads them across the bus)");
         told = true;
     };
@@ -390,6 +398,89 @@ host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     return b;
 }
 constexpr VkDeviceSize kArenaBytes = 64u << 20;        // vertices, indices, constants and texels of a batch
+
+// ---- vertices kept between draws ----
+// A race frame's draws read about 38 MB of vertices, and nearly all of it (99%, surveyed on Lakeshore Drive) is a run of
+// bytes drawn before and unchanged since: converted again every frame, it kept three worker threads at a sixth of a core
+// each. So a run (an attribute's vertices from an address, in a format, so many of them) whose bytes hash as they did when
+// it was last drawn is converted once more into a place of its own, kept, and drawn from there while it stays so: its
+// guest pages watched as a texture's are (read-only, a write by any thread found by renderer_fault), else hashed again
+// once a batch. A run whose bytes have changed is converted into the arena as before, and its place let go once no batch
+// in flight can read it. RR7_KEEP_VERTICES=0 keeps none (a development aid).
+struct KeptRun : Watch {
+    uint64_t hash = 0;
+    uint64_t used = UINT64_MAX;     // the batch it was last drawn in (none yet)
+    uint64_t checked = UINT64_MAX;  // the batch its bytes were last found unchanged in (hashed, or watched)
+    uint32_t address = 0;           // its guest bytes [address, address + bytes)
+    uint64_t bytes = 0;
+    int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
+    VkDeviceSize at = 0, size = 0;
+};
+struct RunKey {
+    uint32_t address, format, count;
+    uint8_t f;
+    bool operator==(const RunKey&) const = default;
+};
+struct RunKeyHash {
+    size_t operator()(const RunKey& k) const {
+        uint64_t h = ((uint64_t{k.address} << 32) | k.count) * 0x9e3779b97f4a7c15ull;
+        h ^= ((uint64_t{k.format} << 8) | k.f) * 0xc2b2ae3d27d4eb4full;
+        return static_cast<size_t>(h ^ (h >> 29));
+    }
+};
+// A buffer in the GPU's own memory, for vertices copied into it (the CPU never writes it).
+host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
+    host::Buffer b;
+    b.size = size;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = size, bci.usage = usage;
+    host::check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
+    host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
+    return b;
+}
+// Their places, in blocks (at most kMostBlocks): where the arenas are in memory the GPU and the CPU share, of that memory,
+// a run converted straight into its place; else in the GPU's own memory, a run converted into the arena as before and
+// copied from there into its place ahead of the batch's draws, once. (In the CPU's memory, which a discrete GPU without a
+// window onto its whole memory reads across the bus, the kept runs doubled the GPU's time a frame: 2.1 ms to 4.6 on
+// Lakeshore Drive, read from many places where the arena had each draw's together.)
+class VertexKeep {
+public:
+    bool in_place() const { return g_arenas_shared; }
+    static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{32} << 20;
+    static constexpr size_t kMostBlocks = 8;
+    struct Place {
+        int32_t block;
+        VkDeviceSize at;
+    };
+    std::optional<Place> take(const host::Gpu& gpu, VkDeviceSize size) {
+        if (size > kBlockBytes / 4) return std::nullopt;  // (a run that large is left to the arena)
+        for (size_t i = 0; i <= blocks_.size(); ++i) {
+            if (i == blocks_.size()) {
+                if (blocks_.size() >= kMostBlocks) return std::nullopt;
+                blocks_.push_back(Block{in_place() ? arena_buffer(gpu, kBlockBytes)
+                                                   : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
+                                        BlockSpace(kBlockBytes)});
+            }
+            if (const auto at = blocks_[i].space.take(size, 16)) return Place{static_cast<int32_t>(i), *at};
+        }
+        return std::nullopt;
+    }
+    void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, size); }
+    VkBuffer buffer(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.buffer; }
+    uint8_t* at(int32_t block, VkDeviceSize offset) const { return static_cast<uint8_t*>(blocks_[static_cast<size_t>(block)].memory.mapped) + offset; }
+
+private:
+    struct Block {
+        host::Buffer memory;
+        BlockSpace space;
+    };
+    std::vector<Block> blocks_;  // (never freed: the runs come and go within them)
+};
 
 struct Renderer {
     host::Gpu* gpu = nullptr;
@@ -485,6 +576,20 @@ struct Renderer {
     // (renderer_guest_written), without going through them all.
     std::vector<CachedTexture*> checked_now;
     uint64_t checked_batch = UINT64_MAX;
+    // Runs of vertices kept between draws (KeptRun, above), their places, those found unchanged in the batch kept_batch
+    // (renderer_guest_written), and places let go to be freed once the batch that let them go is no longer in flight.
+    std::unordered_map<RunKey, KeptRun, RunKeyHash> kept_runs;
+    VertexKeep vertex_keep;
+    std::vector<KeptRun*> kept_now;
+    uint64_t kept_batch = UINT64_MAX;
+    struct Freed {
+        int32_t block;
+        VkDeviceSize at, size;
+        uint64_t batch;
+    };
+    std::vector<Freed> kept_freed;
+    bool kept_full = false;  // a run found no room in the batch being recorded
+    bool kept_copied = false;  // runs copied into their places among the batch's uploads (a barrier ends them)
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
@@ -510,6 +615,7 @@ struct Stats {
     std::atomic<uint64_t> program_ns{0}, vertex_ns{0}, constant_ns{0};  // a draw's programs found, vertices and indices, constants (parts_timed)
     std::array<std::atomic<uint64_t>, kDrawSteps> step_ns{};               // a draw's other steps (parts_timed: RendererTimes::step_ns)
     std::atomic<uint64_t> watched_bytes{0};  // textures' bytes not hashed, their pages read-only and unwritten
+    std::atomic<uint64_t> kept_bytes{0};     // vertices' bytes drawn from a kept run, not converted
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
     std::atomic<uint64_t> images{0}, image_ns{0};         // new textures' images made, and the time
@@ -669,6 +775,13 @@ private:
 VertexJobs& vertex_jobs() {
     static VertexJobs& jobs = *new VertexJobs;
     return jobs;
+}
+bool keep_vertices() {
+    static const bool on = [] {
+        const char* const v = std::getenv("RR7_KEEP_VERTICES");
+        return !v || std::strcmp(v, "0") != 0;
+    }();
+    return on;
 }
 // Whether a draw's parts are timed too (RR7_FRAME_TIMES, rsx.cpp: three more clock reads a draw).
 bool parts_timed() {
@@ -1262,6 +1375,82 @@ void mark_checked(Renderer& r, CachedTexture& t) {
     r.checked_now.push_back(&t);
 }
 
+// The batch's uploads ahead of its draws, begun at the first.
+void begin_uploads(Renderer& r) {
+    if (r.uploads_begun) return;
+    host::check(vkResetCommandBuffer(r.uploads, 0), "vkResetCommandBuffer");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    host::check(vkBeginCommandBuffer(r.uploads, &begin), "vkBeginCommandBuffer");
+    r.uploads_begun = true;
+}
+// A kept run's place let go: freed once the batch being recorded (which may have drawn from it) is no longer in flight.
+void drop_kept(Renderer& r, KeptRun& k) {
+    if (k.block < 0) return;
+    r.kept_freed.push_back({k.block, k.at, k.size, r.flushes});
+    k.block = -1;
+}
+// The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that).
+void mark_kept(Renderer& r, KeptRun& k) {
+    if (r.kept_batch != r.flushes) r.kept_now.clear(), r.kept_batch = r.flushes;
+    k.checked = r.flushes;
+    r.kept_now.push_back(&k);
+}
+// The kept run a draw's attribute is drawn from (converted now into its place, if it is kept from this draw on), or none:
+// converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
+// `size` what it converts to.
+KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uint64_t bytes, VkDeviceSize size, VkDeviceSize arena_offset) {
+    KeptRun& k = r.kept_runs[RunKey{address, job.format_word, job.count, job.f}];
+    k.used = r.flushes;
+    if (k.block >= 0 && (k.checked == r.flushes || k.watched.load(std::memory_order_acquire))) {
+        if (k.checked != r.flushes) mark_kept(r, k);
+        g_stats.kept_bytes += bytes;
+        return &k;
+    }
+    // Hashed, its pages made read-only first if this finds it unchanged once more (as a texture's: a write between the two
+    // faults rather than going unseen; the watch dropped if the bytes have changed).
+    unwatch(k);
+    const bool seen = k.bytes == bytes && k.address == address;
+    const bool may_watch = write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && k.watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
+    if (may_watch) watch_pages(k, address, bytes);
+    const Clock::time_point hash_start = Clock::now();
+    const uint64_t hash = hash_bytes(job.from, static_cast<size_t>(bytes));
+    g_stats.hash_ns += since(hash_start), g_stats.hash_bytes += bytes;
+    const bool same = seen && k.hash == hash;
+    k.unchanged = same ? k.unchanged + 1 : 0;
+    k.hash = hash, k.address = address, k.bytes = bytes;
+    if (!same) {
+        if (may_watch) unwatch(k);
+        drop_kept(r, k);
+        return nullptr;
+    }
+    mark_kept(r, k);
+    if (k.block >= 0) {
+        g_stats.kept_bytes += bytes;
+        return &k;
+    }
+    // Unchanged since it was last drawn: kept from now on.
+    const auto place = r.vertex_keep.take(*r.gpu, size);
+    if (!place) {
+        r.kept_full = true;
+        if (may_watch) unwatch(k);
+        return nullptr;
+    }
+    k.block = place->block, k.at = place->at, k.size = size;
+    VertexJobs::Job into = job;
+    if (r.vertex_keep.in_place()) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
+    if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes));
+    else VertexJobs::run(into);
+    if (!r.vertex_keep.in_place()) {
+        begin_uploads(r);
+        const VkBufferCopy copy{arena_offset, k.at, size};
+        vkCmdCopyBuffer(r.uploads, r.arena.buffer, r.vertex_keep.buffer(k.block), 1, &copy);
+        r.kept_copied = true;
+        g_stats.copied_bytes += size;
+    }
+    return &k;
+}
+
 // Waits for a batch in flight: its fence, and its GPU times (renderer_report).
 void finish_batch(Renderer& r, Renderer::Batch& b) {
     if (!b.submitted) return;
@@ -1305,7 +1494,7 @@ void begin_batch(Renderer& r) {
     finish_batch(r, b);
     host::check(vkResetDescriptorPool(r.gpu->device, b.descriptors, 0), "vkResetDescriptorPool");
     r.cmd = b.cmd, r.fence = b.fence, r.descriptors = b.descriptors, r.arena = b.arena, r.timestamps = b.timestamps;
-    r.uploads = b.uploads, r.uploads_begun = false;
+    r.uploads = b.uploads, r.uploads_begun = false, r.kept_copied = false;
     r.sets_used = 0, r.arena_used = 0;
     r.texture_sets.clear();
     r.bound = {};
@@ -1363,6 +1552,15 @@ void renderer_flush(const char* why) {
     host::check(vkEndCommandBuffer(r.cmd), "vkEndCommandBuffer");
     // (The uploads ahead of the draws first, in the same submission: the queue orders their barriers before the batch's.)
     const VkCommandBuffer buffers[2] = {r.uploads, r.cmd};
+    if (r.kept_copied) {
+        // (The kept runs' copies before any draw reads them.)
+        VkMemoryBarrier2 copied{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        copied.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, copied.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        copied.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT, copied.dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+        VkDependencyInfo copied_dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        copied_dependency.memoryBarrierCount = 1, copied_dependency.pMemoryBarriers = &copied;
+        vkCmdPipelineBarrier2(r.uploads, &copied_dependency);
+    }
     if (r.uploads_begun) host::check(vkEndCommandBuffer(r.uploads), "vkEndCommandBuffer");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = r.uploads_begun ? 2 : 1, submit.pCommandBuffers = r.uploads_begun ? buffers : buffers + 1;
@@ -1438,12 +1636,33 @@ void renderer_flush(const char* why) {
         const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerFlush});
         std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
         for (size_t i = 0; i < n; ++i) {
-            unwatch_texture(unused[i].second->second);
+            unwatch(unused[i].second->second);
             unused[i].second->second.image.destroy(gpu);  // (its memory, if a block's, isn't the image's to free)
             r.texture_pool.release(unused[i].second->second.slot);
             r.textures.erase(unused[i].second);  // (the others' iterators stay good)
         }
         g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
+    }
+    // Kept runs' places let go, freed once the batches that may read them are no longer in flight (begin_batch waits for
+    // the batch kBatchesInFlight before the one it begins). And when a run found no room, or the runs known grow many, those
+    // long unused (in none of the last 300 batches) go, a few at a flush.
+    std::erase_if(r.kept_freed, [&](const Renderer::Freed& f) {
+        if (r.flushes < f.batch + kBatchesInFlight + 1) return false;
+        r.vertex_keep.give(f.block, f.at, f.size);
+        return true;
+    });
+    if (r.kept_full || r.kept_runs.size() > kMostKnownRuns) {
+        size_t n = 0;
+        for (auto it = r.kept_runs.begin(); it != r.kept_runs.end() && n < kForgottenPerFlush;) {
+            if (r.flushes - it->second.used <= 300) {
+                ++it;
+                continue;
+            }
+            unwatch(it->second);
+            drop_kept(r, it->second);
+            it = r.kept_runs.erase(it), ++n;
+        }
+        r.kept_full = false;
     }
     // The pipelines to disk once the game has made none for three seconds (on the cache's worker thread).
     if (const uint64_t made = r.cache.counts().drawing; made != r.pipelines_seen) r.pipelines_seen = made, r.pipelines_grew = Clock::now();
@@ -1470,6 +1689,10 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
     if (r.checked_batch == r.flushes)
         for (CachedTexture* cached : r.checked_now)
             if (cached->checked == r.flushes && overlaps(address, bytes, cached->address, cached->bytes)) cached->checked = UINT64_MAX;
+    // So are kept runs of vertices (draws before this one have read theirs as they were).
+    if (r.kept_batch == r.flushes)
+        for (KeptRun* k : r.kept_now)
+            if (k->checked == r.flushes && overlaps(address, bytes, k->address, k->bytes)) k->checked = UINT64_MAX;
 }
 
 void renderer_guest_access(uint32_t address, uint64_t bytes) {
@@ -1552,6 +1775,7 @@ RendererTimes renderer_times() {
     t.gpu_draw_ns = g_stats.gpu_draw_ns;
     t.program_ns = g_stats.program_ns, t.vertex_ns = g_stats.vertex_ns, t.constant_ns = g_stats.constant_ns;
     t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
+    t.kept_vertex_bytes = g_stats.kept_bytes;
     t.arena_bytes = g_stats.arena_bytes;
     t.images = g_stats.images, t.image_ns = g_stats.image_ns;
     t.evicted = g_stats.evicted, t.evict_ns = g_stats.evict_ns;
@@ -1741,7 +1965,7 @@ void renderer_draw(const Draw& d) {
             // cache's invalidation doesn't change that, and the game sends one before nearly every draw.)
             if (held) {
                 // (Its texels are the surfaces' from now: read from guest memory again only when next they are no surfaces'.)
-                unwatch_texture(*up.cached);
+                unwatch(*up.cached);
                 up.cached->unchanged = 0;
                 up.decode = false;
                 up.cached->hash = 0, up.cached->checked = UINT64_MAX;
@@ -1758,19 +1982,19 @@ void renderer_draw(const Draw& d) {
                 mark_checked(r, *up.cached);
                 g_stats.watched_bytes += bytes;
             } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
-                unwatch_texture(*up.cached);  // (if it was: written since)
+                unwatch(*up.cached);  // (if it was: written since)
                 // Watched if this hash finds it unchanged once more: its pages made read-only before it is hashed, so that a
                 // write between the two faults rather than going unseen (and the watch dropped if the hash has changed).
                 const bool may_watch = write_watch() && up.cached->image.image && up.cached->unchanged + 1 >= kUnchangedToWatch &&
                                        up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
-                if (may_watch) watch_texture(*up.cached, t.address, bytes);
+                if (may_watch) watch_pages(*up.cached, t.address, bytes);
                 const Clock::time_point hash_start = Clock::now();
                 const uint64_t hash = hash_bytes(guest_memory() + t.address, bytes);
                 g_stats.hash_ns += since(hash_start), g_stats.hash_bytes += bytes;
                 up.decode = !up.cached->image.image || up.cached->hash != hash;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
-                if (may_watch && up.decode) unwatch_texture(*up.cached);
+                if (may_watch && up.decode) unwatch(*up.cached);
                 up.cached->hash = hash;
                 mark_checked(r, *up.cached);
                 up.cached->address = t.address, up.cached->bytes = bytes;
@@ -1847,7 +2071,9 @@ void renderer_draw(const Draw& d) {
     // The vertices: every attribute the program reads, in its own format where the GPU reads that (its components' bytes
     // put in the host's order, no more), else as four floats.
     const Clock::time_point vertex_start = timing ? Clock::now() : Clock::time_point{};
-    std::array<VkDeviceSize, 16> offsets{};  // each attribute read's place in the arena, by slot
+    std::array<VkDeviceSize, 16> offsets{};  // each attribute read's place, by slot: in the arena, or a kept run's
+    std::array<VkBuffer, 16> slot_buffers;   // and the buffer it is in
+    slot_buffers.fill(r.arena.buffer);
     const VkDeviceSize vertex_at = arena_take(r, std::max<VkDeviceSize>(16, vertex_bytes));
     VkDeviceSize run = 0;  // (the next attribute's run, from vertex_at)
     for (uint32_t a = 0, slot = 0; a < 16; ++a) {
@@ -1867,9 +2093,16 @@ void renderer_draw(const Draw& d) {
             std::memcpy(out, kStart, sizeof kStart);
             continue;
         }
-        const uint8_t* from = guest_memory() + d.attribute_address[a] + size_t{d.first} * stride;
+        const uint32_t address = d.attribute_address[a] + d.first * stride;
+        const uint8_t* from = guest_memory() + address;
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
+        if (!in.per_instance && d.count && !d.logged && keep_vertices()) {
+            if (const KeptRun* k = keep_run(r, job, address, uint64_t{stride} * d.count, (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16, offsets[slot - 1])) {
+                slot_buffers[slot - 1] = r.vertex_keep.buffer(k->block), offsets[slot - 1] = k->at;
+                continue;
+            }
+        }
         if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(VkDeviceSize{in.stride} * d.count));
         else VertexJobs::run(job);
         if (d.logged && d.count)
@@ -1961,13 +2194,7 @@ void renderer_draw(const Draw& d) {
             if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at));
             else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels});
             const VkCommandBuffer copy_cmd = up.ahead ? r.uploads : cmd;
-            if (up.ahead && !r.uploads_begun) {
-                host::check(vkResetCommandBuffer(r.uploads, 0), "vkResetCommandBuffer");
-                VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-                begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                host::check(vkBeginCommandBuffer(r.uploads, &begin), "vkBeginCommandBuffer");
-                r.uploads_begun = true;
-            }
+            if (up.ahead) begin_uploads(r);
             transition_texture(copy_cmd, image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             static std::vector<VkBufferImageCopy> levels;  // (kept between draws: only the RSX's thread draws)
             levels.assign(size_t{up.texels.levels} * up.texels.faces, VkBufferImageCopy{});
@@ -2055,8 +2282,8 @@ void renderer_draw(const Draw& d) {
         std::array<VkBuffer, 16> buffers{};
         std::array<VkDeviceSize, 16> at{};
         for (uint32_t a = first, slot = 0; a <= last; ++a) {
-            buffers[a - first] = r.arena.buffer;
-            at[a - first] = (read & (1u << a)) ? offsets[slot++] : offsets[0];
+            const uint32_t s = (read & (1u << a)) ? slot++ : 0;  // (a binding not read is given the first's)
+            buffers[a - first] = slot_buffers[s], at[a - first] = offsets[s];
         }
         vkCmdBindVertexBuffers(cmd, first, last - first + 1, buffers.data(), at.data());
     }

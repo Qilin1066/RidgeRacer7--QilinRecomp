@@ -567,13 +567,12 @@ void Menu::display_page() {
     if (!display_.mode_note().empty()) ImGui::TextWrapped("%s", display_.mode_note().c_str());
 
     ImGui::SeparatorText("Enhancements");
-    ImGui::BeginDisabled();
-    int scale = 100;
-    ImGui::SliderInt("Internal resolution", &scale, 50, 400, "%d%% (the game's own)");
-    int msaa = 1;
-    ImGui::SliderInt("MSAA", &msaa, 1, 8, "off");
-    ImGui::EndDisabled();
-    ImGui::TextDisabled("Not yet: the renderer draws at the game's own resolution, and these come when it can scale its surfaces.");
+    {
+        static const char* const kScales[] = {"1x (the game's own, 1920 by 1080)", "2x (3840 by 2160)", "3x (5760 by 3240)", "4x (7680 by 4320)"};
+        int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
+        if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
+        ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
+    }
 
     ImGui::SeparatorText("Sound");
     int volume = int(s_.volume);

@@ -574,10 +574,11 @@ if(QILIN_PLAYER_KIT)
             COMMENT "Merging the player kit's libraries" VERBATIM)
         add_custom_target(ridgeracer7_kit ALL DEPENDS "${kit_archive}" "${kit_runtime}")
         if(WIN32)
-            # The system libraries SDL3 and the runtime need (MinGW's names). The game's threads take the program's stack
-            # size (8 MB, as on Linux): lifted calls nest as deeply as the guest's.
+            # The system libraries SDL3 and the runtime need (MinGW's names; dbghelp for RR7_PROFILE's names of the host's own
+            # functions, host_profile.cpp). The game's threads take the program's stack size (8 MB, as on Linux): lifted calls
+            # nest as deeply as the guest's.
             set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
-                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -ldwmapi -lsynchronization)
+                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -ldwmapi -lsynchronization -ldbghelp)
             set(kit_ldflags "-static -O2 -Wl,--stack,8388608")
             set(kit_icon " $kit/lib/icon.o")
             set(kit_native "")  # the launcher's default, -march=native

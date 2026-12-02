@@ -51,13 +51,17 @@ namespace {
 
 // Instructions a checked run (Emitter::checked_run) may hold: those that only write registers (loads among them: a run
 // holds no store, so the local store doesn't change under it). Not branches and calls, stores, channels, stops, halts or
-// the float status register.
+// the float status register; nor what sets the float unit to round to nearest for itself (spu_fp.hpp, NearestMode: the
+// double-precision instructions, fesd and frds, and the estimates' tables). A run's tested copy has no branch, and Apple's
+// Clang moved the run's single-precision arithmetic across that change of mode: rounded to nearest, a unit off (the
+// differential test's float runs, on macOS ARM64).
 bool run_safe(Op op) {
     if (spu::spec(op).flags & (spu::kBranch | spu::kStore)) return false;
     switch (op) {
     case Op::rdch: case Op::rchcnt: case Op::wrch: case Op::stop: case Op::stopd:
     case Op::heq: case Op::hgt: case Op::hlgt: case Op::heqi: case Op::hgti: case Op::hlgti:
-    case Op::fscrrd: case Op::fscrwr: return false;
+    case Op::fscrrd: case Op::fscrwr:
+    case Op::dfa: case Op::dfs: case Op::dfm: case Op::fesd: case Op::frds: case Op::frest: case Op::frsqest: return false;
     default: return true;
     }
 }

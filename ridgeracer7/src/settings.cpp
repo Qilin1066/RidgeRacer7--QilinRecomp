@@ -348,6 +348,10 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             continue;
         }
         // [controls]
+        if (name == "stick_deadzone") {
+            if (!number(s.stick_deadzone, 0, 50)) return false;
+            continue;
+        }
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
@@ -415,6 +419,8 @@ std::string settings_text(const Settings& s) {
         "# do them: it draws at the game's own resolution for now.)\n"
         "\n"
         "[controls]\n"
+        "# The sticks' dead zone: this much of their travel from the centre, 0 to 50, reads as the centre.\n"
+        "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
         "# The DualShock 3. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"

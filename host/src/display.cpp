@@ -7,6 +7,7 @@
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
 #include "post.hpp"
+#include "qilin/host/analog.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -185,6 +186,7 @@ struct Display::Impl {
     VkDescriptorSet set = VK_NULL_HANDLE, set2 = VK_NULL_HANDLE;  // the picture's, the second's
     VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
     Post post;  // SMAA and FSR 1 before the look, when the settings ask (post.hpp)
+    unsigned deadzone = 25;  // the sticks' (set_stick_deadzone)
     VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
     VkPipeline pipelines[2] = {};  // by Look
 
@@ -642,14 +644,14 @@ bool Display::poll() {
             if (y < -16384) b |= kPadUp;
             if (y > 16384) b |= kPadDown;
         }
-        const auto axis = [](int v) {  // a dead zone of a quarter, then linear to 1
-            const float f = std::clamp(v / 32767.0f, -1.0f, 1.0f);
-            return std::fabs(f) < 0.25f ? 0.0f : (f - std::copysign(0.25f, f)) / 0.75f;
+        // Each stick through its dead zone (the settings', round: analog.hpp), y up.
+        const auto stick = [&](int sx, int sy, float& out_x, float& out_y) {
+            float fx = std::clamp(sx / 32767.0f, -1.0f, 1.0f), fy = std::clamp(sy / 32767.0f, -1.0f, 1.0f);
+            stick_deadzone(fx, fy, d.deadzone);
+            out_x = fx, out_y = -fy;
         };
-        d.stick_x = axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX));
-        d.stick_y = -axis(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY));
-        d.left_x = axis(x);
-        d.left_y = -axis(y);
+        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
+        stick(x, y, d.left_x, d.left_y);
         d.left_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
         d.right_trigger = std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f);
         if (!d.has_gyro || !SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
@@ -941,6 +943,7 @@ const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
 bool Display::fsr_available() const { return impl_->post.fsr_available(); }
+void Display::set_stick_deadzone(unsigned percent) { impl_->deadzone = std::min(percent, 50u); }
 bool Display::focused() const { return !impl_->window || (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS) != 0; }
 const Picture& Display::picture() const { return impl_->picture; }
 

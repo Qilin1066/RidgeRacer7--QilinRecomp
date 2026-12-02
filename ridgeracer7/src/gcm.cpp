@@ -334,13 +334,17 @@ constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yield
 // (kernel_sched.hpp's Hold): at its next call into the system it waits until the RSX has gone on.
 Hold g_hold;
 
-// The RSX's thread reaches a wait: whatever it did after the blank it last waited for is done.
-void rsx_reaches_wait() {
-    const uint64_t n = g_rsx_blank.load(std::memory_order_relaxed);
+// Whatever the RSX did after blank n is done.
+void past_blank(uint64_t n) {
     if (n && g_rsx_past_blank.load(std::memory_order_relaxed) < n) {
         g_rsx_past_blank.store(n, std::memory_order_release);
         g_blank_bell.ring();
     }
+}
+std::atomic<bool> g_waits_mark{true};  // (false: the RSX split in two, rsx_waits_mark)
+// The RSX's thread reaches a wait: whatever it did after the blank it last waited for is done.
+void rsx_reaches_wait() {
+    if (g_waits_mark.load(std::memory_order_relaxed)) past_blank(g_rsx_blank.load(std::memory_order_relaxed));
 }
 
 void vblank_thread() {
@@ -464,6 +468,9 @@ uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono
 
 void rsx_reported() { g_hold.report(); }
 void rsx_reads_on() { g_hold.gone_on(); }
+void rsx_waits_mark(bool mark) { g_waits_mark.store(mark, std::memory_order_relaxed); }
+uint64_t rsx_waited_blank() { return g_rsx_blank.load(std::memory_order_relaxed); }
+void rsx_past_blank(uint64_t n) { past_blank(n); }
 
 void rsx_poke() {
     if (g_rsx_bell.waited_on() &&

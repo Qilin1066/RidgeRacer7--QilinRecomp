@@ -6,6 +6,7 @@
 // a time (the fence is waited for before the next is recorded), so the one
 // descriptor set is rewritten for each.
 #include "qilin/host/display.hpp"
+#include "post.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -183,6 +184,7 @@ struct Display::Impl {
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorSet set = VK_NULL_HANDLE, set2 = VK_NULL_HANDLE;  // the picture's, the second's
     VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+    Post post;  // SMAA and FSR 1 before the look, when the settings ask (post.hpp)
     VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
     VkPipeline pipelines[2] = {};  // by Look
 
@@ -432,6 +434,7 @@ struct Display::Impl {
                 const Src* second) {
         prepare(main, staging, frame);
         if (second) prepare(*second, staging2, frame2);
+        post.record(cmd);  // (the main picture's SMAA and FSR, as prepared in show())
         transition(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
@@ -523,6 +526,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     need_format(d.gpu, kFrameFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
                 "frames");
     d.make_drawing();
+    d.post.create(d.gpu);
     if (d.window) d.build_swapchain();
     else d.make_pipelines(kFrameFormat);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -555,6 +559,7 @@ Display::~Display() {
         d.frame2.destroy(d.gpu);
         d.target.destroy(d.gpu);
         d.destroy_pipelines();
+        d.post.destroy();
         vkDestroySampler(d.gpu.device, d.linear, nullptr);
         vkDestroySampler(d.gpu.device, d.nearest, nullptr);
         vkDestroyDescriptorPool(d.gpu.device, d.dpool, nullptr);
@@ -737,7 +742,7 @@ void Display::Impl::show(const Src& main, const Src* second) {
         if (d.need_rebuild || d.vsync_built != d.picture.vsync) d.build_swapchain();
         if (d.extent.width == 0) return;  // minimised
         const auto waited_from = std::chrono::steady_clock::now();
-        if (d.gpu.present_wait && d.vsync_built && d.waitable_id) {
+        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -765,9 +770,14 @@ void Display::Impl::show(const Src& main, const Src* second) {
     // The sources, through the sampler the settings ask for (the fence was
     // waited for: the sets aren't in use). The second is always smooth: it
     // is drawn smaller than it is.
+    // The main picture's SMAA and FSR (FSR where it is shown larger than it is, and not at whole multiples, where its
+    // pixels are the point): what the look samples is their result.
+    const VkRect2D placed = d.place(dst_size, main.aspect, main.lines);
+    const bool fsr = d.picture.fsr && d.picture.scaling != Scaling::integer && (placed.extent.width > main.w || placed.extent.height > main.h);
+    const Post::Result shown = d.post.prepare(main.image ? main.view : d.frame.view, main.w, main.h, d.picture.smaa, fsr, placed.extent.width,
+                                              placed.extent.height, d.picture.sharpness);
     VkDescriptorImageInfo ii[2]{
-        {d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest, main.image ? main.view : d.frame.view,
-         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest, shown.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {d.linear, second && second->image ? second->view : d.frame2.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     for (int i = 0; i < 2; ++i) {
@@ -930,6 +940,7 @@ std::vector<uint8_t> Display::read_back() {
 const std::string& Display::device_name() const { return impl_->gpu.name; }
 
 void Display::set_picture(const Picture& p) { impl_->picture = p; }
+bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 const Picture& Display::picture() const { return impl_->picture; }
 
 bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_FULLSCREEN) != 0; }

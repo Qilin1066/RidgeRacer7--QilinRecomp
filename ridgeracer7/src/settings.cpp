@@ -197,10 +197,12 @@ host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
+    p.smaa = s.smaa, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
     p.vsync = s.vsync;
+    p.low_latency = s.low_latency;
     p.match_refresh = s.match_refresh;
     p.variable_refresh = s.variable_refresh;
     return p;
@@ -270,6 +272,12 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 else return fail("scaling is integer, fit or stretch");
             } else if (name == "smooth") {
                 if (!boolean(s.smooth)) return false;
+            } else if (name == "smaa") {
+                if (!boolean(s.smaa)) return false;
+            } else if (name == "fsr") {
+                if (!boolean(s.fsr)) return false;
+            } else if (name == "sharpness") {
+                if (!number(s.sharpness, 0, 100)) return false;
             } else if (name == "look") {
                 if (v == "plain") s.look = host::Look::plain;
                 else if (v == "crt") s.look = host::Look::crt;
@@ -280,6 +288,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!number(s.mask, 0, 100)) return false;
             } else if (name == "vsync") {
                 if (!boolean(s.vsync)) return false;
+            } else if (name == "low_latency") {
+                if (!boolean(s.low_latency)) return false;
             } else if (name == "match_refresh") {
                 if (!boolean(s.match_refresh)) return false;
             } else if (name == "variable_refresh") {
@@ -290,7 +300,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor scaling smooth look scanlines mask vsync match_refresh variable_refresh gpu "
+                            "' (fullscreen monitor scaling smooth smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "variable_refresh gpu "
                             "performance_overlay)");
             }
             continue;
@@ -361,13 +372,20 @@ std::string settings_text(const Settings& s) {
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
         "smooth = " + b(s.smooth) + "\n"
+        "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
+        "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
+        "smaa = " + b(s.smaa) + "\n"
+        "fsr = " + b(s.fsr) + "\n"
+        "sharpness = " + std::to_string(s.sharpness) + "\n"
         "# Its look: plain, or crt (a CRT television: raster lines and phosphor stripes). For crt, how dark the\n"
         "# gaps between lines are and how strong the stripes, 0 to 100.\n"
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
-        "# vsync: true, no tearing; false, the lowest latency.\n"
+        "# vsync: true, no tearing; false, the lowest latency. low_latency: with vsync, at most one frame\n"
+        "# waiting for the display.\n"
         "vsync = " + b(s.vsync) + "\n"
+        "low_latency = " + b(s.low_latency) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"

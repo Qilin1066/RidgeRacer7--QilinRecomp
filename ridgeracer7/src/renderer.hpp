@@ -114,6 +114,9 @@ struct Draw {
 // `pipeline_folder`: where the pipelines made are recorded, with the driver's pipeline cache, for the next start to make
 // them ahead (renderer_pipelines.hpp; the data folder; empty: nowhere).
 void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder = {});
+// Anisotropic filtering at least this (1, 2, 4, 8 or 16; the settings' `anisotropy`) for the game's mipmapped, filtered
+// textures, where the GPU has it: the game's own asks are kept where higher. Any thread; from the next draw.
+void renderer_set_anisotropy(uint32_t at_least);
 bool renderer_started();
 // Draws it, into a batch: surfaces stay on the GPU until the batch is flushed. Then what was drawn is written back to guest
 // memory: when something first touches it (its pages are unreadable until then: renderer_fault), or at once where faults

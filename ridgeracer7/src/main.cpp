@@ -196,6 +196,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path data_folder = qilin::host::user_folder();
     static rr7::Settings settings = rr7::load_settings(data_folder);
     rr7::set_console_settings(rr7::console_of(settings));
+    rr7::renderer_set_anisotropy(settings.anisotropy);
     if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", argv[1]);
     const auto sfo = qilin::Sfo::load(files->sfo);
     if (!sfo) fatal("%s", sfo.error().c_str());

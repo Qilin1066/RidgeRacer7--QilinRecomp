@@ -482,6 +482,37 @@ private:
     std::vector<Block> blocks_;  // (never freed: the runs come and go within them)
 };
 
+// The guest pages (4 KiB, by number) that the textures and kept runs found unchanged in a batch cover, a bit each: a
+// write the RSX makes itself (renderer_guest_written, an inline transfer or more a draw) that lands on none of them need
+// not go through those lists, thousands long in a race. Cleared when the batch it is of changes.
+class CheckedPages {
+public:
+    void mark(uint64_t batch, uint32_t address, uint64_t bytes) {
+        if (batch != batch_) {
+            if (any_) std::ranges::fill(bits_, 0);
+            batch_ = batch, any_ = false;
+        }
+        if (bytes == 0) return;
+        any_ = true;
+        const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
+        for (uint64_t page = address >> kShift; page <= last; ++page) bits_[page >> 6] |= uint64_t{1} << (page & 63);
+    }
+    // Whether [address, address + bytes) may overlap something marked in `batch`.
+    bool may_overlap(uint64_t batch, uint32_t address, uint64_t bytes) const {
+        if (batch != batch_ || !any_ || bytes == 0) return false;
+        const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
+        for (uint64_t page = address >> kShift; page <= last; ++page)
+            if (bits_[page >> 6] & (uint64_t{1} << (page & 63))) return true;
+        return false;
+    }
+
+private:
+    static constexpr unsigned kShift = 12;
+    std::vector<uint64_t> bits_ = std::vector<uint64_t>((uint64_t{1} << (32 - kShift)) / 64);
+    uint64_t batch_ = UINT64_MAX;
+    bool any_ = false;
+};
+
 struct Renderer {
     host::Gpu* gpu = nullptr;
     std::mutex* queue = nullptr;
@@ -582,6 +613,7 @@ struct Renderer {
     VertexKeep vertex_keep;
     std::vector<KeptRun*> kept_now;
     uint64_t kept_batch = UINT64_MAX;
+    CheckedPages checked_pages;  // the pages of checked_now's and kept_now's bytes
     struct Freed {
         int32_t block;
         VkDeviceSize at, size;
@@ -1373,6 +1405,7 @@ void mark_checked(Renderer& r, CachedTexture& t) {
     if (r.checked_batch != r.flushes) r.checked_now.clear(), r.checked_batch = r.flushes;
     t.checked = r.flushes;
     r.checked_now.push_back(&t);
+    r.checked_pages.mark(r.flushes, t.address, t.bytes);
 }
 
 // The batch's uploads ahead of its draws, begun at the first.
@@ -1395,6 +1428,7 @@ void mark_kept(Renderer& r, KeptRun& k) {
     if (r.kept_batch != r.flushes) r.kept_now.clear(), r.kept_batch = r.flushes;
     k.checked = r.flushes;
     r.kept_now.push_back(&k);
+    r.checked_pages.mark(r.flushes, k.address, k.bytes);
 }
 // The kept run a draw's attribute is drawn from (converted now into its place, if it is kept from this draw on), or none:
 // converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
@@ -1685,7 +1719,9 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
         return;
     }
     // Textures already hashed in this batch are hashed again at their next use, if these bytes are theirs. (The game sends
-    // an inline transfer or more a draw: going through every texture kept, a thousand, was an eighth of the RSX's time.)
+    // an inline transfer or more a draw: going through every texture kept, a thousand, was an eighth of the RSX's time; and
+    // the kept runs, thousands, were a sixth of it again until a write on none of their pages went by them.)
+    if (!r.checked_pages.may_overlap(r.flushes, address, bytes)) return;
     if (r.checked_batch == r.flushes)
         for (CachedTexture* cached : r.checked_now)
             if (cached->checked == r.flushes && overlaps(address, bytes, cached->address, cached->bytes)) cached->checked = UINT64_MAX;
@@ -1996,8 +2032,8 @@ void renderer_draw(const Draw& d) {
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (may_watch && up.decode) unwatch(*up.cached);
                 up.cached->hash = hash;
-                mark_checked(r, *up.cached);
                 up.cached->address = t.address, up.cached->bytes = bytes;
+                mark_checked(r, *up.cached);  // (after: it marks the pages of those bytes)
             } else {
                 up.decode = false;
             }

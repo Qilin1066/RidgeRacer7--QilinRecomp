@@ -3,7 +3,100 @@
 #include <algorithm>
 #include <cstdio>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define RR7_INDICES_SSE2 1
+#elif defined(__ARM_NEON) && defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define RR7_INDICES_NEON 1
+#endif
+
 namespace rr7 {
+
+IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
+    static_assert(kRestart == UINT32_MAX);
+    IndexRange r;
+    uint32_t restarts = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t v = sixteen ? uint32_t{from[2 * i]} << 8 | from[2 * i + 1]
+                                   : uint32_t{from[4 * i]} << 24 | uint32_t{from[4 * i + 1]} << 16 | uint32_t{from[4 * i + 2]} << 8 | from[4 * i + 3];
+        const uint32_t is = restart && v == restart_index ? UINT32_MAX : 0;  // (all ones where it is a restart: kRestart)
+        out[i] = v | is;
+        r.lowest = std::min(r.lowest, v | is), r.highest = std::max(r.highest, v & ~is), restarts |= is;
+    }
+    r.restarts = restarts != 0;
+    return r;
+}
+
+IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
+    // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
+    // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)
+    uint32_t i = 0;
+    IndexRange r;
+#if RR7_INDICES_SSE2
+    // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
+    const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
+    const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();
+    __m128i low = _mm_set1_epi32(INT32_MAX), high = _mm_set1_epi32(INT32_MIN), restarts = _mm_setzero_si128();  // (flipped)
+    const auto four = [&](__m128i v) {
+        const __m128i is = _mm_and_si128(_mm_cmpeq_epi32(v, restart_value), restart_on);
+        const __m128i marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), marked);
+        const __m128i lo = _mm_xor_si128(marked, flip), hi = _mm_xor_si128(_mm_andnot_si128(is, v), flip);
+        const __m128i lower = _mm_cmplt_epi32(lo, low), higher = _mm_cmpgt_epi32(hi, high);
+        low = _mm_or_si128(_mm_and_si128(lower, lo), _mm_andnot_si128(lower, low));
+        high = _mm_or_si128(_mm_and_si128(higher, hi), _mm_andnot_si128(higher, high));
+        restarts = _mm_or_si128(restarts, is);
+        i += 4;
+    };
+    if (sixteen) {
+        while (i + 8 <= count) {
+            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
+            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
+            const __m128i upper = _mm_unpackhi_epi16(w, _mm_setzero_si128());
+            four(_mm_unpacklo_epi16(w, _mm_setzero_si128()));
+            four(upper);
+        }
+    } else {
+        while (i + 4 <= count) {
+            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * size_t{i}));
+            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
+            four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
+        }
+    }
+    alignas(16) uint32_t lows[4], highs[4], any[4];
+    _mm_store_si128(reinterpret_cast<__m128i*>(lows), low), _mm_store_si128(reinterpret_cast<__m128i*>(highs), high);
+    _mm_store_si128(reinterpret_cast<__m128i*>(any), restarts);
+    for (unsigned k = 0; k < 4; ++k) {
+        r.lowest = std::min(r.lowest, lows[k] ^ 0x80000000u);
+        r.highest = std::max(r.highest, highs[k] ^ 0x80000000u);
+        r.restarts = r.restarts || any[k] != 0;
+    }
+#elif RR7_INDICES_NEON
+    const uint32x4_t restart_value = vdupq_n_u32(restart_index), restart_on = vdupq_n_u32(restart ? UINT32_MAX : 0);
+    uint32x4_t low = vdupq_n_u32(UINT32_MAX), high = vdupq_n_u32(0), restarts = vdupq_n_u32(0);
+    const auto four = [&](uint32x4_t v) {
+        const uint32x4_t is = vandq_u32(vceqq_u32(v, restart_value), restart_on);
+        const uint32x4_t marked = vorrq_u32(v, is);
+        vst1q_u32(out + i, marked);
+        low = vminq_u32(low, marked), high = vmaxq_u32(high, vbicq_u32(v, is)), restarts = vorrq_u32(restarts, is);
+        i += 4;
+    };
+    if (sixteen) {
+        while (i + 8 <= count) {
+            const uint16x8_t w = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(from + 2 * size_t{i})));
+            four(vmovl_u16(vget_low_u16(w)));
+            four(vmovl_u16(vget_high_u16(w)));
+        }
+    } else {
+        while (i + 4 <= count) four(vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(from + 4 * size_t{i}))));
+    }
+    r.lowest = vminvq_u32(low), r.highest = vmaxvq_u32(high), r.restarts = vmaxvq_u32(restarts) != 0;
+#endif
+    const IndexRange rest = read_indices_plain(out + i, from + (sixteen ? 2 : 4) * size_t{i}, count - i, sixteen, restart, restart_index);
+    r.lowest = std::min(r.lowest, rest.lowest), r.highest = std::max(r.highest, rest.highest), r.restarts = r.restarts || rest.restarts;
+    return r;
+}
 
 namespace {
 

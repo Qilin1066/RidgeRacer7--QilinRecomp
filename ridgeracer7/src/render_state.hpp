@@ -42,6 +42,17 @@ struct Assembly {
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
                                               std::vector<uint32_t>& indices, bool may_restart = true);
 
+// A draw's indices read from guest memory (`count` of them, big-endian, 16-bit if `sixteen` else 32-bit) into `out`, with
+// those equal to `restart_index` made kRestart where `restart` is on; and the range of the others, [lowest, highest]
+// (lowest > highest: there are none). Vector code on x86-64 (SSE2) and ARM64 (NEON), else a loop: the same answer.
+struct IndexRange {
+    uint32_t lowest = UINT32_MAX, highest = 0;
+    bool restarts = false;  // some kRestart was made
+};
+IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
+// ...the loop alone (what the vector code is tested against).
+IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
+
 // How polygons are rasterised: their faces' polygon mode (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE: OpenGL's POINT 0x1B00,
 // LINE 0x1B01, FILL 0x1B02, and 0, as the system leaves it, taken as FILL) and whether polygon offset applies (the
 // enable for the mode drawn in: SET_POLY_OFFSET_POINT_ENABLE, LINE, FILL). Vulkan has one polygon mode for both faces: faces

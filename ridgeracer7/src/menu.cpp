@@ -617,6 +617,12 @@ void Menu::display_page() {
         ImGui::SameLine();
         ImGui::TextDisabled("(sharper road at a slant)");
     }
+    ImGui::Checkbox("Texture packs", &s_.texture_packs);
+    ImGui::SameLine();
+    if (ImGui::Button("Reload")) renderer_reload_texture_packs();
+    ImGui::SameLine();
+    ImGui::Checkbox("Save the textures drawn", &s_.dump_textures);
+    ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::SameLine();
     ImGui::TextDisabled("(smooths jagged edges)");

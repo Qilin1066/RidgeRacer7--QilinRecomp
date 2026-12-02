@@ -200,6 +200,10 @@ int main(int argc, char** argv) {
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
     rr7::renderer_set_render_scale(settings.render_resolution);
+    {
+        std::error_code ec;  // (where texture packs go, made for the player to find)
+        std::filesystem::create_directories(data_folder / "textures" / "load", ec);
+    }
     if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", argv[1]);
     const auto sfo = qilin::Sfo::load(files->sfo);
     if (!sfo) fatal("%s", sfo.error().c_str());
@@ -309,6 +313,8 @@ int main(int argc, char** argv) {
         rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
+        rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
+                                        settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);

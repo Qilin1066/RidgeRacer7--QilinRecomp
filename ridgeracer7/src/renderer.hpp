@@ -121,6 +121,10 @@ void renderer_set_anisotropy(uint32_t at_least);
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
+// Texture packs (texture_packs.hpp): replacements read from `load`, every texture decoded saved to `dump` (either empty:
+// none); or the load folder read again. Any thread, after renderer_start; taken up at the next batch.
+void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);
+void renderer_reload_texture_packs();
 bool renderer_started();
 // Draws it, into a batch: surfaces stay on the GPU until the batch is flushed. Then what was drawn is written back to guest
 // memory: when something first touches it (its pages are unreadable until then: renderer_fault), or at once where faults

@@ -670,6 +670,7 @@ struct Stats {
     std::atomic<uint64_t> kept_bytes{0};     // vertices' bytes drawn from a kept run, not converted
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
+    std::array<std::atomic<uint64_t>, 4> arena_kinds{};  // ...of which vertices, indices, constants, texels (ArenaKind)
     std::atomic<uint64_t> images{0}, image_ns{0};         // new textures' images made, and the time
     std::atomic<uint64_t> evicted{0}, evict_ns{0};        // textures let go at flushes, and the time
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
@@ -1174,6 +1175,9 @@ VkDeviceSize arena_take(Renderer& r, VkDeviceSize size, VkDeviceSize written) {
     return at;
 }
 VkDeviceSize arena_take(Renderer& r, VkDeviceSize size) { return arena_take(r, size, size); }
+// What the CPU writes into the arenas, by kind (the frame report's).
+enum ArenaKind : size_t { kArenaVertices, kArenaIndices, kArenaConstants, kArenaTexels };
+void arena_wrote(ArenaKind kind, VkDeviceSize bytes) { g_stats.arena_kinds[kind] += bytes; }
 uint8_t* arena_at(Renderer& r, VkDeviceSize offset) { return static_cast<uint8_t*>(r.arena.mapped) + offset; }
 
 void end_rendering(Renderer& r) {
@@ -1620,6 +1624,7 @@ KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uin
     k.block = place->block, k.at = place->at, k.size = size;
     VertexJobs::Job into = job;
     if (r.vertex_keep.in_place()) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
+    else g_stats.arena_bytes += size, arena_wrote(kArenaVertices, size);
     if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes));
     else VertexJobs::run(into);
     if (!r.vertex_keep.in_place()) {
@@ -1988,6 +1993,7 @@ RendererTimes renderer_times() {
     t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
     t.kept_vertex_bytes = g_stats.kept_bytes;
     t.arena_bytes = g_stats.arena_bytes;
+    for (size_t i = 0; i < t.arena_kinds.size(); ++i) t.arena_kinds[i] = g_stats.arena_kinds[i];
     t.images = g_stats.images, t.image_ns = g_stats.image_ns;
     t.evicted = g_stats.evicted, t.evict_ns = g_stats.evict_ns;
     for (size_t i = 0; i < kDrawSteps; ++i) t.step_ns[i] = g_stats.step_ns[i];
@@ -2285,7 +2291,7 @@ void renderer_draw(const Draw& d) {
     std::array<VkDeviceSize, 16> offsets{};  // each attribute read's place, by slot: in the arena, or a kept run's
     std::array<VkBuffer, 16> slot_buffers;   // and the buffer it is in
     slot_buffers.fill(r.arena.buffer);
-    const VkDeviceSize vertex_at = arena_take(r, std::max<VkDeviceSize>(16, vertex_bytes));
+    const VkDeviceSize vertex_at = arena_take(r, std::max<VkDeviceSize>(16, vertex_bytes), 0);  // (counted as written below, by attribute)
     VkDeviceSize run = 0;  // (the next attribute's run, from vertex_at)
     for (uint32_t a = 0, slot = 0; a < 16; ++a) {
         if (!(vs.inputs & (1u << a))) continue;
@@ -2316,6 +2322,7 @@ void renderer_draw(const Draw& d) {
         }
         if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(VkDeviceSize{in.stride} * d.count));
         else VertexJobs::run(job);
+        g_stats.arena_bytes += VkDeviceSize{in.stride} * d.count, arena_wrote(kArenaVertices, VkDeviceSize{in.stride} * d.count);
         if (d.logged && d.count)
             qilin::rt::log("(draw)   attribute %u format %08x, given as %02x: first vertex's bytes %02x %02x %02x %02x, as given %02x %02x %02x %02x", a, format_word, f, from[0],
                            from[1], from[2], from[3], out[0], out[1], out[2], out[3]);
@@ -2323,6 +2330,7 @@ void renderer_draw(const Draw& d) {
     VkDeviceSize index_at = 0;
     if (!index_list.empty()) {
         index_at = arena_take(r, index_list.size() * 4);
+        arena_wrote(kArenaIndices, index_list.size() * 4);
         std::memcpy(arena_at(r, index_at), index_list.data(), index_list.size() * 4);
     }
     const Clock::time_point constant_start = timing ? Clock::now() : Clock::time_point{};
@@ -2338,13 +2346,15 @@ void renderer_draw(const Draw& d) {
         const uint32_t from = same_constants ? std::min(constants_first, r.constants_first) : constants_first;
         const uint32_t to = same_constants ? std::max(constants_end, r.constants_end) : constants_end;
         r.constants_at = arena_take(r, kVertexConstants * 16, VkDeviceSize{to - from} * 16);
+        arena_wrote(kArenaConstants, VkDeviceSize{to - from} * 16);
         std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, size_t{to - from} * 16);
         r.constants_batch = r.flushes, r.constants_version = d.constants_version, r.constants_first = from, r.constants_end = to;
     }
     const VkDeviceSize vertex_constants_at = r.constants_at;
     VkDeviceSize fragment_constants_at = 0;
     if (fs.constant_slot_count) {
-        fragment_constants_at = arena_take(r, r.fragment_range);  // (set 0's range past its offset is in the arena)
+        fragment_constants_at = arena_take(r, r.fragment_range, VkDeviceSize{fs.constant_slot_count} * 16);  // (set 0's range past its offset is in the arena)
+        arena_wrote(kArenaConstants, VkDeviceSize{fs.constant_slot_count} * 16);
         for (size_t i = 0; i < fs.constant_slot_count; ++i)
             for (unsigned c = 0; c < 4; ++c) {
                 const uint8_t* p = d.fragment_program.data() + fs.constant_slots[i] + 4 * c;
@@ -2402,6 +2412,7 @@ void renderer_draw(const Draw& d) {
             // before it all the same, by the queue.)
             // (Decoded straight into the arena: by a worker when large, before the batch is submitted, like the vertices.)
             const VkDeviceSize at = arena_take(r, up.texels.bytes);
+            arena_wrote(kArenaTexels, up.texels.bytes);
             if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at));
             else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels});
             const VkCommandBuffer copy_cmd = up.ahead ? r.uploads : cmd;

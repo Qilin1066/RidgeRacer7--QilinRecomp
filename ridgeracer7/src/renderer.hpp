@@ -179,6 +179,7 @@ struct RendererTimes {
     uint64_t kept_vertex_bytes = 0;  // vertices' bytes drawn from a run kept between draws, not converted again
     uint64_t pipeline_ns = 0;  // pipelines made when a draw needed them (part of draw_ns)
     uint64_t arena_bytes = 0;  // written by the CPU into the arenas (vertices, indices, constants, texels)
+    std::array<uint64_t, 4> arena_kinds{};  // ...of which vertices, indices, constants, texels
     uint64_t evicted = 0, evict_ns = 0;  // textures let go at flushes (a few a flush, once the cache is past its size), and the time
     uint64_t images = 0, image_ns = 0;  // new textures' images made (vkCreateImage, its memory and view), and the time (part of draw_ns)
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns

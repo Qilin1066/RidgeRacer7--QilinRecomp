@@ -23,7 +23,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | 🔨 priorities not honoured yet |
-| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
+| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy; not yet tried by a player |
 

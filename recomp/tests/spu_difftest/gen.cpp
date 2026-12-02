@@ -170,7 +170,18 @@ Made make_float_run(std::mt19937& rng, bool fused) {
     burst();
     // (Without fused forms among the random ones either, when `fused` is off: the relaxed way's are within two units on
     // x86-64, not the same, and those programs are held to the same.)
+    // (Half the others read the burst's registers as bits, not floats: adds and logic, compares of words, shuffles and
+    // selects, so that a float result's zero sign is seen where it must be +0.)
+    const auto bits_op = [&]() -> uint32_t {
+        static constexpr spu::Op kTwo[] = {spu::Op::a, spu::Op::and_, spu::Op::xor_, spu::Op::ceq, spu::Op::cgt}, kThree[] = {spu::Op::shufb, spu::Op::selb};
+        const bool three = rng() % 3 == 0;
+        const spu::Spec& s = spu::spec(three ? kThree[rng() % 2] : kTwo[rng() % 5]);
+        uint32_t word = static_cast<uint32_t>(s.opcode) << (32 - s.bits);
+        word |= three ? (reg() << 21) | (reg() << 14) | (reg() << 7) | reg() : (reg() << 14) | (reg() << 7) | reg();
+        return word;
+    };
     const auto other = [&] {
+        if (rng() % 2) return bits_op();
         for (;;) {
             const uint32_t word = random_insn(rng);
             const spu::Op op = spu::decode(word).op;

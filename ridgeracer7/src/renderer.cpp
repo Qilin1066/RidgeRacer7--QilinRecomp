@@ -1077,6 +1077,9 @@ std::string renderer_vulkan_calls(double flips) {
     return out.empty() ? "none counted (RR7_FRAME_TIMES counts them)" : out;
 }
 
+std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
+void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
+
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
     if (parts_timed()) count_vulkan_calls();
     auto* r = new Renderer;  // (for the process's life: it ends without unwinding)
@@ -2222,7 +2225,14 @@ void renderer_draw(const Draw& d) {
             up.cached->used = r.flushes;
             const auto fields = decode_sampler(t);
             if (!fields) fatal("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
-            up.sampler = r.cache.sampler(u, *fields, (t.format >> 16) & 0xffff);
+            // (The settings' anisotropic filtering, at least, for a filtered texture with mipmaps, where the GPU has it:
+            // the HUD's and other unmipped pictures are drawn as the game has them.)
+            SamplerFields sampled = *fields;
+            const uint32_t levels = (t.format >> 16) & 0xffff;
+            if (const uint32_t at_least = g_anisotropy.load(std::memory_order_relaxed);
+                at_least > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip)
+                sampled.anisotropy = at_least;
+            up.sampler = r.cache.sampler(u, sampled, levels);
         }
         if (!overlap) break;
         renderer_flush("a texture drawn in the batch");

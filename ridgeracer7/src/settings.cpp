@@ -272,6 +272,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 else return fail("scaling is integer, fit or stretch");
             } else if (name == "smooth") {
                 if (!boolean(s.smooth)) return false;
+            } else if (name == "anisotropy") {
+                if (!number(s.anisotropy, 1, 16) || (s.anisotropy & (s.anisotropy - 1))) return fail("anisotropy is 1, 2, 4, 8 or 16");
             } else if (name == "smaa") {
                 if (!boolean(s.smaa)) return false;
             } else if (name == "fsr") {
@@ -300,7 +302,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor scaling smooth smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor scaling smooth anisotropy smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -372,6 +374,8 @@ std::string settings_text(const Settings& s) {
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
         "smooth = " + b(s.smooth) + "\n"
+        "# anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
+        "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
         "smaa = " + b(s.smaa) + "\n"
@@ -395,7 +399,7 @@ std::string settings_text(const Settings& s) {
         "gpu = " + s.gpu + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
-        "# (The enhancements, internal resolution, anisotropic filtering and MSAA, come when the renderer can\n"
+        "# (The enhancements still to come, internal resolution and MSAA, come when the renderer can\n"
         "# do them: it draws at the game's own resolution for now.)\n"
         "\n"
         "[controls]\n"

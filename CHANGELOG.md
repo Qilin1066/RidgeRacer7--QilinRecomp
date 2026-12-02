@@ -7,6 +7,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 ### Added
 
 - The picture can be anti-aliased (SMAA 1x) and, where it is shown larger than the game draws it, upscaled with AMD FSR 1 and its sharpening, as in the other Qilin recomps (their host layer's passes, from Mario Kart Double Dash's); and "low latency" can be turned off (with vsync, at most one frame waits for the display). In the settings menu and `ridgeracer7.ini`.
+- Anisotropic filtering (2x to 16x) for the game's mipmapped textures, where the game asks for less: the road and the walls stay sharp into the distance. The HUD and other flat pictures are left as the game draws them.
 - `RR7_SHOWN_SIZE=<w>x<h>` and `RR7_SAVE_SHOWN=<flips>`: a headless run's picture as a window that size shows it (scaled, SMAA, FSR, the look), written to `shown-<n>.bmp`.
 - `RR7_TRACE=<first>-<last>` and `tools/frame_trace.py`: a record of every thread's time, flip by flip (calls into the system, core tokens, the RSX's waits, SPURS tasks, SPU groups), to find why a race frame is late. `RR7_FRAME_TIMES` adds the slowest second's flips and a draw's steps.
 - `RR7_PROFILE` also samples the host's own threads (the RSX's, the vertical blank's, the vertex workers'), by their call stacks on Windows x64, and `RR7_PROFILE=<first>-<last>` limits it to those flips. CMake's `RR7_HOST_SYMBOLS` (MSVC) builds with the symbols that name every function in its report.

@@ -75,7 +75,7 @@ int main() {
     changed.monitor = "DELL U2720Q";
     changed.scaling = host::Scaling::integer;
     changed.smooth = false;
-    changed.smaa = true, changed.fsr = true, changed.sharpness = 35;
+    changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8;
     changed.look = host::Look::crt;
     changed.scanlines = 45, changed.mask = 0;
     changed.vsync = false, changed.low_latency = false, changed.match_refresh = false, changed.variable_refresh = true;
@@ -91,7 +91,8 @@ int main() {
     check(parse_settings(settings_text(changed), back, error), ("changed settings don't read back: " + error).c_str());
     check(settings_text(back) == settings_text(changed), "changed settings read back differently");
     check(back.fullscreen && back.monitor == "DELL U2720Q" && back.scaling == host::Scaling::integer && !back.smooth &&
-              back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35,
+              back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
+              back.anisotropy == 8,
           "the window and the picture");
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");

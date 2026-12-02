@@ -12,12 +12,14 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "pause.hpp"
+#include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
 #ifndef RIDGERACER7_VERSION
@@ -502,6 +504,13 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::RadioButton("Fill the window", &mode, int(host::Scaling::stretch));
     s_.scaling = host::Scaling(mode);
+    {
+        static const char* const kAniso[] = {"Off (the game's own)", "2x", "4x", "8x", "16x"};
+        int at = std::countr_zero(s_.anisotropy);
+        if (ImGui::Combo("Anisotropic filtering", &at, kAniso, 5)) s_.anisotropy = 1u << at, renderer_set_anisotropy(s_.anisotropy);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(sharper road at a slant)");
+    }
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::SameLine();
     ImGui::TextDisabled("(smooths jagged edges)");

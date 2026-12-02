@@ -73,6 +73,7 @@ struct Settings {
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
     unsigned anisotropy = 1;          // texture filtering at least: 1 (the game's own), 2, 4, 8 or 16
+    unsigned render_resolution = 1;   // the surfaces drawn 1-4 times the game's size each way (from the next start)
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;          // FSR's sharpening, 0-100

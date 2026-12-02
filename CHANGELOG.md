@@ -10,6 +10,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `RR7_PROFILE` also samples the host's own threads (the RSX's, the vertical blank's, the vertex workers'), by their call stacks on Windows x64, and `RR7_PROFILE=<first>-<last>` limits it to those flips. CMake's `RR7_HOST_SYMBOLS` (MSVC) builds with the symbols that name every function in its report.
 - `RR7_PROFILE` gives each host thread's share of a core, and with `RR7_PROFILE_LINES` the lines its innermost function was called from. `RR7_RSX_SPLIT=1` runs the RSX in two threads, a development aid off by default.
 
+### Fixed
+
+- Skipping a film could stop the game: `cellDmuxGetAu` with no access unit ready now answers "empty" as the library does, and a film's picture is never written past the end of the game's block (it is cut short and logged).
+
 ### Changed
 
 - The race's vertices (20 to 60 MB a frame) are converted by worker threads beside the RSX's, finished before anything the game could see; draws with indices and no restart skip the search for one.

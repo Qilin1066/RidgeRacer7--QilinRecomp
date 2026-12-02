@@ -211,5 +211,8 @@ uint64_t system_time();
 [[noreturn]] void exit_process(int code);
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);
+// The bytes from `address` to the end of the block sys_memory_allocate gave that holds it, or UINT64_MAX if no such block
+// holds it (other memory: the runtime's, the stacks, the RSX's).
+uint64_t heap_room(uint32_t address);
 
 }  // namespace rr7

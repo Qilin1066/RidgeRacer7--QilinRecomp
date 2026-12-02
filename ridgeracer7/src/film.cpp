@@ -22,6 +22,7 @@
 // the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE, and FFmpeg's planes, in the stream's
 // block order L, R, C, Ls, Rs, LFE (*the blocks' meaning a stated reading*), are put in that order.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
@@ -244,6 +245,9 @@ constexpr uint64_t kVdecEmpty = 0x80610104u;
 // player resets and disables both its stream slots when a film ends, the sound one too when it was never enabled, and
 // doesn't look at the answer.
 constexpr uint64_t kDmuxArgument = 0x80610201u;
+// "Empty": no access unit found yet (*by libdmux's codes' order, argument 1, sequence 2, busy 3, empty 4, as libvdec's
+// empty is 0x80610104: to be confirmed against RPCS3*).
+constexpr uint64_t kDmuxEmpty = 0x80610204u;
 
 struct Au {
     uint32_t address = 0, size = 0;  // in the stream's memory
@@ -530,7 +534,12 @@ void cellDmuxDisableEs(Cpu& c) {
 void cellDmuxGetAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    if (e->ready.empty()) fatal("cellDmuxGetAu with no access unit found (the library's answer to that isn't known here)");
+    // None found (yet, or no longer: the game resets the stream when a film is skipped, and may ask once more): empty, as
+    // the library answers. (This stopped the game here once, in one run of four, as a film was skipped.)
+    if (e->ready.empty()) {
+        c.r[3] = kDmuxEmpty;
+        return;
+    }
     const Au au = e->ready.front();
     e->ready.pop_front();
     e->taken.push_back(au);
@@ -744,6 +753,23 @@ void cellVdecGetPicture(Cpu& c) {
     if (!out) return;  // dropped
     const uint32_t type = load32(format), matrix = load32(format + 4);
     const uint8_t alpha = guest_memory()[format + 8];
+    if (type != 0 && type != 3) fatal("cellVdecGetPicture in format %u into a buffer (ARGB, 0, and YUV 4:2:0 planar, 3, are taken)", type);
+    if (type == 0 && matrix > 1) fatal("cellVdecGetPicture with colour matrix %u", matrix);  // (planar YUV has none: the game leaves it unset)
+    // The picture is written by the host, not the game: one larger than the game's block (in the heap) would run past it,
+    // into memory not the game's, and stop it there (once, in one run of four, as a film started; why is not yet known).
+    // Written only as far as the block goes, and told.
+    const uint64_t bytes = type == 3 ? p.y.size() + p.u.size() + p.v.size() : uint64_t{p.width} * p.height * 4;
+    if (const uint64_t room = heap_room(out); room < bytes) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 8)
+            qilin::rt::log("(film) cellVdecGetPicture: a %ux%u picture (%llu bytes, format %u) into %08x, %llu bytes before its block ends: cut short",
+                           p.width, p.height, static_cast<unsigned long long>(bytes), type, out, static_cast<unsigned long long>(room));
+        if (type == 3) {
+            std::memcpy(guest_memory() + out, p.y.data(), std::min<uint64_t>(room, p.y.size()));
+            return;
+        }
+        p.height = static_cast<uint32_t>(room / (uint64_t{p.width} * 4));
+    }
     if (type == 3) {
         // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
         uint8_t* to = guest_memory() + out;
@@ -752,8 +778,6 @@ void cellVdecGetPicture(Cpu& c) {
         std::memcpy(to + p.y.size() + p.u.size(), p.v.data(), p.v.size());
         return;
     }
-    if (type != 0) fatal("cellVdecGetPicture in format %u into a buffer (ARGB, 0, and YUV 4:2:0 planar, 3, are taken)", type);
-    if (matrix > 1) fatal("cellVdecGetPicture with colour matrix %u", matrix);
     to_argb(p, matrix, alpha, guest_memory() + out);
 }
 

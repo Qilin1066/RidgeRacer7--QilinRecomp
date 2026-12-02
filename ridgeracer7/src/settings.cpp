@@ -237,8 +237,8 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
         if (line.front() == '[') {
             if (line.back() != ']') return fail("a section is written [name]");
             section = lower(trim(line.substr(1, line.size() - 2)));
-            if (section != "display" && section != "controls" && section != "console")
-                return fail("there's no section [" + section + "] (display, controls, console)");
+            if (section != "display" && section != "sound" && section != "controls" && section != "console")
+                return fail("there's no section [" + section + "] (display, sound, controls, console)");
             continue;
         }
         const size_t eq = line.find('=');
@@ -305,6 +305,18 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                             "' (fullscreen monitor scaling smooth anisotropy smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
+            }
+            continue;
+        }
+        if (section == "sound") {
+            if (name == "volume") {
+                if (!number(s.volume, 0, 100)) return false;
+            } else if (name == "mute_unfocused") {
+                if (!boolean(s.mute_unfocused)) return false;
+            } else if (name == "device") {
+                s.sound_device = value;
+            } else {
+                return fail("[sound] has no '" + name + "' (volume mute_unfocused device)");
             }
             continue;
         }
@@ -420,7 +432,14 @@ std::string settings_text(const Settings& s) {
         t += "\n";
     }
     t += "\n"
-         "[console]\n"
+         "[sound]\n"
+        "# How loud, 0 to 100; silent while another window has the keyboard (mute_unfocused); and the playback\n"
+        "# device, by name (empty: the system's default). The device from the next start.\n"
+        "volume = " + std::to_string(s.volume) + "\n"
+        "mute_unfocused = " + b(s.mute_unfocused) + "\n"
+        "device = " + s.sound_device + "\n"
+        "\n"
+        "[console]\n"
          "# What the game reads as the console's own settings, from the next start.\n"
          "# language: english or japanese (the two this disc has).\n"
          "language = " + s.language + "\n"

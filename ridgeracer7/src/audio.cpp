@@ -34,6 +34,7 @@
 // Runtime code: no std::format.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdlib>
@@ -82,6 +83,8 @@ bool g_initialised = false;
 std::array<Port, kPorts> g_ports;
 std::vector<uint64_t> g_notify;  // the keys of the queues to tell
 std::function<std::unique_ptr<qilin::host::AudioOut>()> g_output;
+// The volume asked for (set_audio_volume): its percent and the muted bit in one word, for the mixer to compare.
+std::atomic<uint32_t> g_volume{100};
 bool g_output_set = false;
 std::once_flag g_started;
 const bool g_verbose = std::getenv("RR7_AUDIO_VERBOSE") != nullptr;
@@ -157,6 +160,8 @@ void mixer() {
     const std::unique_ptr<qilin::host::AudioOut> out = g_output ? g_output() : nullptr;
     const auto target_for = [](size_t frames) { return double(frames) / 2 + kCushionBlocks * kBlockSamples; };
     size_t pull = out ? out->pull_frames() : 0;
+    uint32_t volume = g_volume.load(std::memory_order_relaxed);
+    if (out) out->set_volume(volume & 0xff, (volume >> 8) != 0);
     qilin::host::AudioPacer::Config config;
     config.period_ns = int64_t{1'000'000'000} * kBlockSamples / kRate;  // (5,333,333 ns: 62 parts in a billion short, which the trim takes up)
     config.block_frames = kBlockSamples;
@@ -198,6 +203,8 @@ void mixer() {
             qilin::host::sleep_precisely_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(step.until))));
             continue;
         }
+        if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
+            volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
         second.missed += take_blocks(mix, notify);
         second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
         fade_in = false;
@@ -414,6 +421,10 @@ constexpr NativeImport kImports[] = {
 };
 
 }  // namespace
+
+void set_audio_volume(unsigned percent, bool muted) {
+    g_volume.store(std::min(percent, 100u) | (muted ? 0x100u : 0u), std::memory_order_relaxed);
+}
 
 void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> open) {
     const std::lock_guard lock(g_mutex);

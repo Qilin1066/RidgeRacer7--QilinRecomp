@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct SDL_AudioStream;
@@ -32,7 +33,15 @@ public:
     static constexpr double kDropMs = 200.0;   // more than this queued (a stall): drop it
 
     AudioOut() : AudioOut(32000) {}
-    explicit AudioOut(unsigned rate);  // fails loudly if there's no playback device
+    // On the playback device by that name (SDL's), or the system's default where it's empty or not there now; fails
+    // loudly if there's no playback device at all.
+    explicit AudioOut(unsigned rate, const std::string& device = {});
+    // The playback devices' names now, for a menu to offer.
+    static std::vector<std::string> playback_devices();
+    // The device in use, by its name ("" when it's the system's default).
+    const std::string& device() const { return device_; }
+    // Loudness, 0 to 100% of the sound as made, or silent (`muted`); any thread.
+    void set_volume(unsigned percent, bool muted = false);
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
@@ -68,6 +77,7 @@ public:
     struct Pulls;  // what the card's thread sees (audio.cpp)
 
 private:
+    std::string device_;  // the device asked for by name and found ("": the default)
     SDL_AudioStream* stream_ = nullptr;
     std::unique_ptr<Pulls> pulls_;
     size_t device_frames_ = 0;

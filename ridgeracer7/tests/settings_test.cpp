@@ -81,6 +81,7 @@ int main() {
     changed.vsync = false, changed.low_latency = false, changed.match_refresh = false, changed.variable_refresh = true;
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
+    changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
     changed.language = "japanese";
     changed.enter_button = "circle";
     changed.nickname = "Racing PS3";
@@ -96,6 +97,7 @@ int main() {
           "the window and the picture");
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
+    check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
     const ConsoleSettings console = console_of(back);
     check(console.language == 0 && console.enter_button == 0 && console.time_zone == -300 && console.nickname == "Racing PS3" &&
@@ -121,7 +123,7 @@ int main() {
         check(parse_settings("[DISPLAY] # a comment\nVsync = FALSE\n", t, error) && !t.vsync, "names and values in any case, comments");
     }
     check(refused("vsync = true\n", "line 1:"), "a key before any section");
-    check(refused("[sound]\n", "line 1:"), "a section there isn't");
+    check(refused("[network]\n", "line 1:"), "a section there isn't");
     check(refused("[display]\nvsync = yes\n", "line 2:"), "a switch that isn't true or false");
     check(refused("[display]\n\nscanlines = 101\n", "line 3:"), "scanlines over 100");
     check(refused("[display]\nscaling = zoom\n", "line 2:"), "a scaling there isn't");

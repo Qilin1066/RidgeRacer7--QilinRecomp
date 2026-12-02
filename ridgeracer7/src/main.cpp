@@ -210,7 +210,8 @@ int main(int argc, char** argv) {
     // The game's sound, to the host's output (none headless): opened by the mixer's thread when the game starts its sound
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
-    else rr7::set_audio_output([] { return std::make_unique<qilin::host::AudioOut>(48000); });
+    else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
+    rr7::set_audio_volume(settings.volume, false);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
     host::Display::Options o;
@@ -293,6 +294,8 @@ int main(int argc, char** argv) {
             rr7::exit_process(0);
         }
         if (menu.take_controls_changed()) controls = control_table(display, settings, data_folder);
+        // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
+        rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);

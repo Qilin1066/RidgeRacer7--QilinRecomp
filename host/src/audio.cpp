@@ -49,19 +49,46 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
 }
 }  // namespace
 
-AudioOut::AudioOut(unsigned rate) : pulls_(std::make_unique<Pulls>()) {
+std::vector<std::string> AudioOut::playback_devices() {
+    std::vector<std::string> names;
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i])) names.emplace_back(name);
+        SDL_free(ids);
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    return names;
+}
+
+AudioOut::AudioOut(unsigned rate, const std::string& device) : pulls_(std::make_unique<Pulls>()) {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) die("SDL audio can't start");
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate)};
-    stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    // (The device asked for by its name, if it's there now; else the system's default, which follows its changes.)
+    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (!device.empty()) {
+        int n = 0;
+        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+            for (int i = 0; i < n; ++i)
+                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && device == name) id = ids[i], device_ = device;
+            SDL_free(ids);
+        }
+    }
+    stream_ = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
     if (!stream_) die("no sound output device");
     rate_ = rate;
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
-    SDL_AudioSpec device{};
+    SDL_AudioSpec card{};
     int device_frames = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &device, &device_frames) && device.freq > 0 && device_frames > 0)
-        device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate) / double(device.freq)));
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
+        device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate) / double(card.freq)));
     if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get())) die("the sound output can't be watched");
     if (!SDL_ResumeAudioStreamDevice(stream_)) die("the sound output device won't start");
+}
+
+void AudioOut::set_volume(unsigned percent, bool muted) {
+    SDL_SetAudioStreamGain(stream_, muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f);
 }
 
 AudioOut::~AudioOut() {

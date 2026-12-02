@@ -157,6 +157,9 @@ void system_event(uint64_t status, uint64_t parameter);
 // library, and gives the host's output; nullptr for none (the ports are then taken by the host's clock alone). Set before
 // run(). audio_report() logs the run's sound counters (exit_process calls it).
 void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> open);
+// The sound's loudness, 0 to 100%, or silent (the settings' volume, and mute_unfocused): any thread; the mixer takes it
+// up before its next block.
+void set_audio_volume(unsigned percent, bool muted);
 void audio_report();
 // The console's time zone and summer time, in minutes (sysutil.cpp's settings).
 int32_t console_time_zone_minutes();

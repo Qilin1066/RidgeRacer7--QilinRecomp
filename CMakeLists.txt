@@ -316,7 +316,7 @@ if(QILIN_HOST)
     endforeach()
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp host/src/audio.cpp
-                host/src/paths.cpp)
+                host/src/paths.cpp host/src/capture.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
     target_link_libraries(qilin_host PUBLIC qilin_volk qilin_paths PRIVATE SDL3::SDL3-static qilin_warnings)
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.

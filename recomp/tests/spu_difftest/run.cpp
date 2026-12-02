@@ -55,6 +55,12 @@ uint32_t single_like(std::mt19937& rng) {
     }
 }
 
+// An ordinary single: a zero now and then, else a normal number near 1, whose sums and products stay in range.
+uint32_t ordinary_single(std::mt19937& rng) {
+    if (rng() % 16 == 0) return rng() & 0x80000000u;
+    return (rng() & 0x807fffffu) | ((112 + rng() % 32) << 23);
+}
+
 uint32_t interesting(std::mt19937& rng) {
     static constexpr uint32_t kSpecial[] = {0, 1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff,
                                             0x10000, 0x7fffffff, 0x80000000u, 0xffffffffu, 0xfffffff0u, 0xffffffe0u, 0x80808080u, 0xc0c0c0c0u, 0xe0e0e0e0u, 0x00010203u};
@@ -316,13 +322,13 @@ int main(int argc, char** argv) {
 
     size_t disagreements = 0, runs = 0, stores = 0, halts = 0;
     // Both sides from the same random state.
-    const auto seed = [&](Spu& spu, State& ref, bool is_float) {
+    const auto seed = [&](Spu& spu, State& ref, bool is_float, bool ordinary = false) {
         spu.ls = ls_lifted.data();
         spu.hooks = &kHooks;
         ref.ls = ls_reference.data();
         for (unsigned r = 0; r < 128; ++r)
             for (unsigned w = 0; w < 4; ++w) {
-                const uint32_t v = is_float ? single_like(rng) : interesting(rng);
+                const uint32_t v = ordinary ? ordinary_single(rng) : is_float ? single_like(rng) : interesting(rng);
                 spu.r[r].w[w] = v;
                 for (unsigned b = 0; b < 4; ++b) ref.r[r][4 * w + b] = static_cast<uint8_t>(v >> (24 - 8 * b));
             }
@@ -401,6 +407,45 @@ int main(int argc, char** argv) {
             });
         }
     }
+    // The float runs: in each way, from words of every kind (a lane past the host's range now and then: the run done again)
+    // or from ordinary numbers (in range: its tested copy kept), against the reference. In the relaxed way too, but for
+    // runs with fused forms where the host's are a multiply and an add (x86-64: within two units, as above, not the same).
+#if QILIN_SPU_HOST_SINGLE
+    constexpr bool kFusedTwice = QILIN_SPU_SSE2;
+#else
+    constexpr bool kFusedTwice = false;
+#endif
+    size_t float_run_runs = 0, redone_runs = 0;
+    for (size_t k = 0; k < kFloatRunCount; ++k) {
+        const Program& p = kFloatRuns[k];
+        for (int n = 0; n < 3 * states; ++n) {
+            const fp::FloatMode mode = n % 3 == 0 ? fp::FloatMode::whole : n % 3 == 1 ? fp::FloatMode::exact : fp::FloatMode::relaxed;
+            if (mode == fp::FloatMode::relaxed && kFloatRunFused[k] && kFusedTwice) continue;
+            Spu spu;
+            State ref{};
+            seed(spu, ref, true, n % 2 == 1);
+            const uint64_t redone = fp::g_lanes_redone;
+            run_lifted(p.fn, spu, mode);
+            redone_runs += mode == fp::FloatMode::relaxed && fp::g_lanes_redone != redone;
+            if (!run_program(ref, p.words, p.count)) {
+                std::printf("the reference can't run float run %zu to its end\n", k);
+                return 1;
+            }
+            ++float_run_runs;
+            compare(spu, ref, true, [&](const char* what, unsigned long long lifted, unsigned long long reference) {
+                if (disagreements++ < 20) std::printf("FAIL float run %zu (run %d, %s): %s: lifted %#llx, reference %#llx\n", k, n,
+                                                      mode == fp::FloatMode::relaxed ? "relaxed" : mode == fp::FloatMode::exact ? "exact" : "whole", what, lifted, reference);
+            });
+        }
+    }
+    std::printf("spu difftest: %zu float runs' programs, %zu runs of them, %zu relaxed runs done again from a lane past the host's range\n", kFloatRunCount,
+                float_run_runs, redone_runs);
+#if QILIN_SPU_HOST_SINGLE
+    if (redone_runs == 0) {
+        std::printf("spu difftest: no relaxed float run was done again: the test doesn't reach that way\n");
+        return 1;
+    }
+#endif
     size_t fused_differ = 0, wide = 0;
     const size_t relaxed_broken = check_relaxed(rng, 1000000, fused_differ, wide);
     if (relaxed_broken) {

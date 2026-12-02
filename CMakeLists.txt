@@ -340,8 +340,11 @@ set(FETCHCONTENT_QUIET ON)
 foreach(part ZLIB BZIP2 PNG HARFBUZZ BROTLI)
     set(FT_DISABLE_${part} ON CACHE BOOL "" FORCE)
 endforeach()
+# (Savannah's file, or SourceForge's copy of the same when Savannah is down: every CI job failed on its 504s on
+# 2026-12-02. The hash is checked whichever answers.)
 FetchContent_Declare(freetype
     URL https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
+        https://sourceforge.net/projects/freetype/files/freetype2/2.13.3/freetype-2.13.3.tar.xz/download
     URL_HASH SHA256=0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)
 set(qilin_saved_shared ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)

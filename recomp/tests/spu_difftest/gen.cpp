@@ -69,6 +69,9 @@ uint32_t branch_rt(uint32_t opcode, unsigned rt, uint32_t pc, uint32_t target) {
 uint32_t indirect(uint32_t opcode, unsigned rt, unsigned ra) { return (opcode << 21) | (ra << 7) | rt; }
 uint32_t rr(uint32_t opcode, unsigned rt, unsigned ra, unsigned rb) { return (opcode << 21) | (rb << 14) | (ra << 7) | rt; }
 
+// How many float runs' programs (make_float_run).
+constexpr int kFloatRuns = 200;
+
 // Registers the programs keep for themselves: the link register, the stack pointer, the loop's counter.
 constexpr unsigned kCounter = 127;
 bool kept(unsigned r) { return r == 0 || r == 1 || r == kCounter; }
@@ -146,6 +149,76 @@ Made make_program(std::mt19937& rng) {
     return {w};
 }
 
+// A straight program of float instructions, for the lifter's checked runs (spu_lift.cpp, spu_fp.hpp's RunCheck): a
+// burst of three to six adds, subtracts and multiplies (and, if `fused`, fused forms) among $2 to $9, so that each
+// result feeds the next, then random instructions with more of them among (stores and the like, which end a run, as
+// well), another burst, and a return.
+Made make_float_run(std::mt19937& rng, bool fused) {
+    std::vector<uint32_t> w;
+    const auto reg = [&] { return 2u + static_cast<unsigned>(rng() % 8); };
+    const auto float_op = [&]() -> uint32_t {
+        static constexpr spu::Op kTwo[] = {spu::Op::fa, spu::Op::fs, spu::Op::fm}, kThree[] = {spu::Op::fma, spu::Op::fms, spu::Op::fnms};
+        const bool three = fused && rng() % 2;
+        const spu::Spec& s = spu::spec(three ? kThree[rng() % 3] : kTwo[rng() % 3]);
+        uint32_t word = static_cast<uint32_t>(s.opcode) << (32 - s.bits);
+        word |= three ? (reg() << 21) | (reg() << 14) | (reg() << 7) | reg() : (reg() << 14) | (reg() << 7) | reg();
+        return word;
+    };
+    const auto burst = [&] {
+        for (unsigned i = 0, n = 3 + static_cast<unsigned>(rng() % 4); i < n; ++i) w.push_back(float_op());
+    };
+    burst();
+    // (Without fused forms among the random ones either, when `fused` is off: the relaxed way's are within two units on
+    // x86-64, not the same, and those programs are held to the same.)
+    const auto other = [&] {
+        for (;;) {
+            const uint32_t word = random_insn(rng);
+            const spu::Op op = spu::decode(word).op;
+            if (fused || (op != spu::Op::fma && op != spu::Op::fms && op != spu::Op::fnms)) return word;
+        }
+    };
+    for (unsigned i = 0, n = 4 + static_cast<unsigned>(rng() % 7); i < n; ++i) w.push_back(rng() % 2 ? float_op() : other());
+    burst();
+    w.push_back(indirect(0x1a8, 0, 0));  // bi $0
+    return {w};
+}
+
+// Lifts one program: its code (in a namespace of its own, `name`) and its table entry; it must have `functions` functions.
+bool lift_program(const Made& made, const std::string& name, size_t functions, std::string& code, std::string& table) {
+    const std::vector<uint8_t> file = spu_elf(made.words);
+    const auto image = parse_spu_image(file, 0x10000000u);
+    if (!image) {
+        std::println(stderr, "spu_difftest_gen: {}: {}", name, image.error());
+        return false;
+    }
+    const auto cfg = SpuCfg::build(*image, file);
+    if (!cfg) {
+        std::println(stderr, "spu_difftest_gen: {}: {}", name, cfg.error());
+        return false;
+    }
+    if (cfg->functions().size() != functions || !cfg->functions().contains(0x3000)) {
+        std::println(stderr, "spu_difftest_gen: {} has {} functions, not the {} it was made with", name, cfg->functions().size(), functions);
+        return false;
+    }
+    std::string declarations, definitions;
+    for (const auto& [start, f] : cfg->functions()) {
+        const SpuLifted lifted = spu_lift(*cfg, f);
+        if (!lifted.ok) {
+            std::println(stderr, "spu_difftest_gen: {} doesn't lift: {} at {:05x}", name, lifted.why, lifted.why_at);
+            return false;
+        }
+        declarations += std::format("void {}(Spu& s);\n", spu_fn_name(start));
+        definitions += lifted.code;
+    }
+    std::string words;
+    for (const uint32_t word : made.words) words += std::format("0x{:08x}u, ", word);
+    code += std::format("namespace {0} {{\nvoid call(Spu& s, uint32_t, uint32_t pc) {{ s.hooks->halt(s, pc, \"a call through a register\"); }}\n{1}{2}"
+                        "const uint32_t kWords[] = {{{3}}};\n}}  // namespace {0}\n",
+                        name, declarations, definitions, words);
+    table += std::format("    {{&{0}::fn_03000, {0}::kWords, {1}}},\n", name, made.words.size());
+    return true;
+}
+
 // Lifts `count` such programs: the code (each in a namespace of its own) and the table.
 bool lift_programs(std::mt19937& rng, int count, std::string& code, std::string& table) {
     for (int k = 0; k < count; ++k) {
@@ -219,17 +292,33 @@ int main(int argc, char** argv) {
     }
     std::string programs, program_table;
     if (!lift_programs(rng, 200, programs, program_table)) return 1;
+    // The float runs: half with fused forms. (Their lifted code has checked runs, which the generator checks it made.)
+    std::string runs, run_table, run_fused;
+    size_t checked_runs = 0;
+    for (int k = 0; k < kFloatRuns; ++k) {
+        const bool fused = k % 2 == 1;
+        const size_t had = runs.size();
+        if (!lift_program(make_float_run(rng, fused), std::format("float_run_{}", k), 1, runs, run_table)) return 1;
+        for (size_t at = runs.find("a checked run", had); at != std::string::npos; at = runs.find("a checked run", at + 1)) ++checked_runs;
+        run_fused += fused ? "true, " : "false, ";
+    }
+    if (checked_runs < kFloatRuns) {
+        std::println(stderr, "spu_difftest_gen: the float runs' programs have {} checked runs, fewer than one each", checked_runs);
+        return 1;
+    }
     std::ofstream f(argv[1], std::ios::binary);
     f << "// Written by qilin_spu_difftest_gen: the SPU lifter's output for the differential test's cases.\n"
          "#include \"qilin/rt/spu_fp.hpp\"\n#include \"ref.hpp\"\n\nusing namespace qilin::rt;\n\n"
       << functions << "\nnamespace spu_difftest {\nconst Case kCases[] = {\n"
       << table << "};\nconst size_t kCaseCount = " << count << ";\n}  // namespace spu_difftest\n\n"
-      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = 200;\n}  // namespace spu_difftest\n";
+      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = 200;\n}  // namespace spu_difftest\n"
+      << runs << "\nnamespace spu_difftest {\nconst Program kFloatRuns[] = {\n" << run_table << "};\nconst bool kFloatRunFused[] = {" << run_fused
+      << "};\nconst size_t kFloatRunCount = " << kFloatRuns << ";\n}  // namespace spu_difftest\n";
     f.close();
     if (!f) {
         std::println(stderr, "spu_difftest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("spu_difftest_gen: {} cases; {} instructions covered; 200 programs", count, covered);
+    std::println("spu_difftest_gen: {} cases; {} instructions covered; 200 programs; {} float runs' programs ({} checked runs)", count, covered, kFloatRuns, checked_runs);
     return 0;
 }

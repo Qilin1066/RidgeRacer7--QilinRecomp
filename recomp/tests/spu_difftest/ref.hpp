@@ -27,6 +27,10 @@ struct Program {
 };
 extern const Program kPrograms[];
 extern const size_t kProgramCount;
+// Straight programs of float instructions (the lifter's checked runs), and which have fused forms among them.
+extern const Program kFloatRuns[];
+extern const bool kFloatRunFused[];
+extern const size_t kFloatRunCount;
 
 // The reference's state: registers as sixteen bytes each, in the SPU's order.
 struct State {

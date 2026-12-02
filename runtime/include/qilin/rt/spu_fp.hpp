@@ -501,6 +501,71 @@ QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c)
         return vec(exact_single<op>(a.v, b.v, c.v));
     return fused_relaxed(a, b, c, negate_product, negate_addend, op);
 }
+// ---- checked runs: the lifter's straight-line runs of float instructions (recomp/src/spu_lift.cpp) ----
+// In a run of instructions that only write registers, the `relaxed` way's test of each result needn't branch: each add,
+// subtract, multiply and fused form keeps the largest exponent its results (and its products) gave in each lane in a
+// RunCheck, two instructions a result, and makes a zero +0 as it does; the run tests the RunCheck once, at its end. If
+// any lane reached 254 (a result the host can't stand in for: see the top), the run's inputs are put back and it is
+// done again as outside a run, each instruction tested as it goes. So a run's results are `relaxed`'s: bit for bit, but
+// for x86-64's fused forms, whose product and sum a run tests each where an instruction alone tests the two or'd (whose
+// exponent can look 254 when neither's is, and then the lane is done exactly): a run keeps the multiply and add each
+// truncated there, as `relaxed` does in range. The way is read once a run (relaxed_run): in `whole` and `exact` a run
+// is done as outside one from the start. (Branching at every instruction, and an and, a compare and an or to test each,
+// the sound core's reverb FFT took 14.3 us a call with MSVC and 11.5 with the players' Clang.)
+QILIN_SPU_INLINE bool relaxed_run() { return float_mode() == FloatMode::relaxed; }
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE __m128i vec_bits(__m128 r) { return _mm_castps_si128(r); }
+// (Each word doubled, its sign shifted out, has its exponent in its top byte: the bytes' running maximum, two
+// instructions a result, has in each word's top byte the largest exponent the run gave in that lane.)
+struct RunCheck {
+    __m128i most = _mm_setzero_si128();
+    QILIN_SPU_INLINE void note(__m128i result) { most = _mm_max_epu8(most, _mm_add_epi32(result, result)); }
+    QILIN_SPU_INLINE bool any() const {
+        const __m128i top = _mm_cmpeq_epi8(_mm_max_epu8(most, _mm_set1_epi8(static_cast<char>(0xfe))), most);  // (bytes of 254 or more)
+        return (_mm_movemask_epi8(top) & 0x8888) != 0;
+    }
+};
+QILIN_SPU_INLINE SpuReg checked(__m128 result, __m128i check, RunCheck& run) {
+    run.note(check);
+    return plus_zero(result);
+}
+template <bool negate_product, bool negate_addend>
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) {
+    const __m128 product = _mm_mul_ps(f32(a), f32(b));
+    const __m128 r = negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
+    run.note(_mm_castps_si128(product));  // (the product and the sum each: an or of the two can look 254 when neither is)
+    return checked(r, _mm_castps_si128(r), run);
+}
+#else
+QILIN_SPU_INLINE uint32x4_t vec_bits(float32x4_t r) { return vreinterpretq_u32_f32(r); }
+// (As x86-64's: the largest of each lane's results doubled, its exponent in the top byte.)
+struct RunCheck {
+    uint32x4_t most = vdupq_n_u32(0);
+    QILIN_SPU_INLINE void note(uint32x4_t result) { most = vmaxq_u32(most, vshlq_n_u32(result, 1)); }
+    QILIN_SPU_INLINE bool any() const { return vmaxvq_u32(most) > 0xfdffffffu; }
+};
+QILIN_SPU_INLINE SpuReg checked(float32x4_t result, uint32x4_t check, RunCheck& run) {
+    run.note(check);
+    return plus_zero(result);
+}
+template <bool negate_product, bool negate_addend>
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) {
+    const float32x4_t r = fused_exact(a, b, c, negate_product, negate_addend);
+    return checked(r, vreinterpretq_u32_f32(r), run);
+}
+#endif
+QILIN_SPU_INLINE SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+    const HostFloats r = host_add(f32(a), f32(b));
+    return checked(r, vec_bits(r), run);
+}
+QILIN_SPU_INLINE SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+    const HostFloats r = host_subtract(f32(a), f32(b));
+    return checked(r, vec_bits(r), run);
+}
+QILIN_SPU_INLINE SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+    const HostFloats r = host_multiply(f32(a), f32(b));
+    return checked(r, vec_bits(r), run);
+}
 #else
 inline SpuReg fa(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return add32(p, q, false); }); }
 inline SpuReg fs(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return add32(p, q, true); }); }
@@ -511,6 +576,21 @@ inline SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c) {
              fused32(a.w[2], b.w[2], c.w[2], negate_product, negate_addend), fused32(a.w[3], b.w[3], c.w[3], negate_product, negate_addend)}};
 }
 #endif
+#if !QILIN_SPU_HOST_SINGLE
+// (Checked runs without a host float unit: never relaxed, so a run is always done the exact way; these only compile.)
+inline bool relaxed_run() { return false; }
+struct RunCheck {
+    bool any() const { return false; }
+};
+inline SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck&) { return fa(a, b); }
+inline SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck&) { return fs(a, b); }
+inline SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck&) { return fm(a, b); }
+template <bool negate_product, bool negate_addend>
+inline SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck&) { return fused<negate_product, negate_addend>(a, b, c); }
+#endif
+QILIN_SPU_INLINE SpuReg fma(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<false, false>(a, b, c, run); }
+QILIN_SPU_INLINE SpuReg fms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<false, true>(a, b, c, run); }
+QILIN_SPU_INLINE SpuReg fnms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<true, false>(a, b, c, run); }
 QILIN_SPU_INLINE SpuReg fma(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<false, false>(a, b, c); }
 QILIN_SPU_INLINE SpuReg fms(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<false, true>(a, b, c); }
 QILIN_SPU_INLINE SpuReg fnms(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<true, false>(a, b, c); }

@@ -49,6 +49,23 @@ bool spu_in_slice(const Insn& in, std::string* why) {
 
 namespace {
 
+// Instructions a checked run (Emitter::checked_run) may hold: those that only write registers (loads among them: a run
+// holds no store, so the local store doesn't change under it). Not branches and calls, stores, channels, stops, halts or
+// the float status register.
+bool run_safe(Op op) {
+    if (spu::spec(op).flags & (spu::kBranch | spu::kStore)) return false;
+    switch (op) {
+    case Op::rdch: case Op::rchcnt: case Op::wrch: case Op::stop: case Op::stopd:
+    case Op::heq: case Op::hgt: case Op::hlgt: case Op::heqi: case Op::hgti: case Op::hlgti:
+    case Op::fscrrd: case Op::fscrwr: return false;
+    default: return true;
+    }
+}
+// The instructions whose result a run checks once, at its end (spu_fp.hpp, RunCheck), rather than each at once.
+bool run_checked(Op op) { return op == Op::fa || op == Op::fs || op == Op::fm || op == Op::fma || op == Op::fms || op == Op::fnms; }
+// The fewest of them that make a run worth its two copies.
+constexpr int kRunChecked = 3;
+
 std::string hex(uint32_t v) { return std::format("0x{:08X}u", v); }
 // A constant in every word; in both halves of every word; in every byte.
 std::string splat(uint32_t word) { return std::format("spu::splat({})", hex(word)); }
@@ -117,15 +134,24 @@ public:
                 for (const uint32_t t : it->second->targets) labels_.insert(t);
         }
         std::string body;
-        for (const uint32_t a : at) {
-            const Insn in = cfg_->at(a);
+        for (size_t k = 0; k < at.size(); ++k) {
+            uint32_t a = at[k];
+            Insn in = cfg_->at(a);
             if (labels_.contains(a)) {
                 body += std::format("L_{:05X}: ;\n", a);
                 known_.clear();  // (another way in: what this block knew is not known there)
                 loaded_.clear();
             }
             std::string line;
-            if (!instruction(a, in, line)) {
+            if (const size_t end = run_end(at, k); end > k) {
+                // A checked run, its last instruction's way on looked at below as any instruction's.
+                if (!checked_run(at, k, end, line)) {
+                    out.why = error_;
+                    out.why_at = a;
+                    return out;
+                }
+                k = end - 1, a = at[k], in = cfg_->at(a);
+            } else if (!instruction(a, in, line)) {
                 out.why = error_;
                 out.why_at = a;
                 return out;
@@ -154,6 +180,7 @@ private:
     // A register read, and one written (whose constant, if it held one, is no longer known).
     std::string R(unsigned n) {
         used_.insert(n);
+        read_now_.insert(n);
         return std::format("r{}", n);
     }
     std::string D(unsigned n) {
@@ -162,7 +189,8 @@ private:
         known_.erase(n);
         loaded_.erase(n);
         std::erase_if(loaded_, [n](const auto& entry) { return entry.second.base == n; });
-        return R(n);
+        used_.insert(n);
+        return std::format("r{}", n);
     }
     // A register's preferred word as an expression, if it has one that doesn't read the register: a constant known
     // here, or its local.
@@ -170,6 +198,7 @@ private:
         if (const auto it = known_.find(n); it != known_.end()) return hex(it->second[0]);
         if (scalars_.contains(n)) {
             used_.insert(n);
+            read_now_.insert(n);
             return std::format("p{}", n);
         }
         return std::nullopt;
@@ -187,12 +216,81 @@ private:
     bool instruction(uint32_t pc, const Insn& in, std::string& line) {
         extra_.clear();
         written_now_.clear();
+        read_now_.clear();
         scalar_now_.clear();
         if (!insn(pc, in, line)) return false;
         for (const unsigned n : written_now_)
             if (scalars_.contains(n) && !scalar_now_.contains(n)) extra_ += std::format(" p{0} = r{0}.w[0];", n);
         if (!extra_.empty() && !line.empty() && line.back() == '\n') line.insert(line.size() - 1, extra_);
         return true;
+    }
+    // Where a checked run starting at at[k] ends (the index past it), or k: instructions one after another in a block (no
+    // label but the first's), each one a run may hold, kRunChecked or more of them checked.
+    size_t run_end(const std::vector<uint32_t>& at, size_t k) const {
+        if (!cfg_) return k;
+        size_t j = k;
+        int checked = 0;
+        while (j < at.size() && (j == k || (at[j] == at[j - 1] + 4 && !labels_.contains(at[j]))) && run_safe(cfg_->at(at[j]).op)) {
+            checked += run_checked(cfg_->at(at[j]).op);
+            ++j;
+        }
+        return checked >= kRunChecked ? j : k;
+    }
+    // Instructions at[k] to at[end - 1] as a checked run (spu_fp.hpp, RunCheck): when the way is `relaxed`, a copy whose
+    // float results are tested once, at its end; else, or when that test finds a lane the host can't stand in for (the
+    // registers the run read and then overwrote put back first), the instructions as outside a run. Both copies are made
+    // from what the block knew before the run (its constants, its loads), and leave the same.
+    bool checked_run(const std::vector<uint32_t>& at, size_t k, size_t end, std::string& out) {
+        const auto known = known_;
+        const auto loaded = loaded_;
+        std::string fast, exact;
+        std::set<unsigned> inputs, written;  // the registers read before the run writes them, and those it writes
+        run_check_ = true;
+        for (size_t j = k; j < end; ++j) {
+            std::string line;
+            if (!instruction(at[j], cfg_->at(at[j]), line)) return run_check_ = false;
+            for (const unsigned n : read_now_)
+                if (!written.contains(n)) inputs.insert(n);
+            written.insert(written_now_.begin(), written_now_.end());
+            fast += "    " + line;
+        }
+        run_check_ = false;
+        known_ = known, loaded_ = loaded;
+        for (size_t j = k; j < end; ++j) {
+            std::string line;
+            if (!instruction(at[j], cfg_->at(at[j]), line)) return false;
+            exact += "    " + line;
+        }
+        std::string save, restore;
+        for (const unsigned n : inputs) {
+            if (!written.contains(n)) continue;
+            save += std::format(" const SpuReg q{0} = r{0};", n), restore += std::format(" r{0} = q{0};", n);
+            if (scalars_.contains(n)) save += std::format(" const uint32_t qp{0} = p{0};", n), restore += std::format(" p{0} = qp{0};", n);
+        }
+        out = std::format("    {{  // a checked run (spu_fp.hpp, RunCheck)\n"
+                          "       {}\n"
+                          "        bool exact = !spu::relaxed_run();\n"
+                          "        if (!exact) {{\n"
+                          "            spu::RunCheck run_check;\n"
+                          "{}"
+                          "            if (run_check.any()) [[unlikely]] {{{} exact = true; }}\n"
+                          "        }}\n"
+                          "        if (exact) [[unlikely]] {{\n"
+                          "{}"
+                          "        }}\n"
+                          "    }}\n",
+                          save, indent(fast), restore, indent(exact));
+        return true;
+    }
+    static std::string indent(const std::string& lines) {
+        std::string out;
+        size_t from = 0;
+        while (from < lines.size()) {
+            const size_t to = lines.find('\n', from);
+            out += "    " + lines.substr(from, to - from + 1);
+            from = to == std::string::npos ? lines.size() : to + 1;
+        }
+        return out;
     }
     std::string LS() {
         uses_ls_ = true;
@@ -270,6 +368,15 @@ private:
         const auto rrr = [&](const char* f) {
             const std::string x = R(a), y = R(b), z = R(t);
             line(std::format("{} = spu::{}({}, {}, {});", D(in.rt4()), f, x, y, z));
+        };
+        // ...in a checked run's copy that tests its float results at its end (checked_run).
+        const auto rr_checked = [&](const char* f) {
+            const std::string x = R(a), y = R(b);
+            line(std::format("{} = spu::{}({}, {}, run_check);", D(t), f, x, y));
+        };
+        const auto rrr_checked = [&](const char* f) {
+            const std::string x = R(a), y = R(b), z = R(t);
+            line(std::format("{} = spu::{}({}, {}, {}, run_check);", D(in.rt4()), f, x, y, z));
         };
         // rt = a constant, known after it in the block.
         const auto set = [&](const Words& w) {
@@ -522,9 +629,9 @@ private:
         case Op::hlgti: line(std::format("if ({} > {}) s.hooks->halt(s, {}, \"hlgti\");", preferred(a), hex(i10), hex(pc))); return true;
 
         // ---------------------------------------------------------------- floating point (spu_fp.hpp)
-        case Op::fa: rr("fa"); return true;
-        case Op::fs: rr("fs"); return true;
-        case Op::fm: rr("fm"); return true;
+        case Op::fa: run_check_ ? rr_checked("fa") : rr("fa"); return true;
+        case Op::fs: run_check_ ? rr_checked("fs") : rr("fs"); return true;
+        case Op::fm: run_check_ ? rr_checked("fm") : rr("fm"); return true;
         case Op::fceq: rr("fceq"); return true;
         case Op::fcgt: rr("fcgt"); return true;
         case Op::fcmeq: rr("fcmeq"); return true;
@@ -544,9 +651,9 @@ private:
                              "which this runtime doesn't provide\");",
                              R(a), hex(pc)));
             return true;
-        case Op::fma: rrr("fma"); return true;
-        case Op::fms: rrr("fms"); return true;
-        case Op::fnms: rrr("fnms"); return true;
+        case Op::fma: run_check_ ? rrr_checked("fma") : rrr("fma"); return true;
+        case Op::fms: run_check_ ? rrr_checked("fms") : rrr("fms"); return true;
+        case Op::fnms: run_check_ ? rrr_checked("fnms") : rrr("fnms"); return true;
         case Op::csflt: case Op::cuflt: case Op::cflts: case Op::cfltu: {
             const bool to_float = in.op == Op::csflt || in.op == Op::cuflt;
             const std::string x = R(a);
@@ -638,6 +745,8 @@ private:
     // them, so that an address or a branch's condition needn't wait for the vector.
     std::set<unsigned> scalars_, preferred_read_, wanted_, given_;
     std::set<unsigned> written_now_, scalar_now_;  // this instruction's writes, and those whose scalar it set
+    std::set<unsigned> read_now_;                  // the registers (or their scalars) this instruction reads
+    bool run_check_ = false;                       // making a checked run's tested copy (checked_run)
     std::string extra_;                            // this instruction's statements for the scalars
     // Registers holding a quadword an lqd loaded, by its base register (unchanged since) and offset, within a block and
     // with nothing stored or called since.

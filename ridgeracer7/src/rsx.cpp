@@ -100,9 +100,12 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 // the render thread to finish. What the commands' thread writes itself (an inline transfer: the game patches its fragment
 // programs' constants so, a draw or more at a time) it writes at once, in order with the draws it gathers, unless the bytes
 // are a surface's or a queued draw still reads them (vertices, texels): then the render thread is finished first.
-// RR7_RSX_SPLIT=1 turns it on (a development aid, off by default: in a clean comparison it took the RSX thread's busy
-// time a flip from 4.5 ms to 3.2, but one of two runs with it stopped on a bad write as the first film started, not yet
-// explained; never with RR7_DRAWLOG or RR7_RSX_SURVEY).
+// RR7_RSX_SPLIT=1 turns it on (a development aid, off by default, never with RR7_DRAWLOG or RR7_RSX_SURVEY). It doesn't
+// pay: the game waits on labels, which finish the render thread each time, so the two threads seldom overlap, and the
+// hand-over costs more than it saves. Back to back on Lakeshore Drive (2026-12-02, one build): one thread held 59.9 to 60
+// flips a second in every 300-flip window, the RSX's thread 27% of a core and the sound core's 49%; split, 47 to 57
+// flips a second (30 in the slowest second), 0.75 to 5 ms a flip waiting on labels, 23% and 25% of a core for the two
+// RSX threads and the sound core's 72%, crowded out.
 class RenderThread {
 public:
     static constexpr uint64_t kDraws = 64;  // draws handed on and not yet done, at most

@@ -325,6 +325,7 @@ uint64_t hash_bytes(const uint8_t* p, size_t n) {
 }
 
 constexpr uint32_t kMostSets = 1024;                   // descriptor sets in a batch
+constexpr uint32_t kLastingSets = 4096;                // texture sets kept between batches (Renderer::lasting_sets)
 using Clock = std::chrono::steady_clock;
 
 // A texture set's contents: each texture's unit, view and sampler, in the order of the units.
@@ -586,6 +587,17 @@ struct Renderer {
     // The batch's texture sets by what they hold: a draw with the textures an earlier draw in the batch had binds that
     // draw's set again (a set is never written after it is first bound), rather than take and write another.
     std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
+    // Texture sets kept between batches, by what they hold, from a pool of their own: a race frame's 190 sets were made
+    // and written again every batch, though they held the same images frame after frame. A set holds the views of cached
+    // textures (and samplers, which the pipeline cache keeps for good): it is freed when one of its textures is let go
+    // (after 300 batches unused, so no batch in flight binds the set), or when it has gone 300 batches unused itself and
+    // the pool runs low. With the pool out of sets, a set is the batch's, as before.
+    VkDescriptorPool lasting_pool = VK_NULL_HANDLE;
+    struct LastingSet {
+        VkDescriptorSet set;
+        uint64_t used;  // the batch it was last bound in
+    };
+    std::unordered_map<TextureSetKey, LastingSet, TextureSetHash> lasting_sets;
     // Set 0, the constant blocks: one a batch, on its arena, each draw's blocks found by dynamic offsets (begin_batch).
     VkDescriptorSet constants_set = VK_NULL_HANDLE;
     VkDeviceSize fragment_range = 16;  // binding 1's range: the most inline constants any translated program has
@@ -824,6 +836,103 @@ bool keep_vertices() {
     return on;
 }
 // Whether a draw's parts are timed too (RR7_FRAME_TIMES, rsx.cpp: three more clock reads a draw).
+// ---- Vulkan's recording calls counted (RR7_FRAME_TIMES: renderer_vulkan_calls) ----
+// Each function the renderer records with, wrapped once at the start (volk's pointers are the renderer's to change) in a
+// shim that counts it and calls on: which calls a frame makes, and how many, where the driver's time goes. Unset, the
+// pointers are left alone.
+constexpr size_t kCountedCalls = 35;
+std::array<std::atomic<uint64_t>, kCountedCalls> g_vk_calls{};
+std::array<const char*, kCountedCalls> g_vk_call_names{};
+template <size_t I, typename F>
+struct Counted;
+template <size_t I, typename R, typename... A>
+struct Counted<I, R(VKAPI_PTR*)(A...)> {
+    static inline R(VKAPI_PTR* original)(A...) = nullptr;
+    static R VKAPI_PTR call(A... a) {
+        g_vk_calls[I].fetch_add(1, std::memory_order_relaxed);
+        return original(a...);
+    }
+};
+template <size_t I, typename F>
+void count_calls(const char* name, F& fn) {
+    if (!fn) return;
+    Counted<I, F>::original = fn;
+    fn = &Counted<I, F>::call;
+    g_vk_call_names[I] = name;
+}
+constexpr const char* vkCount0_name = "CmdDraw";
+constexpr const char* vkCount1_name = "CmdDrawIndexed";
+constexpr const char* vkCount2_name = "CmdBindPipeline";
+constexpr const char* vkCount3_name = "CmdBindDescriptorSets";
+constexpr const char* vkCount4_name = "CmdBindVertexBuffers";
+constexpr const char* vkCount5_name = "CmdBindIndexBuffer";
+constexpr const char* vkCount6_name = "CmdPushConstants";
+constexpr const char* vkCount7_name = "CmdSetViewport";
+constexpr const char* vkCount8_name = "CmdSetScissor";
+constexpr const char* vkCount9_name = "CmdSetPrimitiveTopology";
+constexpr const char* vkCount10_name = "CmdSetPrimitiveRestartEnable";
+constexpr const char* vkCount11_name = "CmdSetCullMode";
+constexpr const char* vkCount12_name = "CmdSetFrontFace";
+constexpr const char* vkCount13_name = "CmdSetDepthTestEnable";
+constexpr const char* vkCount14_name = "CmdSetDepthWriteEnable";
+constexpr const char* vkCount15_name = "CmdSetDepthCompareOp";
+constexpr const char* vkCount16_name = "CmdSetDepthBoundsTestEnable";
+constexpr const char* vkCount17_name = "CmdSetDepthBounds";
+constexpr const char* vkCount18_name = "CmdSetDepthBiasEnable";
+constexpr const char* vkCount19_name = "CmdSetDepthBias";
+constexpr const char* vkCount20_name = "CmdSetStencilTestEnable";
+constexpr const char* vkCount21_name = "CmdSetStencilOp";
+constexpr const char* vkCount22_name = "CmdSetStencilCompareMask";
+constexpr const char* vkCount23_name = "CmdSetStencilWriteMask";
+constexpr const char* vkCount24_name = "CmdSetStencilReference";
+constexpr const char* vkCount25_name = "CmdBeginRendering";
+constexpr const char* vkCount26_name = "CmdEndRendering";
+constexpr const char* vkCount27_name = "CmdPipelineBarrier2";
+constexpr const char* vkCount28_name = "CmdCopyBuffer";
+constexpr const char* vkCount29_name = "CmdCopyBufferToImage";
+constexpr const char* vkCount30_name = "CmdCopyImage";
+constexpr const char* vkCount31_name = "CmdCopyImageToBuffer";
+constexpr const char* vkCount32_name = "CmdClearAttachments";
+constexpr const char* vkCount33_name = "UpdateDescriptorSets";
+constexpr const char* vkCount34_name = "AllocateDescriptorSets";
+void count_vulkan_calls() {
+    count_calls<0>(vkCount0_name, vkCmdDraw);
+    count_calls<1>(vkCount1_name, vkCmdDrawIndexed);
+    count_calls<2>(vkCount2_name, vkCmdBindPipeline);
+    count_calls<3>(vkCount3_name, vkCmdBindDescriptorSets);
+    count_calls<4>(vkCount4_name, vkCmdBindVertexBuffers);
+    count_calls<5>(vkCount5_name, vkCmdBindIndexBuffer);
+    count_calls<6>(vkCount6_name, vkCmdPushConstants);
+    count_calls<7>(vkCount7_name, vkCmdSetViewport);
+    count_calls<8>(vkCount8_name, vkCmdSetScissor);
+    count_calls<9>(vkCount9_name, vkCmdSetPrimitiveTopology);
+    count_calls<10>(vkCount10_name, vkCmdSetPrimitiveRestartEnable);
+    count_calls<11>(vkCount11_name, vkCmdSetCullMode);
+    count_calls<12>(vkCount12_name, vkCmdSetFrontFace);
+    count_calls<13>(vkCount13_name, vkCmdSetDepthTestEnable);
+    count_calls<14>(vkCount14_name, vkCmdSetDepthWriteEnable);
+    count_calls<15>(vkCount15_name, vkCmdSetDepthCompareOp);
+    count_calls<16>(vkCount16_name, vkCmdSetDepthBoundsTestEnable);
+    count_calls<17>(vkCount17_name, vkCmdSetDepthBounds);
+    count_calls<18>(vkCount18_name, vkCmdSetDepthBiasEnable);
+    count_calls<19>(vkCount19_name, vkCmdSetDepthBias);
+    count_calls<20>(vkCount20_name, vkCmdSetStencilTestEnable);
+    count_calls<21>(vkCount21_name, vkCmdSetStencilOp);
+    count_calls<22>(vkCount22_name, vkCmdSetStencilCompareMask);
+    count_calls<23>(vkCount23_name, vkCmdSetStencilWriteMask);
+    count_calls<24>(vkCount24_name, vkCmdSetStencilReference);
+    count_calls<25>(vkCount25_name, vkCmdBeginRendering);
+    count_calls<26>(vkCount26_name, vkCmdEndRendering);
+    count_calls<27>(vkCount27_name, vkCmdPipelineBarrier2);
+    count_calls<28>(vkCount28_name, vkCmdCopyBuffer);
+    count_calls<29>(vkCount29_name, vkCmdCopyBufferToImage);
+    count_calls<30>(vkCount30_name, vkCmdCopyImage);
+    count_calls<31>(vkCount31_name, vkCmdCopyImageToBuffer);
+    count_calls<32>(vkCount32_name, vkCmdClearAttachments);
+    count_calls<33>(vkCount33_name, vkUpdateDescriptorSets);
+    count_calls<34>(vkCount34_name, vkAllocateDescriptorSets);
+}
+
 bool parts_timed() {
     static const bool timed = std::getenv("RR7_FRAME_TIMES") != nullptr;
     return timed;
@@ -953,7 +1062,22 @@ void transition_texture(VkCommandBuffer cmd, VkImage image, VkImageLayout from, 
 
 }  // namespace
 
+std::string renderer_vulkan_calls(double flips) {
+    std::vector<std::pair<uint64_t, const char*>> seen;
+    for (size_t i = 0; i < kCountedCalls; ++i)
+        if (const uint64_t n = g_vk_calls[i].exchange(0, std::memory_order_relaxed)) seen.push_back({n, g_vk_call_names[i]});
+    std::ranges::sort(seen, std::greater{});
+    std::string out;
+    for (const auto& [n, name] : seen) {
+        char item[96];
+        std::snprintf(item, sizeof item, "%s%s %.0f", out.empty() ? "" : ", ", name, static_cast<double>(n) / flips);
+        out += item;
+    }
+    return out.empty() ? "none counted (RR7_FRAME_TIMES counts them)" : out;
+}
+
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
+    if (parts_timed()) count_vulkan_calls();
     auto* r = new Renderer;  // (for the process's life: it ends without unwinding)
     r->gpu = &gpu;
     r->queue = &queue;
@@ -1002,6 +1126,12 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = kMostSets + 1, dp.poolSizeCount = 2, dp.pPoolSizes = sizes;
     for (Renderer::Batch& b : r->batches) host::check(vkCreateDescriptorPool(gpu.device, &dp, nullptr, &b.descriptors), "vkCreateDescriptorPool");
+    // (The texture sets kept between batches: their own pool, each set freed on its own.)
+    const VkDescriptorPoolSize lasting_sizes[] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 * kLastingSets}};
+    VkDescriptorPoolCreateInfo lasting{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    lasting.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    lasting.maxSets = kLastingSets, lasting.poolSizeCount = 1, lasting.pPoolSizes = lasting_sizes;
+    host::check(vkCreateDescriptorPool(gpu.device, &lasting, nullptr, &r->lasting_pool), "vkCreateDescriptorPool");
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i) r->shaders[qilin::rt::kTranslatedShaders[i].key] = &qilin::rt::kTranslatedShaders[i];
     // Set 0's binding 1 is as large as the most inline constants any program has (each draw's are taken that large).
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i)
@@ -1686,13 +1816,37 @@ void renderer_flush(const char* why) {
             if (r.flushes - it->second.used > 300) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
         const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerFlush});
         std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
+        static std::vector<VkImageView> gone;
+        gone.clear();
         for (size_t i = 0; i < n; ++i) {
             unwatch(unused[i].second->second);
+            gone.push_back(unused[i].second->second.image.view);
             unused[i].second->second.image.destroy(gpu);  // (its memory, if a block's, isn't the image's to free)
             r.texture_pool.release(unused[i].second->second.slot);
             r.textures.erase(unused[i].second);  // (the others' iterators stay good)
         }
+        // (The kept texture sets that held them go too: unbound as long, so in no batch in flight.)
+        if (n)
+            std::erase_if(r.lasting_sets, [&](const auto& entry) {
+                const TextureSetKey& k = entry.first;
+                for (uint32_t i = 0; i < k.count; ++i)
+                    if (std::ranges::find(gone, k.views[i]) != gone.end()) {
+                        vkFreeDescriptorSets(gpu.device, r.lasting_pool, 1, &entry.second.set);
+                        return true;
+                    }
+                return false;
+            });
         g_stats.evicted += n, g_stats.evict_ns += since(evict_start);
+    }
+    // And when the kept texture sets near the pool's size, those unbound for 300 batches, a few at a flush.
+    if (r.lasting_sets.size() > kLastingSets - kLastingSets / 8) {
+        size_t n = 0;
+        std::erase_if(r.lasting_sets, [&](const auto& entry) {
+            if (n >= 256 || r.flushes - entry.second.used <= 300) return false;
+            vkFreeDescriptorSets(gpu.device, r.lasting_pool, 1, &entry.second.set);
+            ++n;
+            return true;
+        });
     }
     // Kept runs' places let go, freed once the batches that may read them are no longer in flight (begin_batch waits for
     // the batch kBatchesInFlight before the one it begins). And when a run found no room, or the runs known grow many, those
@@ -2277,12 +2431,26 @@ void renderer_draw(const Draw& d) {
     const bool same_textures = !uploads.empty() && bound.textures && bound.textures_held == wanted;
     VkDescriptorSet set1 = VK_NULL_HANDLE;
     if (!uploads.empty() && !same_textures) {
-        VkDescriptorSet& held = r.texture_sets[wanted];
-        if (!held) {
+        VkDescriptorSet texture_set = VK_NULL_HANDLE;
+        if (const auto kept = r.lasting_sets.find(wanted); kept != r.lasting_sets.end()) {
+            kept->second.used = r.flushes;
+            texture_set = kept->second.set;
+        } else if (const auto batch = r.texture_sets.find(wanted); batch != r.texture_sets.end()) {
+            texture_set = batch->second;
+        } else {
+            // A new set: kept between batches if the lasting pool has room, else the batch's.
             VkDescriptorSetAllocateInfo ds{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            ds.descriptorPool = r.descriptors, ds.descriptorSetCount = 1, ds.pSetLayouts = &r.sets[1];
-            host::check(vkAllocateDescriptorSets(gpu.device, &ds, &held), "vkAllocateDescriptorSets");
-            ++r.sets_used;
+            ds.descriptorPool = r.lasting_pool, ds.descriptorSetCount = 1, ds.pSetLayouts = &r.sets[1];
+            if (r.lasting_sets.size() < kLastingSets && vkAllocateDescriptorSets(gpu.device, &ds, &texture_set) == VK_SUCCESS) {
+                r.lasting_sets.emplace(wanted, Renderer::LastingSet{texture_set, r.flushes});
+            } else {
+                texture_set = VK_NULL_HANDLE;
+                ds.descriptorPool = r.descriptors;
+                host::check(vkAllocateDescriptorSets(gpu.device, &ds, &texture_set), "vkAllocateDescriptorSets");
+                ++r.sets_used;
+                r.texture_sets.emplace(wanted, texture_set);
+            }
+            const VkDescriptorSet held = texture_set;
             std::array<VkWriteDescriptorSet, 16> texture_writes{};
             for (size_t i = 0; i < uploads.size(); ++i) {
                 texture_writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -2291,7 +2459,7 @@ void renderer_draw(const Draw& d) {
             }
             vkUpdateDescriptorSets(gpu.device, static_cast<uint32_t>(uploads.size()), texture_writes.data(), 0, nullptr);
         }
-        set1 = held;
+        set1 = texture_set;
         bound.textures_held = wanted;
     }
     lap(DrawStep::texture_sets);

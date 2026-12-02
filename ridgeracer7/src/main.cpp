@@ -194,6 +194,8 @@ int main(int argc, char** argv) {
     }
     // The settings file (ridgeracer7.ini), in the data folder with the saves; the console's settings the game reads from it.
     const std::filesystem::path data_folder = qilin::host::user_folder();
+    // The log, beside the console's: ridgeracer7.log in the data folder, from this start (F9's capture takes it).
+    if (std::FILE* log = std::fopen(qilin::utf8_path(data_folder / "ridgeracer7.log").c_str(), "w")) qilin::rt::set_log_file(log);
     static rr7::Settings settings = rr7::load_settings(data_folder);
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
@@ -246,6 +248,14 @@ int main(int argc, char** argv) {
     static std::vector<uint8_t> frame;
     static uint32_t frame_width = 0, frame_height = 0;
     static int gpu_frame = -1;  // the last flip's picture, when the renderer keeps it on the GPU
+    // F9's pictures: the game's last, as RR7_SAVE_FRAME writes it.
+    menu.set_frame_source([](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+        const std::lock_guard lock(frame_mutex);
+        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba);
+        else rgba = frame;
+        width = frame_width, height = frame_height;
+        return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
+    });
     static std::atomic<uint64_t> flips{0};
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
     static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
@@ -348,7 +358,13 @@ int main(int argc, char** argv) {
                 rr7::answer_dialog(chosen < 0 ? 3 : chosen);
             }
         }
+        // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
+        static const uint64_t capture_at = [] { const char* v = std::getenv("RR7_CAPTURE"); return v ? std::strtoull(v, nullptr, 10) : 0; }();
+        static bool captured = false;
+        if (capture_at && !captured && flips >= capture_at) captured = true, menu.request_capture();
         if (quiet && save_shown.empty()) {
+            static uint64_t seen = 0;
+            if (const uint64_t now = flips; now != seen) seen = now, menu.frame_shown();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
@@ -371,6 +387,7 @@ int main(int argc, char** argv) {
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
+            menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
             if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();

@@ -14,11 +14,14 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <system_error>
+#include <ctime>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "pause.hpp"
+#include "qilin/host/capture.hpp"
 #include "qilin/host/audio.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
@@ -35,6 +38,8 @@ namespace {
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+constexpr uint64_t kBannerMs = 6000;   // how long the capture's banner shows
+constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
 // The menu waits this long for the game's frames to stop (pause.hpp) before it opens over a game that hasn't (one
 // loading, say, with no flips to hold it at).
 constexpr uint64_t kPauseWaitMs = 1000;
@@ -189,6 +194,10 @@ bool Menu::handle(const void* event) {
                 toggle();
                 return true;
             }
+            if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
+                request_capture();
+                return true;
+            }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
                 save();
@@ -295,7 +304,17 @@ void Menu::tick() {
         wait_release_ = false;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
-    if (!open_ && !hint_ && !s_.performance_overlay) {
+    // F9 with the game paused under the menu: its picture, once. With the game drawing no new frame a second after F9
+    // (stuck: what a report most needs), the picture as it is, with the log so far.
+    if (frames_wanted_ && (open_ || (SDL_GetTicks() - capture_asked_ms_ > 1000 && frames_shown_ == capture_asked_frame_))) {
+        capture_stuck_ = !open_;
+        if (capture_stuck_) qilin::rt::log("F9: the game has shown no new frame since it was pressed: capturing the picture as it is");
+        take_capture_frame();
+        finish_capture();
+        capture_stuck_ = false;
+    }
+    const bool banner = !banner_.empty() && SDL_GetTicks() < banner_until_;
+    if (!open_ && !hint_ && !banner && !s_.performance_overlay) {
         drawn_ = false;
         return;
     }
@@ -304,6 +323,7 @@ void Menu::tick() {
     ImGui::NewFrame();
     if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
+    if (banner) draw_banner();
     if (s_.performance_overlay) draw_frame_times();
     ImGui::Render();
     drawn_ = true;
@@ -338,6 +358,75 @@ void Menu::draw_frame_times() {
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     if (const double hz = display_.refresh_hz(); hz > 0) ImGui::Text("display %.2f Hz", hz);
+    ImGui::End();
+}
+
+void Menu::request_capture() {
+    if (!frames_wanted_) frames_wanted_ = kCaptureFrames, frames_.clear(), capture_asked_ms_ = SDL_GetTicks(), capture_asked_frame_ = frames_shown_;
+}
+
+void Menu::frame_shown() {
+    ++frames_shown_;
+    if (!frames_wanted_) return;
+    take_capture_frame();
+    if (--frames_wanted_ == 0 || frames_.size() >= kCaptureFrames) finish_capture();
+}
+
+void Menu::take_capture_frame() {
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    if (frame_source_ && frame_source_(rgba, w, h) && !rgba.empty()) frames_.push_back(qilin::host::png_rgb(rgba.data(), w, h));
+}
+
+// captures/capture-<date>-<time>.tar in the data folder: the pictures, the log so far, the settings, and what the
+// program knows of the machine.
+void Menu::finish_capture() {
+    frames_wanted_ = 0;
+    std::fflush(nullptr);  // (the log, as far as it has got)
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    const std::filesystem::path dir = folder_ / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string name = std::string("capture-") + stamp;
+    const std::filesystem::path file = dir / (name + ".tar");
+    qilin::host::TarWriter tar(file);
+    for (size_t i = 0; i < frames_.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
+    const std::string settings = settings_text(s_);
+    tar.add(name + "/ridgeracer7.ini", settings.data(), settings.size());
+    tar.add_file(name + "/ridgeracer7.log", folder_ / "ridgeracer7.log");
+    std::string info = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\n";
+    info += "graphics device: " + display_.device_name() + "\n";
+    info += "render resolution: " + std::to_string(s_.render_resolution) + "x (as set; it takes effect at a start)\n";
+    const qilin::host::FrameTimes::Summary ft = display_.frame_times().summary();
+    char line[192];
+    std::snprintf(line, sizeof line, "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames\n", ft.fps, ft.average_ms,
+                  ft.low1_fps, ft.low01_fps, ft.worst_ms, ft.frames);
+    info += line;
+    info += "frames captured: " + std::to_string(frames_.size()) +
+            (open_ ? " (the settings menu was open: the paused picture)\n"
+             : capture_stuck_ ? " (the game showed no new frame for a second after F9: stuck? the picture as it was)\n"
+                              : "\n");
+    info += "frames shown so far: " + std::to_string(frames_shown_) + "\n";
+    tar.add(name + "/info.txt", info.data(), info.size());
+    const bool ok = tar.close();
+    frames_.clear();
+    banner_ = ok ? "Captured for a report: " + file.string() : "The capture couldn't be written to " + file.string();
+    banner_until_ = SDL_GetTicks() + kBannerMs;
+    qilin::rt::log("%s", banner_.c_str());
+}
+
+// Where F9's capture went, bottom left, for a few seconds.
+void Menu::draw_banner() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float pad = 12.0f;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##banner", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextUnformatted(banner_.c_str());
     ImGui::End();
 }
 

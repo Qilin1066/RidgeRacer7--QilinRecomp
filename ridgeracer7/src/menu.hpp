@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <vector>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -45,6 +47,13 @@ public:
     bool quit_requested() const { return quit_; }
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
     bool take_controls_changed();
+    // F9's capture for a report (captures/capture-<date>-<time>.tar in the data folder: the next frames as PNG, the log,
+    // the settings and what the program knows of the machine). `source` gives the game's last picture (RGBA8, its size)
+    // or false when there is none yet; the main loop calls frame_shown() after each new one is shown.
+    void set_frame_source(std::function<bool(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height)> source) { frame_source_ = std::move(source); }
+    void frame_shown();
+    // As F9 does (RR7_CAPTURE, a development aid, asks so at a flip).
+    void request_capture();
 
 private:
     bool handle(const void* sdl_event);
@@ -56,6 +65,9 @@ private:
     void display_page();
     void game_page();
     void draw_hint();
+    void draw_banner();
+    void take_capture_frame();
+    void finish_capture();
     void draw_frame_times();
     void bind(const Binding& b);
 
@@ -67,6 +79,15 @@ private:
     bool sdl_backend_ = false, vulkan_backend_ = false;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
+    // F9: the frames still wanted, those taken (PNG), when it was pressed (SDL ticks, and the frames shown by then), and
+    // the banner that says where the capture went, until when.
+    std::function<bool(std::vector<uint8_t>&, uint32_t&, uint32_t&)> frame_source_;
+    unsigned frames_wanted_ = 0;
+    std::vector<std::vector<uint8_t>> frames_;
+    uint64_t capture_asked_ms_ = 0, frames_shown_ = 0, capture_asked_frame_ = 0;
+    bool capture_stuck_ = false;
+    std::string banner_;
+    uint64_t banner_until_ = 0;
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.
     int capture_ = -1;           // the Control being set, or -1

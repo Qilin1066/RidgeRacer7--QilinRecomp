@@ -88,7 +88,7 @@ A gamepad works as the DualShock 3 in the first port. On the keyboard:
 | S | Triangle | C / V | L3 / R3 |
 | I J K L | Left stick | Keypad 8 4 2 6 | Right stick |
 
-F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its render resolution, its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times. The settings are kept in `ridgeracer7.ini`.
+F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its render resolution, its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times, and F9 captures the next frames, the log and the settings into `captures/` for a bug report. The settings are kept in `ridgeracer7.ini`.
 
 Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`.
 

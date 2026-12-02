@@ -58,6 +58,12 @@ struct SurfaceEntry {
     bool wide = false;
     uint32_t hx(uint32_t x) const { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); }
     VkImageView attachment_view = VK_NULL_HANDLE;  // a depth surface's view of both its aspects, to attach for depth and stencil
+    // A surface of a frame drawn between two of the game's (renderer_set_interpolation): never from or to guest memory, but
+    // begun from `real`'s image (the game's own surface, as the game's frame left it) once in each such frame (the count
+    // of them, Renderer::replays, it was last begun in: shadow_replay).
+    bool shadow = false;
+    const SurfaceEntry* real = nullptr;
+    uint64_t shadow_replay = 0;
     host::Buffer staging;  // colour: RGBA rows; depth: the depth aspect's words, then the stencil aspect's bytes
     bool depth = false;
     bool coherent = true;  // whether its memory needs invalidating before the CPU reads what the GPU wrote
@@ -545,7 +551,7 @@ struct Renderer {
         host::Image image;
         VkImageView opaque = VK_NULL_HANDLE;  // alpha 1: a display buffer's X8R8G8B8 has no alpha
     };
-    std::array<FrameImage, 3> frames;
+    std::array<FrameImage, 6> frames;  // (three a flip apart; six with interpolated frames, two a flip)
     uint32_t next_frame = 0;
     VkCommandPool flip_pool = VK_NULL_HANDLE;
     VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
@@ -678,6 +684,11 @@ struct Renderer {
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
     float area_xk = 1.0f;  // the rendering instance's image pixels across to the game's
+    // Interpolated frames (renderer_set_interpolation): the surfaces a frame between two of the game's is drawn on, by the
+    // same keys as `surfaces`; whether one is being drawn now, and how many have been.
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
+    bool replaying = false;
+    uint64_t replays = 0;
     uint64_t draws = 0, flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
@@ -1109,6 +1120,7 @@ std::string renderer_vulkan_calls(double flips) {
 }
 
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
+std::atomic<bool> g_interpolate{false};   // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump) {
     if (g_renderer) g_renderer->packs.configure(load, dump);
@@ -1123,6 +1135,7 @@ void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1
 void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
 }
+void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
@@ -1444,6 +1457,29 @@ void finish_batch_numbered(Renderer& r, uint64_t number);
 void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
     // (Not copied when the image already holds what guest memory does.)
     const VkImageLayout ready = s.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    if (s.shadow) {
+        // An interpolated frame's surface: as a flush in the frame left it, or at the frame's first use of it the game's
+        // own surface's picture (in TRANSFER_SRC_OPTIMAL, as the game's frame's last flush left it), unless every pixel is
+        // to be replaced.
+        if (s.shadow_replay == g_renderer->replays) {
+            host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ready, aspects(s));
+            return;
+        }
+        s.shadow_replay = g_renderer->replays;
+        ++s.version;
+        const SurfaceEntry* real = s.real;
+        if (discard || !real || !real->image.image || real->touched) {
+            host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, ready, aspects(s));
+            return;
+        }
+        host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, aspects(s));
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = {aspects(s), 0, 0, 1};
+        copy.extent = {std::min(s.image.width, real->image.width), std::min(s.image.height, real->image.height), 1};
+        vkCmdCopyImage(cmd, real->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ready, aspects(s));
+        return;
+    }
     if (discard) {
         host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, ready, aspects(s));
         ++s.version;
@@ -1552,18 +1588,30 @@ void set_xk(const Renderer& r, SurfaceEntry& e) {
     e.xk = static_cast<float>(r.scale) * (e.wide ? r.wide : 1.0f);
 }
 
+// The entry by its key: the game's surfaces', or while an interpolated frame is drawn its own (begun the size of the
+// game's surface).
+SurfaceEntry& entry_for(Renderer& r, const std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>& key) {
+    if (!r.replaying) return r.surfaces[key];
+    SurfaceEntry& e = r.shadows[key];
+    if (!e.shadow) {
+        e.shadow = true;
+        if (const auto real = r.surfaces.find(key); real != r.surfaces.end()) e.real = &real->second, e.desc = real->second.desc;
+    }
+    return e;
+}
+
 // The surface entry kept for a colour surface (its memory, whatever part of it is drawn now), its image made the first
 // time, or again larger.
 SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
     uint32_t pixel_bytes = 0;
     const VkFormat format = surface_format(c.format, pixel_bytes);
-    SurfaceEntry& e = r.surfaces[{c.address, c.format, c.pitch, 0}];
+    SurfaceEntry& e = entry_for(r, {c.address, c.format, c.pitch, 0});
     if (e.image.image && (c.width > e.desc.width || c.height > e.desc.height)) grow_surface(r, e, c.width, c.height);
     if (!e.image.image) {
         const uint32_t width = std::max(e.desc.width, c.width), height = std::max(e.desc.height, c.height);
         e.desc = c, e.desc.width = width, e.desc.height = height;
         // (A development aid: surfaces in main memory, where the game's commands also are, as each is first drawn.)
-        if (c.address < 0xC0000000u)
+        if (c.address < 0xC0000000u && !e.shadow)
             qilin::rt::log("(surface) colour at %08x %ux%u pitch %u format %u, in main memory", c.address, width, height, c.pitch, c.format);
         set_xk(r, e);
         e.image = host::Image::create(*r.gpu, e.hx(width), height * r.scale, format,
@@ -1576,13 +1624,13 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
 
 // And for a depth-stencil surface (Z24S8), with its view of both aspects.
 SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
-    SurfaceEntry& e = r.surfaces[{z.address, 0x100 | z.format, z.pitch, 0}];
+    SurfaceEntry& e = entry_for(r, {z.address, 0x100 | z.format, z.pitch, 0});
     if (e.image.image && (z.width > e.desc.width || z.height > e.desc.height)) grow_surface(r, e, z.width, z.height);
     if (!e.image.image) {
         const host::Gpu& gpu = *r.gpu;
         const uint32_t width = std::max(e.desc.width, z.width), height = std::max(e.desc.height, z.height);
         e.desc = z, e.desc.width = width, e.desc.height = height, e.depth = true;
-        if (z.address < 0xC0000000u) qilin::rt::log("(surface) depth at %08x %ux%u pitch %u, in main memory", z.address, width, height, z.pitch);
+        if (z.address < 0xC0000000u && !e.shadow) qilin::rt::log("(surface) depth at %08x %ux%u pitch %u, in main memory", z.address, width, height, z.pitch);
         set_xk(r, e);
         e.image = host::Image::create(gpu, e.hx(width), height * r.scale, r.depth_format,
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
@@ -1863,7 +1911,7 @@ void renderer_flush(const char* why) {
     for (SurfaceEntry* s : r.touched) {
         const VkImageLayout layout = s->depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         host::transition(r.cmd, s->image.image, layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects(*s));
-        if (!s->written || lazy) continue;
+        if (!s->written || lazy || s->shadow) continue;
         surface_to_staging(r.cmd, *s);
     }
     // Everything copied back is visible to the host once the fence is signalled.
@@ -1906,6 +1954,10 @@ void renderer_flush(const char* why) {
     // something touches them.
     const uint64_t page = guest_page_size();
     for (SurfaceEntry* s : r.touched) {
+        if (s->shadow) {
+            s->written = false, s->touched = false;  // (an interpolated frame's: never guest memory's)
+            continue;
+        }
         if (!s->written) continue;
         s->written = false, s->touched = false, s->resident = true;
         s->take_drawn();
@@ -2151,7 +2203,153 @@ void renderer_pipelines_save() {
 }
 
 namespace {
+// Interpolated frames (renderer_set_interpolation). Each of the game's frames, its draws and clears as they came, is kept
+// (two: the last and this one), and at its flip a frame between the two is drawn first: this frame's draws again, on
+// surfaces of its own (Renderer::shadows), each with the vertex constants halfway between its own and its counterpart's in
+// the last frame (the nth draw of a kind, by its programs, vertices, surface and first texture, to the last frame's nth of
+// that kind). The game moves things by the matrices there, so what moves is drawn halfway; a draw with no counterpart is
+// drawn as it is. (The RSX's thread's alone.)
+constexpr size_t kMostRecorded = 8192;  // draws and clears a frame: past that, the frame isn't interpolated
+struct FrameRecord {
+    struct Constants {
+        std::array<float, kVertexConstants * 4> values;
+        uint32_t first = 0, end = 0;  // those copied: what the draws given them read
+    };
+    struct Item {
+        bool clear = false;
+        Draw draw;
+        Clear cleared;
+        uint32_t constants = 0;  // (a draw's) in `constants`
+        uint64_t key = 0;        // (a draw's) its kind: draw_key
+    };
+    std::vector<Item> items;  // (kept between frames, `count` of them this one's: the draws' vectors keep their storage)
+    size_t count = 0;
+    std::vector<Constants> constants;
+    size_t constant_count = 0;
+    uint64_t version = 0;  // the game's constants_version for the last of them
+    bool whole = true;     // none left out
+    void reset() { count = 0, constant_count = 0, whole = true; }
+    Item* add() {
+        if (count >= kMostRecorded) return whole = false, nullptr;
+        if (count == items.size()) items.emplace_back();
+        return &items[count++];
+    }
+};
+FrameRecord g_records[2];
+unsigned g_record_now = 0;  // this frame's
+
+uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(vs.address), mix(fs.address), mix(d.color.address), mix(d.primitive), mix(d.first), mix(d.count), mix(d.indices.size());
+    for (uint32_t a = 0; a < 16; ++a)
+        if (vs.inputs & (1u << a)) mix(d.attribute_address[a]);
+    for (uint32_t u = 0; u < 16; ++u)
+        if (fs.textures & (1u << u)) {
+            mix(d.textures[u].address);
+            break;
+        }
+    return h;
+}
+
+void record_draw(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs) {
+    FrameRecord& f = g_records[g_record_now];
+    FrameRecord::Item* item = f.add();
+    if (!item) return;
+    item->clear = false;
+    item->draw = d;
+    item->draw.vertex_constants = nullptr;  // (given at its replay)
+    item->key = draw_key(d, vs, fs);
+    // The constants the program reads, copied once for each of the game's versions of them.
+    const uint32_t first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
+    const uint32_t end = vs.constants_end ? std::min<uint32_t>(vs.constants_end, kVertexConstants) : kVertexConstants;
+    const auto copy = [&](FrameRecord::Constants& c, uint32_t from, uint32_t to) {
+        if (from < to) std::memcpy(c.values.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16);
+    };
+    if (f.constant_count == 0 || f.version != d.constants_version) {
+        if (f.constant_count == f.constants.size()) f.constants.emplace_back();
+        FrameRecord::Constants& c = f.constants[f.constant_count++];
+        c.first = first, c.end = std::max(first, end);
+        copy(c, first, end);
+        f.version = d.constants_version;
+    } else if (FrameRecord::Constants& c = f.constants[f.constant_count - 1]; first < end) {
+        if (c.first >= c.end) c.first = first, c.end = end, copy(c, first, end);
+        if (first < c.first) copy(c, first, c.first), c.first = first;
+        if (end > c.end) copy(c, c.end, end), c.end = end;
+    }
+    item->constants = static_cast<uint32_t>(f.constant_count - 1);
+}
+
+void record_clear(const Clear& c) {
+    if (FrameRecord::Item* item = g_records[g_record_now].add()) item->clear = true, item->cleared = c;
+}
+
+// The frame between the last and this one, drawn (true); or not: either not recorded whole, or too little of this one like
+// the last (a new scene, nothing to move halfway).
+bool replay_frame(Renderer& r) {
+    FrameRecord& now = g_records[g_record_now];
+    const FrameRecord& before = g_records[g_record_now ^ 1];
+    if (!now.whole || !before.whole || now.count == 0 || before.count == 0) return false;
+    // Counterparts: each frame's draws by kind, then order; the nth of a kind in this frame to the nth in the last.
+    static std::vector<std::pair<uint64_t, uint32_t>> ours, theirs;
+    static std::vector<int32_t> match;
+    const auto kinds = [](const FrameRecord& f, std::vector<std::pair<uint64_t, uint32_t>>& out) {
+        out.clear();
+        for (uint32_t i = 0; i < f.count; ++i)
+            if (!f.items[i].clear) out.emplace_back(f.items[i].key, i);
+        std::ranges::sort(out);
+    };
+    kinds(now, ours), kinds(before, theirs);
+    match.assign(now.count, -1);
+    size_t matched = 0;
+    for (size_t i = 0, j = 0; i < ours.size() && j < theirs.size();) {
+        if (ours[i].first < theirs[j].first) ++i;
+        else if (theirs[j].first < ours[i].first) ++j;
+        else match[ours[i].second] = static_cast<int32_t>(theirs[j].second), ++matched, ++i, ++j;
+    }
+    if (matched * 2 < ours.size()) return false;
+    r.replaying = true;
+    ++r.replays;
+    // The constants a draw is given: halfway, made again when the pair of versions differs from the draw before's (each
+    // pair its own version, past any the game's can reach, so the renderer copies them again only then).
+    static std::array<float, kVertexConstants * 4> halfway;
+    static uint64_t versions = 0;
+    int64_t last_ours = -1, last_theirs = -2;
+    for (uint32_t i = 0; i < now.count; ++i) {
+        FrameRecord::Item& item = now.items[i];
+        if (item.clear) {
+            renderer_clear(item.cleared);
+            continue;
+        }
+        Draw& d = item.draw;
+        const FrameRecord::Constants& a = now.constants[item.constants];
+        const int64_t theirs_at = match[i] < 0 ? int64_t{-1} : int64_t{before.items[static_cast<size_t>(match[i])].constants};
+        if (static_cast<int64_t>(item.constants) != last_ours || theirs_at != last_theirs) {
+            last_ours = item.constants, last_theirs = theirs_at, ++versions;
+            if (theirs_at >= 0) {
+                const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
+                for (uint32_t c = a.first; c < a.end; ++c)
+                    for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
+                        halfway[k] = c >= b.first && c < b.end ? 0.5f * (a.values[k] + b.values[k]) : a.values[k];
+            }
+        }
+        d.vertex_constants = theirs_at >= 0 ? halfway.data() : a.values.data();
+        d.constants_version = (uint64_t{1} << 63) | versions;
+        renderer_draw(d);
+    }
+    renderer_flush("an interpolated frame");
+    r.replaying = false;
+    return true;
+}
+
 SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) {
+    // (An interpolated frame's surface drawn in it, first.)
+    if (r.replaying)
+        if (const auto shadow = r.shadows.find({address, 8u, t.control3 & 0xfffff, 0u}); shadow != r.shadows.end() && shadow->second.image.image &&
+                                                                                          shadow->second.shadow_replay == r.replays &&
+                                                                                          (t.rect >> 16) <= shadow->second.desc.width &&
+                                                                                          (t.rect & 0xffff) <= shadow->second.desc.height)
+            return &shadow->second;
     const auto found = r.surfaces.find({address, 8u, t.control3 & 0xfffff, 0u});
     if (found == r.surfaces.end() || !found->second.image.image || (t.rect >> 16) > found->second.desc.width || (t.rect & 0xffff) > found->second.desc.height)
         return nullptr;
@@ -2170,6 +2368,7 @@ void renderer_draw(const Draw& d) {
     const host::Gpu& gpu = *r.gpu;
     const qilin::rt::TranslatedShader& vs = find_shader(d.vertex_program, true);
     const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
+    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
     const bool timing = parts_timed();
     if (timing) g_stats.program_ns += since(draw_start);
     // (The other steps' times, each from the end of the one before: `lap` adds one and starts the next; `restart` starts the
@@ -2773,6 +2972,7 @@ void renderer_clear(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
     Renderer& r = *g_renderer;
+    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed)) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;
     SurfaceEntry* depth = c.depth || c.stencil ? &depth_entry(r, c.depth_surface) : nullptr;
     if (target && depth && overlaps(c.depth_surface.address, surface_bytes(c.depth_surface), c.color_surface.address, surface_bytes(c.color_surface)))
@@ -2845,54 +3045,80 @@ void submit_flip_commands(Renderer& r) {
     r.flip_submitted = true;
 }
 
-bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
-    if (!g_renderer || !lazy_writeback()) return false;
-    Renderer& r = *g_renderer;
+namespace {
+// A flip's picture: a surface's image (in TRANSFER_SRC_OPTIMAL, as the flush before left it) copied into the next of the
+// frames' images, in the flip's command buffer (begun). Its number. g_pending_mutex held.
+int frame_from(Renderer& r, const SurfaceEntry& surface, uint32_t width, uint32_t height) {
     const host::Gpu& gpu = *r.gpu;
+    const int index = static_cast<int>(r.next_frame);
+    // (Three in turn; six with interpolated frames, two a flip, so that each is kept as long.)
+    r.next_frame = (r.next_frame + 1) % (g_interpolate.load(std::memory_order_relaxed) ? r.frames.size() : 3);
+    Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
+    if (f.image.image && (f.image.width != width || f.image.height != height)) {
+        // (A new size: rare. The window may still be showing the old one, or about to.)
+        const std::lock_guard frames_lock(g_frames_mutex);
+        {
+            const std::lock_guard queue_lock(*r.queue);
+            host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
+        }
+        vkDestroyImageView(gpu.device, f.opaque, nullptr);
+        f.image.destroy(gpu);
+        f = {};
+    }
+    if (!f.image.image) {
+        f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = f.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ONE};
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
+    }
+    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy copy{};
+    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.extent = {width, height, 1};
+    vkCmdCopyImage(r.flip_cmd, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    return index;
+}
+}  // namespace
+
+bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
+    if (!g_renderer) return false;
+    // (However it is shown, this frame's draws are kept for the next frame's interpolated frame, and the next recorded.)
+    struct Next {
+        ~Next() { g_record_now ^= 1, g_records[g_record_now].reset(); }
+    } next;
+    if (!lazy_writeback()) return false;
+    Renderer& r = *g_renderer;
     const auto found = r.surfaces.find({address, 8u, pitch, 0u});
     if (found == r.surfaces.end() || !found->second.image.image || width > found->second.desc.width || height > found->second.desc.height) return false;
     const SurfaceEntry& surface = found->second;
+    // (Only one still to be written back: then the image is newer than guest memory, and nothing has written there.)
+    const auto pending = [&] {
+        const std::lock_guard lock(g_pending_mutex);
+        return surface.pending;
+    };
+    if (!pending()) return false;
     // (Shown as drawn: at a larger render resolution, the picture that many times larger; wider when made wide.)
     width = surface.hx(width), height *= r.scale;
-    int index = -1;
+    // Interpolated frames: one between the last frame and this first, shown half a frame before it (main.cpp).
+    const SurfaceEntry* between = nullptr;
+    if (g_interpolate.load(std::memory_order_relaxed) && replay_frame(r))
+        if (const auto shadow = r.shadows.find({address, 8u, pitch, 0u}); shadow != r.shadows.end() && shadow->second.shadow_replay == r.replays &&
+                                                                          shadow->second.image.width >= width && shadow->second.image.height >= height)
+            between = &shadow->second;
+    int index = -1, between_index = -1;
     {
         const std::lock_guard lock(g_pending_mutex);
-        // (Only one still to be written back: then the image is newer than guest memory, and nothing has written there.)
         if (!surface.pending) return false;
-        index = static_cast<int>(r.next_frame);
-        r.next_frame = (r.next_frame + 1) % r.frames.size();
-        Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
-        if (f.image.image && (f.image.width != width || f.image.height != height)) {
-            // (A new size: rare. The window may still be showing the old one, or about to.)
-            const std::lock_guard frames_lock(g_frames_mutex);
-            {
-                const std::lock_guard queue_lock(*r.queue);
-                host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
-            }
-            vkDestroyImageView(gpu.device, f.opaque, nullptr);
-            f.image.destroy(gpu);
-            f = {};
-        }
-        if (!f.image.image) {
-            f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM,
-                                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-            VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vci.image = f.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = VK_FORMAT_R8G8B8A8_UNORM;
-            vci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_ONE};
-            vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
-        }
-        // The surface's image is in TRANSFER_SRC_OPTIMAL, as the flush before this left it (and no batch runs while the
-        // lock is held).
-        begin_flip_commands(r);
-        host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkImageCopy copy{};
-        copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.extent = {width, height, 1};
-        vkCmdCopyImage(r.flip_cmd, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        begin_flip_commands(r);  // (no batch runs while the lock is held)
+        if (between) between_index = frame_from(r, *between, width, height);
+        index = frame_from(r, surface, width, height);
         submit_flip_commands(r);
     }
+    if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
     present_frame(Frame{nullptr, index, width, height});
     return true;
 }

@@ -263,16 +263,47 @@ int main(int argc, char** argv) {
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
+    // Pictures handed to the window (flips, and interpolated frames between them), and a flip's held back until half a
+    // frame after the interpolated frame before it was handed over (renderer_set_interpolation): its number on the GPU, its
+    // size, when it is due.
+    static std::atomic<uint64_t> pictures{0};
+    static int held_frame = -1;
+    static uint32_t held_width = 0, held_height = 0;
+    static std::chrono::steady_clock::time_point held_due{}, between_at{}, last_flip{};
+    static std::chrono::steady_clock::duration flip_period = std::chrono::microseconds(16683);
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
     static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
     rr7::set_present_sink([](const rr7::Frame& f) {
         {
             const std::lock_guard lock(frame_mutex);
-            // (A picture on the GPU is kept as its number: the window shows it from there.)
-            if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
-            else frame.clear();
-            gpu_frame = f.gpu_frame;
-            frame_width = f.width, frame_height = f.height;
+            const auto now = std::chrono::steady_clock::now();
+            if (f.between) {
+                // An interpolated frame: shown now (a flip still held is passed by), the flip after it held back.
+                held_frame = -1;
+                gpu_frame = f.gpu_frame, frame.clear();
+                frame_width = f.width, frame_height = f.height;
+                ++pictures, between_at = now;
+                if (save_frames.contains(flips + 1)) {
+                    std::vector<uint8_t> pixels;
+                    rr7::renderer_frame_pixels(f.gpu_frame, pixels);
+                    write_bmp(flips + 1, pixels.data(), f.width, f.height, "between");
+                }
+                return;
+            }
+            // (The game's frames' period, from flip to flip, for the half of it a flip is held.)
+            if (last_flip != std::chrono::steady_clock::time_point{})
+                flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
+            last_flip = now;
+            if (!f.rgba && now - between_at < flip_period) {
+                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = between_at + flip_period / 2;
+            } else {
+                // (A picture on the GPU is kept as its number: the window shows it from there.)
+                if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
+                else frame.clear();
+                gpu_frame = f.gpu_frame;
+                frame_width = f.width, frame_height = f.height;
+                ++pictures;
+            }
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (save_frames.contains(n)) {
@@ -315,6 +346,7 @@ int main(int argc, char** argv) {
         rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
+        rr7::renderer_set_interpolation(settings.interpolate);
         rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
                                         settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
         if (seconds && std::chrono::steady_clock::now() > ends) {
@@ -377,14 +409,20 @@ int main(int argc, char** argv) {
             continue;
         }
         if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
-        if (flips != shown) {
+        {
+            // (A flip held back after an interpolated frame, once due.)
+            const std::lock_guard lock(frame_mutex);
+            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
+                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
+        }
+        if (pictures != shown) {
             int on_gpu = -1;
             {
                 const std::lock_guard lock(frame_mutex);
                 on_gpu = gpu_frame;
                 if (on_gpu < 0) picture = frame;
                 width = frame_width, height = frame_height;
-                shown = flips;
+                shown = pictures;
             }
             if (on_gpu >= 0) {
                 VkImage image = VK_NULL_HANDLE;

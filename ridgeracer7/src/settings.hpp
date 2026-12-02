@@ -79,6 +79,7 @@ struct Settings {
     std::string aspect_ratio = "16:9";  // the picture's shape: 16:9 (the game's), 21:9 or 32:9 (from the next start)
     bool texture_packs = true;        // replacements from textures/load in the data folder (texture_packs.hpp)
     bool dump_textures = false;       // every texture drawn saved to textures/dump, once
+    bool interpolate = false;         // a frame drawn between each two of the game's: twice its frame rate, on a fast display
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;          // FSR's sharpening, 0-100

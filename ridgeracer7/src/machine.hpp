@@ -119,6 +119,8 @@ void profile_report();
 void profile_host_thread(const char* name);
 void profile_flip(uint64_t flip);
 void host_profile_report();
+// A host address's function and source line, where the program has symbols (Windows on x64); else empty.
+std::string host_place(uintptr_t pc);
 // SPURS tasks: how many started, the time spent starting them, and each program's time running (spu.cpp; logged with
 // the profile).
 void spu_report();

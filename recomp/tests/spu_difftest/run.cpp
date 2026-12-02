@@ -178,6 +178,11 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size
         SpuReg a, b, c;
         for (unsigned i = 0; i < 4; ++i) a.w[i] = any_word(), b.w[i] = any_word(), c.w[i] = any_word();
         if (rng() % 8 == 0) b.w[rng() % 4] = a.w[rng() % 4] ^ (rng() & 0x80000000u);
+        // Often a zero (or a denormal: zero to the SPU) beside them, in some lanes of either operand or both: the sound
+        // core's masks times or less zero (spu_fp.hpp's zero_operand_lanes).
+        if (rng() % 2 == 0)
+            for (unsigned i = 0; i < 4; ++i)
+                if (rng() % 2) (rng() % 3 == 0 ? a : b).w[i] = (rng() & 0x80000000u) | (rng() % 2 ? 0u : rng() & 0x007fffffu);
         const Results exact = run(fp::FloatMode::whole, a, b, c), relaxed = run(fp::FloatMode::relaxed, a, b, c);
         for (unsigned i = 0; i < 4; ++i) {
             const auto same = [&](const char* what, const SpuReg& e, const SpuReg& r) {

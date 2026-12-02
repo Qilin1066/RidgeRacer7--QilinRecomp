@@ -566,7 +566,10 @@ void run_thread(std::shared_ptr<Thread> thread) {
     Thread& t = *thread;
     set_current_thread(t.id);
     // The sound core runs every sound period (5.33 ms), on the sound's critical path: above the other threads.
-    if (t.program->image.name == "bnusCoreSpu.elf") qilin::host::set_audio_thread_priority(qilin::host::AudioThread::worker);
+    if (t.program->image.name == "bnusCoreSpu.elf") {
+        qilin::host::set_audio_thread_priority(qilin::host::AudioThread::worker);
+        profile_host_thread("SPU sound core");  // (RR7_PROFILE: the one SPU thread that lives the whole game; tasks come and go)
+    }
     qilin::rt::spu::enter_single_mode();  // (the host's float unit for its single precision: spu_fp.hpp)
     qilin::rt::spu::g_lanes_redone = 0;  // (counted again for this program: gather_redone)
     const Clock::time_point started = Clock::now();

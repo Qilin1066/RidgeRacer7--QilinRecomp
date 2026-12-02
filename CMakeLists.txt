@@ -165,7 +165,11 @@ foreach(case open read-close threads stack)
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 20)
 endforeach()
 # SPU threads and SPURS tasks (spu.cpp) with made-up programs, no game.
-add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp ridgeracer7/src/guest_thread.cpp)
+add_executable(ridgeracer7_spu_test ridgeracer7/tests/spu_test.cpp ridgeracer7/src/spu.cpp ridgeracer7/src/guest_thread.cpp
+    ridgeracer7/src/host_profile.cpp)
+if(WIN32)
+    target_link_libraries(ridgeracer7_spu_test PRIVATE dbghelp)
+endif()
 target_include_directories(ridgeracer7_spu_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spu_test PRIVATE qilin_game qilin_host qilin_warnings Threads::Threads)  # (qilin_host: the sound core's thread priority)
 foreach(case tasks group)

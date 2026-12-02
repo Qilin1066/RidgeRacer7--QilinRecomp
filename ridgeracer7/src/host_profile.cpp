@@ -138,9 +138,11 @@ std::string name_of(uint64_t pc) {
         GetModuleFileNameA(module, module_path, MAX_PATH);
     const char* module_name = std::max(std::strrchr(module_path, '\\'), std::strrchr(module_path, '/'));
     module_name = module_name ? module_name + 1 : module_path;
-    // (A symbol far from the address is a public one standing in for functions without their own: the module's offset says more.)
-    if (symbols && SymFromAddr(GetCurrentProcess(), pc, &offset, symbol) && offset < 0x10000)
-        return std::string(module_name) + "!" + symbol->Name;
+    // The symbol only if the address is within it: past its size it is the nearest name before code that has none of its
+    // own (the lifted code is built without symbols). A public symbol has no size: taken within 64 KiB.
+    if (symbols && SymFromAddr(GetCurrentProcess(), pc, &offset, symbol)) {
+        if (symbol->Size ? offset < symbol->Size : offset < 0x10000) return std::string(module_name) + "!" + symbol->Name;
+    }
     char s[MAX_PATH + 32];
     std::snprintf(s, sizeof s, "%s+%llx", module_name, static_cast<unsigned long long>(pc - reinterpret_cast<uint64_t>(module)));
     // (Without symbols, the function's start, so a function's addresses count together.)
@@ -150,9 +152,22 @@ std::string name_of(uint64_t pc) {
     return s;
 }
 
-void report(const char* what, const std::unordered_map<uint64_t, uint64_t>& by_address, uint64_t samples, size_t most) {
+// The source line an address is from, after its function's name ("" without symbols for it).
+std::string line_of(uint64_t pc) {
+    IMAGEHLP_LINE64 line{};
+    line.SizeOfStruct = sizeof line;
+    DWORD displacement = 0;
+    name_of(pc);  // (symbols loaded)
+    if (!SymGetLineFromAddr64(GetCurrentProcess(), pc, &displacement, &line) || !line.FileName) return name_of(pc);
+    const char* file = std::max(std::strrchr(line.FileName, '\\'), std::strrchr(line.FileName, '/'));
+    char s[64];
+    std::snprintf(s, sizeof s, " %s:%lu", file ? file + 1 : line.FileName, static_cast<unsigned long>(line.LineNumber));
+    return name_of(pc) + s;
+}
+
+void report(const char* what, const std::unordered_map<uint64_t, uint64_t>& by_address, uint64_t samples, size_t most, bool lines = false) {
     std::map<std::string, uint64_t> by_name;
-    for (const auto& [pc, n] : by_address) by_name[name_of(pc)] += n;
+    for (const auto& [pc, n] : by_address) by_name[lines ? line_of(pc) : name_of(pc)] += n;
     std::vector<std::pair<std::string, uint64_t>> top(by_name.begin(), by_name.end());
     std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
     for (size_t i = 0; i < top.size() && i < most; ++i)
@@ -190,6 +205,11 @@ void host_profile_report() {
         qilin::rt::log("profile: host thread %s, %llu samples; by its own time, then by the time under each:", t.name.c_str(), static_cast<unsigned long long>(t.samples));
         report("own  ", t.self, t.samples, 30);
         report("under", t.under, t.samples, 40);
+        // RR7_PROFILE_LINES: by source line too (its own time, and the calls a line makes).
+        if (std::getenv("RR7_PROFILE_LINES")) {
+            report("line ", t.self, t.samples, 60, true);
+            report("calls", t.under, t.samples, 80, true);
+        }
     }
 #endif
 }

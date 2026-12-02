@@ -193,6 +193,18 @@ Settings default_settings() {
     return s;
 }
 
+bool apply_preset(Settings& s, const std::string& name) {
+    if (name == "original" || name == "low-end") {
+        s.render_resolution = 1, s.anisotropy = 1, s.smaa = false, s.fsr = false;
+    } else if (name == "desktop") {
+        s.render_resolution = 2, s.anisotropy = 16, s.smaa = false, s.fsr = false;
+    } else {
+        return false;
+    }
+    s.preset = name;
+    return true;
+}
+
 host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
@@ -261,7 +273,9 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
             return true;
         };
         if (section == "display") {
-            if (name == "fullscreen") {
+            if (name == "preset") {
+                if (!apply_preset(s, v)) return fail("the presets are original, low-end and desktop");
+            } else if (name == "fullscreen") {
                 if (!boolean(s.fullscreen)) return false;
             } else if (name == "monitor") {
                 s.monitor = value;
@@ -304,7 +318,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error) 
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor scaling smooth render_resolution anisotropy smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution anisotropy smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -385,6 +399,10 @@ std::string settings_text(const Settings& s) {
         "# Each line is name = value; # starts a comment.\n"
         "\n"
         "[display]\n"
+        "# A preset sets the enhancements below it: original (the game's own picture), low-end (the same, for a\n"
+        "# Raspberry Pi 4-class board), desktop (twice the game's resolution, 16x anisotropic filtering). Keys after\n"
+        "# it override it.\n"
+        "preset = " + s.preset + "\n"
         "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
         "fullscreen = " + std::string(b(s.fullscreen)) + "\n"
         "monitor = " + s.monitor + "\n"

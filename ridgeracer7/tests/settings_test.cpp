@@ -117,6 +117,13 @@ int main() {
     }
     {
         Settings t;
+        check(parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", t, error) && t.preset == "desktop" && t.render_resolution == 2 &&
+                  t.anisotropy == 4,
+              "a preset, and a key after it overriding it");
+        check(!parse_settings("[display]\npreset = ultra\n", t, error), "an unknown preset");
+    }
+    {
+        Settings t;
         check(parse_settings("[console]\ntime_zone = +540\n", t, error) && t.time_zone == 540, "a time zone with a plus");
         check(parse_settings("[controls]\ncross = PAD:a , KEY:Space,\n", t, error) && t.controls[kCtlCross].size() == 2 &&
                   t.controls[kCtlCross][0] == Binding{Binding::kPad, host::kPadA, {}} && t.controls[kCtlCross][1].key == "Space",

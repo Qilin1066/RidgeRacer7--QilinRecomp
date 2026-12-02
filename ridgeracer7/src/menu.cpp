@@ -504,6 +504,16 @@ void Menu::display_page() {
     }
 
     ImGui::SeparatorText("Picture");
+    {
+        static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
+        if (ImGui::BeginCombo("Preset", s_.preset.c_str())) {
+            for (const char* p : kPresets)
+                if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("(sets the render resolution, filtering and smoothing below)");
+    }
     int mode = int(s_.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(host::Scaling::integer));
     ImGui::SameLine();

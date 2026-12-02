@@ -513,6 +513,11 @@ QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c)
 // is done as outside one from the start. (Branching at every instruction, and an and, a compare and an or to test each,
 // the sound core's reverb FFT took 14.3 us a call with MSVC and 11.5 with the players' Clang.)
 QILIN_SPU_INLINE bool relaxed_run() { return float_mode() == FloatMode::relaxed; }
+// A result in a run that the lifter found only float instructions read before the run overwrites it (spu_lift.cpp,
+// zero_blind): its zero may stay -0 (to an add, subtract, multiply, fused form or float compare -0 is +0, and no other
+// result depends on a zero's sign), so it isn't made +0. Its preferred word's local is (word0_plus_zero).
+struct AnyZero {};
+inline constexpr AnyZero any_zero{};
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128i vec_bits(__m128 r) { return _mm_castps_si128(r); }
 // (Each word doubled, its sign shifted out, has its exponent in its top byte: the bytes' running maximum, two
@@ -529,12 +534,16 @@ QILIN_SPU_INLINE SpuReg checked(__m128 result, __m128i check, RunCheck& run) {
     run.note(check);
     return plus_zero(result);
 }
-template <bool negate_product, bool negate_addend>
-QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) {
+QILIN_SPU_INLINE SpuReg checked(__m128 result, __m128i check, RunCheck& run, AnyZero) {
+    run.note(check);
+    return vec(_mm_castps_si128(result));
+}
+template <bool negate_product, bool negate_addend, typename... Zero>
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) {
     const __m128 product = _mm_mul_ps(f32(a), f32(b));
     const __m128 r = negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
     run.note(_mm_castps_si128(product));  // (the product and the sum each: an or of the two can look 254 when neither is)
-    return checked(r, _mm_castps_si128(r), run);
+    return checked(r, _mm_castps_si128(r), run, zero...);
 }
 #else
 QILIN_SPU_INLINE uint32x4_t vec_bits(float32x4_t r) { return vreinterpretq_u32_f32(r); }
@@ -548,23 +557,30 @@ QILIN_SPU_INLINE SpuReg checked(float32x4_t result, uint32x4_t check, RunCheck& 
     run.note(check);
     return plus_zero(result);
 }
-template <bool negate_product, bool negate_addend>
-QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) {
+QILIN_SPU_INLINE SpuReg checked(float32x4_t result, uint32x4_t check, RunCheck& run, AnyZero) {
+    run.note(check);
+    return vec(vreinterpretq_u32_f32(result));
+}
+template <bool negate_product, bool negate_addend, typename... Zero>
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) {
     const float32x4_t r = fused_exact(a, b, c, negate_product, negate_addend);
-    return checked(r, vreinterpretq_u32_f32(r), run);
+    return checked(r, vreinterpretq_u32_f32(r), run, zero...);
 }
 #endif
-QILIN_SPU_INLINE SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck& run, Zero... zero) {
     const HostFloats r = host_add(f32(a), f32(b));
-    return checked(r, vec_bits(r), run);
+    return checked(r, vec_bits(r), run, zero...);
 }
-QILIN_SPU_INLINE SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck& run, Zero... zero) {
     const HostFloats r = host_subtract(f32(a), f32(b));
-    return checked(r, vec_bits(r), run);
+    return checked(r, vec_bits(r), run, zero...);
 }
-QILIN_SPU_INLINE SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck& run) {
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck& run, Zero... zero) {
     const HostFloats r = host_multiply(f32(a), f32(b));
-    return checked(r, vec_bits(r), run);
+    return checked(r, vec_bits(r), run, zero...);
 }
 #else
 inline SpuReg fa(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return add32(p, q, false); }); }
@@ -582,15 +598,28 @@ inline bool relaxed_run() { return false; }
 struct RunCheck {
     bool any() const { return false; }
 };
-inline SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck&) { return fa(a, b); }
-inline SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck&) { return fs(a, b); }
-inline SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck&) { return fm(a, b); }
-template <bool negate_product, bool negate_addend>
-inline SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck&) { return fused<negate_product, negate_addend>(a, b, c); }
+struct AnyZero {};
+inline constexpr AnyZero any_zero{};
+template <typename... Zero>
+inline SpuReg fa(const SpuReg& a, const SpuReg& b, RunCheck&, Zero...) { return fa(a, b); }
+template <typename... Zero>
+inline SpuReg fs(const SpuReg& a, const SpuReg& b, RunCheck&, Zero...) { return fs(a, b); }
+template <typename... Zero>
+inline SpuReg fm(const SpuReg& a, const SpuReg& b, RunCheck&, Zero...) { return fm(a, b); }
+template <bool negate_product, bool negate_addend, typename... Zero>
+inline SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck&, Zero...) { return fused<negate_product, negate_addend>(a, b, c); }
 #endif
-QILIN_SPU_INLINE SpuReg fma(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<false, false>(a, b, c, run); }
-QILIN_SPU_INLINE SpuReg fms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<false, true>(a, b, c, run); }
-QILIN_SPU_INLINE SpuReg fnms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run) { return fused<true, false>(a, b, c, run); }
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fma(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) { return fused<false, false>(a, b, c, run, zero...); }
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) { return fused<false, true>(a, b, c, run, zero...); }
+template <typename... Zero>
+QILIN_SPU_INLINE SpuReg fnms(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) { return fused<true, false>(a, b, c, run, zero...); }
+// The preferred word of a result left -0 (any_zero): as the SPU has it, +0.
+QILIN_SPU_INLINE uint32_t word0_plus_zero(const SpuReg& r) {
+    const uint32_t w = r.w[0];
+    return w == 0x80000000u ? 0u : w;
+}
 QILIN_SPU_INLINE SpuReg fma(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<false, false>(a, b, c); }
 QILIN_SPU_INLINE SpuReg fms(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<false, true>(a, b, c); }
 QILIN_SPU_INLINE SpuReg fnms(const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fused<true, false>(a, b, c); }

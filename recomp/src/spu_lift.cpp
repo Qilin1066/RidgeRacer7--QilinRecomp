@@ -63,6 +63,9 @@ bool run_safe(Op op) {
 }
 // The instructions whose result a run checks once, at its end (spu_fp.hpp, RunCheck), rather than each at once.
 bool run_checked(Op op) { return op == Op::fa || op == Op::fs || op == Op::fm || op == Op::fma || op == Op::fms || op == Op::fnms; }
+// Instructions to which a zero's sign is nothing: a -0 operand gives what +0 would (a sum, difference or product that
+// isn't zero doesn't depend on a zero's sign, and the float compares take -0 for +0).
+bool zero_blind(Op op) { return run_checked(op) || op == Op::fceq || op == Op::fcgt || op == Op::fcmeq || op == Op::fcmgt; }
 // The fewest of them that make a run worth its two copies.
 constexpr int kRunChecked = 3;
 
@@ -220,7 +223,8 @@ private:
         scalar_now_.clear();
         if (!insn(pc, in, line)) return false;
         for (const unsigned n : written_now_)
-            if (scalars_.contains(n) && !scalar_now_.contains(n)) extra_ += std::format(" p{0} = r{0}.w[0];", n);
+            if (scalars_.contains(n) && !scalar_now_.contains(n))
+                extra_ += any_zero_ ? std::format(" p{0} = spu::word0_plus_zero(r{0});", n) : std::format(" p{0} = r{0}.w[0];", n);
         if (!extra_.empty() && !line.empty() && line.back() == '\n') line.insert(line.size() - 1, extra_);
         return true;
     }
@@ -245,16 +249,39 @@ private:
         const auto loaded = loaded_;
         std::string fast, exact;
         std::set<unsigned> inputs, written;  // the registers read before the run writes them, and those it writes
+        // What each instruction reads and writes (a first pass, its text thrown away).
+        std::vector<std::set<unsigned>> reads, writes;
         run_check_ = true;
         for (size_t j = k; j < end; ++j) {
             std::string line;
             if (!instruction(at[j], cfg_->at(at[j]), line)) return run_check_ = false;
+            reads.push_back(read_now_), writes.push_back(written_now_);
             for (const unsigned n : read_now_)
                 if (!written.contains(n)) inputs.insert(n);
             written.insert(written_now_.begin(), written_now_.end());
+        }
+        // The checked results whose zero may stay -0 (spu_fp.hpp, AnyZero): those that only zero-blind instructions read
+        // before the run itself overwrites them. (One the run leaves in its register, or that anything else reads, is
+        // made +0.)
+        std::vector<bool> any_zero(end - k, false);
+        for (size_t i = 0; i < end - k; ++i) {
+            if (!run_checked(cfg_->at(at[k + i]).op) || writes[i].size() != 1) continue;
+            const unsigned t = *writes[i].begin();
+            bool blind = true, overwritten = false;
+            for (size_t j = i + 1; j < end - k && blind && !overwritten; ++j) {
+                if (reads[j].contains(t) && !zero_blind(cfg_->at(at[k + j]).op)) blind = false;
+                overwritten = writes[j].contains(t);
+            }
+            any_zero[i] = blind && overwritten;
+        }
+        known_ = known, loaded_ = loaded;
+        for (size_t j = k; j < end; ++j) {
+            std::string line;
+            any_zero_ = any_zero[j - k];
+            if (!instruction(at[j], cfg_->at(at[j]), line)) return run_check_ = any_zero_ = false;
             fast += "    " + line;
         }
-        run_check_ = false;
+        run_check_ = any_zero_ = false;
         known_ = known, loaded_ = loaded;
         for (size_t j = k; j < end; ++j) {
             std::string line;
@@ -372,11 +399,11 @@ private:
         // ...in a checked run's copy that tests its float results at its end (checked_run).
         const auto rr_checked = [&](const char* f) {
             const std::string x = R(a), y = R(b);
-            line(std::format("{} = spu::{}({}, {}, run_check);", D(t), f, x, y));
+            line(std::format("{} = spu::{}({}, {}, run_check{});", D(t), f, x, y, any_zero_ ? ", spu::any_zero" : ""));
         };
         const auto rrr_checked = [&](const char* f) {
             const std::string x = R(a), y = R(b), z = R(t);
-            line(std::format("{} = spu::{}({}, {}, {}, run_check);", D(in.rt4()), f, x, y, z));
+            line(std::format("{} = spu::{}({}, {}, {}, run_check{});", D(in.rt4()), f, x, y, z, any_zero_ ? ", spu::any_zero" : ""));
         };
         // rt = a constant, known after it in the block.
         const auto set = [&](const Words& w) {
@@ -747,6 +774,7 @@ private:
     std::set<unsigned> written_now_, scalar_now_;  // this instruction's writes, and those whose scalar it set
     std::set<unsigned> read_now_;                  // the registers (or their scalars) this instruction reads
     bool run_check_ = false;                       // making a checked run's tested copy (checked_run)
+    bool any_zero_ = false;                        // ...and this instruction's result may stay -0 (spu_fp.hpp, AnyZero)
     std::string extra_;                            // this instruction's statements for the scalars
     // Registers holding a quadword an lqd loaded, by its base register (unchanged since) and offset, within a block and
     // with nothing stored or called since.

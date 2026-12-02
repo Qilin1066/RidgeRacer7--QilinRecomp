@@ -502,6 +502,20 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::RadioButton("Fill the window", &mode, int(host::Scaling::stretch));
     s_.scaling = host::Scaling(mode);
+    ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(smooths jagged edges)");
+    ImGui::BeginDisabled(!display_.fsr_available());
+    ImGui::Checkbox("AMD FSR 1 upscaling", &s_.fsr);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled(!display_.fsr_available()                    ? "(this graphics device has no compute shaders)"
+                        : s_.scaling == host::Scaling::integer ? "(not at whole multiples)"
+                                                               : "(where the picture is shown larger than it's drawn)");
+    if (s_.fsr) {
+        int sharp = int(s_.sharpness);
+        if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = unsigned(sharp);
+    }
     int look = int(s_.look);
     ImGui::RadioButton("Plain", &look, int(host::Look::plain));
     ImGui::SameLine();
@@ -517,6 +531,10 @@ void Menu::display_page() {
         ImGui::SameLine();
     }
     ImGui::Checkbox("Vsync", &s_.vsync);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!s_.vsync);
+    ImGui::Checkbox("Low latency (at most one frame waiting)", &s_.low_latency);
+    ImGui::EndDisabled();
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
@@ -572,7 +590,8 @@ void Menu::game_page() {
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Ridge Racer 7 QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        RIDGERACER7_VERSION);
-    ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
+    ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
+                       "AMD FidelityFX FSR 1 (MIT).");
     ImGui::TextWrapped("Settings file: %s", settings_file(folder_).string().c_str());
     ImGui::TextWrapped("Saves: %s", (folder_ / "dev_hdd0").string().c_str());
 }

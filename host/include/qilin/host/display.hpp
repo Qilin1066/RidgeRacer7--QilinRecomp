@@ -107,6 +107,8 @@ public:
     // isn't over it. False when it isn't on that picture.
     bool mouse_on_inset(float& u, float& v) const;
     bool mouse_on_picture(float& u, float& v) const;
+    // Whether FSR 1 can be had here (its passes are compute shaders: post.hpp).
+    bool fsr_available() const;
     // Show the last picture again: between a slow game's pictures, or for a
     // menu over a paused game. Not a new picture, so not counted in
     // frame_times() (the next new one counts the time since the last).

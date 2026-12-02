@@ -49,10 +49,22 @@
 #include "title.hpp"
 #include "trace.hpp"
 
-// A picture as a 32-bit BMP (bottom row first, B, G, R, A).
-void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height) {
+// Flip numbers from the environment variable `variable`, separated by commas (RR7_SAVE_FRAME, RR7_SAVE_SHOWN).
+std::set<uint64_t> flips_asked(const char* variable) {
+    std::set<uint64_t> s;
+    for (const char* p = std::getenv(variable); p && *p;) {
+        char* end = nullptr;
+        s.insert(std::strtoull(p, &end, 10));
+        if (end == p || (*end && *end != ',')) qilin::rt::fatal("%s: flip numbers separated by commas, not \"%s\"", variable, p);
+        p = *end == ',' ? end + 1 : end;
+    }
+    return s;
+}
+
+// A picture as a 32-bit BMP (bottom row first, B, G, R, A), as <what>-<n>.bmp.
+void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height, const char* what = "frame") {
     char name[64];
-    std::snprintf(name, sizeof name, "frame-%llu.bmp", static_cast<unsigned long long>(n));
+    std::snprintf(name, sizeof name, "%s-%llu.bmp", what, static_cast<unsigned long long>(n));
     std::FILE* f = std::fopen(name, "wb");
     if (!f) return;
     const uint32_t image = width * height * 4, file = 54 + image;
@@ -203,6 +215,13 @@ int main(int argc, char** argv) {
     host::Display::Options o;
     o.title = "Ridge Racer 7";
     o.width = 1280, o.height = 720;
+    // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
+    // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
+    if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
+        unsigned w = 0, h = 0;
+        if (std::sscanf(size, "%ux%u", &w, &h) != 2 || !w || !h || w > 8192 || h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
+        o.width = w, o.height = h;
+    }
     o.headless = quiet;
     o.fullscreen = settings.fullscreen && !quiet;
     o.monitor = settings.monitor;
@@ -226,17 +245,7 @@ int main(int argc, char** argv) {
     static int gpu_frame = -1;  // the last flip's picture, when the renderer keeps it on the GPU
     static std::atomic<uint64_t> flips{0};
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
-    static const std::set<uint64_t> save_frames = [] {
-        std::set<uint64_t> s;
-        for (const char* p = std::getenv("RR7_SAVE_FRAME"); p && *p;) {
-            char* end = nullptr;
-            s.insert(std::strtoull(p, &end, 10));
-            if (end == p) qilin::rt::fatal("RR7_SAVE_FRAME: flip numbers separated by commas, not \"%s\"", p);
-            p = *end == ',' ? end + 1 : end;
-            if (*end && *end != ',') qilin::rt::fatal("RR7_SAVE_FRAME: flip numbers separated by commas, not \"%s\"", end);
-        }
-        return s;
-    }();
+    static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
     rr7::set_present_sink([](const rr7::Frame& f) {
         {
             const std::lock_guard lock(frame_mutex);
@@ -273,6 +282,8 @@ int main(int argc, char** argv) {
     // where the renderer's time went.
     const char* seconds = std::getenv("RR7_SECONDS");
     const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(seconds ? std::strtoull(seconds, nullptr, 10) : 0);
+    // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
+    std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
     while (display.poll()) {
         menu.tick();
         if (menu.quit_requested()) {
@@ -330,7 +341,7 @@ int main(int argc, char** argv) {
                 rr7::answer_dialog(chosen < 0 ? 3 : chosen);
             }
         }
-        if (quiet) {
+        if (quiet && save_shown.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
@@ -352,6 +363,12 @@ int main(int argc, char** argv) {
                 display.present_image(image, view, width, height, 16.0f / 9.0f, height);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
+            }
+            // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
+            if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
+                const std::vector<uint8_t> pixels = display.read_back();
+                write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
+                save_shown.erase(save_shown.begin());
             }
         } else {
             display.present_again();

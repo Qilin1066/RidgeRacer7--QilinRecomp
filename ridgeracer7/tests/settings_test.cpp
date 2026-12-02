@@ -75,9 +75,10 @@ int main() {
     changed.monitor = "DELL U2720Q";
     changed.scaling = host::Scaling::integer;
     changed.smooth = false;
+    changed.smaa = true, changed.fsr = true, changed.sharpness = 35;
     changed.look = host::Look::crt;
     changed.scanlines = 45, changed.mask = 0;
-    changed.vsync = false, changed.match_refresh = false, changed.variable_refresh = true;
+    changed.vsync = false, changed.low_latency = false, changed.match_refresh = false, changed.variable_refresh = true;
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
     changed.language = "japanese";
@@ -90,9 +91,9 @@ int main() {
     check(parse_settings(settings_text(changed), back, error), ("changed settings don't read back: " + error).c_str());
     check(settings_text(back) == settings_text(changed), "changed settings read back differently");
     check(back.fullscreen && back.monitor == "DELL U2720Q" && back.scaling == host::Scaling::integer && !back.smooth &&
-              back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0,
+              back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35,
           "the window and the picture");
-    check(!back.vsync && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
+    check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
     const ConsoleSettings console = console_of(back);
@@ -106,7 +107,7 @@ int main() {
     {
         const host::Picture p = picture_of(back);
         check(p.scaling == host::Scaling::integer && !p.smooth && p.look == host::Look::crt && p.scanlines == 0.45f && p.mask == 0.0f &&
-                  !p.vsync && !p.match_refresh && p.variable_refresh,
+                  !p.vsync && !p.match_refresh && p.variable_refresh && p.smaa && p.fsr && p.sharpness == 0.35f && !p.low_latency,
               "the picture as the display takes it");
     }
     {

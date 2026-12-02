@@ -72,10 +72,14 @@ struct Settings {
     std::string monitor;              // the display's name (empty: the main one)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
+    bool smaa = false;                // SMAA 1x anti-aliasing
+    bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
+    unsigned sharpness = 80;          // FSR's sharpening, 0-100
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
+    bool low_latency = true;          // with vsync: at most one frame waiting for the display
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     std::string gpu;                  // the graphics device's name (empty: the best one); from the next start

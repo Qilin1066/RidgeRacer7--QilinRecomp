@@ -162,6 +162,12 @@ void mixer() {
     size_t pull = out ? out->pull_frames() : 0;
     uint32_t volume = g_volume.load(std::memory_order_relaxed);
     if (out) out->set_volume(volume & 0xff, (volume >> 8) != 0);
+    // What the output has to say (no device, one lost, one playing again), in the log; the game goes on in any case.
+    const auto log_notes = [&] {
+        if (!out) return;
+        for (const std::string& note : out->take_notes()) qilin::rt::log("%s", note.c_str());
+    };
+    log_notes();
     qilin::host::AudioPacer::Config config;
     config.period_ns = int64_t{1'000'000'000} * kBlockSamples / kRate;  // (5,333,333 ns: 62 parts in a billion short, which the trim takes up)
     config.block_frames = kBlockSamples;
@@ -211,7 +217,8 @@ void mixer() {
         std::optional<double> queued;
         if (out) {
             out->put(samples.data(), kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
-            queued = static_cast<double>(out->queued_frames());
+            // (With no device playing, the blocks are taken by the host's clock alone, as with no output.)
+            if (out->playing()) queued = static_cast<double>(out->queued_frames());
         }
         const int64_t now = now_ns();
         prime = pacer.taken(now, step.forced, queued);
@@ -222,6 +229,7 @@ void mixer() {
         const qilin::host::AudioPacer::Stats p = pacer.take_stats();
         second.blocks = p.blocks, second.late_wakes = p.late_wakes, second.max_late_ns = p.max_late_ns, second.waits = p.waits;
         second.max_wait_ns = p.max_wait_ns, second.forced = p.forced, second.resyncs = p.resyncs;
+        log_notes();
         if (out) {
             const qilin::host::AudioOut::PacedStats o = out->take_paced_stats();
             second.underruns = o.underruns, second.short_frames = o.short_frames;

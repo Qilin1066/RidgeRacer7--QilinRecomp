@@ -341,6 +341,13 @@ if(QILIN_HOST)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
     set_tests_properties(qilin_padtest PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The sound output with no sound system, then one, and a device that stops taking sound: none of it stops the
+    # program. SDL's "dummy" driver stands for the card: no sound card needed, nothing heard.
+    add_executable(qilin_audio_out_test host/tests/audio_out_test.cpp)
+    target_link_libraries(qilin_audio_out_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
+    add_test(NAME qilin_audio_out_test COMMAND qilin_audio_out_test)
+    set_tests_properties(qilin_audio_out_test PROPERTIES TIMEOUT 60)
 endif()
 add_executable(qilin_layout_test host/tests/layout_test.cpp)
 target_include_directories(qilin_layout_test PRIVATE host/include)

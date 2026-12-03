@@ -26,7 +26,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, 21:9 and 32:9 widescreen, 120 fps by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy; not yet tried by a player |
-| iPad | 🔨 built by the Mac download ("Play on iPad", a paid Apple developer membership needed); started only in CI's iPad Simulator, never on a real iPad (`docs/platforms.md`) |
+| iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space); started only in CI's iPad Simulator, never on a real iPad (`docs/platforms.md`) |
 
 ## Playing
 
@@ -48,7 +48,7 @@ What a build needs: about 2 GB free on the drive, and memory for each compiler t
 
 The game hasn't yet been played on Linux or macOS, nor built by a player's launcher on any system. ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the game's frame rate yet.
 
-On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game that is an experiment: nobody has run it on a real iPad, it may be too slow or not start, and it needs a **paid Apple Developer Program membership** (for the PS3's 4 GB of address space the app asks iPadOS with a capability a free Apple ID can't sign). `docs/platforms.md` has what is built, what CI checks in the iPad Simulator and what isn't known.
+On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game that is an experiment: nobody has run it on a real iPad, it may be too slow or not start, and it is likely to need a **paid Apple Developer Program membership**: for the PS3's 4 GB of address space the app asks iPadOS for a capability (Extended Virtual Addressing) that a free Apple ID may not be able to sign. With a free Apple ID the app is built again without it, and the app says so; the game then says when it starts whether the iPad gave it the address space all the same (whether any iPad does isn't known). `docs/platforms.md` has what is built, what CI checks in the iPad Simulator and what isn't known.
 
 ### From the source on Windows
 

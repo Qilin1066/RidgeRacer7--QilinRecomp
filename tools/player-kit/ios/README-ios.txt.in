@@ -5,16 +5,17 @@ What the Mac app's "Play on iPad" builds the game's iPad app from. $kit
 below is this folder (Contents/Resources/ios-kit). The app's own copy is
 read-only (sealed with the app): build in a folder of your own.
 
-A paid Apple Developer Program membership is needed
----------------------------------------------------
+A paid Apple Developer Program membership is likely needed
+----------------------------------------------------------
 The PS3's memory is 4 GB of address space, reserved in one piece. iPadOS
-gives an app that much only with the Extended Virtual Addressing
+may give an app that much only with the Extended Virtual Addressing
 capability, which xcode/QilinGame.entitlements asks for (with the increased
-memory limit), and Apple lets only a paid Apple Developer Program team sign
-an app with it: a free Apple ID ("Personal Team") can't. Building with
+memory limit), and Apple may let only a paid Apple Developer Program team
+sign an app with it, not a free Apple ID ("Personal Team"). Building with
 QILIN_ENTITLEMENTS= (empty) leaves the entitlements out, so that a free team
 can sign it; the game then says at start-up if the iPad refused it the
-address space. The Mac app doesn't pass that setting.
+address space. The Mac app does that by itself when signing with a free
+team fails, or Xcode says it refused an entitlement, and tells the player.
 
 Nobody has run this on a real iPad yet: CI builds the app and starts it in
 the iPad Simulator without a game (docs/platforms.md in the source).

@@ -205,6 +205,46 @@ void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log) {
     c.xcode = S::Ready;
 }
 
+// The entitlements the kit's app asks for: the keys of every .entitlements
+// file in its Xcode project's folder (ios-kit/xcode), and what the kit's
+// build-flags.txt says of them (ios_text.hpp's KitLayout).
+void check_entitlements(IosInstall::Checked& c, const Kit& kit, BuildLog& log) {
+    const fs::path kit_dir = ios_kit(kit);
+    const ios::KitLayout layout = ios::kit_layout(parse_settings(read_file(kit_dir / "build-flags.txt").value_or("")), kit.game);
+    const fs::path project_rel = from_utf8(layout.project);
+    const fs::path folder = project_rel.has_parent_path() ? kit_dir / *project_rel.begin() : kit_dir;
+    c.entitlements_setting = layout.entitlements_setting;
+    c.entitlements_required = layout.entitlements_required;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".entitlements") continue;
+        for (std::string& key : ios::entitlement_keys(read_file(it->path()).value_or("")))
+            if (std::find(c.entitlements.begin(), c.entitlements.end(), key) == c.entitlements.end()) c.entitlements.push_back(std::move(key));
+    }
+    if (!c.entitlements.empty())
+        log.line("The app asks for entitlements: " + ios::entitlement_names(c.entitlements) +
+                 (c.entitlements_required ? " (the kit says the game needs them)" : " (built without them, " + c.entitlements_setting + "=, if signing refuses them)"));
+}
+
+// What the game is without the entitlements it asked for, in a sentence.
+std::string without_entitlements(const std::vector<std::string>& keys) {
+    return ios::entitlements_about_memory(keys)
+               ? "Without them, the iPad may give the game less memory than it asks for: if that isn't enough, the game says so when it starts."
+               : "Without them, the game may not be able to do everything it would: if it can't do without them, it says so when it starts.";
+}
+
+// The kit says the game can't run without its entitlements, and `team` is
+// (or looks like) a free one.
+std::string paid_team_needed(const std::vector<std::string>& keys, const std::string& team) {
+    return "This game's iPad app needs capabilities (" + ios::entitlement_names(keys) + ") that Apple may let only a paid Apple Developer "
+           "Program team sign, and team " + team + " is (or looks like) a free one. Add the Apple ID of a paid team in Xcode > Settings > "
+           "Accounts and choose it here, then try again.";
+}
+
+// Whether the game can be built with `t` at all: not with a free team when
+// the kit says the game needs entitlements.
+bool team_usable(const IosInstall::Checked& c, const ios::Team& t) { return c.entitlements.empty() || !c.entitlements_required || !t.likely_free(); }
+
 void check_teams(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log) {
     std::vector<ios::Team> teams;
     // Xcode's accounts (its settings, exported as XML).
@@ -229,9 +269,12 @@ void check_teams(IosInstall::Checked& c, const fs::path& cwd, const Environment&
     }
     for (ios::Team& t : ios::identity_teams(identities, subjects)) ios::add_team(teams, std::move(t));
     c.teams = std::move(teams);
+    const char* which = c.entitlements.empty()      ? "a free one works"
+                        : c.entitlements_required ? "for this game, one in the paid Apple Developer Program"
+                                                  : "a free one works, though this game's app may then be built without some capabilities it asks for";
     if (c.teams.empty())
         c.team_message = "Xcode has no Apple ID to sign the game with. Open Xcode, then Xcode > Settings > Accounts, click + and add your "
-                         "Apple ID (a free one works), then click Check again.";
+                         "Apple ID (" + std::string(which) + "), then click Check again.";
 }
 
 void check_devices(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log) {
@@ -375,6 +418,7 @@ void IosInstall::check(const Kit& kit, bool devices_only) {
         c.devices.clear();
         c.device_message.clear();
     } else {
+        check_entitlements(c, kit, log);
         check_xcode(c, cwd, log);
     }
     const Environment env = c.developer_dir.empty() ? Environment{} : Environment{{"DEVELOPER_DIR", c.developer_dir}};
@@ -425,6 +469,17 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     log.line(kit.title + " QilinRecomp " + kit.version + ": " + (reinstall ? "reinstalling on " : "building for ") + describe_device(device));
     log.line("Team: " + team);
     if (team.empty() || device.identifier.empty()) return finish("Choose a team and a device first.", true, false);
+    // A free team and an app that asks for entitlements (ios_text.hpp's
+    // KitLayout): if the game needs them, say so before building.
+    const auto team_it = std::find_if(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team; });
+    const bool free_team = team_it != c.teams.end() && team_it->likely_free();
+    if (!c.entitlements.empty()) {
+        log.line("The app asks for entitlements: " + ios::entitlement_names(c.entitlements) + "; the team is " +
+                 (team_it == c.teams.end() || (!team_it->known_free && !free_team) ? "not known to be free or paid"
+                  : free_team                                                       ? "a free one"
+                                                                                    : "a paid one"));
+        if (c.entitlements_required && free_team) return finish(paid_team_needed(c.entitlements, team), true, false);
+    }
 
     // The iOS kit's parts (ios-kit/build-flags.txt: ios_text.hpp's KitLayout).
     const fs::path kit_dir = ios_kit(kit);
@@ -510,11 +565,36 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                      "DEVELOPMENT_TEAM=" + team, "PRODUCT_BUNDLE_IDENTIFIER=" + bundle, "CODE_SIGN_STYLE=Automatic",
                                      layout.lifted_setting + "=" + archive.string(), layout.kit_setting + "=" + kit_library.string(),
                                      "QILIN_IOS_KIT=" + kit_dir.string(), "build"};
-    const Ran built = run_tool("/usr/bin/xcodebuild", args, here, env, log);
+    Ran built = run_tool("/usr/bin/xcodebuild", args, here, env, log);
     if (cancel_) return finish("The build was stopped.", true, false);
-    fs::path app;
-    for (fs::directory_iterator it(products, ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().extension() == ".app") app = it->path();
+    const auto built_app = [&] {
+        fs::path found;
+        for (fs::directory_iterator it(products, ec), end; !ec && it != end; it.increment(ec))
+            if (it->path().extension() == ".app") found = it->path();
+        return found;
+    };
+    fs::path app = built_app();
+    // Entitlements a free team may not be able to sign (Apple's rules for
+    // which ones it may aren't something the launcher can know): with a free
+    // team, or when Xcode said so, built again without them, unless the kit
+    // says the game needs them.
+    std::string without;
+    if ((!built.ok() || app.empty()) && !c.entitlements.empty()) {
+        const bool refused = ios::entitlement_refused(built.text, c.entitlements);
+        if (c.entitlements_required) {
+            if (refused) return finish(paid_team_needed(c.entitlements, team) + kSeeLog, true, true);
+        } else if (refused || free_team) {
+            log.line(std::string(refused ? "Xcode refused the entitlements" : "The free team's build failed") + ": building again without them (" +
+                     c.entitlements_setting + "=).");
+            std::vector<std::string> again = args;
+            again.insert(again.end() - 1, c.entitlements_setting + "=");
+            fs::remove_all(products, ec);
+            built = run_tool("/usr/bin/xcodebuild", again, here, env, log);
+            if (cancel_) return finish("The build was stopped.", true, false);
+            app = built_app();
+            if (built.ok() && !app.empty()) without = ios::entitlement_names(c.entitlements);
+        }
+    }
     if (!built.ok() || app.empty()) return finish(signing_failure(built.text, team) + kSeeLog, true, true);
 
     // The profile Xcode made: until when the app opens.
@@ -525,6 +605,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     record.device_name = device.name;
     record.bundle_id = bundle;
     record.app = app.string();
+    record.without = without;
     {
         const fs::path decoded = here / "profile.plist";
         fs::remove(decoded, ec);
@@ -628,7 +709,10 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         const std::lock_guard lock(mutex_);
         install_ = record;
     }
-    finish("The game is installed on " + device.name + ".", false, false);
+    if (without.empty()) return finish("The game is installed on " + device.name + ".", false, false);
+    finish("The game is installed on " + device.name + ", without the capabilities its app asks for (" + without + "): Xcode couldn't sign them "
+           "with team " + team + " (Apple may offer them only to a paid Apple Developer Program team). " + without_entitlements(c.entitlements),
+           false, false);
 }
 
 void IosInstall::draw_progress(const Kit& kit) {
@@ -703,7 +787,8 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
     if (c.xcode != XcodeState::Ready) return;
 
     // 2. The team.
-    const bool team_ok = std::any_of(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team; });
+    const auto chosen_team = std::find_if(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team; });
+    const bool team_ok = chosen_team != c.teams.end() && team_usable(c, *chosen_team);
     status(team_ok, "Your Apple ID's team");
     ImGui::Indent();
     if (c.teams.empty()) {
@@ -712,7 +797,7 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
     } else if (c.teams.size() == 1) {
         ImGui::TextWrapped("%s", describe_team(c.teams[0]).c_str());
     } else {
-        if (!team_ok) ImGui::TextWrapped("Choose the team to sign the game with:");
+        if (chosen_team == c.teams.end()) ImGui::TextWrapped("Choose the team to sign the game with:");
         ImGui::BeginDisabled(!idle);
         for (const ios::Team& t : c.teams) {
             ImGui::PushID(t.id.c_str());
@@ -724,6 +809,20 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
             ImGui::PopID();
         }
         ImGui::EndDisabled();
+    }
+    // The app asks for entitlements and this team looks free.
+    if (chosen_team != c.teams.end() && !c.entitlements.empty() && chosen_team->likely_free()) {
+        const std::string asked = ios::entitlement_names(c.entitlements);
+        if (c.entitlements_required) {
+            warn(paid_team_needed(c.entitlements, chosen_team->id));
+            if (ImGui::Button("Open Xcode")) open_xcode(c.developer_dir);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
+            ImGui::TextWrapped("%s", ("This game's iPad app asks for capabilities (" + asked + ") that a free team may not be able to sign. If "
+                                      "Xcode refuses them, the app is built again without them. " + without_entitlements(c.entitlements))
+                                         .c_str());
+            ImGui::PopStyleColor();
+        }
     }
     ImGui::Unindent();
 
@@ -778,7 +877,7 @@ bool IosInstall::draw(const Kit& kit) {
     }
     const auto chosen = std::find_if(c.devices.begin(), c.devices.end(), [&](const ios::Device& d) { return d.identifier == device; });
     const bool device_ready = chosen != c.devices.end() && chosen->ready();
-    const bool team_ready = std::any_of(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team; });
+    const bool team_ready = std::any_of(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team && team_usable(c, t); });
     const bool all_ready = c.done && c.xcode == XcodeState::Ready && team_ready && device_ready;
     if (idle && c.done && c.xcode == XcodeState::Ready && !device_ready && steady_ms() - devices_checked_ > 4000) run(kit, Task::Devices);
 
@@ -821,6 +920,12 @@ bool IosInstall::draw(const Kit& kit) {
         } else {
             ImGui::TextColored(kQuiet, "Works on %s until %s.", where.c_str(), show_time(install->expires).c_str());
         }
+    }
+    // Built without the entitlements its app asked for (shown again after the build's own message is gone).
+    if (!working && install && !install->without.empty() && result.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
+        ImGui::TextWrapped("%s", ("Installed without " + install->without + ", which Xcode couldn't sign with that team.").c_str());
+        ImGui::PopStyleColor();
     }
     if (!working && !failed && result.starts_with("The game is installed"))
         ImGui::TextColored(kQuiet, "The first time: on the device, Settings > General > VPN & Device Management, tap your Apple ID and Trust it.");

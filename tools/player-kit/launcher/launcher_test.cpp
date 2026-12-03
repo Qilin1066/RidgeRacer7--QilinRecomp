@@ -503,6 +503,70 @@ void test_ios() {
         const auto layout = kit_layout(parse_settings("cxxflags = -O2\nxcode_scheme = Other\n"), "toyracer");
         CHECK(layout.kit_library == "lib/libtoyracer_ios_kit.a" && layout.project == "xcode/QilinGame.xcodeproj" && layout.scheme == "Other");
         CHECK(layout.lifted_setting == "QILIN_LIFTED_LIB" && layout.kit_setting == "QILIN_KIT_LIB" && layout.configuration == "Release");
+        CHECK(layout.entitlements_setting == "QILIN_ENTITLEMENTS" && !layout.entitlements_required);
+        const auto needs = kit_layout(parse_settings("entitlements_setting = MY_ENTITLEMENTS\nentitlements_required = yes\n"), "x");
+        CHECK(needs.entitlements_setting == "MY_ENTITLEMENTS" && needs.entitlements_required);
+        CHECK(kit_layout(parse_settings("entitlements_required = 1\n"), "x").entitlements_required);
+        CHECK(!kit_layout(parse_settings("entitlements_required = no\n"), "x").entitlements_required);
+    }
+
+    // Entitlements: what the kit's app asks for, and xcodebuild refusing them
+    // (assumed messages: what Xcode is known to print, not taken from a run here).
+    {
+        const char* asked = R"(<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- a comment, as the kits' files have -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+</dict>
+</plist>
+)";
+        const std::vector<std::string> keys = entitlement_keys(asked);
+        CHECK(keys.size() == 2 && keys[0] == "com.apple.developer.kernel.extended-virtual-addressing" &&
+              keys[1] == "com.apple.developer.kernel.increased-memory-limit");
+        CHECK(entitlement_names(keys) == "Extended Virtual Addressing and Increased Memory Limit");
+        CHECK(entitlement_names({"a", "b", "c"}) == "a, b and c" && entitlement_names({"com.example.x"}) == "com.example.x");
+        CHECK(entitlements_about_memory(keys) && !entitlements_about_memory({"com.apple.developer.icloud-services"}) && !entitlements_about_memory({}));
+        CHECK(entitlement_keys("<plist version=\"1.0\"><dict/></plist>").empty());
+        CHECK(entitlement_keys("<plist version=\"1.0\"><array><string>x</string></array></plist>").empty());
+        CHECK(entitlement_keys("not a plist").empty());
+
+        const char* profile_refused =
+            "Signing for \"QilinGame\" requires a development team.\n"
+            "/Users/x/work/ios/xcode/QilinGame.xcodeproj: error: Provisioning profile \"iOS Team Provisioning Profile: io.github.qilinrecomp.game.r1\" "
+            "doesn't include the com.apple.developer.kernel.extended-virtual-addressing entitlement. (in target 'QilinGame' from project 'QilinGame')\n"
+            "** BUILD FAILED **\n";
+        const char* personal_team =
+            "/Users/x/work/ios/xcode/QilinGame.xcodeproj: error: Personal development teams, including \"Jane Doe\", do not support the Extended "
+            "Virtual Addressing and Increased Memory Limit capabilities. (in target 'QilinGame' from project 'QilinGame')\n";
+        const char* other_failure =
+            "ProcessProductPackaging /Users/x/work/ios/xcode/QilinGame.entitlements /Users/x/DerivedData/QilinGame.app.xcent\n"
+            "error: No Account for Team \"TEAM123456\". Add a new account in Accounts settings or verify that your accounts have valid credentials.\n"
+            "warning: the Extended Virtual Addressing capability isn't supported by the simulator\n"
+            "** BUILD FAILED **\n";
+        CHECK(entitlement_refused(profile_refused, keys));
+        CHECK(entitlement_refused(personal_team, keys));
+        CHECK(!entitlement_refused(other_failure, keys));
+        CHECK(!entitlement_refused("", keys));
+        // A refusal naming only the capability's plain name.
+        CHECK(entitlement_refused("error: Your team doesn't support Increased Memory Limit.\n", keys));
+
+        Team personal;
+        personal.id = "TEAM123456";
+        personal.name = "Jane Doe (Personal Team)";
+        CHECK(personal.likely_free());  // only the name to go on
+        personal.known_free = true;
+        CHECK(!personal.likely_free());  // Xcode said paid: that wins
+        Team keychain;
+        keychain.id = "CORP000001";
+        keychain.name = "Example Ltd";
+        CHECK(!keychain.likely_free());
+        keychain.known_free = keychain.free = true;
+        CHECK(keychain.likely_free());
     }
     {
         Install i;
@@ -515,11 +579,14 @@ void test_ios() {
         i.bundle_id = "io.github.qilinrecomp.toycommander.r0a1b2c3d";
         i.app = "/Users/x/Library/Application Support/qilin/toycommander/work/ios/DerivedData/Build/Products/Release-iphoneos/QilinGame.app";
         i.disc = "/Users/x/Discs/Toy Commander (USA).cue";
+        i.without = "Extended Virtual Addressing and Increased Memory Limit";
         const auto back = parse_install(format_install(i));
         CHECK(back.has_value());
         CHECK(back && back->installed == i.installed && back->expires == i.expires && back->short_lived && back->team == i.team &&
               back->device == i.device && back->device_name == i.device_name && back->bundle_id == i.bundle_id && back->app == i.app &&
-              back->disc == i.disc);
+              back->disc == i.disc && back->without == i.without);
+        // A record from before launcher 6 has no `without`.
+        CHECK(parse_install("installed=1796000000\nteam=T\n").value_or(Install{}).without.empty());
         CHECK(!parse_install("").has_value());
         CHECK(!parse_install("installed=soon\n").has_value());
     }

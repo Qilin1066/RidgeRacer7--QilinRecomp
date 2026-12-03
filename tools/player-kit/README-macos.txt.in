@@ -92,12 +92,12 @@ is built and started only in Apple's iPad Simulator, without a game, and it
 may turn out too slow or not start at all. Reports are welcome. Before you
 try:
 
-- It needs a paid Apple Developer Program membership. The PS3's memory is
-  4 GB of address space, which the game asks iPadOS for with a capability
-  (Extended Virtual Addressing) that Apple doesn't let a free Apple ID
-  sign. The app says a free Apple ID works, which is true of the other
-  QilinRecomp games, not of this one: with a free one the build stops with
-  "Building the iPad app failed", and its log has Xcode's reason.
+- It is likely to need a paid Apple Developer Program membership. The
+  PS3's memory is 4 GB of address space, which the game asks iPadOS for
+  with a capability (Extended Virtual Addressing) that Apple may not let a
+  free Apple ID sign. With a free one, if Xcode refuses it, the app builds
+  the game again without it and tells you so; the game may then not get
+  the address space it needs, and says so when it starts on the iPad.
 - It needs Xcode (the full one, free from the App Store), your Apple ID
   added in Xcode (Settings, Accounts) and the iPad connected and trusted,
   with Developer Mode on (Settings, Privacy & Security); the app says

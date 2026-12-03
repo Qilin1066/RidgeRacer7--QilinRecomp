@@ -8,6 +8,7 @@
 //   security find-certificate -a -p -c <name>               their certificates (PEM): the team is the subject's OU
 //   defaults export com.apple.dt.Xcode (as XML)             Xcode's accounts' teams
 //   security cms -D -i embedded.mobileprovision             the profile (an XML plist): its expiry
+//   the kit's .entitlements file, xcodebuild's output        what the app asks for, and whether signing refused it
 //   a .cue's FILE lines, a .gdi's track lines               the files a disc image is made of
 //
 // Each reader takes what Apple documents (or, where it doesn't, what its
@@ -44,6 +45,13 @@ struct KitLayout {
     std::string lifted_setting;    // `lifted_lib_setting`: QILIN_LIFTED_LIB, the build setting naming the lifted code's archive
     std::string kit_setting;       // `kit_lib_setting`: QILIN_KIT_LIB, the one naming the kit's
     std::string configuration;     // `xcode_configuration`: Release
+    // For an app that asks for entitlements (a .entitlements file in the
+    // project's folder): the build setting that, set empty on xcodebuild's
+    // command line, builds it without them; and whether the game can't run
+    // without them at all (then a free team is told before building that a
+    // paid one is needed, and no build without them is tried).
+    std::string entitlements_setting;    // `entitlements_setting`: QILIN_ENTITLEMENTS
+    bool entitlements_required = false;  // `entitlements_required`: 1, yes or true; else 0
 };
 
 inline KitLayout kit_layout(const std::map<std::string, std::string, std::less<>>& flags, std::string_view game) {
@@ -58,6 +66,9 @@ inline KitLayout kit_layout(const std::map<std::string, std::string, std::less<>
     k.lifted_setting = get("lifted_lib_setting", "QILIN_LIFTED_LIB");
     k.kit_setting = get("kit_lib_setting", "QILIN_KIT_LIB");
     k.configuration = get("xcode_configuration", "Release");
+    k.entitlements_setting = get("entitlements_setting", "QILIN_ENTITLEMENTS");
+    const std::string required = get("entitlements_required", "0");
+    k.entitlements_required = required == "1" || required == "yes" || required == "true";
     return k;
 }
 
@@ -637,6 +648,9 @@ struct Team {
     bool free = false;  // a personal team without a paid membership: apps last 7 days
     bool known_free = false;  // whether `free` was said (Xcode's settings) or only guessed
     bool has_certificate = false;  // a development identity for it is in the keychain
+    // Free as far as can be told: what Xcode's settings say, else Xcode's own
+    // name for a free Apple ID's team, "<name> (Personal Team)".
+    bool likely_free() const { return known_free ? free : name.ends_with("(Personal Team)"); }
 };
 
 inline void add_team(std::vector<Team>& teams, Team t) {
@@ -699,6 +713,77 @@ inline std::vector<Team> identity_teams(const std::vector<Identity>& identities,
         }
     }
     return out;
+}
+
+// ---- Entitlements ----
+
+// The entitlements an app asks for: the keys of a .entitlements file's
+// dictionary (an XML property list), in its order. Nothing if it isn't one.
+inline std::vector<std::string> entitlement_keys(std::string_view xml) {
+    std::vector<std::string> out;
+    const auto plist = parse_plist(xml);
+    if (!plist || !plist->is_object()) return out;
+    for (const json::Member& m : plist->members)
+        if (!m.key.empty()) out.push_back(m.key);
+    return out;
+}
+
+// What Apple calls an entitlement in Xcode's capabilities, for a player
+// ("Extended Virtual Addressing"); the key itself for one not known here.
+inline std::string entitlement_name(std::string_view key) {
+    if (key == "com.apple.developer.kernel.extended-virtual-addressing") return "Extended Virtual Addressing";
+    if (key == "com.apple.developer.kernel.increased-memory-limit") return "Increased Memory Limit";
+    if (key == "com.apple.developer.kernel.increased-debugging-memory-limit") return "Increased Debugging Memory Limit";
+    return std::string(key);
+}
+
+// "Extended Virtual Addressing and Increased Memory Limit".
+inline std::string entitlement_names(const std::vector<std::string>& keys) {
+    std::string s;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (i) s += i + 1 == keys.size() ? " and " : ", ";
+        s += entitlement_name(keys[i]);
+    }
+    return s;
+}
+
+// Whether every one of them is about memory (the address space or the
+// memory limit): then the game may only get less memory without them.
+inline bool entitlements_about_memory(const std::vector<std::string>& keys) {
+    return !keys.empty() && std::all_of(keys.begin(), keys.end(), [](const std::string& k) { return k.starts_with("com.apple.developer.kernel."); });
+}
+
+// Whether xcodebuild's output says signing failed on an entitlement the app
+// asks for (`keys`). Assumed format: Xcode's error lines aren't documented;
+// what it is known to print is a line with "error" that names the
+// entitlement ("Provisioning profile ... doesn't include the
+// com.apple.developer.kernel.extended-virtual-addressing entitlement.") or
+// says a team doesn't support a capability ("Personal development teams ...
+// do not support the Extended Virtual Addressing capability."). A line that
+// only names the .entitlements file (a build step) doesn't count.
+inline bool entitlement_refused(std::string_view text, const std::vector<std::string>& keys) {
+    const auto lower = [](std::string_view s) {
+        std::string out(s);
+        for (char& c : out) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
+        return out;
+    };
+    std::vector<std::string> names;
+    for (const std::string& k : keys) {
+        names.push_back(lower(k));
+        names.push_back(lower(entitlement_name(k)));
+    }
+    while (!text.empty()) {
+        const std::size_t nl = text.find('\n');
+        const std::string line = lower(text.substr(0, nl));
+        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        if (line.find("error") == std::string::npos) continue;
+        const auto has = [&](std::string_view what) { return line.find(what) != std::string::npos; };
+        const bool refusal = has("support") || has("include") || has("allow") || has("permit") || has("personal");
+        if (!refusal) continue;
+        if (has("entitlement") || has("capabilit")) return true;
+        if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return has(n); })) return true;
+    }
+    return false;
 }
 
 // ---- The disc's files ----
@@ -828,12 +913,13 @@ struct Install {
     std::string bundle_id;
     std::string app;             // the built .app (for Reinstall)
     std::string disc;            // the disc image whose files were copied
+    std::string without;         // the entitlements the app asked for and was built without (entitlement_names), or empty
 };
 
 inline std::string format_install(const Install& i) {
     return "installed=" + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
            "\nteam=" + i.team + "\ndevice=" + i.device + "\ndevice_name=" + i.device_name + "\nbundle_id=" + i.bundle_id + "\napp=" + i.app +
-           "\ndisc=" + i.disc + "\n";
+           "\ndisc=" + i.disc + "\nwithout=" + i.without + "\n";
 }
 
 inline std::optional<Install> parse_install(std::string_view text) {
@@ -862,6 +948,7 @@ inline std::optional<Install> parse_install(std::string_view text) {
     i.bundle_id = get("bundle_id");
     i.app = get("app");
     i.disc = get("disc");
+    i.without = get("without");
     return i;
 }
 

@@ -13,7 +13,11 @@
 //      into work/ios/obj, archived as work/ios/libqilin_lifted.a;
 //   3. builds and signs the app with xcodebuild (the player's team, a bundle
 //      identifier made once per player), installs it with devicectl and copies
-//      the player's data (a disc image's files, or a folder) into the app's Documents;
+//      the player's data (a disc image's files, or a folder) into the app's Documents.
+//      An app that asks for entitlements a free team may not be able to sign
+//      is built again without them when signing fails (a free team's, or one
+//      on an entitlement), and the player is told what that means; if the kit
+//      says the game needs them, a free team is told before building;
 //   4. remembers when and with which team, and, for a free team's 7-day
 //      profile, shows until when it works, with "Reinstall on iPad" (sign and
 //      install again, no compiling, no copying).
@@ -71,6 +75,11 @@ public:
         std::string team_message;
         std::vector<ios::Device> devices;
         std::string device_message;   // devicectl itself failed
+        // The entitlements the kit's app asks for (its .entitlements file's
+        // keys; none for most games), and the kit's word on them (KitLayout).
+        std::vector<std::string> entitlements;
+        std::string entitlements_setting;
+        bool entitlements_required = false;
     };
 
 private:

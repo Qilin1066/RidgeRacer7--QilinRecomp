@@ -1,7 +1,11 @@
 // When the host stops the process for a bad memory access (or anything
 // else it would otherwise end silently for), say so: which guest address
 // was touched, on which guest thread, and through which lifted functions
-// the thread got there. Then stop, as for every other unknown.
+// the thread got there. Then stop, as for every other unknown. The report
+// goes where every other message does: the console and ridgeracer7.log
+// (on Windows the console closes with the game, so the file is what is
+// left to read). An exception nothing caught (std::terminate) is reported
+// the same way.
 //
 // The functions are found from the host's return addresses: a lifted
 // function is host code, so the table of lifted functions, sorted by host
@@ -12,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <initializer_list>
 #include <iterator>
 #include <string>
@@ -111,13 +116,14 @@ bool to_guest(uintptr_t address, uint32_t& guest) {
     return true;
 }
 
-// Prints the lifted functions these host addresses are in, innermost first.
+// Prints the lifted functions these host addresses are in, innermost first (each line to the console and the log:
+// report.hpp's crash_line).
 void print_guest_stack(const uintptr_t* frames, size_t count) {
     if (const Cpu* cpu = current_cpu(); cpu && cpu->pc) {
-        std::fprintf(stderr, "  the last of the game's instructions to touch memory was at %08x\n", cpu->pc);
+        qilin::rt::crash_line("  the last of the game's instructions to touch memory was at %08x", cpu->pc);
         // (The registers are as the lifted code last wrote them back: current only in code lifted with --registers.)
         for (unsigned i = 0; i < 32; i += 4)
-            std::fprintf(stderr, "  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx\n", i, static_cast<unsigned long long>(cpu->r[i]), i + 1,
+            qilin::rt::crash_line("  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx  r%-2u %016llx", i, static_cast<unsigned long long>(cpu->r[i]), i + 1,
                          static_cast<unsigned long long>(cpu->r[i + 1]), i + 2, static_cast<unsigned long long>(cpu->r[i + 2]), i + 3, static_cast<unsigned long long>(cpu->r[i + 3]));
     }
     // A development aid: RR7_DUMP=<address>[,<address>...] in hex prints 96 bytes of guest memory at each.
@@ -126,45 +132,49 @@ void print_guest_stack(const uintptr_t* frames, size_t count) {
             char* end = nullptr;
             const uint32_t at = static_cast<uint32_t>(std::strtoul(list, &end, 16));
             if (end == list) break;
-            std::fprintf(stderr, "  memory at %08x:", at);
-            for (uint32_t i = 0; i < 96; ++i) std::fprintf(stderr, "%s%02x", i % 4 == 0 ? " " : "", guest_memory()[at + i]);
-            std::fputc(10, stderr);
+            std::string line;
+            char byte[4];
+            for (uint32_t i = 0; i < 96; ++i) {
+                std::snprintf(byte, sizeof byte, "%s%02x", i % 4 == 0 ? " " : "", guest_memory()[at + i]);
+                line += byte;
+            }
+            qilin::rt::crash_line("  memory at %08x:%s", at, line.c_str());
             list = *end == ',' ? end + 1 : end;
         }
     }
     PastCall past[16];
     const size_t calls = past_calls(past, 16);
     for (size_t i = 0; i < calls; ++i) {
-        if (past[i].what) std::fprintf(stderr, "  %s it called %s (from %08x)\n", i ? "before that" : "its last call to the system:", past[i].what, past[i].from);
-        else std::fprintf(stderr, "  %s system call %u (at %08x)\n", i ? "before that" : "its last call to the system:", past[i].number, past[i].from);
+        if (past[i].what) qilin::rt::crash_line("  %s it called %s (from %08x)", i ? "before that" : "its last call to the system:", past[i].what, past[i].from);
+        else qilin::rt::crash_line("  %s system call %u (at %08x)", i ? "before that" : "its last call to the system:", past[i].number, past[i].from);
     }
-    if (g_by_host.empty()) return;
-    const uintptr_t first = g_by_host.front().host, last = g_by_host.back().host + 0x100000;
+    // (Before the game's code is known, report_uncaught's case, only the runtime's own functions can be named.)
+    const uintptr_t first = g_by_host.empty() ? 0 : g_by_host.front().host, last = g_by_host.empty() ? 0 : g_by_host.back().host + 0x100000;
     size_t shown = 0;
     for (size_t i = 0; i < count && shown < 24; ++i) {
         if (frames[i] < first || frames[i] >= last) continue;
         auto it = std::upper_bound(g_by_host.begin(), g_by_host.end(), frames[i], [](uintptr_t a, const HostFunction& f) { return a < f.host; });
         if (it == g_by_host.begin()) continue;
         --it;
-        std::fprintf(stderr, "  %s the game's function %08x\n", shown == 0 ? "in" : "called from", it->guest);
+        qilin::rt::crash_line("  %s the game's function %08x", shown == 0 ? "in" : "called from", it->guest);
         ++shown;
     }
     if (shown == 0) {
-        std::fprintf(stderr, "  (not in the game's code: in the runtime's own)\n");
+        qilin::rt::crash_line("  (not in the game's code: in the runtime's own)");
         // (Its functions, where the program has symbols for them.)
         for (size_t i = 0; i < count && i < 12; ++i)
-            if (const std::string place = host_place(frames[i]); !place.empty()) std::fprintf(stderr, "  %s %s\n", i ? "called from" : "in", place.c_str());
+            if (const std::string place = host_place(frames[i]); !place.empty()) qilin::rt::crash_line("  %s %s", i ? "called from" : "in", place.c_str());
     }
 }
 
 void describe(const char* what, uintptr_t address, bool has_address) {
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
-        std::fprintf(stderr, "stopped: %s at guest address %08x, which is not memory the game has (thread %08x)\n", what, static_cast<uint32_t>(address - g_guest_base),
+        qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
                      current_thread());
     else if (has_address)
-        std::fprintf(stderr, "stopped: %s at host address %p, outside the guest's memory (thread %08x)\n", what, reinterpret_cast<void*>(address), current_thread());
+        qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
     else
-        std::fprintf(stderr, "stopped: %s (thread %08x)\n", what, current_thread());
+        qilin::rt::crash_line("stopped: %s (thread %08x)", what, current_thread());
 }
 
 #if defined(_WIN32)
@@ -190,7 +200,7 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     case EXCEPTION_ILLEGAL_INSTRUCTION: describe("the host met an instruction it can't run", 0, false); break;
     case EXCEPTION_INT_DIVIDE_BY_ZERO: describe("a division by zero in host code", 0, false); break;
     default:
-        std::fprintf(stderr, "stopped: the host raised exception %08lx (thread %08x)\n", static_cast<unsigned long>(record.ExceptionCode), current_thread());
+        qilin::rt::crash_line("stopped: the host raised exception %08lx (thread %08x)", static_cast<unsigned long>(record.ExceptionCode), current_thread());
         break;
     }
     // Walk the stack from where it happened.
@@ -213,15 +223,23 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, pc, function, &context, &handler_data, &establisher, nullptr);
     }
     print_guest_stack(frames, count);
-    std::fflush(stderr);
+    std::fflush(nullptr);
     std::_Exit(70);
 }
 
 void install() {
     if (!AddVectoredExceptionHandler(1, on_first_chance)) qilin::rt::fatal("the host refused an exception handler");
     SetUnhandledExceptionFilter(on_exception);
-    ULONG guarantee = 0x10000;  // room to report a used-up stack
+    ULONG guarantee = 0x10000;  // room to report a used-up stack (this thread's; each guest thread's: guest_thread.cpp)
     SetThreadStackGuarantee(&guarantee);
+}
+
+// The host's return addresses from here, innermost first.
+size_t capture_frames(uintptr_t* frames, size_t room) {
+    void* raw[62];
+    const USHORT count = RtlCaptureStackBackTrace(1, static_cast<DWORD>(std::min<size_t>(room, std::size(raw))), raw, nullptr);
+    for (USHORT i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
+    return count;
 }
 
 #else
@@ -239,8 +257,19 @@ void on_signal(int signal, siginfo_t* info, void*) {
     for (int i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
     print_guest_stack(frames, static_cast<size_t>(count));
 #endif
-    std::fflush(stderr);
+    std::fflush(nullptr);
     std::_Exit(70);
+}
+
+size_t capture_frames([[maybe_unused]] uintptr_t* frames, [[maybe_unused]] size_t room) {
+#if defined(QILIN_HAS_BACKTRACE)
+    void* raw[62];
+    const int count = backtrace(raw, static_cast<int>(std::min<size_t>(room, std::size(raw))));
+    for (int i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
+    return count > 0 ? static_cast<size_t>(count) : 0;
+#else
+    return 0;
+#endif
 }
 
 void install() {
@@ -253,7 +282,30 @@ void install() {
 
 #endif
 
+// An exception nothing caught (a std::bad_alloc, a container's range check, a path the standard library couldn't
+// convert): what it says, where the thread was, and the end, where the C++ runtime alone would end the program without
+// a word in the log.
+[[noreturn]] void on_terminate() {
+    std::string what = "an error nothing caught (std::terminate)";
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            what = std::string("an exception nothing caught: ") + x.what();
+        } catch (...) {
+            what = "an exception nothing caught";
+        }
+    }
+    describe(what.c_str(), 0, false);
+    uintptr_t frames[62];
+    print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    std::fflush(nullptr);
+    std::_Exit(70);
+}
+
 }  // namespace
+
+void report_uncaught() { std::set_terminate(on_terminate); }
 
 void report_faults(std::span<const qilin::rt::LiftedFunction> functions) {
     g_guest_base = reinterpret_cast<uintptr_t>(guest_memory());

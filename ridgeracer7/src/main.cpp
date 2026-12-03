@@ -160,6 +160,7 @@ std::vector<Press> presses_asked() {
 
 int main(int argc, char** argv) {
     using qilin::rt::fatal;
+    rr7::report_uncaught();  // (an exception nothing catches: said, in the log too)
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
     // Japanese, or one with accents the code page lacks).
     const qilin::CommandLine command_line(argc, argv);

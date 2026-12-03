@@ -27,6 +27,7 @@
 
 #include "bytes.hpp"
 #include "kernel.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "sfo.hpp"
 
@@ -123,7 +124,7 @@ void cellGameDataCheckCreate2(Cpu& c) {
     const bool exists = std::filesystem::is_regular_file(description, error);
     if (!exists && std::filesystem::exists(folder, error)) {
         // A folder with no description: broken data, on a console. The game's function isn't called.
-        qilin::rt::log("the game's folder %s is there without its PARAM.SFO: reported as broken", folder.string().c_str());
+        qilin::rt::log("the game's folder %s is there without its PARAM.SFO: reported as broken", qilin::utf8_path(folder).c_str());
         c.r[3] = kErrorBroken;
         return;
     }
@@ -187,11 +188,11 @@ void cellGameDataCheckCreate2(Cpu& c) {
         return;
     }
     std::filesystem::create_directories(folder / "USRDIR", error);
-    if (error) fatal("can't create %s: %s", (folder / "USRDIR").string().c_str(), error.message().c_str());
+    if (error) fatal("can't create %s: %s", qilin::utf8_path(folder / "USRDIR").c_str(), error.message().c_str());
     const std::vector<uint8_t> bytes = sfo_from(param).bytes();
-    std::FILE* file = std::fopen(description.string().c_str(), "wb");
+    std::FILE* file = qilin::open_file(description, "wb");
     if (!file || std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || std::fclose(file) != 0) {
-        qilin::rt::log("can't write %s", description.string().c_str());
+        qilin::rt::log("can't write %s", qilin::utf8_path(description).c_str());
         c.r[3] = kErrorAccess;
         return;
     }

@@ -9,6 +9,7 @@
 #include <memory>
 #include <utility>
 
+#include "machine.hpp"
 #include "qilin/rt/report.hpp"
 
 #if defined(_WIN32)
@@ -32,6 +33,8 @@ unsigned __stdcall entry(void* arg) {
 void* entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+    // (Microsoft's runtime keeps the terminate handler per thread: each guest thread's own, as the first thread's.)
+    report_uncaught();
 #if defined(_WIN32)
     // Room left for the fault handler once this stack is used up (lifted calls nest as deeply as the game's): without
     // it the report of the overflow would overflow again and the program end without a word. Each thread's own.

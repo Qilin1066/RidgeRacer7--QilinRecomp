@@ -45,6 +45,8 @@ public:
     // the frame times') drawing.
     void tick();
     bool quit_requested() const { return quit_; }
+    // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
+    void notify(const std::string& text, uint64_t ms = 20000);
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
     bool take_controls_changed();
     // F9's capture for a report (captures/capture-<date>-<time>.tar in the data folder: the next frames as PNG, the log,

@@ -198,7 +198,8 @@ int main(int argc, char** argv) {
     const std::filesystem::path data_folder = qilin::host::user_folder();
     // The log, beside the console's: ridgeracer7.log in the data folder, from this start (F9's capture takes it).
     if (std::FILE* log = std::fopen(qilin::utf8_path(data_folder / "ridgeracer7.log").c_str(), "w")) qilin::rt::set_log_file(log);
-    static rr7::Settings settings = rr7::load_settings(data_folder);
+    std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
+    static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
     rr7::renderer_set_render_scale(settings.render_resolution);
@@ -250,6 +251,11 @@ int main(int argc, char** argv) {
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
+    if (!settings_problems.empty()) {
+        std::string text;
+        for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
+        menu.notify(text);
+    }
     rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder);
     // Each flip's picture, kept for the window until it is shown.
     static std::mutex frame_mutex;

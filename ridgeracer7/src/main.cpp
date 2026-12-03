@@ -196,8 +196,16 @@ int main(int argc, char** argv) {
     }
     // The settings file (ridgeracer7.ini), in the data folder with the saves; the console's settings the game reads from it.
     const std::filesystem::path data_folder = qilin::host::user_folder();
-    // The log, beside the console's: ridgeracer7.log in the data folder, from this start (F9's capture takes it).
-    if (std::FILE* log = std::fopen(qilin::utf8_path(data_folder / "ridgeracer7.log").c_str(), "w")) qilin::rt::set_log_file(log);
+    // The log, beside the console's: ridgeracer7.log in the data folder for this run (F9's capture takes it), and
+    // ridgeracer7.old.log the run before, so that starting the game again after a crash doesn't lose what the crash said.
+    {
+        const std::filesystem::path log = data_folder / "ridgeracer7.log";
+        std::error_code ec;
+        std::filesystem::rename(log, data_folder / "ridgeracer7.old.log", ec);
+        // (By its wide name on Windows: a narrow one is read in the code page, and a user's folder may be outside it.)
+        if (std::FILE* f = qilin::open_file(log, "w")) qilin::rt::set_log_file(f);  // open until the process ends
+        else std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
+    }
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));

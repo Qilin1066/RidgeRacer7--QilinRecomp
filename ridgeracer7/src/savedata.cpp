@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 #include "sfo.hpp"
@@ -127,7 +128,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
         std::vector<stdfs::directory_entry> entries;
         for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
             if (it->is_regular_file(error) && it->path().filename() != "PARAM.SFO") entries.push_back(*it);
-        std::ranges::sort(entries, {}, [](const stdfs::directory_entry& e) { return e.path().filename().string(); });
+        std::ranges::sort(entries, {}, [](const stdfs::directory_entry& e) { return e.path().filename().u8string(); });
         for (const stdfs::directory_entry& e : entries) {
             const uintmax_t bytes = e.file_size(error);
             size_kb += kilobytes(bytes);
@@ -137,7 +138,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
                 std::memset(guest_memory() + entry, 0, kFileEntry);
                 store32(entry, 0);  // a secure file
                 store64(entry + 8, bytes);
-                put_string(entry + 40, e.path().filename().string(), 13);
+                put_string(entry + 40, qilin::utf8_path(e.path().filename()), 13);
                 ++listed;
             }
         }
@@ -191,7 +192,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
         switch (operation) {
         case 0: {  // read
             if (size > room) fatal("save data %s: reading %u bytes of %s into %u", name.c_str(), size, file.c_str(), room);
-            std::FILE* f = std::fopen(path.string().c_str(), "rb");
+            std::FILE* f = qilin::open_file(path, "rb");
             if (!f) fatal("save data %s: %s isn't there to read", name.c_str(), file.c_str());
             std::fseek(f, static_cast<long>(offset), SEEK_SET);
             renderer_guest_access(data, size);
@@ -201,7 +202,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
         }
         case 1: case 3: {  // write, emptying the file first (1) or not (3)
             if (size > room) fatal("save data %s: writing %u bytes of %s from %u", name.c_str(), size, file.c_str(), room);
-            std::FILE* f = std::fopen(path.string().c_str(), operation == 1 || !stdfs::exists(path, error) ? "wb" : "r+b");
+            std::FILE* f = qilin::open_file(path, operation == 1 || !stdfs::exists(path, error) ? "wb" : "r+b");
             if (!f) {
                 c.r[3] = kErrorAccess;
                 return;
@@ -238,7 +239,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
         sfo.entries.push_back({"SUB_TITLE", false, 0, guest_string(description + kParamSubTitle, 128)});
         sfo.entries.push_back({"TITLE", false, 0, guest_string(description + kParamTitle, 128)});
         const std::vector<uint8_t> bytes = sfo.bytes();
-        std::FILE* f = std::fopen((folder / "PARAM.SFO").string().c_str(), "wb");
+        std::FILE* f = qilin::open_file(folder / "PARAM.SFO", "wb");
         if (!f || std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size() || std::fclose(f) != 0) {
             c.r[3] = kErrorAccess;
             return;

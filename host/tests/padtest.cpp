@@ -1,11 +1,17 @@
 // A controller reaches the game: a virtual Xbox-layout gamepad (SDL's own
 // virtual joystick), connected before the window opens as a player's usually
-// is, and one connected later. Each press must show in Display::buttons().
-// Needs a window: skips (exit 77) where there's no display or no Vulkan 1.3.
+// is, a second beside it, and one connected later. Each press must show in
+// Display::buttons(), and rumble must be renewed while it is on and stop by
+// itself when it is no longer asked for.
+// Needs a window: skips (exit 77) where there's no display or no Vulkan 1.3
+// (with QILIN_REQUIRE_GRAPHICS set, as in CI under Xvfb and Mesa, that is a
+// failure instead).
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "qilin/host/display.hpp"
@@ -17,7 +23,14 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_failures;
 }
 
-SDL_JoystickID attach_pad(const char* name) {
+// What a virtual pad was last asked to rumble at.
+struct Rumble {
+    std::atomic<unsigned> calls{0}, level{0};
+};
+
+int skipped() { return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77; }  // CI under Xvfb and Mesa: a skip is a failure
+
+SDL_JoystickID attach_pad(const char* name, Rumble* rumble = nullptr) {
     SDL_VirtualJoystickDesc desc;
     SDL_INIT_INTERFACE(&desc);
     desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
@@ -26,6 +39,15 @@ SDL_JoystickID attach_pad(const char* name) {
     desc.vendor_id = 0x045e;  // Microsoft
     desc.product_id = 0x0b12; // Xbox Series controller
     desc.name = name;
+    if (rumble) {
+        desc.userdata = rumble;
+        desc.Rumble = [](void* data, Uint16 low, Uint16 high) {
+            auto& state = *static_cast<Rumble*>(data);
+            state.level.store(unsigned(low) + high);
+            state.calls.fetch_add(1);
+            return true;
+        };
+    }
     return SDL_AttachVirtualJoystick(&desc);
 }
 
@@ -43,19 +65,19 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
 int main() {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::printf("padtest: no display here (%s): skipped\n", SDL_GetError());
-        return 77;
+        return skipped();
     }
     // The window is Vulkan: skip where there's no Vulkan loader (a macOS
     // runner without MoltenVK), as vktest does, rather than fail to open it.
     if (!SDL_Vulkan_LoadLibrary(nullptr)) {
         std::printf("padtest: no Vulkan here (%s): skipped\n", SDL_GetError());
-        return 77;
+        return skipped();
     }
     SDL_Vulkan_UnloadLibrary();
     const SDL_JoystickID first = attach_pad("Virtual Xbox controller");
     if (!first) {
         std::printf("padtest: SDL has no virtual joysticks here: skipped\n");
-        return 77;
+        return skipped();
     }
     SDL_Joystick* j = SDL_OpenJoystick(first);
     qilin::host::Display::Options o;
@@ -63,6 +85,16 @@ int main() {
     qilin::host::Display d(o);  // SDL_Init again: counted, harmless
 
     namespace h = qilin::host;
+    // Nothing is read while another window has the keyboard: the window must have it (a desktop that keeps the focus
+    // where it was, with somebody typing elsewhere, can't run this).
+    for (int i = 0; i < 200 && !d.focused(); ++i) {
+        d.poll();
+        SDL_Delay(5);
+    }
+    if (!d.focused()) {
+        std::printf("padtest: the window wasn't given the keyboard's focus: skipped\n");
+        return skipped();
+    }
     check(reaches(d, 0), "connected before the window: nothing held");
     SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
     check(reaches(d, h::kPadA), "A (south) reaches the game: the pad was opened at start-up");
@@ -79,14 +111,64 @@ int main() {
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
     check(reaches(d, 0), "let go");
 
+    // A second controller beside the first, which is idle (a wheel's base, a virtual pad): it is read too.
+    const SDL_JoystickID other = attach_pad("Other virtual controller");
+    SDL_Joystick* jo = SDL_OpenJoystick(other);
+    SDL_SetJoystickVirtualButton(jo, SDL_GAMEPAD_BUTTON_NORTH, true);
+    check(reaches(d, h::kPadY), "a second controller is read, the first idle");
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    check(reaches(d, h::kPadY | h::kPadA), "both controllers' buttons together");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, 8000);    // inside the dead zone
+    SDL_SetJoystickVirtualAxis(jo, SDL_GAMEPAD_AXIS_LEFTX, 32767);  // all the way
+    bool pushed = false;
+    for (int i = 0; i < 50 && !pushed; ++i) {
+        d.poll();
+        float x = 0, y = 0;
+        d.left_stick(x, y);
+        pushed = x > 0.99f;
+        if (!pushed) SDL_Delay(5);
+    }
+    check(pushed, "the stick pushed furthest is the one read");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, 0);
+    SDL_SetJoystickVirtualAxis(jo, SDL_GAMEPAD_AXIS_LEFTX, 0);
+    SDL_SetJoystickVirtualButton(jo, SDL_GAMEPAD_BUTTON_NORTH, false);
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    check(reaches(d, 0), "let go of both");
+    SDL_CloseJoystick(jo);
+    SDL_DetachVirtualJoystick(other);
+    d.poll();
+
     // Unplugged, then another plugged in: it takes over.
     SDL_CloseJoystick(j);
     SDL_DetachVirtualJoystick(first);
     d.poll();
-    const SDL_JoystickID second = attach_pad("Second virtual controller");
+    Rumble rumble;
+    const SDL_JoystickID second = attach_pad("Second virtual controller", &rumble);
     SDL_Joystick* j2 = SDL_OpenJoystick(second);
     SDL_SetJoystickVirtualButton(j2, SDL_GAMEPAD_BUTTON_START, true);
     check(reaches(d, h::kPadStart), "a controller connected later is used");
+    // Rumble: asked for a quarter of a second at a time, again while it stays on, and over when nobody asks.
+    d.rumble(true);
+    d.poll();
+    check(rumble.level.load() > 0, "rumble starts");
+    for (int i = 0; i < 12; ++i) {
+        d.rumble(true);
+        SDL_Delay(40);
+        d.poll();
+    }
+    // (480 ms on, past the quarter second one request lasts. SDL only extends the time when the strength is unchanged,
+    // so the pad is not told again: its level is what shows the rumble going on.)
+    check(rumble.level.load() > 0, "rumble that stays on is renewed past one request's time");
+    for (int i = 0; i < 100 && rumble.level.load(); ++i) {
+        SDL_Delay(5);
+        d.poll();
+    }
+    check(rumble.level.load() == 0, "rumble stops by itself when it is no longer asked for");
+    d.rumble(true);
+    d.poll();
+    d.rumble(false);
+    d.poll();
+    check(rumble.level.load() == 0, "rumble turned off stops at once");
     SDL_CloseJoystick(j2);
 
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");

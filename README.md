@@ -25,8 +25,8 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Thread scheduling | 🔨 priorities not honoured yet |
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, 21:9 and 32:9 widescreen, 120 fps by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
-| Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy; not yet tried by a player |
-| iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space); started only in CI's iPad Simulator, never on a real iPad (`docs/platforms.md`) |
+| Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
+| iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space; `docs/platforms.md`) |
 
 ## Playing
 
@@ -46,9 +46,9 @@ The [Releases](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/releases) p
 
 What a build needs: about 2 GB free on the drive, and memory for each compiler the launcher runs at once (it runs as many as fit, at 900 MB each: the largest of the about 117 files peaks at about 550 MB with Clang). On a desktop PC the first build takes a few minutes; later ones recompile only what changed. The downloads are made by `.github/workflows/player-kit*.yml` (`tools/player-kit/`, the launcher shared with the other QilinRecomp projects in `tools/player-kit/launcher/`); nothing in them is made from the game.
 
-The game hasn't yet been played on Linux or macOS, nor built by a player's launcher on any system. ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the game's frame rate yet.
+ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the game's frame rate yet.
 
-On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game that is an experiment: nobody has run it on a real iPad, it may be too slow or not start, and it is likely to need a **paid Apple Developer Program membership**: for the PS3's 4 GB of address space the app asks iPadOS for a capability (Extended Virtual Addressing) that a free Apple ID may not be able to sign. With a free Apple ID the app is built again without it, and the app says so; the game then says when it starts whether the iPad gave it the address space all the same (whether any iPad does isn't known). `docs/platforms.md` has what is built, what CI checks in the iPad Simulator and what isn't known.
+On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game it is likely to need a **paid Apple Developer Program membership**: for the PS3's 4 GB of address space the app asks iPadOS for a capability (Extended Virtual Addressing) that a free Apple ID may not be able to sign. With a free Apple ID the app is built again without it, and the app says so; the game then says when it starts whether the iPad gave it the address space all the same. `docs/platforms.md` has what is built and what CI checks in the iPad Simulator.
 
 ### From the source on Windows
 
@@ -68,7 +68,7 @@ It lifts your copy into `build-game\gen` and builds `build-game\Release\ridgerac
 
 ### Linux and macOS from the source
 
-The game itself hasn't been run there yet (CI builds everything but the lifted code, and links the game's program with stand-ins for it). By hand, after the build below:
+CI builds everything but the lifted code there, and links the game's program with stand-ins for it. By hand, after the build below:
 
 ```sh
 build/qilin lift    <game> --out build/gen

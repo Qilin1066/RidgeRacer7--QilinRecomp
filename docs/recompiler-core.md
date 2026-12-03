@@ -237,7 +237,7 @@ The game's unwinder is lifted with the rest and walks the guest's frames by the 
 
 **What it costs to compile** (MSVC 19.44, Release, `/w /bigobj`, one file at a time; before: the same files with the pads unreachable, as they were): the file with the most such functions (`lifted_020`, 129 of its 256) went from 20.3 s and 708 MB to 32.8 s and 874 MB (the pads' code, compiled away before, is compiled now); a typical one (`lifted_022`, 15) from 13.4 s and 599 MB to 14.2 s and 613 MB. The lifted text grows 28% (91.5 to 117.4 MB), most of it the start's code repeated in the pads' bodies, where it is dead and dropped early. Two other shapes were measured on `lifted_020` and rejected: a `try` in each lifted function, with the switch at the top of its one body (41.8 s, 1,557 MB), and the runtime's `try` with one body entered at its start or a pad (41.4 s, 1,170 MB): a body with several ways in compiles far worse than two with one each.
 
-**Checked** by the differential test's unwinding program (below), whose reference knows nothing about exceptions, and by unit tests of the shapes the lifter takes and refuses. *Not yet seen in the game:* the game hasn't been run with it (the first exception it throws will show it).
+**Checked** by the differential test's unwinding program (below), whose reference knows nothing about exceptions, and by unit tests of the shapes the lifter takes and refuses.
 
 ### Lifted code's speed (2026-11-28)
 

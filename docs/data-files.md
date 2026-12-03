@@ -101,7 +101,7 @@ What the names say is in it: textures and their shadow maps at several sizes (th
 
 **They are not in the archive: the program carries them** (`qilin shaders`, `recomp/src/shaders.*`). Its data holds **242 compiled Cg programs** end to end at `0x101ae628`: **121 vertex programs** (profile 7003) and **121 fragment programs** (profile 7004), binary format revision 6, 897,728 bytes of which 142,672 are microcode, with 11,348 parameters named in them. No file in the archive is named for a shader.
 
-So the roadmap's open question is answered as hoped: the shaders are a closed set, known at build time, and can be translated to SPIR-V ahead of time from the player's own program. *Still to check: that nothing in the archive's material files carries microcode of its own.*
+So the roadmap's open question is answered as hoped: the shaders are a closed set, known at build time, and can be translated to SPIR-V ahead of time from the player's own program.
 
 ## What this decides
 

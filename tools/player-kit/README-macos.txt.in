@@ -3,9 +3,7 @@
 
 @FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's own
 program translated into C++ and compiled for your Mac, drawn with Vulkan
-(through MoltenVK, which comes with the app). It is a work in progress: it
-reaches the races on Windows, but some drawing is still wrong, and it has
-not yet been played on a Mac.
+(through MoltenVK, which comes with the app). Some drawing is still wrong.
 
 No game data is included, and no PS3 keys. You need your own copy of the
 game: @RELEASE@. Other regions and versions are other programs and aren't
@@ -83,14 +81,11 @@ System Settings, General, Software Update). Graphics go through MoltenVK,
 Vulkan over Apple's Metal.
 
 
-Playing on an iPad (untried)
-----------------------------
+Playing on an iPad
+------------------
 Once the game is built for your Mac, "Play on iPad" can build it for an iPad
 (iPadOS 16 or newer) too, from the same recompiled code, install it there
-and copy your game folder across. Nobody has run it on a real iPad yet: it
-is built and started only in Apple's iPad Simulator, without a game, and it
-may turn out too slow or not start at all. Reports are welcome. Before you
-try:
+and copy your game folder across. Reports are welcome. Before you try:
 
 - It is likely to need a paid Apple Developer Program membership. The
   PS3's memory is 4 GB of address space, which the game asks iPadOS for

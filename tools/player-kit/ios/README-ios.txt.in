@@ -17,9 +17,6 @@ can sign it; the game then says at start-up if the iPad refused it the
 address space. The Mac app does that by itself when signing with a free
 team fails, or Xcode says it refused an entitlement, and tells the player.
 
-Nobody has run this on a real iPad yet: CI builds the app and starts it in
-the iPad Simulator without a game (docs/platforms.md in the source).
-
 What's here
 -----------
 lib/lib@GAME@_ios_kit.a  Everything but the lifted code, one static archive

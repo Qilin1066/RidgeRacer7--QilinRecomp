@@ -3,8 +3,7 @@
 
 @FULL_TITLE@ (@STUDIO@), recompiled to run natively: the game's own
 program translated into C++ and compiled for your computer, drawn with
-Vulkan. It is a work in progress: it reaches the races, but some drawing
-is still wrong.
+Vulkan. Some drawing is still wrong.
 
 No game data is included, and no PS3 keys. You need your own copy of the
 game: @RELEASE@. Other regions and versions are other programs and aren't

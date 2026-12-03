@@ -169,6 +169,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n");
         return 2;
     }
+    // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
+    qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
     const auto files = qilin::find_game(qilin::native_path(argv[1]));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);

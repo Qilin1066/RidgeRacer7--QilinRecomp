@@ -83,6 +83,38 @@ System Settings, General, Software Update). Graphics go through MoltenVK,
 Vulkan over Apple's Metal.
 
 
+Playing on an iPad (untried)
+----------------------------
+Once the game is built for your Mac, "Play on iPad" can build it for an iPad
+(iPadOS 16 or newer) too, from the same recompiled code, install it there
+and copy your game folder across. Nobody has run it on a real iPad yet: it
+is built and started only in Apple's iPad Simulator, without a game, and it
+may turn out too slow or not start at all. Reports are welcome. Before you
+try:
+
+- It needs a paid Apple Developer Program membership. The PS3's memory is
+  4 GB of address space, which the game asks iPadOS for with a capability
+  (Extended Virtual Addressing) that Apple doesn't let a free Apple ID
+  sign. The app says a free Apple ID works, which is true of the other
+  QilinRecomp games, not of this one: with a free one the build stops with
+  "Building the iPad app failed", and its log has Xcode's reason.
+- It needs Xcode (the full one, free from the App Store), your Apple ID
+  added in Xcode (Settings, Accounts) and the iPad connected and trusted,
+  with Developer Mode on (Settings, Privacy & Security); the app says
+  what's missing.
+- The whole game folder is copied to the iPad: about 6.7 GB free there, and
+  a while over a cable (longer over Wi-Fi).
+- The PS3's fonts must be on the iPad too. Copy RPCS3's dev_flash folder
+  (see "Your game folder") into your game folder, beside PS3_GAME, before
+  "Play on iPad"; if they're missing, the game on the iPad says so and
+  waits.
+
+On the iPad, play with a controller (MFi, Xbox, PlayStation): there are no
+touch controls. Back and Start together open the settings. Saves, settings
+and the logs (log.txt, ridgeracer7.log) are in the Files app: On My iPad,
+@TITLE@, qilin, @GAME@.
+
+
 Controls
 --------
 A controller works as the PS3's. On the keyboard:
@@ -121,6 +153,9 @@ Contents/Resources/kit/lib, include
                                   (Dear ImGui), fonts (FreeType), MPEG-2
                                   and ATRAC3plus (FFmpeg's libavcodec)
 Contents/Resources/kit/files.txt  every file this release holds (see below)
+Contents/Resources/ios-kit        the same prebuilt rest of the game for
+                                  iPadOS, with an Xcode project: what "Play
+                                  on iPad" builds from (README-ios.txt there)
 Contents/Frameworks/libMoltenVK.dylib
                                   MoltenVK: Vulkan over Metal (Khronos)
 Contents/Resources/LICENSES       the licences of everything included

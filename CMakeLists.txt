@@ -6,6 +6,11 @@ cmake_minimum_required(VERSION 3.25)
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
+# iPadOS and iOS (-DCMAKE_SYSTEM_NAME=iOS, tools/player-kit/ios.cmake): iOS 16, the oldest the iOS kit is built for
+# (docs/platforms.md, the iPad).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
+endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
 project(RidgeRacer7QilinRecomp VERSION 0.14.1 LANGUAGES C CXX)
 
@@ -35,6 +40,15 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+# iPadOS and iOS: the game's runtime only (the iOS kit), for a device or the Simulator, as Toy Commander's. QILIN_IOS is
+# defined for every compile: the host layer's iOS side (host/src/ios.cpp), the game's folder from the app's Documents
+# (ridgeracer7/src/main.cpp).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(QILIN_IOS ON)
+    add_compile_definitions(QILIN_IOS=1)
+else()
+    set(QILIN_IOS OFF)
+endif()
 
 # The compiler's settings for speed and exactness: floating point bit-exact with the guest (no contraction), the
 # processor presets (QILIN_CPU: pi4, pi5, ...), the lifted code's level, LTO and PGO of the game. docs/toolchain.md.
@@ -246,6 +260,13 @@ if(QILIN_HOST)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
     set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+    if(QILIN_IOS)
+        # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), the camera, and HIDAPI, whose Bluetooth controllers would
+        # need a Bluetooth permission; controllers come through Apple's GameController.
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+        set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+        set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    endif()
     FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
     FetchContent_Declare(VulkanHeaders GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers
                          GIT_TAG vulkan-sdk-1.4.363.0 GIT_SHALLOW ON)
@@ -264,6 +285,14 @@ if(QILIN_HOST)
     target_include_directories(qilin_volk PUBLIC ${volk_SOURCE_DIR})
     target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
+    if(QILIN_IOS)
+        # MoltenVK is linked in statically (iOS has no dlopen for it), and its library defines every Vulkan function
+        # under its own name: volk's pointers of the same names go into namespace volk (VOLK_NAMESPACE, which compiles
+        # volk.c as C++), and volk is given MoltenVK's vkGetInstanceProcAddr (host/src/moltenvk.cpp). The window's
+        # surface is a Metal layer's (VK_EXT_metal_surface).
+        set_source_files_properties(${volk_SOURCE_DIR}/volk.c PROPERTIES LANGUAGE CXX)
+        target_compile_definitions(qilin_volk PUBLIC VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
+    endif()
     # (The launcher, `Play Ridge Racer 7`, below, once Dear ImGui is there.)
 
     # Dear ImGui (MIT) for the settings menu, as the other Qilin recomps draw
@@ -319,6 +348,10 @@ if(QILIN_HOST)
                 host/src/paths.cpp host/src/capture.cpp host/src/image.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
     target_link_libraries(qilin_host PUBLIC qilin_volk qilin_paths PRIVATE SDL3::SDL3-static qilin_warnings)
+    if(QILIN_IOS)
+        target_sources(qilin_host PRIVATE host/src/ios.cpp host/src/moltenvk.cpp)  # (host/include/qilin/host/ios.hpp)
+        set_source_files_properties(host/src/ios.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
     # Vulkan structures are written {sType} with the rest zeroed: that's the idiom, not a mistake.
     # (On the sources, so it comes after -Wextra on the command line.)
     if(NOT QILIN_REAL_MSVC)  # (clang-cl too)
@@ -588,7 +621,11 @@ set(kit_lifted_options -ffp-contract=off)
 if(QILIN_FP_EXACT)
     list(APPEND kit_lifted_options -DQILIN_FP_EXACT=1)
 endif()
-if(APPLE)
+# The iOS kit (iPadOS and iOS, a device or the Simulator) is the macOS download's too, but built for iOS:
+# tools/player-kit/ios.cmake.
+if(QILIN_IOS)
+    include(tools/player-kit/ios.cmake)
+elseif(APPLE)
     include(tools/player-kit/macos.cmake)
 endif()
 if(QILIN_PLAYER_KIT)
@@ -602,7 +639,10 @@ if(QILIN_PLAYER_KIT)
     set(kit_libraries ridgeracer7_machine ridgeracer7_window qilin_host qilin_rt qilin_game qilin_volk qilin_imgui SDL3-static freetype qilin_ffmpeg)
     set(kit_runtime "${CMAKE_BINARY_DIR}/kit/libridgeracer7_kit.a")
     set(kit_archive "${CMAKE_BINARY_DIR}/kit/libridgeracer7_libs.a")
-    if(APPLE)
+    if(QILIN_IOS)
+        string(JOIN " " lifted_text ${kit_lifted_options})
+        qilin_player_kit_ios()  # tools/player-kit/ios.cmake: one archive with MoltenVK, linked by the kit's Xcode project
+    elseif(APPLE)
         # Each half of the universal archives' lifted code also gets x86-64's SSSE3 (build-flags.txt's native.x86_64).
         string(JOIN " " lifted_text ${kit_lifted_options})
         qilin_player_kit_macos()  # tools/player-kit/macos.cmake

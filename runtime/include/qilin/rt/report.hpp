@@ -32,4 +32,9 @@ void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);
 // One line, then the end: exit code 70.
 [[noreturn]] void fatal(const char* format, ...) QILIN_PRINTF(1, 2);
 
+#if defined(QILIN_IOS)
+// iPadOS and iOS: nobody sees an app's stderr, so `show` is given fatal's message before the process ends (a message box).
+void set_fatal_hook(void (*show)(const char* message));
+#endif
+
 }  // namespace qilin::rt

@@ -118,6 +118,8 @@ fs::path data_folder() {
     if (fs::path p = env_path("RIDGERACER7_SAVE_DIR"); !p.empty()) return p;
 #if defined(_WIN32)
     const fs::path base = env_path("LOCALAPPDATA");
+#elif defined(QILIN_IOS)
+    const fs::path home = env_path("HOME"), base = home.empty() ? fs::path() : home / "Documents";
 #elif defined(__APPLE__)
     const fs::path home = env_path("HOME"), base = home.empty() ? fs::path() : home / "Library" / "Application Support";
 #else
@@ -136,7 +138,7 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
         const fs::path beside = disc.parent_path();
         out.push_back(beside / "RPCS3" / "dev_flash");
         out.push_back(beside / "rpcs3" / "dev_flash");  // (the same folder where names ignore case)
-        out.push_back(beside / "dev_flash");
+        out.push_back(beside / "dev_flash");  // (iPadOS: Documents/dev_flash, beside the game's folder there)
     }
     if (const fs::path config = env_path("RPCS3_CONFIG_DIR"); !config.empty()) out.push_back(config / "dev_flash");
 #if defined(__APPLE__)
@@ -168,6 +170,16 @@ fs::path find_flash(const GameFiles& files) {
 }
 
 std::string how_to_get_fonts() {
+#if defined(QILIN_IOS)
+    // The iPad has no RPCS3: the folder comes from the player's computer, where flash_candidates' first two places are
+    // the game's folder (copied with it by the Mac app's "Play on iPad") and the app's Documents beside it.
+    return "The game needs the PS3's own fonts, which are in the PS3's system software, and they weren't found on this iPad. On your "
+           "computer, install the system software in RPCS3 once (File > Install Firmware, with Sony's PS3UPDAT.PUP): RPCS3 puts it in a "
+           "folder named dev_flash (on a Mac, in your home folder's Library/Application Support/rpcs3; the game needs its data/font "
+           "folder). Copy that dev_flash folder into your game folder, beside PS3_GAME, and choose Play on iPad in the Mac app again; or "
+           "copy dev_flash with the Files app into this app's folder (On My iPad, Ridge Racer 7), either into the game's folder beside "
+           "PS3_GAME or beside the game's folder. Then press Check again.";
+#else
     std::string text =
         "The game needs the PS3's own fonts, which are in the PS3's system software, and they weren't found. Install the system software in "
         "RPCS3 once: download the PS3 system software update (PS3UPDAT.PUP) from PlayStation's website, then in RPCS3 choose File > "
@@ -182,6 +194,7 @@ std::string how_to_get_fonts() {
             "folder again once it is installed (or copy dev_flash into your game folder, beside PS3_GAME).";
 #endif
     return text;
+#endif
 }
 
 std::expected<Elf, std::string> load_game_elf(const GameFiles& files) {

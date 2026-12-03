@@ -12,14 +12,15 @@
 #                           Resources/kit/  qilin, lib/libridgeracer7_kit.a (the game's program),
 #                                           lib/libridgeracer7_libs.a, include/,
 #                                           build-flags.txt, game.txt, files.txt, VERSION
+#                           Resources/ios-kit/  the iOS kit, for "Play on iPad"
+#                                           (package-ios-kit.sh, README-ios.txt)
 # No compiler is bundled: Apple's SDK may not be redistributed, so the
 # launcher uses Apple's clang from the Command Line Tools (/usr/bin/clang++)
 # and offers Apple's installer where it's missing. Nothing in it is made from
 # the game: the player's Mac lifts the code and translates the shaders of
 # their own EBOOT.elf.
 # The app is signed ad hoc only (Apple silicon runs nothing unsigned): the
-# player allows it once in System Settings, Privacy & Security. (No iOS kit:
-# the launcher's "Play on iPad" isn't offered.)
+# player allows it once in System Settings, Privacy & Security.
 #
 # Environment:
 #   MOLTENVK          MoltenVK's macOS release (MoltenVK-macos.tar), unpacked
@@ -28,6 +29,9 @@
 #                     fetched by .github/workflows/player-kit-macos.yml:
 #                     SPIRV-Cross-LICENSE, SPIRV-Tools-LICENSE,
 #                     SPIRV-Headers-LICENSE, cereal-LICENSE
+#   IOS_KIT           the iOS kit, built already (package-ios-kit.sh ... device);
+#                     if unset, it's built here, with MOLTENVK_IOS_LIB
+#   MOLTENVK_IOS_SHA256  MoltenVK-ios.tar's SHA-256 (the iOS kit's MoltenVK)
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
@@ -54,6 +58,14 @@ cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTUR
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
+# The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
+ios_kit=${IOS_KIT:-}
+if [ -z "$ios_kit" ]; then
+    ios_kit="$stage/ios-kit"
+    "$here/package-ios-kit.sh" "$version" "$ios_kit" device
+fi
+[ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
+cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
 cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
 python3 "$here/launcher/make_icns.py" "$contents/Resources/AppIcon.icns"
@@ -126,6 +138,14 @@ rest of the app. Its licence is LICENSE.txt (Apache-2.0). The library also
 contains SPIRV-Cross and SPIRV-Tools (Apache-2.0), tables from SPIRV-Headers
 and cereal (BSD-3-Clause), at the revisions MoltenVK names in its
 ExternalRevisions folder: their licences are the other files here.
+
+Contents/Resources/ios-kit/lib/lib${game}_ios_kit.a (the iOS kit, for "Play
+on iPad") contains MoltenVK ${MOLTENVK_VERSION} too, built for iPadOS and iOS:
+the static library (MoltenVK.xcframework, ios-arm64) from its release's
+MoltenVK-ios.tar (SHA-256 ${MOLTENVK_IOS_SHA256:?set MOLTENVK_IOS_SHA256}),
+unchanged, with the same contents and licences. The iOS kit's other parts
+(SDL3, Dear ImGui, Vulkan-Headers, volk, FreeType, FFmpeg's libavcodec and
+libavutil) are the ones whose licences are beside this folder.
 EOF
 
 # Every file the release holds (itself too), relative to the app: the

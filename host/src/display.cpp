@@ -21,6 +21,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 #include "qilin/host/layout.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -131,6 +132,7 @@ struct Display::Impl {
     Image target;     // headless: what's presented
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
+    bool fullscreen_changed = false;  // (take_fullscreen_changed)
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
@@ -668,6 +670,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
             e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+        if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
@@ -1102,6 +1105,7 @@ void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
     SDL_SetWindowFullscreen(window, on);
 }
 const std::string& Display::mode_note() const { return impl_->mode_note; }
+bool Display::take_fullscreen_changed() { return std::exchange(impl_->fullscreen_changed, false); }
 
 double Display::refresh_hz() const {
     if (!impl_->window) return 0;

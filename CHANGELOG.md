@@ -27,6 +27,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Skipping a film could stop the game: `cellDmuxGetAu` with no access unit ready now answers "empty" as the library does, and a film's picture is never written past the end of the game's block (it is cut short and logged).
 - A failure in the window, Vulkan or sound layer (a lost graphics device, memory run out) is written to `ridgeracer7.log` as every other stop is, not only to a console that closes with the game, names the Vulkan result (`VK_ERROR_DEVICE_LOST`, not a number) and says what a player can do about the commonest (Mario Kart Double Dash's host layer).
 - macOS: the loader's `VK_KHR_portability_enumeration` is asked for only where it is offered, so the game also starts with MoltenVK's own library and no Vulkan loader, which is what the macOS download's app carries (Mario Kart Double Dash's and Punch-Out's fix).
+- The window survives what used to end or stall the game (Mario Kart Double Dash's host layer): a lost Vulkan surface (the display driver restarted, the window moved to a display another adapter drives) is made again; waiting for a swapchain image is bounded at 250 ms, so a compositor that stops releasing images drops a picture instead of stopping the game; a swapchain that stays suboptimal is rebuilt three times, not at every present; a change of display or of its mode, and a restore, rebuild it; and minimised, a present waits as a 59.94 Hz display would, where the menu and repeated pictures spun a core.
 
 ### Changed
 

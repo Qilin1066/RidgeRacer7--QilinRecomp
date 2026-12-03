@@ -48,6 +48,11 @@
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
+#if defined(QILIN_IOS)
+#include <exception>
+#include "qilin/host/ios.hpp"
+#include "qilin/rt/memory.hpp"
+#endif
 
 // Flip numbers from the environment variable `variable`, separated by commas (RR7_SAVE_FRAME, RR7_SAVE_SHOWN).
 std::set<uint64_t> flips_asked(const char* variable) {
@@ -158,7 +163,33 @@ std::vector<Press> presses_asked() {
     return out;
 }
 
+#if defined(QILIN_IOS)
+// iPadOS: the app in the background (the display saw it at its last poll). The game is paused as the settings menu pauses
+// it (pause.hpp: its frames, vertical blanks and sound held; its clock isn't), nothing is drawn, and it goes on once the app
+// is in front again. A pause the menu asked for is left to the menu. The system allows no GPU work in the background, and
+// the RSX's thread is held only at its next flip: the GPU's queue is kept here meanwhile, so what the renderer would
+// still submit of the frame it is in waits until the app is in front.
+void park_in_background(qilin::host::Display& display, std::mutex& queue) {
+    const bool ours = !rr7::pause_requested();
+    if (ours) rr7::request_pause(true);
+    {
+        const std::lock_guard held(queue);
+        while (display.in_background()) {
+            if (!display.poll()) {
+                qilin::rt::log("the window was closed");
+                rr7::exit_process(0);
+            }
+            SDL_Delay(50);  // the system suspends the app meanwhile: this runs only on the way out and back
+        }
+    }
+    if (ours) rr7::request_pause(false);
+}
+
+// iPadOS and iOS: started by main at the end of this file, which finds the game's folder in the app's Documents.
+static int run_game(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     using qilin::rt::fatal;
     rr7::report_uncaught();  // (an exception nothing catches: said, in the log too)
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
@@ -189,6 +220,7 @@ int main(int argc, char** argv) {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
         info.flash = qilin::find_flash(*files);
     }
+#if !defined(QILIN_IOS)  // (an iPad runs one copy of an app, in a folder of its own)
     // One copy of the game to a data folder (paths.hpp; Billy Hatcher's), taken before the log is turned over. (Test runs
     // side by side give each its own folder: RIDGERACER7_SAVE_DIR.)
     if (!qilin::host::lock_user_folder(3000)) {
@@ -198,6 +230,7 @@ int main(int argc, char** argv) {
         if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
         return 3;
     }
+#endif
     info.hdd = qilin::host::user_folder() / "dev_hdd0";
     {
         std::error_code error;
@@ -387,6 +420,12 @@ int main(int argc, char** argv) {
     }).detach();
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
+#if defined(QILIN_IOS)
+        if (display.in_background()) {
+            park_in_background(display, queue);
+            continue;
+        }
+#endif
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
@@ -507,3 +546,124 @@ int main(int argc, char** argv) {
     qilin::rt::log("the window was closed");
     rr7::exit_process(0);
 }
+
+#if defined(QILIN_IOS)
+// iPadOS and iOS: SDL's own main starts UIKit and calls this file's main (renamed SDL_main by SDL_main.h) on the main
+// thread. docs/platforms.md, the iPad.
+#include <SDL3/SDL_main.h>
+
+namespace {
+
+namespace ios = qilin::host::ios;
+namespace fs = std::filesystem;
+
+// The PS3's memory is 4 GiB of address space reserved in one piece (runtime/include/qilin/rt/memory.hpp), of which the
+// game fills about half a gigabyte. Whether an iPad gives an app that much without the Extended Virtual Addressing
+// entitlement isn't known (docs/platforms.md, the iPad); the kit asks for it (tools/player-kit/ios/QilinGame.entitlements),
+// and a free Apple ID can't sign an app with it. Tried first, and given back: without it nothing else can work.
+// `backed`: also that memory can be had inside it where the game's is (its program and heap low down, the RSX's
+// memory at 0xC0000000), written and read back.
+bool address_space_granted(bool backed) {
+    qilin::rt::AddressSpace probe;
+    if (!probe.base()) return false;
+    if (!backed) return true;
+    for (const uint32_t at : {0x00010000u, 0xC0000000u}) {
+        constexpr uint32_t kBytes = 16u << 20;
+        if (!probe.commit(at, kBytes)) return false;
+        uint8_t* p = probe.base() + at;
+        p[0] = 0x52, p[kBytes - 1] = 0x37;
+        if (p[0] != 0x52 || p[kBytes - 1] != 0x37) return false;
+    }
+    return true;
+}
+constexpr const char* kNoAddressSpace =
+    "This iPad didn't give the game the 4 GB of address space the PS3's memory needs (it is reserved in one piece, as on a "
+    "computer, though only what the game uses is ever filled). iPadOS allows an app more address space with Apple's "
+    "Extended Virtual Addressing capability, which the game asks for, and only a paid Apple Developer Program membership "
+    "can sign an app with it: a free Apple ID can't. If the game was signed without it, choose a paid team in the Mac "
+    "app and Play on iPad again. If it was signed with it, this iPad can't run the game.";
+
+// The game's folder: there's no command line, so it's the one folder in the app's Documents that holds the game (the disc's
+// folder, holding PS3_GAME, as title.hpp's find_game takes it), where the Mac app's "Play on iPad" copies it and the Files
+// app shows it (On My iPad, Ridge Racer 7). The data folder (qilin) and a dev_flash there aren't candidates. None, or more
+// than one: a message saying what to do, with "Check again". Empty in the self test.
+fs::path game_in_documents() {
+    const fs::path folder = ios::documents();
+    for (;;) {
+        std::vector<fs::path> found;
+        std::error_code ec;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string name = qilin::utf8_path(it->path().filename());
+            // (Not "._" files and the like: the Mac's resource forks, made by some copies.)
+            if (name.empty() || name[0] == '.' || name == "qilin" || name == "dev_flash" || !it->is_directory(ec)) continue;
+            if (qilin::find_game(it->path())) found.push_back(it->path());
+        }
+        std::sort(found.begin(), found.end());
+        if (found.size() == 1) return found[0];
+        std::string text;
+        if (found.empty()) {
+            text = "No game here yet. Ridge Racer 7 is built from your own copy: put your game folder (the one holding PS3_GAME, with "
+                   "the EBOOT.elf RPCS3 decrypts beside EBOOT.BIN in PS3_GAME/USRDIR) in this app's folder. The Mac app's \"Play on "
+                   "iPad\" copies it there; or use the Files app (On My iPad, Ridge Racer 7). Then press Check again.";
+        } else {
+            text = "There's more than one game folder in this app's folder:";
+            for (const fs::path& f : found) text += " " + qilin::utf8_path(f.filename()) + ",";
+            text.back() = '.';
+            text += " Leave only one there (the Files app: On My iPad, Ridge Racer 7), then press Check again.";
+        }
+        if (ios::self_test()) {
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: no game: %s\n", text.c_str());
+            return {};
+        }
+        if (!ios::ask(found.empty() ? "No game" : "More than one game", text.c_str(), "Check again", "Quit")) rr7::exit_process(0);
+    }
+}
+
+// The console's fonts (title.hpp's find_flash: on the iPad, Documents/<the game's folder>/dev_flash or Documents/dev_flash),
+// asked for until they are there: the game can't start without them.
+void wait_for_fonts(const fs::path& game) {
+    for (;;) {
+        const auto files = qilin::find_game(game);
+        if (!files) qilin::rt::fatal("%s", files.error().c_str());
+        if (!qilin::find_flash(*files).empty()) return;
+        if (!ios::ask("The PS3's fonts", qilin::how_to_get_fonts().c_str(), "Check again", "Quit")) rr7::exit_process(0);
+    }
+}
+
+std::string g_program, g_game;
+char* g_args[3];
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    ios::start();
+    qilin::rt::set_fatal_hook(ios::show_fatal);
+    const bool space = address_space_granted(ios::self_test());
+    if (ios::self_test()) {
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: the guest's 4 GiB of address space: %s\n", space ? "reserved, memory backed in it" : "refused");
+    } else if (!space) {
+        ios::tell("Not enough address space", kNoAddressSpace);
+        rr7::exit_process(1);
+    }
+    const fs::path game = game_in_documents();
+    // The window's thread on a stack as large as a desktop's (iOS gives the main thread 1 MB; the game's own threads are
+    // GuestThreads of 8 MB already). The self test's window and drawing run there too, as the game's would.
+    constexpr size_t kStack = 8u << 20;
+    if (ios::self_test()) return ios::run_on_big_stack([](void*) { return ios::self_test_display(); }, nullptr, kStack);
+    wait_for_fonts(game);
+    g_program = argc > 0 && argv[0] ? argv[0] : "ridgeracer7";
+    g_game = qilin::utf8_path(game);
+    g_args[0] = g_program.data(), g_args[1] = g_game.data(), g_args[2] = nullptr;
+    return ios::run_on_big_stack(
+        [](void*) {
+            try {
+                return run_game(2, g_args);
+            } catch (const std::exception& e) {  // nothing may be thrown past the stack's switch
+                qilin::rt::fatal("%s", e.what());
+            } catch (...) {
+                qilin::rt::fatal("an exception nobody caught");
+            }
+        },
+        nullptr, kStack);
+}
+#endif

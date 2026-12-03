@@ -45,7 +45,7 @@ The requirements and scope are the same as the other Qilin recomps' (GBTGhoulies
 - **macOS on Intel and Apple Silicon Macs**, through MoltenVK (Vulkan on top of Metal): any 64-bit Mac with a Metal GPU running macOS 10.15 (Catalina) or later. The runtime (what players run) is built for macOS 10.15 and doesn't use `std::format`, which Apple's libc++ only has from macOS 13.3; the developer tools (`qilin`, the tests) need 13.3;
 - **ARM boards** with Vulkan 1.3 drivers, e.g. Raspberry Pi 4 and newer (Mesa v3dv, Mesa 24.3 or later).
 
-**Out of scope:** anything without Vulkan 1.3, 32-bit hosts, and phones and tablets (iOS, iPadOS, Android).
+**Out of scope:** anything without Vulkan 1.3, 32-bit hosts, and phones and tablets (Android; iPadOS and iOS only through a Mac, as `docs/platforms.md` describes: the macOS download builds the game for an iPad from the player's copy, an experiment nobody has yet run on a real iPad).
 
 **Low-end reference:** a Raspberry Pi 4–class board, as for the other recomps: what efficiency is measured against, not a floor. The PS3 is a far stronger console than the ones the family started with (a 3.2 GHz processor with two threads and six SPUs, a GPU with programmable shaders, a 1080p picture at 60 frames a second), so whether a Pi 4 can hold the game's own frame rate at a reduced internal resolution is **open** and will be measured, not promised. The Vulkan feature set stays 1.3 core plus what v3dv supports, so the one render path runs wherever the speed allows.
 

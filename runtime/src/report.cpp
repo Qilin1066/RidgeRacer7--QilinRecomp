@@ -14,6 +14,9 @@ namespace {
 
 std::FILE* g_log = nullptr;
 std::mutex g_mutex;
+#if defined(QILIN_IOS)
+void (*g_fatal_hook)(const char*) = nullptr;
+#endif
 
 void write_lines(const char* prefix, const char* format, std::va_list arguments) {
     for (std::FILE* out : {stderr, g_log}) {
@@ -34,6 +37,10 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
 }
 
 }  // namespace
+
+#if defined(QILIN_IOS)
+void set_fatal_hook(void (*show)(const char* message)) { g_fatal_hook = show; }
+#endif
 
 void set_log_file(std::FILE* file) {
     const std::lock_guard lock(g_mutex);
@@ -63,8 +70,18 @@ void crash_line(const char* format, ...) {
 void fatal(const char* format, ...) {
     std::va_list arguments;
     va_start(arguments, format);
+#if defined(QILIN_IOS)
+    char text[1024];
+    std::va_list copy;
+    va_copy(copy, arguments);
+    std::vsnprintf(text, sizeof text, format, copy);
+    va_end(copy);
+#endif
     write_line("stopped: ", format, arguments);
     va_end(arguments);
+#if defined(QILIN_IOS)
+    if (g_fatal_hook) g_fatal_hook(text);
+#endif
     // At once: other threads may be running, and the objects they use must not be torn down under them.
     std::_Exit(70);
 }

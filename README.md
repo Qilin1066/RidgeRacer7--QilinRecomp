@@ -26,6 +26,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, 21:9 and 32:9 widescreen, 120 fps by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy; not yet tried by a player |
+| iPad | 🔨 built by the Mac download ("Play on iPad", a paid Apple developer membership needed); started only in CI's iPad Simulator, never on a real iPad (`docs/platforms.md`) |
 
 ## Playing
 
@@ -46,6 +47,8 @@ The [Releases](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/releases) p
 What a build needs: about 2 GB free on the drive, and memory for each compiler the launcher runs at once (it runs as many as fit, at 900 MB each: the largest of the about 117 files peaks at about 550 MB with Clang). On a desktop PC the first build takes a few minutes; later ones recompile only what changed. The downloads are made by `.github/workflows/player-kit*.yml` (`tools/player-kit/`, the launcher shared with the other QilinRecomp projects in `tools/player-kit/launcher/`); nothing in them is made from the game.
 
 The game hasn't yet been played on Linux or macOS, nor built by a player's launcher on any system. ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the game's frame rate yet.
+
+On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game that is an experiment: nobody has run it on a real iPad, it may be too slow or not start, and it needs a **paid Apple Developer Program membership** (for the PS3's 4 GB of address space the app asks iPadOS with a capability a free Apple ID can't sign). `docs/platforms.md` has what is built, what CI checks in the iPad Simulator and what isn't known.
 
 ### From the source on Windows
 

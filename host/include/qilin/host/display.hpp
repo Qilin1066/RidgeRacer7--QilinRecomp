@@ -41,6 +41,10 @@ public:
 
     // Handle the window's events. False once the player has closed it.
     bool poll();
+    // iPadOS and iOS: the app isn't in front (the system's "will enter the background" until "did enter the
+    // foreground", as of the last poll). Nothing is presented meanwhile (the system allows no GPU work there): the
+    // caller should stop its own drawing too. Always false elsewhere.
+    bool in_background() const;
     // The pads' buttons and the mouse's left button held now (PadButton bits),
     // as of the last poll. Every controller connected is read, as one (the
     // sticks and triggers are whichever is pushed furthest). Nothing is held

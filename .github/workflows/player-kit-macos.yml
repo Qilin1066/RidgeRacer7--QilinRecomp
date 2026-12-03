@@ -8,7 +8,9 @@ name: macOS download
 # that tag's GitHub Release. No game data is used or included, and no PS3
 # keys: players lift the code of the EBOOT.elf they decrypt from their own
 # disc, and compile it with Apple's clang (the Command Line Tools), which the
-# launcher offers to install. (No iOS kit: "Play on iPad" isn't offered.)
+# launcher offers to install. The app carries the iOS kit for "Play on iPad"
+# (tools/player-kit/package-ios-kit.sh; checked by check-ios-kit.sh: an app
+# linked from it for a device, and for the Simulator, run there).
 on:
   push:
     branches: ['**']
@@ -22,6 +24,11 @@ env:
   # MoltenVK (Apache-2.0, KhronosGroup): its macOS release, pinned and checked.
   MOLTENVK_VERSION: v1.4.2
   MOLTENVK_SHA256: f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
+  # The same release for iPadOS and iOS: MoltenVK-ios.tar's static library
+  # (ios-arm64) goes into the iOS kit; MoltenVK-all.tar's Simulator one
+  # (ios-arm64_x86_64-simulator) only into CI's Simulator check.
+  MOLTENVK_IOS_SHA256: b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1
+  MOLTENVK_ALL_SHA256: 562a15a29bc358446a56a4091c5f7e08f604184187c1d34f712148b61ef17276
   # The licences of what its library contains, at the revisions MoltenVK
   # v1.4.2 names (its ExternalRevisions folder).
   SPIRV_CROSS_REV: 6c09849fe88c48eaed08413aa022aaa136a3a057
@@ -42,8 +49,49 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  # The iOS kit (iPadOS and iOS): built for a device, which the download
+  # carries, and for the Simulator; an app linked from each by the kit's
+  # Xcode project (unsigned), and the Simulator's run there in its self test.
+  ios-kit:
+    timeout-minutes: 90
+    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - name: Get MoltenVK for iOS and the Simulator (pinned, checked)
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
+          base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
+          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
+          tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
+          tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
+          rm MoltenVK-ios.tar MoltenVK-all.tar
+          echo "MOLTENVK_IOS_LIB=$PWD/moltenvk-ios/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a" >> "$GITHUB_ENV"
+          echo "MOLTENVK_SIMULATOR_LIB=$PWD/moltenvk-all/MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a" >> "$GITHUB_ENV"
+      - name: Build the iOS kit (device and Simulator)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit" device
+          tools/player-kit/package-ios-kit.sh "$version" "$PWD/ios-kit-simulator" simulator
+      - name: Check (an app for a device and for the Simulator, run there)
+        run: tools/player-kit/check-ios-kit.sh "$PWD/ios-kit" "$PWD/ios-kit-simulator"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-ios-kit
+          path: ios-kit
+          retention-days: 14
+
   package:
     timeout-minutes: 90
+    needs: ios-kit
     runs-on: macos-15   # Apple silicon, Xcode 16
     steps:
       - uses: actions/checkout@v5
@@ -67,8 +115,13 @@ jobs:
           get cereal "$raw/USCiLab/cereal/$CEREAL_REV/LICENSE" "$CEREAL_LICENSE_SHA256"
           echo "MOLTENVK=$PWD/moltenvk" >> "$GITHUB_ENV"
           echo "MOLTENVK_NOTICES=$PWD/notices" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-ios-kit
+          path: ${{ runner.temp }}/ios-kit
       - name: Package
         run: |
+          export IOS_KIT="$RUNNER_TEMP/ios-kit"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"

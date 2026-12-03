@@ -189,6 +189,15 @@ int main(int argc, char** argv) {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
         info.flash = qilin::find_flash(*files);
     }
+    // One copy of the game to a data folder (paths.hpp; Billy Hatcher's), taken before the log is turned over. (Test runs
+    // side by side give each its own folder: RIDGERACER7_SAVE_DIR.)
+    if (!qilin::host::lock_user_folder(3000)) {
+        const std::string text = "Ridge Racer 7 is already running with the data folder " + qilin::utf8_path(qilin::host::user_folder()) +
+                                 ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "ridgeracer7: %s\n", text.c_str());
+        if (!std::getenv("RR7_QUIET")) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Ridge Racer 7", text.c_str(), nullptr);
+        return 3;
+    }
     info.hdd = qilin::host::user_folder() / "dev_hdd0";
     {
         std::error_code error;

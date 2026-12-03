@@ -23,6 +23,7 @@
 #include "pause.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/path.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -156,6 +157,12 @@ Menu::~Menu() {
     if (open_ || opening_) request_pause(false);
 }
 
+void Menu::notify(const std::string& text, uint64_t ms) {
+    if (!ok_) return;
+    banner_ = text;
+    banner_until_ = SDL_GetTicks() + ms;
+}
+
 bool Menu::take_controls_changed() {
     const bool was = controls_changed_;
     controls_changed_ = false;
@@ -164,7 +171,7 @@ bool Menu::take_controls_changed() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", settings_file(folder_).string().c_str());
+    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
 }
 
 bool Menu::handle(const void* event) {
@@ -419,7 +426,7 @@ void Menu::finish_capture() {
     tar.add(name + "/info.txt", info.data(), info.size());
     const bool ok = tar.close();
     frames_.clear();
-    banner_ = ok ? "Captured for a report: " + file.string() : "The capture couldn't be written to " + file.string();
+    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     qilin::rt::log("%s", banner_.c_str());
 }
@@ -741,8 +748,8 @@ void Menu::game_page() {
                        RIDGERACER7_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
                        "AMD FidelityFX FSR 1 (MIT).");
-    ImGui::TextWrapped("Settings file: %s", settings_file(folder_).string().c_str());
-    ImGui::TextWrapped("Saves: %s", (folder_ / "dev_hdd0").string().c_str());
+    ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    ImGui::TextWrapped("Saves: %s", qilin::utf8_path(folder_ / "dev_hdd0").c_str());
 }
 
 }  // namespace rr7

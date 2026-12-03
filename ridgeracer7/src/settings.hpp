@@ -116,19 +116,27 @@ ConsoleSettings console_of(const Settings& s);
 // Read settings from text. On a problem: false, with `error` saying what
 // and where ("line 12: ...").
 bool parse_settings(const std::string& text, Settings& out, std::string& error);
+// The same, reading on past problems: each bad line said in `errors` and left
+// out (its setting stays the default), every good one kept.
+Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors);
 // Sets a preset's enhancements, and its name: original (the game's own picture), low-end (the same: a Raspberry Pi
 // 4-class board), desktop (twice the game's resolution, 16x anisotropic filtering). False for an unknown name.
 bool apply_preset(Settings& s, const std::string& name);
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
-// ridgeracer7.ini in `folder`: read it, or write the defaults there if it's
-// missing. A file that doesn't read stops the program.
 // How many times wider than the game's 16:9 the aspect_ratio setting makes the picture (1 for 16:9).
 float widescreen_factor(const Settings& s);
-Settings load_settings(const std::filesystem::path& folder);
-// Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
+// ridgeracer7.ini in `folder`: read it, or write the defaults there if it's
+// missing (a folder that can't be written: the defaults, said in the log).
+// Lines that don't read are left at their defaults: the file as it was is
+// copied to ridgeracer7.ini.bad, the rest written back, and what was wrong
+// added to `problems` (for the screen) and the log. A file that is there but
+// can't be read at all stops the program, so that it isn't overwritten.
+Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
+// Write it back (through a temporary file, flushed to the disk before it
+// takes the old one's place, so a failure leaves the old one); false if it
+// can't be written.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 

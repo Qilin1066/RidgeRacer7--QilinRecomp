@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "render_formats.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -590,7 +591,7 @@ void PipelineCache::write_files() {
     out.insert(out.end(), data.begin(), data.end());
     const bool cache_written = write_file(folder_ / kCacheFile, out);
     if (!keys_written || !cache_written)
-        qilin::rt::log("the renderer couldn't write its pipelines to %s (the next start makes them when they are drawn)", folder_.string().c_str());
+        qilin::rt::log("the renderer couldn't write its pipelines to %s (the next start makes them when they are drawn)", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace rr7

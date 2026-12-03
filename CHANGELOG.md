@@ -21,6 +21,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `RR7_TRACE=<first>-<last>` and `tools/frame_trace.py`: a record of every thread's time, flip by flip (calls into the system, core tokens, the RSX's waits, SPURS tasks, SPU groups), to find why a race frame is late. `RR7_FRAME_TIMES` adds the slowest second's flips and a draw's steps.
 - `RR7_PROFILE` also samples the host's own threads (the RSX's, the vertical blank's, the vertex workers'), by their call stacks on Windows x64, and `RR7_PROFILE=<first>-<last>` limits it to those flips. CMake's `RR7_HOST_SYMBOLS` (MSVC) builds with the symbols that name every function in its report.
 - `RR7_PROFILE` gives each host thread's share of a core, and with `RR7_PROFILE_LINES` the lines its innermost function was called from. `RR7_RSX_SPLIT=1` runs the RSX in two threads, a development aid off by default.
+- A watchdog's lines in the log, as the other recomps have: when the game has shown no new frame for 10 s while not paused, when the main loop (input, the menu, presenting) has been stopped for 5 s, and when each goes again.
 
 ### Fixed
 

@@ -351,7 +351,33 @@ int main(int argc, char** argv) {
     const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(seconds ? std::strtoull(seconds, nullptr, 10) : 0);
     // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
     std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
+    // A thread that only watches, as the other recomps have: it says in the log when the game shows no new frame for
+    // 10 s while not paused (stuck, or a long load), when this loop (input, the menu, presenting) stops for 5 s, and
+    // when each goes again. It changes nothing: the log is for working out what happened.
+    static std::atomic<uint64_t> main_passes{0};
+    static std::atomic<bool> in_dialog{false};  // (a dialog of the system's holds this loop and the game: not stuck)
+    std::thread([] {
+        uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
+        unsigned game_still = 0, main_still = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            const bool held = rr7::pause_requested() || in_dialog.load();
+            if (const uint64_t f = flips.load(); f != seen_flips || held) {
+                if (game_still >= 10) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", game_still);
+                seen_flips = f, game_still = 0;
+            } else if (++game_still == 10) {
+                qilin::rt::log("watchdog: the game has shown no new frame for 10 s (stuck, or a long load), at flip %llu", static_cast<unsigned long long>(f));
+            }
+            if (const uint64_t p = main_passes.load(); p != seen_passes || in_dialog.load()) {
+                if (main_still >= 5) qilin::rt::log("watchdog: the main loop runs again, after %u s stopped", main_still);
+                seen_passes = p, main_still = 0;
+            } else if (++main_still == 5) {
+                qilin::rt::log("watchdog: the main loop (input, the menu, presenting) has been stopped for 5 s");
+            }
+        }
+    }).detach();
     while (display.poll()) {
+        main_passes.fetch_add(1, std::memory_order_relaxed);
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
@@ -416,7 +442,10 @@ int main(int argc, char** argv) {
                 box.numbuttons = buttons == 1 ? 2 : 1;
                 box.buttons = buttons == 1 ? yes_no : ok;
                 int chosen = -1;
-                if (!SDL_ShowMessageBox(&box, &chosen)) qilin::rt::fatal("the host can't show the system's dialog: %s", SDL_GetError());
+                in_dialog = true;
+                const bool shown_box = SDL_ShowMessageBox(&box, &chosen);
+                in_dialog = false;
+                if (!shown_box) qilin::rt::fatal("the host can't show the system's dialog: %s", SDL_GetError());
                 rr7::answer_dialog(chosen < 0 ? 3 : chosen);
             }
         }

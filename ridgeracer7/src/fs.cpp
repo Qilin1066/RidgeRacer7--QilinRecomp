@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -230,7 +231,7 @@ void cellFsOpen(Cpu& c) {
         mode = "r+b";
     }
     std::FILE* file = open_host(where.host, mode);
-    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), where.host.string().c_str());
+    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), qilin::utf8_path(where.host).c_str());
     Handle& h = g_handles[fd];
     h = Handle{};
     h.file = file;
@@ -300,7 +301,7 @@ void cellFsWrite(Cpu& c) {
     renderer_guest_access(buffer, bytes);
     const size_t put = std::fwrite(guest_memory() + buffer, 1, static_cast<size_t>(bytes), h->file);
     std::fflush(h->file);
-    if (put != bytes) fatal("the host wrote %zu of %llu bytes to %s", put, static_cast<unsigned long long>(bytes), h->path.string().c_str());
+    if (put != bytes) fatal("the host wrote %zu of %llu bytes to %s", put, static_cast<unsigned long long>(bytes), qilin::utf8_path(h->path).c_str());
     if (out) store64(out, put);
     c.r[3] = kOk;
 }
@@ -390,7 +391,7 @@ void cellFsReaddir(Cpu& c) {
     const stdfs::directory_entry& e = h->entries[h->next++];
     const auto name8 = e.path().filename().u8string();
     const std::string name(name8.begin(), name8.end());
-    if (name.size() > 255) fatal("a file's name in %s is longer than a console's can be", h->path.string().c_str());
+    if (name.size() > 255) fatal("a file's name in %s is longer than a console's can be", qilin::utf8_path(h->path).c_str());
     std::error_code error;
     std::memset(guest_memory() + entry, 0, 258);
     guest_memory()[entry] = e.is_directory(error) ? 1 : 2;
@@ -433,7 +434,7 @@ void cellFsUnlink(Cpu& c) {
         c.r[3] = kEisdir;
         return;
     }
-    if (!stdfs::remove(where.host, error)) fatal("cellFsUnlink(%s): the host won't remove %s", path.c_str(), where.host.string().c_str());
+    if (!stdfs::remove(where.host, error)) fatal("cellFsUnlink(%s): the host won't remove %s", path.c_str(), qilin::utf8_path(where.host).c_str());
     c.r[3] = kOk;
 }
 

@@ -534,6 +534,12 @@ add_test(NAME ridgeracer7_rsx_bench_pipelines_ahead COMMAND ridgeracer7_rsx_benc
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_clean PROPERTIES FIXTURES_SETUP rsx_bench_pipelines_clean)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_record PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_clean FIXTURES_SETUP rsx_bench_pipelines_recorded)
 set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_REQUIRED rsx_bench_pipelines_recorded)
+# The pipelines built in (pipeline_seed.inc): whole, and of the key version the renderer reads (else they go unused).
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ridgeracer7_pipeline_seed COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/make_pipeline_seed.py
+             --check ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src/pipeline_seed.inc)
+endif()
 # The settings file and the controller from its bindings, and the pause's holding and letting go: no game, no window.
 add_executable(ridgeracer7_settings_test ridgeracer7/tests/settings_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp)
 target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)

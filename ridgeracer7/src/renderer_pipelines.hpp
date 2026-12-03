@@ -10,7 +10,8 @@
 // Pipelines are made ahead where they can be: each one made is recorded by its key (words that mean the same in every
 // run), and at the next start a worker thread makes them all again before the game draws, through a VkPipelineCache kept
 // on disk beside the keys (both in the data folder, the cache checked against the device and driver that wrote it). A
-// pipeline the worker hasn't reached yet when a draw needs it is waited for, not made twice.
+// pipeline the worker hasn't reached yet when a draw needs it is waited for, not made twice. Keys built into the program
+// (pipeline_seed.inc, from tools/make_pipeline_seed.py) are made ahead first, so a first run has them too.
 //
 // Runtime code: no std::format.
 #pragma once

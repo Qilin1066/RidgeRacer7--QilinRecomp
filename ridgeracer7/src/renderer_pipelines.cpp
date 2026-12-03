@@ -9,9 +9,11 @@
 #include <iterator>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 #include "render_formats.hpp"
+#include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as the runs made while making this build left it (tools/make_pipeline_seed.py)
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -200,6 +202,23 @@ bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& b
     std::error_code e;
     std::filesystem::rename(partial, path, e);
     return !e;
+}
+// The keys in a pipelines.keys file's bytes (or the seed's), added to `out` unless `seen` has them. False if they are of
+// another version, or damaged.
+bool read_keys(const uint8_t* bytes, size_t size, std::vector<PipelineKey>& out, std::unordered_set<PipelineKey, WordsHash>& seen) {
+    if (size < sizeof(KeysHeader)) return false;
+    KeysHeader h;
+    std::memcpy(&h, bytes, sizeof h);
+    const size_t body = size - sizeof h;
+    if (std::memcmp(h.magic, kKeysMagic, sizeof h.magic) != 0 || h.version != kPipelineKeyVersion || body != size_t{h.count} * sizeof(PipelineKey) ||
+        h.hash != fnv64(bytes + sizeof h, body))
+        return false;
+    for (uint32_t i = 0; i < h.count; ++i) {
+        PipelineKey k;
+        std::memcpy(k.data(), bytes + sizeof h + size_t{i} * sizeof k, sizeof k);
+        if (seen.insert(k).second) out.push_back(k);
+    }
+    return true;
 }
 template <class T>
 void append(std::vector<uint8_t>& out, const T& v) {
@@ -533,21 +552,17 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     pci.initialDataSize = data.size(), pci.pInitialData = data.empty() ? nullptr : data.data();
     host::check(vkCreatePipelineCache(gpu.device, &pci, nullptr, &vk_cache_), "vkCreatePipelineCache");
     if (folder_.empty()) return;
-    // The pipelines an earlier run made, made again on the worker before the game draws.
+    // The pipelines seen while making this build (the seed: Mario Kart Double Dash's and Billy Hatcher's design), then those
+    // an earlier run made, each once, made again on the worker before the game draws.
+    std::unordered_set<PipelineKey, WordsHash> seen;
+    if (!read_keys(kPipelineSeed, sizeof kPipelineSeed, ahead_, seen))
+        qilin::rt::log("the pipelines built in (pipeline_seed.inc) are of another version: not made ahead (tools/make_pipeline_seed.py makes them again)");
+    const size_t seeded = ahead_.size();
     const std::vector<uint8_t> keys = read_file(folder_ / kKeysFile);
-    if (keys.size() >= sizeof(KeysHeader)) {
-        KeysHeader h;
-        std::memcpy(&h, keys.data(), sizeof h);
-        const size_t bytes = keys.size() - sizeof h;
-        if (std::memcmp(h.magic, kKeysMagic, sizeof h.magic) == 0 && h.version == kPipelineKeyVersion && bytes == size_t{h.count} * sizeof(PipelineKey) &&
-            h.hash == fnv64(keys.data() + sizeof h, bytes)) {
-            ahead_.resize(h.count);
-            std::memcpy(ahead_.data(), keys.data() + sizeof h, bytes);
-        } else {
-            qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
-        }
-    }
-    qilin::rt::log("the renderer makes %zu pipelines ahead (recorded by an earlier run), with %zu bytes of the driver's cache", ahead_.size(), data.size());
+    if (keys.size() >= sizeof(KeysHeader) && !read_keys(keys.data(), keys.size(), ahead_, seen))
+        qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
+    qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run), with %zu bytes of the driver's cache",
+                   ahead_.size(), seeded, ahead_.size() - seeded, data.size());
     thread_ = std::thread([this] { worker(); });
     thread_.detach();  // (for the process's life: it ends without unwinding)
 }

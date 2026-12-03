@@ -344,6 +344,11 @@ int main(int argc, char** argv) {
             rr7::exit_process(0);
         }
         if (menu.take_controls_changed()) controls = control_table(display, settings, data_folder);
+        // Full screen as last left (F11, Alt+Enter), kept for the next start.
+        if (display.take_fullscreen_changed() && display.fullscreen() != settings.fullscreen) {
+            settings.fullscreen = display.fullscreen();
+            if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
+        }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
         rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
         display.set_stick_deadzone(settings.stick_deadzone);

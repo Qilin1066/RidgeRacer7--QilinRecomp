@@ -216,6 +216,7 @@ struct Display::Impl {
     }
 
     void show(const Src& main, const Src* second);
+    void fullscreen_on(bool on, SDL_DisplayID display);
     void upload(Buffer& stage, Image& im, uint32_t width, uint32_t height, const uint8_t* rgba) {
         const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
         if (stage.size < bytes) {
@@ -383,7 +384,8 @@ struct Display::Impl {
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        VkSurfaceFormatKHR chosen = formats.at(0);
+        if (formats.empty()) die("the window's surface offers no pixel format (the graphics driver's fault: update it)");
+        VkSurfaceFormatKHR chosen = formats.front();
         for (const auto& f : formats)
             if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
                 f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
@@ -447,7 +449,7 @@ struct Display::Impl {
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
         if (picture.scaling == Scaling::integer && lines) {
             const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
-            const uint32_t k = std::min(size.width / bw, size.height / bh);
+            const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;  // (a picture too narrow to have a column)
             if (k >= 1) return {{int32_t((size.width - bw * k) / 2), int32_t((size.height - bh * k) / 2)}, {bw * k, bh * k}};
         }
         float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit
@@ -619,7 +621,9 @@ Display::~Display() {
     d.gpu.destroy();
     if (d.window) {
         SDL_DestroyWindow(d.window);
-        SDL_Quit();
+        // Only what this display started: SDL_Quit would also end the sound
+        // output's audio subsystem, which it owns and quits itself.
+        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
     }
 }
 
@@ -1009,8 +1013,7 @@ bool Display::fullscreen() const { return impl_->window && (SDL_GetWindowFlags(i
 // The fullscreen mode for even frames: the desktop's (borderless) when its
 // refresh is a whole multiple of 60 Hz (or of 59.94) within 0.5%, or with
 // variable refresh; else the highest mode at the same size that is, if any.
-static const SDL_DisplayMode* even_mode(SDL_Window* w, const Picture& p, std::string& why) {
-    const SDL_DisplayID id = SDL_GetDisplayForWindow(w);
+static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std::string& why) {
     const SDL_DisplayMode* desk = SDL_GetDesktopDisplayMode(id);
     if (!desk || p.variable_refresh || !p.match_refresh || !p.vsync) return nullptr;
     const auto even = [](const SDL_DisplayMode& m) {
@@ -1045,11 +1048,15 @@ static const SDL_DisplayMode* even_mode(SDL_Window* w, const Picture& p, std::st
 
 void Display::set_fullscreen(bool on) {
     if (!impl_->window) return;
+    impl_->fullscreen_on(on, SDL_GetDisplayForWindow(impl_->window));
+}
+// A mode is its display's: SDL takes the window to the display of the mode it's given.
+void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
     std::string why;
-    const SDL_DisplayMode* mode = on ? even_mode(impl_->window, impl_->picture, why) : nullptr;
-    impl_->mode_note = why;
-    SDL_SetWindowFullscreenMode(impl_->window, mode);  // nullptr: borderless, at the desktop's mode
-    SDL_SetWindowFullscreen(impl_->window, on);
+    const SDL_DisplayMode* mode = on ? even_mode(display, picture, why) : nullptr;
+    mode_note = why;
+    SDL_SetWindowFullscreenMode(window, mode);  // nullptr: borderless, at the desktop's mode
+    SDL_SetWindowFullscreen(window, on);
 }
 const std::string& Display::mode_note() const { return impl_->mode_note; }
 
@@ -1080,7 +1087,8 @@ void Display::move_to(const std::string& monitor) {
     if (full) SDL_SetWindowFullscreen(w, false);
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
     SDL_SetWindowPosition(w, at, at);
-    if (full) SDL_SetWindowFullscreen(w, true);
+    // (Not the mode chosen before: that is the old display's, and would take the window back there.)
+    if (full) impl_->fullscreen_on(true, id);
 }
 
 void* Display::sdl_window() const { return impl_->window; }

@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string>
 #include <system_error>
 #include <vector>
 
@@ -432,14 +434,39 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     info.pDepthStencilState = &depth;
     info.layout = layout_;
     VkPipeline p = VK_NULL_HANDLE;
-    host::check(vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p), "vkCreateGraphicsPipelines");
-    return p;
+    const VkResult made = vkCreateGraphicsPipelines(gpu_->device, vk_cache_, 1, &info, nullptr, &p);
+    if (made == VK_SUCCESS) return p;
+    // Memory run out or the device lost is the end, as anywhere (host::check says which). Anything else is the driver
+    // refusing this one pipeline (its compiler turning down a program the translator wrote: Wind Waker HD's recomp met
+    // one on NVIDIA's): said, the two programs saved for a report, and the game goes on without the draws that need it.
+    if (made == VK_ERROR_OUT_OF_HOST_MEMORY || made == VK_ERROR_OUT_OF_DEVICE_MEMORY || made == VK_ERROR_DEVICE_LOST)
+        host::check(made, "vkCreateGraphicsPipelines");
+    std::string saved;
+    if (!folder_.empty()) {
+        const auto write = [&](const qilin::rt::TranslatedShader& program, unsigned form, uint32_t lo, uint32_t hi) {
+            const uint32_t* words = form ? program.variant_spirv[form] : program.spirv;
+            const size_t count = form ? program.variant_words[form] : program.spirv_words;
+            char name[64];
+            std::snprintf(name, sizeof name, "failed_%s_%08x%08x_%u.spv", program.vertex ? "vertex" : "fragment", hi, lo, form);
+            const auto* bytes = reinterpret_cast<const uint8_t*>(words);
+            if (words && write_file(folder_ / name, std::vector<uint8_t>(bytes, bytes + count * 4))) saved += std::string(saved.empty() ? "" : ", ") + name;
+        };
+        write(*vs, vertex_form, k[0], k[1]);
+        write(*fs, fragment_form, k[2], k[3]);
+    }
+    qilin::rt::log("the graphics driver refused a pipeline (%s, %d): the vertex program %08x%08x (form %u) with the fragment program %08x%08x (form %u). "
+                   "What is drawn with it is left out, and the game goes on%s%s%s",
+                   host::result_name(made), static_cast<int>(made), k[1], k[0], vertex_form, k[3], k[2], fragment_form,
+                   saved.empty() ? "" : "; the two programs are saved for a report as ", saved.c_str(),
+                   saved.empty() ? "" : (" in " + qilin::utf8_path(folder_)).c_str());
+    return VK_NULL_HANDLE;
 }
 
 VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
     // (A draw like the one before, as most are: its pipeline without a look in the table.)
     if (last_pipeline_ && key == last_key_) return last_pipeline_;
     std::unique_lock lock(mutex_);
+    if (!refused_.empty() && refused_.contains(key)) return VK_NULL_HANDLE;  // (the driver won't make it: said when it refused)
     for (bool waited = false;;) {
         const auto it = pipelines_.find(key);
         if (it == pipelines_.end()) break;
@@ -457,6 +484,12 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
     const VkPipeline p = make(key, false);
     made_drawing_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - making).count());
     lock.lock();
+    if (!p) {  // (refused by the driver: remembered, so that it is asked, and says so, once)
+        pipelines_.erase(key);
+        refused_.insert(key);
+        made_.notify_all();
+        return VK_NULL_HANDLE;
+    }
     pipelines_[key] = p;
     made_.notify_all();
     ++made_drawing_, ++made_since_save_;
@@ -528,7 +561,7 @@ void PipelineCache::worker() {
         const VkPipeline p = make(key, true);
         const std::lock_guard lock(mutex_);
         if (p) pipelines_[key] = p, ++made_ahead_;
-        else pipelines_.erase(key);  // (this device can't: a draw that needs it will say why)
+        else pipelines_.erase(key);  // (this device can't, or its driver won't: a draw that needs it will say why)
         made_.notify_all();
     }
     std::unique_lock lock(mutex_);

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -15,18 +16,11 @@
 
 namespace qilin::host {
 
-namespace {
-[[noreturn]] void die(const char* what) {
-    std::fprintf(stderr, "fatal: %s: %s\n", what, SDL_GetError());
-    std::fflush(nullptr);
-    std::_Exit(70);
-}
-}  // namespace
-
 // What the card's thread sees of its requests (on_pull), for put() and take_paced_stats().
 struct AudioOut::Pulls {
     std::atomic<bool> expecting{false};  // sound is being put: the queue running dry is an underrun
     std::atomic<uint32_t> pulls{0}, underruns{0}, last_frames{0};
+    std::atomic<uint32_t> alive{0};  // every request, never taken back to 0: a card that stops asking has stopped
     std::atomic<uint64_t> short_frames{0};
 };
 
@@ -39,6 +33,7 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     const int queued = SDL_GetAudioStreamQueued(stream);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
     p.pulls.fetch_add(1, std::memory_order_relaxed);
+    p.alive.fetch_add(1, std::memory_order_relaxed);
     p.last_frames.store(static_cast<uint32_t>(total / kFrameBytes), std::memory_order_relaxed);
     if (!p.expecting.load(std::memory_order_relaxed) || queued < 0) return;
     const int short_bytes = total - queued;
@@ -62,48 +57,128 @@ std::vector<std::string> AudioOut::playback_devices() {
     return names;
 }
 
-AudioOut::AudioOut(unsigned rate, const std::string& device) : pulls_(std::make_unique<Pulls>()) {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) die("SDL audio can't start");
-    const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate)};
-    // (The device asked for by its name, if it's there now; else the system's default, which follows its changes.)
+AudioOut::AudioOut(unsigned rate, const std::string& device) : wanted_(device), pulls_(std::make_unique<Pulls>()) {
+    rate_ = rate;
+    open();
+}
+
+// A stream on the device asked for by its name, if it's there now (and wasn't lost: fallback_); else on the system's
+// default, which follows the system's changes. False, and said once, if there is none: tried again in three seconds.
+bool AudioOut::open() {
+    using namespace std::chrono;
+    retry_at_ = steady_clock::now() + seconds(3);
+    if (!audio_up_) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return unavailable("SDL's sound can't start");
+        audio_up_ = true;
+    }
+    const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate_)};
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    if (!device.empty()) {
+    device_.clear();
+    if (!wanted_.empty() && !fallback_) {
         int n = 0;
         if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
             for (int i = 0; i < n; ++i)
-                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && device == name) id = ids[i], device_ = device;
+                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted_ == name) id = ids[i], device_ = wanted_;
             SDL_free(ids);
         }
     }
     stream_ = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
-    if (!stream_) die("no sound output device");
-    rate_ = rate;
+    if (!stream_ && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // (connected, but it won't open: the default, as Billy Hatcher's)
+        device_.clear();
+        stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    }
+    if (!stream_) return unavailable("there is no sound output device");
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
     SDL_AudioSpec card{};
     int device_frames = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
-        device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate) / double(card.freq)));
-    if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get())) die("the sound output can't be watched");
-    if (!SDL_ResumeAudioStreamDevice(stream_)) die("the sound output device won't start");
+        device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate_) / double(card.freq)));
+    pulls_->last_frames.store(0, std::memory_order_relaxed);
+    if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) || !SDL_SetAudioStreamGain(stream_, gain_) ||
+        !SDL_ResumeAudioStreamDevice(stream_)) {
+        unavailable("the sound output device won't start");
+        SDL_DestroyAudioStream(stream_);
+        stream_ = nullptr;
+        return false;
+    }
+    fresh_ = true;
+    silent_ = 0;
+    checked_ = steady_clock::now();
+    alive_seen_ = pulls_->alive.load(std::memory_order_relaxed);
+    smoothed_ms_ = kTargetMs, ratio_ = 1.0;
+    ratio_ppm_.store(1000000, std::memory_order_relaxed);
+    if (warned_) notes_.push_back("sound: playing again, on " + (device_.empty() ? std::string("the system's default device") : "\"" + device_ + "\""));
+    warned_ = false;
+    return true;
+}
+
+bool AudioOut::unavailable(const char* why) {
+    if (!warned_)
+        notes_.push_back(std::string("sound: ") + why + " (" + SDL_GetError() + "): the game goes on without sound, and it is tried again every few seconds");
+    warned_ = true;
+    return false;
+}
+
+// The stream is no use any more (a call of SDL's failed on it, or its card stopped asking): closed, and another is
+// opened at the next put or push, on the system's default if this one's device was chosen by name.
+void AudioOut::lost(const char* why) {
+    notes_.push_back("sound: " + (device_.empty() ? std::string("the output") : "\"" + device_ + "\"") + " " + why + " (" + SDL_GetError() +
+                     "): opening the system's default device");
+    if (stream_) SDL_DestroyAudioStream(stream_);
+    stream_ = nullptr;
+    if (!device_.empty()) fallback_ = true;
+    device_.clear();
+    warned_ = true;  // (so that playing again is said too)
+    retry_at_ = {};
+}
+
+// Whether there is a stream to play on, looking after it first: a card that has stopped asking for sound for a second
+// while sound was being put (unplugged, a Bluetooth headset gone, its driver restarted) is left (SDL moves a stream on
+// the default device by itself, but one on a device chosen by name just goes quiet); and with none, one is opened when
+// it is time to try again. Nothing here stops the game.
+bool AudioOut::ready() {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (stream_ && now - checked_ >= milliseconds(500)) {
+        const auto since = now - checked_;
+        checked_ = now;
+        const uint32_t alive = pulls_->alive.load(std::memory_order_relaxed);
+        const bool moved = alive != alive_seen_;
+        alive_seen_ = alive;
+        // (A long time since the last look: this thread didn't run either, the game paused or the PC asleep: not the card's fault.)
+        if (moved || since > seconds(2)) silent_ = 0;
+        else if (++silent_ >= 2) lost("stopped taking sound (unplugged?)");
+    }
+    if (!stream_ && now >= retry_at_) open();
+    return stream_ != nullptr;
+}
+
+std::vector<std::string> AudioOut::take_notes() { return std::exchange(notes_, {}); }
+
+void AudioOut::stop_device_for_test() {
+    if (stream_) SDL_PauseAudioStreamDevice(stream_);
 }
 
 void AudioOut::set_volume(unsigned percent, bool muted) {
-    SDL_SetAudioStreamGain(stream_, muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f);
+    gain_ = muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f;
+    if (stream_ && !SDL_SetAudioStreamGain(stream_, gain_)) lost("can't be set a volume");
 }
 
 AudioOut::~AudioOut() {
-    SDL_DestroyAudioStream(stream_);
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (stream_) SDL_DestroyAudioStream(stream_);
+    if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (rate != rate_) {
+        rate_ = rate;  // (a stream opened later is opened at it)
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate)};
-        if (!SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) die("the sound rate can't change");
-        rate_ = rate;
+        if (stream_ && !SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) lost("can't change its rate");
     }
+    if (!ready()) return;
+    fresh_ = false;
     const int queued = SDL_GetAudioStreamQueued(stream_);
-    if (queued < 0) die("the sound queue can't be read");
+    if (queued < 0) return lost("can't say what it has queued");
     double ms = double(queued) / 4.0 * 1000.0 / double(rate);
     if (ms > kDropMs) {
         SDL_ClearAudioStream(stream_);
@@ -117,8 +192,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         const double sound_ms = double(frames) * 1000.0 / double(rate);
         if (sound_ms < kTargetMs) {
             silence_.assign(static_cast<size_t>((kTargetMs - sound_ms) * double(rate) / 1000.0) * 2, 0);
-            if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2)))
-                die("sound can't be queued");
+            if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) return lost("can't be given sound");
             ms = kTargetMs - sound_ms, smoothed_ms_ = kTargetMs;
         }
     }
@@ -126,7 +200,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     smoothed_ms_ += (ms - smoothed_ms_) * 0.02;
     const double ratio = audio_rate_ratio(smoothed_ms_, kTargetMs);
     if (std::fabs(ratio - ratio_) >= 0.0001) {  // SDL rebuilds its resampler: not for every push
-        if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) die("the sound speed can't change");
+        if (!SDL_SetAudioStreamFrequencyRatio(stream_, static_cast<float>(ratio))) return lost("can't change its speed");
         ratio_ = ratio;
         ratio_ppm_.store(static_cast<uint32_t>(std::lround(ratio * 1e6)), std::memory_order_relaxed);
     }
@@ -135,7 +209,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     pushes_.fetch_add(1, std::memory_order_relaxed);
     uint32_t m = max_us_.load(std::memory_order_relaxed);
     while (us > m && !max_us_.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
-    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) die("sound can't be queued");
+    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) lost("can't be given sound");
 }
 
 AudioOut::Stats AudioOut::take_stats() {
@@ -152,20 +226,29 @@ AudioOut::Stats AudioOut::take_stats() {
 
 void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
     pulls_->expecting.store(true, std::memory_order_relaxed);
+    if (prime_frames) primed_ = prime_frames;
+    if (!ready()) return;
+    // (A stream just opened, at the start or in a lost one's place, is primed as the producer last asked.)
+    if (std::exchange(fresh_, false)) prime_frames = std::max(prime_frames, primed_);
     const size_t queued = prime_frames ? queued_frames() : 0;
+    if (!stream_) return;
     if (queued + frames < prime_frames) {
         silence_.assign((prime_frames - queued - frames) * 2, 0);
-        if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) die("sound can't be queued");
+        if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) return lost("can't be given sound");
     }
     if (!frames) return;
-    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) die("sound can't be queued");
+    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return lost("can't be given sound");
     last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
     started_ = true;
 }
 
-size_t AudioOut::queued_frames() const {
+size_t AudioOut::queued_frames() {
+    if (!stream_) return 0;
     const int queued = SDL_GetAudioStreamQueued(stream_);
-    if (queued < 0) die("the sound queue can't be read");
+    if (queued < 0) {
+        lost("can't say what it has queued");
+        return 0;
+    }
     return static_cast<size_t>(queued) / 4;
 }
 
@@ -184,8 +267,8 @@ void AudioOut::fade_out() {
         silence_[2 * i] = static_cast<int16_t>(std::lround(last_[0] * k));
         silence_[2 * i + 1] = static_cast<int16_t>(std::lround(last_[1] * k));
     }
-    if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) die("sound can't be queued");
     last_ = {};
+    if (stream_ && !SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) lost("can't be given sound");
 }
 
 AudioOut::PacedStats AudioOut::take_paced_stats() {

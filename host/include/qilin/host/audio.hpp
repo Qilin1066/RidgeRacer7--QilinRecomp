@@ -11,6 +11,12 @@
 // A producer that paces itself by the card (audio_pacer.hpp) uses put()
 // instead: nothing is steered or dropped, and the card's requests are
 // watched for finding the queue short (underruns).
+//
+// Nothing here stops the game: with no playback device at the start, or one
+// that fails or is unplugged later, the sound put is let go, the output says
+// so (take_notes) and opens a device again when it can. One object is used by
+// one thread at a time (the mixer's); set_volume, put, push and the rest are
+// not to be called together.
 #pragma once
 
 #include <algorithm>
@@ -33,14 +39,20 @@ public:
     static constexpr double kDropMs = 200.0;   // more than this queued (a stall): drop it
 
     AudioOut() : AudioOut(32000) {}
-    // On the playback device by that name (SDL's), or the system's default where it's empty or not there now; fails
-    // loudly if there's no playback device at all.
+    // On the playback device by that name (SDL's), or the system's default where it's empty or not there now. With
+    // no playback device at all it is silent (playing() is false) and tries again every three seconds.
     explicit AudioOut(unsigned rate, const std::string& device = {});
+    // Whether there is a device playing what is put. While there is none, queued_frames() is 0 and means nothing.
+    bool playing() const { return stream_ != nullptr; }
+    // What happened to the output since the last call, for the log: no device, one lost, one found again.
+    std::vector<std::string> take_notes();
+    // For the test: the device stops asking for sound, as an unplugged one does.
+    void stop_device_for_test();
     // The playback devices' names now, for a menu to offer.
     static std::vector<std::string> playback_devices();
     // The device in use, by its name ("" when it's the system's default).
     const std::string& device() const { return device_; }
-    // Loudness, 0 to 100% of the sound as made, or silent (`muted`); any thread.
+    // Loudness, 0 to 100% of the sound as made, or silent (`muted`).
     void set_volume(unsigned percent, bool muted = false);
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
@@ -61,7 +73,7 @@ public:
     // Queue `frames` left/right pairs at the rate opened with; silence first, if fewer than `prime_frames` would be
     // queued with them, to make that many (the producer asks for it at its start, after a pause, after a stall).
     void put(const int16_t* left_right, size_t frames, size_t prime_frames = 0);
-    size_t queued_frames() const;
+    size_t queued_frames();
     // How much the card takes at a time, in this stream's frames: its last request, or its buffer's size until then.
     size_t pull_frames() const;
     // Before a pause: a ramp from the last sample put down to silence (so the stop doesn't click); the card running
@@ -77,8 +89,24 @@ public:
     struct Pulls;  // what the card's thread sees (audio.cpp)
 
 private:
+    bool open();
+    bool unavailable(const char* why);
+    void lost(const char* why);
+    bool ready();
+
+    std::string wanted_;  // the device asked for by name ("": the default)
     std::string device_;  // the device asked for by name and found ("": the default)
-    SDL_AudioStream* stream_ = nullptr;
+    SDL_AudioStream* stream_ = nullptr;  // null while there is no device to play on
+    bool audio_up_ = false;   // SDL's audio subsystem is started (and is this object's to stop)
+    bool fallback_ = false;   // the device asked for by name was lost: the default from then on
+    bool warned_ = false;     // having no device was said (once, until one plays again)
+    bool fresh_ = true;       // the stream was just opened: its queue is still to be primed
+    unsigned silent_ = 0;     // looks in a row that found the card not asking
+    uint32_t alive_seen_ = 0;
+    float gain_ = 1.0f;
+    size_t primed_ = 0;       // what put() was last asked to prime the queue to
+    std::chrono::steady_clock::time_point retry_at_{}, checked_{};
+    std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;
     size_t device_frames_ = 0;
     std::array<int16_t, 2> last_{};  // the last frame put

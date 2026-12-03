@@ -2906,8 +2906,14 @@ void renderer_draw(const Draw& d) {
     lap(DrawStep::rendering);
     // What the draw binds and sets, where it differs from what the command buffer has.
     const VkPrimitiveTopology topology = vulkan_topology(assembly->topology);
-    if (const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats)); pipeline != bound.pipeline)
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
+    const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats));
+    if (!pipeline) {
+        // The graphics driver refused to make this draw's pipeline (said in the log, once for each: renderer_pipelines.cpp).
+        // The draw is left out and the game goes on: nothing is bound or drawn, and its surfaces aren't marked as written.
+        g_stats.draw_ns += since(draw_start);
+        return;
+    }
+    if (pipeline != bound.pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
     lap(DrawStep::pipeline);
     DynamicState dynamic = dynamic_state(d, topology, *raster, gpu.depth_bounds);
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;

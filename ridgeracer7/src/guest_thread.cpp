@@ -32,6 +32,12 @@ unsigned __stdcall entry(void* arg) {
 void* entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+#if defined(_WIN32)
+    // Room left for the fault handler once this stack is used up (lifted calls nest as deeply as the game's): without
+    // it the report of the overflow would overflow again and the program end without a word. Each thread's own.
+    ULONG guarantee = 0x10000;
+    SetThreadStackGuarantee(&guarantee);
+#endif
     (*fn)();
     return {};
 }

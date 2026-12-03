@@ -25,6 +25,10 @@ void set_log_file(std::FILE* file);
 // One line (the newline is added).
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
 
+// One line from a crash handler: as log, but it waits only briefly for a line another thread is writing (the thread
+// that holds the lock may be the one that crashed, and the program is ending either way).
+void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);
+
 // One line, then the end: exit code 70.
 [[noreturn]] void fatal(const char* format, ...) QILIN_PRINTF(1, 2);
 

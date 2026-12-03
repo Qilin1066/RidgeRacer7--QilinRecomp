@@ -110,6 +110,9 @@ std::span<const qilin::rt::LiftedSpuProgram> spu_programs();
 
 // From now on a bad memory access is reported, with the guest's address and call stack, before the process stops (fault.cpp).
 void report_faults(std::span<const qilin::rt::LiftedFunction> functions);
+// From now on an exception nothing catches (std::terminate) is reported as a fault is (fault.cpp), to the console and
+// the log, instead of ending the program without a word. For the start of main: before the game's code is known.
+void report_uncaught();
 // RR7_PROFILE (a development aid, kernel.cpp): every millisecond, where each guest thread is (inside which system call,
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();

@@ -24,6 +24,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "qilin/host/vulkan.hpp"
@@ -108,6 +109,7 @@ public:
     PipelineKey key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,
                     VkPrimitiveTopology topology, const Rasterisation& rasterising, const std::array<uint8_t, 16>& vertex_formats) const;
     // Its pipeline: made now if neither an earlier draw nor the worker has made it (or waited for, if the worker is making it).
+    // (Null where the driver refused to make it: said in the log once, and the draw is to be left out.)
     VkPipeline pipeline(const PipelineKey& key);
     // A texture unit's sampler, made once for each set of fields.
     VkSampler sampler(uint32_t unit, const SamplerFields& s, uint32_t levels);
@@ -155,6 +157,7 @@ private:
     std::mutex mutex_;
     std::condition_variable made_;
     std::unordered_map<PipelineKey, VkPipeline, WordsHash> pipelines_;
+    std::unordered_set<PipelineKey, WordsHash> refused_;  // those the driver wouldn't make for a draw (under mutex_)
     PipelineKey last_key_{};                     // the last draw's key (the RSX's thread alone),
     VkPipeline last_pipeline_ = VK_NULL_HANDLE;  // and its pipeline
 

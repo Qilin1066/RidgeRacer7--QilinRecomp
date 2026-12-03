@@ -349,6 +349,12 @@ if(QILIN_HOST)
     target_link_libraries(qilin_audio_out_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_audio_out_test COMMAND qilin_audio_out_test)
     set_tests_properties(qilin_audio_out_test PROPERTIES TIMEOUT 60)
+
+    # The data folder from RIDGERACER7_SAVE_DIR named in Japanese and with accents: created where it says, a file
+    # written and read back there (Mario Kart Double Dash's test).
+    add_executable(qilin_paths_test host/tests/paths_test.cpp)
+    target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_warnings)
+    add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
 endif()
 add_executable(qilin_layout_test host/tests/layout_test.cpp)
 target_include_directories(qilin_layout_test PRIVATE host/include)
@@ -358,6 +364,16 @@ add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
+# The sticks' dead zone and the buttons' thresholds (analog.hpp), and a capture's files, the PNG and tar writers
+# (capture.cpp): no window, no GPU. Mario Kart Double Dash's tests of the same files.
+add_executable(qilin_analog_test host/tests/analog_test.cpp)
+target_include_directories(qilin_analog_test PRIVATE host/include)
+target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
+add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
+add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
+target_include_directories(qilin_capture_test PRIVATE host/include)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths)
+add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # The PowerShell scripts players start parse (no game files): on every machine that has PowerShell.
 find_program(QILIN_POWERSHELL NAMES pwsh powershell)
 if(QILIN_POWERSHELL)

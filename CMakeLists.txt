@@ -329,14 +329,15 @@ if(QILIN_HOST)
     set_source_files_properties(host/src/fsr_constants.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 
     # The Vulkan layer's own test: a device, an offscreen frame, read back. Skips
-    # (exit 77) where there's no Vulkan 1.3 device, as on CI runners.
+    # (exit 77) where there's no Vulkan 1.3 device; CI's Linux jobs have Mesa's and
+    # set QILIN_REQUIRE_GRAPHICS, which makes a skip a failure.
     add_executable(qilin_vktest host/tests/vktest.cpp)
     target_link_libraries(qilin_vktest PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
-    # skips where there's no display, as on CI runners.
+    # skips where there's no display (CI's Linux jobs run it under Xvfb, required).
     add_executable(qilin_padtest host/tests/padtest.cpp)
     target_link_libraries(qilin_padtest PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_padtest COMMAND qilin_padtest)
@@ -357,6 +358,12 @@ add_executable(qilin_frame_times_test host/tests/frame_times_test.cpp)
 target_include_directories(qilin_frame_times_test PRIVATE host/include)
 target_link_libraries(qilin_frame_times_test PRIVATE qilin_warnings)
 add_test(NAME qilin_frame_times_test COMMAND qilin_frame_times_test)
+# The PowerShell scripts players start parse (no game files): on every machine that has PowerShell.
+find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(QILIN_POWERSHELL)
+    add_test(NAME ridgeracer7_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+             -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
 
 # FreeType (the FreeType Licence), for the system's font library, which is built on it on the console
 # too: fetched, pinned, built statically, with none of its optional parts.

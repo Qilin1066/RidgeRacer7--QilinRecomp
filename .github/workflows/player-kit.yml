@@ -23,8 +23,14 @@ env:
   TITLE: Ridge Racer 7
   DISC: "Ridge Racer 7, the USA disc (BLUS30001, version 01.02): its folder holding PS3_GAME, with the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN (Utilities, Decrypt PS3 Binaries) and the PS3's system software installed in RPCS3 for its fonts"
 
+# A newer push to the same branch takes the place of the run before it; a tag's run (a release) always finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   package:
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -36,8 +42,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
-          curl -sSfL -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          curl -sSfL -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          curl -sSfL --retry 3 --retry-all-errors -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL --retry 3 --retry-all-errors -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
           echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
           echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
           mkdir cross windows

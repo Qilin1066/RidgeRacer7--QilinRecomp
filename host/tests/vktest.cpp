@@ -1,6 +1,7 @@
 // The host Vulkan layer, headless: a frame presented into a 64x36 target at a
 // 2:1 aspect must land letterboxed, with black bars above and below.
-// Exit 77 (skipped) where there's no Vulkan 1.3 device.
+// Exit 77 (skipped) where there's no Vulkan 1.3 device; with
+// QILIN_REQUIRE_GRAPHICS set (CI under Xvfb and Mesa) that is a failure.
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -36,7 +37,7 @@ bool vulkan_13_device() {
 int main() {
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
-        return 77;
+        return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;  // CI under Xvfb and Mesa: a skip is a failure
     }
     qilin::host::Display::Options o;
     o.headless = true;

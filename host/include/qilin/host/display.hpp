@@ -158,6 +158,9 @@ public:
     const Picture& picture() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
+    // Whether the window went into or out of full screen since the last call
+    // (F11, Alt+Enter, the window system's own way): for the settings to keep.
+    bool take_fullscreen_changed();
     // The displays connected, by name, and moving the window to one (empty: the main one).
     std::vector<std::string> monitors() const;
     void move_to(const std::string& monitor);

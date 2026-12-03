@@ -33,6 +33,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A controller, the keyboard and the mouse used in another program no longer play the game: nothing is held while another window has the keyboard's focus, and a click on another window is not the game's (Punch-Out's and Mario Kart Double Dash's host layer).
 - Rumble is asked of the controllers a quarter of a second at a time and renewed while it is on, so a game that stops no longer leaves a controller buzzing for up to a minute, and rumble held for longer than a minute no longer stops; it is off while another window has the focus (the other recomps' host layer).
 - Full screen switched with F11 or Alt+Enter is remembered for the next start. Before, it was kept only if the settings menu was closed or F3 pressed afterwards (Mario Kart Double Dash's fix).
+- Back and Start pressed on a controller while another program has the keyboard no longer open the settings menu and pause the game, and the menu takes no keys, clicks or controller input then (as in Toy Commander, Punch-Out and Mario Kart Double Dash).
 
 ### Changed
 

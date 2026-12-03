@@ -579,9 +579,9 @@ bool address_space_granted(bool backed) {
 constexpr const char* kNoAddressSpace =
     "This iPad didn't give the game the 4 GB of address space the PS3's memory needs (it is reserved in one piece, as on a "
     "computer, though only what the game uses is ever filled). iPadOS allows an app more address space with Apple's "
-    "Extended Virtual Addressing capability, which the game asks for, and only a paid Apple Developer Program membership "
-    "can sign an app with it: a free Apple ID can't. If the game was signed without it, choose a paid team in the Mac "
-    "app and Play on iPad again. If it was signed with it, this iPad can't run the game.";
+    "Extended Virtual Addressing capability, which the game asks for. Apple may let only a paid Apple Developer Program "
+    "membership sign an app with it, so with a free Apple ID the Mac app may have installed the game without it. If so, "
+    "choose a paid team in the Mac app and Play on iPad again. If it was signed with it, this iPad can't run the game.";
 
 // The game's folder: there's no command line, so it's the one folder in the app's Documents that holds the game (the disc's
 // folder, holding PS3_GAME, as title.hpp's find_game takes it), where the Mac app's "Play on iPad" copies it and the Files

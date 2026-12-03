@@ -32,9 +32,9 @@ CODE_SIGN_IDENTITY = Apple Development
 CODE_SIGN_IDENTITY[sdk=iphonesimulator*] = -
 // The entitlements: Extended Virtual Addressing (the PS3's 4 GB of address
 // space, reserved in one piece) and the increased memory limit
-// (QilinGame.entitlements). Only a paid Apple Developer Program team can sign
-// them; QILIN_ENTITLEMENTS= on the command line builds without them (a free
-// team then signs it, and the game says at start-up whether the iPad gave it
+// (QilinGame.entitlements). Apple likely lets only a paid Apple Developer Program
+// team sign them; QILIN_ENTITLEMENTS= on the command line builds without them (a
+// free team then signs it, as the launcher does when signing with them fails, and the game says at start-up whether the iPad gave it
 // the address space all the same).
 QILIN_ENTITLEMENTS = QilinGame.entitlements
 CODE_SIGN_ENTITLEMENTS = $(QILIN_ENTITLEMENTS)

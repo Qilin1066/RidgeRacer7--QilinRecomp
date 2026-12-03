@@ -4,9 +4,10 @@
      The PS3's memory is 4 GB of address space reserved in one piece
      (runtime/include/qilin/rt/memory.hpp): iPadOS gives an app that much only
      with Extended Virtual Addressing. The increased memory limit lets the
-     game use more of the iPad's memory where the iPad allows it. Neither is
-     offered to a free Apple ID (Personal Team): signing needs a paid Apple
-     Developer Program membership (docs/platforms.md, the iPad). -->
+     game use more of the iPad's memory where the iPad allows it. Apple likely
+     offers neither to a free Apple ID (Personal Team), so signing with them may
+     need a paid Apple Developer Program membership; the launcher then builds
+     without them (docs/platforms.md, the iPad). -->
 <plist version="1.0">
 <dict>
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>

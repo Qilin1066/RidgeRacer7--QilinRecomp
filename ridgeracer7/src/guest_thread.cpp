@@ -9,7 +9,6 @@
 #include <memory>
 #include <utility>
 
-#include "machine.hpp"
 #include "qilin/rt/report.hpp"
 
 #if defined(_WIN32)
@@ -33,8 +32,6 @@ unsigned __stdcall entry(void* arg) {
 void* entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
-    // (Microsoft's runtime keeps the terminate handler per thread: each guest thread's own, as the first thread's.)
-    report_uncaught();
 #if defined(_WIN32)
     // Room left for the fault handler once this stack is used up (lifted calls nest as deeply as the game's): without
     // it the report of the overflow would overflow again and the program end without a word. Each thread's own.
@@ -48,7 +45,12 @@ void* entry(void* arg) {
 }  // namespace
 
 GuestThread::GuestThread(std::function<void()> fn) {
-    auto arg = std::make_unique<std::function<void()>>(std::move(fn));
+    // Microsoft's runtime keeps the terminate handler per thread, so the new thread takes its maker's: an exception
+    // nothing catches is then reported from a guest thread as from the first one.
+    auto arg = std::make_unique<std::function<void()>>([handler = std::get_terminate(), fn = std::move(fn)] {
+        std::set_terminate(handler);
+        fn();
+    });
 #if defined(_WIN32)
     const uintptr_t h = _beginthreadex(nullptr, static_cast<unsigned>(kGuestStackBytes), entry, arg.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
     if (!h) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(errno));

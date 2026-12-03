@@ -554,13 +554,21 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     if (folder_.empty()) return;
     // The pipelines seen while making this build (the seed: Mario Kart Double Dash's and Billy Hatcher's design), then those
     // an earlier run made, each once, made again on the worker before the game draws.
+    std::vector<PipelineKey> recorded;
+    std::unordered_set<PipelineKey, WordsHash> on_disk;
+    const std::vector<uint8_t> keys = read_file(folder_ / kKeysFile);
+    if (keys.size() >= sizeof(KeysHeader) && !read_keys(keys.data(), keys.size(), recorded, on_disk))
+        qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
     std::unordered_set<PipelineKey, WordsHash> seen;
     if (!read_keys(kPipelineSeed, sizeof kPipelineSeed, ahead_, seen))
         qilin::rt::log("the pipelines built in (pipeline_seed.inc) are of another version: not made ahead (tools/make_pipeline_seed.py makes them again)");
     const size_t seeded = ahead_.size();
-    const std::vector<uint8_t> keys = read_file(folder_ / kKeysFile);
-    if (keys.size() >= sizeof(KeysHeader) && !read_keys(keys.data(), keys.size(), ahead_, seen))
-        qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
+    // The built-in ones the folder hasn't recorded are written to it once made, with the driver's cache, so that a first
+    // run that makes none for a draw still leaves the cache for the next start.
+    unrecorded_.resize(seeded);
+    for (size_t i = 0; i < seeded; ++i) unrecorded_[i] = !on_disk.contains(ahead_[i]);
+    for (const PipelineKey& k : recorded)
+        if (seen.insert(k).second) ahead_.push_back(k);
     qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run), with %zu bytes of the driver's cache",
                    ahead_.size(), seeded, ahead_.size() - seeded, data.size());
     thread_ = std::thread([this] { worker(); });
@@ -568,13 +576,15 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
 }
 
 void PipelineCache::worker() {
-    for (const PipelineKey& key : ahead_) {
+    for (size_t i = 0; i < ahead_.size(); ++i) {
+        const PipelineKey& key = ahead_[i];
         {
             const std::lock_guard lock(mutex_);
             if (!pipelines_.emplace(key, VK_NULL_HANDLE).second) continue;  // (made already, or being made, for a draw)
         }
         const VkPipeline p = make(key, true);
         const std::lock_guard lock(mutex_);
+        if (p && i < unrecorded_.size() && unrecorded_[i]) ++made_since_save_;  // (a built-in one the folder hasn't recorded)
         if (p) pipelines_[key] = p, ++made_ahead_;
         else pipelines_.erase(key);  // (this device can't, or its driver won't: a draw that needs it will say why)
         made_.notify_all();

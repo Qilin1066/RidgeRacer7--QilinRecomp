@@ -164,6 +164,7 @@ private:
 
     // The worker: the recorded keys to make, then saves when asked.
     std::vector<PipelineKey> ahead_;
+    std::vector<bool> unrecorded_;  // by ahead_'s index: a built-in key the data folder's file doesn't hold
     bool ahead_done_ = false, save_asked_ = false;
     std::condition_variable work_;
     std::thread thread_;

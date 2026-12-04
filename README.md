@@ -6,6 +6,31 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 >
 > This is an independent project, not affiliated with or endorsed by Bandai Namco or Sony. *Ridge Racer* is Bandai Namco's trademark and *PlayStation* is Sony's.
 
+## Features
+
+### Picture
+
+- **Widescreen** — 21:9 and 32:9 as well as the game's 16:9: the race is seen wider, not stretched, with the dashboard, menus and films kept in the middle at their own shape
+- **Higher resolution** — the game drawn up to 4 times its own 1920 by 1080 each way (3840 by 2160 at 2x)
+- **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, and 2x to 16x anisotropic filtering for sharp roads into the distance
+- **Texture packs** — replacement PNGs at any size, loaded without holding up a frame; the game's own textures can be saved out to make one
+- **A CRT look** — raster lines and phosphor stripes, each adjustable
+- **Presets** — original, low-end (a Raspberry Pi 4-class board) and desktop, each a starting point for the settings below it
+
+### Performance
+
+- **120 frames a second** — interpolated frames drawn between the game's 60, for a display that refreshes that fast
+- **Low latency** — vsync with at most one frame waiting, or vsync off; even frames on 144 Hz-class displays (120 Hz in full screen) and G-Sync, FreeSync and VRR support
+- **Frame-time overlay** — the frame rate, 1% and 0.1% lows and recent frame times on F3
+
+### Play
+
+- **Controllers and keyboard** — any gamepad as the DualShock 3, with pressure on the triggers for throttle and brake; every button rebindable in the game, and the sticks' dead zone adjustable
+- **Settings menu in the game** — F1, Esc or Back + Start opens it over the game, which pauses
+- **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
+- **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
+- **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
+
 ## Status
 
 Runs from start-up through its logos, title film and menus to its first race, with the 3D world drawn, music, films, a controller and saves. Some drawing is still wrong, and it has only been built and run on Windows.

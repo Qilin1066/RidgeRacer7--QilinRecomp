@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-04
+
 ### Added
 
 - Pipelines built into the game (`ridgeracer7/src/pipeline_seed.inc`), as Mario Kart Double Dash and Billy Hatcher have them: the 78 pipelines (the programs' keys and Vulkan state; no pictures, sound or game code, 5 KB in the program) seen in four scripted runs through the start-up, the title and its film, the menus, two Manufacturer's Trial races (Lakeshore Drive and Surfside Resort), the time running out and the results screen. The renderer's worker makes them ahead as the game starts, then those the data folder's `pipelines.keys` adds, so a first run makes none in play: from a new data folder to the Lakeshore Drive race, 78 made ahead and none when a draw needed them, where the same run without them made 60 then. The built-in ones a data folder hasn't recorded are written to it, with the driver's pipeline cache, once made, so the next start gives them to the driver from its cache (before, a run that made none for a draw left no cache). `tools/make_pipeline_seed.py` makes the seed from `pipelines.keys` files; `ctest` checks that it is whole and of the current key version.

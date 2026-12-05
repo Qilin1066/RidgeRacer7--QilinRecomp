@@ -7,6 +7,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7 {
 
 namespace {
@@ -92,6 +96,60 @@ uint32_t swizzled(uint32_t x, uint32_t y, uint32_t lw, uint32_t lh) {
         if (i < lh) offset |= ((y >> i) & 1) << bit++;
     }
     return offset;
+}
+
+void argb_pair_to_rgba(const uint8_t* src, uint8_t* dest) {
+    // Rotate each 32-bit little-endian texel by one byte.
+    uint64_t pair;
+    std::memcpy(&pair, src, sizeof pair);
+    pair = ((pair >> 8) & 0x00ffffff00ffffffull) | ((pair & 0x000000ff000000ffull) << 24);
+    std::memcpy(dest, &pair, sizeof pair);
+}
+
+void decode_linear_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = level + size_t{y} * pitch;
+        uint32_t x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; x + 3 < w; x += 4) {
+            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t{x} * 4));
+            const auto converted = _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), converted);
+            rgba += 16;
+        }
+#endif
+        for (; x + 1 < w; x += 2) {
+            argb_pair_to_rgba(row + size_t{x} * 4, rgba);
+            rgba += 8;
+        }
+        if (x < w) {
+            uint32_t v;
+            std::memcpy(&v, row + size_t{x} * 4, sizeof v);
+            v = std::rotr(v, 8);
+            std::memcpy(rgba, &v, sizeof v);
+            rgba += 4;
+        }
+    }
+}
+
+void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h) {
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w));
+    const auto lh = static_cast<uint32_t>(std::countr_zero(h));
+    // The two texels in each horizontal pair are adjacent in the swizzle.
+    // Walk pairs by incrementing only the higher interleaved x bits.
+    const uint32_t xmask = swizzled(w - 2, 0, lw, lh) * 4;
+    const uint32_t ymask = swizzled(0, h - 1, lw, lh) * 4;
+    uint32_t y_offset = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = level + y_offset;
+        uint32_t x_offset = 0;
+        for (uint32_t x = 0; x < w; x += 2) {
+            argb_pair_to_rgba(row + x_offset, rgba);
+            rgba += 8;
+            x_offset = (x_offset - xmask) & xmask;
+        }
+        y_offset = (y_offset - ymask) & ymask;
+    }
 }
 
 }  // namespace
@@ -209,6 +267,10 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                         }
                     }
                 at += size_t{stride} * bh;
+            } else if (f == kA8R8G8B8 && layout.as_stored) {
+                if (linear || w == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : 4);
+                else decode_swizzled_argb(level, rgba, w, h);
+                at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
             } else {
                 const uint32_t bytes = unit_bytes(f);
                 const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
@@ -220,17 +282,6 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];
-                    if (f == kA8R8G8B8 && layout.as_stored) {
-                        // A, R, G, B in memory to R, G, B, A: a word turned by a byte (on a little-endian host, as load32 assumes).
-                        uint8_t* q = rgba + size_t{y} * w * 4;
-                        for (uint32_t x = 0; x < w; ++x) {
-                            uint32_t v;
-                            std::memcpy(&v, row + xs[x], 4);
-                            v = std::rotr(v, 8);
-                            std::memcpy(q + 4 * size_t{x}, &v, 4);
-                        }
-                        continue;
-                    }
                     for (uint32_t x = 0; x < w; ++x) {
                         uint8_t argb[4] = {};  // (every format texel() takes fills all four)
                         texel(f, row + xs[x], argb);

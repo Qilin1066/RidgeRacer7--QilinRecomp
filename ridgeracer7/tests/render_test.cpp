@@ -73,6 +73,17 @@ void test_a8r8g8b8() {
     CHECK(t.width == 2 && t.height == 1 && t.levels == 1);
     CHECK(texel(t, 0, 0) == (Rgba{0x22, 0x33, 0x44, 0x11}));
     CHECK(texel(t, 1, 0) == (Rgba{0xb0, 0xc0, 0xd0, 0xa0}));
+    // One vector, one pair and one final texel per row. The second row is
+    // deliberately unaligned and there is no padding after the last texel.
+    std::vector<uint8_t> pitched(57);
+    for (size_t i = 0; i < pitched.size(); ++i) pitched[i] = static_cast<uint8_t>(i);
+    const Texels odd = decode(unit(kA8R8G8B8 | kLinear, 7, 2, 29, kIdentity), pitched);
+    for (uint32_t y = 0; y < 2; ++y) {
+        for (uint32_t x = 0; x < 7; ++x) {
+            const size_t at = y * 29 + x * 4;
+            CHECK(texel(odd, x, y) == (Rgba{pitched[at + 1], pitched[at + 2], pitched[at + 3], pitched[at]}));
+        }
+    }
     // Each output slot from each input: the image's channel (R 0, G 1, B 2, A 3) for output A 0, R 1, G 2, B 3 is the
     // memory byte (A 0, R 1, G 2, B 3) of its input.
     static constexpr unsigned kImageChannel[4] = {3, 0, 1, 2};
@@ -172,6 +183,10 @@ void test_swizzled() {
     for (uint8_t k = 0; k < 8; ++k) memory[4 * k + 1] = k;
     const Texels t = decode(unit(kA8R8G8B8, 4, 2, 0, kIdentity), memory);
     CHECK(texel(t, 1, 0)[0] == 1 && texel(t, 0, 1)[0] == 2 && texel(t, 1, 1)[0] == 3 && texel(t, 2, 0)[0] == 4 && texel(t, 3, 1)[0] == 7);
+    const Texels tall = decode(unit(kA8R8G8B8, 2, 4, 0, kIdentity), memory);
+    const Texels column = decode(unit(kA8R8G8B8, 1, 8, 0, kIdentity), memory);
+    CHECK(texel(tall, 1, 2)[0] == 5 && texel(tall, 0, 3)[0] == 6);
+    for (uint32_t y = 0; y < 8; ++y) CHECK(texel(column, 0, y)[0] == y);
 }
 
 // The layout the renderer decodes into its arena by: levels and faces one after the other, each w * h * 4 bytes; the

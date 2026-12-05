@@ -75,7 +75,11 @@ inline uint32_t to_s16(const float* mix, int16_t* out, size_t frames, int ramp =
             const float v = mix[2 * i + j] * k;
             if (!(std::fabs(v) <= 1.0f)) ++clipped;  // (a NaN counts, and becomes 0)
             const float c = v == v ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
-            out[2 * i + j] = static_cast<int16_t>(std::lround(c * 32767.0f));
+            const float scaled = c * 32767.0f;
+            // The clamped result fits in int16_t. Round ties away from zero
+            // with a double offset so values just below a tie stay below it.
+            const double biased = static_cast<double>(scaled) + (scaled < 0.0f ? -0.5 : 0.5);
+            out[2 * i + j] = static_cast<int16_t>(biased);
         }
     }
     return clipped;

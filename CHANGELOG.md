@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- The audio mixer converts clamped samples to signed 16-bit PCM with native arithmetic while retaining rounding away from zero at ties and the same clipping count.
+
 ## [0.15.0] - 2026-12-04
 
 ### Added

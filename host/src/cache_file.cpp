@@ -1,0 +1,106 @@
+#include "qilin/host/cache_file.hpp"
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+namespace qilin::host::cache_file {
+
+// Road Rage's checked replacement: a unique sibling temporary, synced and
+// closed before replacing the last complete cache. No game data belongs here.
+bool write(const std::filesystem::path& path, std::string_view bytes) {
+    static std::atomic<unsigned> serial{0};
+#ifdef _WIN32
+    const int pid = _getpid();
+#else
+    const int pid = static_cast<int>(getpid());
+#endif
+    std::filesystem::path temporary;
+    std::FILE* file = nullptr;
+    for (unsigned attempt = 0; attempt < 32 && !file; ++attempt) {
+        temporary = path;
+        temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+#ifdef _WIN32
+        file = _wfopen(temporary.c_str(), L"wbx");
+#else
+        file = std::fopen(temporary.c_str(), "wbx");
+#endif
+        if (!file && errno != EEXIST) break;
+    }
+    if (!file) return false;
+    bool ok = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size()) && std::fflush(file) == 0;
+#ifdef _WIN32
+    if (ok) ok = _commit(_fileno(file)) == 0;
+#else
+    if (ok) ok = fsync(fileno(file)) == 0;
+#endif
+    if (std::fclose(file) != 0) ok = false;
+    if (ok) {
+#ifdef _WIN32
+        ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        std::error_code ec;
+        std::filesystem::rename(temporary, path, ec);
+        ok = !ec;
+        if (ok) {
+            const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+            if (directory >= 0) { (void)fsync(directory); close(directory); }
+        }
+#endif
+    }
+    if (!ok) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+    }
+    return ok;
+}
+
+// Keep a key journal whole on failure, so the producer can retry every byte
+// without appending a duplicate prefix or a second header after a short write.
+// The renderer's saver serializes journal updates.
+bool append(const std::filesystem::path& path, std::string_view bytes) {
+    if (bytes.empty()) return true;
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) return false;
+    std::string combined;
+    if (exists) {
+        if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        std::array<char, 65536> block;
+        for (;;) {
+            input.read(block.data(), static_cast<std::streamsize>(block.size()));
+            combined.append(block.data(), static_cast<size_t>(input.gcount()));
+            if (input.bad() || (input.fail() && !input.eof())) return false;
+            if (input.eof()) break;
+        }
+        input.clear();
+        input.close();
+        if (input.fail()) return false;
+    }
+    combined.append(bytes);
+    return write(path, combined);
+}
+
+}  // namespace qilin::host::cache_file

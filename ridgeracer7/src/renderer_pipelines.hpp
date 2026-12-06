@@ -18,6 +18,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -142,7 +143,7 @@ private:
     // The pipeline a key describes (on whichever thread asks), or null for one this device can't make (a recorded key).
     VkPipeline make(const PipelineKey& key, bool recorded);
     void worker();
-    void write_files();
+    void write_files(bool now);
 
     const qilin::host::Gpu* gpu_ = nullptr;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
@@ -166,6 +167,7 @@ private:
     std::vector<PipelineKey> ahead_;
     std::vector<bool> unrecorded_;  // by ahead_'s index: a built-in key the data folder's file doesn't hold
     bool ahead_done_ = false, save_asked_ = false;
+    std::chrono::steady_clock::time_point retry_after_{};  // under mutex_
     std::condition_variable work_;
     std::thread thread_;
     std::mutex files_mutex_;  // (one writer of the files at a time)

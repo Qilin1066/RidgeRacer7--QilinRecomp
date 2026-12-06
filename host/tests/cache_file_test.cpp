@@ -1,0 +1,50 @@
+#include "qilin/host/cache_file.hpp"
+
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <chrono>
+#include <iterator>
+#include <thread>
+
+namespace {
+int failures = 0;
+void check(bool ok, const char* message) {
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", message); ++failures; }
+}
+std::string read(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+}
+
+int main() {
+    namespace fs = std::filesystem;
+    namespace cache = qilin::host::cache_file;
+    const auto root = fs::temp_directory_path() /
+        ("qilin-cache-file-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    if (!fs::create_directory(root, ec)) return 1;
+    const auto path = root / fs::path(u8"cache-\u00e9-\u4fdd\u5b58.bin"), blocked = root / "blocked";
+    check(cache::write(path, "old") && cache::write(path, "new") && read(path) == "new", "replace a cache completely");
+    check(cache::append(path, "tail") && read(path) == "newtail", "append a whole key batch");
+    check(fs::create_directory(blocked), "create blocked destination");
+    check(!cache::write(blocked, "bad") && !cache::append(blocked, "bad") && fs::is_directory(blocked),
+          "failed writes preserve their destination");
+    check(!cache::write(root / "missing" / "cache", "bad") && read(path) == "newtail", "missing parent does not alter another cache");
+    check(fs::remove(blocked), "remove blocked destination");
+    check(cache::append(blocked, "retry") && read(blocked) == "retry", "failed destinations can be retried");
+    const std::string first(10000, 'a'), second(10000, 'b');
+    bool first_ok = false, second_ok = false;
+    std::thread a([&] { first_ok = cache::write(path, first); });
+    std::thread b([&] { second_ok = cache::write(path, second); });
+    a.join(); b.join();
+    const auto result = read(path);
+    check(first_ok && second_ok && (result == first || result == second), "concurrent replacements use separate temporaries");
+    for (const auto& entry : fs::directory_iterator(root))
+        check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
+    fs::remove(path, ec);
+    fs::remove(blocked, ec);
+    fs::remove(root, ec);
+    return failures ? 1 : 0;
+}

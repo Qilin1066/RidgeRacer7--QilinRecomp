@@ -1,4 +1,5 @@
 #include "renderer_pipelines.hpp"
+#include "qilin/host/cache_file.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -191,18 +192,9 @@ std::vector<uint8_t> read_file(const std::filesystem::path& path) {
 }
 // Written whole or not at all: to a file beside it, then put in its place.
 bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
-    std::filesystem::path partial = path;
-    partial += ".partial";
-    {
-        std::ofstream out(partial, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!out) return false;
-    }
-    std::error_code e;
-    std::filesystem::rename(partial, path, e);
-    return !e;
+    return qilin::host::cache_file::write(path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
 }
+
 // The keys in a pipelines.keys file's bytes (or the seed's), added to `out` unless `seen` has them. False if they are of
 // another version, or damaged.
 bool read_keys(const uint8_t* bytes, size_t size, std::vector<PipelineKey>& out, std::unordered_set<PipelineKey, WordsHash>& seen) {
@@ -224,6 +216,24 @@ template <class T>
 void append(std::vector<uint8_t>& out, const T& v) {
     const auto* b = reinterpret_cast<const uint8_t*>(&v);
     out.insert(out.end(), b, b + sizeof v);
+}
+
+bool write_driver_cache(const host::Gpu& gpu, VkPipelineCache cache, const std::filesystem::path& path) {
+    std::vector<uint8_t> data;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        size_t bytes = 0;
+        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes) return false;
+        data.resize(bytes);
+        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, data.data());
+        if (result == VK_INCOMPLETE) continue;  // another pipeline made the cache grow between calls
+        if (result != VK_SUCCESS || !bytes) return false;
+        data.resize(bytes);
+        std::vector<uint8_t> out;
+        append(out, cache_header(gpu, data.size(), fnv64(data.data(), data.size())));
+        out.insert(out.end(), data.begin(), data.end());
+        return write_file(path, out);
+    }
+    return false;
 }
 
 }  // namespace
@@ -596,7 +606,7 @@ void PipelineCache::worker() {
         work_.wait(lock, [&] { return save_asked_; });
         save_asked_ = false;
         lock.unlock();
-        write_files();
+        write_files(false);
         lock.lock();
     }
 }
@@ -608,19 +618,23 @@ void PipelineCache::wait_ahead() {
 }
 
 void PipelineCache::save(bool now) {
-    if (folder_.empty() || made_since_save_.load() == 0) return;
-    if (now) return write_files();
+    if (folder_.empty()) return;
+    if (now) return write_files(true);  // wait for any batch the worker has already taken
     const std::lock_guard lock(mutex_);
+    if (!made_since_save_.load() || save_asked_ || std::chrono::steady_clock::now() < retry_after_) return;
     save_asked_ = true;
-    work_.notify_all();
+    work_.notify_one();
 }
 
-void PipelineCache::write_files() {
+void PipelineCache::write_files(bool now) {
     const std::lock_guard files(files_mutex_);
-    made_since_save_ = 0;
+    uint64_t pending;
     std::vector<PipelineKey> keys;
     {
         const std::lock_guard lock(mutex_);
+        if (!now && std::chrono::steady_clock::now() < retry_after_) return;
+        pending = made_since_save_.exchange(0);
+        if (!pending) return;
         keys.reserve(pipelines_.size());
         for (const auto& [key, p] : pipelines_)
             if (p) keys.push_back(key);
@@ -636,20 +650,17 @@ void PipelineCache::write_files() {
     std::error_code e;
     std::filesystem::create_directories(folder_, e);
     const bool keys_written = write_file(folder_ / kKeysFile, out);
-    std::vector<uint8_t> data;
-    for (VkResult r = VK_INCOMPLETE; r == VK_INCOMPLETE;) {  // (VK_INCOMPLETE: the cache grew in between, and is asked for again)
-        size_t bytes = 0;
-        host::check(vkGetPipelineCacheData(gpu_->device, vk_cache_, &bytes, nullptr), "vkGetPipelineCacheData");
-        data.resize(bytes);
-        r = vkGetPipelineCacheData(gpu_->device, vk_cache_, &bytes, data.data());
-        if (r != VK_INCOMPLETE) host::check(r, "vkGetPipelineCacheData"), data.resize(bytes);
+    const bool cache_written = write_driver_cache(*gpu_, vk_cache_, folder_ / kCacheFile);
+    const bool saved = keys_written && cache_written;
+    {
+        const std::lock_guard lock(mutex_);
+        retry_after_ = {};
+        if (!saved) {
+            retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            made_since_save_.fetch_add(pending);  // keep failures and concurrent additions pending
+        }
     }
-    out.clear();
-    append(out, cache_header(*gpu_, data.size(), fnv64(data.data(), data.size())));
-    out.insert(out.end(), data.begin(), data.end());
-    const bool cache_written = write_file(folder_ / kCacheFile, out);
-    if (!keys_written || !cache_written)
-        qilin::rt::log("the renderer couldn't write its pipelines to %s (the next start makes them when they are drawn)", qilin::utf8_path(folder_).c_str());
+    if (!saved) qilin::rt::log("the renderer couldn't save its pipeline cache in %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace rr7

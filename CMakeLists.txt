@@ -164,6 +164,11 @@ qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
 enable_testing()
+    add_executable(qilin_cache_file_test host/tests/cache_file_test.cpp host/src/cache_file.cpp)
+    target_include_directories(qilin_cache_file_test PRIVATE host/include)
+    target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
+
 find_package(Threads REQUIRED)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
@@ -783,3 +788,8 @@ else()
 endif()
 add_test(NAME qilin_spu_difftest COMMAND qilin_spu_difftest)
 
+
+# Checked cache persistence is part of the host archive shipped in player kits.
+if(TARGET qilin_host)
+    target_sources(qilin_host PRIVATE host/src/cache_file.cpp)
+endif()

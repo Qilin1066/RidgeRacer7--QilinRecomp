@@ -4,9 +4,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-07
+
 - Driver cache snapshot errors are nonfatal and bounded. Failed asynchronous saves are throttled, and synchronous saves wait for in-flight writes and retry pending work.
 
 - Pipeline cache persistence uses Road Rage's checked, synced, unique temporary replacement. Failed writes remain pending for retry without losing concurrent pipeline additions. Unchanged queued save requests no longer rewrite an already-persisted snapshot.
+
+### Changed
+
+- Updated the project code and documentation notices to all rights reserved.
 
 ## [0.15.0] - 2026-12-04
 

@@ -91,6 +91,40 @@ void test_a8r8g8b8() {
     CHECK(!rr7::decode_texture(unit(kA8R8G8B8 | kLinear, 2, 1, 8, 0xeae4), memory.data()));
 }
 
+void test_x32_float() {
+    // Issue #7's exact format word: linear X32_FLOAT, one level, 2D.
+    TextureUnit t = unit(0x9c | kLinear, 2, 2, 12, kIdentity);
+    CHECK(t.format == 0x0001bc21);  // the report also has bit 3 set
+    t.format |= 8;
+    CHECK(t.format == 0x0001bc29);
+    const std::vector<uint8_t> memory{
+        0x3e, 0xaa, 0xaa, 0xab, 0xc0, 0x20, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        0x40, 0x60, 0, 0, 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->scalar_float() && layout->bytes == 16 && layout->guest_bytes == 24);
+    const Texels decoded = decode(t, memory);
+    const auto word = [&](size_t i) {
+        uint32_t bits = 0;
+        if ((i + 1) * 4 <= decoded.rgba.size()) std::memcpy(&bits, decoded.rgba.data() + i * 4, 4);
+        return bits;
+    };
+    CHECK(word(0) == 0x3eaaaaab && word(1) == 0xc0200000 && word(2) == 0x40600000 && word(3) == 0x80000000);
+    CHECK(!rr7::texture_extent(unit(0xbc, 2, 2, 7, kIdentity)));
+    CHECK(!rr7::texture_is_plain_argb(t));
+    // The view applies zero/one selectors; scalar source selectors all read X.
+    const auto remapped = rr7::texture_layout(unit(0xbc, 2, 2, 8, 0xa1e4));
+    CHECK(remapped && remapped->pick == (std::array<uint8_t, 4>{4, 2, 3, 5}));
+    // Swizzled mip chain: four texels followed by the 1x1 level, no RGBA expansion.
+    t = unit(0x9c, 2, 2, 0, kIdentity);
+    t.format += 1u << 16;
+    const std::vector<uint8_t> chain{0x3f,0x80,0,0, 0x40,0,0,0, 0x40,0x40,0,0, 0x40,0x80,0,0, 0x40,0xa0,0,0};
+    const Texels mip = decode(t, chain);
+    CHECK(mip.rgba.size() == 20 && mip.level_offset == (std::vector<size_t>{0, 16}));
+    uint32_t last = 0;
+    if (mip.rgba.size() == 20) std::memcpy(&last, mip.rgba.data() + 16, 4);
+    CHECK(last == 0x40a00000);
+}
+
 void test_sixteen_bits() {
     // Big-endian halves: R5G6B5's red, green and blue at their tops; alpha one.
     {
@@ -567,6 +601,7 @@ void test_read_indices() {
 int main() {
     test_read_indices();
     test_a8r8g8b8();
+    test_x32_float();
     test_sixteen_bits();
     test_b8();
     test_dxt();

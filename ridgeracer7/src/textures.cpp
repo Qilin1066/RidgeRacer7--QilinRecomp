@@ -20,13 +20,13 @@ std::string what(const char* format, uint32_t value) {
 // The formats taken (the format word's bits 8 to 12), with their bytes per texel, or per 4 by 4 block when compressed.
 // B8 (1) is NV40's L8: its byte is in source channel B, the only one Mesa's nouveau driver reads (its nv30_format.c), so a
 // remap that takes another channel of it is refused.
-enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8 };
+enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8, kX32Float = 28 };
 bool compressed(uint32_t f) { return f == kDxt1 || f == kDxt23 || f == kDxt45; }
 uint32_t unit_bytes(uint32_t f) {
     switch (f) {
     case kB8: return 1;
     case kA1R5G5B5: case kA4R4G4B4: case kR5G6B5: return 2;
-    case kA8R8G8B8: return 4;
+    case kA8R8G8B8: case kX32Float: return 4;
     case kDxt1: return 8;
     case kDxt23: case kDxt45: return 16;
     default: return 0;
@@ -220,6 +220,16 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];
+                    if (f == kX32Float) {
+                        // Preserve the IEEE-754 bits, including values outside [0, 1]. The
+                        // R32_SFLOAT view supplies the scalar to each remapped source channel.
+                        for (uint32_t x = 0; x < w; ++x) {
+                            const uint8_t* p = row + xs[x];
+                            const uint32_t v = (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | p[3];
+                            std::memcpy(rgba + (size_t{y} * w + x) * 4, &v, 4);
+                        }
+                        continue;
+                    }
                     if (f == kA8R8G8B8 && layout.as_stored) {
                         // A, R, G, B in memory to R, G, B, A: a word turned by a byte (on a little-endian host, as load32 assumes).
                         uint8_t* q = rgba + size_t{y} * w * 4;

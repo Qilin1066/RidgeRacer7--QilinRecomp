@@ -28,7 +28,7 @@
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>$(QILIN_DISPLAY_NAME) QilinRecomp, GPL-3.0. Built from your own copy of the game; no game data included.</string>
+	<string>$(QILIN_DISPLAY_NAME) QilinRecomp, All rights reserved. Built from your own copy of the game; no game data included.</string>
 	<!-- The Files app shows Documents (On My iPad, the game's name): the game's
 	     folder goes there, and the data folder is there (qilin/<game>). -->
 	<key>UIFileSharingEnabled</key>

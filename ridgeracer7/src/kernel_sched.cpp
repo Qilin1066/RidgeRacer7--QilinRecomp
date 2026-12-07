@@ -19,6 +19,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/thread_switch.h>
 #elif defined(__linux__)
 #include <sys/prctl.h>
 #endif
@@ -450,7 +452,14 @@ std::chrono::nanoseconds timer_floor() {
 
 void yield_host() {
     g_host_yields.fetch_add(1, std::memory_order_relaxed);
+#if defined(__APPLE__)
+    // sched_yield (used by libc++'s yield) can depress priority for far longer
+    // than our polling interval. Bound the requested depression to 1 ms, as
+    // Chromium's PlatformThread::YieldCurrentThread does on Apple hosts.
+    thread_switch(MACH_PORT_NULL, SWITCH_OPTION_DEPRESS, 1);
+#else
     std::this_thread::yield();
+#endif
 }
 uint64_t host_yields() { return g_host_yields.load(std::memory_order_relaxed); }
 

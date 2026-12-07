@@ -5,12 +5,13 @@
 // indices, constants and push constants, the texels uploaded, the pipelines' state, the surfaces written back), so that a
 // change meant to be faster can be shown to give the GPU exactly the same.
 //
-//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--pipelines FOLDER [--expect-ahead]]
+//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--pipelines FOLDER [--expect-ahead]]
 //     --lazy       surfaces are written back when touched (as when faults are handled), not at every flush
 //     --touch      ...and touched after every frame, as the game reading a surface would (implies --lazy)
 //     --pipelines  the pipelines made are recorded in FOLDER (as the game records them in its data folder), and those an
 //                  earlier run recorded there made ahead (waited for before the first frame)
 //     --expect-ahead  fails unless every pipeline drawn with was made ahead (a second run on the same folder)
+//     --native-write  checks that native output holds off page changes until its guard is released
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -839,7 +841,7 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
 
 int main(int argc, char** argv) {
     uint32_t frames = 30;
-    bool touch = false, expect_ahead = false;
+    bool touch = false, expect_ahead = false, native_write = false;
     std::string pipelines;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -848,7 +850,8 @@ int main(int argc, char** argv) {
         else if (a == "--touch") g_lazy = touch = true;
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
+        else if (a == "--native-write") native_write = true;
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -920,6 +923,49 @@ int main(int argc, char** argv) {
     time(Depth::parse, "commands only (rsx_state.hpp: run_command)");
     time(Depth::gather, "commands and draws gathered (gather_draw)");
     time(Depth::draw, "commands, gathered and drawn (renderer, stubs)");
+    if (native_write) {
+        using namespace std::chrono_literals;
+        // Exercise the real renderer, including its page-watch and surface
+        // write-back paths, while a native writer owns the destination.
+        std::future<void> drawing;
+        std::promise<void> started;
+        auto ready = started.get_future();
+        {
+            const rr7::RendererGuestWrite write(rr7::kRsxLocal + kColour + 0x480, 4096);
+            drawing = std::async(std::launch::async, [&] {
+                Acts acts; acts.s = &s;
+                started.set_value();
+                run_frame(s, acts, bytes);
+            });
+            ready.wait();
+            if (drawing.wait_for(200ms) != std::future_status::timeout) {
+                std::fprintf(stderr, "renderer changed pages during a native write\n");
+                std::_Exit(1);
+            }
+        }
+        if (drawing.wait_for(5s) != std::future_status::ready) {
+            std::fprintf(stderr, "renderer remained blocked after native write completed\n");
+            std::_Exit(1);
+        }
+        drawing.get();
+        // Unwinding the native caller must release the guard as well.
+        try {
+            const rr7::RendererGuestWrite write(kIo, 4096);
+            throw 1;
+        } catch (int) {
+        }
+        // A zero-byte guard must not stop another writer.
+        {
+            const rr7::RendererGuestWrite empty(kIo, 0);
+            auto other = std::async(std::launch::async, [] { const rr7::RendererGuestWrite write(kIo, 4096); });
+            if (other.wait_for(5s) != std::future_status::ready) {
+                std::fprintf(stderr, "zero-byte native write held the renderer lock\n");
+                std::_Exit(1);
+            }
+            other.get();
+        }
+        std::puts("native write guard blocks page changes and releases them on return");
+    }
     // A surface's conversions to and from guest memory (render_formats.hpp), as a write-back or an upload makes them.
     {
         const size_t pixels = size_t{kWidth} * kHeight;
@@ -975,7 +1021,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(counted.pipelines_drawing), pipelines.c_str());
     }
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
-    if (g_vk_draws != uint64_t{kDraws} * (frames + 2)) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
+    if (g_vk_draws != uint64_t{kDraws} * (frames + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
     return 0;

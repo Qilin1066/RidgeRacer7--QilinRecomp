@@ -767,7 +767,8 @@ void cellVdecGetPicture(Cpu& c) {
                            p.width, p.height, static_cast<unsigned long long>(bytes), type, out, static_cast<unsigned long long>(room));
         if (type == 3) {
             bytes = std::min<uint64_t>(room, p.y.size());
-            renderer_guest_access(out, bytes);
+            if (bytes == 0) return;
+            const RendererGuestWrite write(out, bytes);
             std::memcpy(guest_memory() + out, p.y.data(), bytes);
             return;
         }
@@ -775,9 +776,11 @@ void cellVdecGetPicture(Cpu& c) {
         bytes = uint64_t{p.width} * p.height * 4;
     }
     // Video frames are also textures. Prepare the entire destination before a
-    // native copy/conversion, as cellFsRead does: it may be watched read-only or
-    // overlap a surface still on the GPU. Do this outside the decoder's lock.
-    renderer_guest_access(out, bytes);
+    // native copy/conversion, and keep it writable until finished: it may be
+    // watched read-only or overlap a surface still on the GPU. Do this outside
+    // the decoder's lock.
+    if (bytes == 0) return;
+    const RendererGuestWrite write(out, bytes);
     if (type == 3) {
         // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
         uint8_t* to = guest_memory() + out;

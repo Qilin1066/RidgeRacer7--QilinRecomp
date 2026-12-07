@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
-- Video frames now prepare their guest destination through the renderer before native YUV copies or ARGB conversion, including short-buffer output. This releases texture-page protection and resolves pending GPU write-backs before the decoder writes the next frame, addressing the film-buffer write fault reported in #5. A regression test exercises read-only destinations, all three YUV planes, ARGB conversion, clipped output, dropped frames and empty queues.
+- Video output now holds a renderer guard through the entire YUV copy or ARGB conversion, including short-buffer output. This releases texture-page protection, resolves pending GPU write-backs and prevents either from being reinstated while the decoder writes the frame, addressing the film-buffer write fault reported in #5. Surface write-back respects the guard in both eager and lazy modes. Regression tests cover protected/unreadable destinations, zero and clipped capacity, all three YUV planes, odd and full-size frames, dropped frames, empty queues, concurrent rendering and guard release on return or unwinding.
 
 ## [0.15.1] - 2026-12-07
 

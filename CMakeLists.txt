@@ -171,6 +171,11 @@ enable_testing()
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
 find_package(Threads REQUIRED)
+add_executable(ridgeracer7_gamedata_test ridgeracer7/tests/gamedata_test.cpp ridgeracer7/src/gamedata.cpp)
+target_include_directories(ridgeracer7_gamedata_test PRIVATE runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_gamedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_gamedata_test COMMAND ridgeracer7_gamedata_test)
+set_tests_properties(ridgeracer7_gamedata_test PROPERTIES TIMEOUT 20)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.

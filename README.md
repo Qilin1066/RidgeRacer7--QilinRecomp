@@ -187,7 +187,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. The libraries CMake fetches keep their own licences; FFmpeg's libavcodec is LGPL-2.1-or-later.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. The libraries CMake fetches keep their own licences; FFmpeg's libavcodec is LGPL-2.1-or-later.
 
 The game itself is Bandai Namco's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 

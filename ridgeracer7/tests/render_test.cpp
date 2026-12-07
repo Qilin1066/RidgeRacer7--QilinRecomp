@@ -123,6 +123,48 @@ void test_x32_float() {
     uint32_t last = 0;
     if (mip.rgba.size() == 20) std::memcpy(&last, mip.rgba.data() + 16, 4);
     CHECK(last == 0x40a00000);
+    // Rectangular Morton order differs from row order; include an unaligned guest base.
+    t = unit(0x9c, 4, 2, 0, kIdentity);
+    t.address = 3;
+    const std::array<uint32_t, 8> special{0, 0x80000000, 0x00000001, 0x007fffff, 0x7f800000, 0xff800000, 0x7fc01234, 0x3eaaaaab};
+    std::vector<uint8_t> stored(3 + 32);
+    for (size_t i = 0; i < special.size(); ++i)
+        for (unsigned b = 0; b < 4; ++b) stored[3 + i * 4 + b] = static_cast<uint8_t>(special[i] >> (24 - b * 8));
+    const Texels rectangular = decode(t, stored);
+    const std::array<size_t, 8> order{0, 1, 4, 5, 2, 3, 6, 7};
+    for (size_t i = 0; i < order.size() && rectangular.rgba.size() == 32; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, rectangular.rgba.data() + i * 4, 4);
+        CHECK(bits == special[order[i]]);
+    }
+    CHECK(rectangular.rgba.size() == 32);
+    // Cube faces are padded to 128 guest bytes, but packed tightly in the upload.
+    t = unit(0x9c, 1, 1, 0, kIdentity);
+    t.format |= 4;
+    stored.assign(5 * 128 + 4, 0xcd);
+    for (size_t face = 0; face < 6; ++face) {
+        stored[face * 128] = 0x3f;
+        stored[face * 128 + 1] = 0x80;
+        stored[face * 128 + 2] = 0;
+        stored[face * 128 + 3] = static_cast<uint8_t>(face);
+    }
+    const auto cube_layout = rr7::texture_layout(t);
+    CHECK(cube_layout && cube_layout->guest_bytes == stored.size() && cube_layout->bytes == 24);
+    if (cube_layout) {
+        std::vector<uint8_t> guarded(24 + 16, 0xa5);
+        rr7::decode_texels(*cube_layout, stored.data(), guarded.data() + 8);
+        for (size_t face = 0; face < 6; ++face) {
+            uint32_t bits;
+            std::memcpy(&bits, guarded.data() + 8 + face * 4, 4);
+            CHECK(bits == (0x3f800000u | face));
+            CHECK(cube_layout->level_offset[face] == face * 4);
+        }
+        CHECK(std::all_of(guarded.begin(), guarded.begin() + 8, [](uint8_t b) { return b == 0xa5; }));
+        CHECK(std::all_of(guarded.end() - 8, guarded.end(), [](uint8_t b) { return b == 0xa5; }));
+    }
+    CHECK(!rr7::texture_layout(unit(0xbc, 0, 2, 8, kIdentity)));
+    CHECK(!rr7::texture_layout(unit(0xbc, 2, 2, 8, 0xeae4)));
+    CHECK(!rr7::texture_layout(unit(0x9c, 3, 2, 0, kIdentity)));
 }
 
 void test_sixteen_bits() {

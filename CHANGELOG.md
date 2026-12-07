@@ -6,7 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
-- Support RSX X32_FLOAT textures (format 28), the unsupported texture reported in #7 after the 0.15.2 video-write fix. Uploads preserve big-endian float32 values in native R32_SFLOAT images and apply channel remapping through the image view. Float textures bypass the RGBA8 PNG texture-pack path. Regression checks cover the reported format word, padded rows, exact float bits, mip levels and remap selectors.
+- Support RSX X32_FLOAT textures (format 28), the unsupported texture reported in #7 after the 0.15.2 video-write fix. Uploads preserve big-endian float32 values in native R32_SFLOAT images and apply channel remapping through the image view. Float textures bypass the RGBA8 PNG texture-pack path. Regression checks cover the reported format word, padded rows, exact float bits (including NaNs, infinities and subnormals), swizzled rectangles, cube faces, mip levels and output boundaries. Renderer integration tests check float image formats, remapped image views and upload bytes, including worker decoding.
 
 ## [0.15.2] - 2026-12-07
 

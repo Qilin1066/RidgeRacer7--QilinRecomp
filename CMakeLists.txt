@@ -12,7 +12,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
 endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
-project(RidgeRacer7QilinRecomp VERSION 0.15.1 LANGUAGES C CXX)
+project(RidgeRacer7QilinRecomp VERSION 0.15.2 LANGUAGES C CXX)
 
 # ---- Language: C++23 everywhere (recompiler, runtime, generated code) ----
 set(CMAKE_CXX_STANDARD 23)
@@ -442,6 +442,12 @@ FetchContent_MakeAvailable(freetype)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 include(cmake/ffmpeg.cmake)
 
+add_executable(ridgeracer7_film_test ridgeracer7/tests/film_test.cpp ridgeracer7/src/guest_thread.cpp)
+target_include_directories(ridgeracer7_film_test PRIVATE runtime/include recomp/src ridgeracer7/src)
+target_link_libraries(ridgeracer7_film_test PRIVATE qilin_ffmpeg qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_film_test COMMAND ridgeracer7_film_test)
+set_tests_properties(ridgeracer7_film_test PROPERTIES TIMEOUT 20)
+
 add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
     ridgeracer7/src/audio.cpp
@@ -528,6 +534,9 @@ if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+add_test(NAME ridgeracer7_native_write_eager COMMAND ridgeracer7_rsx_bench --frames 2 --native-write)
+add_test(NAME ridgeracer7_native_write_lazy COMMAND ridgeracer7_rsx_bench --frames 2 --lazy --native-write)
+set_tests_properties(ridgeracer7_native_write_eager ridgeracer7_native_write_lazy PROPERTIES TIMEOUT 30)
 # The same with every vertex attribute's run converted off the RSX's thread (renderer.cpp: VertexJobs): the same digest.
 add_test(NAME ridgeracer7_rsx_bench_vertex_jobs COMMAND ridgeracer7_rsx_bench --frames 2)
 set_tests_properties(ridgeracer7_rsx_bench_vertex_jobs PROPERTIES ENVIRONMENT "RR7_VERTEX_JOB_BYTES=0;RR7_VERTEX_JOBS=2")

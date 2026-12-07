@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-07
+
+### Fixed
+
+- Video output now holds a renderer guard through the entire YUV copy or ARGB conversion, including short-buffer output. This releases texture-page protection, resolves pending GPU write-backs and prevents either from being reinstated while the decoder writes the frame, addressing the film-buffer write fault reported in #5. Surface write-back respects the guard in both eager and lazy modes. Regression tests cover protected/unreadable destinations, zero and clipped capacity, all three YUV planes, odd and full-size frames, dropped frames, empty queues, concurrent rendering and guard release on return or unwinding.
+- Apple hosts now request a 1 ms priority depression when yielding during short waits. The default yield delayed polling by about 100 ms on Intel Mac release checks, failing the existing wake-latency regression.
+
 ## [0.15.1] - 2026-12-07
 
 - Driver cache snapshot errors are nonfatal and bounded. Failed asynchronous saves are throttled, and synchronous saves wait for in-flight writes and retry pending work.

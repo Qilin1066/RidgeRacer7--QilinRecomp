@@ -167,6 +167,20 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
 // Host code is about to read or write these guest bytes through the host's system (a file read or write): any surface
 // still to be written back there is written back first, since the system can't take a fault for it as code can.
 void renderer_guest_access(uint32_t address, uint64_t bytes);
+// A native writer that cannot retry a guest page fault. Pending GPU writes are
+// resolved first; the renderer cannot protect or write back pages again until
+// this guard is destroyed. Keep it only around the native memory write, outside
+// decoder/object locks, and do not call back into the renderer while holding it.
+class RendererGuestWrite {
+public:
+    RendererGuestWrite(uint32_t address, uint64_t bytes);
+    ~RendererGuestWrite();
+    RendererGuestWrite(const RendererGuestWrite&) = delete;
+    RendererGuestWrite& operator=(const RendererGuestWrite&) = delete;
+
+private:
+    std::unique_lock<std::mutex> lock_;
+};
 // A fault at this guest address (fault.cpp): true if it was on a page of a surface still to be written back, which
 // now has been, or a write to a page kept read-only for the textures on it (renderer.cpp), now writable, so the access
 // can be made again.

@@ -1942,7 +1942,10 @@ void renderer_flush(const char* why) {
     // it was before, or pending after.)
     Renderer::Batch& batch = r.batches[r.flushes % kBatchesInFlight];
     std::unique_lock pending_lock(g_pending_mutex, std::defer_lock);
-    if (lazy) pending_lock.lock(), t_holding_pending = true;
+    // Native writers hold this lock for their whole copy, in either write-back
+    // mode. An eager surface copy must not overwrite them either.
+    pending_lock.lock();
+    t_holding_pending = true;
     {
         const std::lock_guard lock(*r.queue);
         host::check(vkQueueSubmit(gpu.queue, 1, &submit, r.fence), "vkQueueSubmit");
@@ -1989,7 +1992,8 @@ void renderer_flush(const char* why) {
             }
         }
     }
-    if (lazy) t_holding_pending = false, pending_lock.unlock();
+    t_holding_pending = false;
+    pending_lock.unlock();
     for (SurfaceEntry* s : r.touched) {
         if (!s->touched) continue;
         // Unchanged by the batch: the image holds what guest memory did when the batch first used it, which written_hash
@@ -2109,6 +2113,25 @@ void renderer_guest_access(uint32_t address, uint64_t bytes) {
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_pending_mutex);
     write_back_pages(address / page * page, (address + bytes + page - 1) / page * page);
+}
+
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes)
+    : lock_(g_pending_mutex, std::defer_lock) {
+    if (bytes == 0 || !renderer_started()) return;
+    // watch_pages and both kinds of surface write-back take this same lock.
+    // Take it before unwatching, and keep it until the native write is complete.
+    if (t_holding_pending) fatal("a native guest write was requested while holding the renderer's pending lock");
+    lock_.lock();
+    t_holding_pending = true;  // an unexpected guest fault must report, not try to take our lock again
+    if (write_watch()) unwatch_bytes(address, uint64_t{address} + bytes);
+    if (lazy_writeback()) {
+        const uint64_t page = guest_page_size();
+        write_back_pages(address / page * page, (uint64_t{address} + bytes + page - 1) / page * page);
+    }
+}
+
+RendererGuestWrite::~RendererGuestWrite() {
+    if (lock_.owns_lock()) t_holding_pending = false;
 }
 
 bool renderer_fault(uint32_t address) {

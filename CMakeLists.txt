@@ -220,6 +220,16 @@ add_executable(ridgeracer7_render_test ridgeracer7/tests/render_test.cpp ridgera
 target_include_directories(ridgeracer7_render_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_render_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_render_test COMMAND ridgeracer7_render_test)
+add_executable(ridgeracer7_texture_safety_test ridgeracer7/tests/texture_safety_test.cpp ridgeracer7/src/textures.cpp)
+target_include_directories(ridgeracer7_texture_safety_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_texture_safety_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_texture_safety_test COMMAND ridgeracer7_texture_safety_test)
+add_executable(ridgeracer7_texture_queue_test ridgeracer7/tests/texture_queue_test.cpp ridgeracer7/src/texture_packs.cpp)
+target_include_directories(ridgeracer7_texture_queue_test PRIVATE ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_texture_queue_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_texture_queue_test COMMAND ridgeracer7_texture_queue_test "${CMAKE_CURRENT_BINARY_DIR}/packs-queue-ridge-$<CONFIG>")
+set_tests_properties(ridgeracer7_texture_queue_test PROPERTIES TIMEOUT 15)
+
 # The translated programs' other forms for draw state (rsx_spirv.hpp's Variant), on synthetic programs.
 add_executable(ridgeracer7_shader_forms_test ridgeracer7/tests/shader_forms_test.cpp)
 target_link_libraries(ridgeracer7_shader_forms_test PRIVATE qilin_recomp qilin_warnings)
@@ -534,6 +544,7 @@ if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+add_test(NAME ridgeracer7_float_texture COMMAND ridgeracer7_rsx_bench --frames 2 --float-texture)
 add_test(NAME ridgeracer7_native_write_eager COMMAND ridgeracer7_rsx_bench --frames 2 --native-write)
 add_test(NAME ridgeracer7_native_write_lazy COMMAND ridgeracer7_rsx_bench --frames 2 --lazy --native-write)
 set_tests_properties(ridgeracer7_native_write_eager ridgeracer7_native_write_lazy PROPERTIES TIMEOUT 30)
@@ -551,6 +562,8 @@ set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_R
 # The pipelines built in (pipeline_seed.inc): whole, and of the key version the renderer reads (else they go unused).
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME ridgeracer7_bench_arguments COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/bench_arguments_test.py
+             "$<TARGET_FILE:ridgeracer7_rsx_bench>")
     add_test(NAME ridgeracer7_pipeline_seed COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/make_pipeline_seed.py
              --check ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src/pipeline_seed.inc)
 endif()
@@ -802,3 +815,11 @@ add_test(NAME qilin_spu_difftest COMMAND qilin_spu_difftest)
 if(TARGET qilin_host)
     target_sources(qilin_host PRIVATE host/src/cache_file.cpp)
 endif()
+
+# Requested texture dumps survive normal shutdown of the asynchronous worker.
+add_executable(qilin_texture_shutdown_test ridgeracer7/tests/texture_shutdown_test.cpp ridgeracer7/src/texture_packs.cpp runtime/src/report.cpp)
+target_include_directories(qilin_texture_shutdown_test PRIVATE ridgeracer7/src ridgeracer7/runtime runtime/include host/include)
+target_link_libraries(qilin_texture_shutdown_test PRIVATE qilin_warnings Threads::Threads)
+qilin_tool(qilin_texture_shutdown_test)
+add_test(NAME qilin_texture_shutdown_test COMMAND qilin_texture_shutdown_test "${CMAKE_CURRENT_BINARY_DIR}/packs-shutdown-check-$<CONFIG>")
+set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 15)

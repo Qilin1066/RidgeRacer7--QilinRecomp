@@ -17,6 +17,12 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <locale>
+#include <sstream>
+#include <set>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -83,7 +89,9 @@ namespace detail {
 
 class PlistParser {
 public:
-    explicit PlistParser(std::string_view text) : s_(text) {}
+    explicit PlistParser(std::string_view text) : s_(text) {
+        if (s_.starts_with("\xEF\xBB\xBF")) at_ = 3;
+    }
 
     std::expected<json::Value, std::string> document() {
         skip_prolog();
@@ -91,9 +99,12 @@ public:
         bool empty = false;
         if (!open_tag(name, empty) || name != "plist") return std::unexpected(std::string("plist: no <plist> element"));
         json::Value v;
-        if (empty) return v;
+        if (empty) return std::unexpected(std::string("plist: missing root value"));
         if (!value(v, 0)) return std::unexpected(error_);
         if (!close_tag("plist")) return std::unexpected(error_);
+        skip_prolog();
+        if (!error_.empty()) return std::unexpected(error_);
+        if (at_ != s_.size()) return std::unexpected(std::string("plist: trailing content"));
         return v;
     }
 
@@ -115,13 +126,16 @@ private:
             space();
             if (s_.substr(at_, 4) == "<!--") {
                 const std::size_t end = s_.find("-->", at_ + 4);
-                at_ = end == std::string_view::npos ? s_.size() : end + 3;
+                if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
+                at_ = end + 3;
             } else if (s_.substr(at_, 2) == "<?") {
                 const std::size_t end = s_.find("?>", at_ + 2);
-                at_ = end == std::string_view::npos ? s_.size() : end + 2;
+                if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
+                at_ = end + 2;
             } else if (s_.substr(at_, 2) == "<!") {
                 const std::size_t end = s_.find('>', at_ + 2);
-                at_ = end == std::string_view::npos ? s_.size() : end + 1;
+                if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
+                at_ = end + 1;
             } else {
                 return;
             }
@@ -175,7 +189,23 @@ private:
         const std::string_view raw = s_.substr(at_, end - at_);
         for (std::size_t i = 0; i < raw.size(); ++i) {
             if (raw[i] != '&') {
-                out += raw[i];
+                const auto c = static_cast<unsigned char>(raw[i]);
+                if (c < 32 && c != 9 && c != 10 && c != 13) return stop("invalid XML character");
+                if (c >= 0x80) {
+                    const size_t length = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+                    if (!length || length > raw.size() - i) return stop("invalid XML UTF-8");
+                    uint32_t cp = c & (0x7Fu >> length);
+                    for (size_t n = 1; n < length; ++n) {
+                        const auto next = static_cast<unsigned char>(raw[i + n]);
+                        if ((next & 0xC0) != 0x80) return stop("invalid XML UTF-8 continuation");
+                        cp = (cp << 6) | (next & 63);
+                    }
+                    if ((length == 3 && cp < 0x800) || (length == 4 && cp < 0x10000) ||
+                        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF || cp == 0xFFFE || cp == 0xFFFF)
+                        return stop("invalid XML character");
+                    out.append(raw.substr(i, length));
+                    i += length - 1;
+                } else out += raw[i];
                 continue;
             }
             const std::size_t semi = raw.find(';', i);
@@ -200,6 +230,8 @@ private:
                     cp = cp * (hex ? 16u : 10u) + d;
                     if (cp > 0x10FFFF) return stop("a character reference out of range");
                 }
+                if (cp != 9 && cp != 10 && cp != 13 && (cp < 32 || (cp >= 0xD800 && cp <= 0xDFFF) || cp == 0xFFFE || cp == 0xFFFF))
+                    return stop("invalid XML character reference");
                 put_utf8(out, cp);
             } else {
                 return stop("an unknown entity");
@@ -225,11 +257,25 @@ private:
             if (name == "integer" || name == "real") {
                 const std::string_view t = trim(body);
                 if (t.empty()) return stop("an empty number");
-                char* end = nullptr;
-                const std::string copy(t);
                 out.kind = json::Value::Kind::Number;
-                out.number = std::strtod(copy.c_str(), &end);
-                if (end != copy.c_str() + copy.size()) return stop("a bad number");
+                auto digits = t;
+                bool negative = false;
+                if (digits.starts_with('-') || digits.starts_with('+')) { negative = digits.front() == '-'; digits.remove_prefix(1); }
+                if (name == "integer" && (digits.starts_with("0x") || digits.starts_with("0X"))) {
+                    digits.remove_prefix(2);
+                    uint64_t integer = 0;
+                    const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), integer, 16);
+                    if (digits.empty() || error != std::errc{} || end != digits.data() + digits.size()) return stop("a bad integer");
+                    out.number = static_cast<double>(integer) * (negative ? -1 : 1);
+                } else {
+                    if (name == "integer" && (digits.empty() || digits.find_first_not_of("0123456789") != std::string_view::npos))
+                        return stop("a bad decimal integer");
+                    std::istringstream input{std::string(t)};
+                    input.imbue(std::locale::classic());
+                    if (!(input >> out.number) || input.peek() != std::char_traits<char>::eof() || !std::isfinite(out.number))
+                        return stop("a bad or out-of-range number");
+                }
+                if (name == "integer" && std::floor(out.number) != out.number) return stop("a fractional integer");
                 return true;
             }
             out.kind = json::Value::Kind::String;
@@ -248,6 +294,7 @@ private:
             }
         }
         if (name == "dict") {
+            std::set<std::string> keys;
             out.kind = json::Value::Kind::Object;
             if (empty) return true;
             for (;;) {
@@ -259,6 +306,7 @@ private:
                 if (key_tag != "key") return stop("a <dict> entry without its <key>");
                 json::Member m;
                 if (!key_empty && (!text(m.key) || !close_tag("key"))) return false;
+                if (!keys.insert(m.key).second) return stop("a duplicate dictionary key");
                 if (!value(m.value, depth + 1)) return false;
                 out.members.push_back(std::move(m));
             }
@@ -303,10 +351,15 @@ inline std::optional<std::int64_t> parse_iso8601(std::string_view s) {
         s[13] != ':' || s[16] != ':')
         return std::nullopt;
     if (*mo < 1 || *mo > 12 || *d < 1 || *d > 31 || *h > 23 || *mi > 59 || *sec > 60) return std::nullopt;
+    constexpr unsigned month_days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap = *y % 4 == 0 && (*y % 100 != 0 || *y % 400 == 0);
+    if (unsigned(*d) > month_days[*mo - 1] + (*mo == 2 && leap ? 1u : 0u)) return std::nullopt;
     std::size_t at = 19;
     if (at < s.size() && s[at] == '.') {
         ++at;
+        const auto first_digit = at;
         while (at < s.size() && s[at] >= '0' && s[at] <= '9') ++at;
+        if (at == first_digit) return std::nullopt;
     }
     std::int64_t offset = 0;
     if (at < s.size() && s[at] == 'Z') {
@@ -315,7 +368,7 @@ inline std::optional<std::int64_t> parse_iso8601(std::string_view s) {
         const auto oh = num(at + 1, 2);
         const std::size_t colon = at + 3 < s.size() && s[at + 3] == ':' ? 1 : 0;
         const auto om = num(at + 3 + colon, 2);
-        if (!oh || !om) return std::nullopt;
+        if (!oh || !om || *oh > 23 || *om > 59) return std::nullopt;
         offset = (s[at] == '+' ? 1 : -1) * (static_cast<std::int64_t>(*oh) * 3600 + static_cast<std::int64_t>(*om) * 60);
         at += 5 + colon;
     } else {
@@ -383,11 +436,10 @@ struct Device {
     // "18.1" -> 18; 0 if unknown.
     int os_major() const {
         int major = 0;
-        for (const char c : os_version) {
-            if (c < '0' || c > '9') break;
-            major = major * 10 + (c - '0');
-        }
-        return major;
+        const auto end = os_version.find_first_not_of("0123456789");
+        const std::string_view digits = std::string_view(os_version).substr(0, end);
+        const auto [last, error] = std::from_chars(digits.data(), digits.data() + digits.size(), major);
+        return !digits.empty() && error == std::errc{} && last == digits.data() + digits.size() ? major : 0;
     }
     // Developer Mode came with iOS 16: before it there is none to turn on.
     bool developer_mode_on() const { return developer_mode == "enabled" || (developer_mode.empty() && os_major() > 0 && os_major() < 16); }
@@ -468,10 +520,13 @@ inline std::vector<RemoteFile> parse_remote_files(std::string_view text) {
             if (name.empty()) name = v.string_or("name", "");
             const json::Value* size = v.find("size");
             if (!size || !size->is_number()) size = v.find("fileSize");
-            if (!name.empty() && size && size->is_number() && size->number >= 0) {
+            if (!name.empty() && size && size->is_number() && std::isfinite(size->number) && size->number >= 0 &&
+                size->number <= 9007199254740991.0 && std::floor(size->number) == size->number) {
                 std::string p(name);
                 while (p.starts_with("./")) p.erase(0, 2);
                 while (p.starts_with('/')) p.erase(0, 1);
+                if (p.empty() || p == ".." || p.starts_with("../") || p.ends_with("/..") || p.find("/../") != std::string::npos ||
+                    std::ranges::any_of(p, [](unsigned char c) { return c < 32; })) return;
                 out.push_back({std::move(p), static_cast<std::uint64_t>(size->number)});
             }
             for (const json::Member& m : v.members) self(self, m.value, depth + 1);
@@ -525,7 +580,7 @@ inline std::vector<Identity> parse_identities(std::string_view text) {
         line = trim(line);
         if (line.size() < 2 || line.front() != '"') continue;
         const std::size_t close = line.find('"', 1);
-        if (close == std::string_view::npos) continue;
+        if (close == std::string_view::npos || !trim(line.substr(close + 1)).empty()) continue;
         const std::string_view name = line.substr(1, close - 1);
         if (!name.starts_with("Apple Development:") && !name.starts_with("iPhone Developer:")) continue;
         if (std::any_of(out.begin(), out.end(), [&](const Identity& i) { return i.sha1 == hash; })) continue;  // listed twice
@@ -535,24 +590,31 @@ inline std::vector<Identity> parse_identities(std::string_view text) {
 }
 
 inline std::vector<std::uint8_t> base64_decode(std::string_view text) {
+    std::string compact;
+    for (const unsigned char c : text) {
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        compact += char(c);
+    }
+    if (compact.size() % 4) return {};
     std::vector<std::uint8_t> out;
-    std::uint32_t buffer = 0;
-    int bits = 0;
-    for (const char c : text) {
-        int v = -1;
-        if (c >= 'A' && c <= 'Z') v = c - 'A';
-        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
-        else if (c >= '0' && c <= '9') v = c - '0' + 52;
-        else if (c == '+') v = 62;
-        else if (c == '/') v = 63;
-        else if (c == '=') break;
-        else continue;  // line breaks
-        buffer = buffer << 6 | static_cast<std::uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<std::uint8_t>((buffer >> bits) & 0xFF));
-        }
+    const auto digit = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    for (size_t i = 0; i < compact.size(); i += 4) {
+        const int a = digit(compact[i]), b = digit(compact[i + 1]);
+        const bool pad2 = compact[i + 2] == '=', pad3 = compact[i + 3] == '=';
+        const int c = pad2 ? 0 : digit(compact[i + 2]), d = pad3 ? 0 : digit(compact[i + 3]);
+        if (a < 0 || b < 0 || c < 0 || d < 0 || (pad2 && !pad3) || ((pad2 || pad3) && i + 4 != compact.size())) return {};
+        if ((pad2 && (b & 15)) || (pad3 && !pad2 && (c & 3))) return {};
+        const uint32_t block = (uint32_t(a) << 18) | (uint32_t(b) << 12) | (uint32_t(c) << 6) | uint32_t(d);
+        out.push_back(uint8_t(block >> 16));
+        if (!pad2) out.push_back(uint8_t(block >> 8));
+        if (!pad3) out.push_back(uint8_t(block));
     }
     return out;
 }
@@ -581,8 +643,10 @@ inline bool der_next(Der& d, std::uint8_t& tag, Der& contents) {
     if (len & 0x80) {
         const std::size_t bytes = len & 0x7F;
         if (bytes == 0 || bytes > 4 || d.n < 2 + bytes) return false;
+        if (d.p[2] == 0) return false;  // DER lengths use the shortest encoding
         len = 0;
         for (std::size_t i = 0; i < bytes; ++i) len = len << 8 | d.p[2 + i];
+        if (len < 128) return false;
         head += bytes;
     }
     if (d.n - head < len) return false;
@@ -600,7 +664,7 @@ inline std::optional<Subject> certificate_subject(const std::vector<std::uint8_t
     using detail::Der;
     Der all{der.data(), der.size()}, cert{}, tbs{}, field{};
     std::uint8_t tag = 0;
-    if (!detail::der_next(all, tag, cert) || tag != 0x30) return std::nullopt;
+    if (!detail::der_next(all, tag, cert) || tag != 0x30 || all.n != 0) return std::nullopt;
     if (!detail::der_next(cert, tag, tbs) || tag != 0x30) return std::nullopt;
     // [0] version (optional), serial, signature, issuer, validity, subject.
     Der rest = tbs;
@@ -611,15 +675,30 @@ inline std::optional<Subject> certificate_subject(const std::vector<std::uint8_t
     Der name{};
     if (!detail::der_next(rest, tag, name) || tag != 0x30) return std::nullopt;
     Subject s;
-    for (Der set{}; detail::der_next(name, tag, set);) {
+    while (name.n) {
+        Der set{};
+        if (!detail::der_next(name, tag, set)) return std::nullopt;
         if (tag != 0x31) return std::nullopt;
-        for (Der atv{}; detail::der_next(set, tag, atv);) {
+        while (set.n) {
+            Der atv{};
+            if (!detail::der_next(set, tag, atv)) return std::nullopt;
             Der oid{}, value{};
             std::uint8_t oid_tag = 0, value_tag = 0;
-            if (tag != 0x30 || !detail::der_next(atv, oid_tag, oid) || oid_tag != 0x06 || !detail::der_next(atv, value_tag, value))
+            if (tag != 0x30 || !detail::der_next(atv, oid_tag, oid) || oid_tag != 0x06 || !detail::der_next(atv, value_tag, value) || atv.n != 0)
                 return std::nullopt;
             if (oid.n != 3 || oid.p[0] != 0x55 || oid.p[1] != 0x04) continue;  // 2.5.4.x
-            const std::string text(reinterpret_cast<const char*>(value.p), value.n);
+            if (value_tag != 0x0C && value_tag != 0x13 && value_tag != 0x14 && value_tag != 0x16 && value_tag != 0x1E) return std::nullopt;
+            std::string text;
+            if (value_tag == 0x1E) {  // BMPString is UCS-2 big-endian, not UTF-8
+                if (value.n % 2) return std::nullopt;
+                for (size_t i = 0; i < value.n; i += 2) {
+                    const uint32_t cp = (uint32_t(value.p[i]) << 8) | value.p[i + 1];
+                    if (cp >= 0xD800 && cp <= 0xDFFF) return std::nullopt;
+                    if (cp < 0x80) text += char(cp);
+                    else if (cp < 0x800) { text += char(0xC0 | (cp >> 6)); text += char(0x80 | (cp & 63)); }
+                    else { text += char(0xE0 | (cp >> 12)); text += char(0x80 | ((cp >> 6) & 63)); text += char(0x80 | (cp & 63)); }
+                }
+            } else text.assign(reinterpret_cast<const char*>(value.p), value.n);
             if (oid.p[2] == 3) s.common_name = text;
             else if (oid.p[2] == 11) s.unit = text;
             else if (oid.p[2] == 10) s.organisation = text;
@@ -750,7 +829,8 @@ inline std::string entitlement_names(const std::vector<std::string>& keys) {
 // Whether every one of them is about memory (the address space or the
 // memory limit): then the game may only get less memory without them.
 inline bool entitlements_about_memory(const std::vector<std::string>& keys) {
-    return !keys.empty() && std::all_of(keys.begin(), keys.end(), [](const std::string& k) { return k.starts_with("com.apple.developer.kernel."); });
+    return !keys.empty() && std::all_of(keys.begin(), keys.end(), [](const std::string& k) { return k == "com.apple.developer.kernel.extended-virtual-addressing" ||
+            k == "com.apple.developer.kernel.increased-memory-limit" || k == "com.apple.developer.kernel.increased-debugging-memory-limit"; });
 }
 
 // Whether xcodebuild's output says signing failed on an entitlement the app
@@ -780,8 +860,7 @@ inline bool entitlement_refused(std::string_view text, const std::vector<std::st
         const auto has = [&](std::string_view what) { return line.find(what) != std::string::npos; };
         const bool refusal = has("support") || has("include") || has("allow") || has("permit") || has("personal");
         if (!refusal) continue;
-        if (has("entitlement") || has("capabilit")) return true;
-        if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return has(n); })) return true;
+        if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return !n.empty() && has(n); })) return true;
     }
     return false;
 }
@@ -797,14 +876,20 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(std::stri
         for (const char c : image_name.substr(dot)) ext += static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     std::string own(image_name);
     if (const std::size_t slash = own.find_last_of("/\\"); slash != std::string::npos) own.erase(0, slash + 1);
+    if (own.empty() || own == "." || own == ".." || std::ranges::any_of(own, [](unsigned char c) { return c < 32; }))
+        return std::unexpected(std::string("invalid disc image file name"));
     std::vector<std::string> out{own};
     const auto add = [&](std::string name) -> std::expected<void, std::string> {
         std::replace(name.begin(), name.end(), '\\', '/');
         if (name.empty()) return std::unexpected(std::string("a track without a file name"));
+        if (name.find(':') != std::string::npos || std::ranges::any_of(name, [](unsigned char c) { return c < 32; }))
+            return std::unexpected(std::string("invalid character in track file name"));
         if (name.front() == '/' || (name.size() > 1 && name[1] == ':') || name == ".." || name.starts_with("../") ||
             name.find("/../") != std::string::npos || name.ends_with("/.."))
             return std::unexpected("a track outside the disc image's folder (" + name + ")");
         while (name.starts_with("./")) name.erase(0, 2);
+        if (name.empty() || name == "." || name.ends_with('/') || name.ends_with("/.") || name == own)
+            return std::unexpected(std::string("a track must name a separate regular file"));
         if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(std::move(name));
         return {};
     };
@@ -846,7 +931,14 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(std::stri
                 line = trim(line);
                 const std::size_t last = line.find_last_of(" \t");
                 name = std::string(trim(last == std::string_view::npos ? line : line.substr(0, last)));
+                line = last == std::string_view::npos ? std::string_view{} : line.substr(last);
             }
+            const auto type = word(line);
+            if (!type || !trim(line).empty()) return std::unexpected(std::string("a FILE line needs its track type"));
+            std::string kind = *type;
+            for (char& c : kind) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+            if (kind != "BINARY" && kind != "MOTOROLA" && kind != "WAVE" && kind != "AIFF" && kind != "MP3")
+                return std::unexpected(std::string("unknown CUE track type"));
             if (auto added = add(name); !added) return std::unexpected(added.error());
         }
         if (out.size() == 1) return std::unexpected(std::string("the .cue names no track files"));
@@ -861,17 +953,31 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(std::stri
             if (line.empty()) continue;
             if (first) {
                 first = false;
-                for (const char c : line) {
-                    if (c < '0' || c > '9') return std::unexpected(std::string("the .gdi doesn't start with its number of tracks"));
-                    count = count * 10 + static_cast<std::size_t>(c - '0');
-                }
+                const auto [end, error] = std::from_chars(line.data(), line.data() + line.size(), count);
+                if (error != std::errc{} || end != line.data() + line.size())
+                    return std::unexpected(std::string("invalid or oversized .gdi track count"));
                 continue;
             }
             // number, start sector, type, sector size, file name, offset
-            for (int i = 0; i < 4; ++i)
-                if (!word(line)) return std::unexpected(std::string("a .gdi track line is cut short"));
+            uint64_t metadata[4]{};
+            for (auto& field : metadata) {
+                const auto token = word(line);
+                if (!token || token->empty()) return std::unexpected(std::string("a .gdi track line is cut short"));
+                const auto [end, error] = std::from_chars(token->data(), token->data() + token->size(), field);
+                if (error != std::errc{} || end != token->data() + token->size())
+                    return std::unexpected(std::string("invalid numeric .gdi track metadata"));
+            }
+            if (metadata[0] != tracks + 1 || (metadata[2] != 0 && metadata[2] != 4) ||
+                (metadata[3] != 2048 && metadata[3] != 2352))
+                return std::unexpected(std::string("invalid .gdi track number, type or sector size"));
             const auto name = word(line);
             if (!name) return std::unexpected(std::string("a .gdi track line has no file name"));
+            const auto offset_text = word(line);
+            uint64_t offset = 0;
+            if (!offset_text || offset_text->empty()) return std::unexpected(std::string("a .gdi track line has no offset"));
+            const auto [end, error] = std::from_chars(offset_text->data(), offset_text->data() + offset_text->size(), offset);
+            if (error != std::errc{} || end != offset_text->data() + offset_text->size() || !trim(line).empty())
+                return std::unexpected(std::string("invalid .gdi track offset or trailing data"));
             if (auto added = add(*name); !added) return std::unexpected(added.error());
             ++tracks;
         }
@@ -889,6 +995,8 @@ inline std::string make_bundle_id(std::string_view game, std::uint32_t salt) {
     for (const char c : game)
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') clean += c;
     if (clean.empty()) clean = "game";
+    constexpr size_t overhead = std::string_view("io.github.qilinrecomp.").size() + 10;
+    if (clean.size() > 155 - overhead) clean.resize(155 - overhead);
     char hex[9];
     std::snprintf(hex, sizeof hex, "%08x", static_cast<unsigned>(salt));
     return "io.github.qilinrecomp." + clean + ".r" + hex;
@@ -928,19 +1036,19 @@ inline std::optional<Install> parse_install(std::string_view text) {
         const auto it = v.find(key);
         return it == v.end() ? std::string() : it->second;
     };
-    const auto number = [&](std::string_view key) -> std::int64_t {
+    const auto number = [&](std::string_view key) -> std::optional<std::int64_t> {
         const std::string s = get(key);
+        if (s.empty()) return 0;
         std::int64_t n = 0;
-        for (const char c : s) {
-            if (c < '0' || c > '9') return 0;
-            n = n * 10 + (c - '0');
-        }
+        const auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), n);
+        if (error != std::errc{} || end != s.data() + s.size() || n < 0) return std::nullopt;
         return n;
     };
     Install i;
-    i.installed = number("installed");
-    if (i.installed == 0) return std::nullopt;
-    i.expires = number("expires");
+    const auto installed = number("installed"), expires = number("expires");
+    if (!installed || !*installed || !expires) return std::nullopt;
+    i.installed = *installed;
+    i.expires = *expires;
     i.short_lived = get("short_lived") == "1";
     i.team = get("team");
     i.device = get("device");

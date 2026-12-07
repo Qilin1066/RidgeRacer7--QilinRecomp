@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -59,9 +60,12 @@ HostInput keys(std::initializer_list<const char*> held) {
     return in;
 }
 
+#include "settings_cross_regressions.inc"
+
 }  // namespace
 
 int main() {
+    test_cross_game_settings();
     // ---- The file ----
     const Settings d = default_settings();
     const std::string text = settings_text(d);

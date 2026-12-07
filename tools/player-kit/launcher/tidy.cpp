@@ -9,6 +9,13 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace qilin::launcher {
 
 namespace fs = std::filesystem;
@@ -26,7 +33,67 @@ std::string key(const fs::path& relative) {
     return s;
 }
 
-void remove_file(const fs::path& p, Tidied& out) {
+
+// Cleanup paths must remain below the download and must not traverse links.
+bool cleanup_path(const fs::path& top, const fs::path& path) {
+    std::error_code ec;
+    const auto base = fs::absolute(top, ec).lexically_normal();
+    if (ec) return false;
+    const auto candidate = fs::absolute(path, ec).lexically_normal();
+    if (ec) return false;
+    const auto relative = candidate.lexically_relative(base);
+    if (relative.empty() || relative == ".") return false;
+    for (const auto& part : relative) if (part == "..") return false;
+    const auto ordinary = [&](const fs::path& item) {
+        const auto status = fs::symlink_status(item, ec);
+        if (ec || !fs::exists(status) || fs::is_symlink(status)) return false;
+#if defined(_WIN32)
+        const DWORD attributes = GetFileAttributesW(item.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+#endif
+        return true;
+    };
+    fs::path current = base;
+    if (!ordinary(current)) return false;
+    for (const auto& part : relative) {
+        current /= part;
+        if (!ordinary(current)) return false;
+    }
+    return true;
+}
+
+// Only remove a legacy record after a successful migration or after confirming
+// that a regular destination already holds a remembered path.
+bool migrate_disc(const Kit& kit, const fs::path& old, Tidied& out) {
+    if (!cleanup_path(kit.top, old)) return false;
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(old, ec)) || ec) return false;
+    const auto destination = kit.disc_file();
+    const auto status = fs::symlink_status(destination, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+        out.problems.push_back("cannot inspect remembered disc: " + ec.message()); return false;
+    }
+    if (fs::exists(status)) {
+        if (!fs::is_regular_file(status)) { out.problems.push_back("remembered disc destination is not a regular file"); return false; }
+        if (fs::equivalent(old, destination, ec)) return false;
+        const auto remembered = read_file(destination);
+        if (!remembered) { out.problems.push_back(remembered.error()); return false; }
+        if (!trim(*remembered).empty()) return true;
+    }
+    const auto text = read_file(old);
+    if (!text) { out.problems.push_back(text.error()); return false; }
+    std::string_view line = trim(*text);
+    if (line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);
+    line = trim(line.substr(0, line.find('\n')));
+    if (line.empty()) return true;
+    if (const auto result = write_file(destination, line); !result) {
+        out.problems.push_back(result.error()); return false;
+    }
+    return true;
+}
+
+void remove_file(const fs::path& top, const fs::path& p, Tidied& out) {
+    if (!cleanup_path(top, p)) return;
     std::error_code ec;
     const fs::file_status st = fs::symlink_status(p, ec);
     if (ec || !fs::is_regular_file(st)) return;  // missing, a folder or a link: left alone
@@ -38,7 +105,7 @@ void remove_file(const fs::path& p, Tidied& out) {
 // left empty.
 void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std::string>& listed, Tidied& out) {
     std::error_code ec;
-    if (!fs::is_directory(fs::symlink_status(folder, ec))) return;
+    if (!cleanup_path(top, folder) || !fs::is_directory(fs::symlink_status(folder, ec))) return;
     std::vector<fs::path> files, folders;
     for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::file_status st = it->symlink_status(ec);
@@ -50,12 +117,12 @@ void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std
         if (fs::is_directory(st)) folders.push_back(it->path());
         else if (fs::is_regular_file(st) && !listed.contains(key(it->path().lexically_relative(top)))) files.push_back(it->path());
     }
-    for (const fs::path& f : files) remove_file(f, out);
+    for (const fs::path& f : files) remove_file(top, f, out);
     // Deepest first, so a folder emptied by its children goes too.
     std::ranges::sort(folders, [](const fs::path& a, const fs::path& b) { return a.native().size() > b.native().size(); });
     for (const fs::path& d : folders) {
         std::error_code e;
-        if (fs::is_empty(d, e) && !e && fs::remove(d, e)) out.removed.push_back(d);
+        if (cleanup_path(top, d) && fs::is_empty(d, e) && !e && fs::remove(d, e)) out.removed.push_back(d);
     }
 }
 
@@ -85,45 +152,39 @@ Tidied tidy_folder(const Kit& kit) {
         }
     }
 
+    std::set<std::string> retained;
 #if defined(_WIN32)
     std::error_code ec;
     // The top: what older Windows downloads kept there.
     const fs::path old_game = kit.top / from_utf8(kit.exe);
     for (const fs::path& p : {kit.top / from_utf8("Play " + kit.title + ".bat"), old_game, fs::path(old_game).concat(".previous"),
                               fs::path(old_game).concat(".new"), kit.top / "run.log", kit.top / "run-errors.log"})
-        remove_file(p, out);
+        remove_file(kit.top, p, out);
 
     // work\: Ninja's files, and play.ps1's remembered disc, kept if the
     // launcher has none yet.
     const fs::path old_disc = kit.work / "disc.txt";
-    if (fs::is_regular_file(fs::symlink_status(old_disc, ec)) && !fs::exists(kit.disc_file(), ec)) {
-        if (const auto text = read_file(old_disc)) {
-            std::string_view line = trim(*text);
-            if (line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);  // Windows PowerShell's UTF-8 mark
-            if (!line.empty()) (void)write_file(kit.disc_file(), std::string(trim(line)));
-        }
+    if (!migrate_disc(kit, old_disc, out)) retained.insert(key(fs::absolute(old_disc).lexically_normal()));
+    for (const char* name : {"disc.txt", "disc.txt.tmp", "build.ninja", ".ninja_log", ".ninja_deps"}) {
+        const auto path = kit.work / name;
+        if (!retained.contains(key(fs::absolute(path).lexically_normal()))) remove_file(kit.top, path, out);
     }
-    for (const char* name : {"disc.txt", "disc.txt.tmp", "build.ninja", ".ninja_log", ".ninja_deps"}) remove_file(kit.work / name, out);
     for (fs::directory_iterator it(kit.work / "obj", ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().extension() == ".d") remove_file(it->path(), out);  // Ninja's dependency files
+        if (it->path().extension() == ".d") remove_file(kit.top, it->path(), out);  // Ninja's dependency files
 #endif
 
     // This project's own leftovers, as its game.txt names them: where an
     // older download remembered the player's data (taken over if the
     // launcher remembers none yet), then the files themselves.
     for (const std::string& rel : kit.old_input_files) {
-        const fs::path old = kit.top / from_utf8(rel);
-        std::error_code e;
-        if (!fs::is_regular_file(fs::symlink_status(old, e)) || fs::exists(kit.disc_file(), e)) continue;
-        if (const auto text = read_file(old)) {
-            std::string_view line = trim(*text);
-            if (line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);  // Windows PowerShell's UTF-8 mark
-            line = trim(line.substr(0, std::min(line.find('\n'), line.size())));
-            if (!line.empty()) (void)write_file(kit.disc_file(), std::string(line));
-        }
+        const auto old = kit.top / from_utf8(rel);
+        if (migrate_disc(kit, old, out)) remove_file(kit.top, old, out);
+        else retained.insert(key(fs::absolute(old).lexically_normal()));
     }
-    for (const std::string& rel : kit.old_input_files) remove_file(kit.top / from_utf8(rel), out);
-    for (const std::string& rel : kit.old_files) remove_file(kit.top / from_utf8(rel), out);
+    for (const std::string& rel : kit.old_files) {
+        const auto old = kit.top / from_utf8(rel);
+        if (!retained.contains(key(fs::absolute(old).lexically_normal()))) remove_file(kit.top, old, out);
+    }
     return out;
 }
 

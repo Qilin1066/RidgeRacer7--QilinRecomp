@@ -6,6 +6,7 @@
 #include <cmath>
 #include <fstream>
 #include <sstream>
+#include <set>
 #include <system_error>
 
 #include "qilin/host/pad.hpp"
@@ -243,12 +244,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     std::istringstream in(text);
     std::string line, section;
     bool seen[kControlCount] = {};
+    std::set<std::string> scalar_seen;
     for (int n = 1; std::getline(in, line); ++n) {
       const auto one = [&]() -> bool {
         const auto fail = [&](const std::string& why) {
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);  // (a byte-order mark, as some editors save)
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
@@ -284,6 +287,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
+        if (!section.empty() && section != "controls" && section != "?" && !scalar_seen.insert(section + "." + name).second)
+            return fail("'" + name + "' is set twice");
         if (section.empty()) return fail("'" + name + "' comes before any [section]");
         if (section == "?") return true;  // under a section that isn't one (said once, at its line)
         const std::string v = lower(value);

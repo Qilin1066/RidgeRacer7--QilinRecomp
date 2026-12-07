@@ -78,6 +78,10 @@ qilin_launcher_target(qilin_launcher_core)
 # on every system it is built for (not a cross-compile), and the project's
 # recompiler's `identify`.
 if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(qilin_launcher_cleanup_test ${QILIN_LAUNCHER_DIR}/cleanup_regression_test.cpp)
+    target_link_libraries(qilin_launcher_cleanup_test PRIVATE qilin_launcher_core)
+    qilin_launcher_target(qilin_launcher_cleanup_test)
+    add_test(NAME qilin_launcher_cleanup_test COMMAND qilin_launcher_cleanup_test "${CMAKE_CURRENT_BINARY_DIR}/cleanup-check")
     add_executable(qilin_launcher_stub ${QILIN_LAUNCHER_DIR}/test_stub.cpp)
     add_executable(qilin_launcher_build_test ${QILIN_LAUNCHER_DIR}/launcher_build_test.cpp)
     target_link_libraries(qilin_launcher_build_test PRIVATE qilin_launcher_core)

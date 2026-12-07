@@ -8,6 +8,7 @@
 // input); the formats' channels as their names give them, 16-bit texels big-endian; DXT as on a PC.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -163,6 +164,30 @@ void test_dxt() {
         CHECK(texel(t, 0, 0)[3] == 0xff && texel(t, 1, 0)[3] == 0x00 && texel(t, 2, 0)[3] == (6 * 255) / 7);
         CHECK(texel(t, 2, 0)[0] == 0xff);
     }
+}
+
+void test_float_texture() {
+    // X32_FLOAT words stay floating point on upload; padding is not a texel.
+    const auto t = unit(0x9c | kLinear, 2, 2, 12, kIdentity);
+    CHECK(rr7::texture_extent(t) == 24u);
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->bytes == 16);
+    const std::vector<uint8_t> memory{0x80,0,0,0, 0x3f,0,0,0, 0xde,0xad,0xbe,0xef,
+                                      0x40,0x10,0,0, 0x7f,0xc1,0x23,0x45, 0,0,0,0};
+    if (layout) {
+        std::array<uint32_t,4> words{};
+        rr7::decode_texels(*layout, memory.data(), reinterpret_cast<uint8_t*>(words.data()));
+        CHECK(words == (std::array<uint32_t,4>{0x80000000,0x3f000000,0x40100000,0x7fc12345}));
+        const auto preview = decode(t, memory);
+        CHECK(texel(preview,0,0) == (Rgba{0,0,0,0}));
+        CHECK(texel(preview,1,0) == (Rgba{128,128,128,128}));
+        CHECK(texel(preview,0,1) == (Rgba{255,255,255,255}));
+        CHECK(texel(preview,1,1) == (Rgba{0,0,0,0}));
+    }
+    // The descriptor that stopped the reporter's race must be a recognized layout.
+    auto reported = unit(0x9c | kLinear, 16, 16, 64, kIdentity);
+    reported.format = 0x0001bc29;
+    CHECK(rr7::texture_layout(reported).has_value());
 }
 
 void test_swizzled() {
@@ -565,6 +590,7 @@ void test_read_indices() {
 }  // namespace
 
 int main() {
+    test_float_texture();
     test_read_indices();
     test_a8r8g8b8();
     test_sixteen_bits();

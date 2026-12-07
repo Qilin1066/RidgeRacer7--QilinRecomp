@@ -4,6 +4,8 @@
 
 #include <charconv>
 #include <compare>
+#include <algorithm>
+#include <cmath>
 #include <expected>
 #include <optional>
 #include <string>
@@ -24,6 +26,7 @@ struct Version {
 
 namespace detail {
 inline bool read_number(std::string_view& s, unsigned& out) {
+    if (s.empty() || (s.size() > 1 && s[0] == '0' && s[1] >= '0' && s[1] <= '9')) return false;
     const char* end = s.data() + s.size();
     const auto [p, ec] = std::from_chars(s.data(), end, out);
     if (ec != std::errc{} || p == s.data()) return false;
@@ -47,6 +50,9 @@ inline std::optional<Version> parse_version(std::string_view s, bool exact = fal
     if (exact || !s.starts_with('-')) return std::nullopt;
     s.remove_prefix(1);
     if (!detail::read_number(s, v.ahead) || !s.starts_with("-g") || s.size() < 3) return std::nullopt;
+    s.remove_prefix(2);
+    if (!std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }))
+        return std::nullopt;
     return v;
 }
 
@@ -93,12 +99,17 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
             if (a.string_or("name", "") != want) continue;
             const std::string_view url = a.string_or("browser_download_url", "");
             if (!url.starts_with("https://")) continue;
+            if (url.size() <= 8 || url[8] == '/' || url[8] == '?' || url[8] == '#') continue;
+            if (std::ranges::any_of(url, [](unsigned char c) { return c <= 32 || c == 127; })) continue;
             Release found;
             found.version = *v;
             found.tag = std::string(tag);
             found.asset_name = want;
             found.asset_url = std::string(url);
-            if (const json::Value* size = a.find("size"); size && size->is_number()) found.asset_size = size->number;
+            if (const json::Value* size = a.find("size")) {
+                if (!size->is_number() || size->number < 0 || size->number > 9007199254740991.0 || std::floor(size->number) != size->number) continue;
+                found.asset_size = size->number;
+            }
             best = std::move(found);
             break;
         }

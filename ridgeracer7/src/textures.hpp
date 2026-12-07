@@ -45,7 +45,9 @@ std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const ui
 // The same in two steps, for decoding into memory of the caller's (the renderer's arena, on a worker thread): the layout,
 // which checks the texture and places its levels without reading it, and the texels, written at `out` (layout.bytes of
 // them), which can't fail. The layout holds all the decode needs of the unit.
+// X32_FLOAT uploads native float words, with its channel remap applied by the image view; other formats upload RGBA8.
 inline constexpr uint32_t kMostTextureLevels = 16;
+inline constexpr uint32_t kTextureX32Float = 28;
 struct TextureLayout {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
@@ -56,6 +58,7 @@ struct TextureLayout {
     // {A, R, G, B, 0, 255}.
     uint32_t address = 0, format = 0, pitch = 0;
     bool linear = false, as_stored = false;
+    bool float32 = false;
     std::array<uint8_t, 4> pick{};
 };
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);

@@ -12,12 +12,14 @@
 //                  earlier run recorded there made ahead (waited for before the first frame)
 //     --expect-ahead  fails unless every pipeline drawn with was made ahead (a second run on the same folder)
 //     --native-write  checks that native output holds off page changes until its guard is released
+//     --float-texture checks X32_FLOAT uploads and their scalar channel remapping
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,6 +45,8 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false;
+bool g_float_texture = false;
+uint32_t g_float_views = 0;
 constexpr uint32_t kIo = 0x20000000u, kIoSize = 16u << 20;  // main memory the RSX reads: the command stream
 uint32_t io_address(uint32_t offset) { return offset < kIoSize ? kIo + offset : 0; }
 
@@ -344,7 +348,15 @@ void stub_vulkan() {
         p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
     };
     vkCreateImage = [](VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* out) { return *out = fake_handle<VkImage>(), VK_SUCCESS; };
-    vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* out) { return *out = fake_handle<VkImageView>(), VK_SUCCESS; };
+    vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
+        if (g_float_texture && info->format == VK_FORMAT_R32_SFLOAT) {
+            if (info->components.r != VK_COMPONENT_SWIZZLE_R || info->components.g != VK_COMPONENT_SWIZZLE_R ||
+                info->components.b != VK_COMPONENT_SWIZZLE_R || info->components.a != VK_COMPONENT_SWIZZLE_R)
+                qilin::rt::fatal("X32_FLOAT view does not replicate its scalar channel");
+            ++g_float_views;
+        }
+        return *out = fake_handle<VkImageView>(), VK_SUCCESS;
+    };
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
     vkCreateSampler = [](VkDevice, const VkSamplerCreateInfo* info, const VkAllocationCallbacks*, VkSampler* out) {
@@ -708,6 +720,9 @@ void fill_guest() {
             m[rr7::kRsxLocal + kIndices + d * 512 + 2 * i + 1] = static_cast<uint8_t>(index);
         }
     for (uint32_t i = 0; i < kTextureCount * 32768; ++i) m[rr7::kRsxLocal + kTextures + i] = static_cast<uint8_t>(i * 2654435761u >> 24);
+    if (g_float_texture)
+        for (uint32_t i = 0; i < kTextureCount * 32768; i += 4)
+            put_be32(m + rr7::kRsxLocal + kTextures + i, f(static_cast<float>(i % 257) / 64.0f - 1.0f));
     for (uint32_t d = 0; d < kDraws; ++d) {
         const std::vector<uint8_t> program = fragment_microcode(d % kFragmentPrograms, d);
         std::memcpy(m + rr7::kRsxLocal + kFragment + d * 128, program.data(), program.size());
@@ -760,9 +775,11 @@ std::vector<uint32_t> frame_commands() {
         for (uint32_t u = 0; u < (d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
             const uint32_t which = (d * 7 + u * 13) % kTextureCount;
             const bool dxt = which % 2 == 0;
-            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
-                                       dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
-            s.method(0x1840 + 4 * u, {1u << 20});
+            const uint32_t format = g_float_texture ? 0xbcu : dxt ? 0x86u : 0x85u;
+            const uint32_t rect = g_float_texture ? (64u << 16 | 128u) : dxt ? (256u << 16 | 256u) : (128u << 16 | 128u);
+            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | format << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+                                       rect, 0});
+            s.method(0x1840 + 4 * u, {1u << 20 | (g_float_texture ? 256u : 0u)});
         }
         s.method(0x1fd8, {1});
         // The arrays: each draw's vertices.
@@ -845,13 +862,19 @@ int main(int argc, char** argv) {
     std::string pipelines;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--frames" && i + 1 < argc) frames = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        if (a == "--frames" && i + 1 < argc) {
+            const std::string_view value = argv[++i];
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), frames);
+            if (value.empty() || error != std::errc{} || end != value.data() + value.size() || !frames)
+                return std::fprintf(stderr, "--frames requires a positive 32-bit decimal integer\n"), 2;
+        }
         else if (a == "--lazy") g_lazy = true;
         else if (a == "--touch") g_lazy = touch = true;
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
+        else if (a == "--float-texture") g_float_texture = true;
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-texture] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -923,6 +946,7 @@ int main(int argc, char** argv) {
     time(Depth::parse, "commands only (rsx_state.hpp: run_command)");
     time(Depth::gather, "commands and draws gathered (gather_draw)");
     time(Depth::draw, "commands, gathered and drawn (renderer, stubs)");
+    if (g_float_texture && !g_float_views) return std::fprintf(stderr, "no floating-point texture views were created\n"), 1;
     if (native_write) {
         using namespace std::chrono_literals;
         // Exercise the real renderer, including its page-watch and surface
@@ -1021,7 +1045,7 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(counted.pipelines_drawing), pipelines.c_str());
     }
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
-    if (g_vk_draws != uint64_t{kDraws} * (frames + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
+    if (g_vk_draws != uint64_t{kDraws} * (uint64_t{frames} + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
     return 0;

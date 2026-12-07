@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -20,13 +21,13 @@ std::string what(const char* format, uint32_t value) {
 // The formats taken (the format word's bits 8 to 12), with their bytes per texel, or per 4 by 4 block when compressed.
 // B8 (1) is NV40's L8: its byte is in source channel B, the only one Mesa's nouveau driver reads (its nv30_format.c), so a
 // remap that takes another channel of it is refused.
-enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8 };
+enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8, kX32Float = kTextureX32Float };
 bool compressed(uint32_t f) { return f == kDxt1 || f == kDxt23 || f == kDxt45; }
 uint32_t unit_bytes(uint32_t f) {
     switch (f) {
     case kB8: return 1;
     case kA1R5G5B5: case kA4R4G4B4: case kR5G6B5: return 2;
-    case kA8R8G8B8: return 4;
+    case kA8R8G8B8: case kX32Float: return 4;
     case kDxt1: return 8;
     case kDxt23: case kDxt45: return 16;
     default: return 0;
@@ -42,10 +43,14 @@ uint8_t expand(uint32_t v, unsigned bits) {  // n bits to 8 by repeating the hig
 
 // One texel of an uncompressed format, big-endian in memory, as A, R, G, B.
 void texel(uint32_t f, const uint8_t* p, uint8_t* argb) {
+    if (f == kB8) {
+        argb[0] = argb[1] = argb[2] = 0;
+        argb[3] = p[0];
+        return;  // B8 has one byte; do not read the following texel.
+    }
     const uint32_t h = (uint32_t{p[0]} << 8) | p[1];
     switch (f) {
     case kA8R8G8B8: argb[0] = p[0], argb[1] = p[1], argb[2] = p[2], argb[3] = p[3]; break;
-    case kB8: argb[0] = argb[1] = argb[2] = 0, argb[3] = p[0]; break;
     case kA1R5G5B5: argb[0] = (h >> 15) ? 255 : 0, argb[1] = expand(h >> 10, 5), argb[2] = expand(h >> 5, 5), argb[3] = expand(h, 5); break;
     case kA4R4G4B4: argb[0] = expand(h >> 12, 4), argb[1] = expand(h >> 8, 4), argb[2] = expand(h >> 4, 4), argb[3] = expand(h, 4); break;
     case kR5G6B5: argb[0] = 255, argb[1] = expand(h >> 11, 5), argb[2] = expand(h >> 5, 6), argb[3] = expand(h, 5); break;
@@ -107,6 +112,7 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     if (cube && (t.rect >> 16) != (t.rect & 0xffff)) return std::unexpected(std::string("a cube map that isn't square"));
     const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, levels = (t.format >> 16) & 0xffff, depth = t.control3 >> 20, pitch = t.control3 & 0xfffff;
     if (!width || !height || !levels) return std::unexpected(what("a texture with no texels (%08x)", t.rect));
+    if (levels > kMostTextureLevels) return std::unexpected(what("a texture of %u levels", levels));
     if (depth != 1) return std::unexpected(what("a texture of depth %u", depth));
     if (linear && !compressed(f) && levels > 1) return std::unexpected(std::string("a linear texture with mipmaps"));
     if (!linear && !compressed(f) && !(std::has_single_bit(width) && std::has_single_bit(height))) return std::unexpected(std::string("a swizzled texture whose sides aren't powers of two"));
@@ -126,6 +132,7 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
             }
         }
     }
+    if (at > (uint64_t{1} << 32) - t.address) return std::unexpected(std::string("a texture extending beyond guest memory"));
     return at;
 }
 
@@ -151,12 +158,12 @@ std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     if (!extent) return std::unexpected(extent.error());
     TextureLayout out;
     out.format = (t.format >> 8) & 0x1f;
+    out.float32 = out.format == kX32Float;
     out.linear = (t.format >> 13) & 1;
     // (Checked by texture_extent.)
     out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
     out.faces = (t.format & 4) ? 6 : 1;
     out.address = t.address, out.guest_bytes = *extent;
-    if (out.levels > kMostTextureLevels) return std::unexpected(what("a texture of %u levels", out.levels));
     // The remap: each output (A, R, G, B) zero, one, or one of the inputs (A, R, G, B).
     uint32_t source[4], kind[4];
     for (unsigned c = 0; c < 4; ++c) source[c] = (t.remap >> (2 * c)) & 3, kind[c] = (t.remap >> (8 + 2 * c)) & 3;
@@ -220,6 +227,16 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];
+                    if (layout.float32) {
+                        // Preserve the IEEE word, including signs, values outside 0..1 and NaN payloads.
+                        uint8_t* q = rgba + size_t{y} * w * 4;
+                        for (uint32_t x = 0; x < w; ++x) {
+                            const uint8_t* p = row + xs[x];
+                            const uint32_t word = uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
+                            std::memcpy(q + 4 * size_t{x}, &word, 4);
+                        }
+                        continue;
+                    }
                     if (f == kA8R8G8B8 && layout.as_stored) {
                         // A, R, G, B in memory to R, G, B, A: a word turned by a byte (on a little-endian host, as load32 assumes).
                         uint8_t* q = rgba + size_t{y} * w * 4;
@@ -250,6 +267,15 @@ std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const ui
     Texels out{layout->width, layout->height, layout->levels, layout->faces, std::vector<uint8_t>(layout->bytes),
                std::vector<size_t>(layout->level_offset.begin(), layout->level_offset.begin() + static_cast<std::ptrdiff_t>(placed)), layout->guest_bytes};
     decode_texels(*layout, memory, out.rgba.data());
+    if (layout->float32) {
+        // This convenience reader is for RGBA8 previews. The renderer uses decode_texels directly.
+        for (size_t at = 0; at < out.rgba.size(); at += 4) {
+            float value;
+            std::memcpy(&value, out.rgba.data() + at, 4);
+            const uint8_t grey = std::isnan(value) || value <= 0 ? 0 : value >= 1 ? 255 : static_cast<uint8_t>(std::lround(value * 255));
+            for (unsigned c = 0; c < 4; ++c) out.rgba[at + c] = layout->pick[c] < 4 ? grey : layout->pick[c] == 4 ? 0 : 255;
+        }
+    }
     return out;
 }
 

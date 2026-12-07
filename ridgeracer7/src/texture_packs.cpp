@@ -64,6 +64,8 @@ TexturePacks::TexturePacks() : thread_([this] { run(); }) {}
 TexturePacks::~TexturePacks() {
     {
         const std::lock_guard lock(m_);
+        // Finish requested dumps before joining; obsolete loads need no shutdown I/O.
+        std::erase_if(queue_, [](const Job& job) { return !job.save; });
         stop_ = true;
     }
     work_.notify_all();
@@ -86,8 +88,16 @@ bool TexturePacks::update() {
         const std::lock_guard lock(asked_m_);
         if (asked_) {
             asked_ = false;
+            if (dump_ != asked_dump_) dumped_.clear();
             load_ = asked_load_, dump_ = asked_dump_;
             ++generation_;
+            // A reload makes pending replacements obsolete. Keep requested saves,
+            // but stop spending I/O and decode time on the old load generation.
+            {
+                const std::lock_guard jobs(m_);
+                std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
+            }
+
             index_.clear(), ready_.clear(), requested_.clear();
             // The load folder's files named as pack_name names them, in it or in folders in it. (Two for one texture stop
             // the game, naming both: which was meant can't be known.)
@@ -153,7 +163,7 @@ void TexturePacks::run() {
         {
             std::unique_lock lock(m_);
             work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-            if (stop_) return;
+            if (stop_ && queue_.empty()) return;
             job = std::move(queue_.front());
             queue_.pop_front();
         }

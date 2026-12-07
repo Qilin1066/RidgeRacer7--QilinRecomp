@@ -8,6 +8,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <locale>
+#include <sstream>
+#include <cmath>
+#include <set>
 #include <cstdlib>
 #include <expected>
 #include <string>
@@ -34,7 +38,7 @@ struct Value {
     bool is_array() const { return kind == Kind::Array; }
     bool is_object() const { return kind == Kind::Object; }
 
-    // An object's member by name (the first, if repeated); nullptr if there
+    // An object's member by name (duplicate keys are rejected); nullptr if there
     // is none or this isn't an object.
     const Value* find(std::string_view key) const;
     // A member's string or boolean, or the fallback if it's missing or of
@@ -135,6 +139,7 @@ private:
     }
 
     bool object(Value& out, int depth) {
+        std::set<std::string> keys;
         out.kind = Value::Kind::Object;
         ++at_;  // {
         space();
@@ -147,6 +152,7 @@ private:
             if (at_ >= s_.size() || s_[at_] != '"') return stop("an object's key isn't a string");
             Member m;
             if (!string(m.key)) return false;
+            if (!keys.insert(m.key).second) return stop("a duplicate object key");
             space();
             if (at_ >= s_.size() || s_[at_] != ':') return stop("no ':' after an object's key");
             ++at_;
@@ -236,6 +242,23 @@ private:
             }
             if (static_cast<unsigned char>(c) < 0x20) return stop("a control character inside a string");
             if (c != '\\') {
+                const auto lead = static_cast<unsigned char>(c);
+                if (lead >= 0x80) {
+                    const size_t length = lead >= 0xC2 && lead <= 0xDF ? 2 : lead >= 0xE0 && lead <= 0xEF ? 3 :
+                                          lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+                    if (!length || length > s_.size() - at_) return stop("invalid UTF-8");
+                    uint32_t cp = lead & (0x7Fu >> length);
+                    for (size_t i = 1; i < length; ++i) {
+                        const auto next = static_cast<unsigned char>(s_[at_ + i]);
+                        if ((next & 0xC0) != 0x80) return stop("invalid UTF-8 continuation");
+                        cp = (cp << 6) | (next & 0x3F);
+                    }
+                    if ((length == 3 && cp < 0x800) || (length == 4 && cp < 0x10000) ||
+                        (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return stop("invalid UTF-8 code point");
+                    out.append(s_.substr(at_, length));
+                    at_ += length;
+                    continue;
+                }
                 out += c;
                 ++at_;
                 continue;
@@ -294,8 +317,11 @@ private:
             if (!digits()) return stop("a number with no digits in its exponent");
         }
         out.kind = Value::Kind::Number;
-        const std::string text(s_.substr(start, at_ - start));
-        out.number = std::strtod(text.c_str(), nullptr);
+        // A private classic locale also works on the minimum Apple libc++,
+        // without requiring floating-point from_chars or changing process locale.
+        std::istringstream number_text(std::string(s_.substr(start, at_ - start)));
+        number_text.imbue(std::locale::classic());
+        if (!(number_text >> out.number) || !std::isfinite(out.number)) return stop("number out of range");
         return true;
     }
 };

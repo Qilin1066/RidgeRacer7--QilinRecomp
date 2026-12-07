@@ -4,6 +4,7 @@
 //
 //   qilin_launcher_test json | version | kit | ios
 #include <cmath>
+#include <clocale>
 #include <cstdio>
 #include <cstring>
 #include <optional>
@@ -28,6 +29,8 @@ void check(bool ok, const char* what, int line) {
     ++failures;
 }
 #define CHECK(x) check((x), #x, __LINE__)
+
+#include "cross_repo_regressions.inc"
 
 void test_json() {
     {
@@ -204,6 +207,7 @@ void test_kit() {
 // ones marked "assumed" in ios_text.hpp are this project's best reading, to
 // be confirmed on a Mac with Xcode and an iPad.
 void test_ios() {
+    test_cross_repo_regressions();
     using namespace qilin::launcher::ios;
 
     // `xcrun devicectl list devices --json-output`: one iPad ready, one

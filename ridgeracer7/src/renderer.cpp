@@ -1072,7 +1072,7 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
 // the pool (`slot` says where).
 host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TexturePool& pool, TexturePool::Slot& slot) {
     host::Image im;
-    im.format = VK_FORMAT_R8G8B8A8_UNORM, im.width = t.width, im.height = t.height, im.levels = t.levels;
+    im.format = t.scalar_float() ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM, im.width = t.width, im.height = t.height, im.levels = t.levels;
     const bool cube = t.faces == 6;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ici.flags = cube ? VkImageCreateFlags{VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT} : VkImageCreateFlags{0};
@@ -1084,6 +1084,13 @@ host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TextureP
     slot = pool.bind(gpu, im.image, im.memory);
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = im.format;
+    if (t.scalar_float()) {
+        // RSX X32_FLOAT exposes X in all four source channels before remapping.
+        const auto channel = [](uint8_t pick) {
+            return pick == 4 ? VK_COMPONENT_SWIZZLE_ZERO : pick == 5 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
+        };
+        vci.components = {channel(t.pick[0]), channel(t.pick[1]), channel(t.pick[2]), channel(t.pick[3])};
+    }
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, cube ? 6u : 1u};
     host::check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
     return im;
@@ -2583,7 +2590,7 @@ void renderer_draw(const Draw& d) {
             }
             // Texture packs: a 2D texture from guest memory is decoded again when the packs have changed since it was last
             // looked at, or its replacement has been read since (texture_packs.hpp).
-            if (!held && r.packs.active() && !((fs.cube_textures >> u) & 1) && up.cached->hash) {
+            if (((t.format >> 8) & 0x1f) != 28 && !held && r.packs.active() && !((fs.cube_textures >> u) & 1) && up.cached->hash) {
                 if (up.cached->pack_generation != r.packs.generation())
                     up.cached->pack_generation = r.packs.generation(), up.decode = true;
                 else if (up.cached->pack_waiting &&
@@ -2613,7 +2620,7 @@ void renderer_draw(const Draw& d) {
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
         up.replacement = nullptr, up.dump_name.clear();
-        if (r.packs.active() && up.texels.faces == 1 && up.cached->hash) {
+        if (!up.texels.scalar_float() && r.packs.active() && up.texels.faces == 1 && up.cached->hash) {
             const std::string name = pack_name(up.texels.width, up.texels.height, pack_key(up.cached->hash, t.format, t.remap));
             up.cached->pack_waiting = r.packs.has(name);
             if (const PackImage* p = up.cached->pack_waiting ? r.packs.replacement(name, up.texels.levels > 1) : nullptr) {

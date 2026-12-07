@@ -20,7 +20,8 @@ struct TextureUnit {
     bool enabled() const { return control0 >> 31; }
 };
 
-// A texture's texels as RGBA8, every level one after the other, and what each level is.
+// A texture's texels as RGBA8, or native-endian scalar float32 for X32_FLOAT (the image view applies its remap),
+// every level one after the other, and what each level is.
 struct Texels {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
@@ -49,7 +50,8 @@ inline constexpr uint32_t kMostTextureLevels = 16;
 struct TextureLayout {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
-    size_t bytes = 0;    // the RGBA8 texels, every level one after the other
+    bool scalar_float() const { return format == 28; }  // RSX X32_FLOAT
+    size_t bytes = 0;    // RGBA8 or native-endian scalar float32, every level one after the other
     std::array<size_t, 6 * kMostTextureLevels> level_offset{};
     size_t guest_bytes = 0;  // how much of guest memory the texture covers
     // What decode_texels reads: the texels' address, format, pitch, and each channel out (R, G, B, A) as an index into

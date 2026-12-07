@@ -5,13 +5,14 @@
 // indices, constants and push constants, the texels uploaded, the pipelines' state, the surfaces written back), so that a
 // change meant to be faster can be shown to give the GPU exactly the same.
 //
-//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--pipelines FOLDER [--expect-ahead]]
+//   ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead]]
 //     --lazy       surfaces are written back when touched (as when faults are handled), not at every flush
 //     --touch      ...and touched after every frame, as the game reading a surface would (implies --lazy)
 //     --pipelines  the pipelines made are recorded in FOLDER (as the game records them in its data folder), and those an
 //                  earlier run recorded there made ahead (waited for before the first frame)
 //     --expect-ahead  fails unless every pipeline drawn with was made ahead (a second run on the same folder)
 //     --native-write  checks that native output holds off page changes until its guard is released
+//     --float-textures  checks X32_FLOAT image formats, remapped views and exact upload bytes
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -42,7 +43,9 @@ namespace {
 // ---- The guest: its address space, the RSX's mapping of main memory ----
 
 qilin::rt::AddressSpace* g_space = nullptr;
-bool g_lazy = false;
+bool g_lazy = false, g_float_textures = false;
+uint32_t g_float_images = 0, g_float_views = 0, g_float_remapped_views = 0, g_float_uploads = 0;
+std::unordered_map<VkImage, VkFormat> g_image_formats;
 constexpr uint32_t kIo = 0x20000000u, kIoSize = 16u << 20;  // main memory the RSX reads: the command stream
 uint32_t io_address(uint32_t offset) { return offset < kIoSize ? kIo + offset : 0; }
 
@@ -343,8 +346,23 @@ void stub_vulkan() {
     vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
         p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
     };
-    vkCreateImage = [](VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* out) { return *out = fake_handle<VkImage>(), VK_SUCCESS; };
-    vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* out) { return *out = fake_handle<VkImageView>(), VK_SUCCESS; };
+    vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
+        *out = fake_handle<VkImage>();
+        if (g_float_textures) g_image_formats[*out] = info->format;
+        if (g_float_textures && info->format == VK_FORMAT_R32_SFLOAT && info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ++g_float_images;
+        return VK_SUCCESS;
+    };
+    vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
+        if (g_float_textures && info->format == VK_FORMAT_R32_SFLOAT && info->subresourceRange.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+            const auto& c = info->components;
+            if (c.g != VK_COMPONENT_SWIZZLE_R || c.b != VK_COMPONENT_SWIZZLE_R)
+                qilin::rt::fatal("X32_FLOAT view lost scalar replication");
+            if (c.r == VK_COMPONENT_SWIZZLE_R && c.a == VK_COMPONENT_SWIZZLE_R) ++g_float_views;
+            else if (c.r == VK_COMPONENT_SWIZZLE_ZERO && c.a == VK_COMPONENT_SWIZZLE_ONE) ++g_float_remapped_views;
+            else qilin::rt::fatal("X32_FLOAT view lost remap selectors");
+        }
+        return *out = fake_handle<VkImageView>(), VK_SUCCESS;
+    };
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
     vkCreateSampler = [](VkDevice, const VkSamplerCreateInfo* info, const VkAllocationCallbacks*, VkSampler* out) {
@@ -569,9 +587,18 @@ void stub_vulkan() {
         for (uint32_t i = 0; i < indices; ++i) highest = std::max(highest, list[i]);
         digest_draw(highest + 1);
     };
-    vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer b, VkImage, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
+    vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer b, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
         rr7::renderer_vertices_read();  // (texels decoded off the RSX's thread: in the arena by the time the GPU copies them)
         const FakeBuffer* from = g_buffers.at(b);
+        if (g_float_textures && g_image_formats.at(image) == VK_FORMAT_R32_SFLOAT) {
+            ++g_float_uploads;
+            for (uint32_t i = 0; i < count; ++i)
+                for (size_t texel = 0; texel < size_t{copies[i].imageExtent.width} * copies[i].imageExtent.height; ++texel) {
+                    uint32_t bits;
+                    std::memcpy(&bits, from->memory + copies[i].bufferOffset + texel * 4, 4);
+                    if (bits != 0xc0200000u) qilin::rt::fatal("X32_FLOAT upload changed float bits or included row padding");
+                }
+        }
         for (uint32_t i = 0; i < count; ++i) digest(from->memory + copies[i].bufferOffset, size_t{copies[i].imageExtent.width} * copies[i].imageExtent.height * 4);
     };
 }
@@ -708,6 +735,10 @@ void fill_guest() {
             m[rr7::kRsxLocal + kIndices + d * 512 + 2 * i + 1] = static_cast<uint8_t>(index);
         }
     for (uint32_t i = 0; i < kTextureCount * 32768; ++i) m[rr7::kRsxLocal + kTextures + i] = static_cast<uint8_t>(i * 2654435761u >> 24);
+    if (g_float_textures)
+        for (uint32_t i = 0; i < kTextureCount; ++i)
+            for (uint32_t y = 0; y < 16; ++y)
+                for (uint32_t x = 0; x < 16; ++x) put_be32(m + rr7::kRsxLocal + kTextures + i * 32768 + y * 80 + x * 4, 0xc0200000u);
     for (uint32_t d = 0; d < kDraws; ++d) {
         const std::vector<uint8_t> program = fragment_microcode(d % kFragmentPrograms, d);
         std::memcpy(m + rr7::kRsxLocal + kFragment + d * 128, program.data(), program.size());
@@ -763,6 +794,12 @@ std::vector<uint32_t> frame_commands() {
             s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
             s.method(0x1840 + 4 * u, {1u << 20});
+            if (g_float_textures) {
+                s.method(0x1a04 + 32 * u, {0x0001bc29u});  // issue #7: X32_FLOAT, linear
+                s.method(0x1a10 + 32 * u, {which % 2 ? 0xa1e4u : 0xaae4u});
+                s.method(0x1a18 + 32 * u, {(16u << 16) | 16u});
+                s.method(0x1840 + 4 * u, {(1u << 20) | 80u});  // padded rows
+            }
         }
         s.method(0x1fd8, {1});
         // The arrays: each draw's vertices.
@@ -851,7 +888,8 @@ int main(int argc, char** argv) {
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
+        else if (a == "--float-textures") g_float_textures = true;
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -1022,6 +1060,12 @@ int main(int argc, char** argv) {
     }
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
     if (g_vk_draws != uint64_t{kDraws} * (frames + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
+    if (g_float_textures) {
+        if (!g_float_images || !g_float_views || !g_float_remapped_views || !g_float_uploads)
+            return std::fprintf(stderr, "float texture path was not exercised completely\n"), 1;
+        std::printf("float textures: %u images, %u replicated views, %u remapped views, %u uploads checked\n",
+                    g_float_images, g_float_views, g_float_remapped_views, g_float_uploads);
+    }
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
     return 0;

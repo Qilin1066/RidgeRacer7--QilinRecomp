@@ -216,6 +216,8 @@ A path is kept inside its mount point (`..` can't climb out), and a name under n
 
 ## When something goes wrong
 
+Native video output (`cellVdecGetPicture`) prepares the exact destination range with `renderer_guest_access` before copying YUV planes or converting ARGB. Film buffers are sampled as textures, so their pages can be read-only or overlap surfaces awaiting GPU write-back. As with native file I/O, those renderer states must be resolved before host code writes the buffer. Preparation happens outside the decoder mutex and uses the actual clipped byte count for short buffers. `ridgeracer7_film_test` checks this with protected guest pages and synthetic decoded pictures, without game data or a GPU.
+
 - **A bad memory access is reported** (`fault.cpp`): the guest address, the thread, and the lifted functions on the stack, found from the host's return addresses. Then the process stops, as for any other unknown. Before this a fault ended the process without a word.
 - `qilin lift --pc` makes lifted code note each instruction's address before it touches memory (`Cpu::pc`), and the report then names the instruction. It is slower, so it is for finding faults, not for playing.
 - `qilin lift --registers` goes further than `--pc`: the lifted code writes its registers back before every memory access, and the report prints all 32. Slow; it is what found the fault below. `RR7_DUMP=<addresses>` adds 96 bytes of guest memory at each to the report, and `RR7_CALLS=<thread id, or all>` logs every call a thread makes to the system with its arguments and result.

@@ -36,6 +36,7 @@
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -758,18 +759,25 @@ void cellVdecGetPicture(Cpu& c) {
     // The picture is written by the host, not the game: one larger than the game's block (in the heap) would run past it,
     // into memory not the game's, and stop it there (once, in one run of four, as a film started; why is not yet known).
     // Written only as far as the block goes, and told.
-    const uint64_t bytes = type == 3 ? p.y.size() + p.u.size() + p.v.size() : uint64_t{p.width} * p.height * 4;
+    uint64_t bytes = type == 3 ? p.y.size() + p.u.size() + p.v.size() : uint64_t{p.width} * p.height * 4;
     if (const uint64_t room = heap_room(out); room < bytes) {
         static std::atomic<int> told{0};
         if (told.fetch_add(1) < 8)
             qilin::rt::log("(film) cellVdecGetPicture: a %ux%u picture (%llu bytes, format %u) into %08x, %llu bytes before its block ends: cut short",
                            p.width, p.height, static_cast<unsigned long long>(bytes), type, out, static_cast<unsigned long long>(room));
         if (type == 3) {
-            std::memcpy(guest_memory() + out, p.y.data(), std::min<uint64_t>(room, p.y.size()));
+            bytes = std::min<uint64_t>(room, p.y.size());
+            renderer_guest_access(out, bytes);
+            std::memcpy(guest_memory() + out, p.y.data(), bytes);
             return;
         }
         p.height = static_cast<uint32_t>(room / (uint64_t{p.width} * 4));
+        bytes = uint64_t{p.width} * p.height * 4;
     }
+    // Video frames are also textures. Prepare the entire destination before a
+    // native copy/conversion, as cellFsRead does: it may be watched read-only or
+    // overlap a surface still on the GPU. Do this outside the decoder's lock.
+    renderer_guest_access(out, bytes);
     if (type == 3) {
         // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
         uint8_t* to = guest_memory() + out;

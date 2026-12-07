@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- Video frames now prepare their guest destination through the renderer before native YUV copies or ARGB conversion, including short-buffer output. This releases texture-page protection and resolves pending GPU write-backs before the decoder writes the next frame, addressing the film-buffer write fault reported in #5. A regression test exercises read-only destinations, all three YUV planes, ARGB conversion, clipped output, dropped frames and empty queues.
+
 ## [0.15.1] - 2026-12-07
 
 - Driver cache snapshot errors are nonfatal and bounded. Failed asynchronous saves are throttled, and synchronous saves wait for in-flight writes and retry pending work.

@@ -442,6 +442,12 @@ FetchContent_MakeAvailable(freetype)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 include(cmake/ffmpeg.cmake)
 
+add_executable(ridgeracer7_film_test ridgeracer7/tests/film_test.cpp ridgeracer7/src/guest_thread.cpp)
+target_include_directories(ridgeracer7_film_test PRIVATE runtime/include recomp/src ridgeracer7/src)
+target_link_libraries(ridgeracer7_film_test PRIVATE qilin_ffmpeg qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_film_test COMMAND ridgeracer7_film_test)
+set_tests_properties(ridgeracer7_film_test PROPERTIES TIMEOUT 20)
+
 add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
     ridgeracer7/src/audio.cpp

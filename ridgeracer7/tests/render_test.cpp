@@ -92,6 +92,82 @@ void test_a8r8g8b8() {
     CHECK(!rr7::decode_texture(unit(kA8R8G8B8 | kLinear, 2, 1, 8, 0xeae4), memory.data()));
 }
 
+void test_x32_float() {
+    // Issue #7's exact format word: linear X32_FLOAT, one level, 2D.
+    TextureUnit t = unit(0x9c | kLinear, 2, 2, 12, kIdentity);
+    CHECK(t.format == 0x0001bc21);  // the report also has bit 3 set
+    t.format |= 8;
+    CHECK(t.format == 0x0001bc29);
+    const std::vector<uint8_t> memory{
+        0x3e, 0xaa, 0xaa, 0xab, 0xc0, 0x20, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        0x40, 0x60, 0, 0, 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->scalar_float() && layout->bytes == 16 && layout->guest_bytes == 24);
+    const Texels decoded = decode(t, memory);
+    const auto word = [&](size_t i) {
+        uint32_t bits = 0;
+        if ((i + 1) * 4 <= decoded.rgba.size()) std::memcpy(&bits, decoded.rgba.data() + i * 4, 4);
+        return bits;
+    };
+    CHECK(word(0) == 0x3eaaaaab && word(1) == 0xc0200000 && word(2) == 0x40600000 && word(3) == 0x80000000);
+    CHECK(!rr7::texture_extent(unit(0xbc, 2, 2, 7, kIdentity)));
+    CHECK(!rr7::texture_is_plain_argb(t));
+    // The view applies zero/one selectors; scalar source selectors all read X.
+    const auto remapped = rr7::texture_layout(unit(0xbc, 2, 2, 8, 0xa1e4));
+    CHECK(remapped && remapped->pick == (std::array<uint8_t, 4>{4, 2, 3, 5}));
+    // Swizzled mip chain: four texels followed by the 1x1 level, no RGBA expansion.
+    t = unit(0x9c, 2, 2, 0, kIdentity);
+    t.format += 1u << 16;
+    const std::vector<uint8_t> chain{0x3f,0x80,0,0, 0x40,0,0,0, 0x40,0x40,0,0, 0x40,0x80,0,0, 0x40,0xa0,0,0};
+    const Texels mip = decode(t, chain);
+    CHECK(mip.rgba.size() == 20 && mip.level_offset == (std::vector<size_t>{0, 16}));
+    uint32_t last = 0;
+    if (mip.rgba.size() == 20) std::memcpy(&last, mip.rgba.data() + 16, 4);
+    CHECK(last == 0x40a00000);
+    // Rectangular Morton order differs from row order; include an unaligned guest base.
+    t = unit(0x9c, 4, 2, 0, kIdentity);
+    t.address = 3;
+    const std::array<uint32_t, 8> special{0, 0x80000000, 0x00000001, 0x007fffff, 0x7f800000, 0xff800000, 0x7fc01234, 0x3eaaaaab};
+    std::vector<uint8_t> stored(3 + 32);
+    for (size_t i = 0; i < special.size(); ++i)
+        for (unsigned b = 0; b < 4; ++b) stored[3 + i * 4 + b] = static_cast<uint8_t>(special[i] >> (24 - b * 8));
+    const Texels rectangular = decode(t, stored);
+    const std::array<size_t, 8> order{0, 1, 4, 5, 2, 3, 6, 7};
+    for (size_t i = 0; i < order.size() && rectangular.rgba.size() == 32; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, rectangular.rgba.data() + i * 4, 4);
+        CHECK(bits == special[order[i]]);
+    }
+    CHECK(rectangular.rgba.size() == 32);
+    // Cube faces are padded to 128 guest bytes, but packed tightly in the upload.
+    t = unit(0x9c, 1, 1, 0, kIdentity);
+    t.format |= 4;
+    stored.assign(5 * 128 + 4, 0xcd);
+    for (size_t face = 0; face < 6; ++face) {
+        stored[face * 128] = 0x3f;
+        stored[face * 128 + 1] = 0x80;
+        stored[face * 128 + 2] = 0;
+        stored[face * 128 + 3] = static_cast<uint8_t>(face);
+    }
+    const auto cube_layout = rr7::texture_layout(t);
+    CHECK(cube_layout && cube_layout->guest_bytes == stored.size() && cube_layout->bytes == 24);
+    if (cube_layout) {
+        std::vector<uint8_t> guarded(24 + 16, 0xa5);
+        rr7::decode_texels(*cube_layout, stored.data(), guarded.data() + 8);
+        for (size_t face = 0; face < 6; ++face) {
+            uint32_t bits;
+            std::memcpy(&bits, guarded.data() + 8 + face * 4, 4);
+            CHECK(bits == (0x3f800000u | face));
+            CHECK(cube_layout->level_offset[face] == face * 4);
+        }
+        CHECK(std::all_of(guarded.begin(), guarded.begin() + 8, [](uint8_t b) { return b == 0xa5; }));
+        CHECK(std::all_of(guarded.end() - 8, guarded.end(), [](uint8_t b) { return b == 0xa5; }));
+    }
+    CHECK(!rr7::texture_layout(unit(0xbc, 0, 2, 8, kIdentity)));
+    CHECK(!rr7::texture_layout(unit(0xbc, 2, 2, 8, 0xeae4)));
+    CHECK(!rr7::texture_layout(unit(0x9c, 3, 2, 0, kIdentity)));
+}
+
 void test_sixteen_bits() {
     // Big-endian halves: R5G6B5's red, green and blue at their tops; alpha one.
     {
@@ -178,7 +254,7 @@ void test_float_texture() {
         std::array<uint32_t,4> words{};
         rr7::decode_texels(*layout, memory.data(), reinterpret_cast<uint8_t*>(words.data()));
         CHECK(words == (std::array<uint32_t,4>{0x80000000,0x3f000000,0x40100000,0x7fc12345}));
-        const auto preview = decode(t, memory);
+        const auto preview = rr7::decode_texture_preview(t, memory.data()).value();
         CHECK(texel(preview,0,0) == (Rgba{0,0,0,0}));
         CHECK(texel(preview,1,0) == (Rgba{128,128,128,128}));
         CHECK(texel(preview,0,1) == (Rgba{255,255,255,255}));
@@ -593,6 +669,7 @@ int main() {
     test_float_texture();
     test_read_indices();
     test_a8r8g8b8();
+    test_x32_float();
     test_sixteen_bits();
     test_b8();
     test_dxt();

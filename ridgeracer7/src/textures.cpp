@@ -260,14 +260,14 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
     }
 }
 
-std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory) {
+static std::expected<Texels, std::string> decode_texture_impl(const TextureUnit& t, const uint8_t* memory, bool preview) {
     const auto layout = texture_layout(t);
     if (!layout) return std::unexpected(layout.error());
     const size_t placed = size_t{layout->faces} * layout->levels;
     Texels out{layout->width, layout->height, layout->levels, layout->faces, std::vector<uint8_t>(layout->bytes),
                std::vector<size_t>(layout->level_offset.begin(), layout->level_offset.begin() + static_cast<std::ptrdiff_t>(placed)), layout->guest_bytes};
     decode_texels(*layout, memory, out.rgba.data());
-    if (layout->float32) {
+    if (preview && layout->float32) {
         // This convenience reader is for RGBA8 previews. The renderer uses decode_texels directly.
         for (size_t at = 0; at < out.rgba.size(); at += 4) {
             float value;
@@ -277,6 +277,13 @@ std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const ui
         }
     }
     return out;
+}
+
+std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory) {
+    return decode_texture_impl(t, memory, false);
+}
+std::expected<Texels, std::string> decode_texture_preview(const TextureUnit& t, const uint8_t* memory) {
+    return decode_texture_impl(t, memory, true);
 }
 
 std::expected<SamplerFields, std::string> decode_sampler(const TextureUnit& t) {

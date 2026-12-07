@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- The game-data utility now returns success when the game's callback answers `CELL_GAMEDATA_CBRESULT_OK_CANCEL`, leaving the data untouched. Returning `1` incorrectly reported a nonzero result to the game. A regression test covers absent and existing data, creation, and callback errors. This is a compatibility correction, not a demonstrated fix for issue #2: tracing the game's startup check-only caller shows that both `1` and `0` clear its busy flag and complete the check.
+
 ## [0.15.1] - 2026-12-07
 
 - Driver cache snapshot errors are nonfatal and bounded. Failed asynchronous saves are throttled, and synchronous saves wait for in-flight writes and retry pending work.

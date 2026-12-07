@@ -38,7 +38,7 @@ namespace {
 using qilin::rt::fatal;
 
 // The utility's results and errors (the SDK's CELL_GAMEDATA_...).
-constexpr uint64_t kRetOk = 0, kRetCancel = 1;
+constexpr uint64_t kRetOk = 0;
 constexpr uint64_t kErrorCallback = 0x8002cb01u, kErrorAccess = 0x8002cb02u, kErrorParam = 0x8002cb04u, kErrorBroken = 0x8002cb06u;
 constexpr int32_t kCallbackOkCancel = 1, kCallbackOk = 0;
 
@@ -169,7 +169,9 @@ void cellGameDataCheckCreate2(Cpu& c) {
     const int32_t answer = static_cast<int32_t>(load32(result));
     qilin::rt::log("game data %s (version %u, dialogs %u): %s; the game answers %d", name.c_str(), version, dialogs, exists ? "there" : "not there", answer);
     if (answer == kCallbackOkCancel) {
-        c.r[3] = kRetCancel;
+        // OK_CANCEL cancels the update, not the check. The game uses this
+        // result to inspect data at startup without installing anything.
+        c.r[3] = kRetOk;
         return;
     }
     if (answer != kCallbackOk) {

@@ -177,7 +177,7 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Attach to the release
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           dmg="$PACKAGE-$VERSION-macos.dmg"

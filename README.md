@@ -12,7 +12,7 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 
 ### Picture
 
-- **Widescreen** — 21:9 and 32:9 as well as the game's 16:9: the race is seen wider, not stretched, with the dashboard, menus and films kept in the middle at their own shape
+- **Widescreen** — Auto (the screen's shape), 21:9 ultrawide (64:27) and 32:9 as well as the game's 16:9: the race is seen wider, not stretched; the race's HUD goes to the screen's edges (or stays in the middle, or is stretched), and can be moved in from the edges by up to 25%; menus and films stay in the middle at their own shape
 - **Higher resolution** — the game drawn up to 4 times its own 1920 by 1080 each way (3840 by 2160 at 2x)
 - **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, and 2x to 16x anisotropic filtering for sharp roads into the distance
 - **Texture packs** — replacement PNGs at any size, loaded without holding up a frame; the game's own textures can be saved out to make one
@@ -50,7 +50,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | 🔨 priorities not honoured yet |
-| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, 21:9 and 32:9 widescreen, 120 fps by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), sound (volume, device, silent in the background), the console's settings; pauses the game |
+| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, a frame rate of 60 or 120 by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
 | iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space; `docs/platforms.md`) |

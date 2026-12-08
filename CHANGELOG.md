@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Aspect ratio: Auto (the screen's shape, at least 16:9) and 21:9 now 64:27 (2560 by 1080, `64:27` read as `21:9`) as well as 16:9 and 32:9.
+- The HUD on a wider picture (`hud`): at the screen's edges (the default), in the middle 16:9 or stretched. Each frame's 2D draws that touch are grouped, and a group wholly to one side of the picture's middle moves to that edge; menus on their backdrop stay together in the middle.
+- HUD placement (`hud_placement`, `hud_inset_x`, `hud_inset_y`): Custom moves the race's HUD in from the screen's edges by 0 to 25% each way, as in the Simpsons Road Rage recomp.
+- The settings menu's Frame rate: 60 (original) or 120 (interpolated frames, the `interpolate` key as before), and its sound on the Game page, worded as the sister recomps.
+
 ### Fixed
 
 - The game-data utility now returns success when the game's callback answers `CELL_GAMEDATA_CBRESULT_OK_CANCEL`, leaving the data untouched. Returning `1` incorrectly reported a nonzero result to the game. A regression test covers absent and existing data, creation, and callback errors. This is a compatibility correction, not a demonstrated fix for issue #2: tracing the game's startup check-only caller shows that both `1` and `0` clear its busy flag and complete the check.

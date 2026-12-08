@@ -661,9 +661,14 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Save the textures drawn", &s_.dump_textures);
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
-    if (ImGui::Checkbox("Interpolated frames (120 fps)", &s_.interpolate)) renderer_set_interpolation(s_.interpolate);
-    ImGui::SameLine();
-    ImGui::TextDisabled("(a frame between each two of the game's, for a 120 Hz display; twice the graphics work)");
+    {
+        // The game computes 60 frames a second; 120 is a picture drawn between each two of them (renderer.hpp).
+        static const char* const kRates[] = {"60 (original)", "120 (a frame drawn between each two of the game's)"};
+        int rate = s_.interpolate ? 1 : 0;
+        if (ImGui::Combo("Frame rate", &rate, kRates, 2)) s_.interpolate = rate == 1, renderer_set_interpolation(s_.interpolate);
+        ImGui::TextDisabled(s_.interpolate ? "(for a 120 Hz or faster display, with vsync; twice the graphics work, half a frame later)"
+                                           : "(each of the game's frames as it comes)");
+    }
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
     ImGui::SameLine();
     ImGui::TextDisabled("(smooths jagged edges)");
@@ -692,10 +697,9 @@ void Menu::display_page() {
         ImGui::Checkbox("Smooth", &s_.smooth);
         ImGui::SameLine();
     }
-    ImGui::Checkbox("Vsync", &s_.vsync);
-    ImGui::SameLine();
+    ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     ImGui::BeginDisabled(!s_.vsync);
-    ImGui::Checkbox("Low latency (at most one frame waiting)", &s_.low_latency);
+    ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);
     ImGui::EndDisabled();
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
     if (ImGui::Button("Look at the picture")) peek_ = true;
@@ -720,27 +724,31 @@ void Menu::display_page() {
         int at = int(std::clamp(s_.render_resolution, 1u, 4u)) - 1;
         if (ImGui::Combo("Render resolution", &at, kScales, 4)) s_.render_resolution = unsigned(at + 1);
         ImGui::TextDisabled("From the next start. Sharper edges and detail; each step asks a lot more of the graphics card.");
-        static const char* const kAspects[] = {"16:9 (the game's)", "21:9", "32:9"};
-        int aspect = s_.aspect_ratio == "21:9" ? 1 : s_.aspect_ratio == "32:9" ? 2 : 0;
-        if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 3)) s_.aspect_ratio = aspect == 1 ? "21:9" : aspect == 2 ? "32:9" : "16:9";
-        ImGui::TextDisabled("From the next start. Wider: the race seen wider, menus and the dashboard kept in the middle.");
-    }
-
-    ImGui::SeparatorText("Sound");
-    int volume = int(s_.volume);
-    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
-    ImGui::Checkbox("Silent while another window is in front", &s_.mute_unfocused);
-    {
-        // (The devices listed when the menu first shows them: asking the system each frame is slow.)
-        static std::vector<std::string> devices = qilin::host::AudioOut::playback_devices();
-        const std::string shown = s_.sound_device.empty() ? "The system's default" : s_.sound_device;
-        if (ImGui::BeginCombo("Sound device", shown.c_str())) {
-            if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
-            for (const std::string& name : devices)
-                if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;
-            ImGui::EndCombo();
+        // The picture's shape (settings.hpp): the game's cameras widened to it, not stretched. Narrower screens than
+        // 16:9 (4:3, 16:10) show the game's own 16:9 letterboxed: it has no narrower picture to give.
+        static const char* const kAspectNames[] = {"auto", "16:9", "21:9", "32:9"};
+        static const char* const kAspects[] = {"Auto (the screen's shape)", "16:9 (the game's)", "21:9 ultrawide (64:27)", "32:9 super ultrawide"};
+        int aspect = 1;
+        for (int i = 0; i < 4; ++i)
+            if (s_.aspect_ratio == kAspectNames[i]) aspect = i;
+        if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 4)) s_.aspect_ratio = kAspectNames[aspect];
+        ImGui::TextDisabled("From the next start. Wider: the race seen wider, not stretched; 4:3 and 16:10 screens show 16:9.");
+        static const char* const kHudNames[] = {"edges", "middle", "stretched"};
+        static const char* const kHuds[] = {"At the screen's edges", "In the middle 16:9 (as on a 16:9 TV)", "Stretched (as the game draws it)"};
+        int hud = 0;
+        for (int i = 0; i < 3; ++i)
+            if (s_.hud == kHudNames[i]) hud = i;
+        if (ImGui::Combo("HUD (wider than 16:9)", &hud, kHuds, 3)) s_.hud = kHudNames[hud];
+        static const char* const kPlacement[] = {"Original", "Custom"};
+        int placement = s_.hud_placement == "custom" ? 1 : 0;
+        if (ImGui::Combo("HUD placement", &placement, kPlacement, 2)) s_.hud_placement = placement ? "custom" : "original";
+        if (s_.hud_placement == "custom") {
+            int x = int(s_.hud_inset_x), y = int(s_.hud_inset_y);
+            if (ImGui::SliderInt("Horizontal inset", &x, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = unsigned(x);
+            if (ImGui::SliderInt("Vertical inset", &y, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = unsigned(y);
         }
-        ImGui::TextDisabled("A different device takes effect the next time the game starts.");
+        if (ImGui::Button("Reset to original")) s_.hud_placement = "original", s_.hud_inset_x = s_.hud_inset_y = 0;
+        ImGui::TextDisabled("The race's HUD: each part at its side moves as one; menus and messages in the middle stay there.");
     }
 
     ImGui::SeparatorText("Graphics device");
@@ -755,6 +763,22 @@ void Menu::display_page() {
 }
 
 void Menu::game_page() {
+    ImGui::SeparatorText("Sound");
+    int volume = int(s_.volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
+    ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
+    {
+        // (The devices listed when the menu first shows them: asking the system each frame is slow.)
+        static std::vector<std::string> devices = qilin::host::AudioOut::playback_devices();
+        const std::string shown = s_.sound_device.empty() ? "The system's default" : s_.sound_device;
+        if (ImGui::BeginCombo("Sound device (from the next start)", shown.c_str())) {
+            if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
+            for (const std::string& name : devices)
+                if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;
+            ImGui::EndCombo();
+        }
+    }
+
     ImGui::SeparatorText("The console's own settings (read the next time the game starts)");
     static constexpr const char* kLanguages[] = {"english", "japanese"};
     static constexpr const char* kLanguageLabels[] = {"English", "Japanese"};

@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -90,12 +92,31 @@ std::string read_all(const fs::path& path) {
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
 
+// The kit's folder from work/ (a download of one game) or work/<game>/ (of several).
+fs::path kit_folder() {
+    std::error_code ec;
+    return fs::is_directory("../kit", ec) ? fs::path("../kit") : fs::path("../../kit");
+}
+
 // qilin identify's contract (ADOPTING.md), answered from the input's text (a
-// folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3), or
-// anything else (unreadable).
-int identify(const fs::path& input) {
+// folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3),
+// "for:<build>" (right for `--build <build>`, else that build, which isn't
+// the one wanted), or anything else (unreadable).
+int identify(const fs::path& input, const std::string& build) {
     std::error_code ec;
     const std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    if (text.starts_with("for:")) {
+        std::string is = text.substr(4);
+        while (!is.empty() && (is.back() == '\n' || is.back() == '\r')) is.pop_back();
+        if (is == build) {
+            std::printf("{\"ok\": true, \"title\": \"%s\", \"id\": \"X-1\", \"version\": \"1\", \"message\": \"This is %s: the right one.\"}\n",
+                        is.c_str(), is.c_str());
+            return 0;
+        }
+        std::printf("{\"ok\": false, \"title\": \"%s\", \"id\": \"X-2\", \"version\": \"2\", \"message\": \"This is %s, not %s.\"}\n",
+                    is.c_str(), is.c_str(), build.c_str());
+        return 3;
+    }
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
@@ -115,6 +136,71 @@ int identify(const fs::path& input) {
     return 2;
 }
 
+// Stands in for Dolphin's DolphinTool: `extract -i <image> -o <out> -p DATA
+// -q` makes <out>/DATA, a synthetic disc of two files (no game data), from
+// what the image file says: "wiiimage" whole, "short" one file missing
+// though it exits 0 (as DolphinTool does when a write fails), anything else
+// an error.
+int extract(const fs::path& image, const fs::path& out) {
+    const std::string text = read_all(image);
+    if (!text.starts_with("wiiimage") && !text.starts_with("short")) {
+        std::fprintf(stderr, "Error: Unable to open disc image\n");
+        return 1;
+    }
+    const fs::path data = out / "DATA";
+    fs::create_directories(data / "sys");
+    fs::create_directories(data / "files" / "d");
+    std::ofstream(data / "sys" / "boot.bin", std::ios::binary) << "FXTE01 synthetic";
+    std::ofstream(data / "sys" / "main.dol", std::ios::binary) << "synthetic dol";
+    // fst.bin: the root (4 entries), a.bin (3 bytes), folder d, d/b.bin (5 bytes); big-endian words.
+    const unsigned char fst[] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4,  0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3,
+                                 1, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 4,  0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 5,
+                                 0, 'a', '.', 'b', 'i', 'n', 0, 'd', 0, 'b', '.', 'b', 'i', 'n', 0};
+    std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
+    std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
+    if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
+    return 0;
+}
+
+// Stands in for the kit's own extractor (extract_disc_images): `extract
+// <image> --out <folder>` makes a synthetic disc folder (identity.txt
+// "right", default.xbe) from an image saying "xboximage"; anything else is
+// an error.
+int kit_extract(const fs::path& image, const fs::path& out) {
+    if (!read_all(image).starts_with("xboximage")) {
+        std::fprintf(stderr, "stub: not a disc image\n");
+        return 1;
+    }
+    fs::create_directories(out);
+    std::ofstream(out / "identity.txt", std::ios::binary) << "right";
+    std::ofstream(out / "default.xbe", std::ios::binary) << "synthetic xbe";
+    return 0;
+}
+
+// Stands in for `qilin library <folder> --json` (library_scan): every
+// <name>.disc file in the folder is a disc of the game its text names.
+int library(const fs::path& folder) {
+    std::error_code ec;
+    if (!fs::is_directory(folder, ec)) {
+        std::printf("{\"message\": \"That folder can't be read.\", \"discs\": []}\n");
+        return 2;
+    }
+    std::vector<std::pair<std::string, std::string>> found;
+    for (const auto& entry : fs::directory_iterator(folder))
+        if (entry.path().extension() == ".disc") {
+            std::string game = read_all(entry.path());
+            while (!game.empty() && (game.back() == '\n' || game.back() == '\r')) game.pop_back();
+            const std::u8string path = fs::absolute(entry.path()).generic_u8string();
+            found.emplace_back(game, std::string(path.begin(), path.end()));
+        }
+    std::sort(found.begin(), found.end());
+    std::string out = "{\"message\": \"Found " + std::to_string(found.size()) + ".\", \"discs\": [";
+    for (std::size_t i = 0; i < found.size(); ++i)
+        out += (i ? ", " : "") + std::string("{\"game\": \"") + found[i].first + "\", \"path\": \"" + found[i].second + "\"}";
+    std::printf("%s]}\n", out.c_str());
+    return 0;
+}
+
 // A lifted file, written only when missing (qilin lift leaves unchanged output's timestamps).
 void lifted(const fs::path& path, const char* text) {
     if (!fs::exists(path)) std::ofstream(path) << text;
@@ -127,13 +213,24 @@ int main(int argc, char** argv) {
     const std::string self = args.empty() ? std::string() : args[0];
     if (args.size() >= 2 && args[1] == "c++") args.erase(args.begin() + 1);  // zig c++
     const std::size_t n = args.size();
+    if (n >= 4 && args[1] == "--prepare-shaders") {
+        std::error_code ec;
+        const auto disk = native(args[2]);
+        if (!fs::is_directory(disk, ec) || !fs::is_empty(disk, ec) || ec || !fs::exists(native(args[3]), ec)) return 7;
+        std::printf("stub: empty shader disk and disc received\n");
+        return 2;  // emulate a runner that cannot prepare shaders
+    }
     if (n == 2 && args[1] == "--version") {
         // The test changes the "compiler" by changing what it says it is.
         const char* version = std::getenv("QILIN_STUB_COMPILER");
         std::printf("stub clang version %s\n", version ? version : "1");
         return 0;
     }
-    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]));
+    if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
+        return extract(native(args[3]), native(args[5]));
+    if (n == 5 && args[1] == "extract" && args[3] == "--out") return kit_extract(native(args[2]), native(args[4]));
+    if (n == 4 && args[1] == "library" && args[3] == "--json") return library(native(args[2]));
+    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
         const fs::path dir = native(args[4]);
@@ -141,6 +238,8 @@ int main(int argc, char** argv) {
         lifted(dir / "fixture.cpp", "// fixture\n");
         lifted(dir / "table.cpp", "// fixture table\n");
         lifted(dir / "functions.hpp", "// fixture\n");
+        // runner_lib's contract: the lift names the game it lifted.
+        if (const char* game = std::getenv("QILIN_STUB_LIFT_GAME")) std::ofstream(dir / "lift-game.txt", std::ios::binary) << game << "\n";
         return record("lift") ? 0 : 6;
     }
     // A second step: its output in a subfolder of gen, its last argument one
@@ -170,7 +269,7 @@ int main(int argc, char** argv) {
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
-            std::ifstream header("../kit/include/stub.hpp", std::ios::binary);
+            std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;
         }
@@ -186,7 +285,7 @@ int main(int argc, char** argv) {
             if (!object) return 4;
             executable << object.rdbuf();
         }
-        const auto archive_path = fs::directory_iterator("../kit/lib")->path();
+        const auto archive_path = fs::directory_iterator(kit_folder() / "lib")->path();
         std::ifstream archive(archive_path, std::ios::binary);
         executable << archive.rdbuf();
         return executable ? 0 : 4;
@@ -196,6 +295,13 @@ int main(int argc, char** argv) {
     if (n == 2 && fs::exists(native(args[1]))) launched = args[1];
     else if (n == 4 && args[1] == "--data" && fs::is_directory(native(args[2])) && args[3] == "--fullscreen") launched = args[2];
     if (!launched.empty()) {
+#if defined(_WIN32)
+        if (const wchar_t* save = _wgetenv(L"QILIN_SAVE_DIR"); save && *save) {
+            const std::u8string path = fs::path(save).u8string();
+            std::ofstream(native(self).parent_path() / "save-dir.txt", std::ios::binary)
+                << std::string(path.begin(), path.end());
+        }
+#endif
         std::ofstream log(native(self).parent_path() / "launched.txt", std::ios::binary);
         log << launched;
         return log ? 0 : 5;

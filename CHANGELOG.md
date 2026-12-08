@@ -11,6 +11,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - HUD placement (`hud_placement`, `hud_inset_x`, `hud_inset_y`): Custom moves the race's HUD in from the screen's edges by 0 to 25% each way, as in the Simpsons Road Rage recomp.
 - The settings menu's Frame rate: 60 (original) or 120 (interpolated frames, the `interpolate` key as before), and its sound on the Game page, worded as the sister recomps.
 
+### Changed
+
+- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
+
 ### Fixed
 
 - The game-data utility now returns success when the game's callback answers `CELL_GAMEDATA_CBRESULT_OK_CANCEL`, leaving the data untouched. Returning `1` incorrectly reported a nonzero result to the game. A regression test covers absent and existing data, creation, and callback errors. This is a compatibility correction, not a demonstrated fix for issue #2: tracing the game's startup check-only caller shows that both `1` and `0` clear its busy flag and complete the check.

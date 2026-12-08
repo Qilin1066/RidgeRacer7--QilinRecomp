@@ -28,6 +28,9 @@ namespace fs = std::filesystem;
 
 namespace {
 
+// "kit/game.txt", or a game of several's "kit/games/<id>.txt": for messages.
+std::string definition_name(const Kit& kit) { return kit.one_of_several() ? "kit/games/" + show(kit.definition.filename()) : "kit/game.txt"; }
+
 constexpr const char* kSeeLog = " The details are in build.log (Show build.log opens it).";
 
 // A game.txt command as a Command: the program first (a relative one is in
@@ -153,6 +156,11 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
         {"compiler", kit.compiler()},
         {"launcher", kit.launcher},
     };
+    // A game of several: its own kit/games/<id>.txt too.
+    if (kit.one_of_several()) parts.emplace_back("games/" + show(kit.definition.filename()), kit.definition);
+    // A game's own runner archive (runner_lib): named apart, so a change to
+    // another game's archive in lib/ still counts as the kit's.
+    if (!kit.runner_lib.empty()) parts.emplace_back("runner_lib", kit.kit / from_utf8(kit.runner_lib));
     for (auto& [rel, path] : files_under(kit.kit / "lib")) parts.emplace_back("lib/" + rel, path);
     for (auto& [rel, path] : files_under(kit.kit / "include")) parts.emplace_back("include/" + rel, path);
     // The kit's other tools the steps run (game.txt's {tool:NAME}, or a
@@ -179,12 +187,15 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // seconds on a Raspberry Pi. A file whose size or time changed is read again.
     const fs::path remembered = kit.user / "file-hashes.txt";
     std::map<std::string, std::string, std::less<>> known;  // "path|size|time" -> hash
-    if (const auto text = read_file(remembered)) {
+    if (const auto text = read_file(remembered, 4 * 1024 * 1024)) {
         for (std::string_view rest = *text; !rest.empty();) {
             const size_t end = std::min(rest.find('\n'), rest.size());
             const std::string_view line = rest.substr(0, end);
             rest.remove_prefix(std::min(end + 1, rest.size()));
-            if (const size_t tab = line.find('\t'); tab != std::string_view::npos) known.emplace(line.substr(tab + 1), line.substr(0, tab));
+            const size_t tab = line.find('\t');
+            if (tab == 64 && std::ranges::all_of(line.substr(0, tab), [](char c) {
+                    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                })) known.emplace(line.substr(tab + 1), line.substr(0, tab));
         }
     }
     std::string fresh;
@@ -194,7 +205,10 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
         std::error_code ec;
         const auto size = fs::file_size(path, ec);
         const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
-        const std::string key = show(fs::absolute(path, ec)) + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(time.time_since_epoch().count()));
+        if (ec) return std::unexpected("Can't inspect " + show(path) + ": " + ec.message());
+        const auto absolute = fs::absolute(path, ec);
+        if (ec) return std::unexpected("Can't resolve " + show(path) + ": " + ec.message());
+        const std::string key = show(absolute) + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(time.time_since_epoch().count()));
         std::string hash;
         if (const auto it = known.find(key); it != known.end()) {
             hash = it->second;
@@ -212,7 +226,7 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 }
 
 std::optional<std::string> built_with(const Kit& kit) {
-    const auto text = read_file(kit.work / "built-with.txt");
+    const auto text = read_file(kit.work / "built-with.txt", 8192);
     if (!text) return std::nullopt;
     return std::string(trim(*text));
 }
@@ -412,7 +426,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
 std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& input) {
     auto words = expand_command(kit, "game " + kit.run_args, input);
-    if (!words) return std::unexpected("kit/game.txt's run_args can't be used (" + words.error() + "). Unpack the download again.");
+    if (!words) return std::unexpected(definition_name(kit) + "'s run_args can't be used (" + words.error() + "). Unpack the download again.");
     Command c;
     c.exe = kit.game_exe();
     c.args.assign(words->begin() + 1, words->end());
@@ -420,8 +434,81 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
     c.out = kit.run_log();
     c.err = kit.run_errors();
     c.build_tool = false;
+#if defined(_WIN32)
+    // data_folder = beside: the game runs from work/, while its saves,
+    // settings, log and caches belong to the same data folder as the launcher.
+    if (kit.data_beside) c.environment.emplace_back("QILIN_SAVE_DIR", show(fs::absolute(kit.user)));
+#endif
     return c;
 }
+
+namespace {
+
+// prepare_shaders = 1: the new game, given `--prepare-shaders <empty
+// folder>` before its arguments, warms its shader cache and exits 0. It is
+// best effort: bounded to 18 seconds, its scratch folder (claimed here,
+// never one an earlier run left) removed afterwards, and a failure only
+// logged, so the new build stays playable either way.
+ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const BuildOptions& options, const std::atomic<bool>& cancel,
+                                  BuildLog& log) {
+    using namespace std::chrono_literals;
+    const auto skipped = [&](const std::string& why) {
+        log.line("Shader preparation skipped: " + why);
+        return ShaderPreparation::Skipped;
+    };
+    if (cancel) return skipped("cancelled");
+    auto command = game_command(kit, input);
+    if (!command) return skipped(command.error());
+    fs::path scratch;
+    std::error_code ec;
+    for (unsigned attempt = 0; attempt < 32; ++attempt) {
+        const auto candidate = kit.work / ("shader-prep-" + unique_suffix() + "-" + std::to_string(attempt));
+        if (fs::create_directory(long_path(candidate), ec)) {
+            scratch = candidate;
+            break;
+        }
+        if (ec) return skipped("couldn't make a scratch disk: " + ec.message());
+    }
+    if (scratch.empty()) return skipped("couldn't reserve a scratch disk");
+    const auto disk = scratch / "disk";
+    if (!fs::create_directory(long_path(disk), ec)) {
+        const std::string why = ec ? ec.message() : "directory already exists";
+        fs::remove_all(long_path(scratch), ec);
+        return skipped("couldn't make a scratch disk: " + why);
+    }
+    command->args.insert(command->args.begin(), {"--prepare-shaders", show(disk)});
+    command->out = long_path(scratch / "prepare.log");
+    command->err.clear();
+    command->build_tool = true;
+    for (const auto& variable : options.game_environment) command->environment.push_back(variable);
+    log.line("Preparing shaders using an isolated scratch disk (up to 18 seconds).");
+    const auto deadline = std::chrono::steady_clock::now() + 18s;
+    bool ready = false;
+    std::string result;
+    auto process = Process::start(*command);
+    if (process) {
+        while (process->running() && !cancel && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(50ms);
+        if (process->running()) {
+            process->terminate();
+            result = cancel ? "cancelled" : "timed out";
+        }
+        const unsigned long code = process->wait();
+        if (result.empty()) {
+            ready = code == 0 && !cancel;
+            result = cancel ? "cancelled" : describe_exit(code);
+        }
+    } else {
+        result = process.error();
+    }
+    log.tool(*command, command->out, result);
+    fs::remove_all(long_path(scratch), ec);  // only the folder claimed above, after the game exited
+    if (ec) log.line("Couldn't remove shader preparation scratch files: " + ec.message());
+    if (!ready) return skipped(result);
+    log.line("Shader preparation finished.");
+    return ShaderPreparation::Ready;
+}
+
+}  // namespace
 
 std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
@@ -429,6 +516,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.done = 0;
     progress.total = 0;
     progress.cached = 0;
+    progress.shaders = ShaderPreparation::NotRequested;
     std::error_code ec;
     const fs::path& work = kit.work;
     fs::create_directories(work / "logs", ec);
@@ -485,7 +573,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.total = static_cast<int>(kit.steps.size());
     for (std::size_t i = 0; i < kit.steps.size(); ++i) {
         const auto command = kit_command(kit, kit.steps[i], input, work / "logs" / ("step-" + std::to_string(i + 1) + ".log"));
-        if (!command) return failed("kit/game.txt's step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
+        if (!command)
+            return failed(definition_name(kit) + "'s step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
         const auto code = run(*command);
         log.tool(*command, command->out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
@@ -500,6 +589,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
         progress.done = static_cast<int>(i + 1);
     }
+    // runner_lib: the lift says which game it lifted, which must be this one.
+    if (!kit.runner_lib.empty()) {
+        const auto marker = read_file(work / "gen" / "lift-game.txt", 4096);
+        if (!marker || trim(*marker) != kit.game) return failed("The recompiler didn't complete a lift for " + kit.title + "." + kSeeLog);
+    }
     progress.done = 0;
     progress.total = 0;
 
@@ -509,8 +603,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto flag_text = read_file(kit.flags_file());
     if (!flag_text) return failed("This download has no kit\\build-flags.txt. Unpack it again.");
     const auto vars = parse_settings(*flag_text);
+    // (work/<game>/ for a game of several: ../../kit.)
     std::error_code same_ec;
-    const std::string kit_dir = fs::equivalent(kit.kit, work.parent_path() / "kit", same_ec) ? "../kit" : show(kit.kit);
+    std::string kit_dir = show(kit.kit);
+    if (fs::equivalent(kit.kit, work.parent_path() / "kit", same_ec)) kit_dir = "../kit";
+    else if (fs::equivalent(kit.kit, work.parent_path().parent_path() / "kit", same_ec)) kit_dir = "../../kit";
     // A universal kit (macOS's) adds each processor's own after the shared
     // ones: `ldflags.arm64` after `ldflags` (host_architecture()).
     const std::string arch = host_architecture();
@@ -518,7 +615,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         std::vector<std::string> out;
         for (const std::string& key : {std::string(name), std::string(name) + "." + arch})
             if (const auto it = vars.find(key); it != vars.end())
-                for (std::string& f : split_flags(it->second, kit_dir)) out.push_back(std::move(f));
+                for (std::string& f : split_flags(it->second, kit_dir, kit.game)) out.push_back(std::move(f));
         return out;
     };
     std::vector<std::string> cxxflags = flags_of("cxxflags");
@@ -528,7 +625,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     auto native = vars.find("native." + arch);
     if (native == vars.end()) native = vars.find("native");
     if (native != vars.end() && options.native == BuildOptions{}.native) {
-        for (std::string& f : split_flags(native->second, kit_dir)) cxxflags.push_back(std::move(f));
+        for (std::string& f : split_flags(native->second, kit_dir, kit.game)) cxxflags.push_back(std::move(f));
     } else if (!options.native.empty()) {
         cxxflags.push_back(options.native);
     }
@@ -544,6 +641,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     job.compiler_args = kit.compiler_args;
     job.cxxflags = cxxflags;
     job.target = "cpu\n" + cpu_identity() + "\n";
+    if (!kit.runner_lib.empty()) job.target += "game\n" + kit.game + "\n";
     job.include = kit.kit / "include";
     job.use_cache = options.use_cache;
     job.jobs = options.jobs;
@@ -562,6 +660,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         link.args.push_back("-o");
         link.args.push_back("obj/" + kit.exe);
         link.args.insert(link.args.end(), objects->begin(), objects->end());
+        if (!kit.runner_lib.empty()) link.args.push_back(kit_dir + "/" + kit.runner_lib);
         link.args.insert(link.args.end(), libs.begin(), libs.end());
         const auto code = run(link);
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
@@ -587,6 +686,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
              " files from the cache.");
+    if (kit.prepare_shaders && options.prepare_shaders) {
+        progress.stage = Stage::PreparingShaders;
+        progress.shaders = prepare_shaders(kit, input, options, cancel, log);
+    }
     progress.stage = Stage::Done;
     return {};
 }

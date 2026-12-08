@@ -50,6 +50,9 @@ int main(int argc, char** argv) {
         check(false, "a nonpositive line count threw an exception");
     }
     check(tail(sample, 2) == "second\nthird", "tail changed the requested lines");
+    check(!read_file(sample, 3), "small metadata size limits are enforced");
+    check(write_file(sample, std::string(512 * 1024, 'x') + "\n  detail\n  error \n").has_value(), "large log fixture");
+    check(tail(sample, 2) == "  detail\n  error ", "log tail keeps meaningful whitespace and reads from the end");
     check(!read_file(kit.top), "a directory is not a readable text file");
     check(!sha256_file(kit.top), "a directory is not a hashable file");
 #if defined(_WIN32)

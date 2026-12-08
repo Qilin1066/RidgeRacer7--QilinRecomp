@@ -78,16 +78,31 @@ std::expected<void, std::string> rename_over(const fs::path& from, const fs::pat
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {
     std::error_code ec;
     const bool had = fs::exists(target, ec);
+    if (ec) return std::unexpected(ec.message());
     if (had) {
-        fs::remove(previous, ec);
-        if (std::rename(target.c_str(), previous.c_str()) != 0) return std::unexpected(std::string(std::strerror(errno)));
+        // Keep the installed executable in place until the new one can replace
+        // it in a single rename. SD cards may not support hard links.
+        fs::path backup = previous;
+        backup += ".tmp." + std::to_string(getpid());
+        fs::create_hard_link(target, backup, ec);
+        if (ec) {
+            if (ec == std::errc::file_exists) return std::unexpected(ec.message());
+            fs::copy_file(target, backup, ec);
+            if (ec) {
+                const auto why = ec.message();
+                if (ec != std::errc::file_exists) fs::remove(backup, ec);
+                return std::unexpected(why);
+            }
+        }
+        if (auto kept = rename_over(backup, previous); !kept) {
+            fs::remove(backup, ec);
+            return kept;
+        }
+        // POSIX rename can succeed without removing the source when both names
+        // already refer to the same inode, for example after an interrupted update.
+        fs::remove(backup, ec);
     }
-    if (std::rename(staged.c_str(), target.c_str()) != 0) {
-        const std::string why = std::strerror(errno);
-        if (had) (void)std::rename(previous.c_str(), target.c_str());
-        return std::unexpected(why);
-    }
-    return {};
+    return rename_over(staged, target);
 }
 
 std::string release_asset_suffix() {
@@ -118,11 +133,16 @@ std::string host_architecture() {
 
 bool claim_folder(const Kit& kit) {
     std::error_code ec;
-    const std::string key = fs::absolute(kit.top, ec).string();
+    const auto root = fs::canonical(kit.top, ec);
+    if (ec) return false;
+    const std::string key = root.string();
     const std::string name = "launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size())).substr(0, 16) + ".lock";
     // Kept open (and locked) until the launcher ends.
     const int fd = open((kit.user / name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    return fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    if (fd < 0) return false;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+    close(fd);
+    return false;
 }
 
 std::string cpu_identity() {
@@ -274,6 +294,15 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
     const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log));
+    if (!code) return std::unexpected(code.error());
+    if (*code != 0) return std::unexpected(describe_exit(*code));
+    return {};
+}
+
+std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
+    const fs::path tar = find_program("tar");
+    if (tar.empty()) return std::unexpected(std::string("This system has no tar."));
+    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

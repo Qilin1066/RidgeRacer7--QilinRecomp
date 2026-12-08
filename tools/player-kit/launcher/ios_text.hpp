@@ -46,6 +46,10 @@ namespace qilin::launcher::ios {
 // about the kit is here, so a renamed part is one line in that file.
 struct KitLayout {
     std::string kit_library;       // `kit_lib`: lib/lib<game>_ios_kit.a
+    // `game_lib`: an archive of the game's own merged into the lifted code's
+    // (a download with several games: kit_lib the runtime they share, this
+    // what makes it one of them, lib/lib$game_ios.a). Empty: none.
+    std::string game_library;
     std::string project;           // `xcode_project`: xcode/QilinGame.xcodeproj
     std::string scheme;            // `xcode_scheme`: QilinGame
     std::string lifted_setting;    // `lifted_lib_setting`: QILIN_LIFTED_LIB, the build setting naming the lifted code's archive
@@ -60,13 +64,15 @@ struct KitLayout {
     bool entitlements_required = false;  // `entitlements_required`: 1, yes or true; else 0
 };
 
+// `game` is the game's name, put for $game in kit_lib and game_lib.
 inline KitLayout kit_layout(const std::map<std::string, std::string, std::less<>>& flags, std::string_view game) {
     const auto get = [&](std::string_view key, std::string fallback) {
         const auto it = flags.find(key);
         return it == flags.end() || it->second.empty() ? fallback : it->second;
     };
     KitLayout k;
-    k.kit_library = get("kit_lib", "lib/lib" + std::string(game) + "_ios_kit.a");
+    k.kit_library = put_kit_names(get("kit_lib", "lib/lib" + std::string(game) + "_ios_kit.a"), "$kit", game);
+    k.game_library = put_kit_names(get("game_lib", ""), "$kit", game);
     k.project = get("xcode_project", "xcode/QilinGame.xcodeproj");
     k.scheme = get("xcode_scheme", "QilinGame");
     k.lifted_setting = get("lifted_lib_setting", "QILIN_LIFTED_LIB");

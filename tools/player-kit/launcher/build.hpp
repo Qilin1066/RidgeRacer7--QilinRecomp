@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "kit.hpp"
@@ -23,13 +24,17 @@
 
 namespace qilin::launcher {
 
-enum class Stage { Checking, Recompiling, Compiling, Linking, Done };
+enum class Stage { Checking, Recompiling, Compiling, Linking, PreparingShaders, Done };
+
+// game.txt's prepare_shaders: not asked for, done, or skipped (build.log says why).
+enum class ShaderPreparation { NotRequested, Ready, Skipped };
 
 struct BuildProgress {
     std::atomic<Stage> stage{Stage::Checking};
     std::atomic<int> done{0};   // files compiled (or taken from the cache); while Recompiling, steps done
     std::atomic<int> total{0};  // files to compile; while Recompiling, steps
     std::atomic<int> cached{0};
+    std::atomic<ShaderPreparation> shaders{ShaderPreparation::NotRequested};
 };
 
 struct BuildOptions {
@@ -39,6 +44,8 @@ struct BuildOptions {
     std::string native = "-march=native";         // the game is compiled for this PC's CPU
     unsigned jobs = 0;                            // 0: one per core
     bool use_cache = true;                        // false: compile everything again (and refill the cache)
+    bool prepare_shaders = true;                  // false: no shader preparation even where game.txt asks for it
+    std::vector<std::pair<std::string, std::string>> game_environment;  // for the game when it prepares its shaders (macOS: MoltenVK)
 };
 
 // What the game's .exe is built from: the kit's version, the CPU and the

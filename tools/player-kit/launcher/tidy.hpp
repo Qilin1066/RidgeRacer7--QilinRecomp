@@ -8,7 +8,7 @@
 //   - at the top, what older downloads kept there: Play <Title>.bat, the game
 //     and its logs (now in work\);
 //   - in work\, Ninja's files and the old remembered disc, which moves to the
-//     per-user data folder if none is remembered there yet.
+//     data folder if none is remembered there yet.
 // Nothing else is touched: no file outside these, none through a link.
 #pragma once
 
@@ -26,5 +26,7 @@ struct Tidied {
 };
 
 Tidied tidy_folder(const Kit& kit);
+// A download with several games: its folder once, then each game's leftovers.
+Tidied tidy_folder(const std::vector<Kit>& kits);
 
 }  // namespace qilin::launcher

@@ -56,6 +56,8 @@ std::expected<void, std::string> download(const std::string& url, const std::fil
 // A release download unpacked into `into` (a .zip, .tar.gz or .dmg).
 std::expected<void, std::string> unpack(const std::filesystem::path& archive, const std::filesystem::path& into,
                                         const std::filesystem::path& log);
+// Packages the contents of a launcher-owned staging directory as a .tar.gz.
+std::expected<void, std::string> pack_staged(const std::filesystem::path& archive, const std::filesystem::path& from);
 
 // Memory free for new programs now, in bytes (0 if the system won't say):
 // how many compilers can run at once without running out (a Raspberry Pi

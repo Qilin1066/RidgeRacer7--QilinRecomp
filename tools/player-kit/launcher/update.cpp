@@ -43,7 +43,7 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (!newest) return std::unexpected("GitHub's list of releases can't be read (" + newest.error() + ").");
     UpdateCheck out;
     if (!*newest) {
-        out.message = "There's no " + kit.title + " release for this system on GitHub yet.";
+        out.message = "There's no " + kit.download_title + " release for this system on GitHub yet.";
         return out;
     }
     const auto here = parse_version(kit.version);
@@ -99,11 +99,11 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 
 #if defined(__APPLE__)
     // The whole app at once: <Title>.app, beside the one running.
-    const fs::path app = staging / "unpacked" / from_utf8(kit.title + ".app");
+    const fs::path app = staging / "unpacked" / from_utf8(kit.download_title + ".app");
     const auto about_text = read_file(app / "Contents" / "Resources" / "kit" / "game.txt");
-    if (!about_text) return give_up("The download has no " + kit.title + ".app.");
+    if (!about_text) return give_up("The download has no " + kit.download_title + ".app.");
     const auto about = parse_settings(*about_text);
-    if (const auto it = about.find("game"); it == about.end() || it->second != kit.game) return give_up("The download is for another game.");
+    if (const auto it = about.find("game"); it == about.end() || it->second != kit.download) return give_up("The download is for another game.");
     const fs::path old_app = with_suffix(kit.top, ".old");
     fs::remove_all(old_app, ec);
     if (const auto moved = move(kit.top, old_app); !moved) return give_up("Can't move this app aside (" + moved.error() + ").");
@@ -123,7 +123,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         const auto it = about.find(key);
         return it == about.end() ? std::string() : it->second;
     };
-    if (value("game") != kit.game) return give_up("The download is for another game.");
+    if (value("game") != kit.download) return give_up("The download is for another game.");
     const std::string title = value("title");
     const std::string new_name = "Play " + title + std::string(executable_suffix());
     if (title.empty() || !portable_plain_name(new_name)) return give_up("The download has an invalid launcher name.");

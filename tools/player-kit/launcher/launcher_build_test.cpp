@@ -6,7 +6,9 @@
 // Commander's first downloads), and a second kit with everything game.txt
 // can say: a folder as the input, several steps with placeholders, a tool
 // whose path has spaces, lifted files in subfolders of gen, the game's own
-// arguments and the identify contract's three outcomes. Then the project's
+// arguments and the identify contract's three outcomes. A third kit with
+// several games: each one's settings, folders and build, and a disc routed
+// to the game it is. Then the project's
 // real recompiler's identify on a Unicode path. On Windows also a locked
 // .exe, another CPU and the command line's quoting. No game data.
 //
@@ -24,6 +26,7 @@
 #include <cstdlib>
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -32,6 +35,8 @@
 #include <vector>
 
 #include "build.hpp"
+#include "crash_report.hpp"
+#include "disc_image.hpp"
 #include "input.hpp"
 #include "kit.hpp"
 #include "platform.hpp"
@@ -100,6 +105,51 @@ void copy_program(const fs::path& from, const fs::path& to) {
     fs::permissions(to, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec, fs::perm_options::add, ec);
 }
 
+// crash_report = 1: the report's contents, the logs' ends and the newest capture.
+void test_crash_report(Kit kit) {
+    kit.work = kit.top / "report-work";
+    kit.user = kit.top / "report-user";
+    kit.crash_report = true;
+    CHECK(crash_captures_folder(kit).empty());
+    kit.crash_captures = "captures";
+    fs::create_directories(kit.work);
+    const fs::path captures = crash_captures_folder(kit);
+    CHECK(captures == kit.user / "captures");
+    const fs::path latest = captures / "20261206-030405";
+    fs::create_directories(latest);
+    put(latest / "trace.txt", "interrupted capture\n");
+    put(latest / "save.bin", "unrelated save\n");
+    put(captures / "20261205-030405.tar", "older capture\n");
+    put(kit.game_exe(), "report fixture executable\n");
+    put(kit.run_log(), "discard this\n" + std::string(1 << 20, 'x') + "retain this\n");
+    put(kit.run_errors(), "fixture error\n");
+    put(kit.build_log(), "fixture build\n");
+    const auto report = save_crash_report(kit, 3);
+    CHECK(report.has_value());
+    if (!report) {
+        std::printf("%s\n", report.error().c_str());
+        return;
+    }
+    CHECK(report->parent_path() == kit.work / "crash-reports");
+    const fs::path extracted = kit.work / "extracted";
+    fs::create_directory(extracted);
+    const auto unpacked = unpack(*report, extracted, kit.work / "unpack.log");
+    CHECK(unpacked.has_value());
+    if (!unpacked) return;
+    const auto metadata = read_file(extracted / "report.txt");
+    CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3"));
+    const auto output = read_file(extracted / "run.log");
+    CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
+    CHECK(read_file(extracted / "run-errors.log") == "fixture error\n");
+    CHECK(read_file(extracted / "build.log") == "fixture build\n");
+    CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture\n");
+    CHECK(!fs::exists(extracted / latest.filename() / "save.bin"));
+    CHECK(!fs::exists(extracted / "20261205-030405.tar"));
+    std::error_code ec;
+    fs::remove_all(kit.work, ec);
+    fs::remove_all(kit.user, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -143,9 +193,11 @@ int main(int argc, char** argv) {
     copy_program(stub, compiler);
     put(top / "kit" / "include" / "stub.hpp", "header1");
     put(top / "kit" / "VERSION", "launcher-test\n");
-    put(top / "kit" / "game.txt",
-        "game=fixturegame\r\ntitle=Fixture\r\nexe=" + exe + "\r\nboot=FIXTURE.BIN\r\nbuild=Fixture (World)\r\nproduct=T-0\r\n"
-        "disc_version=1.000\r\npackage=Fixture--QilinRecomp\r\n" + compiler_lines);
+    const std::string fixture_txt = "game=fixturegame\r\ntitle=Fixture\r\nexe=" + exe +
+                                    "\r\nboot=FIXTURE.BIN\r\nbuild=Fixture (World)\r\nproduct=T-0\r\n"
+                                    "disc_version=1.000\r\npackage=Fixture--QilinRecomp\r\n" + compiler_lines;
+    // data_folder = beside: Windows keeps the data beside the launcher (the default, `user`, is checked below).
+    put(top / "kit" / "game.txt", fixture_txt + "data_folder=beside\r\n");
     const fs::path archive = top / "kit" / "lib" / "libfixture_kit.a";
     put(archive, "fixture");
     put(top / "kit" / "build-flags.txt", "cxxflags = -O2 -I$kit/include\nldflags = -static\nlibs = $kit/lib/libfixture_kit.a\n");
@@ -160,6 +212,10 @@ int main(int argc, char** argv) {
     }
     const Kit kit = *loaded;
     CHECK(kit.title == "Fixture" && kit.exe == exe && kit.version == "launcher-test");
+    // The optional features: all off unless game.txt switches them on.
+    CHECK(!kit.extract_disc_images && !kit.prepare_shaders && !kit.library_scan && !kit.crash_report && kit.ios && kit.runner_lib.empty() &&
+          kit.crash_captures.empty());
+    test_crash_report(kit);
     CHECK(kit.compiler() == compiler);
     CHECK(kit.wanted() == "Fixture (World), T-0 version 1.000");
     // game.txt's defaults: Toy Commander's first downloads.
@@ -169,6 +225,68 @@ int main(int argc, char** argv) {
     CHECK(kit.steps == std::vector<std::string>({"{qilin} lift {input} --out {gen} --files 64"}));
     CHECK(kit.run_args == "{input}" && kit.compile_memory_mb == 1200 && kit.build_space_mb == 2048 && kit.cache_mb == 2048);
     CHECK(kit.release_tag_prefix == "fixturegame-v" && kit.release_asset_prefix == "Fixture--QilinRecomp-" && kit.repo.empty());
+    // A download of one game: the download's names are the game's, its folders as always.
+    CHECK(!kit.one_of_several() && kit.download == "fixturegame" && kit.download_title == "Fixture" && kit.ios_settings.empty());
+    CHECK(kit.user == top / "user" && kit.work == top / "work");
+#if defined(_WIN32)
+    {
+        const std::string old_save = environment("QILIN_SAVE_DIR"), old_appdata = environment("LOCALAPPDATA");
+        set_env("QILIN_SAVE_DIR", nullptr);
+        set_env("LOCALAPPDATA", show(top / "unused-appdata").c_str());
+        const auto portable = load_kit(launcher);
+        CHECK(portable && portable->user == top / "data" / "fixturegame" && portable->data_beside);
+        CHECK(portable && fs::is_directory(portable->user));
+        CHECK(!fs::exists(top / "unused-appdata"));
+        const std::string custom = show(top / fs::path(u8"custom 保存"));
+        set_env("QILIN_SAVE_DIR", custom.c_str());
+        const auto override = load_kit(launcher);
+        CHECK(override && override->user == from_utf8(custom));
+        // Without data_folder: the per-user folder, as the first downloads had it,
+        // and the game isn't told where (its own default is the same place).
+        set_env("QILIN_SAVE_DIR", nullptr);
+        put(top / "kit" / "game.txt", fixture_txt);
+        const auto per_user = load_kit(launcher);
+        CHECK(per_user && per_user->user == top / "unused-appdata" / "qilin" / "fixturegame" && !per_user->data_beside);
+        if (per_user) {
+            const auto command = game_command(*per_user, disc);
+            CHECK(command && std::ranges::none_of(command->environment, [](const auto& v) { return v.first == "QILIN_SAVE_DIR"; }));
+        }
+        put(top / "kit" / "game.txt", fixture_txt + "data_folder=beside\r\n");
+        fs::remove_all(top / "unused-appdata", ec);
+        set_env("QILIN_SAVE_DIR", old_save.empty() ? nullptr : old_save.c_str());
+        set_env("LOCALAPPDATA", old_appdata.empty() ? nullptr : old_appdata.c_str());
+    }
+#endif
+    // The optional keys: what each takes, and a plain message for anything else.
+    {
+        const auto with = [&](const std::string& lines) {
+            put(top / "kit" / "game.txt", fixture_txt + lines);
+            return load_kit(launcher, top / "user");
+        };
+        const auto on = with("input=either\ninput_extensions=iso;xiso\nextract_disc_images=1\nprepare_shaders=1\nlibrary_scan=1\n"
+                             "crash_report=1\ncrash_captures=captures\nios=0\nrunner_lib=lib/librunner_fixture.a\n");
+        CHECK(on && on->input == InputKind::Either && on->extract_disc_images && on->prepare_shaders && on->library_scan && on->crash_report &&
+              on->crash_captures == "captures" && !on->ios && on->runner_lib == "lib/librunner_fixture.a" && !on->data_beside);
+        CHECK(on && on->input_hint == "Choose the folder that holds your disc, or its .iso or .xiso file.");
+        const auto error = [&](const std::string& lines) {
+            const auto k = with(lines);
+            return k ? std::string() : k.error();
+        };
+        CHECK(error("prepare_shaders=yes\n") == "kit/game.txt says prepare_shaders = yes (0 or 1). Unpack the download again.");
+        CHECK(error("extract_disc_images=1\n") == "kit/game.txt has extract_disc_images = 1, which needs input = either. Unpack the download again.");
+        CHECK(error("input=both\n") == "kit/game.txt says input = both (file, folder or either). Unpack the download again.");
+        CHECK(error("data_folder=elsewhere\n").starts_with("kit/game.txt says data_folder = elsewhere (user or beside)"));
+        CHECK(error("crash_captures=../outside\n").starts_with("kit/game.txt says crash_captures = ../outside"));
+        for (const char* bad : {"runner_lib=librunner.a\n", "runner_lib=lib/sub/librunner.a\n", "runner_lib=lib/librunner.so\n"})
+            CHECK(error(bad).find("(an archive directly in lib/, lib/<name>.a)") != std::string::npos);
+        put(top / "kit" / "game.txt", fixture_txt + "data_folder=beside\r\n");
+    }
+    put(kit.user / "fixturegame.ini", "msaa = 4\n");
+    put(kit.user / "memory_card_a1.bin", "saved progress");
+    {
+        const auto all = load_kits(launcher, top / "user");
+        CHECK(all && all->size() == 1 && all->front().game == "fixturegame");
+    }
     {
         const auto words = expand_command(kit, kit.steps[0], disc);
         CHECK(words && *words == std::vector<std::string>({show(kit.qilin()), "lift", show(disc), "--out", show(kit.work / "gen"), "--files", "64"}));
@@ -209,10 +327,37 @@ int main(int argc, char** argv) {
     CHECK(fs::is_regular_file(kit.build_log()));
     std::string hash = file_hash(kit.game_exe());
 
-    // Built again, unchanged: everything from the cache, linked again.
-    CHECK(build());
-    CHECK_CALLS(2, 2);
-    CHECK(progress.cached == 2);
+    // Built again, unchanged: everything from the cache, linked again. With
+    // prepare_shaders = 1, a runner that can't prepare its shaders leaves the
+    // new build playable, and scratch folders it didn't make alone.
+    {
+        Kit shaders = kit;
+        shaders.prepare_shaders = true;
+        const fs::path old_scratch = kit.work / "shader-prep-leftover";
+        fs::create_directory(old_scratch);
+        put(old_scratch / "keep.txt", "earlier run");
+        const auto built = build_game(shaders, disc, progress, cancel, options);
+        if (!built) std::printf("build: %s\n", built.error().c_str());
+        CHECK(built.has_value());
+        CHECK_CALLS(2, 2);
+        CHECK(progress.cached == 2);
+        CHECK(progress.stage == Stage::Done && progress.shaders == ShaderPreparation::Skipped && up_to_date(kit, *identity));
+        const std::string shader_log = read_file(kit.build_log()).value_or("");
+        CHECK(shader_log.find("empty shader disk and disc received") != std::string::npos);
+        CHECK(shader_log.find("Shader preparation skipped: exit code 2") != std::string::npos);
+        CHECK(read_file(old_scratch / "keep.txt").value_or("") == "earlier run");
+        for (const auto& entry : fs::directory_iterator(kit.work))
+            CHECK(!show(entry.path().filename()).starts_with("shader-prep-") || entry.path() == old_scratch);
+        fs::remove_all(old_scratch, ec);
+        // Not asked for (game.txt without it, or the option off): nothing run.
+        CHECK(build());
+        CHECK(progress.shaders == ShaderPreparation::NotRequested);
+        options.prepare_shaders = false;
+        CHECK(build_game(shaders, disc, progress, cancel, options).has_value());
+        CHECK(progress.shaders == ShaderPreparation::NotRequested);
+        options.prepare_shaders = true;
+        CHECK_CALLS(2, 4);
+    }
 
     // A new download folder (no work\ at all) knows the cache.
     fs::remove_all(kit.work);
@@ -313,6 +458,10 @@ int main(int argc, char** argv) {
         const auto launched = read_file(kit.work / "launched.txt");  // the stand-in writes beside itself: the game is in work.
         CHECK(launched && *launched == show(disc));
         CHECK(fs::exists(kit.run_errors()));
+#if defined(_WIN32)
+        const auto save_dir = read_file(kit.work / "save-dir.txt");
+        CHECK(save_dir && *save_dir == show(fs::absolute(kit.user)));
+#endif
     }
 
     // Tidying: what older downloads left behind goes; the release's files,
@@ -532,6 +681,167 @@ int main(int argc, char** argv) {
         put(top2 / "kit" / "game.txt", game_txt);
     }
 
+    // A download with several games (game.txt's games, each one's
+    // kit/games/<id>.txt over game.txt): each game its own data folder and
+    // work/<game>, the shared kit once, a disc routed to the game it is.
+    {
+        const fs::path top3 = scratch / fs::path(u8"several games \u00fc & 'x'");
+        fs::remove_all(top3, ec);
+        for (const char* dir : {"kit/lib", "kit/include", "kit/games", "user"}) fs::create_directories(top3 / dir);
+        const fs::path compiler3 = top3 / compiler.lexically_relative(top);
+        fs::create_directories(compiler3.parent_path());
+        const fs::path launcher3 = top3 / ("Play Pair Fixture" + suffix);
+        copy_program(stub, launcher3);
+        copy_program(stub, top3 / "kit" / ("qilin" + suffix));
+        copy_program(stub, compiler3);
+        put(top3 / "kit" / "include" / "stub.hpp", "header1");
+        put(top3 / "kit" / "VERSION", "launcher-test\n");
+        for (const char* lib : {"libalpha.a", "libbeta.a", "libshared.a"}) put(top3 / "kit" / "lib" / lib, lib);
+        put(top3 / "kit" / "build-flags.txt", "cxxflags = -O2 -I$kit/include\nlibs = $kit/lib/lib$game.a $kit/lib/libshared.a\n");
+        const std::string shared =
+            "game=pair\r\ntitle=Pair Fixture\r\ngames=alpha; beta\r\npackage=Pair--QilinRecomp\r\nrepo=example/Pair--QilinRecomp\r\n" +
+            compiler_lines + "input=folder\r\ninput_noun=extracted disc\r\nbuild_space_mb=1\r\ndata_folder=beside\r\n";
+        const std::string alpha = "title=Alpha\nexe=" + exe + "\nbuild=Alpha (USA)\nproduct=A-1\ndisc_version=1\n";
+        const std::string beta = "title=Beta\nexe=" + exe + "\nbuild=Beta (USA)\nproduct=B-1\nrun_args=--data {input} --fullscreen\n"
+                                 "ios_settings=QILIN_GAME={game:game} \"QILIN_DISPLAY_NAME={game:title} Game\"\n";
+        put(top3 / "kit" / "game.txt", shared);
+        put(top3 / "kit" / "games" / "alpha.txt", alpha);
+        put(top3 / "kit" / "games" / "beta.txt", beta);
+
+        auto loaded3 = load_kits(launcher3, top3 / "user");
+        CHECK(loaded3.has_value());
+        if (!loaded3) {
+            std::printf("%s\n", loaded3.error().c_str());
+            return 1;
+        }
+        const std::vector<Kit> kits = *loaded3;
+        CHECK(kits.size() == 2);
+        if (kits.size() != 2) return 1;
+        const Kit& a = kits[0];
+        const Kit& b = kits[1];
+        CHECK(a.game == "alpha" && a.title == "Alpha" && b.game == "beta" && b.title == "Beta");
+        CHECK(a.one_of_several() && b.one_of_several() && a.definition == top3 / "kit" / "games" / "alpha.txt");
+        // The download's names are game.txt's; the shared keys reach every game.
+        CHECK(a.download == "pair" && b.download_title == "Pair Fixture" && a.release_tag_prefix == "pair-v");
+        CHECK(b.release_asset_prefix == "Pair--QilinRecomp-" && b.repo == "example/Pair--QilinRecomp" && a.package == "Pair--QilinRecomp");
+        CHECK(a.input == InputKind::Folder && b.input_noun == "extracted disc" && a.build_space_mb == 1);
+        CHECK(a.run_args == "{input}" && b.run_args == "--data {input} --fullscreen");
+        CHECK(a.wanted() == "Alpha (USA), A-1 version 1" && b.wanted() == "Beta (USA), B-1");
+        // Each its own data folder and build folder; the kit is one.
+        CHECK(a.user == top3 / "user" / "alpha" && b.user == top3 / "user" / "beta");
+#if defined(_WIN32)
+        {
+            const std::string old_save = environment("QILIN_SAVE_DIR");
+            set_env("QILIN_SAVE_DIR", nullptr);
+            const auto portable = load_kits(launcher3);
+            CHECK(portable && portable->size() == 2);
+            if (portable && portable->size() == 2) {
+                CHECK((*portable)[0].user == top3 / "data" / "alpha");
+                CHECK((*portable)[1].user == top3 / "data" / "beta");
+            }
+            set_env("QILIN_SAVE_DIR", old_save.empty() ? nullptr : old_save.c_str());
+        }
+#endif
+        CHECK(a.work == top3 / "work" / "alpha" && b.work == top3 / "work" / "beta");
+        CHECK(a.disc_file() != b.disc_file() && a.cache() != b.cache() && a.kit == b.kit && a.qilin() == b.qilin());
+        CHECK(a.ios_settings.empty() && b.ios_settings == std::vector<std::string>({"QILIN_GAME=beta", "QILIN_DISPLAY_NAME=Beta Game"}));
+        {
+            const auto id = expand_command(b, b.identify, top3);
+            CHECK(id && id->size() == 6 && (*id)[5] == "Beta (USA)");  // {game:build}: the game's own
+        }
+        {
+            const auto first = load_kit(launcher3, top3 / "user");
+            CHECK(first && first->game == "alpha");
+        }
+
+        // The discs: each one's identify says which game it is.
+        const auto data = [&](const char* name, std::string_view says) {
+            const fs::path d = top3 / fs::path(name);
+            fs::create_directories(d);
+            put(d / "identity.txt", says);
+            return d;
+        };
+        const fs::path disc_a = data("disc a", "for:Alpha (USA)");
+        const fs::path disc_b = data("disc b", "for:Beta (USA)");
+        const fs::path disc_eu = data("disc eu", "for:Alpha (Europe)");
+        const fs::path disc_other = data("disc other", "for:Gamma (Japan)");
+        const fs::path disc_bad = data("disc bad", "garbage");
+        {
+            const Routed r = identify_input(kits, disc_b);
+            CHECK(r.game == 1 && r.check.ok && r.check.message == "This is Beta (USA): the right one.");
+            // Chosen with Alpha's button, it is still Beta's disc.
+            CHECK(identify_input(kits, disc_b, 0).game == 1);
+            CHECK(identify_input(kits, disc_a, 1).game == 0);
+            // Another region of one of them: that game is named, and what is needed.
+            const Routed eu = identify_input(kits, disc_eu);
+            CHECK(eu.game < 0 && eu.check.message == "This is Alpha (Europe), X-2 version 2. This download is for Alpha (USA), A-1 version 1.");
+            const Routed other = identify_input(kits, disc_other);
+            CHECK(other.game < 0 && other.check.message == "This is Gamma (Japan), X-2 version 2. This download is for Alpha (USA), A-1 version 1 or Beta (USA), B-1.");
+            // Chosen with a game's own button: that game's identify says it.
+            CHECK(identify_input(kits, disc_eu, 1).check.message == "This is Alpha (Europe), not Beta (USA).");
+            // Not readable at all: the recompiler's own words.
+            CHECK(identify_input(kits, disc_bad).game < 0 && identify_input(kits, disc_bad).check.message == "Can't read it at all.");
+            CHECK(identify_input(kits, disc_a / "identity.txt").check.message.starts_with("That's a file, not a folder."));
+            // A download of one game: its own answer, as before.
+            const Routed one = identify_input({kit}, top / "notes.txt");
+            CHECK(one.game < 0 && one.check.message == check_input(kit, top / "notes.txt").message);
+            CHECK(identify_input({kit}, disc).game == 0);
+        }
+
+        // Each game is built on its own: its own definition in its identity,
+        // its own library in its link, its own work folder.
+        const auto id_a = build_identity(a), id_b = build_identity(b);
+        CHECK(id_a && id_b && *id_a != *id_b);
+        BuildOptions options3;
+        options3.native.clear();
+        {
+            const auto r = build_game(a, disc_a, progress, cancel, options3);
+            if (!r) std::printf("build (alpha): %s\n", r.error().c_str());
+            CHECK(r.has_value());
+        }
+        CHECK(fs::is_regular_file(a.game_exe()) && up_to_date(a, *id_a));
+        CHECK(!fs::exists(b.game_exe()) && !up_to_date(b, *id_b));
+        {
+            const auto log = read_file(a.build_log());
+            CHECK(log && log->find("../../kit/lib/libalpha.a") != std::string::npos && log->find("../../kit/lib/libshared.a") != std::string::npos);
+            CHECK(log && log->find("libbeta.a") == std::string::npos);
+        }
+        // Beta's disc doesn't build Alpha.
+        CHECK(!build_game(a, disc_b, progress, cancel, options3).has_value());
+        // A change to one game's definition is that game's alone.
+        put(top3 / "kit" / "games" / "beta.txt", beta + "# changed\n");
+        CHECK(build_identity(a) == id_a && build_identity(b) != id_b);
+        {
+            const auto r = build_game(b, disc_b, progress, cancel, options3);
+            if (!r) std::printf("build (beta): %s\n", r.error().c_str());
+            CHECK(r.has_value());
+            const auto c = game_command(b, disc_b);
+            CHECK(c && c->args == std::vector<std::string>({"--data", show(disc_b), "--fullscreen"}));
+        }
+        CHECK(fs::is_regular_file(b.game_exe()) && fs::is_regular_file(a.game_exe()));
+        CHECK(tidy_folder(kits).problems.empty());
+
+        // The definitions' mistakes are said at start-up.
+        const auto broken3 = [&](const std::string& game_txt, const std::string& beta_txt, std::string_view says) {
+            put(top3 / "kit" / "game.txt", game_txt);
+            put(top3 / "kit" / "games" / "beta.txt", beta_txt);
+            const auto k = load_kits(launcher3, top3 / "user");
+            check(!k && k.error().find(says) != std::string::npos, "games: " + std::string(says) + ": " + (k ? std::string("loaded") : k.error()), __LINE__);
+        };
+        broken3(shared + "games=alpha; gamma\n", beta, "kit/games/gamma.txt");
+        broken3(shared, "exe=" + exe + "\nbuild=Beta (USA)\n", "kit/games/beta.txt is incomplete");
+        broken3(shared, beta + "game=alpha\n", "same game");
+        broken3(shared + "title=\n", beta, "needs game and title");
+        broken3(shared + "games= ; \n", beta, "empty games list");
+        broken3(shared + "games=alpha; ../beta\n", beta, "plain names");
+        broken3(shared, beta + "games=x\n", "only kit/game.txt");
+        broken3(shared, beta + "ios_settings=NOVALUE\n", "isn't NAME=value");
+        broken3(shared, beta + "step.2={qilin} x\n", "kit/games/beta.txt has step.2 without step.1");
+        put(top3 / "kit" / "game.txt", shared);
+        put(top3 / "kit" / "games" / "beta.txt", beta);
+        fs::remove_all(top3, ec);
+    }
+
     // Cache a source, then change one compiler input at a time while the
     // source text and the compiler's version output stay identical.
     {
@@ -600,6 +910,9 @@ int main(int argc, char** argv) {
         CHECK(text && text->find("\"ok\": false") != std::string::npos && text->find("\"message\": \"") != std::string::npos);
     }
 
+    CHECK(read_file(kit.user / "fixturegame.ini") == std::string("msaa = 4\n"));
+    CHECK(read_file(kit.user / "memory_card_a1.bin") == std::string("saved progress"));
+
     // The object cache in a data folder whose files' paths pass Windows' 260
     // characters (long paths off, as by default): written, renamed and
     // trimmed all the same.
@@ -622,6 +935,136 @@ int main(int argc, char** argv) {
         trim_cache(deep, 0);  // keep nothing: the long-named object goes
         CHECK(!fs::exists(cached, err));
         fs::remove_all(long_path(scratch / "long cache"), err);
+    }
+
+    // Disc images unpacked by Dolphin's DolphinTool (disc_image.hpp), the stub
+    // standing in for it with a synthetic disc.
+    {
+        Kit ik = kit;
+        ik.disc_images = {"wbfs", "iso"};
+        const fs::path dolphin = top / "dolphin folder";
+        fs::create_directories(dolphin);
+#if defined(_WIN32)
+        const fs::path tool_path = dolphin / "DolphinTool.exe", program = dolphin / "Dolphin.exe";
+#else
+        const fs::path tool_path = dolphin / "dolphin-tool", program = dolphin / "dolphin-emu";
+#endif
+        copy_program(stub, tool_path);
+        put(program, "not run");
+        const fs::path image = top / fs::path(u8"Wii é game.WBFS");
+        put(image, "wiiimage");
+        CHECK(is_disc_image(ik, image) && !is_disc_image(kit, image) && !is_disc_image(ik, disc));
+        // Dolphin shown by its tool, its program beside it, or their folder.
+        CHECK(dolphin_at(tool_path) && dolphin_at(tool_path)->exe == tool_path);
+        CHECK(dolphin_at(program) && dolphin_at(program)->exe == tool_path);
+        CHECK(dolphin_at(dolphin) && dolphin_at(dolphin)->exe == tool_path);
+        CHECK(!dolphin_at(image));
+        set_env("QILIN_DOLPHIN_TOOL", nullptr);
+        // Shown once: remembered.
+        const Prepared shown = prepare_input(ik, dolphin);
+        CHECK(shown.ok && shown.input.empty() && shown.message.starts_with("Found Dolphin"));
+        const auto found = find_dolphin_tool(ik);
+        CHECK(found && found->exe == tool_path);
+        // Unpacked into discs/<disc ID>, whole, nothing left half-done.
+        const Prepared first = prepare_input(ik, image);
+        if (!first.ok) std::printf("%s\n", first.message.c_str());
+        CHECK(first.ok && first.unpacked && first.input == ik.discs() / "FXTE01");
+        CHECK(check_unpacked(first.input).has_value());
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec));
+        // The same image again: its folder as it is, not unpacked again.
+        put(first.input / "kept.txt", "kept");
+        const Prepared again = prepare_input(ik, image);
+        CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        // A changed image: unpacked again.
+        put(image, "wiiimage, changed");
+        const Prepared changed = prepare_input(ik, image);
+        CHECK(changed.ok && changed.input == first.input && !fs::exists(first.input / "kept.txt", ec));
+        // Dolphin leaving a file out yet exiting 0, and Dolphin failing: said, nothing left behind.
+        const fs::path short_image = top / "short.iso";
+        put(short_image, "short");
+        const Prepared incomplete = prepare_input(ik, short_image);
+        CHECK(!incomplete.ok && incomplete.input.empty() && incomplete.message.starts_with("Your Dolphin's DolphinTool didn't unpack short.iso correctly (it has 1 of the disc's 2 files") &&
+              incomplete.message.find("Extract Entire Disc") != std::string::npos);
+        CHECK(!fs::exists(ik.discs() / ".unpacking", ec) && fs::exists(first.input / "sys" / "main.dol", ec));
+        const fs::path bad_image = top / "bad.wbfs";
+        put(bad_image, "not a disc");
+        const Prepared failed = prepare_input(ik, bad_image);
+        CHECK(!failed.ok && failed.message.starts_with("Dolphin couldn't unpack bad.wbfs."));
+        // No room for it on either drive (the data folder's, the image's): said before Dolphin runs.
+        set_env("QILIN_FREE_SPACE_MB", "1");
+        const Prepared no_room = prepare_input(ik, short_image);
+        set_env("QILIN_FREE_SPACE_MB", nullptr);
+        CHECK(!no_room.ok && no_room.message.starts_with("Unpacking short.iso needs about 0.3 GB free on "));
+        // A folder, or a kit without images: the path as it is.
+        CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
+        forget_unpacked(changed.input);
+        CHECK(!fs::exists(changed.input, ec) && !fs::exists(ik.discs() / "FXTE01.source.txt", ec));
+    }
+
+    // extract_disc_images (input = either): the kit's own extractor unpacks
+    // an image into discs/<key>, used again while the image is the same.
+    {
+        Kit ek = kit;
+        ek.input = InputKind::Either;
+        ek.input_extensions = {"iso", "xiso"};
+        ek.extract_disc_images = true;
+        const fs::path image = top / fs::path(u8"Xbox \u00e9 game.ISO");
+        put(image, "xboximage");
+        CHECK(is_disc_image(ek, image) && !is_disc_image(ek, disc) && !is_disc_image(ek, top));
+        const Prepared first = prepare_input(ek, image);
+        if (!first.ok) std::printf("%s\n", first.message.c_str());
+        CHECK(first.ok && first.unpacked && first.input.parent_path() == ek.discs() && fs::exists(first.input / "default.xbe", ec));
+        CHECK(check_input(ek, first.input).ok);
+        put(first.input / "kept.txt", "kept");
+        const Prepared again = prepare_input(ek, image);
+        CHECK(again.ok && again.input == first.input && fs::exists(first.input / "kept.txt", ec));
+        const fs::path bad = top / "bad.xiso";
+        put(bad, "not a disc");
+        const Prepared failed = prepare_input(ek, bad);
+        CHECK(!failed.ok && failed.input.empty() && failed.message.starts_with("Couldn't extract bad.xiso (exit code 1). stub: not a disc image"));
+        // A folder is taken as it is; input = either takes both kinds.
+        CHECK(prepare_input(ek, first.input).input == first.input);
+        CHECK(check_input(ek, disc).message.starts_with("That's not your disc."));
+        forget_unpacked(first.input);
+        CHECK(!fs::exists(first.input, ec));
+    }
+
+    // library_scan: the recompiler's list of the discs in a folder.
+    {
+        const fs::path shelf = top / fs::path(u8"disc shelf \u00e9");
+        fs::create_directories(shelf);
+        put(shelf / "a.disc", "alpha\n");
+        put(shelf / "b.disc", "beta\n");
+        const auto found = scan_library(kit, shelf);
+        if (!found) std::printf("%s\n", found.error().c_str());
+        CHECK(found && found->size() == 2 && (*found)[0].game == "alpha" && (*found)[0].path == fs::absolute(shelf / "a.disc"));
+        const auto missing = scan_library(kit, top / "no such folder");
+        CHECK(!missing && missing.error() == "That folder can't be read.");
+    }
+
+    // runner_lib: the game's own archive, linked and part of its identity;
+    // its lift must say it lifted this game.
+    {
+        Kit rk = kit;
+        rk.work = top / "runner-work";
+        rk.runner_lib = "lib/librunner_fixture.a";
+        const fs::path runner = top / "kit" / "lib" / "librunner_fixture.a";
+        put(runner, "runner one");
+        const auto before = build_identity(rk);
+        BuildProgress rp;
+        const auto unmarked = build_game(rk, disc, rp, cancel, options);
+        CHECK(!unmarked && unmarked.error().starts_with("The recompiler didn't complete a lift for Fixture."));
+        set_env("QILIN_STUB_LIFT_GAME", "fixturegame");
+        const auto built = build_game(rk, disc, rp, cancel, options);
+        set_env("QILIN_STUB_LIFT_GAME", nullptr);
+        if (!built) std::printf("build: %s\n", built.error().c_str());
+        CHECK(built.has_value());
+        CHECK(read_file(rk.build_log()).value_or("").find("librunner_fixture.a") != std::string::npos);
+        put(runner, "runner two");
+        const auto after = build_identity(rk);
+        CHECK(before && after && *before != *after);
+        fs::remove(runner, ec);
+        fs::remove_all(rk.work, ec);
     }
 
     if (failures) {

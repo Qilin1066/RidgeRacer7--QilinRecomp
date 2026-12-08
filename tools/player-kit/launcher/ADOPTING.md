@@ -1,6 +1,6 @@
 # Adopting the launcher in another project
 
-This folder, `tools/player-kit/launcher/`, is the players' launcher (`Play <Title>`) for Windows, Linux and macOS, with "Play on iPad" from the Mac. It names no game. Everything about the game is in the download's `kit/game.txt`, and what the game's data is, the project's recompiler says (`qilin identify`). So the folder is copied **unchanged** into each project. There is no shared repository: Toy Commander's copy (ToyCommander--QilinRecomp) is the master, and the other projects copy it again when it moves on.
+This folder, `tools/player-kit/launcher/`, is the players' launcher (`Play <Title>`) for Windows, Linux and macOS, with "Play on iPad" from the Mac. It names no game. Everything about the game is in the download's `kit/game.txt`, and what the game's data is, the project's recompiler says (`qilin identify`). So the folder is copied **unchanged** into each project. There is no shared repository: Toy Commander's copy (ToyCommander--QilinRecomp) is the master, and the other projects copy it again when it moves on. Since launcher 16 every project carries the same folder, byte for byte (the copies had drifted apart: see "Launcher 16" at the end). What one game needs and another doesn't is a `game.txt` key, off by default, never a change to a copy.
 
 ## Keeping copies in step
 
@@ -36,7 +36,7 @@ Every project's recompiler implements it. The launcher runs `game.txt`'s `identi
 
 | Key | Default | What |
 |---|---|---|
-| `game` | (required) | short name: the per-user data folder (`qilin/<game>`), the release tags. A plain name. |
+| `game` | (required) | short name: the data folder (per-user `qilin/<game>`, or `data/<game>` beside the launcher on Windows with `data_folder = beside`), the release tags. A plain name. |
 | `title` | (required) | "Toy Commander": the window, `Play <title>`, the shortcut. |
 | `exe` | (required) | the game's program in `work/` (`ToyCommander.exe`; no `.exe` on Linux and macOS). |
 | `build` | (required) | the supported build's name, "Toy Commander (USA)". |
@@ -44,15 +44,18 @@ Every project's recompiler implements it. The launcher runs `game.txt`'s `identi
 | `boot` | empty | what the recompiler reads, for the progress line ("Recompiling 1GUTH.BIN into C++"); empty: "Recompiling into C++". |
 | `package` | empty | the download's folder inside the zip and tarball (`ToyCommander--QilinRecomp`). |
 | `release` | — | not read by the launcher; the README's words. |
+| `data_folder` | `user` | `user`: the data folder is the per-user `qilin/<game>` (`%LOCALAPPDATA%\qilin\<game>` on Windows), where the runtimes keep their saves by default. `beside` (Windows only; ignored elsewhere): `data/<game>` beside the launcher, passed to the game as `QILIN_SAVE_DIR`, so a download folder carries its saves with it. The runtime must honour `QILIN_SAVE_DIR` (`QILIN_SAVE_DIR` set by the player wins either way). Switching to `beside` starts fresh once: the AppData files are left where they were. |
 
 ### The data
 
 | Key | Default | What |
 |---|---|---|
-| `input` | `file` | `file` (a disc image) or `folder` (an extracted Xbox disc with `default.xbe`, a Wii `sys/` + `files/` folder, a MAME ROM folder, a PS3 `PS3_GAME` folder with its decrypted `EBOOT.elf` and the fonts beside it). A folder is chosen with the system's folder dialog or dropped onto the window. |
+| `input` | `file` | `file` (a disc image), `either` (a file with one of `input_extensions`, or a folder: the window offers both choosers) or `folder` (an extracted Xbox disc with `default.xbe`, a Wii `sys/` + `files/` folder, a MAME ROM folder, a PS3 `PS3_GAME` folder with its decrypted `EBOOT.elf` and the fonts beside it). A folder is chosen with the system's folder dialog or dropped onto the window. |
 | `input_extensions` | `cue;gdi;chd` | a file's extensions (`;`, `,` or spaces between them, the dot optional, any case): the file dialog's filter, and what the launcher accepts. Present but empty: any file. Ignored for a folder. |
 | `input_noun` | `disc` (a file), `game folder` (a folder) | the player's word for it, everywhere in the window: "Choose your ROM set", "Building the game from your ROM set". |
 | `input_hint` | for the default extensions, "Choose your disc's .cue file (with its .bin tracks beside it), its .gdi or its .chd."; else "Choose your <noun>'s .iso or .gcm file." or "Choose the folder that holds your <noun>." | one plain sentence for the chooser, shown under the request and after a wrong choice: "Choose the folder you extracted the disc into, the one holding default.xbe." |
+| `dolphin_images` | (none) | with `input = folder` only: disc images (`wbfs;iso;rvz`) the player may choose or drop instead of the folder. The launcher has the player's own Dolphin unpack one (`DolphinTool extract -i <image> -o <out> -p DATA -q`) into the data folder's `discs/<disc ID>` (or, that drive too full, a `QilinRecomp discs` folder beside the image), after checking there is room for it (the image's size, twice that for RVZ, WIA and GCZ, plus 256 MB). It checks every file against the disc's `sys/fst.bin` (DolphinTool exits 0 after a failed write, so a full drive leaves empty files and a "successful" unpacking), tries once more if it is incomplete, and says so if the drive filled up; and uses that folder as the input from then on; the same image chosen again is not unpacked again. Dolphin is found on PATH, where it installs, through `$QILIN_DOLPHIN_TOOL`, or where the player showed it once (dropping or choosing `Dolphin.exe`, `DolphinTool.exe`, their folder or `Dolphin.app`), remembered in `dolphin-tool.txt`. The launcher itself carries no disc reader and no console key (`disc_image.hpp`). |
+| `extract_disc_images` | `0` | with `input = either` only: `1` makes a file the player chooses a disc image that the kit's own recompiler unpacks, `{qilin} extract <image> --out <folder>` (exit 0 and a non-empty folder when it worked; its output in `discs/extract.log` and `discs/extract-errors.log`), into the data folder's `discs/<key>` (`<key>` from the image's path, size and time; or, that drive too full, a `QilinRecomp discs` folder beside the image). That folder is then the input, checked with `identify` like a folder chosen by hand; the same image chosen again is not unpacked again. (Road Rage's Xbox ISO and XISO images.) |
 | `identify` | `{qilin} identify {input} --json --build {game:build}` | the identify contract's command (above). |
 
 The chosen file or folder is remembered in the data folder (`launcher-disc.txt`), whatever it is.
@@ -70,6 +73,10 @@ The chosen file or folder is remembered in the data folder (`launcher-disc.txt`)
 | `old_input_file` | (none) | where an older download remembered the player's data (`work/disc-folder.txt`): its first line is taken over if the launcher remembers nothing yet, then the file is removed. |
 | `compiler` | `toolchain/bin/x86_64-w64-mingw32-clang++.exe` | the compiler: a path in the kit, or absolute (`/usr/bin/clang++` on macOS). |
 | `compiler_args` | empty | put before every compiler argument (zig's `c++`). |
+| `runner_lib` | (none) | `lib/<name>.a`: an archive of this game's own in the kit's `lib/`, linked after the lifted code and before `build-flags.txt`'s `libs` (several games sharing one runtime, each with its own runner). It is part of the game's identity, the object cache keeps its objects apart from other games', and the lift must write the game's `game` as the first line of `work/gen/lift-game.txt`, or the build stops ("The recompiler didn't complete a lift"). |
+| `prepare_shaders` | `0` | `1`: after a build the new game is started once as `<exe> --prepare-shaders <empty folder> <run_args>` to fill its shader cache, and must exit 0 when done. It is best effort: stopped after 18 seconds, its scratch folder (`work/shader-prep-*`, made for it and removed after) never one an earlier run left, its output in build.log, and the build is playable whatever it does. The window says whether it finished. |
+| `crash_report` | `0` | `1`: when the game stops with an error, "Save crash report" packs `work/crash-reports/crash-<time>.tar.gz` (the system's `tar`): `report.txt` (the game, its build, the kit's version, the system, the game program's SHA-256, how it stopped), the last MiB of `run.log`, `run-errors.log` and `build.log`, and the newest capture in `crash_captures`. The player chooses whether to send it (a capture shows game frames; logs can name local paths). |
+| `crash_captures` | (none) | the folder, inside the game's data folder (a plain relative path), where the game keeps its captures (F9): the newest `<YYYYMMDD-HHMMSS>.tar`, or such a folder's `trace.txt` and images where the game stopped before packing it, goes into the crash report. Without it, the report has no capture. |
 
 **What is compiled:** every `.cpp` under `work/gen`, subfolders too. Each object goes to the same relative path under `work/obj` (`gen/dsp/mixer.cpp` → `obj/dsp/mixer.o`), so names can't collide. Every `.h` and `.hpp` under `gen` is part of every object's cache key. The objects are linked in sorted order, then `build-flags.txt`'s `libs`.
 
@@ -109,6 +116,13 @@ step.2 = {qilin} lift {input} --cpu sound --out {gen}/sound
 run_args = --roms {input}
 ```
 
+### "Play on iPad"
+
+| Key | Default | What |
+|---|---|---|
+| `ios` | `1` | `0`: no "Play on iPad" for this game, though the app carries an iOS kit (a download whose iOS kit is for some of its games only). |
+| `ios_settings` | empty | more build settings for the iOS app's `xcodebuild`, `NAME=value` each, split and filled in as a command (`QILIN_GAME={game:game} "QILIN_DISPLAY_NAME={game:title}"`): a download with several games names each one's app here, as the iOS kit's Xcode project is one for all of them. |
+
 ### Updates
 
 | Key | Default | What |
@@ -118,6 +132,52 @@ run_args = --roms {input}
 | `release_asset_prefix` | `<package>-` | the downloads' names before `X.Y.Z-<system>`. |
 
 The `<system>` part is fixed by the launcher (`platform_*.cpp`'s `release_asset_suffix`): `windows-x64.zip`, `linux-x86_64.tar.gz`, `linux-arm64.tar.gz`, `macos.dmg`. Drafts and pre-releases are skipped. The zip and tarball hold one folder, `package`, with `Play <title>` and `kit/game.txt` inside, whose `game` must match. The dmg holds `<title>.app`.
+
+## Several games in one download
+
+One download may carry several games that share a runtime (Wii Sports, Wii Play and Wii Sports Resort): the recompiler, the compiler and the runtime's libraries once, and each game built only when the player has its disc. A download of one game is unchanged: `kit/game.txt` alone, no list, everything as above.
+
+**`kit/game.txt`** then names the download and holds what the games share:
+
+| Key | What |
+|---|---|
+| `library_scan` | `0` | `1`: the list has "Scan a folder for discs": the player chooses a folder and the recompiler lists the discs in it, `{qilin} library <folder> --json`, which prints `{"message": "...", "discs": [{"game": "<game>", "path": "<absolute path>"}, ...]}` and exits 0 (else its `message` says why). Each game not set up shows the disc found for it ("Use the disc found"), which is then checked and set up as if chosen. The folder is remembered (`launcher-library-folder.txt` in the shared data folder) as the next scan's start. |
+| `games` | the games, in the order the window lists them: plain names, `;` (or `,` or spaces) between them (`wiisports; wiiplay; wiisportsresort`). Its presence is what makes a download one of several games. |
+| `game` | the download's name: the release tags (`release_tag_prefix`'s default, `<game>-v`) and the update's check that a download is this one. Not a game's data folder. |
+| `title` | the download's name for the player: `Play <title>`, the window, the macOS app `<title>.app`, the update's messages ("Wii Sports & Wii Play"). |
+| any other key | the games' shared value (`package`, `repo`, `input`, `input_hint`, `identify`, `compiler`, `compile_memory_mb`, ...), which a game's own file may change. |
+
+**`kit/games/<name>.txt`**, one for each name in `games`, the same `name=value` lines: each key it has goes over game.txt's. It must say `title`, `exe` and `build` (a game's `title` is never game.txt's); its `game` is `<name>` unless it says otherwise (the data folder, `qilin/<game>`). Its steps are its own if it has any (`step.1`...; game.txt's otherwise), so each game may lift with its own plan:
+
+```
+# kit/game.txt
+game = wiisports-wiiplay
+title = Wii Sports & Wii Play
+games = wiisports; wiiplay; wiisportsresort
+package = WiiSports-WiiPlay--QilinRecomp
+repo = Qilin1066/WiiSports-WiiPlay--QilinRecomp
+input = folder
+identify = {qilin} identify {input} --json --build {game:build}
+
+# kit/games/wiiplay.txt
+title = Wii Play
+exe = wiiplay.exe
+build = Wii Play (USA)
+product = RHAE01
+step.1 = {qilin} lift {input}/sys/main.dol -o {gen} --plan {kit}/plans/RHAE01.tsv --files 32
+ios_settings = QILIN_GAME=wiiplay "QILIN_DISPLAY_NAME=Wii Play" PRODUCT_NAME=wiiplay
+```
+
+What changes for a game of several:
+
+- **Its own folders.** Its data folder is the per-user `qilin/<game>` (with `data_folder = beside`, on Windows, `data/<game>` beside the launcher): its remembered disc, its object cache, `file-hashes.txt`, the game's saves. With `QILIN_SAVE_DIR`, `<that folder>/<game>`. Its build is `work/<game>/` (macOS: the data folder's `work/`, as before), so `{gen}` is `work/<game>/gen`. With `data_folder = beside` the launcher passes each game's resolved data folder to it as `QILIN_SAVE_DIR`, so the runtime and launcher agree even for several games or a relative override.
+- **`build-flags.txt` is the kit's, for every game**, with `$game` for the game's name: `libs = $kit/lib/lib$game.a $kit/lib/libwii_kit.a ...` links the runtime the games share and the game's own small part. (`$game` works in a download of one game too.) The game's identity takes in its own `games/<name>.txt` as well, so a change to one game's definition rebuilds that game alone.
+- **The window** lists every game with its state (not set up, waiting, building, ready, failed) and its buttons: choose its disc, Play, choose another, build again, a shortcut, "Play on iPad" (macOS), Remove. A game played from the list brings the list back when it ends; one started by its own shortcut (`--game`) closes the launcher, as a download of one game does. Remove deletes `work/<game>`, its object cache and its remembered disc; its saves and settings stay. One build runs at a time; others wait their turn. At start-up only the games with a remembered disc are checked and, if the kit changed (an update), built again; the rest stay "not set up".
+- **Identification routes the disc.** A disc dropped onto the window is checked with each game's `identify` in turn, and sets up the first game whose identify says it is its build. If none does, the player is told what it is (the `title`, `id` and `version` identify gave) and which game it would have to be: the one whose `build` (or `title`) has the same name before its region in brackets ("Wii Sports (Europe)" for "Wii Sports (USA)"), else all of them. A disc chosen with one game's button is checked for that game first; if it is another game's, that game is set up, and if it is none, that game's identify's message is shown. So identify's message for a wrong disc should name what it is.
+- **Shortcuts are per game**: "Wii Play" on the desktop (Windows) or in the applications menu (Linux, `qilinrecomp-<game>.desktop`), starting the launcher with `--game <game>`, which starts that game straight away when it is ready and otherwise shows the list with that game first in line.
+- **"Play on iPad" is per game**: the iOS kit (`Contents/Resources/ios-kit`) is one for all games. Its `build-flags.txt` may say `kit_lib` (the runtime the games share; `$game` is the game's name there) and `game_lib` (an archive of the game's own, merged into the lifted code's archive: `lib/lib$game_ios.a`). Each game's `ios_settings` names its app (`PRODUCT_NAME`, the display name); its bundle identifier, team and install are its own, in its data folder.
+- **Updates** are the download's: one release, one asset per system, `game` and `title` as game.txt's. After an update the games already set up are built again (each in turn); the others are not.
+- **`files.txt`** names `kit/games/*.txt` like any other file of the release.
 
 ## What a project provides, step by step
 
@@ -170,6 +230,17 @@ The `<system>` part is fixed by the launcher (`platform_*.cpp`'s `release_asset_
 
 ## Changes that need the projects
 
+- Launcher 16: **one launcher for every game.** The copies had drifted into four lines with their own numbers: Toy Commander's (8 several games in one download, 9 Windows data beside the launcher, 10 and 11 the shared validation, CI and file-handling fixes), Wii Play's (8 from Toy Commander, then 9 to 15: disc images unpacked by Dolphin, `dolphin_images`, and the same shared fixes), Road Rage's (8 to 11: title profiles, Xbox image extraction, shader preparation, a disc library scan, the crash report, and the JSON/version/command parser tests) and everyone else's (9: launcher 7 with the shared fixes; 18 Wheeler's 8 without the last of them; Metropolis Street Racer's with bounded reads, safer executable swaps and lock handling). Launcher 16 is all of them in one folder, numbered above every copy, and every project carries it unchanged. What changed for projects:
+  - **Nothing to do for a project that wants nothing new**: copy the folder again (and `launcher.cmake` now builds `disc_image.cpp` and `crash_report.cpp`, so a project's own CMake needs no change). Every new behaviour is a `game.txt` key, off by default: `input = either`, `extract_disc_images`, `runner_lib`, `prepare_shaders`, `library_scan`, `crash_report` with `crash_captures`, `ios`, `data_folder` (the table above says what each does).
+  - **Windows data beside the launcher is now `data_folder = beside`** (launcher 9 made it unconditional in Toy Commander's copy). A project whose game.txt doesn't say it keeps the per-user folder (`%LOCALAPPDATA%\qilin\<game>`), as all the other projects always had, and the game is no longer given `QILIN_SAVE_DIR` there. Toy Commander's packaging writes `data_folder = beside` to keep what its players have. Turning it on starts fresh once (above).
+  - **Road Rage's title profiles are now "several games in one download"**: a `games` list in game.txt and `kit/games/<id>.txt` per game (the section above), the profile mechanism's own data folders (`<game>/games/<profile>`) replaced by each game's own `qilin/<game>`. Its packaging writes the list; the overlay without a list (`kit/games/*.txt` read whatever game.txt says) is gone. Its `runner_lib`, image extraction, shader preparation, library scan and crash report are the keys above; "Play on iPad" for Road Rage alone is `ios = 0` on the other games instead of a game's name in the code.
+  - Bounded reads: `kit/game.txt` and a game's file at most 1 MiB, without NUL bytes; `kit/VERSION` one line of at most 1 KiB.
+  - The test stub also stands in for `qilin extract <image> --out <folder>` and `qilin library <folder> --json`, writes `lift-game.txt` when `QILIN_STUB_LIFT_GAME` is set, and answers `--prepare-shaders` (it can't: exit 2).
+
+- Launcher 9 (Toy Commander's): Windows downloads use `data/<game>` beside the launcher instead of AppData, and pass that folder to the game through `QILIN_SAVE_DIR`. The runtime must honour that variable. The switch starts fresh once; existing AppData files are left alone. Subsequent updates and builds preserve `data/`; new downloads in separate folders need that folder copied across. macOS and Linux keep their existing per-user locations. (Since launcher 16: only with `data_folder = beside`.)
+
+- Launcher 8: nothing for projects with one game per download; copy the folder again. A download may now carry several games (above, "Several games in one download"): `games` in game.txt and a `kit/games/<name>.txt` per game. New and optional everywhere: `$game` in `build-flags.txt`, `ios_settings` in game.txt, `game_lib` (and `$game` in `kit_lib`) in the iOS kit's `build-flags.txt`. The test stub's `identify` also answers `for:<build>` inputs (right for `--build <build>`).
+
 - Launcher 6: nothing for projects whose iPad app asks for no entitlements; copy the folder again. One whose app asks for some must have `CODE_SIGN_ENTITLEMENTS = $(QILIN_ENTITLEMENTS)` (or name its own setting in `entitlements_setting`) and a game that says at start-up what it lacks without them, or set `entitlements_required = 1` (above, "Entitlements"). "Play on iPad" no longer tells a player that a free Apple ID works for such an app without saying what it may cost.
 
 - Launcher 4: nothing for projects to do; copy the folder again. The object cache works past Windows' 260-character path limit (the data folder's path isn't the player's choice), and a file that can't be cached is logged in build.log instead of silently recompiled every time.
@@ -180,4 +251,4 @@ The `<system>` part is fixed by the launcher (`platform_*.cpp`'s `release_asset_
 
 - Launcher 1 (the first game-neutral copy): projects need `qilin identify` (the defaults run it), `repo` in `game.txt` (it used to default to Toy Commander's repository), and `launcher.cmake` in place of their own launcher targets. The test stub moved from `tools/check/launcher_stub.cpp` to `test_stub.cpp` here.
 
-Local cross-repository parser hardening: validate calendar dates and timezone/fraction syntax; bound numeric metadata; validate plist structure, characters and numbers; check disc-track descriptors and generated bundle identifier length. Portable regressions are in cross_repo_regressions.inc, invoked by the iOS parser test. No new kit keys are required.
+Cross-repository parser hardening (launchers 9 to 11 in each line, kept in 16): validate calendar dates and timezone/fraction syntax; bound numeric metadata; validate plist structure, characters and numbers; check disc-track descriptors and generated bundle identifier length. Portable regressions are in cross_repo_regressions.inc, invoked by the iOS parser test. No new kit keys are required.

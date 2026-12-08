@@ -73,10 +73,14 @@ std::expected<void, std::string> rename_over(const fs::path& from, const fs::pat
 }
 
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {
+    const auto destination = long_path(target), incoming = long_path(staged), backup = long_path(previous);
     std::error_code ec;
-    const bool ok = fs::exists(target, ec)
-                        ? ReplaceFileW(target.c_str(), staged.c_str(), previous.c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0
-                        : MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    const bool had = fs::exists(destination, ec);
+    if (ec) return std::unexpected(ec.message());
+    const bool ok = had
+                        ? ReplaceFileW(destination.c_str(), incoming.c_str(), backup.c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS,
+                                       nullptr, nullptr) != 0
+                        : MoveFileExW(incoming.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
     if (ok) return {};
     return std::unexpected(system_message(GetLastError()));
 }
@@ -86,13 +90,18 @@ std::string_view executable_suffix() { return ".exe"; }
 std::string host_architecture() { return "x86_64"; }  // the Windows download is x64 only
 
 bool claim_folder(const Kit& kit) {
-    std::wstring folder = fs::absolute(kit.top).wstring();
+    std::error_code ec;
+    std::wstring folder = fs::canonical(long_path(kit.top), ec).wstring();
+    if (ec) return false;
     for (wchar_t& c : folder) c = static_cast<wchar_t>(towlower(c));
     const std::string key = narrow(folder);
     const std::string name = "Local\\QilinRecomp-launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
     // Kept until the launcher ends.
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, widen(name).c_str());
-    return mutex && GetLastError() != ERROR_ALREADY_EXISTS;
+    if (!mutex) return false;
+    if (GetLastError() != ERROR_ALREADY_EXISTS) return true;
+    CloseHandle(mutex);
+    return false;
 }
 
 std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }
@@ -231,6 +240,16 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
     const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log));
+    if (!code) return std::unexpected(code.error());
+    if (*code != 0) return std::unexpected(describe_exit(*code));
+    return {};
+}
+
+std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
+    const fs::path tar = system_tool(L"tar.exe");
+    std::error_code ec;
+    if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("This Windows has no tar.exe."));
+    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

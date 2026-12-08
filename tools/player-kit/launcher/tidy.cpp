@@ -126,10 +126,17 @@ void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std
     }
 }
 
+// What older downloads of one game left behind (below).
+void tidy_game(const Kit& kit, Tidied& out);
+
 }  // namespace
 
-Tidied tidy_folder(const Kit& kit) {
+Tidied tidy_folder(const Kit& kit) { return tidy_folder(std::vector<Kit>{kit}); }
+
+Tidied tidy_folder(const std::vector<Kit>& kits) {
     Tidied out;
+    if (kits.empty()) return out;
+    const Kit& kit = kits.front();  // the download's folder and kit, the same for every game
 
     // kit\ and LICENSES\: exactly what this release holds.
     if (const auto text = read_file(kit.kit / "files.txt")) {
@@ -152,12 +159,20 @@ Tidied tidy_folder(const Kit& kit) {
         }
     }
 
+    // Then each game's own.
+    for (const Kit& game : kits) tidy_game(game, out);
+    return out;
+}
+
+namespace {
+
+void tidy_game(const Kit& kit, Tidied& out) {
     std::set<std::string> retained;
 #if defined(_WIN32)
     std::error_code ec;
     // The top: what older Windows downloads kept there.
     const fs::path old_game = kit.top / from_utf8(kit.exe);
-    for (const fs::path& p : {kit.top / from_utf8("Play " + kit.title + ".bat"), old_game, fs::path(old_game).concat(".previous"),
+    for (const fs::path& p : {kit.top / from_utf8("Play " + kit.download_title + ".bat"), old_game, fs::path(old_game).concat(".previous"),
                               fs::path(old_game).concat(".new"), kit.top / "run.log", kit.top / "run-errors.log"})
         remove_file(kit.top, p, out);
 
@@ -185,7 +200,8 @@ Tidied tidy_folder(const Kit& kit) {
         const auto old = kit.top / from_utf8(rel);
         if (!retained.contains(key(fs::absolute(old).lexically_normal()))) remove_file(kit.top, old, out);
     }
-    return out;
 }
+
+}  // namespace
 
 }  // namespace qilin::launcher

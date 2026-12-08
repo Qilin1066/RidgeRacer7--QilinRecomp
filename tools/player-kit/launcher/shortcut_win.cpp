@@ -47,8 +47,12 @@ struct Ref {
 
 std::string hresult(HRESULT hr) { return system_message(static_cast<unsigned long>(hr)); }
 
-// Where an existing shortcut points ("" if it can't be read).
-fs::path target_of(const fs::path& link) {
+// Where an existing shortcut points, and its arguments ("" if it can't be read).
+struct Target {
+    fs::path path;
+    std::wstring arguments;
+};
+Target target_of(const fs::path& link) {
     const Com com;
     Ref<IShellLinkW> shell;
     Ref<IPersistFile> file;
@@ -57,8 +61,14 @@ fs::path target_of(const fs::path& link) {
         return {};
     wchar_t path[MAX_PATH * 4] = {};
     if (FAILED(shell.p->GetPath(path, static_cast<int>(std::size(path)), nullptr, SLGP_RAWPATH))) return {};
-    return fs::path(path);
+    wchar_t arguments[1024] = {};
+    if (FAILED(shell.p->GetArguments(arguments, static_cast<int>(std::size(arguments))))) arguments[0] = L'\0';
+    return {fs::path(path), arguments};
 }
+
+// A game of several is started by name (the launcher's --game); a download
+// of one game needs none.
+std::wstring arguments_for(const Kit& kit) { return kit.one_of_several() ? widen("--game " + kit.game) : std::wstring(); }
 
 }  // namespace
 
@@ -76,8 +86,8 @@ bool has_desktop_shortcut(const Kit& kit) {
     const fs::path link = desktop_shortcut(kit);
     std::error_code ec;
     if (link.empty() || !fs::is_regular_file(link, ec)) return false;
-    const fs::path target = target_of(link);
-    return !target.empty() && fs::equivalent(target, kit.launcher, ec);
+    const Target target = target_of(link);
+    return !target.path.empty() && fs::equivalent(target.path, kit.launcher, ec) && target.arguments == arguments_for(kit);
 }
 
 std::expected<void, std::string> make_desktop_shortcut(const Kit& kit) {
@@ -89,6 +99,7 @@ std::expected<void, std::string> make_desktop_shortcut(const Kit& kit) {
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&shell.p));
     if (FAILED(hr)) return std::unexpected(hresult(hr));
     shell.p->SetPath(kit.launcher.c_str());
+    if (kit.one_of_several()) shell.p->SetArguments(arguments_for(kit).c_str());
     shell.p->SetWorkingDirectory(kit.top.c_str());
     shell.p->SetIconLocation(kit.launcher.c_str(), 0);
     shell.p->SetDescription(widen("Play " + kit.title).c_str());

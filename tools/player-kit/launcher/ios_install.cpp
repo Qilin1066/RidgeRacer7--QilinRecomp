@@ -489,8 +489,11 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     const ios::KitLayout layout = ios::kit_layout(vars, kit.game);
     const fs::path kit_library = kit_dir / from_utf8(layout.kit_library);
     const fs::path project_source = kit_dir / from_utf8(layout.project);
-    if (!fs::is_regular_file(kit_library, ec) || !fs::is_directory(project_source, ec))
-        return finish("This download's iOS kit is incomplete (" + layout.kit_library + ", " + layout.project + "). Download the game again.",
+    const fs::path game_library = layout.game_library.empty() ? fs::path() : kit_dir / from_utf8(layout.game_library);
+    if (!fs::is_regular_file(kit_library, ec) || !fs::is_directory(project_source, ec) ||
+        (!game_library.empty() && !fs::is_regular_file(game_library, ec)))
+        return finish("This download's iOS kit is incomplete (" + layout.kit_library + ", " + layout.project +
+                          (game_library.empty() ? std::string() : ", " + layout.game_library) + "). Download the game again.",
                       true, false);
     const std::string bundle = bundle_id(kit);
     log.line("Bundle identifier: " + bundle);
@@ -511,7 +514,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         compile_.total = 0;
         compile_.cached = 0;
         auto it = vars.find("cxxflags");
-        std::vector<std::string> cxxflags = it == vars.end() ? std::vector<std::string>{} : split_flags(it->second, kit_dir.string());
+        std::vector<std::string> cxxflags = it == vars.end() ? std::vector<std::string>{} : split_flags(it->second, kit_dir.string(), kit.game);
         // The kit's flags name the target; if they don't, the device's processor.
         if (std::none_of(cxxflags.begin(), cxxflags.end(), [](const std::string& f) { return f == "-arch" || f == "-target" || f.starts_with("--target="); }))
             cxxflags.insert(cxxflags.end(), {"-arch", "arm64"});
@@ -539,6 +542,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         fs::remove(archive, ec);
         std::vector<std::string> args = {"libtool", "-static", "-no_warning_for_no_symbols", "-o", "ios/libqilin_lifted.a"};
         args.insert(args.end(), objects->begin(), objects->end());
+        if (!game_library.empty()) args.push_back(game_library.string());  // the game's own part, merged in (KitLayout's game_lib)
         const Ran archived = run_tool("/usr/bin/xcrun", args, work, env, log);
         if (cancel_) return finish("The build was stopped.", true, false);
         if (!archived.ok() || !fs::is_regular_file(archive, ec))
@@ -564,7 +568,11 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                      "-derivedDataPath", derived.string(), "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
                                      "DEVELOPMENT_TEAM=" + team, "PRODUCT_BUNDLE_IDENTIFIER=" + bundle, "CODE_SIGN_STYLE=Automatic",
                                      layout.lifted_setting + "=" + archive.string(), layout.kit_setting + "=" + kit_library.string(),
-                                     "QILIN_IOS_KIT=" + kit_dir.string(), "build"};
+                                     "QILIN_IOS_KIT=" + kit_dir.string()};
+    // The game's own settings (game.txt's ios_settings: a download with
+    // several games names each one's app here).
+    args.insert(args.end(), kit.ios_settings.begin(), kit.ios_settings.end());
+    args.push_back("build");
     Ran built = run_tool("/usr/bin/xcodebuild", args, here, env, log);
     if (cancel_) return finish("The build was stopped.", true, false);
     const auto built_app = [&] {

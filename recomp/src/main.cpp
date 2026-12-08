@@ -29,6 +29,9 @@
 //                                            what the folder is, for the players' launcher (identify.hpp): one JSON object
 //                                            on standard output with --json; exit 0 the supported build with everything the
 //                                            game needs, 3 readable but not that, 2 unreadable
+//   qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]
+//                                            the downloadable content installed in RPCS3, decrypted by RPCS3 into this
+//                                            port's hard disk (content.hpp)
 //   qilin insns   <game>                     every word of the program's code: address, word, instruction
 //   qilin profile <game>                     how often the code uses each instruction, and what doesn't decode
 //   qilin disasm  <file> [--base address]    a file of raw big-endian PPU words, as `insns` prints them
@@ -54,6 +57,7 @@
 #include "archive.hpp"
 #include "bytes.hpp"
 #include "cfg.hpp"
+#include "content.hpp"
 #include "elf.hpp"
 #include "identify.hpp"
 #include "import_names.hpp"
@@ -1169,6 +1173,27 @@ int cmd_identify(std::span<char*> argv) {
     return id.code;
 }
 
+int cmd_dlc(std::span<char*> argv) {
+    ContentOptions o;
+    o.rpcs3 = native_path(argv[2]);
+    for (size_t i = 3; i < argv.size(); ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
+        else if (arg == "--to" && i + 1 < argv.size()) o.hdd = native_path(argv[++i]);
+        else {
+            std::println(stderr, "qilin dlc: unknown argument {}", arg);
+            return usage();
+        }
+    }
+    try {
+        std::print("{}", install_content(o));
+        return 0;
+    } catch (const std::exception& e) {
+        std::println(stderr, "qilin dlc: {}", e.what());
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1183,6 +1208,7 @@ int main(int argc, char** argv) {
     }
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
+    if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
     try {
         const Args a = parse_args(std::span(argv, static_cast<size_t>(argc)));
         if (a.command == "info") return cmd_info(a);

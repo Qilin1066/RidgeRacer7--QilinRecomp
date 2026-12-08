@@ -1,0 +1,29 @@
+// `qilin dlc`: the player's downloadable content, from RPCS3 into this port's hard disk (title.hpp, "Downloadable
+// content"). Tool code: std::format is fine here.
+//
+// What the PlayStation Store sold for Ridge Racer 7 installs into /dev_hdd0/game/BLJS10001: a PARAM.SFO and, in
+// USRDIR, EDAT files (encrypted). The player installs it in RPCS3 as for playing it there (File > Install
+// Packages/Raps/Edats: the .pkg, and the .rap licence when it has one). Then, for each EDAT file, this copies it into
+// the port's folder and runs `rpcs3 --decrypt` on the copy, which writes the decrypted X.edat.unedat beside it with the
+// licence RPCS3 holds; the encrypted copy is then removed. A decrypted sound bank (.nub) must read as one
+// (media.hpp), so a wrong or missing licence is caught rather than played as noise. RPCS3's own folder is only read.
+// This project has no PS3 keys: the decryption is RPCS3's.
+#pragma once
+
+#include <filesystem>
+#include <string>
+
+namespace qilin {
+
+struct ContentOptions {
+    std::filesystem::path rpcs3;   // the folder holding RPCS3's dev_hdd0 (RPCS3's own folder on Windows), or the
+                                   // content's folder itself (one holding PARAM.SFO and USRDIR)
+    std::filesystem::path program; // RPCS3's program, if not in `rpcs3` (rpcs3.exe, rpcs3, RPCS3.app's)
+    std::filesystem::path hdd;     // this port's dev_hdd0; empty: the data folder's (user_data_folder)
+};
+
+// Installs the content; returns what was done, a line a file. Throws std::runtime_error with a plain sentence for the
+// player when something is missing or RPCS3 can't decrypt a file.
+std::string install_content(const ContentOptions& options);
+
+}  // namespace qilin

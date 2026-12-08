@@ -7,8 +7,9 @@
 game=ridgeracer7
 REPO="Qilin1066/RidgeRacer7--QilinRecomp"
 TITLE="Ridge Racer 7"; PACKAGE="RidgeRacer7--QilinRecomp"; EXE="ridgeracer7.exe"; BOOT="EBOOT.elf"
-BUILD_TITLE="Ridge Racer 7 (USA)"; PRODUCT="BLUS30001"; DISC_VERSION="01.02"
-RELEASE="the USA disc, BLUS30001, version 01.02"
+# `build` is identify.cpp's downloads' name, which takes both releases (each SupportedBuild's `download`).
+BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001 version 01.02 or BLJS10001"; DISC_VERSION=""
+RELEASE="the USA disc, BLUS30001, version 01.02, or the Japanese disc, BLJS10001 (not yet checked by the project)"
 STUDIO="Namco Bandai Games, PlayStation 3, 2006"
 FULL_TITLE="Ridge Racer 7"
 # How much lifted code goes to a file (qilin lift --file-kb) and what one compile needs at its peak: see write_game_txt.

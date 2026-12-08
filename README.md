@@ -4,7 +4,7 @@
 
 A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 2006) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
-> **No game data is included, and none ever will be; nor is any PS3 key.** You need your own copy of the game: the USA disc, `BLUS30001`, version 01.02. The tools read it from a path you give them.
+> **No game data is included, and none ever will be; nor is any PS3 key.** You need your own copy of the game: the USA disc, `BLUS30001`, version 01.02, or the Japanese disc, `BLJS10001` (not yet checked by the project: see below). The tools read it from a path you give them.
 >
 > This is an independent project, not affiliated with or endorsed by Bandai Namco or Sony. *Ridge Racer* is Bandai Namco's trademark and *PlayStation* is Sony's.
 
@@ -66,6 +66,17 @@ You need three things, all from your own disc and console software; the project 
 3. **The console's fonts**, from a PS3's system software: in RPCS3, **File > Install Firmware** with Sony's `PS3UPDAT.PUP` (or `rpcs3 --installfw PS3UPDAT.PUP`) makes its `dev_flash` folder. The game finds it by itself in the disc's folder (`dev_flash` beside `PS3_GAME`), in an `RPCS3` folder beside the disc's folder or a `dev_flash` there, in RPCS3's own folder where the system has a standard one (`RPCS3_CONFIG_DIR`; Linux `~/.config/rpcs3` or the Flatpak's; macOS `~/Library/Application Support/rpcs3`), and in the data folder (`qilin/ridgeracer7`). On Windows RPCS3 keeps `dev_flash` beside `rpcs3.exe`: copy it into the disc's folder. `--flash <dev_flash>` names one by hand.
 
 `qilin identify <disc folder>` checks all three and says what is missing.
+
+**The Japanese release (`BLJS10001`)** is taken too, on its title id, with its `EBOOT.elf` checked against its `EBOOT.BIN` as the USA disc's is. Nothing in the tools or the runtime is tied to the USA program's addresses: the code, the archive's directory, the shaders and the SPU programs are all found by their shape, and every step stops with a clear message on anything it doesn't know. But no copy of it has been through them yet, so its hashes aren't pinned: `qilin identify` prints them. If building or playing it stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned as the USA disc's is.
+
+### Downloadable content (the music packs, stickers and events)
+
+What the PlayStation Store sold for the game is read from the game's folder on the console's hard disk, `dev_hdd0/game/BLJS10001` (the USA program names the Japanese folder too), as on a console. It comes encrypted (`.edat` files), and this project has no PS3 keys, so RPCS3 decrypts it, once, as it does `EBOOT.BIN`:
+
+1. Install the content in RPCS3 as for playing it there: **File > Install Packages/Raps/Edats**, with the content's `.pkg` and, if it came with one, its `.rap` licence.
+2. Run `qilin dlc <your RPCS3 folder>` (the folder holding RPCS3's `dev_hdd0`: on Windows the one holding `rpcs3.exe`; Linux `~/.config/rpcs3`; macOS `~/Library/Application Support/rpcs3`; `--rpcs3 <program>` names RPCS3's program when it isn't there). It copies each file into this port's hard disk (`qilin/ridgeracer7/dev_hdd0`, or `--to <dev_hdd0>`), has RPCS3 decrypt the copy (`rpcs3 --decrypt`, which writes `<name>.edat.unedat`), and checks the result: a sound bank must read as one, so a missing licence is reported rather than played as noise. RPCS3's own folder is only read.
+
+The game then finds the content by itself. A file still encrypted stops the game with a message saying what to do, and copying `.edat` files by hand without decrypting them does nothing more. The `qilin` program is in the downloads' `kit` folder, and `build\Release` (or `build-game\Release`) in a build from the source.
 
 ### The downloads (Windows, Linux, macOS)
 

@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
     CHECK(program.has_value());
     if (!program) return 1;
     const std::string self_hash = sha256_hex(make_self(elf)), program_hash = program_sha256(*program);
-    const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash}};
+    const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash, "Ridge Racer 7"}};
     const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game};
 
     // The supported build, from the disc's folder, PS3_GAME or USRDIR.
@@ -261,6 +261,25 @@ int main(int argc, char** argv) {
         IdentifyOptions unknown = options;
         unknown.want = "Ridge Racer 7 (Japan)";
         CHECK(identify(game, unknown).code == 2);
+    }
+    // The downloads' name takes every build under it: the USA disc pinned, the Japanese one (not yet seen) on its title id.
+    {
+        const SupportedBuild both[] = {builds[0], {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"}};
+        const IdentifyOptions any{.want = "Ridge Racer 7", .builds = both, .flash = flash_in_game};
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        CHECK(identify(game, any).code == 0 && identify(game, any).title == "Ridge Racer 7 (USA)");
+        make_game(game, elf, "BLJS10001", "01.00", true, true);
+        const Identity j = identify(game, any);
+        CHECK(j.code == 0 && j.ok && j.title == "Ridge Racer 7 (Japan)" && j.id == "BLJS10001" && j.version == "01.00");
+        CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "hasn't been checked"));
+        // The downloads' older name is still the USA disc alone.
+        CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game}).code == 3);
+        // Still checked: the decrypted program is there, and is EBOOT.BIN's.
+        make_game(game, elf, "BLJS10001", "01.00", false, true);
+        CHECK(identify(game, any).code == 3);
+        make_game(game, elf, "BLES00001", "01.00", true, true);
+        const Identity k = identify(game, any);
+        CHECK(k.code == 3 && has(k.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or Ridge Racer 7 (Japan), BLJS10001."));
     }
     // The fonts are found beside the game by title.hpp's own search too.
     make_game(game, elf, "BLUS30001", "01.02", true, true);

@@ -15,6 +15,12 @@
 // The structures are the SDK's, with the layout the game's own code reads:
 // a file's size is at byte 36 of CellFsStat (which is packed: 52 bytes), and
 // a directory entry is its type, its name's length and its name.
+//
+// Downloadable content (title.hpp) is EDAT files, which a console decrypts as
+// the game reads them: the game checks one with sceNpDrmIsAvailable (np.cpp)
+// and opens it with an argument of 8 bytes holding 2 (read off its three
+// openers, 0x1afdc, 0xfc90c and 0x3854d8). Here such an open reads the copy
+// RPCS3 decrypted, X.edat.unedat, and a folder lists that copy as X.edat.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +32,8 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "machine.hpp"
+#include "title.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
@@ -45,11 +53,14 @@ constexpr uint32_t kAccessMode = 3, kWriteOnly = 1, kReadWrite = 2, kCreate = 01
 constexpr uint32_t kKnownFlags = kAccessMode | kCreate | kExclusive | kTruncate | kAppend;
 // A file's mode.
 constexpr uint32_t kDirectory = 0040000, kRegular = 0100000;
+// cellFsOpen's argument for an EDAT file, as the game gives it: 8 bytes holding 2.
+constexpr uint64_t kContentArgument = 2, kContentArgumentSize = 8;
 
 struct Handle {
     std::FILE* file = nullptr;  // an open file, or
     bool directory = false;     // an open directory:
     std::vector<stdfs::directory_entry> entries;
+    std::vector<std::string> names;  // as the game is shown them (title.hpp's content_listing), one for each entry
     size_t next = 0;
     stdfs::path path;
     bool writable = false, append = false;
@@ -175,11 +186,44 @@ void store_stat(uint32_t out, const stdfs::path& path, bool read_only) {
     store32(out + 48, 4096);
 }
 
+// An EDAT file's open: its decrypted copy, read only.
+void open_content(Cpu& c, const std::string& path, uint32_t out) {
+    const ContentFile content = find_content(path);
+    if (content.error) {
+        c.r[3] = content.error;
+        return;
+    }
+    const std::lock_guard lock(g_mutex);
+    const uint32_t fd = free_descriptor();
+    if (!fd) {
+        c.r[3] = kEmfile;
+        return;
+    }
+    std::FILE* file = open_host(content.plain, "rb");
+    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), qilin::utf8_path(content.plain).c_str());
+    Handle& h = g_handles[fd];
+    h = Handle{};
+    h.file = file;
+    h.path = content.plain;
+    store32(out, fd);
+    if (g_trace) qilin::rt::log("(files) open %s (content: %s) -> %u", path.c_str(), qilin::utf8_path(content.plain).c_str(), fd);
+    c.r[3] = kOk;
+}
+
 // cellFsOpen(path, flags, int* descriptor, argument, its size)
 void cellFsOpen(Cpu& c) {
     const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
-    const uint32_t flags = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
+    const uint32_t flags = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]), argument = static_cast<uint32_t>(c.r[6]);
+    const uint64_t argument_size = c.r[7];
     if (flags & ~kKnownFlags) fatal("cellFsOpen(%s): flags %#o, some of which this runtime doesn't know", path.c_str(), flags);
+    if (argument_size || argument) {
+        if (argument_size != kContentArgumentSize || !argument || load64(argument) != kContentArgument)
+            fatal("cellFsOpen(%s): an argument of %llu bytes at %08x, which this runtime doesn't know (only an EDAT's, 8 bytes holding 2)",
+                  path.c_str(), static_cast<unsigned long long>(argument_size), argument);
+        if (flags != 0) fatal("cellFsOpen(%s): an EDAT opened with flags %#o (only reading is known)", path.c_str(), flags);
+        open_content(c, path, out);
+        return;
+    }
     const Resolved where = resolve(path);
     if (where.error) {
         c.r[3] = where.error;
@@ -366,9 +410,19 @@ void cellFsOpendir(Cpu& c) {
     h = Handle{};
     h.directory = true;
     h.path = where.host;
-    for (stdfs::directory_iterator it(where.host, error), end; !error && it != end; it.increment(error)) h.entries.push_back(*it);
-    // In the names' order: a host's own order is no console's, and this one is at least the same everywhere.
-    std::ranges::sort(h.entries, {}, [](const stdfs::directory_entry& e) { return e.path().filename().u8string(); });
+    std::vector<stdfs::directory_entry> found;
+    std::vector<std::string> names;
+    for (stdfs::directory_iterator it(where.host, error), end; !error && it != end; it.increment(error)) {
+        found.push_back(*it);
+        const auto name8 = it->path().filename().u8string();
+        names.emplace_back(name8.begin(), name8.end());
+    }
+    // In the names' order: a host's own order is no console's, and this one is at least the same everywhere. A
+    // decrypted copy of downloadable content is listed by its EDAT's name.
+    for (const qilin::ListedName& listed : qilin::content_listing(names)) {
+        h.entries.push_back(found[listed.index]);
+        h.names.push_back(listed.shown);
+    }
     store32(out, fd);
     c.r[3] = kOk;
 }
@@ -388,9 +442,8 @@ void cellFsReaddir(Cpu& c) {
         c.r[3] = kOk;
         return;
     }
-    const stdfs::directory_entry& e = h->entries[h->next++];
-    const auto name8 = e.path().filename().u8string();
-    const std::string name(name8.begin(), name8.end());
+    const stdfs::directory_entry& e = h->entries[h->next];
+    const std::string& name = h->names[h->next++];
     if (name.size() > 255) fatal("a file's name in %s is longer than a console's can be", qilin::utf8_path(h->path).c_str());
     std::error_code error;
     std::memset(guest_memory() + entry, 0, 258);
@@ -448,6 +501,35 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 std::span<const NativeImport> fs_imports() { return kImports; }
+
+ContentFile find_content(const std::string& path) {
+    const Resolved where = resolve(path);
+    if (where.error) return {{}, where.error};
+    std::error_code error;
+    stdfs::path decrypted = where.host;
+    decrypted += std::string(qilin::kDecryptedSuffix);
+    if (stdfs::is_regular_file(decrypted, error)) {
+        uint8_t head[4] = {};
+        if (std::FILE* file = open_host(decrypted, "rb")) {
+            const size_t got = std::fread(head, 1, sizeof head, file);
+            std::fclose(file);
+            if (got == sizeof head && qilin::is_encrypted_edat(head))
+                fatal("%s is still encrypted: RPCS3 didn't decrypt it (its licence, the .rap, may be missing). %s", qilin::utf8_path(decrypted).c_str(),
+                      qilin::how_to_decrypt_content(where.host).c_str());
+        }
+        return {decrypted, 0};
+    }
+    if (!stdfs::exists(where.host, error)) return {{}, kEnoent};
+    if (stdfs::is_directory(where.host, error)) return {{}, kEisdir};
+    // Only the file itself: decrypted already under its own name (no EDAT header), or not yet.
+    uint8_t head[4] = {};
+    std::FILE* file = open_host(where.host, "rb");
+    if (!file) fatal("the host won't open %s", qilin::utf8_path(where.host).c_str());
+    const size_t got = std::fread(head, 1, sizeof head, file);
+    std::fclose(file);
+    if (got == sizeof head && qilin::is_encrypted_edat(head)) fatal("%s", qilin::how_to_decrypt_content(where.host).c_str());
+    return {where.host, 0};
+}
 
 }  // namespace rr7
 

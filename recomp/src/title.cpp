@@ -113,8 +113,10 @@ fs::path disc_folder(const GameFiles& files) {
     return same_nocase(utf8_path(ps3_game.filename()), "PS3_GAME") ? ps3_game.parent_path() : usrdir;
 }
 
+}  // namespace
+
 // This port's data folder, as qilin::host::user_folder (host/src/paths.cpp) finds it, without making it.
-fs::path data_folder() {
+fs::path user_data_folder() {
     if (fs::path p = env_path("RIDGERACER7_SAVE_DIR"); !p.empty()) return p;
 #if defined(_WIN32)
     const fs::path base = env_path("LOCALAPPDATA");
@@ -128,8 +130,6 @@ fs::path data_folder() {
 #endif
     return base.empty() ? fs::path() : base / "qilin" / "ridgeracer7";
 }
-
-}  // namespace
 
 std::vector<fs::path> flash_candidates(const GameFiles& files) {
     std::vector<fs::path> out;
@@ -151,7 +151,7 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
         out.push_back(home / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3" / "dev_flash");  // the Flatpak's
     }
 #endif
-    if (const fs::path data = data_folder(); !data.empty()) out.push_back(data / "dev_flash");
+    if (const fs::path data = user_data_folder(); !data.empty()) out.push_back(data / "dev_flash");
     return out;
 }
 
@@ -195,6 +195,38 @@ std::string how_to_get_fonts() {
 #endif
     return text;
 #endif
+}
+
+bool is_edat_name(std::string_view name) { return name.size() > 5 && same_nocase(name.substr(name.size() - 5), ".edat"); }
+
+bool is_encrypted_edat(std::span<const uint8_t> head) { return head.size() >= 4 && std::memcmp(head.data(), "NPD", 4) == 0; }
+
+std::string how_to_decrypt_content(const fs::path& edat) {
+    return utf8_path(edat) +
+           " is downloadable content as the PlayStation Store delivers it: encrypted (an EDAT file). This project has no PS3 keys and "
+           "can't decrypt it. Install the content in RPCS3 (its .pkg, and its .rap licence if it came with one: RPCS3's File > Install "
+           "Packages/Raps/Edats), then run\n  qilin dlc <your RPCS3 folder>\nonce: it has RPCS3 decrypt each file and puts the copies "
+           "where this game looks for them.";
+}
+
+std::vector<ListedName> content_listing(std::span<const std::string> names) {
+    const auto decrypted = [](std::string_view name) {
+        return name.size() > kDecryptedSuffix.size() && same_nocase(name.substr(name.size() - kDecryptedSuffix.size()), kDecryptedSuffix) &&
+               is_edat_name(name.substr(0, name.size() - kDecryptedSuffix.size()));
+    };
+    std::vector<ListedName> out;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const std::string_view name = names[i];
+        if (!decrypted(name)) {
+            out.push_back({names[i], i});
+            continue;
+        }
+        const std::string_view shown = name.substr(0, name.size() - kDecryptedSuffix.size());
+        if (std::ranges::any_of(names, [&](const std::string& other) { return same_nocase(other, shown); })) continue;
+        out.push_back({std::string(shown), i});
+    }
+    std::ranges::sort(out, {}, &ListedName::shown);
+    return out;
 }
 
 std::expected<Elf, std::string> load_game_elf(const GameFiles& files) {

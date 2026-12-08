@@ -6,6 +6,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,5 +54,32 @@ bool holds_game_fonts(const std::filesystem::path& flash);
 std::filesystem::path find_flash(const GameFiles& files);
 // What to tell a player whose fonts weren't found: how to install the system software with RPCS3, and where it may go.
 std::string how_to_get_fonts();
+
+// This port's data folder (qilin/ridgeracer7 in the per-user application data, or RIDGERACER7_SAVE_DIR), as
+// qilin::host::user_folder finds it, without making it; empty if the system names none.
+std::filesystem::path user_data_folder();
+
+// ---- Downloadable content ----
+//
+// What the PlayStation Store sold for the game (the music packs, stickers, events) is installed in the game's folder on
+// the hard disk, /dev_hdd0/game/BLJS10001 (both releases' programs name the Japanese one), as EDAT files: encrypted,
+// "NPD\0" at their start, and decrypted by the console as the game reads them. This project has no PS3 keys: RPCS3
+// decrypts each file once (`rpcs3 --decrypt X.edat` writes X.edat.unedat beside it, with the licence RPCS3 holds), and
+// the runtime reads that copy wherever the game opens X.edat. `qilin dlc` does it for the player.
+inline constexpr std::string_view kContentFolder = "BLJS10001";
+inline constexpr std::string_view kDecryptedSuffix = ".unedat";
+// Whether a file's name ends in ".edat" (in any case).
+bool is_edat_name(std::string_view name);
+// Whether a file's first bytes are an EDAT's header (encrypted).
+bool is_encrypted_edat(std::span<const uint8_t> head);
+// What to tell a player whose content is still encrypted.
+std::string how_to_decrypt_content(const std::filesystem::path& edat);
+// A folder's names as the game is shown them, in name order: X.edat.unedat (any case) as X.edat, and once, if X.edat is
+// there too. `index` is the name's place in `names`, the file the shown name stands for.
+struct ListedName {
+    std::string shown;
+    size_t index = 0;
+};
+std::vector<ListedName> content_listing(std::span<const std::string> names);
 
 }  // namespace qilin

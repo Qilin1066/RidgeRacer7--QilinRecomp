@@ -1243,6 +1243,23 @@ void put_be32_back(std::vector<uint8_t>& b, uint32_t v) {
     for (int s = 24; s >= 0; s -= 8) b.push_back(static_cast<uint8_t>(v >> s));
 }
 
+void test_content() {
+    // The names of downloadable content: an EDAT file is .edat in any case; RPCS3's decrypted copy is listed by its name.
+    CHECK(is_edat_name("BGM0000000000001.nub.edat") && is_edat_name("X.EDAT") && !is_edat_name(".edat") && !is_edat_name("x.edat.unedat"));
+    const uint8_t npd[] = {'N', 'P', 'D', 0, 0, 0, 0, 3}, plain[] = {'N', 'P', 'D', '!'};
+    CHECK(is_encrypted_edat(npd) && !is_encrypted_edat(plain) && !is_encrypted_edat(std::span<const uint8_t>(npd, 3)));
+    const std::vector<std::string> names = {"PARAM.SFO", "BGM0000000000002.nub.edat.unedat", "BGM0000000000001.nub.edat",
+                                            "BGM0000000000001.nub.edat.unedat", "notes.unedat", "STICKER000000001.EDAT.UNEDAT"};
+    const std::vector<ListedName> listed = content_listing(names);
+    std::vector<std::string> shown;
+    for (const ListedName& l : listed) shown.push_back(l.shown);
+    CHECK((shown == std::vector<std::string>{"BGM0000000000001.nub.edat", "BGM0000000000002.nub.edat", "PARAM.SFO", "STICKER000000001.EDAT",
+                                             "notes.unedat"}));
+    // Each shown name stands for its file: the EDAT itself when both are there (the runtime opens the copy by itself).
+    CHECK(listed.size() == 5 && listed[0].index == 2 && listed[1].index == 1 && listed[3].index == 5);
+    CHECK(has(how_to_decrypt_content("X.edat"), "qilin dlc") && has(how_to_decrypt_content("X.edat"), "RPCS3"));
+}
+
 void test_rsx_program() {
     using namespace qilin::rsx;
     // MAD R3.xz, -v[2].yzwx, c[300], R5 (the vector unit), and RSQ o[TC1].w, R5.x (the scalar unit), last.
@@ -1446,6 +1463,7 @@ int main() {
     test_import_names();
     test_spu_image();
     test_title();
+    test_content();
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;

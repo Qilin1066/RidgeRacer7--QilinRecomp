@@ -3,12 +3,19 @@
 // (net.cpp): the library starts, as it does on any console, and everything
 // that would need the network is to answer as a console answers offline.
 //
+// Its DRM part answers for downloadable content (title.hpp, fs.cpp): the
+// copy RPCS3 decrypted is the licence.
+//
 // So far only the library's start is here. Each further function stops
 // the game by name when it is first called, to be given its offline answer
 // then.
+#include <cstring>
 #include <mutex>
+#include <string>
 
 #include "kernel.hpp"
+#include "machine.hpp"
+#include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -20,6 +27,11 @@ constexpr uint64_t kNotInitialised = 0x8002aa01u, kAlreadyInitialised = 0x8002aa
 
 std::mutex g_mutex;
 bool g_initialised = false;
+
+std::string guest_string(uint32_t address, size_t most) {
+    const char* const p = reinterpret_cast<const char*>(guest_memory() + address);
+    return std::string(p, strnlen(p, most));
+}
 
 // sceNpInit(the size of a pool of memory for the library, the pool)
 void sceNpInit(Cpu& c) {
@@ -58,7 +70,22 @@ void sceNpManagerGetStatus(Cpu& c) {
     c.r[3] = kOk;
 }
 
+// sceNpDrmIsAvailable(const SceNpDrmKey* the content's key, const char* path): whether the EDAT file at `path` can be
+// read, which on a console means its licence is there and the key opens it. Here: whether its decrypted copy is there
+// (the key is RPCS3's business: the game gives none for its free content). The game reads only 0 or not 0 (its three
+// callers, 0x1b030, 0x1b254 and 0xfc93c's and 0x385504's wrappers, go on only on 0); for a missing file this answers
+// the file system's error, a stated choice, not the library's own code, which isn't known here.
+void sceNpDrmIsAvailable(Cpu& c) {
+    const uint32_t path_at = static_cast<uint32_t>(c.r[4]);
+    if (!path_at) qilin::rt::fatal("sceNpDrmIsAvailable: no path (the library's answer isn't known here)");
+    const std::string path = guest_string(path_at, 1056);
+    const ContentFile content = find_content(path);
+    qilin::rt::log("downloadable content %s: %s", path.c_str(), content.error ? "not there" : qilin::utf8_path(content.plain).c_str());
+    c.r[3] = content.error;
+}
+
 constexpr NativeImport kImports[] = {
+    {"sceNp", "sceNpDrmIsAvailable", sceNpDrmIsAvailable},
     {"sceNp", "sceNpManagerGetStatus", sceNpManagerGetStatus},
     {"sceNp", "sceNpInit", sceNpInit},
     {"sceNp", "sceNpTerm", sceNpTerm},

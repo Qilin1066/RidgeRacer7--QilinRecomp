@@ -6,8 +6,7 @@ program translated into C++ and compiled for your Mac, drawn with Vulkan
 (through MoltenVK, which comes with the app). Some drawing is still wrong.
 
 No game data is included, and no PS3 keys. You need your own copy of the
-game: @RELEASE@. Other regions and versions are other programs and aren't
-supported.
+game: @RELEASE@. Other regions and versions aren't supported.
 
 
 Your game folder
@@ -31,6 +30,23 @@ You need three things, all from your own disc and console software:
 
 The app checks all three when you choose the folder, and says what is
 missing and what to do.
+
+
+Downloadable content
+--------------------
+The music packs, stickers and events sold on the PlayStation Store are
+encrypted (.edat files), and this project can't decrypt them, so RPCS3
+does it, once. Install the content in RPCS3 as for playing it there
+(File > Install Packages/Raps/Edats: its .pkg, and its .rap licence if it
+came with one), then run, from a terminal:
+
+  "<the app>/Contents/Resources/kit/qilin" dlc <your RPCS3 folder>
+
+(~/Library/Application Support/rpcs3; RPCS3.app is looked for in
+/Applications, and --rpcs3 <program> names it elsewhere)
+
+It has RPCS3 decrypt each file and puts the copies where the game finds
+them by itself. Copying .edat files by hand does nothing more.
 
 
 Playing

@@ -59,6 +59,14 @@ std::span<const NativeImport> audio_imports();  // audio.cpp
 std::span<const NativeImport> np_imports();  // np.cpp
 std::span<const NativeImport> net_imports();  // net.cpp
 std::span<const NativeImport> fs_imports();  // fs.cpp
+// Downloadable content the game names by its EDAT file (title.hpp, "Downloadable content"): the host's file to read in
+// its place (the copy RPCS3 decrypted), or the file system's error for the path. Stops the game, saying what to do, if
+// the content is there but still encrypted. fs.cpp.
+struct ContentFile {
+    std::filesystem::path plain;
+    uint64_t error = 0;
+};
+ContentFile find_content(const std::string& path);
 std::span<const NativeImport> gamedata_imports();  // gamedata.cpp
 std::span<const NativeImport> spurs_imports();  // spurs.cpp
 std::span<const NativeImport> font_imports();  // font.cpp

@@ -10,7 +10,7 @@
 // sentence for the player.
 //
 // The input is the disc's folder (the one holding PS3_GAME; PS3_GAME or USRDIR inside it do too, as title.hpp's
-// find_game takes them). What is checked: PARAM.SFO's title id and version; EBOOT.BIN's SHA-256 (the disc's, as it is);
+// find_game takes them). What is checked: PARAM.SFO's title id and version (any version, for a build not pinned); EBOOT.BIN's SHA-256 (the disc's, as it is);
 // the decrypted EBOOT.elf the player makes with RPCS3 (this project has no PS3 keys), by the SHA-256 of its loaded
 // segments (what any correct decryption holds, whatever it leaves outside them) and its program headers against
 // EBOOT.BIN's; and the console's fonts (title.hpp's find_flash). Nothing is written.
@@ -33,10 +33,14 @@ struct Identity {
     std::string title, id, version, message;
 };
 
-// A build this port supports: its name (game.txt's `build`), PARAM.SFO's title id and version, the SHA-256 of
-// EBOOT.BIN and of the decrypted program's loaded segments (program_sha256).
+// A build this port supports: its name, PARAM.SFO's title id and version, the SHA-256 of EBOOT.BIN and of the
+// decrypted program's loaded segments (program_sha256), and the name of the downloads that take it (game.txt's `build`,
+// which `--build` gives; a build's own name is taken too). An empty version or hash is a build not yet pinned: one the
+// project hasn't seen (the Japanese release, BLJS10001), taken on its title id with EBOOT.elf checked against its
+// EBOOT.BIN, and left to the recompiler's own checks, which stop on anything they don't know.
 struct SupportedBuild {
-    std::string_view name, title_id, version, self_sha256, program_sha256;
+    std::string_view name, title_id, version, self_sha256, program_sha256, download;
+    bool pinned() const { return !self_sha256.empty() && !program_sha256.empty(); }
 };
 std::span<const SupportedBuild> supported_builds();
 

@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-08
+
+### Added
+
+- Downloadable content: the PlayStation Store's music packs, stickers and events (#9). `qilin dlc <RPCS3 folder>` takes the content installed in RPCS3, has RPCS3 decrypt each `.edat` file (`rpcs3 --decrypt`: this project still has no PS3 keys), checks the result (a sound bank must read as one) and puts it in the port's `dev_hdd0/game/BLJS10001`. The runtime provides `sceNpDrmIsAvailable`, opens an EDAT (cellFsOpen's 8-byte argument holding 2) from its decrypted copy, and lists that copy under the EDAT's name. Content still encrypted stops the game with what to do.
+- The Japanese release, `BLJS10001` (#10), taken by `qilin identify` on its title id, with its `EBOOT.elf` checked against its `EBOOT.BIN`. Nothing in the tools or the runtime depends on the USA program's addresses, but no Japanese copy has been checked yet: its hashes aren't pinned, and `qilin identify` prints them for a report. The downloads' build is now named "Ridge Racer 7" and takes either disc ("Ridge Racer 7 (USA)" is still taken for the USA disc alone).
+
 ## [0.15.4] - 2026-12-08
 
 ### Fixed

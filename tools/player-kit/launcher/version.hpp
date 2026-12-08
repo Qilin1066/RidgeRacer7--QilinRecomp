@@ -38,8 +38,10 @@ inline bool read_number(std::string_view& s, unsigned& out) {
 // "0.13.0", "v0.13.0", "0.13.0-5-gabc1234" (with exact = false). Anything
 // else (a bare commit hash, a missing part, trailing text) is no version.
 inline std::optional<Version> parse_version(std::string_view s, bool exact = false) {
-    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.remove_suffix(1);
-    if (!s.empty() && s.front() == 'v') s.remove_prefix(1);
+    if (!exact) {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.remove_suffix(1);
+        if (s.starts_with('v')) s.remove_prefix(1);
+    }
     Version v;
     if (!detail::read_number(s, v.major) || !s.starts_with('.')) return std::nullopt;
     s.remove_prefix(1);

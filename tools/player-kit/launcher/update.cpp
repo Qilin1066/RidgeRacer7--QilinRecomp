@@ -2,6 +2,7 @@
 #include "update.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <system_error>
 #include <thread>
 
@@ -57,10 +58,21 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
 
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                     const std::atomic<bool>& cancel) {
+    progress.received = 0;
+    progress.total = 0;
+    progress.unpacking = false;
+    if (cancel) return std::unexpected("The update was stopped.");
+    if (!portable_plain_name(release.asset_name)) return std::unexpected("The release has an invalid download name.");
+    if (!(release.asset_size >= 0 && release.asset_size <= 9007199254740991.0) || std::floor(release.asset_size) != release.asset_size)
+        return std::unexpected("The release has an invalid download size.");
+#if !defined(__APPLE__)
+    if (!portable_plain_name(kit.package)) return std::unexpected("This download has an invalid package name.");
+#endif
     std::error_code ec;
     const fs::path staging = staging_folder(kit);
     if (kit.top.parent_path() == kit.top) return std::unexpected(std::string("This folder is a drive's top folder: move it into a folder of its own to update."));
     fs::remove_all(staging, ec);
+    if (ec) return std::unexpected("Can't clear the earlier download folder (" + ec.message() + "). Nothing was changed.");
     fs::create_directories(staging / "unpacked", ec);
     if (ec) return std::unexpected("Can't make a folder beside this one for the download (" + ec.message() + "). Nothing was changed.");
     const auto give_up = [&](std::string message) {
@@ -76,7 +88,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (cancel) return give_up("The update was stopped.");
         return give_up("The download failed: " + got.error() + ".");
     }
-    if (progress.total && progress.received != progress.total) return give_up("The download was cut short.");
+    if (cancel) return give_up("The update was stopped.");
+    if (progress.total && progress.received != progress.total) return give_up("The download size differs from the published size.");
 
     // Unpack.
     progress.unpacking = true;
@@ -111,9 +124,15 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return it == about.end() ? std::string() : it->second;
     };
     if (value("game") != kit.game) return give_up("The download is for another game.");
-    const std::string new_name = "Play " + value("title") + std::string(executable_suffix());
+    const std::string title = value("title");
+    const std::string new_name = "Play " + title + std::string(executable_suffix());
+    if (title.empty() || !portable_plain_name(new_name)) return give_up("The download has an invalid launcher name.");
     const fs::path new_launcher = root / from_utf8(new_name);
-    if (value("title").empty() || !fs::is_regular_file(new_launcher, ec)) return give_up("The download has no " + new_name + ".");
+    if (!fs::is_regular_file(new_launcher, ec)) return give_up("The download has no " + new_name + ".");
+    const fs::path target = kit.top / from_utf8(new_name);
+    if (fs::exists(target, ec) && !fs::equivalent(target, kit.launcher, ec))
+        return give_up("The new launcher name is already in use (" + new_name + ").");
+    if (ec) return give_up("Can't check the new launcher path (" + ec.message() + ").");
     if (cancel) return give_up("The update was stopped.");
 
     // Swap kit/ for the new one, then the launcher (a running program can be
@@ -130,7 +149,6 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     fs::remove(launcher_old, ec);
     if (fs::exists(launcher_old, ec))
         launcher_old = with_suffix(kit.launcher, "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".old");
-    const fs::path target = kit.top / from_utf8(new_name);
     const auto restore_kit = [&] {
         (void)move(kit.kit, root / "kit");
         (void)move(kit_old, kit.kit);

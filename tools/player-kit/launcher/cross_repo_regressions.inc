@@ -92,6 +92,18 @@ void test_cross_repo_regressions() {
     CHECK(!portable_plain_name("game."));
     CHECK(!portable_plain_name("game "));
     CHECK(portable_plain_name("My Game.exe"));
+    CHECK(!portable_plain_name("NUL .txt"));
+    CHECK(!portable_plain_name("COM\xC2\xB9.txt"));
+    CHECK(!portable_plain_name("lpt\xC2\xB3.txt"));
+    CHECK(portable_plain_name("COM\xC2\xB9" "notes.txt"));
+    CHECK(!parse_version("v1.2.3", true));
+    CHECK(!parse_version("1.2.3\n", true));
+    Sha256 snapshot;
+    snapshot.add("abc");
+    CHECK(snapshot.hex() == sha256_hex("abc"));
+    CHECK(snapshot.hex() == sha256_hex("abc"));
+    snapshot.add("def");
+    CHECK(snapshot.hex() == sha256_hex("abcdef"));
 
 
     // Signing failures must refer to a requested capability.

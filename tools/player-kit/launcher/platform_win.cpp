@@ -198,8 +198,10 @@ fs::path system_tool(const wchar_t* name) {
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     std::string body;
     const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
+        constexpr std::size_t limit = 64u << 20;
+        if (n > limit - body.size()) return false;
         body.append(p, n);
-        return body.size() < (64u << 20);
+        return true;
     });
     if (!got) return std::unexpected(got.error());
     return body;
@@ -210,14 +212,16 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
     const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
+        if (cancel) return false;
         out.write(p, static_cast<std::streamsize>(n));
+        if (!out) return false;
         received += n;
-        return !cancel && static_cast<bool>(out);
+        return true;
     });
     out.close();
     if (cancel) return std::unexpected(std::string("stopped"));
-    if (!got) return std::unexpected(got.error());
     if (!out) return std::unexpected(std::string("can't write the download (is the drive full?)"));
+    if (!got) return std::unexpected(got.error());
     return {};
 }
 

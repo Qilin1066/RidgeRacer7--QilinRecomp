@@ -35,10 +35,16 @@ inline bool portable_plain_name(std::string_view name) {
     if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
     if (name.find_first_of("<>:\"/\\|?*") != std::string_view::npos) return false;
     for (const unsigned char c : name) if (c < 32) return false;
-    std::string device(name.substr(0, name.find('.')));
+    auto stem = name.substr(0, name.find('.'));
+    while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+    std::string device(stem);
     for (char& c : device) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     if (device == "con" || device == "prn" || device == "aux" || device == "nul" || device == "conin$" || device == "conout$") return false;
-    if (device.size() == 4 && (device.starts_with("com") || device.starts_with("lpt")) && device[3] >= '1' && device[3] <= '9') return false;
+    if (device.starts_with("com") || device.starts_with("lpt")) {
+        const auto suffix = std::string_view(device).substr(3);
+        if ((suffix.size() == 1 && suffix.front() >= '1' && suffix.front() <= '9') ||
+            suffix == "\xC2\xB9" || suffix == "\xC2\xB2" || suffix == "\xC2\xB3") return false;
+    }
     return true;
 }
 

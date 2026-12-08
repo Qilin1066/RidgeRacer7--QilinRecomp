@@ -33,8 +33,14 @@ public:
     }
     void add(std::string_view text) { add(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size())); }
 
-    // The digest as lower-case hex. The object is spent afterwards.
-    std::string hex() {
+    // Return a digest of the bytes added so far without finalizing this object.
+    std::string hex() const {
+        auto snapshot = *this;
+        return snapshot.finish_hex();
+    }
+
+private:
+    std::string finish_hex() {
         const std::uint64_t bits = length_ * 8;
         block_[used_++] = 0x80;
         if (used_ > 56) {
@@ -53,7 +59,6 @@ public:
         return s;
     }
 
-private:
     std::array<std::uint32_t, 8> h_ = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     std::array<std::uint8_t, 64> block_{};
     std::size_t used_ = 0;

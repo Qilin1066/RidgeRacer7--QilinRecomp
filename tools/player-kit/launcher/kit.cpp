@@ -5,7 +5,15 @@
 
 #include <charconv>
 #include <fstream>
-#include <iterator>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <mutex>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <system_error>
 #include <vector>
 
@@ -224,22 +232,49 @@ std::expected<Kit, std::string> load_kit(const fs::path& launcher, const fs::pat
 }
 
 std::expected<std::string, std::string> read_file(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f(path, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
-    std::string text{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-    if (f.bad()) return std::unexpected("can't read " + show(path));
+    std::string text;
+    char buffer[8192];
+    while (f.read(buffer, sizeof buffer)) text.append(buffer, sizeof buffer);
+    if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
+    text.append(buffer, static_cast<std::size_t>(f.gcount()));
     return text;
 }
 
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
-    fs::path temporary = path;
-    temporary += ".tmp";
-    {
-        std::ofstream f(temporary, std::ios::binary | std::ios::trunc);
-        f.write(text.data(), static_cast<std::streamsize>(text.size()));
-        f.close();
-        if (!f) return std::unexpected("can't write " + show(temporary));
+    // Match the runtime file store's exclusive temporary-file creation.
+    static std::atomic<unsigned> serial{0};
+#if defined(_WIN32)
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    fs::path temporary;
+    std::FILE* file = nullptr;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        temporary = path;
+        temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+#if defined(_WIN32)
+        file = _wfopen(temporary.c_str(), L"wbx");
+#else
+        file = std::fopen(temporary.c_str(), "wbx");
+#endif
+        if (file || errno != EEXIST) break;
     }
+    if (!file) return std::unexpected("can't open a temporary file for " + show(path));
+    const bool written = text.empty() || std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    if (std::fclose(file) != 0 || !written) {
+        std::error_code ec;
+        fs::remove(temporary, ec);
+        return std::unexpected("can't write " + show(temporary));
+    }
+    // On Windows two simultaneous replacements can contend even when each
+    // writer owns a distinct temporary. Serialize publication in this process.
+    static std::mutex publish;
+    const std::lock_guard guard(publish);
     if (const auto moved = rename_over(temporary, path); !moved) {
         std::error_code ec;
         fs::remove(temporary, ec);
@@ -250,6 +285,8 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
 
 std::expected<std::string, std::string> sha256_file(const fs::path& path) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
     std::ifstream f(path, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     Sha256 h;
@@ -259,11 +296,12 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));
     }
-    if (f.bad()) return std::unexpected("can't read " + show(path));
+    if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
     return h.hex();
 }
 
 std::string tail(const fs::path& path, int lines) {
+    if (lines <= 0) return {};
     const auto text = read_file(path);
     if (!text) return {};
     std::string_view s = trim(*text);

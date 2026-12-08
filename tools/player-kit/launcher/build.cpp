@@ -67,8 +67,12 @@ std::vector<std::pair<std::string, fs::path>> files_under(const fs::path& root) 
 std::uintmax_t size_under(const fs::path& root) {
     std::uintmax_t total = 0;
     std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec)) total += it->file_size(ec);
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file_error;
+        if (!it->is_regular_file(file_error)) continue;
+        const auto size = it->file_size(file_error);
+        if (!file_error) total += size;
+    }
     return total;
 }
 
@@ -114,10 +118,15 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
         if (p.extension() != ".o") {
             // A temporary file from a build that stopped: a day old is surely abandoned.
             std::error_code age;
-            if (fs::file_time_type::clock::now() - it->last_write_time(age) > std::chrono::hours(24)) fs::remove(p, age);
+            const auto modified = it->last_write_time(age);
+            if (!age && modified < fs::file_time_type::clock::now() - std::chrono::hours(24)) fs::remove(p, age);
             continue;
         }
-        entries.push_back({p, it->last_write_time(ec), it->file_size(ec)});
+        std::error_code metadata_error;
+        const auto modified = it->last_write_time(metadata_error);
+        if (metadata_error) continue;
+        const auto bytes = it->file_size(metadata_error);
+        if (!metadata_error) entries.push_back({p, modified, bytes});
     }
     std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.time > b.time; });
     std::uintmax_t total = 0;
@@ -226,6 +235,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         return c;
     };
     fs::create_directories(job.logs, ec);
+    if (ec) return std::unexpected("Can't create " + show(job.logs) + ": " + ec.message() + "." + job.see_log);
 
     // Every .cpp under gen, subfolders too (gen/dsp/x.cpp): by its path
     // relative to gen ('/' separators), its object at the same path under obj,
@@ -240,7 +250,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     for (const auto& [rel, path] : files_under(gen)) {
         if (lower(show(path.extension())) != ".cpp") continue;
         std::error_code size_ec;
-        sources.push_back({rel, rel.substr(0, rel.size() - 4), fs::file_size(path, size_ec), {}, sources.size()});
+        const auto size = fs::file_size(path, size_ec);
+        if (size_ec) return std::unexpected("Can't read " + show(path) + ": " + size_ec.message() + "." + job.see_log);
+        sources.push_back({rel, rel.substr(0, rel.size() - 4), size, {}, sources.size()});
     }
     if (sources.empty()) return std::unexpected("The recompiler wrote no C++ files." + job.see_log);
     // The largest first, so the longest compiles don't start last.
@@ -251,8 +263,23 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = job.target + "flags\n";
-    for (const std::string& f : job.cxxflags) common += f + "\n";
+    std::string common = "object-cache-v2";
+    const auto key_part = [&](std::string_view value) {
+        common += std::to_string(value.size());
+        common += ':';
+        common += value;
+    };
+    key_part(job.target);
+    key_part(show(job.compiler));
+    key_part(std::to_string(job.compiler_args.size()));
+    for (const auto& arg : job.compiler_args) key_part(arg);
+    key_part(std::to_string(job.cxxflags.size()));
+    for (const auto& flag : job.cxxflags) key_part(flag);
+    key_part(std::to_string(job.environment.size()));
+    for (const auto& [name, value] : job.environment) {
+        key_part(name);
+        key_part(value);
+    }
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
         const auto code = run(version);
@@ -260,19 +287,21 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
-        common += "compiler\n" + *text + "\n";
+        key_part(*text);
     }
     for (const auto& [rel, path] : files_under(gen)) {
         const std::string ext = lower(show(path.extension()));
         if (ext != ".hpp" && ext != ".h") continue;
         const auto h = sha256_file(path);
         if (!h) return std::unexpected("Can't read " + show(gen / from_utf8(rel)) + ".");
-        common += "gen/" + rel + ":" + *h + "\n";
+        key_part("gen/" + rel);
+        key_part(*h);
     }
     for (const auto& [rel, path] : files_under(job.include)) {
         const auto h = sha256_file(path);
         if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
-        common += "include/" + rel + ":" + *h + "\n";
+        key_part("include/" + rel);
+        key_part(*h);
     }
     const std::string common_key = hash_text(common);
 
@@ -287,7 +316,8 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     for (Source& s : sources) {
         const auto text = read_file(gen / from_utf8(s.name));
         if (!text) return std::unexpected("Can't read " + show(gen / from_utf8(s.name)) + ".");
-        s.key = hash_text(common_key + "\n" + *text);
+        const auto compiler_input = job.gen + "/" + s.name;
+        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *text);
         const fs::path cached = cache / from_utf8(s.key + ".o");
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;

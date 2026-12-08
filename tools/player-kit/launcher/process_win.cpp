@@ -118,18 +118,19 @@ HANDLE open_output(const std::filesystem::path& path, bool append, SECURITY_ATTR
 }  // namespace
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     const Handle in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
     const Handle out(open_output(command.out, command.append, &sa));
     if (!out.h) return std::unexpected("can't write " + narrow(command.out.wstring()) + ": " + system_message(GetLastError()));
     Handle err_own;
-    if (!command.err.empty()) {
+    if (!command.err.empty() && command.err != command.out) {
         err_own.h = open_output(command.err, command.append, &sa);
         if (err_own.h == INVALID_HANDLE_VALUE) err_own.h = nullptr;
         if (!err_own.h) return std::unexpected("can't write " + narrow(command.err.wstring()) + ": " + system_message(GetLastError()));
     }
     const HANDLE err = err_own.h ? err_own.h : out.h;
-    if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
 
     // Only these three handles are inherited, so tools started at the same
     // time from other threads never hold each other's files open.

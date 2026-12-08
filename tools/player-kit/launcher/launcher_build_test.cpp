@@ -37,6 +37,7 @@
 #include "platform.hpp"
 #include "process.hpp"
 #include "tidy.hpp"
+#include "update.hpp"
 
 namespace fs = std::filesystem;
 using namespace qilin::launcher;
@@ -529,6 +530,60 @@ int main(int argc, char** argv) {
         broken("input=disc\n", "input = disc");
         broken("compile_memory_mb=lots\n", "compile_memory_mb");
         put(top2 / "kit" / "game.txt", game_txt);
+    }
+
+    // Cache a source, then change one compiler input at a time while the
+    // source text and the compiler's version output stay identical.
+    {
+        CompileJob job;
+        job.cwd = kit.work;
+        job.gen = "cache-test-gen";
+        job.obj = "cache-test-obj";
+        job.logs = job.cwd / "cache-test-logs";
+        job.cache = top / "test-cache";
+        job.compiler = compiler;
+        job.include = kit.kit / "include";
+        job.target = "cache regression";
+        job.jobs = 1;
+        const auto source_dir = job.cwd / job.gen;
+        fs::create_directories(source_dir);
+        put(source_dir / "a.cpp", "// identical\n");
+        BuildLog log(job.cwd / "cache-test.log");
+        const auto compile = [&](int cached) {
+            BuildProgress counters;
+            const auto result = compile_lifted(job, log, counters, cancel);
+            CHECK(result.has_value() && counters.cached == cached);
+        };
+        compile(0);
+        compile(1);
+        fs::rename(source_dir / "a.cpp", source_dir / "b.cpp");
+        compile(0);
+        job.compiler_args = {"c++"};
+        compile(0);
+        job.environment = {{"QILIN_CACHE_TEST", "changed"}};
+        compile(0);
+        compile(1);
+    }
+
+    // Invalid releases and cancelled updates stop before touching staging.
+    {
+        Release release;
+        release.asset_name = "../outside.zip";
+        UpdateProgress download;
+        download.received = 100;
+        download.total = 120;
+        download.unpacking = true;
+        const auto invalid_name = install_update(kit, release, download, cancel);
+        CHECK(!invalid_name && invalid_name.error().find("invalid download name") != std::string::npos);
+        CHECK(download.received == 0 && download.total == 0 && !download.unpacking);
+        release.asset_name = "fixture.zip";
+        release.asset_size = 0.5;
+        const auto invalid_size = install_update(kit, release, download, cancel);
+        CHECK(!invalid_size && invalid_size.error().find("invalid download size") != std::string::npos);
+        release.asset_size = 0;
+        const std::atomic<bool> stopped{true};
+        const auto cancelled = install_update(kit, release, download, stopped);
+        CHECK(!cancelled && cancelled.error().find("stopped") != std::string::npos);
     }
 
     // The real recompiler's identify (the contract every project's qilin

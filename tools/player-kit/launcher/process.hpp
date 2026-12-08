@@ -35,6 +35,26 @@ struct Command {
     std::vector<std::pair<std::string, std::string>> environment;  // set for it, on top of the launcher's own
 };
 
+namespace detail {
+
+inline std::expected<void, std::string> validate_command(const Command& command) {
+    for (const auto* path : {&command.exe, &command.cwd, &command.out, &command.err}) {
+        if (path->native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos)
+            return std::unexpected("NUL in a command path");
+    }
+    for (const auto& arg : command.args) {
+        if (arg.find('\0') != std::string::npos) return std::unexpected("NUL in a command argument");
+    }
+    for (const auto& [name, value] : command.environment) {
+        if (name.empty() || name.find('=') != std::string::npos || name.find('\0') != std::string::npos)
+            return std::unexpected("invalid environment variable name");
+        if (value.find('\0') != std::string::npos) return std::unexpected("NUL in an environment variable value");
+    }
+    return {};
+}
+
+}  // namespace detail
+
 // A build tool: run in `cwd`, everything it prints to `out`.
 inline Command tool(std::filesystem::path exe, std::vector<std::string> args, std::filesystem::path cwd, std::filesystem::path out) {
     Command c;

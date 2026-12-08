@@ -61,6 +61,7 @@ std::string describe_exit(unsigned long code) {
 }
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
     // Everything the child needs is made before the fork: after it, in a
     // program with threads, only async-signal-safe calls are allowed.
     const std::string exe = command.exe.string();
@@ -93,7 +94,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         return std::unexpected("can't write " + command.out.string() + ": " + std::strerror(e));
     }
     int err = out;
-    if (!command.err.empty()) {
+    if (!command.err.empty() && command.err != command.out) {
         err = open(command.err.c_str(), flags, 0644);
         if (err < 0) {
             const int e = errno;

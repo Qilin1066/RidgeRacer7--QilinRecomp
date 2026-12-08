@@ -3,6 +3,7 @@
 // the console reports it, and the pause (pause.hpp) holds a thread and lets it go. No game and no window.
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <filesystem>
@@ -83,6 +84,7 @@ int main() {
     changed.smooth = false;
     changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3;
     changed.texture_packs = false, changed.dump_textures = true, changed.aspect_ratio = "21:9", changed.interpolate = true;
+    changed.hud = "stretched", changed.hud_placement = "custom", changed.hud_inset_x = 12, changed.hud_inset_y = 25;
     changed.look = host::Look::crt;
     changed.scanlines = 45, changed.mask = 0;
     changed.vsync = false, changed.low_latency = false, changed.match_refresh = false, changed.variable_refresh = true;
@@ -105,6 +107,7 @@ int main() {
           "the window and the picture");
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
+    check(back.hud == "stretched" && back.hud_placement == "custom" && back.hud_inset_x == 12 && back.hud_inset_y == 25, "the HUD's place");
     check(back.stick_deadzone == 10, "the sticks' dead zone");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");
@@ -143,6 +146,29 @@ int main() {
     check(refused("[display]\nvsync = yes\n", "line 2:"), "a switch that isn't true or false");
     check(refused("[display]\n\nscanlines = 101\n", "line 3:"), "scanlines over 100");
     check(refused("[display]\nscaling = zoom\n", "line 2:"), "a scaling there isn't");
+    check(refused("[display]\naspect_ratio = 4:3\n", "line 2:"), "a picture narrower than the game's");
+    check(refused("[display]\nhud = corners\n", "line 2:"), "a HUD place there isn't");
+    check(refused("[display]\nhud_inset_x = 26\n", "line 2:"), "an inset over 25%");
+    {
+        // The picture's shape: 21:9 is 64:27 (2560 by 1080), 4/3 of 16:9; auto, the screen's, never narrower than 16:9.
+        Settings w;
+        std::string why;
+        check(parse_settings("[display]\naspect_ratio = 64:27\n", w, why) && w.aspect_ratio == "21:9", "64:27 read as 21:9");
+        check(std::fabs(widescreen_factor(w, 0.0f) - 4.0f / 3.0f) < 1e-6f, "21:9: 4/3 of 16:9");
+        w.aspect_ratio = "32:9";
+        check(widescreen_factor(w, 1.0f) == 2.0f, "32:9: twice 16:9");
+        w.aspect_ratio = "16:9";
+        check(widescreen_factor(w, 3.0f) == 1.0f, "16:9 whatever the screen");
+        w.aspect_ratio = "auto";
+        check(std::fabs(widescreen_factor(w, 3440.0f / 1440.0f) - (3440.0f / 1440.0f) / (16.0f / 9.0f)) < 1e-6f, "auto: the screen's shape");
+        check(widescreen_factor(w, 4.0f / 3.0f) == 1.0f && widescreen_factor(w, 16.0f / 10.0f) == 1.0f, "auto on a narrower screen: 16:9");
+        float across = 1.0f, down = 1.0f;
+        hud_insets(w, across, down);
+        check(across == 0.0f && down == 0.0f, "original placement: no insets");
+        w.hud_placement = "custom", w.hud_inset_x = 10, w.hud_inset_y = 25;
+        hud_insets(w, across, down);
+        check(std::fabs(across - 0.10f) < 1e-6f && std::fabs(down - 0.25f) < 1e-6f, "custom insets, as fractions");
+    }
     check(refused("[display]\ninternal_scale = 2\n", "line 2:"), "an enhancement the renderer can't do yet");
     check(refused("[console]\nlanguage = french\n", "line 2:"), "a language this disc doesn't have");
     check(refused("[console]\nenter_button = square\n", "line 2:"), "a confirming button that isn't cross or circle");

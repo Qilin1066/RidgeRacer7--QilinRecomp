@@ -87,6 +87,6 @@ Everything is kept in `ridgeracer7.ini` in the game's data folder, `qilin/ridger
 4. **Boot to first frame:** the RSX's command stream on Vulkan, the shaders translated at build time, the first frame presented.
 5. **Playable at original spec:** sound, controllers, saves, films; matches RPCS3; tested on low-end reference hardware at every milestone. The window and the settings menu come early, as in WindWakerHD.
 6. **Resolution / AF / MSAA:** scaled render targets, with the game's post-processing scaled to match.
-7. **Widescreen 16:9 → 21:9:** Hor+ projection, HUD and menus re-anchored, pillarboxing where a scene can't widen.
+7. **Widescreen 16:9 → 21:9:** Hor+ projection, HUD and menus re-anchored, pillarboxing where a scene can't widen. ✅ the cameras widened and the 2D narrowed back into the middle (21:9 and 32:9). ✅ (after v0.16.0) Auto (the screen's shape), 21:9 as 64:27, and the race's HUD at the screen's edges: the renderer groups each frame's 2D draws that touch, and a group wholly outside the picture's middle fifth moves out to its side (a menu on its backdrop is one group and stays in the middle); HUD placement Custom moves those groups in by 0-25% (`renderer_set_hud`). A HUD part that appears is placed from its second frame. 4:3 and 16:10 aren't offered: the game draws only 16:9.
 8. **High refresh rate:** investigate the game's tick model first (the console runs it at 60 frames a second); that decides between interpolation and a faster tick.
 9. **Extras:** steering wheels, texture replacement packs, etc.

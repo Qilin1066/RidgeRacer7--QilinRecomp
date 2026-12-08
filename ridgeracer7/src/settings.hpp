@@ -76,10 +76,21 @@ struct Settings {
     bool smooth = true;               // bilinear; off: nearest pixel
     unsigned anisotropy = 1;          // texture filtering at least: 1 (the game's own), 2, 4, 8 or 16
     unsigned render_resolution = 1;   // the surfaces drawn 1-4 times the game's size each way (from the next start)
-    std::string aspect_ratio = "16:9";  // the picture's shape: 16:9 (the game's), 21:9 or 32:9 (from the next start)
+    // The picture's shape (from the next start): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9
+    // (ultrawide, 64:27) or 32:9 (super ultrawide). Narrower screens show the game's 16:9 letterboxed.
+    std::string aspect_ratio = "16:9";
+    // Where the 2D (the HUD, the menus) goes on a picture wider than 16:9: edges (each part of the race's HUD at
+    // the nearer side, as on a wide screen), middle (all of it in the middle 16:9) or stretched (as the game
+    // draws it, the whole width).
+    std::string hud = "edges";
+    // custom: the race's HUD moved in from the screen's edges by hud_inset_x percent of the picture's width, and
+    // the parts at the top or bottom by hud_inset_y percent of its height (0-25 each); original: where it goes.
+    std::string hud_placement = "original";
+    unsigned hud_inset_x = 0, hud_inset_y = 0;
     bool texture_packs = true;        // replacements from textures/load in the data folder (texture_packs.hpp)
     bool dump_textures = false;       // every texture drawn saved to textures/dump, once
     bool interpolate = false;         // a frame drawn between each two of the game's: twice its frame rate, on a fast display
+                                      // (the menu's Frame rate: 60, the original, or 120)
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;          // FSR's sharpening, 0-100
@@ -125,8 +136,11 @@ bool apply_preset(Settings& s, const std::string& name);
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
-// How many times wider than the game's 16:9 the aspect_ratio setting makes the picture (1 for 16:9).
-float widescreen_factor(const Settings& s);
+// How many times wider than the game's 16:9 the aspect_ratio setting makes the picture (1 for 16:9; auto: the
+// screen's shape, `screen_aspect` its width over its height, never narrower than 16:9, at most 4).
+float widescreen_factor(const Settings& s, float screen_aspect);
+// The HUD's insets the settings ask for, as fractions of the picture (0-0.25 each; 0, 0 when original).
+void hud_insets(const Settings& s, float& across, float& down);
 // ridgeracer7.ini in `folder`: read it, or write the defaults there if it's
 // missing (a folder that can't be written: the defaults, said in the log).
 // Lines that don't read are left at their defaults: the file as it was is

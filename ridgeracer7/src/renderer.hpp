@@ -131,6 +131,15 @@ void renderer_set_render_scale(uint32_t scale);
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
 // over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
 void renderer_set_widescreen(float wide);
+// Where the 2D goes on the display-sized surfaces (any thread, from the next draw). `mode` 0: a group of 2D draws wholly
+// to one side of the picture (outside its middle fifth: the race's HUD, in its corners) is moved out to that edge of a
+// wider picture; 1: all of it in the middle, the game's 16:9; 2: stretched over the whole width, as the game draws it.
+// And such a group moved in from the picture's edges by `inset_x` of its width, and (if wholly in its top or bottom
+// part too) from the top or bottom by `inset_y` of its height (0 to 0.25 each). The groups are the last frame's 2D draws
+// that touch, by way of each other (a menu on its backdrop is one, in the middle); a draw's place is read from its
+// vertices where its program has no matrix (fewer than four constants) and its first attribute is the position as
+// floats in the clip space the viewport takes: anything else stays where it is.
+void renderer_set_hud(unsigned mode, float inset_x, float inset_y);
 void renderer_set_display_size(uint32_t width, uint32_t height);
 // Texture packs (texture_packs.hpp): replacements read from `load`, every texture decoded saved to `dump` (either empty:
 // none); or the load folder read again. Any thread, after renderer_start; taken up at the next batch.

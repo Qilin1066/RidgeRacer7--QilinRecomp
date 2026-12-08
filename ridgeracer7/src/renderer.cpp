@@ -1142,6 +1142,87 @@ void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
+std::atomic<unsigned> g_hud{0};                         // renderer_set_hud
+std::atomic<float> g_hud_inset_x{0.0f}, g_hud_inset_y{0.0f};
+void renderer_set_hud(unsigned mode, float inset_x, float inset_y) {
+    g_hud.store(std::min(mode, 2u), std::memory_order_relaxed);
+    g_hud_inset_x.store(std::clamp(inset_x, 0.0f, 0.25f), std::memory_order_relaxed);
+    g_hud_inset_y.store(std::clamp(inset_y, 0.0f, 0.25f), std::memory_order_relaxed);
+}
+
+namespace {
+// The HUD's groups (renderer_set_hud). A 2D draw's place on a display-sized surface, from its positions: the rectangle
+// they span in the viewport's coordinates (-1 to 1 each way, y down); false where they can't be read (not floats, not the
+// clip space `push` maps: the draw is left where it is).
+struct HudRect {
+    float x0, x1, y0, y1;
+    int across = 0, down = 0;  // its group's side: -1 left (top), 0 the middle, 1 right (bottom)
+};
+bool hud_rect(const Draw& d, const std::array<float, 8>& push, HudRect& out) {
+    const uint32_t format = d.attribute_format[0], type = format & 0xf, size = (format >> 4) & 0xf, stride = (format >> 8) & 0xff;
+    if (type != 2 || size < 2 || stride < 4 * size || d.count == 0 || d.count > 4096) return false;  // (2: 32-bit floats)
+    const auto at = [](const uint8_t* p) {
+        return std::bit_cast<float>(uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | uint32_t{p[3]});
+    };
+    out = {2.0f, -2.0f, 2.0f, -2.0f};
+    const uint8_t* from = guest_memory() + d.attribute_address[0] + size_t{d.first} * stride;
+    for (uint32_t i = 0; i < d.count; ++i, from += stride) {
+        const float w = size == 4 ? at(from + 12) : 1.0f;
+        if (!(std::fabs(w - 1.0f) < 1e-3f)) return false;
+        const float x = at(from) * push[0] + push[2], y = at(from + 4) * push[1] + push[3];
+        if (!(std::fabs(x) <= 1.5f && std::fabs(y) <= 1.5f)) return false;
+        out.x0 = std::min(out.x0, x), out.x1 = std::max(out.x1, x), out.y0 = std::min(out.y0, y), out.y1 = std::max(out.y1, y);
+    }
+    return true;
+}
+constexpr float kHudMiddle = 0.2f;  // (a group reaching into the middle fifth is the middle's: a message, a menu)
+constexpr float kHudNear = 0.02f;   // (draws this near each other, or nearer, are one group)
+bool hud_touch(const HudRect& a, const HudRect& b) {
+    return a.x0 <= b.x1 + kHudNear && b.x0 <= a.x1 + kHudNear && a.y0 <= b.y1 + kHudNear && b.y0 <= a.y1 + kHudNear;
+}
+// The last frame's 2D, in groups (touching draws, by way of each other), and this one's so far. The RSX's thread's alone.
+std::vector<HudRect> g_hud_last, g_hud_now;
+// At a flip: this frame's draws grouped, each given its group's side, for the next frame's to be placed by.
+void hud_turn() {
+    std::vector<HudRect>& rects = g_hud_now;
+    const size_t n = rects.size();
+    std::vector<size_t> root(n);
+    std::iota(root.begin(), root.end(), size_t{0});
+    const auto find = [&](size_t i) {
+        while (root[i] != i) i = root[i] = root[root[i]];
+        return i;
+    };
+    for (size_t i = 0; i < n; ++i)
+        for (size_t j = i + 1; j < n; ++j)
+            if (hud_touch(rects[i], rects[j])) root[find(i)] = find(j);
+    std::vector<HudRect> group(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
+    for (size_t i = 0; i < n; ++i) {
+        HudRect& g = group[find(i)];
+        g.x0 = std::min(g.x0, rects[i].x0), g.x1 = std::max(g.x1, rects[i].x1), g.y0 = std::min(g.y0, rects[i].y0), g.y1 = std::max(g.y1, rects[i].y1);
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const HudRect& g = group[find(i)];
+        rects[i].across = g.x1 <= -kHudMiddle ? -1 : g.x0 >= kHudMiddle ? 1 : 0;
+        rects[i].down = g.y1 <= -kHudMiddle ? -1 : g.y0 >= kHudMiddle ? 1 : 0;
+    }
+    std::swap(g_hud_last, g_hud_now);
+    g_hud_now.clear();
+}
+// A draw's side, by the groups of the last frame's draws it touches: one side if they all have it, else the middle (and
+// the middle where it touches none, a draw new this frame: placed from the next).
+void hud_side(const HudRect& r, int& across, int& down) {
+    bool any = false;
+    across = down = 0;
+    for (const HudRect& last : g_hud_last) {
+        if (!hud_touch(r, last)) continue;
+        if (!any) across = last.across, down = last.down, any = true;
+        else if (last.across != across || last.down != down) {
+            across = down = 0;
+            return;
+        }
+    }
+}
+}  // namespace
 void renderer_set_anisotropy(uint32_t at_least) { g_anisotropy.store(std::clamp<uint32_t>(at_least, 1, 16), std::memory_order_relaxed); }
 
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
@@ -2916,19 +2997,48 @@ void renderer_draw(const Draw& d) {
     // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
     // stretched. rsx_spirv.hpp.)
     std::array<float, 8> vertex_push = window.push;
+    // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
+    const bool flat = vs.constants_end - vs.constants_first < 4;
+    const unsigned hud = g_hud.load(std::memory_order_relaxed);
     if (target.wide) {
-        vertex_push[6] = 1.0f - 1.0f / r.wide;
+        vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
         bool from_memory = false;
         for (const Upload& up : uploads) from_memory |= !up.faces;
-        // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
-        const bool flat = vs.constants_end - vs.constants_first < 4;
         vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
-        if (flat && from_memory) {
+        if (flat && from_memory && hud != 2) {
             // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
             const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
             const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
             const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
             scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+        }
+    }
+    // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
+    // edge of a wider picture and in by the insets.
+    float shift_x = 0.0f, shift_y = 0.0f;  // (in the viewport's pixels)
+    const float inset_x = g_hud_inset_x.load(std::memory_order_relaxed), inset_y = g_hud_inset_y.load(std::memory_order_relaxed);
+    HudRect place;
+    if (flat && (vs.inputs & 1u) && target.desc.width == g_display_width.load(std::memory_order_relaxed) &&
+        target.desc.height == g_display_height.load(std::memory_order_relaxed) && hud_rect(d, window.push, place)) {
+        // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
+        // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
+        // menu on it together in the middle.)
+        bool from_memory = false;
+        for (const Upload& up : uploads) from_memory |= !up.faces;
+        if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
+        int side = 0, end = 0;
+        if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
+        if (side != 0) {
+            const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
+            const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
+            shift_x = static_cast<float>(side) * (out - inset_x * width);
+            if (end != 0) shift_y = static_cast<float>(-end) * inset_y * height;
+            const int64_t x0 = std::clamp<int64_t>(scissor.offset.x + std::llround(shift_x), 0, static_cast<int64_t>(width));
+            const int64_t x1 = std::clamp<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width + std::llround(shift_x), 0, static_cast<int64_t>(width));
+            const int64_t y0 = std::clamp<int64_t>(scissor.offset.y + std::llround(shift_y), 0, static_cast<int64_t>(height));
+            const int64_t y1 = std::clamp<int64_t>(int64_t{scissor.offset.y} + scissor.extent.height + std::llround(shift_y), 0, static_cast<int64_t>(height));
+            scissor.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
+            scissor.extent = {static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0)), static_cast<uint32_t>(std::max<int64_t>(0, y1 - y0))};
         }
     }
 
@@ -2948,8 +3058,9 @@ void renderer_draw(const Draw& d) {
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, r.cache.bounds_dynamic());
     bound.dynamic = dynamic, bound.have_dynamic = true;
-    const VkViewport viewport{0, 0, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
-    if (!bound.have_viewport || bound.viewport.width != viewport.width || bound.viewport.height != viewport.height) {
+    const VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
+    if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
+        bound.viewport.height != viewport.height) {
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         bound.viewport = viewport;
     }
@@ -3121,6 +3232,7 @@ int frame_from(Renderer& r, const SurfaceEntry& surface, uint32_t width, uint32_
 
 bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
     if (!g_renderer) return false;
+    hud_turn();  // (the HUD's groups: this frame's 2D places the next frame's)
     // (However it is shown, this frame's draws are kept for the next frame's interpolated frame, and the next recorded.)
     struct Next {
         ~Next() { g_record_now ^= 1, g_records[g_record_now].reset(); }

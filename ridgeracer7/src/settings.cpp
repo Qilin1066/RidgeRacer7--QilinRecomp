@@ -321,8 +321,19 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "smooth") {
                 if (!boolean(s.smooth)) return false;
             } else if (name == "aspect_ratio") {
-                if (v != "16:9" && v != "21:9" && v != "32:9") return fail("aspect_ratio is 16:9, 21:9 or 32:9");
-                s.aspect_ratio = v;
+                if (v != "auto" && v != "16:9" && v != "21:9" && v != "64:27" && v != "32:9")
+                    return fail("aspect_ratio is auto, 16:9, 21:9 (64:27) or 32:9");
+                s.aspect_ratio = v == "64:27" ? "21:9" : v;
+            } else if (name == "hud") {
+                if (v != "edges" && v != "middle" && v != "stretched") return fail("hud is edges, middle or stretched");
+                s.hud = v;
+            } else if (name == "hud_placement") {
+                if (v != "original" && v != "custom") return fail("hud_placement is original or custom");
+                s.hud_placement = v;
+            } else if (name == "hud_inset_x") {
+                if (!number(s.hud_inset_x, 0, 25)) return false;
+            } else if (name == "hud_inset_y") {
+                if (!number(s.hud_inset_y, 0, 25)) return false;
             } else if (name == "render_resolution") {
                 if (!number(s.render_resolution, 1, 4)) return false;
             } else if (name == "anisotropy") {
@@ -364,7 +375,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio anisotropy texture_packs dump_textures interpolate smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y anisotropy texture_packs dump_textures interpolate smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -500,9 +511,18 @@ std::string settings_text(const Settings& s) {
         "# render_resolution: the game drawn 1 to 4 times its own resolution each way (2: 3840 by 2160), from the next\n"
         "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
-        "# aspect_ratio: 16:9 (the game's), or 21:9 or 32:9 for a wider monitor: the race seen wider, its 2D kept in\n"
-        "# the middle. From the next start.\n"
+        "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
+        "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched. From the next start.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"
+        "# hud: on a picture wider than 16:9, where the 2D goes: edges (each part of the race's HUD at the nearer\n"
+        "# side; the menus stay in the middle), middle (all of it in the middle 16:9) or stretched (the whole width,\n"
+        "# as the game draws it). hud_placement custom moves the race's HUD in from the screen's edges by\n"
+        "# hud_inset_x percent of the picture's width, and the parts at the top or bottom by hud_inset_y percent of\n"
+        "# its height (0 to 25 each); original leaves it where it goes.\n"
+        "hud = " + s.hud + "\n"
+        "hud_placement = " + s.hud_placement + "\n"
+        "hud_inset_x = " + std::to_string(s.hud_inset_x) + "\n"
+        "hud_inset_y = " + std::to_string(s.hud_inset_y) + "\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# texture_packs: PNG files named <width>x<height>_<hash>.png in textures/load in the data folder (or in folders in\n"
         "# it) are drawn in their textures' place, at any size. dump_textures: every texture drawn is saved there, so named,\n"
@@ -602,10 +622,17 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     return ok;
 }
 
-float widescreen_factor(const Settings& s) {
-    if (s.aspect_ratio == "21:9") return (21.0f / 9.0f) / (16.0f / 9.0f);
+float widescreen_factor(const Settings& s, float screen_aspect) {
+    if (s.aspect_ratio == "21:9") return (64.0f / 27.0f) / (16.0f / 9.0f);  // 2560 by 1080: 4/3 of 16:9
     if (s.aspect_ratio == "32:9") return 2.0f;
+    if (s.aspect_ratio == "auto" && screen_aspect > 0.0f) return std::clamp(screen_aspect / (16.0f / 9.0f), 1.0f, 4.0f);
     return 1.0f;
+}
+
+void hud_insets(const Settings& s, float& across, float& down) {
+    const bool custom = s.hud_placement == "custom";
+    across = custom ? static_cast<float>(std::min(s.hud_inset_x, 25u)) / 100.0f : 0.0f;
+    down = custom ? static_cast<float>(std::min(s.hud_inset_y, 25u)) / 100.0f : 0.0f;
 }
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {

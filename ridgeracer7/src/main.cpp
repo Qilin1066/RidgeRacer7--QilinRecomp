@@ -254,8 +254,6 @@ int main(int argc, char** argv) {
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
     rr7::renderer_set_render_scale(settings.render_resolution);
-    rr7::renderer_set_widescreen(rr7::widescreen_factor(settings));
-    rr7::set_aspect_patch(rr7::widescreen_factor(settings));
     {
         std::error_code ec;  // (where texture packs go, made for the player to find)
         std::filesystem::create_directories(data_folder / "textures" / "load", ec);
@@ -294,6 +292,18 @@ int main(int argc, char** argv) {
     host::Gpu::prefer(settings.gpu);
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
+    {
+        // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
+        // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
+        float screen = static_cast<float>(o.width) / static_cast<float>(o.height);
+        if (SDL_Window* window = static_cast<SDL_Window*>(display.sdl_window()))
+            if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window)); mode && mode->w > 0 && mode->h > 0)
+                screen = static_cast<float>(mode->w) / static_cast<float>(mode->h);
+        const float wide = rr7::widescreen_factor(settings, screen);
+        rr7::renderer_set_widescreen(wide);
+        rr7::set_aspect_patch(wide);
+        if (wide > 1.0f) qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", wide, settings.aspect_ratio.c_str());
+    }
     static std::mutex queue;  // the GPU's queue: the renderer's draws and the window's presentation take turns on it
     // (The window takes it only while it uses the queue, not while it waits for the screen: the RSX's thread, flushing the
     // game's next frame, would otherwise wait a refresh for the window's present each frame, on top of the game's own
@@ -443,6 +453,11 @@ int main(int argc, char** argv) {
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
         rr7::renderer_set_interpolation(settings.interpolate);
+        {
+            float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
+            rr7::hud_insets(settings, across, down);
+            rr7::renderer_set_hud(settings.hud == "middle" ? 1u : settings.hud == "stretched" ? 2u : 0u, across, down);
+        }
         rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
                                         settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
         if (seconds && std::chrono::steady_clock::now() > ends) {

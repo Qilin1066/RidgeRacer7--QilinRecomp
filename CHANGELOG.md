@@ -4,6 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.15.4] - 2026-12-08
+
+### Fixed
+
+- Keep compiler cache entries separate when source paths, compiler arguments, or environment overrides differ.
+- Preserve complete launcher records during concurrent writes. Keep both streams when child output and errors share a log.
+- Validate update names and sizes, honor cancellation before unpacking, and preserve files when a new launcher name is already in use.
+
 ## [0.15.3] - 2026-12-07
 
 ### Fixed

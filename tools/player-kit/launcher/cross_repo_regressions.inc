@@ -108,7 +108,7 @@ void test_cross_repo_regressions() {
                               "1 0 4 1 t.bin 0", "2 0 4 2352 t.bin 0"})
         CHECK(!disc_files("disc.gdi", std::string("1\n") + track + "\n"));
     CHECK(!disc_files("disc.gdi", "2\n1 0 4 2352 a.bin 0\n1 150 4 2352 b.bin 0\n"));
-    for (const std::string bad : {std::string(1, '\x80'), std::string("\xC0\xAF", 2), std::string("\xED\xA0\x80", 3)})
+    for (const std::string& bad : {std::string(1, '\x80'), std::string("\xC0\xAF", 2), std::string("\xED\xA0\x80", 3)})
         CHECK(!parse_plist("<plist><string>" + bad + "</string></plist>"));
     CHECK(parse_plist("<plist><string>\xCE\xA9</string></plist>").has_value());
     CHECK(parse_plist("\xEF\xBB\xBF<plist><dict/></plist>").has_value());

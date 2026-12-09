@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "machine.hpp"
@@ -53,10 +54,25 @@ const char* pad_button_name(uint32_t bit);
 // Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F11 (full screen).
 bool key_reserved(const std::string& name);
 
+// The console languages the game's releases have between them, by the settings file's names, with the SDK's numbers
+// (CELL_SYSUTIL_LANG_). Every disc has English and Japanese; the European one (BCES00009) French, Spanish, German and
+// Italian too. A disc without the language chosen shows its English, as on a console.
+struct Language {
+    const char* name;   // in the settings file
+    const char* label;  // in the menu
+    int32_t code;
+};
+inline constexpr Language kLanguages[] = {
+    {"english", "English", 1}, {"japanese", "Japanese", 0}, {"french", "French (the European disc)", 2},
+    {"spanish", "Spanish (the European disc)", 3}, {"german", "German (the European disc)", 4}, {"italian", "Italian (the European disc)", 5},
+};
+// The language by its name in the settings file; null if it isn't one.
+const Language* language_named(std::string_view name);
+
 // The console's own settings, as the game reads them (cellSysutilGetSystemParamInt and
 // ...String, sysutil.cpp), in the SDK's numbers.
 struct ConsoleSettings {
-    int32_t language = 1;      // CELL_SYSUTIL_LANG_: 1 English (US), 0 Japanese
+    int32_t language = 1;      // CELL_SYSUTIL_LANG_ (kLanguages): 1 English (US), 0 Japanese, 2 French, ...
     int32_t enter_button = 1;  // which button confirms: 1 cross, 0 circle (a Japanese console's)
     int32_t time_zone = 0;     // minutes from UTC
     std::string nickname = "PS3";
@@ -111,7 +127,7 @@ struct Settings {
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     std::array<std::vector<Binding>, kControlCount> controls;
     // [console]: what the game reads as the console's own settings (from the next start)
-    std::string language = "english";  // english or japanese (this disc's two)
+    std::string language = "english";  // one of kLanguages' names
     std::string enter_button = "cross";  // cross or circle
     std::string nickname = "PS3";
     std::string user_name = "User";

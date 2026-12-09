@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -265,6 +266,7 @@ struct Es {
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
     uint32_t resets = 0;    // cellDmuxResetEs's, counted: a reset while the demultiplexer's thread waits drops what it holds
+    uint32_t dropped = 0;   // access units the game got and a reset dropped before it released them (cellDmuxReleaseAu)
     bool disabled = false;  // the game is done with it; the demultiplexer's thread may still hold it while it calls the game
     Es() = default;
     Es(const Es&) = delete;
@@ -508,6 +510,7 @@ void cellDmuxResetEs(Cpu& c) {
         return;
     }
     const auto e = es_of(static_cast<uint32_t>(c.r[3]));
+    e->dropped += static_cast<uint32_t>(e->taken.size());
     e->ready.clear(), e->taken.clear(), e->pending.clear();
     ++e->resets;
     if (e->parser) {
@@ -552,7 +555,17 @@ void cellDmuxGetAu(Cpu& c) {
 void cellDmuxReleaseAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    if (e->taken.empty()) fatal("cellDmuxReleaseAu with no access unit got");
+    if (e->taken.empty()) {
+        // One the game got before it reset the stream, which dropped it: its room is free already. (The game's player can
+        // reset as it skips a film while its decoding thread still holds a unit: seen once in a scripted run through the
+        // menus, which stopped here.) Only when none got since is outstanding: taking the count first would, if the game
+        // ever let a dropped unit go unreleased, swallow a later unit's release and leave the ring full for good, where
+        // this way at worst one unit got after the reset is freed a release early.
+        if (!e->dropped) fatal("cellDmuxReleaseAu with no access unit got");
+        --e->dropped;
+        c.r[3] = kOk;
+        return;
+    }
     e->taken.pop_front();
     const Au* next = !e->taken.empty() ? &e->taken.front() : !e->ready.empty() ? &e->ready.front() : nullptr;
     e->used_from = next ? next->address - e->memory : e->used_to;
@@ -573,6 +586,7 @@ struct Decoder {
     std::deque<Unit> units;  // access units to decode
     std::deque<Picture> pictures;
     bool closing = false;
+    bool ending = false;  // cellVdecEndSeq: once the units queued are decoded, the rest drained and "sequence done" sent
     std::condition_variable changed;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
@@ -588,13 +602,24 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
     AVFrame* frame = av_frame_alloc();
     std::unique_lock lock(g_mutex);
     for (;;) {
-        d->changed.wait(lock, [&] { return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures); });
+        d->changed.wait(lock, [&] {
+            return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures) || (d->ending && d->units.empty());
+        });
         if (d->closing) break;
-        Unit unit = std::move(d->units.front());
-        d->units.pop_front();
+        // The sequence's end: what FFmpeg still holds (a picture it keeps to reorder), then "sequence done".
+        const bool draining = d->units.empty();
+        std::optional<Unit> unit;
+        if (!draining) {
+            unit.emplace(std::move(d->units.front()));
+            d->units.pop_front();
+        }
         lock.unlock();
-        packet->data = unit.data(), packet->size = static_cast<int>(unit.size());
-        if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's access unit");
+        if (draining) {
+            if (avcodec_send_packet(d->context, nullptr) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's end");
+        } else {
+            packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
+            if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's access unit");
+        }
         std::vector<Picture> out;
         while (avcodec_receive_frame(d->context, frame) == 0) {
             if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
@@ -608,13 +633,21 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             plane(2, (p.width + 1) / 2, (p.height + 1) / 2, p.v);
             out.push_back(std::move(p));
         }
-        callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (!draining) callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
         for (Picture& p : out) {
             {
                 const std::lock_guard picture_lock(g_mutex);
                 d->pictures.push_back(std::move(p));
             }
             callback(cpu, d->callback, d->handle, 1, 0, d->argument);  // a picture out
+        }
+        if (draining) {
+            avcodec_flush_buffers(d->context);  // (ready for another sequence)
+            {
+                const std::lock_guard end_lock(g_mutex);
+                d->ending = false;
+            }
+            callback(cpu, d->callback, d->handle, 2, 0, d->argument);  // the sequence is done
         }
         lock.lock();
     }
@@ -660,6 +693,15 @@ void cellVdecOpen(Cpu& c) {
 void cellVdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     decoder_of(static_cast<uint32_t>(c.r[3]));
+    c.r[3] = kOk;
+}
+// cellVdecEndSeq(handle): the sequence ends once what was given is decoded; the callback then gets "sequence done" (2).
+// (The European disc's film player calls it; the others close the decoder straight away.)
+void cellVdecEndSeq(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    d->ending = true;
+    d->changed.notify_all();
     c.r[3] = kOk;
 }
 // cellVdecClose(handle)
@@ -808,6 +850,7 @@ struct SoundDecoder {
     std::deque<Unit> units;
     std::deque<Pcm> pcm;
     bool closing = false;
+    bool ending = false;  // cellAdecEndSeq, as the picture decoder's
     std::condition_variable changed;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
@@ -837,8 +880,19 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
     AVFrame* frame = av_frame_alloc();
     std::unique_lock lock(g_mutex);
     for (;;) {
-        d->changed.wait(lock, [&] { return d->closing || !d->units.empty(); });
+        d->changed.wait(lock, [&] { return d->closing || !d->units.empty() || d->ending; });
         if (d->closing) break;
+        if (d->units.empty()) {
+            // The sequence's end (cellAdecEndSeq): ATRAC3plus keeps nothing back, so only "sequence done", which is 3 here
+            // (the sound decoder's messages: unit done 0, PCM out 1, error 2, sequence done 3; the picture decoder's has
+            // sequence done 2 and error 3. Sent as 2, the European disc's film player took it for an error and stopped.)
+            d->ending = false;
+            lock.unlock();
+            if (d->context) avcodec_flush_buffers(d->context);
+            callback(cpu, d->callback, d->handle, 3, 0, d->argument);
+            lock.lock();
+            continue;
+        }
         Unit unit = std::move(d->units.front());
         d->units.pop_front();
         lock.unlock();
@@ -919,6 +973,14 @@ void cellAdecStartSeq(Cpu& c) {
     sound_of(static_cast<uint32_t>(c.r[3]))->channels_out = channels;
     c.r[3] = kOk;
 }
+// cellAdecEndSeq(handle): as cellVdecEndSeq.
+void cellAdecEndSeq(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    d->ending = true;
+    d->changed.notify_all();
+    c.r[3] = kOk;
+}
 // cellAdecClose(handle)
 void cellAdecClose(Cpu& c) {
     std::shared_ptr<SoundDecoder> d;
@@ -983,6 +1045,7 @@ constexpr NativeImport kImports[] = {
     {"cellAdec", "cellAdecOpen", cellAdecOpen},
     {"cellAdec", "cellAdecStartSeq", cellAdecStartSeq},
     {"cellAdec", "cellAdecClose", cellAdecClose},
+    {"cellAdec", "cellAdecEndSeq", cellAdecEndSeq},
     {"cellAdec", "cellAdecDecodeAu", cellAdecDecodeAu},
     {"cellAdec", "cellAdecGetPcmItem", cellAdecGetPcmItem},
     {"cellAdec", "cellAdecGetPcm", cellAdecGetPcm},
@@ -1010,6 +1073,7 @@ constexpr NativeImport kImports[] = {
     {"libvdec", "cellVdecOpen", cellVdecOpen},
     {"libvdec", "cellVdecStartSeq", cellVdecStartSeq},
     {"libvdec", "cellVdecClose", cellVdecClose},
+    {"libvdec", "cellVdecEndSeq", cellVdecEndSeq},
     {"libvdec", "cellVdecDecodeAu", cellVdecDecodeAu},
     {"libvdec", "cellVdecGetPicItem", cellVdecGetPicItem},
     {"libvdec", "cellVdecGetPicture", cellVdecGetPicture},

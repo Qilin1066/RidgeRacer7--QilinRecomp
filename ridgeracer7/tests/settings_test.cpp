@@ -170,7 +170,14 @@ int main() {
         check(std::fabs(across - 0.10f) < 1e-6f && std::fabs(down - 0.25f) < 1e-6f, "custom insets, as fractions");
     }
     check(refused("[display]\ninternal_scale = 2\n", "line 2:"), "an enhancement the renderer can't do yet");
-    check(refused("[console]\nlanguage = french\n", "line 2:"), "a language this disc doesn't have");
+    check(refused("[console]\nlanguage = dutch\n", "line 2:"), "a language no disc has");
+    {
+        Settings french;
+        french.language = "french";
+        check(console_of(french).language == 2, "French, the European disc's: the SDK's 2");
+        french.language = "italian";
+        check(console_of(french).language == 5, "Italian: 5");
+    }
     check(refused("[console]\nenter_button = square\n", "line 2:"), "a confirming button that isn't cross or circle");
     check(refused("[console]\ntime_zone = 900\n", "line 2:"), "a time zone past +14 hours");
     check(refused("[console]\ntime_zone = -12x\n", "line 2:"), "a time zone that isn't a number");

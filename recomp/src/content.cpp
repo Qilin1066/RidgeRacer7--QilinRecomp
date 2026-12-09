@@ -2,6 +2,7 @@
 #include "content.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -17,8 +18,10 @@
 #include <windows.h>
 #endif
 
+#include "elf.hpp"
 #include "media.hpp"
 #include "qilin/path.hpp"
+#include "self.hpp"
 #include "title.hpp"
 
 namespace qilin {
@@ -66,6 +69,18 @@ fs::path find_program(const ContentOptions& o) {
     for (const fs::path& p : {o.rpcs3 / "rpcs3.exe", o.rpcs3 / "rpcs3", o.rpcs3 / "RPCS3.app" / "Contents" / "MacOS" / "rpcs3",
                               fs::path("/Applications/RPCS3.app/Contents/MacOS/rpcs3")})
         if (fs::is_regular_file(p, ec)) return p;
+#if !defined(_WIN32)
+    // Linux: RPCS3 installed by a package (on the PATH), rather than beside its folder of settings, ~/.config/rpcs3.
+    if (const char* path = std::getenv("PATH")) {
+        const std::string_view list = path;
+        for (size_t at = 0; at <= list.size();) {
+            const size_t end = std::min(list.find(':', at), list.size());
+            if (end > at && fs::is_regular_file(fs::path(std::string(list.substr(at, end - at))) / "rpcs3", ec))
+                return fs::path(std::string(list.substr(at, end - at))) / "rpcs3";
+            at = end + 1;
+        }
+    }
+#endif
     fail(std::format("RPCS3's program wasn't found in {}: give it with --rpcs3 <program> (rpcs3.exe on Windows, the AppImage on "
                      "Linux, RPCS3.app/Contents/MacOS/rpcs3 on a Mac).",
                      utf8_path(o.rpcs3)));
@@ -122,7 +137,55 @@ void copy_to(const fs::path& from, const fs::path& to) {
         fail(std::format("{} can't be copied to {}: {}", utf8_path(from), utf8_path(to), ec.message()));
 }
 
+// Whether `elf` is EBOOT.BIN's program: an ELF whose segments are those the SELF's plain headers describe.
+std::string matches(const fs::path& elf, const Self& self) {
+    const auto program = Elf::load(elf);
+    if (!program) return "it isn't a program that can be read (" + program.error() + ")";
+    if (const std::string differs = differs_from(self, program->layout()); !differs.empty()) return "it isn't EBOOT.BIN's program (" + differs + ")";
+    return {};
+}
+
 }  // namespace
+
+std::string decrypt_program(const fs::path& game, const ContentOptions& o) {
+    const auto files = find_game(game);
+    if (!files) fail(files.error());
+    if (files->self.empty() || files->usrdir.empty())
+        fail(std::format("No EBOOT.BIN was found in {}: give the disc's folder, the one holding PS3_GAME.", utf8_path(game)));
+    const auto self = Self::load(files->self);
+    if (!self) fail(std::format("{} can't be read ({}): copy PS3_GAME from your disc again.", utf8_path(files->self), self.error()));
+    const fs::path target = files->usrdir / "EBOOT.elf";
+    std::error_code ec;
+    if (fs::is_regular_file(target, ec) && matches(target, *self).empty())
+        return std::format("{} is already there, and is this disc's program: kept.\n", utf8_path(target));
+
+    const fs::path program = find_program(o);
+    // A folder of its own: RPCS3 writes beside what it decrypts, and nothing of the game's folder is touched until the
+    // result is known good.
+    const fs::path work = fs::temp_directory_path(ec) / std::format("qilin-decrypt-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    if (ec) fail("This system names no folder for temporary files.");
+    struct Cleanup {
+        fs::path folder;
+        ~Cleanup() {
+            std::error_code ignored;
+            fs::remove_all(folder, ignored);
+        }
+    } cleanup{work};
+    copy_to(files->self, work / "EBOOT.BIN");
+    run_decrypt(program, work / "EBOOT.BIN");
+    // (RPCS3 names it EBOOT.elf; any one program it writes there is taken.)
+    fs::path made;
+    for (fs::directory_iterator it(work, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file() && ends_with_nocase(it->path(), ".elf")) made = it->path();
+    if (made.empty())
+        fail(std::format("RPCS3 wrote no decrypted program for {}. Check that {} is RPCS3 and can start, or decrypt it in RPCS3 itself: "
+                         "Utilities > Decrypt PS3 Binaries, then pick EBOOT.BIN in PS3_GAME/USRDIR.",
+                         utf8_path(files->self), utf8_path(program)));
+    if (const std::string wrong = matches(made, *self); !wrong.empty())
+        fail(std::format("RPCS3's decrypted program can't be used: {}. Copy PS3_GAME from your disc again, then try again.", wrong));
+    copy_to(made, target);
+    return std::format("{}: made by RPCS3 from EBOOT.BIN, and checked against it.\n", utf8_path(target));
+}
 
 std::string install_content(const ContentOptions& o) {
     const fs::path source = content_folder(o.rpcs3);

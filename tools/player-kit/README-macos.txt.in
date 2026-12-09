@@ -6,7 +6,8 @@ program translated into C++ and compiled for your Mac, drawn with Vulkan
 (through MoltenVK, which comes with the app). Some drawing is still wrong.
 
 No game data is included, and no PS3 keys. You need your own copy of the
-game: @RELEASE@. Other regions and versions aren't supported.
+game: @RELEASE@. Another version of a disc is taken unchecked: if one
+stops, please report it.
 
 
 Your game folder
@@ -21,6 +22,8 @@ You need three things, all from your own disc and console software:
    PS3 Binaries and pick that EBOOT.BIN. RPCS3 writes EBOOT.elf beside it;
    if it ends up anywhere else, move it into PS3_GAME/USRDIR, beside
    EBOOT.BIN.
+   When the launcher finds RPCS3 where it finds the fonts (3, below),
+   it does this for you as you choose the folder, and checks the result.
 3. The PS3's fonts, from its system software. In RPCS3 choose File >
    Install Firmware and pick the PS3 system software update (PS3UPDAT.PUP,
    from PlayStation's website). RPCS3 keeps it in your home folder's

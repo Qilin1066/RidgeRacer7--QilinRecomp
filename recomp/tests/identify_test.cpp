@@ -60,6 +60,7 @@ void make_game(const fs::path& root, const Bytes& elf, std::string_view title_id
     write(root / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "RIDGE RACER 7"}, {"TITLE_ID", std::string(title_id)}, {"VERSION", std::string(version)}}));
     write(root / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", make_self(elf));
     if (decrypted) write(root / "PS3_GAME" / "USRDIR" / "EBOOT.elf", elf);
+    for (const std::string_view name : kDiscFiles) write(root / "PS3_GAME" / "USRDIR" / std::string(name), Bytes{7});  // (the game's data, in name)
     if (fonts)
         for (const char* name : {"SCE-PS3-NR-R-JPN.TTF", "SCE-PS3-NR-R-EXT.TTF"}) write(root / "dev_flash" / "data" / "font" / name, Bytes{1, 2, 3});
 }
@@ -191,7 +192,7 @@ int main(int argc, char** argv) {
     if (!program) return 1;
     const std::string self_hash = sha256_hex(make_self(elf)), program_hash = program_sha256(*program);
     const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash, "Ridge Racer 7"}};
-    const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game};
+    const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game, .make_program = nullptr};
 
     // The supported build, from the disc's folder, PS3_GAME or USRDIR.
     make_game(game, elf, "BLUS30001", "01.02", true, true);
@@ -265,7 +266,7 @@ int main(int argc, char** argv) {
     // The downloads' name takes every build under it: the USA disc pinned, the Japanese one (not yet seen) on its title id.
     {
         const SupportedBuild both[] = {builds[0], {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"}};
-        const IdentifyOptions any{.want = "Ridge Racer 7", .builds = both, .flash = flash_in_game};
+        const IdentifyOptions any{.want = "Ridge Racer 7", .builds = both, .flash = flash_in_game, .make_program = nullptr};
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         CHECK(identify(game, any).code == 0 && identify(game, any).title == "Ridge Racer 7 (USA)");
         make_game(game, elf, "BLJS10001", "01.00", true, true);
@@ -273,13 +274,80 @@ int main(int argc, char** argv) {
         CHECK(j.code == 0 && j.ok && j.title == "Ridge Racer 7 (Japan)" && j.id == "BLJS10001" && j.version == "01.00");
         CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "hasn't been checked"));
         // The downloads' older name is still the USA disc alone.
-        CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game}).code == 3);
+        CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game, .make_program = nullptr}).code == 3);
         // Still checked: the decrypted program is there, and is EBOOT.BIN's.
         make_game(game, elf, "BLJS10001", "01.00", false, true);
         CHECK(identify(game, any).code == 3);
         make_game(game, elf, "BLES00001", "01.00", true, true);
         const Identity k = identify(game, any);
         CHECK(k.code == 3 && has(k.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or Ridge Racer 7 (Japan), BLJS10001."));
+    }
+    // A missing EBOOT.elf is made with the RPCS3 found beside the fonts, and checked as one put there by hand.
+    {
+        int asked = 0;
+        const auto maker = [&](const Bytes& program, std::string failure) {
+            return [&asked, &game, program, failure](const fs::path& at, const fs::path& flash) {
+                ++asked;
+                CHECK(at == game && flash == game / "dev_flash");
+                if (failure.empty()) write(at / "PS3_GAME" / "USRDIR" / "EBOOT.elf", program);
+                return failure;
+            };
+        };
+        make_game(game, elf, "BLUS30001", "01.02", false, true);
+        IdentifyOptions with_rpcs3 = options;
+        with_rpcs3.make_program = maker(elf, "");
+        const Identity made = identify(game, with_rpcs3);
+        CHECK(asked == 1 && made.code == 0 && has(made.message, "EBOOT.elf was made from its EBOOT.BIN with RPCS3"));
+        CHECK(identify(game, with_rpcs3).code == 0 && asked == 1);  // (there now: not made again)
+        make_game(game, elf, "BLUS30001", "01.02", false, true);
+        with_rpcs3.make_program = maker(elf, "RPCS3's program wasn't found");
+        const Identity failed = identify(game, with_rpcs3);
+        CHECK(asked == 2 && failed.code == 3 && has(failed.message, "Decrypt PS3 Binaries"));
+        // No fonts found: no RPCS3 either, so it isn't asked.
+        make_game(game, elf, "BLUS30001", "01.02", false, false);
+        with_rpcs3.make_program = maker(elf, "");
+        CHECK(identify(game, with_rpcs3).code == 3 && asked == 2);
+    }
+    // Every release: the pinned ones, another version of each, and any other release whose PARAM.SFO names the game.
+    {
+        const SupportedBuild all[] = {{"Ridge Racer 7", "", "", "", "", "Ridge Racer 7"},
+                                      {"Ridge Racer 7 (USA)", "BLUS30001", "", "", "", "Ridge Racer 7"},
+                                      builds[0]};
+        const IdentifyOptions any{.want = "Ridge Racer 7", .builds = all, .flash = flash_in_game, .make_program = nullptr};
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        const Identity pinned = identify(game, any);
+        CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "hasn't been checked"));
+        make_game(game, elf, "BLUS30001", "01.00", true, true);
+        const Identity older = identify(game, any);
+        CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "hasn't been checked"));
+        make_game(game, elf, "BCES00009", "01.00", true, true);
+        const Identity europe = identify(game, any);
+        CHECK(europe.code == 0 && europe.title == "Ridge Racer 7" && has(europe.message, "Ridge Racer 7, BCES00009 version 01.00"));
+        // Another game isn't taken for it.
+        write(game / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "RIDGE RACER 6"}, {"TITLE_ID", "BLES00001"}, {"VERSION", "01.00"}}));
+        const Identity other = identify(game, any);
+        CHECK(other.code == 3 && has(other.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or another release of Ridge Racer 7."));
+    }
+    // The disc's data files: one missing, one split in parts as on a FAT32 drive, one empty (GitHub issue 2).
+    {
+        const fs::path usrdir = game / "PS3_GAME" / "USRDIR";
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        fs::remove(usrdir / "intro.pam");
+        const Identity i = identify(game, options);
+        CHECK(i.code == 3 && has(i.message, "Missing from") && has(i.message, ": intro.pam."));
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        fs::remove(usrdir / "RR7.DAT");
+        write(usrdir / "RR7.DAT.66600", Bytes{1});
+        write(usrdir / "RR7.DAT.66601", Bytes{2});
+        const Identity j = identify(game, options);
+        CHECK(j.code == 3 && has(j.message, "split in 2 parts") && has(j.message, "copy /b RR7.DAT.66600 + RR7.DAT.66601 RR7.DAT"));
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        write(usrdir / "BGM.nub", Bytes{});
+        CHECK(identify(game, options).code == 3);
+        // Shorter than the program's directory says: only with a directory to go by (the test's program has none).
+        make_game(game, elf, "BLUS30001", "01.02", true, true);
+        CHECK(check_disc_files(usrdir).empty() && check_disc_files(usrdir, 1).empty());
+        CHECK(has(check_disc_files(usrdir, 2), "the copy is incomplete"));
     }
     // The fonts are found beside the game by title.hpp's own search too.
     make_game(game, elf, "BLUS30001", "01.02", true, true);

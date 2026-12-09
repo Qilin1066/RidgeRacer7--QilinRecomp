@@ -26,4 +26,11 @@ struct ContentOptions {
 // player when something is missing or RPCS3 can't decrypt a file.
 std::string install_content(const ContentOptions& options);
 
+// `qilin decrypt`: the game's program, EBOOT.elf, made by RPCS3 from the disc's EBOOT.BIN (what Utilities > Decrypt PS3
+// Binaries does, from RPCS3's command line: `rpcs3 --decrypt`). RPCS3 decrypts a copy in a folder of its own, and the
+// result is kept only if it is a program whose segments are the ones EBOOT.BIN's plain headers describe; it is then put
+// beside EBOOT.BIN in USRDIR. An EBOOT.elf already there that matches is kept. `options.rpcs3` is RPCS3's folder (for
+// its program; `options.hdd` isn't used). Returns what was done; throws std::runtime_error as install_content does.
+std::string decrypt_program(const std::filesystem::path& game, const ContentOptions& options);
+
 }  // namespace qilin

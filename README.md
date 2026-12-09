@@ -4,7 +4,7 @@
 
 A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 2006) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
-> **No game data is included, and none ever will be; nor is any PS3 key.** You need your own copy of the game: the USA disc, `BLUS30001`, version 01.02, or the Japanese disc, `BLJS10001` (not yet checked by the project: see below). The tools read it from a path you give them.
+> **No game data is included, and none ever will be; nor is any PS3 key.** You need your own copy of the game: any of the four discs: the USA's (`BLUS30001` 01.02), Japan's (`BLJS10001` 01.02), Asia's (`BCAS20001` 01.00) or Europe's (`BCES00009` 01.01) (see below). The tools read it from a path you give them.
 >
 > This is an independent project, not affiliated with or endorsed by Bandai Namco or Sony. *Ridge Racer* is Bandai Namco's trademark and *PlayStation* is Sony's.
 
@@ -61,13 +61,24 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 
 You need three things, all from your own disc and console software; the project ships none of them, and no PS3 keys:
 
-1. **The disc's folder**, the one holding `PS3_GAME`, copied as it is (keep it outside this repository).
-2. **The decrypted program.** `EBOOT.BIN` is encrypted, so decrypt it yourself, once: in [RPCS3](https://rpcs3.net), **Utilities > Decrypt PS3 Binaries**, and choose your `PS3_GAME/USRDIR/EBOOT.BIN`. It writes `EBOOT.elf` beside it; keep it there, in `USRDIR`. `qilin` refuses an ELF that isn't that `EBOOT.BIN`'s program.
+1. **The disc's folder**, the one holding `PS3_GAME`, copied as it is (keep it outside this repository). `RR7.DAT` is 5.2 GB: keep the copy on an NTFS, exFAT or other drive that holds files over 4 GB, not FAT32. A copy split in parts there (`RR7.DAT.66600`, `.66601`, ...) is reported with the command that joins them.
+2. **The decrypted program.** `EBOOT.BIN` is encrypted, so decrypt it yourself, once: in [RPCS3](https://rpcs3.net), **Utilities > Decrypt PS3 Binaries**, and choose your `PS3_GAME/USRDIR/EBOOT.BIN`. It writes `EBOOT.elf` beside it; keep it there, in `USRDIR`. `qilin` refuses an ELF that isn't that `EBOOT.BIN`'s program. `qilin identify` (the players' launcher's check) does it for you when it finds RPCS3 where it finds the PS3's fonts (below): a folder holding `rpcs3.exe` and its `dev_flash`, or `RPCS3.app` in Applications on a Mac. Or, once `qilin` is built, `qilin decrypt <game folder> <RPCS3 folder>` does it all: RPCS3 (from its command line, `--decrypt`) decrypts a copy of `EBOOT.BIN` elsewhere, and the result is put in `USRDIR` only once it is checked against `EBOOT.BIN`'s plain headers (`--rpcs3 <program>` names RPCS3's program when it isn't in that folder).
 3. **The console's fonts**, from a PS3's system software: in RPCS3, **File > Install Firmware** with Sony's `PS3UPDAT.PUP` (or `rpcs3 --installfw PS3UPDAT.PUP`) makes its `dev_flash` folder. The game finds it by itself in the disc's folder (`dev_flash` beside `PS3_GAME`), in an `RPCS3` folder beside the disc's folder or a `dev_flash` there, in RPCS3's own folder where the system has a standard one (`RPCS3_CONFIG_DIR`; Linux `~/.config/rpcs3` or the Flatpak's; macOS `~/Library/Application Support/rpcs3`), and in the data folder (`qilin/ridgeracer7`). On Windows RPCS3 keeps `dev_flash` beside `rpcs3.exe`: copy it into the disc's folder. `--flash <dev_flash>` names one by hand.
 
 `qilin identify <disc folder>` checks all three and says what is missing.
 
-**The Japanese release (`BLJS10001`)** is taken too, on its title id, with its `EBOOT.elf` checked against its `EBOOT.BIN` as the USA disc's is. Nothing in the tools or the runtime is tied to the USA program's addresses: the code, the archive's directory, the shaders and the SPU programs are all found by their shape, and every step stops with a clear message on anything it doesn't know. But no copy of it has been through them yet, so its hashes aren't pinned: `qilin identify` prints them. If building or playing it stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned as the USA disc's is.
+**Every region's disc** is supported and pinned, each one read, lifted whole and played from start-up to a race here (December 2026):
+
+| Disc | Title id, version | Its program |
+|---|---|---|
+| USA | `BLUS30001` 01.02 | the first one supported |
+| Japan | `BLJS10001` 01.02 | its own build: 1,136 bytes more code, every function moved |
+| Asia | `BCAS20001` 01.00 | Japan's code, byte for byte, with data of its own (its `RR7.DAT` differs) |
+| Europe | `BCES00009` 01.01 | its own build, on a newer SDK: 35 functions more, the decoders' end of sequence (`cellVdecEndSeq`, `cellAdecEndSeq`) and the resolution converter (`cellResc`, for a PAL television: not reached on the port's high-definition picture); French, German, Italian and Spanish too, with their own DJ voices |
+
+Each disc's program is its own, so a game built from one plays only that one (it says so, naming both). Nothing in the tools or the runtime is tied to either program's addresses: the code, the archive's directory, the shaders and the SPU programs are all found by their shape. The language is the console's, `language` in the settings file's `[console]` (or the settings menu): `english` and `japanese` on every disc; `french`, `german`, `spanish` and `italian` on Europe's (another disc shows its English). In Japanese, the Japanese and Asian discs confirm with Circle whatever the console says, as on a Japanese console; Europe's follows the console's `enter_button` (Cross unless set to `circle`). Both programs keep their play data under one name, `BLJS10001GAME`, in the port's one data folder, so a save carries over from one release to the other (tried: the USA disc's save, read by the Japanese disc, its distance driven and its profile kept).
+
+**Other releases** are taken unchecked: another version of any disc, and any other release whose `PARAM.SFO` names the game (Europe's, Asia's, a reprint's), with its `EBOOT.elf` checked against its `EBOOT.BIN` and every step stopping with a clear message on anything it doesn't know. `qilin identify` prints their hashes. If building or playing one stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned too.
 
 ### Downloadable content (the music packs, stickers and events)
 

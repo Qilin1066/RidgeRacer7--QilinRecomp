@@ -35,14 +35,25 @@ fs::path folder_in(const fs::path& folder, std::string_view name) {
     return {};
 }
 
-// The one build so far: the owner's disc, as it is (docs/elf-analysis.md).
-// The decrypted program's hash joins it when the first analysis records it.
+// The owner's discs, as they are (docs/elf-analysis.md), and their programs as RPCS3 decrypts them.
 constexpr KnownBuild kBuilds[] = {
     {"095ed6cb8e90538309b57662fb19da1ba2c4bdbac5fd40dc0be6122e76d4c0db",
      "Ridge Racer 7 (USA), BLUS30001, version 01.02: EBOOT.BIN as on the disc", true},
     // As RPCS3 0.0.43 writes it: the sections outside every segment (the names, .comment) are zero-filled.
     {"689f9704ee9dbd982c48de646f07d69c193a46513d75b6f95f20a206c7754831",
      "Ridge Racer 7 (USA), BLUS30001, version 01.02: the program decrypted by RPCS3", false},
+    {"8aaf2a0ff5f42a68c17270726a9d4f3cf497c09c590e1e2833f3a2e7887bf3e6",
+     "Ridge Racer 7 (Japan), BLJS10001, version 01.02: EBOOT.BIN as on the disc", true},
+    {"18b39bb570d95373856cc29837ed3269ab3cf7b30916e6457e148694de522603",
+     "Ridge Racer 7 (Japan), BLJS10001, version 01.02: the program decrypted by RPCS3", false},
+    {"82ba7683c967e6be429f28383bcee86125450e35aa5b41668caeecafad3d6552",
+     "Ridge Racer 7 (Asia), BCAS20001, version 01.00: EBOOT.BIN as on the disc", true},
+    {"aa38a04a9e7de99b6919874c0307275fa619d8de86e035c755dc8965ac3156de",
+     "Ridge Racer 7 (Asia), BCAS20001, version 01.00: the program decrypted by RPCS3", false},
+    {"a92d3d1fbafad95cf29bf9d4bc7edb7ae42bbb7d81c53ec1a7247b0fa675846b",
+     "Ridge Racer 7 (Europe), BCES00009, version 01.01: EBOOT.BIN as on the disc", true},
+    {"5faa5af92202c4054fd095029a0a06b15fb303e53dd8e2e11288fb726a4b03d5",
+     "Ridge Racer 7 (Europe), BCES00009, version 01.01: the program decrypted by RPCS3", false},
 };
 
 }  // namespace
@@ -60,6 +71,13 @@ std::string how_to_decrypt(const fs::path& self) {
            "EBOOT.BIN, and it writes EBOOT.elf. Put EBOOT.elf beside EBOOT.BIN (in USRDIR) and run this again.";
 }
 
+// The decrypted program beside EBOOT.BIN: EBOOT.elf as RPCS3 names it (any case), else EBOOT.BIN.elf, as other
+// decrypting tools name theirs.
+static fs::path program_in(const fs::path& folder) {
+    if (fs::path elf = file_in(folder, "EBOOT.elf"); !elf.empty()) return elf;
+    return file_in(folder, "EBOOT.BIN.elf");
+}
+
 std::expected<GameFiles, std::string> find_game(const fs::path& game) {
     std::error_code ec;
     GameFiles files;
@@ -74,7 +92,7 @@ std::expected<GameFiles, std::string> find_game(const fs::path& game) {
         }
         files.usrdir = usrdir;
         files.self = file_in(usrdir, "EBOOT.BIN");
-        files.elf = file_in(usrdir, "EBOOT.elf");
+        files.elf = program_in(usrdir);
         files.sfo = file_in(ps3_game, "PARAM.SFO");
         if (files.self.empty() && files.elf.empty())
             return std::unexpected("no EBOOT.BIN or EBOOT.elf in " + utf8_path(usrdir) +
@@ -91,7 +109,7 @@ std::expected<GameFiles, std::string> find_game(const fs::path& game) {
     if (!head) return std::unexpected(head.error());
     if (Self::is_self(*head)) {
         files.self = game;
-        files.elf = file_in(folder, "EBOOT.elf");
+        files.elf = program_in(folder);
     } else {
         files.elf = game;
         files.self = file_in(folder, "EBOOT.BIN");
@@ -139,6 +157,9 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
         out.push_back(beside / "RPCS3" / "dev_flash");
         out.push_back(beside / "rpcs3" / "dev_flash");  // (the same folder where names ignore case)
         out.push_back(beside / "dev_flash");  // (iPadOS: Documents/dev_flash, beside the game's folder there)
+        // The disc's folder in a folder of games (ROM, Games: ...), with RPCS3 beside that.
+        out.push_back(beside.parent_path() / "RPCS3" / "dev_flash");
+        out.push_back(beside.parent_path() / "rpcs3" / "dev_flash");
     }
     if (const fs::path config = env_path("RPCS3_CONFIG_DIR"); !config.empty()) out.push_back(config / "dev_flash");
 #if defined(__APPLE__)
@@ -195,6 +216,47 @@ std::string how_to_get_fonts() {
 #endif
     return text;
 #endif
+}
+
+std::string check_disc_files(const fs::path& usrdir, uint64_t archive_size) {
+    std::string problems, missing;
+    const auto add = [&](const std::string& text) { problems += (problems.empty() ? "" : "\n") + text; };
+    std::error_code ec;
+    for (const std::string_view name : kDiscFiles) {
+        const fs::path file = file_in(usrdir, name);
+        if (file.empty()) {
+            // Parts of a split file: <name>.66600, .66601, ... in order.
+            std::vector<std::string> parts;
+            for (int n = 66600; n < 66700; ++n) {
+                const fs::path part = file_in(usrdir, std::string(name) + "." + std::to_string(n));
+                if (part.empty()) break;
+                parts.push_back(utf8_path(part.filename()));
+            }
+            if (!parts.empty()) {
+                std::string join;
+                for (size_t i = 0; i < parts.size(); ++i) join += (i ? " + " : "") + parts[i];
+                add(std::string(name) + " is split in " + std::to_string(parts.size()) +
+                    " parts (" + parts.front() + " on), as a file over 4 GB is on a FAT32 drive. Join them into one file, on a drive that "
+                    "isn't FAT32 (NTFS or exFAT), in " + utf8_path(usrdir) + ":\n  Windows:  copy /b " + join + " " + std::string(name) +
+                    "\n  Linux or macOS:  cat " + std::string(name) + ".666?? > " + std::string(name) + "\nthen delete the parts.");
+            } else {
+                missing += (missing.empty() ? "" : ", ") + std::string(name);
+            }
+            continue;
+        }
+        const uint64_t size = fs::file_size(file, ec);
+        if (ec || size == 0) {
+            add(std::string(name) + " is empty: the copy is incomplete. Copy PS3_GAME from your disc again, whole.");
+            continue;
+        }
+        if (archive_size && same_nocase(name, "RR7.DAT") && size < archive_size)
+            add("RR7.DAT is " + std::to_string(size) + " bytes, and the game's own directory of it says " + std::to_string(archive_size) +
+                ": the copy is incomplete (a copy to a FAT32 drive stops at 4 GB). Copy PS3_GAME from your disc again, whole, to an NTFS or "
+                "exFAT drive.");
+    }
+    if (!missing.empty())
+        add("Missing from " + utf8_path(usrdir) + ": " + missing + ". Copy PS3_GAME from your disc again, whole.");
+    return problems;
 }
 
 bool is_edat_name(std::string_view name) { return name.size() > 5 && same_nocase(name.substr(name.size() - 5), ".edat"); }

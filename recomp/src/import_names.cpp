@@ -262,9 +262,23 @@ constexpr ImportName kNames[] = {
     {"libvdec", 0x17c702b9, "cellVdecGetPicItem"},
     {"libvdec", 0x2bf4ddd2, "cellVdecDecodeAu"},
     {"libvdec", 0x807c861a, "cellVdecGetPicture"},
+    {"libvdec", 0x824433f0, "cellVdecEndSeq"},  // (the European disc's)
     {"libvdec", 0xb6bbcd5d, "cellVdecOpen"},
     {"libvdec", 0xc757c2aa, "cellVdecStartSeq"},
     {"libvdec", 0xff6f6ebe, "cellVdecQueryAttr"},
+    // cellResc: the resolution converter, the European disc's (BCES00009), for its PAL picture
+    {"cellResc", 0x01220224, "cellRescGcmSurface2RescSrc"},
+    {"cellResc", 0x0d3c22ce, "cellRescSetWaitFlip"},
+    {"cellResc", 0x10db5b1a, "cellRescSetDsts"},
+    {"cellResc", 0x19a2a967, "cellRescSetPalInterpolateDropFlexRatio"},
+    {"cellResc", 0x23134710, "cellRescSetDisplayMode"},
+    {"cellResc", 0x25c107e6, "cellRescSetConvertAndFlip"},
+    {"cellResc", 0x2ea3061e, "cellRescExit"},
+    {"cellResc", 0x516ee89e, "cellRescInit"},
+    {"cellResc", 0x5a338cdb, "cellRescGetBufferSize"},
+    {"cellResc", 0x6cd0f95f, "cellRescSetSrc"},
+    {"cellResc", 0x8107277c, "cellRescSetBufferAddress"},
+    {"cellResc", 0xd3758645, "cellRescSetVBlankHandler"},
     // cellAdec
     {"cellAdec", 0x1529e506, "cellAdecDecodeAu"},
     {"cellAdec", 0x487b613e, "cellAdecStartSeq"},
@@ -273,6 +287,7 @@ constexpr ImportName kNames[] = {
     {"cellAdec", 0x97ff2af1, "cellAdecGetPcm"},
     {"cellAdec", 0xbd75f78b, "cellAdecGetPcmItem"},
     {"cellAdec", 0xd00a6988, "cellAdecOpen"},
+    {"cellAdec", 0xe2ea549b, "cellAdecEndSeq"},  // (the European disc's)
     // cellPamf
     {"cellPamf", 0x01067e22, "cellPamfStreamTypeToEsFilterId"},
     {"cellPamf", 0x28b4e2c1, "cellPamfReaderSetStreamWithTypeAndIndex"},

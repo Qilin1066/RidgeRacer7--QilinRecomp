@@ -193,6 +193,10 @@ Invoke-Step "Building the qilin tool" "cmake" @("--build", $build, "--config", "
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 
+# Your copy, checked as the players' launcher checks it: the release, EBOOT.elf (made with RPCS3 when RPCS3 is found
+# with the PS3's fonts), the disc's data files whole, and the fonts. What is wrong is said on the line above.
+Invoke-Step "Checking your copy" $qilin @("identify", $Game)
+
 # Your copy's program, to C++.
 Invoke-Step "Lifting your copy's program" $qilin @("lift", $Game, "--out", $gen)
 Invoke-Step "Translating your copy's shaders" $qilin @("shaders", $Game, "--out", $gen)

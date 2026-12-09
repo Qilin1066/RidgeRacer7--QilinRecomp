@@ -21,7 +21,7 @@ env:
   LLVM_MINGW_WINDOWS_SHA256: 552191b5754c49a5a20723276a6fc56541ea1922c4c50b7b669022333fc1b40f
   PACKAGE: RidgeRacer7--QilinRecomp
   TITLE: Ridge Racer 7
-  DISC: "Ridge Racer 7, the USA disc (BLUS30001, version 01.02) or the Japanese disc (BLJS10001): its folder holding PS3_GAME, with the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN (Utilities, Decrypt PS3 Binaries) and the PS3's system software installed in RPCS3 for its fonts"
+  DISC: "Ridge Racer 7, any region's disc (BLUS30001, BLJS10001, BCAS20001 or BCES00009), or another release unchecked: its folder holding PS3_GAME, with the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN (Utilities, Decrypt PS3 Binaries) and the PS3's system software installed in RPCS3 for its fonts"
 
 # A newer push to the same branch takes the place of the run before it; a tag's run (a release) always finishes.
 concurrency:

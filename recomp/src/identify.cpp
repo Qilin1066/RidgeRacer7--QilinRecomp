@@ -1,12 +1,15 @@
 // `qilin identify` (identify.hpp). Developer tool code: std::format is fine here.
 #include "identify.hpp"
 
+#include <algorithm>
 #include <format>
 #include <optional>
 #include <print>
 #include <system_error>
 #include <vector>
 
+#include "archive.hpp"
+#include "content.hpp"
 #include "self.hpp"
 #include "sfo.hpp"
 #include "sha256.hpp"
@@ -17,18 +20,46 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// The owner's disc (docs/elf-analysis.md). The program's hash is of its loaded segments in the EBOOT.elf RPCS3 0.0.43
-// wrote (whose whole file's SHA-256 is title.cpp's 689f9704...). The Japanese release isn't pinned: no copy of it has
-// been read here (GitHub issue 10); its hashes join it when a player reports them (`qilin identify` prints them).
+// The owner's discs, one of each region's (docs/elf-analysis.md). The program's hash is of its loaded segments in the EBOOT.elf RPCS3 wrote
+// (for the American disc, RPCS3 0.0.43's, whose whole file's SHA-256 is title.cpp's 689f9704...). The Japanese disc
+// (GitHub issue 10) is a program of its own, built apart (its code 1,136 bytes longer, every function moved): lifted
+// whole and played from start-up to a race, in English and in Japanese, December 2026.
+//
+// Then, taken unchecked (a release not pinned, left to the recompiler's own checks): another version of either, and any
+// other release whose PARAM.SFO names the game (an empty title id: Europe's, Asia's, a reprint's). A pinned build
+// comes after these, as the last build that fits is the one taken.
 constexpr SupportedBuild kBuilds[] = {
+    {"Ridge Racer 7", "", "", "", "", "Ridge Racer 7"},
+    {"Ridge Racer 7 (USA)", "BLUS30001", "", "", "", "Ridge Racer 7"},
+    {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"},
     {"Ridge Racer 7 (USA)", "BLUS30001", "01.02", "095ed6cb8e90538309b57662fb19da1ba2c4bdbac5fd40dc0be6122e76d4c0db",
      "1e074ef0fcd7282bf6662e37feb799c766b62fd9f67cd7491c3ecd566874fdfc", "Ridge Racer 7"},
-    {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"},
+    {"Ridge Racer 7 (Japan)", "BLJS10001", "01.02", "8aaf2a0ff5f42a68c17270726a9d4f3cf497c09c590e1e2833f3a2e7887bf3e6",
+     "a5cde1f25005a534265f43c4bdf2316a80fda013eb055eb55b68b27b775ed26b", "Ridge Racer 7"},
+    // Asia's: the Japanese program's code, byte for byte, with data of its own (its RR7.DAT's directory among it).
+    {"Ridge Racer 7 (Asia)", "BCAS20001", "01.00", "82ba7683c967e6be429f28383bcee86125450e35aa5b41668caeecafad3d6552",
+     "447b475afb98c72562df2ca2013b74991c51ea1efc102fed1040c7db34e5ce2f", "Ridge Racer 7"},
+    // Europe's: a program of its own (35 functions more, a newer SDK's libraries: the resolution converter, cellResc,
+    // for a PAL television, and the decoders' end of sequence), in English, Japanese, French, Spanish, German and Italian.
+    {"Ridge Racer 7 (Europe)", "BCES00009", "01.01", "a92d3d1fbafad95cf29bf9d4bc7edb7ae42bbb7d81c53ec1a7247b0fa675846b",
+     "fb3e92bd88d4d8167bfa5c87b2b22a8caf20edf8e14cb16b201ac045afa75ecf", "Ridge Racer 7"},
 };
 
-// "Ridge Racer 7 (USA), BLUS30001 version 01.02"; "Ridge Racer 7 (Japan), BLJS10001"
+// "Ridge Racer 7 (USA), BLUS30001 version 01.02"; "Ridge Racer 7 (Japan), BLJS10001"; "another release of Ridge Racer 7"
 std::string describe(const SupportedBuild& b) {
+    if (b.title_id.empty()) return std::format("another release of {}", b.name);
     return b.version.empty() ? std::format("{}, {}", b.name, b.title_id) : std::format("{}, {} version {}", b.name, b.title_id, b.version);
+}
+
+// The game's own name in PARAM.SFO, as every release has it so far ("RIDGE RACER 7"; spaces and case aside).
+bool names_the_game(std::string_view title, std::string_view name) {
+    const auto squeeze = [](std::string_view s) {
+        std::string out;
+        for (const char c : s)
+            if (c != ' ') out += c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        return out;
+    };
+    return !title.empty() && squeeze(title) == squeeze(name);
 }
 
 Identity answer(int code, std::string message) {
@@ -65,6 +96,16 @@ std::string json_string(std::string_view s) {
 
 std::span<const SupportedBuild> supported_builds() { return kBuilds; }
 
+std::string make_program_with_rpcs3(const fs::path& game, const fs::path& flash) {
+    if (flash.empty()) return "RPCS3 wasn't found";
+    try {
+        (void)decrypt_program(game, ContentOptions{flash.parent_path(), {}, {}});
+        return {};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+}
+
 std::string program_sha256(const Elf& elf) {
     std::vector<uint8_t> bytes;
     for (const ElfSegment& s : elf.segments()) {
@@ -81,8 +122,16 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     for (const SupportedBuild& b : options.builds)
         if (options.want.empty() || b.name == options.want || (!b.download.empty() && b.download == options.want)) wanted.push_back(&b);
     if (wanted.empty()) return answer(2, std::format("This recompiler doesn't support the build \"{}\": the download is damaged. Unpack it again.", options.want));
+    // (Named once each: a release not pinned is left out of the list where its pinned version is in it.)
+    std::vector<std::string> named;
+    for (const SupportedBuild* b : wanted) {
+        const bool pinned_too = !b->pinned() && !b->title_id.empty() &&
+                                std::ranges::any_of(wanted, [&](const SupportedBuild* p) { return p->pinned() && p->title_id == b->title_id; });
+        if (!pinned_too) named.push_back(describe(*b));
+    }
+    std::ranges::sort(named, [](const std::string& a, const std::string& b) { return a.starts_with("another") < b.starts_with("another"); });
     std::string needed = "This download is for ";
-    for (size_t n = 0; n < wanted.size(); ++n) needed += (n == 0 ? "" : n + 1 == wanted.size() ? " or " : ", ") + describe(*wanted[n]);
+    for (size_t n = 0; n < named.size(); ++n) needed += (n == 0 ? "" : n + 1 == named.size() ? " or " : ", ") + named[n];
     needed += ".";
 
     std::error_code ec;
@@ -112,7 +161,8 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     // The game and its version, from PARAM.SFO.
     const SupportedBuild* build = nullptr;
     for (const SupportedBuild* b : wanted)
-        if (b->title_id == id.id && (b->version.empty() || b->version == id.version)) build = b;
+        if ((b->title_id.empty() ? names_the_game(id.title, b->name) : b->title_id == id.id) && (b->version.empty() || b->version == id.version))
+            build = b;
     if (!build) {
         const std::string what = std::format("{} ({}{})", id.title.empty() ? std::string("a PS3 game") : id.title, id.id.empty() ? "no title id" : id.id,
                                              id.version.empty() ? "" : ", version " + id.version);
@@ -120,7 +170,8 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     }
     id.title = std::string(build->name);
     // (A build not pinned is named with the version its PARAM.SFO gives.)
-    const std::string what = build->version.empty() ? std::format("{}, {}{}", build->name, build->title_id, id.version.empty() ? "" : " version " + id.version)
+    const std::string what = build->version.empty() ? std::format("{}, {}{}", build->name, build->title_id.empty() ? id.id : build->title_id,
+                                                                  id.version.empty() ? "" : " version " + id.version)
                                                     : describe(*build);
     // EBOOT.BIN as the disc holds it (an update's, or another copy's, is a different program).
     std::optional<Self> self;
@@ -132,13 +183,28 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
             return with(3, "This is " + std::string(build->name) + ", but its EBOOT.BIN isn't the one on the disc (it may be from a game update, or "
                            "changed). Copy PS3_GAME from your disc again. " + needed);
     }
-    // The decrypted program, which the player makes with RPCS3.
-    if (files->elf.empty())
+    // The decrypted program, which the player makes with RPCS3: done here when the RPCS3 holding the PS3's fonts is found
+    // and can (its command line's --decrypt), else the player is told how.
+    fs::path elf_path = files->elf;
+    std::string made;
+    if (elf_path.empty() && self && options.make_program && options.flash) {
+        if (const fs::path flash = options.flash(*files); !flash.empty()) {
+            if (const std::string failed = options.make_program(input, flash); failed.empty()) {
+                if (const auto again_found = find_game(input); again_found && !again_found->elf.empty()) {
+                    elf_path = again_found->elf;
+                    made = " EBOOT.elf was made from its EBOOT.BIN with RPCS3, found beside the PS3's fonts.";
+                }
+            } else {
+                std::println(stderr, "qilin identify: RPCS3 couldn't make EBOOT.elf: {}", failed);
+            }
+        }
+    }
+    if (elf_path.empty())
         return with(3, "This is " + what + ", the right game, but the decrypted program, EBOOT.elf, isn't in the folder yet. This project has "
                        "no PS3 keys and can't decrypt the game, so make EBOOT.elf once with RPCS3: in RPCS3 choose Utilities > Decrypt PS3 Binaries "
                        "and pick EBOOT.BIN in your game folder's PS3_GAME/USRDIR. RPCS3 writes EBOOT.elf beside it (if it ends up anywhere else, "
                        "move it into PS3_GAME/USRDIR, beside EBOOT.BIN). Then choose the game folder again.");
-    const auto elf = Elf::load(files->elf);
+    const auto elf = Elf::load(elf_path);
     const std::string again = " Make it again with RPCS3 (Utilities > Decrypt PS3 Binaries, then pick EBOOT.BIN in PS3_GAME/USRDIR), then choose the "
                               "game folder again.";
     if (!elf) return with(3, "This is " + what + ", but its EBOOT.elf isn't a program that can be read: it may be damaged." + again);
@@ -150,6 +216,12 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         if (!differs_from(*self, elf->layout()).empty())
             return with(3, "This is " + what + ", but its EBOOT.elf doesn't match its EBOOT.BIN." + again);
     }
+    // The disc's data files, whole: RR7.DAT as long as the program's own directory of it says (archive.hpp).
+    {
+        const auto archive = find_archive(*elf);
+        if (const std::string problems = check_disc_files(files->usrdir, archive ? archive->size() : 0); !problems.empty())
+            return with(3, "This is " + what + ", but its game files aren't all there. " + problems);
+    }
     // The console's fonts.
     if (!options.flash || options.flash(*files).empty())
         return with(3, "This is " + what + ", the right game, with its EBOOT.elf. " + how_to_get_fonts());
@@ -158,9 +230,9 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         std::println(stderr, "qilin identify: {} is a release the project hasn't checked yet: EBOOT.BIN {}, program {}", what,
                      self ? self->sha256 : std::string("(not there)"), program_hash);
         return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts. This release hasn't been "
-                       "checked by the project yet: if building or playing it stops, please report it, with the hashes this check printed.");
+                       "checked by the project yet: if building or playing it stops, please report it, with the hashes this check printed." + made);
     }
-    return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts.");
+    return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts." + made);
 }
 
 std::string to_json(const Identity& i) {

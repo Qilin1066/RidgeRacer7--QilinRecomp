@@ -13,6 +13,7 @@
 #include "rsx_program.hpp"
 #include "rsx_spirv.hpp"
 #include "cfg.hpp"
+#include "content.hpp"
 #include "elf.hpp"
 #include "elf_builder.hpp"
 #include "import_names.hpp"
@@ -669,6 +670,7 @@ void test_import_names() {
     CHECK(import_name("cellGcmSys", 0x15bae46b) == "_cellGcmInitBody");
     CHECK(import_name("sysPrxForUser", 0x1573dc3f) == "sys_lwmutex_lock");
     CHECK(import_name("sys_fs", 0x15bae46b).empty());  // an id belongs to its library
+    CHECK(import_name("cellResc", 0x25c107e6) == "cellRescSetConvertAndFlip" && import_name("libvdec", 0x824433f0) == "cellVdecEndSeq");
     CHECK(import_name("cellNoSuch", 0x718bf5f8).empty());
     // The method, on ids known from elsewhere (PSL1GHT lists both).
     CHECK(import_id("cellFsOpen") == 0x718bf5f8);
@@ -681,7 +683,7 @@ void test_import_names() {
     }
     // No pair twice, no name twice in a library, and nothing empty.
     const auto names = import_names();
-    CHECK(names.size() == 248);
+    CHECK(names.size() == 262);  // 248, and the European disc's 14
     for (size_t i = 0; i < names.size(); ++i) {
         CHECK(!names[i].library.empty() && !names[i].name.empty());
         for (size_t k = i + 1; k < names.size(); ++k)
@@ -1204,6 +1206,14 @@ void test_title() {
         CHECK(!none && has(none.error(), "no EBOOT.BIN"));
     }
 
+    // Named as other decrypting tools name it, EBOOT.BIN.elf.
+    write(usrdir / "EBOOT.BIN.elf", elf);
+    {
+        auto files = find_game(root);
+        CHECK(files && files->elf == usrdir / "EBOOT.BIN.elf");
+    }
+    fs::remove(usrdir / "EBOOT.BIN.elf");
+
     // With the decrypted program beside it (whatever its name's case).
     write(usrdir / "eboot.ELF", elf);
     for (const fs::path& given : {root, usrdir / "EBOOT.BIN", usrdir / "eboot.ELF"}) {
@@ -1258,6 +1268,26 @@ void test_content() {
     // Each shown name stands for its file: the EDAT itself when both are there (the runtime opens the copy by itself).
     CHECK(listed.size() == 5 && listed[0].index == 2 && listed[1].index == 1 && listed[3].index == 5);
     CHECK(has(how_to_decrypt_content("X.edat"), "qilin dlc") && has(how_to_decrypt_content("X.edat"), "RPCS3"));
+
+    // `qilin decrypt`: what it says without a game, or without RPCS3 (it decrypts nothing itself).
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / "qilin-rr7-decrypt-test";
+        fs::remove_all(root);
+        fs::create_directories(root / "PS3_GAME" / "USRDIR");
+        const auto said = [&](const fs::path& game, const fs::path& rpcs3) {
+            try {
+                (void)decrypt_program(game, ContentOptions{rpcs3, {}, {}});
+                return std::string("no error");
+            } catch (const std::exception& e) {
+                return std::string(e.what());
+            }
+        };
+        CHECK(has(said(root, root), "no EBOOT.BIN"));
+        std::ofstream(root / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", std::ios::binary) << "not a SELF";
+        CHECK(has(said(root, root), "can't be read"));
+        fs::remove_all(root);
+    }
 }
 
 void test_rsx_program() {

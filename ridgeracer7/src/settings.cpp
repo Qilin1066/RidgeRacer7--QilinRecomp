@@ -223,9 +223,16 @@ host::Picture picture_of(const Settings& s) {
     return p;
 }
 
+const Language* language_named(std::string_view name) {
+    for (const Language& l : kLanguages)
+        if (name == l.name) return &l;
+    return nullptr;
+}
+
 ConsoleSettings console_of(const Settings& s) {
     ConsoleSettings c;
-    c.language = s.language == "japanese" ? 0 : 1;
+    const Language* language = language_named(s.language);
+    c.language = language ? language->code : 1;
     c.enter_button = s.enter_button == "circle" ? 0 : 1;
     c.time_zone = s.time_zone;
     c.nickname = s.nickname;
@@ -395,7 +402,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         }
         if (section == "console") {
             if (name == "language") {
-                if (v != "english" && v != "japanese") return fail("language is english or japanese (this disc's two)");
+                if (!language_named(v)) return fail("language is english, japanese, french, spanish, german or italian");
                 s.language = v;
             } else if (name == "enter_button") {
                 if (v != "cross" && v != "circle") return fail("enter_button is cross or circle");
@@ -587,7 +594,8 @@ std::string settings_text(const Settings& s) {
         "\n"
         "[console]\n"
          "# What the game reads as the console's own settings, from the next start.\n"
-         "# language: english or japanese (the two this disc has).\n"
+         "# language: english or japanese (every disc has both); french, spanish, german or italian (the European\n"
+         "# disc's too: another disc shows its English).\n"
          "language = " + s.language + "\n"
          "# enter_button: which button confirms, cross (as on American and European consoles) or circle\n"
          "# (as on Japanese ones); the other goes back.\n"

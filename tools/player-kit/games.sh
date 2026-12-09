@@ -8,8 +8,8 @@ game=ridgeracer7
 REPO="Qilin1066/RidgeRacer7--QilinRecomp"
 TITLE="Ridge Racer 7"; PACKAGE="RidgeRacer7--QilinRecomp"; EXE="ridgeracer7.exe"; BOOT="EBOOT.elf"
 # `build` is identify.cpp's downloads' name, which takes both releases (each SupportedBuild's `download`).
-BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001 version 01.02 or BLJS10001"; DISC_VERSION=""
-RELEASE="the USA disc, BLUS30001, version 01.02, or the Japanese disc, BLJS10001 (not yet checked by the project)"
+BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001, BLJS10001, BCAS20001 or BCES00009"; DISC_VERSION=""
+RELEASE="any region's disc: the USA's (BLUS30001), Japan's (BLJS10001), Asia's (BCAS20001) or Europe's (BCES00009)"
 STUDIO="Namco Bandai Games, PlayStation 3, 2006"
 FULL_TITLE="Ridge Racer 7"
 # How much lifted code goes to a file (qilin lift --file-kb) and what one compile needs at its peak: see write_game_txt.
@@ -54,7 +54,7 @@ write_game_txt() {
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
         printf 'input=folder\ninput_noun=game folder\n'
-        printf 'input_hint=Choose the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN.\n'
+        printf 'input_hint=Choose the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts).\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={qilin} lift {input} --out {gen} --file-kb %s\n' "$FILE_KB"
         printf 'step.2={qilin} shaders {input} --out {gen}\n'

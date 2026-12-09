@@ -117,7 +117,7 @@ rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::
 // A development aid: RR7_PRESS=<button>@<flip>[,...] holds a button for six flips from that flip (cross, circle, square,
 // triangle, start, select, up, down, left, right, l1, r1, l2, r2), for runs with nobody at the controller.
 struct Press {
-    uint64_t flip;
+    uint64_t flip, last;  // held from flip to last, both counted (<button>@<flip>: six flips)
     bool second;
     uint16_t bit;
 };
@@ -155,10 +155,14 @@ std::vector<Press> presses_asked() {
         bool found = false;
         for (const Name& n : kNames)
             if (mark != std::string::npos && item.substr(0, mark) == n.name) {
-                out.push_back({std::strtoull(item.c_str() + mark + 1, nullptr, 10), n.second, n.bit});
+                char* end_of_first = nullptr;
+                const uint64_t first = std::strtoull(item.c_str() + mark + 1, &end_of_first, 10);
+                const uint64_t last = *end_of_first == '-' ? std::strtoull(end_of_first + 1, nullptr, 10) : first + 5;
+                if (last < first) qilin::rt::fatal("RR7_PRESS: \"%s\" ends before it starts", item.c_str());
+                out.push_back({first, last, n.second, n.bit});
                 found = true;
             }
-        if (!found) qilin::rt::fatal("RR7_PRESS: \"%s\" is not <button>@<flip>", item.c_str());
+        if (!found) qilin::rt::fatal("RR7_PRESS: \"%s\" is not <button>@<flip> or <button>@<first>-<last>", item.c_str());
     }
     return out;
 }
@@ -207,9 +211,21 @@ int main(int argc, char** argv) {
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
     if (!elf) fatal("%s", elf.error().c_str());
-    if (elf->sha256() != qilin::rt::kLiftedFrom)
-        fatal("%s is not the program this executable was built from (its SHA-256 is %s, and the lifted code's program's is %s): build again from this copy",
-              qilin::utf8_path(files->elf).c_str(), elf->sha256().c_str(), qilin::rt::kLiftedFrom);
+    if (elf->sha256() != qilin::rt::kLiftedFrom) {
+        // Named when known (the USA and the Japanese discs are different programs: one built from either plays only it).
+        const auto named = [](std::string_view sha256) {
+            const qilin::KnownBuild* known = qilin::known_build(sha256);
+            if (!known) return std::string("another copy");
+            const std::string_view d = known->name;
+            return std::string(d.substr(0, d.find(':')));
+        };
+        fatal("This game was built from %s, but %s is %s's program (SHA-256 %s; the build's is %s). Build again from this copy.",
+              named(qilin::rt::kLiftedFrom).c_str(), qilin::utf8_path(files->elf).c_str(), named(elf->sha256()).c_str(), elf->sha256().c_str(),
+              qilin::rt::kLiftedFrom);
+    }
+    // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
+    if (!files->usrdir.empty())
+        if (const std::string problems = qilin::check_disc_files(files->usrdir); !problems.empty()) fatal("%s", problems.c_str());
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
@@ -477,7 +493,7 @@ int main(int argc, char** argv) {
             uint16_t pressed1 = 0, pressed2 = 0;
             const uint64_t now = flips;
             for (const Press& p : presses)
-                if (now >= p.flip && now < p.flip + 6) (p.second ? pressed2 : pressed1) |= p.bit;
+                if (now >= p.flip && now <= p.last) (p.second ? pressed2 : pressed1) |= p.bit;
             if (quiet || menu.is_open()) {  // (the menu's input isn't the game's)
                 rr7::PadState pad;
                 pad.digital1 = pressed1, pad.digital2 = pressed2;

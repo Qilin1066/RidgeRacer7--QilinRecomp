@@ -42,7 +42,8 @@ std::string how_to_decrypt(const std::filesystem::path& self);
 
 // The console's system software (a dev_flash folder, as RPCS3 makes it when it installs Sony's PS3UPDAT.PUP), for the
 // console's own fonts. Where it is looked for, in order: in the disc's folder (beside PS3_GAME); in an RPCS3 folder
-// beside the disc's folder, or beside it directly; in RPCS3's own folder where the system has a standard one
+// beside the disc's folder, or beside it directly; in an RPCS3 folder beside the folder holding the disc's (a folder
+// of games); in RPCS3's own folder where the system has a standard one
 // (RPCS3_CONFIG_DIR if set; Linux: $XDG_CONFIG_HOME/rpcs3 or ~/.config/rpcs3, and the Flatpak's; macOS:
 // ~/Library/Application Support/rpcs3); and in this port's data folder (qilin/ridgeracer7, where qilin::host::user_folder
 // finds it, RIDGERACER7_SAVE_DIR too). Windows' RPCS3 keeps it beside rpcs3.exe, which can be anywhere: that is what
@@ -54,6 +55,16 @@ bool holds_game_fonts(const std::filesystem::path& flash);
 std::filesystem::path find_flash(const GameFiles& files);
 // What to tell a player whose fonts weren't found: how to install the system software with RPCS3, and where it may go.
 std::string how_to_get_fonts();
+
+// The disc's files the game reads, as its program names them: the archive, the two sound banks and the seven films.
+// Without one the game doesn't stop: it asks for the file again and again, and its window stays black (GitHub issue 2).
+inline constexpr std::string_view kDiscFiles[] = {"RR7.DAT",   "BGM.nub",          "Game_DJ.nub", "title.pam", "title2.pam",
+                                                  "intro.pam", "ending.pam", "auroravision.pam", "e3.pam",      "menu.pam"};
+// What is wrong with the disc's files in `usrdir` (PS3_GAME/USRDIR), and what to do; empty if nothing is. A file missing,
+// or empty; a file split in parts, as a PS3 or a copying tool leaves a file over 4 GB on a FAT32 drive (RR7.DAT.66600,
+// .66601, ...: how to join them); with `archive_size` (the size the program's own directory of RR7.DAT gives, if known),
+// an RR7.DAT shorter than that.
+std::string check_disc_files(const std::filesystem::path& usrdir, uint64_t archive_size = 0);
 
 // This port's data folder (qilin/ridgeracer7 in the per-user application data, or RIDGERACER7_SAVE_DIR), as
 // qilin::host::user_folder finds it, without making it; empty if the system names none.

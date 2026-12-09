@@ -6,7 +6,7 @@ How to get the game's program, what a PS3 program is, and what `qilin` reads fro
 
 The game's code is one file on the disc, `PS3_GAME/USRDIR/EBOOT.BIN`. It is a **SELF**: the program encrypted with Sony's keys. This project has no keys and will never carry any, so the player makes the decrypted program from their own disc, once:
 
-1. In RPCS3: **Utilities > Decrypt PS3 Binaries**, and choose your disc's `EBOOT.BIN`. It writes `EBOOT.elf`. (Or, from a command line: `rpcs3.exe --decrypt <path to EBOOT.BIN>`. RPCS3 needs no setting up for this, and no firmware.)
+1. In RPCS3: **Utilities > Decrypt PS3 Binaries**, and choose your disc's `EBOOT.BIN`. It writes `EBOOT.elf`. (Or, from a command line: `rpcs3.exe --decrypt <path to EBOOT.BIN>`. RPCS3 needs no setting up for this, and no firmware. `qilin decrypt <game folder> <RPCS3 folder>` runs that for you and checks the result.)
 2. Put `EBOOT.elf` beside `EBOOT.BIN`, in `USRDIR`.
 
 `qilin` takes your copy however you point at it: the disc's folder (the one holding `PS3_GAME`), `PS3_GAME` or `USRDIR`, `EBOOT.BIN`, or `EBOOT.elf`. With both files there it checks that the ELF is that `EBOOT.BIN`'s program (the same entry point and program headers) and refuses one that isn't. With only `EBOOT.BIN` it prints what the header leaves plain and says the two steps above.
@@ -207,6 +207,21 @@ What the names say about the game:
 - 41 are linked at `0x3000` with their entry at `0x3010`: the shape of a SPURS program, loaded by the system's SPURS kernel (which this project replaces natively). `bnusCoreSpu.elf` is linked at `0x80` with its entry at `0x90`: *a program that owns its SPU outright, by the look of it*, started some other way.
 - Each has `.text`, `.rodata`, `.data`, `.bss`, constructor tables, a 16-byte `.SpuGUID`, and a `.note.spu_name` giving the file it was built as. All fit an SPU's 256 KiB with room to spare (the largest reaches `0x2ddd0`, most of it `.bss`).
 - Their `.comment` names the compiler: **GCC 4.0.2** (two builds of Sony's Cell toolchain, `CELL 4.1.7` and `CELL 4.1.13`), and their `.sceversion` the SDK's `libspurs`, at `s102002`.
+
+## The other regions' discs (read 2026-12-09)
+
+| Disc | Title id, version | EBOOT.BIN SHA-256 | Its program |
+|---|---|---|---|
+| Japan | `BLJS10001` 01.02 | `8aaf2a0f…` | its own build: 1,136 bytes more code than the USA's, every function moved |
+| Asia | `BCAS20001` 01.00 | `82ba7683…` | Japan's code, byte for byte; its data (`RR7.DAT`) differs |
+| Europe | `BCES00009` 01.01 | `a92d3d1f…` | its own build on a newer SDK: 14,329 functions, a second segment at `0x4a0000`, 262 imports |
+
+Europe's program imports three things the others don't:
+
+- `cellVdecEndSeq` and `cellAdecEndSeq`, called when a film ends (at `0x2d75e4`, `0x2d7ae0`, `0x2d7d04`). Each decoder answers "sequence done" through its callback: 2 for the picture decoder, but **3** for the sound decoder, whose 2 means an error (the film player stops the game on it: `CAudioAuDecoder::Decode Error`).
+- `cellResc`, the resolution converter, twelve functions (stubs `0x4245b0` to `0x424710`). It is set up at `0xbf538` (720 by 576, `SetDisplayMode(2)`) only on the branch at `0xbf334`, where `0xe3d34` has read byte 12 of the game's entry for the display's current mode: a PAL television's 576 lines. This runtime's display is 1080p, always (`kCurrent` in `video.cpp`), and says 576 is not available, so the branch isn't taken and cellResc isn't implemented; were it reached, the game would stop with the function's name.
+
+Its sounds are per language: `Game_DJ.nub` (English, Japanese) and `Game_DJ_F`, `_G`, `_I`, `_S` for French, German, Italian and Spanish, opened by the console's language (seen with `RR7_FILES`). In Japanese it confirms with the console's `enter_button`, where the Japanese and Asian programs use Circle.
 
 ## Next
 

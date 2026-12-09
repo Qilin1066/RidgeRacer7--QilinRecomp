@@ -12,6 +12,8 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <bit>
 #include <cstdio>
 #include <system_error>
@@ -780,11 +782,20 @@ void Menu::game_page() {
     }
 
     ImGui::SeparatorText("The console's own settings (read the next time the game starts)");
-    static constexpr const char* kLanguages[] = {"english", "japanese"};
-    static constexpr const char* kLanguageLabels[] = {"English", "Japanese"};
+    static constexpr size_t kLanguageCount = std::size(kLanguages);
+    static constexpr auto kLanguageNames = [] {
+        std::array<const char*, kLanguageCount> out{};
+        for (size_t i = 0; i < kLanguageCount; ++i) out[i] = kLanguages[i].name;
+        return out;
+    }();
+    static constexpr auto kLanguageLabels = [] {
+        std::array<const char*, kLanguageCount> out{};
+        for (size_t i = 0; i < kLanguageCount; ++i) out[i] = kLanguages[i].label;
+        return out;
+    }();
     static constexpr const char* kEnter[] = {"cross", "circle"};
     static constexpr const char* kEnterLabels[] = {"Cross (American and European consoles)", "Circle (Japanese consoles)"};
-    combo("Language", s_.language, kLanguages, kLanguageLabels, 2);
+    combo("Language", s_.language, kLanguageNames.data(), kLanguageLabels.data(), static_cast<int>(kLanguageCount));
     combo("Confirm with", s_.enter_button, kEnter, kEnterLabels, 2);
     name_field("Console's nickname", s_.nickname, 127);
     name_field("User's name", s_.user_name, 63);

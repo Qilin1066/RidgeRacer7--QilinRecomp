@@ -32,6 +32,9 @@
 //   qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]
 //                                            the downloadable content installed in RPCS3, decrypted by RPCS3 into this
 //                                            port's hard disk (content.hpp)
+//   qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]
+//                                            EBOOT.elf, made by RPCS3 from the disc's EBOOT.BIN and put beside it
+//                                            (content.hpp)
 //   qilin insns   <game>                     every word of the program's code: address, word, instruction
 //   qilin profile <game>                     how often the code uses each instruction, and what doesn't decode
 //   qilin disasm  <file> [--base address]    a file of raw big-endian PPU words, as `insns` prints them
@@ -110,6 +113,8 @@ int usage() {
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
                "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
+               "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
+               "  qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]\n"
                "  qilin insns   <game>\n"
                "  qilin profile <game>\n"
                "  qilin disasm  <file of big-endian words> [--base address]\n"
@@ -1194,6 +1199,27 @@ int cmd_dlc(std::span<char*> argv) {
     }
 }
 
+int cmd_decrypt(std::span<char*> argv) {
+    if (argv.size() < 4) return usage();
+    ContentOptions o;
+    o.rpcs3 = native_path(argv[3]);
+    for (size_t i = 4; i < argv.size(); ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
+        else {
+            std::println(stderr, "qilin decrypt: unknown argument {}", arg);
+            return usage();
+        }
+    }
+    try {
+        std::print("{}", decrypt_program(native_path(argv[2]), o));
+        return 0;
+    } catch (const std::exception& e) {
+        std::println(stderr, "qilin decrypt: {}", e.what());
+        return 1;
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1209,6 +1235,7 @@ int main(int argc, char** argv) {
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
+    if (std::string_view(argv[1]) == "decrypt") return cmd_decrypt(std::span(argv, static_cast<size_t>(argc)));
     try {
         const Args a = parse_args(std::span(argv, static_cast<size_t>(argc)));
         if (a.command == "info") return cmd_info(a);

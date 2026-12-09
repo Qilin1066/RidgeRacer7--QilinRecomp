@@ -285,11 +285,11 @@ int main(int argc, char** argv) {
     // A missing EBOOT.elf is made with the RPCS3 found beside the fonts, and checked as one put there by hand.
     {
         int asked = 0;
-        const auto maker = [&](const Bytes& program, std::string failure) {
-            return [&asked, &game, program, failure](const fs::path& at, const fs::path& flash) {
+        const auto maker = [&](const Bytes& made_elf, std::string failure) {
+            return [&asked, &game, made_elf, failure](const fs::path& at, const fs::path& flash) {
                 ++asked;
                 CHECK(at == game && flash == game / "dev_flash");
-                if (failure.empty()) write(at / "PS3_GAME" / "USRDIR" / "EBOOT.elf", program);
+                if (failure.empty()) write(at / "PS3_GAME" / "USRDIR" / "EBOOT.elf", made_elf);
                 return failure;
             };
         };

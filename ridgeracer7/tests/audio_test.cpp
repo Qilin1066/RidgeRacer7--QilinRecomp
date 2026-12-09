@@ -331,6 +331,19 @@ void blocks() {
     mix.fill(1.0f);
     audio::to_s16(mix.data(), out.data(), 256, 1);
     check(out[0] < 200 && out[510] == 32767, "a fade in starts near silence and ends at full");
+
+    const auto ties = [](float centre) {
+        return std::array{std::nextafter(centre, -1.0f), centre, std::nextafter(centre, 1.0f)};
+    };
+    bool same = true;
+    for (int i = -32767; i < 32767; ++i) {
+        const auto in = ties((float(i) + 0.5f) / 32767.0f);
+        const float pair[] = {in[0], in[1], in[2], -in[2]};
+        int16_t got[4]{};
+        audio::to_s16(pair, got, 2);
+        for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(pair[j] * 32767.0f);
+    }
+    check(same, "PCM rounding agrees on ties and adjacent values");
 }
 
 }  // namespace

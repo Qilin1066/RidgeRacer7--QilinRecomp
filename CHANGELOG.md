@@ -34,6 +34,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - The game-data utility now returns success when the game's callback answers `CELL_GAMEDATA_CBRESULT_OK_CANCEL`, leaving the data untouched. Returning `1` incorrectly reported a nonzero result to the game. A regression test covers absent and existing data, creation, and callback errors. This is a compatibility correction, not a demonstrated fix for issue #2: tracing the game's startup check-only caller shows that both `1` and `0` clear its busy flag and complete the check.
 
+### Performance
+
+- The audio mixer converts clamped samples to signed 16-bit PCM with native arithmetic while retaining rounding away from zero at ties and the same clipping count.
+- Decoding A8R8G8B8 textures with the identity remap groups adjacent texels and walks the swizzled layout directly.
+
 ## [0.16.0] - 2026-12-08
 
 ### Added

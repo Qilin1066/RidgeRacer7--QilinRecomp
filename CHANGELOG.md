@@ -4,22 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-### Changed
-
-- A game built from one copy and started on another names both ("built from Ridge Racer 7 (USA) ..., but ... is Ridge Racer 7 (Japan) ...'s program"): the two discs are different programs, and a build plays only its own.
-- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
-
-### Fixed
-
-- A copy without all of the disc's data files no longer starts to a black window that never changes (#2): the game asked for the missing file forever. `qilin identify` (the launcher's check) and the game's start-up now check `RR7.DAT`, the two sound banks and the seven films, and say what is wrong: a file missing or empty; a file split in parts (`RR7.DAT.66600`, `.66601`, ...), as a PS3 or a copying tool leaves a file over 4 GB on a FAT32 drive, with the command that joins them; and an `RR7.DAT` shorter than the program's own directory of it says (a copy cut off at 4 GB).
-- A film skipped while its picture was being decoded could stop the game ("cellDmuxReleaseAu with no access unit got"): the game resets the film's stream, which drops the picture, and then lets go of the picture it had. That release is now taken as done.
-- The PS3's fonts are also found in an `RPCS3` folder beside the folder holding the game's folder (a folder of games, such as `ROM`, with RPCS3 beside it).
+## [0.16.0] - 2026-12-09
 
 ### Added
 
+- Downloadable content: the PlayStation Store's music packs, stickers and events (#9). `qilin dlc <RPCS3 folder>` takes the content installed in RPCS3, has RPCS3 decrypt each `.edat` file (`rpcs3 --decrypt`: this project still has no PS3 keys), checks the result (a sound bank must read as one) and puts it in the port's `dev_hdd0/game/BLJS10001`. The runtime provides `sceNpDrmIsAvailable`, opens an EDAT (cellFsOpen's 8-byte argument holding 2) from its decrypted copy, and lists that copy under the EDAT's name. Content still encrypted stops the game with what to do.
 - Every region's disc, each read, lifted whole and played here from start-up to a race, and pinned: the USA's, Japan's, Asia's (`BCAS20001` 01.00: Japan's code with data of its own) and Europe's (`BCES00009` 01.01: its own build on a newer SDK). For Europe's: `cellVdecEndSeq` and `cellAdecEndSeq`, a film's end (its decoders drained, then "sequence done": 2 for pictures, 3 for sound, whose 2 is an error: sent as 2, the film player stopped the game), and the names of the resolution converter's (`cellResc`) twelve functions, which the game calls only for a PAL television.
 - The console's language: French, German, Spanish and Italian (the European disc's) beside English and Japanese, in the settings file and the menu; a disc without one shows its English.
-- The Japanese release, `BLJS10001` version 01.02, read and played here: it lifts whole (a program of its own, every function at another address) and plays from start-up to a race, in English and in Japanese. Its hashes are pinned, as the USA disc's are (#10).
+- The Japanese release, `BLJS10001` version 01.02, read and played here: it lifts whole (a program of its own, every function at another address) and plays from start-up to a race, in English and in Japanese. Its hashes are pinned, as the USA disc's are (#10). The downloads' build is now named "Ridge Racer 7" and takes either disc ("Ridge Racer 7 (USA)" is still taken for the USA disc alone).
 - Every other release is taken unchecked: another version of either disc, and any release whose `PARAM.SFO` names the game (Europe's, Asia's, a reprint's), with its `EBOOT.elf` checked against its `EBOOT.BIN`; `qilin identify` prints its hashes for a report.
 - The launcher makes `EBOOT.elf` itself: when the game folder has none, `qilin identify` has the RPCS3 it finds with the PS3's fonts (a folder holding `rpcs3.exe` and `dev_flash`; `RPCS3.app` in Applications on a Mac) decrypt `EBOOT.BIN`, checks the result, and goes on; otherwise it says how to do it by hand, as before. No change to the shared launcher. `tools/build-ridgeracer7.ps1` (Play and Update Ridge Racer 7.bat) now checks the copy the same way before lifting it, so a source build gets the same messages and the same EBOOT.elf.
 - The decrypted program is also found named `EBOOT.BIN.elf`, as decrypting tools other than RPCS3 name it (`EBOOT.elf` in any case, as before, first).
@@ -30,21 +22,22 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - HUD placement (`hud_placement`, `hud_inset_x`, `hud_inset_y`): Custom moves the race's HUD in from the screen's edges by 0 to 25% each way, as in the Simpsons Road Rage recomp.
 - The settings menu's Frame rate: 60 (original) or 120 (interpolated frames, the `interpolate` key as before), and its sound on the Game page, worded as the sister recomps.
 
+### Changed
+
+- A game built from one copy and started on another names both ("built from Ridge Racer 7 (USA) ..., but ... is Ridge Racer 7 (Japan) ...'s program"): the two discs are different programs, and a build plays only its own.
+- Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
+
 ### Fixed
 
+- A copy without all of the disc's data files no longer starts to a black window that never changes (#2): the game asked for the missing file forever. `qilin identify` (the launcher's check) and the game's start-up now check `RR7.DAT`, the two sound banks and the seven films, and say what is wrong: a file missing or empty; a file split in parts (`RR7.DAT.66600`, `.66601`, ...), as a PS3 or a copying tool leaves a file over 4 GB on a FAT32 drive, with the command that joins them; and an `RR7.DAT` shorter than the program's own directory of it says (a copy cut off at 4 GB).
+- A film skipped while its picture was being decoded could stop the game ("cellDmuxReleaseAu with no access unit got"): the game resets the film's stream, which drops the picture, and then lets go of the picture it had. That release is now taken as done.
+- The PS3's fonts are also found in an `RPCS3` folder beside the folder holding the game's folder (a folder of games, such as `ROM`, with RPCS3 beside it).
 - The game-data utility now returns success when the game's callback answers `CELL_GAMEDATA_CBRESULT_OK_CANCEL`, leaving the data untouched. Returning `1` incorrectly reported a nonzero result to the game. A regression test covers absent and existing data, creation, and callback errors. This is a compatibility correction, not a demonstrated fix for issue #2: tracing the game's startup check-only caller shows that both `1` and `0` clear its busy flag and complete the check.
 
 ### Performance
 
 - The audio mixer converts clamped samples to signed 16-bit PCM with native arithmetic while retaining rounding away from zero at ties and the same clipping count.
 - Decoding A8R8G8B8 textures with the identity remap groups adjacent texels and walks the swizzled layout directly.
-
-## [0.16.0] - 2026-12-08
-
-### Added
-
-- Downloadable content: the PlayStation Store's music packs, stickers and events (#9). `qilin dlc <RPCS3 folder>` takes the content installed in RPCS3, has RPCS3 decrypt each `.edat` file (`rpcs3 --decrypt`: this project still has no PS3 keys), checks the result (a sound bank must read as one) and puts it in the port's `dev_hdd0/game/BLJS10001`. The runtime provides `sceNpDrmIsAvailable`, opens an EDAT (cellFsOpen's 8-byte argument holding 2) from its decrypted copy, and lists that copy under the EDAT's name. Content still encrypted stops the game with what to do.
-- The Japanese release, `BLJS10001` (#10), taken by `qilin identify` on its title id, with its `EBOOT.elf` checked against its `EBOOT.BIN`. Nothing in the tools or the runtime depends on the USA program's addresses, but no Japanese copy has been checked yet: its hashes aren't pinned, and `qilin identify` prints them for a report. The downloads' build is now named "Ridge Racer 7" and takes either disc ("Ridge Racer 7 (USA)" is still taken for the USA disc alone).
 
 ## [0.15.4] - 2026-12-08
 

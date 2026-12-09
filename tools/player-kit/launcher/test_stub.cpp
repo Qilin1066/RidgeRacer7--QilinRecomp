@@ -25,6 +25,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -177,6 +178,23 @@ int kit_extract(const fs::path& image, const fs::path& out) {
     return 0;
 }
 
+// A JSON string's contents: quotes, backslashes and control characters
+// escaped (paths on Linux and macOS may hold any of them).
+std::string json_escaped(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '"' || c == '\\') out += '\\', out += c;
+        else if (static_cast<unsigned char>(c) < 0x20) {
+            char hex[8];
+            std::snprintf(hex, sizeof hex, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+            out += hex;
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
 // Stands in for `qilin library <folder> --json` (library_scan): every
 // <name>.disc file in the folder is a disc of the game its text names.
 int library(const fs::path& folder) {
@@ -196,7 +214,7 @@ int library(const fs::path& folder) {
     std::sort(found.begin(), found.end());
     std::string out = "{\"message\": \"Found " + std::to_string(found.size()) + ".\", \"discs\": [";
     for (std::size_t i = 0; i < found.size(); ++i)
-        out += (i ? ", " : "") + std::string("{\"game\": \"") + found[i].first + "\", \"path\": \"" + found[i].second + "\"}";
+        out += (i ? ", " : "") + std::string("{\"game\": \"") + json_escaped(found[i].first) + "\", \"path\": \"" + json_escaped(found[i].second) + "\"}";
     std::printf("%s]}\n", out.c_str());
     return 0;
 }

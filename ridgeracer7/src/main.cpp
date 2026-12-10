@@ -30,6 +30,7 @@
 
 #include "gcm.hpp"
 #include "guest_thread.hpp"
+#include "kernel_sched.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -265,6 +266,7 @@ int main(int argc, char** argv) {
         if (std::FILE* f = qilin::open_file(log, "w")) qilin::rt::set_log_file(f);  // open until the process ends
         else std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
     }
+    rr7::run_above_background();  // (Windows: above the machine's other programs; RR7_PRIORITY=normal leaves it)
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));

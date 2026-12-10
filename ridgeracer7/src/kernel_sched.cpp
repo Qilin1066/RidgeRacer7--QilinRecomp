@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <thread>
@@ -462,6 +463,17 @@ void yield_host() {
 #endif
 }
 uint64_t host_yields() { return g_host_yields.load(std::memory_order_relaxed); }
+
+void run_above_background() {
+#if defined(_WIN32)
+    if (const char* e = std::getenv("RR7_PRIORITY"); e && std::strcmp(e, "normal") == 0) {
+        qilin::rt::log("(scheduler) RR7_PRIORITY=normal: the process's priority stays normal");
+        return;
+    }
+    if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        qilin::rt::log("(scheduler) the process's priority stays normal (SetPriorityClass: error %lu)", static_cast<unsigned long>(GetLastError()));
+#endif
+}
 
 void sleep_until_precisely(std::chrono::steady_clock::time_point when) {
     using Clock = std::chrono::steady_clock;

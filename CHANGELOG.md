@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Performance
+
+- Windows: the game runs at above-normal priority, so other programs busy on the machine no longer keep its threads (the precise waits yield their last stretch) waiting for a core; in Grabbed by the Ghoulies the same change took the worst frame under background load from 1.6 s to about 0.15 s. `RR7_PRIORITY=normal` keeps it normal.
+
 ## [0.16.0] - 2026-12-09
 
 ### Added

@@ -203,6 +203,11 @@ void sleep_until_precisely(std::chrono::steady_clock::time_point when);
 uint64_t host_yields();
 // Yields the host core once (counted).
 void yield_host();
+// At start-up: the process above the machine's other programs (Windows: ABOVE_NORMAL_PRIORITY_CLASS), so that a busy
+// machine doesn't leave the game's threads waiting for a core (a yielded thread, as the precise waits' last stretch
+// yields, could wait its turn for seconds behind other programs; Grabbed by the Ghoulies' worst frame under background
+// load went from 1.6 s to 0.15 s so). RR7_PRIORITY=normal leaves it normal. Elsewhere nothing: raising it needs privileges.
+void run_above_background();
 
 // One thread's wait that others can end early, timed as precisely as sleep_until_precisely. A wake given while nobody
 // waits ends the next wait at once (it is not lost). One thread parks on it at a time.

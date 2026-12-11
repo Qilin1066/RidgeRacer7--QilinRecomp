@@ -8,6 +8,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Windows: the threads each frame waits on (the RSX's, its vertex workers', the vertical blank's, and the RSX's render thread with `RR7_RSX_SPLIT`) run above the game's other threads, as the sister recomps' render threads do, so that a machine busy with other programs at the game's own priority doesn't hold them up. Headless runs to a Lakeshore Drive race (`RR7_PRESS`), 16 busy threads at above-normal priority beside the game for the race's last 95 s, four runs each way: 18.5 to 31.8 flips a second (24.6 on average) before, 20.4 to 32.6 (29.0; three of the four at the 31 to 33 an idle machine gives) after; flips three or more blanks apart 27% before, 9% after (2% leaving out one run that hadn't reached the race), and the vertical blank's handler at worst 4.7 to 66 ms late before against 3.8 to 28 after. With nothing else busy, no change (32.0 and 32.9 flips a second). `RR7_PRIORITY=normal` leaves them normal too.
 
+### Fixed
+
+- The game's saves are written whole, with a history (as the sister recomps' saves): what the game writes while it saves is gathered and reaches the disk only once it says it is done, each file through a temporary that is flushed, synced and renamed over the old one, `PARAM.SFO` last. Before, each file was emptied and written in place, so a crash or a power cut part way through a save could leave one the game can't read. The save as it was is kept first in `save-history/<name>/1` to `5` beside the hard disk folder (the newest first); a save the game gives up part way changes nothing. The first save of a new data folder (830 KB) and the save after it took 58 and 56 ms with the history, on the guest thread that saves. Test `ridgeracer7_save_files_test`.
+
 ## [0.16.1] - 2026-12-10
 
 ### Performance

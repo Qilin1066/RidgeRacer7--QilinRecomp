@@ -1,0 +1,54 @@
+// A save's files changed whole or not at all (savedata.cpp): what the game writes, deletes and reads back while the save
+// data utility runs is gathered here, and only when it says it is done does any of it reach the disk. Then the save as it
+// stood is kept first (the save history: <history>/1 the newest of five copies), and each file is written through a
+// unique temporary, flushed, synced and renamed over the old one (qilin::host::cache_file::write), PARAM.SFO last. Before,
+// each file was emptied and written in place: a crash or a power cut part way left a save the game couldn't read, and
+// nothing to go back to.
+#pragma once
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace rr7 {
+
+class SaveChanges {
+public:
+    static constexpr int kHistory = 5;  // copies of a save kept, the newest first
+
+    explicit SaveChanges(std::filesystem::path folder) : folder_(std::move(folder)) {}
+
+    // The file as it stands with the changes so far, or nothing if it isn't there (or can't be read).
+    std::optional<std::string> read(const std::string& file) const;
+    // `size` bytes at `offset`, the file emptied first if `empty_first` (a gap past its end filled with zeros, as a
+    // seek and write leave it). False if the file is there but can't be read.
+    bool write(const std::string& file, uint64_t offset, const uint8_t* data, size_t size, bool empty_first);
+    void remove(const std::string& file) { changed_[file].reset(); }
+    // The save's description (PARAM.SFO), written after its files.
+    void describe(std::string bytes) { description_ = std::move(bytes); }
+    bool empty() const { return changed_.empty() && !description_; }
+
+    // Keeps the folder as it stands (if it holds anything) in `history`/1, the older copies moved down one and the
+    // oldest dropped, then writes the changes. False, with the folder as it was, if the copy can't be kept; false
+    // also if a file can't be written (each file is then either the old one or the new one, never part of either).
+    bool commit(const std::filesystem::path& history) const;
+
+    // A temporary left by a write that never finished (cache_file's "<name>.tmp.<process>.<serial>"): not part of the save.
+    static bool temporary(const std::filesystem::path& name);
+
+private:
+    std::filesystem::path folder_;
+    std::map<std::string, std::optional<std::string>> changed_;  // (nothing: deleted)
+    std::optional<std::string> description_;
+};
+
+// The whole file, or nothing if it isn't there or can't be read.
+std::optional<std::string> read_whole_file(const std::filesystem::path& path);
+// The folder's regular files (temporaries left out) copied into `history`/1, the older copies moved down one (the
+// copy is made whole beside them first). False if it can't be made or put in place; the folder itself is only read.
+bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies);
+
+}  // namespace rr7

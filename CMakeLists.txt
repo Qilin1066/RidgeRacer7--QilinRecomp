@@ -491,6 +491,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/textures.cpp
     ridgeracer7/src/rtc.cpp
     ridgeracer7/src/savedata.cpp
+    ridgeracer7/src/save_files.cpp
     ridgeracer7/src/settings.cpp
     ridgeracer7/src/film.cpp
     ridgeracer7/src/atrac.cpp
@@ -583,6 +584,12 @@ target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)
 set_tests_properties(ridgeracer7_settings_test PROPERTIES TIMEOUT 20)
+# A save's files changed whole, with its history (save_files.hpp). No game.
+add_executable(ridgeracer7_save_files_test ridgeracer7/tests/save_files_test.cpp ridgeracer7/src/save_files.cpp host/src/cache_file.cpp)
+target_include_directories(ridgeracer7_save_files_test PRIVATE runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)
+set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 20)
 # The game's own program (main.cpp: its window, the settings menu, the game's thread), all but the lifted code. Linked
 # with stand-ins for that code (tools/player-kit/link_check.cpp) it shows that everything the game needs is built and
 # links, on every system CI builds (and the player kit is this library and what it links).

@@ -15,7 +15,14 @@
 //
 // *A "secure" file (type 0), encrypted on a console, is kept plain here:
 // this port has no keys and wants none.*
+//
+// What the game writes and deletes is gathered (save_files.hpp) and reaches
+// the disk only once its file function says it is done: the save as it was
+// kept first in the save history (save-history/<name>/1 to 5, beside the hard
+// disk folder, the newest first), then each file replaced whole, PARAM.SFO
+// last. A save the game gives up part way changes nothing.
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -28,6 +35,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "save_files.hpp"
 #include "sfo.hpp"
 
 namespace rr7 {
@@ -127,7 +135,8 @@ void auto_load_or_save(Cpu& c, bool saving) {
         system_kb = kilobytes(stdfs::file_size(folder / "PARAM.SFO", error));
         std::vector<stdfs::directory_entry> entries;
         for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
-            if (it->is_regular_file(error) && it->path().filename() != "PARAM.SFO") entries.push_back(*it);
+            if (it->is_regular_file(error) && it->path().filename() != "PARAM.SFO" && !SaveChanges::temporary(it->path().filename()))
+                entries.push_back(*it);
         std::ranges::sort(entries, {}, [](const stdfs::directory_entry& e) { return e.path().filename().u8string(); });
         for (const stdfs::directory_entry& e : entries) {
             const uintmax_t bytes = e.file_size(error);
@@ -169,6 +178,7 @@ void auto_load_or_save(Cpu& c, bool saving) {
     }
 
     // The files, one call at a time, until the game says it is done.
+    SaveChanges changes(folder);
     for (unsigned calls = 0; answer >= 0; ++calls) {
         if (calls > 1000) fatal("save data %s: the game's file function never says it is done", name.c_str());
         std::memset(guest_memory() + file_set, 0, 64);
@@ -187,37 +197,29 @@ void auto_load_or_save(Cpu& c, bool saving) {
                        data = load32(file_set + kFileBuffer);
         if (type > 5) fatal("save data %s: a file of type %u", name.c_str(), type);
         if (!good_file_name(file)) fatal("save data %s: a file named \"%s\"", name.c_str(), file.c_str());
-        const stdfs::path path = folder / file;
         uint32_t done = 0;
         switch (operation) {
         case 0: {  // read
             if (size > room) fatal("save data %s: reading %u bytes of %s into %u", name.c_str(), size, file.c_str(), room);
-            std::FILE* f = qilin::open_file(path, "rb");
-            if (!f) fatal("save data %s: %s isn't there to read", name.c_str(), file.c_str());
-            std::fseek(f, static_cast<long>(offset), SEEK_SET);
+            const auto bytes = changes.read(file);
+            if (!bytes) fatal("save data %s: %s isn't there to read", name.c_str(), file.c_str());
             renderer_guest_access(data, size);
-            done = static_cast<uint32_t>(std::fread(guest_memory() + data, 1, size, f));
-            std::fclose(f);
+            done = offset < bytes->size() ? static_cast<uint32_t>(std::min<size_t>(size, bytes->size() - offset)) : 0;
+            if (done) std::memcpy(guest_memory() + data, bytes->data() + offset, done);
             break;
         }
         case 1: case 3: {  // write, emptying the file first (1) or not (3)
             if (size > room) fatal("save data %s: writing %u bytes of %s from %u", name.c_str(), size, file.c_str(), room);
-            std::FILE* f = qilin::open_file(path, operation == 1 || !stdfs::exists(path, error) ? "wb" : "r+b");
-            if (!f) {
-                c.r[3] = kErrorAccess;
-                return;
-            }
-            std::fseek(f, static_cast<long>(offset), SEEK_SET);
             renderer_guest_access(data, size);
-            done = static_cast<uint32_t>(std::fwrite(guest_memory() + data, 1, size, f));
-            if (std::fclose(f) != 0 || done != size) {
+            if (!changes.write(file, offset, guest_memory() + data, size, operation == 1)) {
                 c.r[3] = kErrorAccess;
                 return;
             }
+            done = size;
             break;
         }
         case 2:  // delete
-            stdfs::remove(path, error);
+            changes.remove(file);
             break;
         default: fatal("save data %s: file operation %u", name.c_str(), operation);
         }
@@ -239,12 +241,19 @@ void auto_load_or_save(Cpu& c, bool saving) {
         sfo.entries.push_back({"SUB_TITLE", false, 0, guest_string(description + kParamSubTitle, 128)});
         sfo.entries.push_back({"TITLE", false, 0, guest_string(description + kParamTitle, 128)});
         const std::vector<uint8_t> bytes = sfo.bytes();
-        std::FILE* f = qilin::open_file(folder / "PARAM.SFO", "wb");
-        if (!f || std::fwrite(bytes.data(), 1, bytes.size(), f) != bytes.size() || std::fclose(f) != 0) {
+        changes.describe(std::string(bytes.begin(), bytes.end()));
+        qilin::rt::log("save data %s: described as \"%s\"", name.c_str(), guest_string(description + kParamTitle, 128).c_str());
+    }
+    // Now to the disk, whole: the save as it was into its history, then the files.
+    if (!changes.empty()) {
+        const auto from = std::chrono::steady_clock::now();
+        if (!changes.commit(game().hdd.parent_path() / "save-history" / name)) {
+            qilin::rt::log("save data %s: couldn't be written whole (the save history or a file refused): the game is told so", name.c_str());
             c.r[3] = kErrorAccess;
             return;
         }
-        qilin::rt::log("save data %s: described as \"%s\"", name.c_str(), guest_string(description + kParamTitle, 128).c_str());
+        qilin::rt::log("save data %s: written (with its history) in %.1f ms", name.c_str(),
+                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
     }
     c.r[3] = kOk;
 }

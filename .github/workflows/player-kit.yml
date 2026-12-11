@@ -31,7 +31,7 @@ concurrency:
 jobs:
   package:
     timeout-minutes: 90
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     steps:
       - uses: actions/checkout@v5
         with:

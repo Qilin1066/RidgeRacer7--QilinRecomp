@@ -756,6 +756,7 @@ public:
             const unsigned n = asked ? static_cast<unsigned>(std::strtoul(asked, nullptr, 10)) : cores <= 2 ? 0 : std::clamp(cores / 4, 1u, 3u);
             for (unsigned i = 0; i < n; ++i) std::thread([this] {
                 profile_host_thread("vertex jobs");
+                raise_frame_thread("vertex jobs");
                 work();
             }).detach();
             workers_ = n;

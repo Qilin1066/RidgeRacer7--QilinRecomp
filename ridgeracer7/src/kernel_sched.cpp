@@ -464,14 +464,32 @@ void yield_host() {
 }
 uint64_t host_yields() { return g_host_yields.load(std::memory_order_relaxed); }
 
+#if defined(_WIN32)
+bool priority_stays_normal() {
+    static const bool normal = [] {
+        const char* e = std::getenv("RR7_PRIORITY");
+        return e && std::strcmp(e, "normal") == 0;
+    }();
+    return normal;
+}
+#endif
+
 void run_above_background() {
 #if defined(_WIN32)
-    if (const char* e = std::getenv("RR7_PRIORITY"); e && std::strcmp(e, "normal") == 0) {
+    if (priority_stays_normal()) {
         qilin::rt::log("(scheduler) RR7_PRIORITY=normal: the process's priority stays normal");
         return;
     }
     if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
         qilin::rt::log("(scheduler) the process's priority stays normal (SetPriorityClass: error %lu)", static_cast<unsigned long>(GetLastError()));
+#endif
+}
+
+void raise_frame_thread([[maybe_unused]] const char* name) {
+#if defined(_WIN32)
+    if (priority_stays_normal()) return;
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+        qilin::rt::log("(scheduler) the %s thread's priority stays normal (SetThreadPriority: error %lu)", name, static_cast<unsigned long>(GetLastError()));
 #endif
 }
 

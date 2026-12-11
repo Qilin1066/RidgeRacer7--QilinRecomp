@@ -693,6 +693,7 @@ uint32_t guest_page_size() { return 4096; }
 void guest_protect(uint64_t, uint64_t, bool) {}
 void guest_protect_writes(uint64_t, uint64_t) {}
 uint32_t current_thread() { return 0; }
+void raise_frame_thread(const char*) {}
 }  // namespace rr7
 
 namespace {

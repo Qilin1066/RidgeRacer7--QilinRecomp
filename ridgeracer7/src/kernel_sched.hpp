@@ -208,6 +208,11 @@ void yield_host();
 // yields, could wait its turn for seconds behind other programs; Grabbed by the Ghoulies' worst frame under background
 // load went from 1.6 s to 0.15 s so). RR7_PRIORITY=normal leaves it normal. Elsewhere nothing: raising it needs privileges.
 void run_above_background();
+// On the thread that calls it: that thread above the game's own (Windows: THREAD_PRIORITY_ABOVE_NORMAL), for the threads
+// each frame waits on, which mostly wait themselves (the RSX's, its vertex workers', the vertical blank's): when their
+// wait ends they take a core from the game's busy threads and the machine's other programs at once, as the sister recomps'
+// render threads do. RR7_PRIORITY=normal leaves them normal too. Elsewhere nothing. `name` is for the log.
+void raise_frame_thread(const char* name);
 
 // One thread's wait that others can end early, timed as precisely as sleep_until_precisely. A wake given while nobody
 // waits ends the next wait at once (it is not lost). One thread parks on it at a time.

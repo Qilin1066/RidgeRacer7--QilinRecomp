@@ -351,6 +351,7 @@ void rsx_reaches_wait() {
 
 void vblank_thread() {
     profile_host_thread("vertical blank");
+    raise_frame_thread("vertical blank");
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
     // (From the next blank on the shared clock.)

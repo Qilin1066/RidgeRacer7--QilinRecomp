@@ -226,6 +226,7 @@ private:
     }
     void run() {
         profile_host_thread("RSX render");
+        raise_frame_thread("RSX render");
         renderer_on_rsx_thread();
         for (;;) {
             Item item;
@@ -876,6 +877,7 @@ struct Acts {
 
 void serve() {
     profile_host_thread("RSX");
+    raise_frame_thread("RSX");
     const uint32_t control = rsx_setup().control;
     r.get = load32(control + 4);
     // The state the system's start-up leaves, which the game relies on without setting: the depth surface in the RSX's own

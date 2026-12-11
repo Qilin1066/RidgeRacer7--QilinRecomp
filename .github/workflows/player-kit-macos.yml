@@ -163,7 +163,7 @@ jobs:
     timeout-minutes: 90
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [package, check-intel]
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     steps:
       - uses: actions/download-artifact@v4
         with:

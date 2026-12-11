@@ -20,9 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true }
-          - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
-          - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
+          - { name: linux-x64-gcc14,   os: avrea-ubuntu-24.04-2-vcpu,     cc: gcc-14,   cxx: g++-14, sweep: true }
+          - { name: linux-x64-clang19, os: avrea-ubuntu-24.04-2-vcpu,     cc: clang-19, cxx: clang++-19 }
+          - { name: linux-arm64-gcc14, os: avrea-ubuntu-24.04-arm-2-vcpu, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: macos-15 }
           - { name: macos-x64,         os: macos-15-intel }

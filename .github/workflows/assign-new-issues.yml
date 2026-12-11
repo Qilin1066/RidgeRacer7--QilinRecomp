@@ -6,7 +6,7 @@ permissions:
   issues: write
 jobs:
   assign:
-    runs-on: ubuntu-latest
+    runs-on: avrea-ubuntu-latest-2-vcpu
     steps:
       - name: Assign issue to Qilin1066
         env:

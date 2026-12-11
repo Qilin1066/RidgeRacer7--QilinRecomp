@@ -14,7 +14,7 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 
 - **Widescreen** — Auto (the screen's shape), 21:9 ultrawide (64:27) and 32:9 as well as the game's 16:9: the race is seen wider, not stretched; the race's HUD goes to the screen's edges (or stays in the middle, or is stretched), and can be moved in from the edges by up to 25%; menus and films stay in the middle at their own shape
 - **Higher resolution** — the game drawn up to 4 times its own 1920 by 1080 each way (3840 by 2160 at 2x)
-- **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, and 2x to 16x anisotropic filtering for sharp roads into the distance
+- **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, AMD FSR 3 temporal anti-aliasing, upscaling and frame generation of the 3D scene, and 2x to 16x anisotropic filtering for sharp roads into the distance
 - **Texture packs** — replacement PNGs at any size, loaded without holding up a frame; the game's own textures can be saved out to make one
 - **A CRT look** — raster lines and phosphor stripes, each adjustable
 - **Presets** — original, low-end (a Raspberry Pi 4-class board) and desktop, each a starting point for the settings below it
@@ -236,7 +236,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. The libraries CMake fetches keep their own licences; FFmpeg's libavcodec is LGPL-2.1-or-later.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. The libraries CMake fetches keep their own licences, as does AMD FSR 3 (MIT: its shaders, compiled to SPIR-V, and AMD's licence are fetched when CMake configures, pinned in `ridgeracer7/src/fsr3/third_party.txt`, and the licence ships in the downloads' `LICENSES/FidelityFX-FSR3`); FFmpeg's libavcodec is LGPL-2.1-or-later.
 
 The game itself is Bandai Namco's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 

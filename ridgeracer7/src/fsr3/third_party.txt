@@ -1,0 +1,8 @@
+# AMD FSR 3's compiled passes and AMD's licence for them: fetched, pinned by commit and
+# SHA-256, never copied into the repository. CMake fetches them into _deps/fsr3 in the
+# build folder when it configures. The two .inc files are AMD FidelityFX SDK v2.4.0's
+# HLSL compiled to SPIR-V by tools/fsr3_sdk.py; license.md is the SDK's own.
+# sha256  path  url
+65ff661454032c5c96cfdeafec90e1a0747ac2ef0a05338b5ca3a8eae4e83eac fsr3_upscale_spirv.inc https://raw.githubusercontent.com/Qilin1066/GBTGhoulies--QilinRecomp/7e2d781c73a765401abf4260e979127300bdde26/recomp/runtime/gfx/fsr3/fsr3_upscale_spirv.inc
+97d79d7358d95bae9203aae8bc39866328fb851fdc1fac0ddbdabea309984681 fsr3_fg_spirv.inc https://raw.githubusercontent.com/Qilin1066/GBTGhoulies--QilinRecomp/7e2d781c73a765401abf4260e979127300bdde26/recomp/runtime/gfx/fsr3/fsr3_fg_spirv.inc
+32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb license.md https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md

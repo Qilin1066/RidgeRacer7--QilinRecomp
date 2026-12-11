@@ -8,6 +8,8 @@
 #                             licences this project takes)
 #   SMAA/, FidelityFX-FSR/    compiled into the runtime: SMAA's tables and shaders, FSR 1's shaders and constants
 #                             (MIT; fetched into $build/_deps/qilin_post when CMake configures)
+#   FidelityFX-FSR3/          compiled into the game: AMD FSR 3's passes (the FidelityFX SDK's licence, under which
+#                             their sources are MIT; fetched into $build/_deps/fsr3 when CMake configures)
 #   FFmpeg/                   libavcodec and libavutil, for the films and the music (LGPL-2.1-or-later), with how the
 #                             LGPL's terms are met
 # Each comes from the source CMake fetched (FETCHCONTENT_SOURCE_DIR_<NAME> if the build was given one).
@@ -19,9 +21,10 @@ project_licenses() {
         [ -n "$dir" ] || dir="$build/_deps/$2"
         printf '%s\n' "$dir"
     }
-    mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/FreeType" "$lic/FFmpeg" "$lic/SMAA" "$lic/FidelityFX-FSR"
+    mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/FreeType" "$lic/FFmpeg" "$lic/SMAA" "$lic/FidelityFX-FSR" "$lic/FidelityFX-FSR3"
     to_text "$build/_deps/qilin_post/smaa/LICENSE.txt" > "$lic/SMAA/LICENSE.txt"
     to_text "$build/_deps/qilin_post/fsr1/license.txt" > "$lic/FidelityFX-FSR/license.txt"
+    to_text "$build/_deps/fsr3/license.md" > "$lic/FidelityFX-FSR3/license.md"
     to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
     to_text "$(source_of SDL3 sdl3-src)/LICENSE.txt" > "$lic/SDL3/LICENSE.txt"
     to_text "$(source_of IMGUI imgui-src)/LICENSE.txt" > "$lic/Dear ImGui/LICENSE.txt"
@@ -67,7 +70,7 @@ EOF
     to_text "$lic/FFmpeg/README.txt.tmp2" > "$lic/FFmpeg/README.txt"
     rm "$lic/FreeType/README.txt.tmp" "$lic/FFmpeg/README.txt.tmp" "$lic/FFmpeg/README.txt.tmp2"
     for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/Vulkan-Headers/LICENSE.md" \
-             "$lic/volk/LICENSE.md" "$lic/FreeType/FTL.TXT" "$lic/FFmpeg/COPYING.LGPLv2.1" "$lic/SMAA/LICENSE.txt"              "$lic/FidelityFX-FSR/license.txt"; do
+             "$lic/volk/LICENSE.md" "$lic/FreeType/FTL.TXT" "$lic/FFmpeg/COPYING.LGPLv2.1" "$lic/SMAA/LICENSE.txt"              "$lic/FidelityFX-FSR/license.txt" "$lic/FidelityFX-FSR3/license.md"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }
     done
 }

@@ -471,6 +471,7 @@ int main(int argc, char** argv) {
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
         rr7::renderer_set_interpolation(settings.interpolate);
+        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
         {
             float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
             rr7::hud_insets(settings, across, down);

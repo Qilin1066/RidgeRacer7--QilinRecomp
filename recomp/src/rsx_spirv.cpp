@@ -152,6 +152,13 @@ public:
             m.decorate(constants_, kDecorationDescriptorSet, {0});
             m.decorate(constants_, kDecorationBinding, {0});
             m.name(constants_, "c");
+            if (variant_.motion) {
+                // (The motion form: the last frame's constants beside this frame's, binding 1.)
+                constants_before_ = m.variable(kStorageUniform, block);
+                m.decorate(constants_before_, kDecorationDescriptorSet, {0});
+                m.decorate(constants_before_, kDecorationBinding, {1});
+                m.name(constants_before_, "c_before");
+            }
             const uint32_t push = m.type_struct({vec4, vec4});
             m.decorate(push, kDecorationBlock);
             m.decorate_member(push, 0, kDecorationOffset, {0});
@@ -162,13 +169,20 @@ public:
         m.decorate(position_, kDecorationBuiltIn, {kBuiltInPosition});
         interface_.push_back(position_);
         constexpr unsigned kPointSize = 6;
-        if (outputs_ & (1u << kPointSize)) {
+        if (variant_.motion) {
+            // (The motion form writes the two positions alone.)
+            for (unsigned k = 0; k < 2; ++k) {
+                motion_vars_[k] = m.variable(kStorageOutput, vec4);
+                m.decorate(motion_vars_[k], kDecorationLocation, {k});
+                interface_.push_back(motion_vars_[k]);
+            }
+        } else if (outputs_ & (1u << kPointSize)) {
             point_size_ = m.variable(kStorageOutput, f32);
             m.decorate(point_size_, kDecorationBuiltIn, {kBuiltInPointSize});
             interface_.push_back(point_size_);
         }
         for (unsigned o = 1; o < 17; ++o)
-            if (o != kPointSize && (outputs_ & (1u << o))) {
+            if (!variant_.motion && o != kPointSize && (outputs_ & (1u << o))) {
                 output_vars_[o] = m.variable(kStorageOutput, vec4);
                 m.decorate(output_vars_[o], kDecorationLocation, {o});
                 interface_.push_back(output_vars_[o]);
@@ -189,9 +203,54 @@ public:
         address_[0] = m.local(ivec4), address_[1] = m.local(ivec4);
         const uint32_t izero = m.constant_int(0);
         const uint32_t izero4 = m.constant_composite(ivec4, {izero, izero, izero, izero});
+
+        // The program, and its position through the viewport's conversion; the motion form runs it again on the last
+        // frame's constants, from the same start.
+        const uint32_t clip = program(branches, izero, izero4);
+        if (variant_.motion) {
+            m.emit(OpStore, {motion_vars_[0], clip});
+            for (unsigned t = 0; t < 32; ++t) m.emit(OpStore, {temps_[t], zero4});
+            for (unsigned o = 0; o < 17; ++o) m.emit(OpStore, {outputs_local_[o], default_output});
+            m.emit(OpStore, {cc_[0], zero4}), m.emit(OpStore, {cc_[1], zero4});
+            constants_ = constants_before_;
+            m.emit(OpStore, {motion_vars_[1], program(branches, izero, izero4)});
+        }
+        m.emit(OpStore, {position_, clip});
+        if (point_size_) m.emit(OpStore, {point_size_, x(m.op(OpLoad, vec4, {outputs_local_[kPointSize]}))});
+        // The clip distances: plane n's as its test has it (kept where the distance written is 0 or more): GE the distance, LT
+        // its negation (*a distance of exactly 0 is then kept: a stated difference*), off 1.
+        if (clip_distance_) {
+            const uint32_t ptr = m.type_pointer(kStorageOutput, f32);
+            const uint32_t lt = m.constant_int(1), ge = m.constant_int(2);
+            for (unsigned n = 0; n < 6; ++n) {
+                const uint32_t reg = m.op(OpLoad, vec4, {outputs_local_[n < 3 ? 5 : 6]});
+                const uint32_t d = m.op(OpCompositeExtract, f32, {reg, n % 3 + 1});
+                const uint32_t is_ge = m.op(OpIEqual, b, {clip_modes_[n], ge}), is_lt = m.op(OpIEqual, b, {clip_modes_[n], lt});
+                const uint32_t value = m.op(OpSelect, f32, {is_ge, d, m.op(OpSelect, f32, {is_lt, m.op(OpFNegate, f32, {d}), one})});
+                m.emit(OpStore, {m.op(OpAccessChain, ptr, {clip_distance_, m.constant_int(static_cast<int32_t>(n))}), value});
+            }
+        }
+        for (unsigned o = 1; o < 17; ++o)
+            if (output_vars_[o]) m.emit(OpStore, {output_vars_[o], m.op(OpLoad, vec4, {outputs_local_[o]})});
+        m.emit(OpReturn, {});
+        m.end_function();
+        m.entry_point(kExecutionVertex, fn, "main", interface_);
+
+        out.spirv = m.words();
+        out.inputs = inputs_;
+        out.outputs = outputs_;
+        out.clip_planes = clip_planes_;
+        if (constants_indexed_) out.constants_first = 0, out.constants_end = kVertexConstants;
+        else if (constants_low_ <= constants_high_) out.constants_first = constants_low_, out.constants_end = constants_high_ + 1;
+        return out;
+    }
+
+private:
+    // The program's instructions (the address registers set to 0 first), then its position as the renderer's viewport
+    // takes it: the clip position.
+    uint32_t program(bool branches, uint32_t izero, uint32_t izero4) {
         m.emit(OpStore, {address_[0], izero4});
         m.emit(OpStore, {address_[1], izero4});
-
         if (!branches) {
             for (const VpInsn& in : insns_) instruction(in);
         } else {
@@ -242,7 +301,7 @@ public:
             m.emit(OpBranchConditional, {finished, merge, header});
             m.label(merge);
         }
-        // The outputs: the position, through the viewport's conversion; the rest as they are.
+        // The position, through the viewport's conversion.
         {
             const uint32_t p = m.op(OpLoad, vec4, {outputs_local_[0]});
             const uint32_t ptr = m.type_pointer(kStoragePushConstant, vec4);
@@ -274,39 +333,10 @@ public:
                 const uint32_t kept = m.op(OpLogicalOr, b, {three_d, m.op(OpLogicalAnd, b, {at_corner, stretch})});
                 cx = m.op(OpSelect, f32, {kept, cx, m.op(OpFSub, f32, {cx, m.op(OpFMul, f32, {cx, less})})});
             }
-            const uint32_t clip = m.op(OpCompositeConstruct, vec4, {cx, cy, part(p, 2, z, 0, z, 1), pw});
-            m.emit(OpStore, {position_, clip});
+            return m.op(OpCompositeConstruct, vec4, {cx, cy, part(p, 2, z, 0, z, 1), pw});
         }
-        if (point_size_) m.emit(OpStore, {point_size_, x(m.op(OpLoad, vec4, {outputs_local_[kPointSize]}))});
-        // The clip distances: plane n's as its test has it (kept where the distance written is 0 or more): GE the distance, LT
-        // its negation (*a distance of exactly 0 is then kept: a stated difference*), off 1.
-        if (clip_distance_) {
-            const uint32_t ptr = m.type_pointer(kStorageOutput, f32);
-            const uint32_t lt = m.constant_int(1), ge = m.constant_int(2);
-            for (unsigned n = 0; n < 6; ++n) {
-                const uint32_t reg = m.op(OpLoad, vec4, {outputs_local_[n < 3 ? 5 : 6]});
-                const uint32_t d = m.op(OpCompositeExtract, f32, {reg, n % 3 + 1});
-                const uint32_t is_ge = m.op(OpIEqual, b, {clip_modes_[n], ge}), is_lt = m.op(OpIEqual, b, {clip_modes_[n], lt});
-                const uint32_t value = m.op(OpSelect, f32, {is_ge, d, m.op(OpSelect, f32, {is_lt, m.op(OpFNegate, f32, {d}), one})});
-                m.emit(OpStore, {m.op(OpAccessChain, ptr, {clip_distance_, m.constant_int(static_cast<int32_t>(n))}), value});
-            }
-        }
-        for (unsigned o = 1; o < 17; ++o)
-            if (output_vars_[o]) m.emit(OpStore, {output_vars_[o], m.op(OpLoad, vec4, {outputs_local_[o]})});
-        m.emit(OpReturn, {});
-        m.end_function();
-        m.entry_point(kExecutionVertex, fn, "main", interface_);
-
-        out.spirv = m.words();
-        out.inputs = inputs_;
-        out.outputs = outputs_;
-        out.clip_planes = clip_planes_;
-        if (constants_indexed_) out.constants_first = 0, out.constants_end = kVertexConstants;
-        else if (constants_low_ <= constants_high_) out.constants_first = constants_low_, out.constants_end = constants_high_ + 1;
-        return out;
     }
 
-private:
     uint32_t source(const VpInsn& in, unsigned k) {
         const VpSource& s = in.src[k];
         uint32_t v = 0;
@@ -416,6 +446,8 @@ private:
     std::array<uint32_t, 32> temps_{};
     std::array<uint32_t, 2> cc_{}, address_{};
     uint32_t constants_ = 0, push_ = 0, position_ = 0, point_size_ = 0;
+    uint32_t constants_before_ = 0;            // the motion form's: the last frame's constants
+    std::array<uint32_t, 2> motion_vars_{};    // ...and its two positions, this frame's and the last's
     std::vector<uint32_t> interface_;
 };
 
@@ -768,9 +800,10 @@ std::expected<Translation, std::string> translate(const CgProgram& program, cons
     try {
         if (program.vertex) {
             if (variant.flat || variant.two_sided) refuse("a flat or two-sided form of a vertex program");
+            if (variant.motion && variant.clip) refuse("a motion form of a vertex program with clip distances");
             return VertexTranslator(program, variant).run();
         }
-        if (variant.clip) refuse("a clip form of a fragment program");
+        if (variant.clip || variant.motion) refuse("a clip or motion form of a fragment program");
         return FragmentTranslator(program, variant).run();
     } catch (const Failure& f) {
         return std::unexpected(std::format("the {} program at {:#x}: {}", program.vertex ? "vertex" : "fragment", program.address, f.why));

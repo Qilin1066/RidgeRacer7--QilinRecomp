@@ -84,6 +84,7 @@ int main() {
     changed.smooth = false;
     changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3;
     changed.texture_packs = false, changed.dump_textures = true, changed.aspect_ratio = "21:9", changed.interpolate = true;
+    changed.fsr3 = "balanced", changed.fsr3_frame_generation = true;
     changed.hud = "stretched", changed.hud_placement = "custom", changed.hud_inset_x = 12, changed.hud_inset_y = 25;
     changed.look = host::Look::crt;
     changed.scanlines = 45, changed.mask = 0;
@@ -105,6 +106,13 @@ int main() {
               back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
               back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,
           "the window and the picture");
+    check(back.fsr3 == "balanced" && back.fsr3_frame_generation && fsr3_ratio(back) == 1.7f && fsr3_ratio(d) == 0.0f && d.fsr3 == "off" &&
+              !d.fsr3_frame_generation,
+          "FSR 3, off by default");
+    {
+        Settings t;
+        check(!parse_settings("[display]\nfsr3 = ultra\n", t, error), "an unknown FSR 3 mode is refused");
+    }
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
     check(back.hud == "stretched" && back.hud_placement == "custom" && back.hud_inset_x == 12 && back.hud_inset_y == 25, "the HUD's place");
@@ -120,10 +128,15 @@ int main() {
     set_console_settings(console);
     check(console_settings().nickname == "Racing PS3", "the console's settings, given to the system");
     {
-        const host::Picture p = picture_of(back);
+        Settings no_fsr3 = back;
+        no_fsr3.fsr3 = "off";
+        const host::Picture p = picture_of(no_fsr3);
         check(p.scaling == host::Scaling::integer && !p.smooth && p.look == host::Look::crt && p.scanlines == 0.45f && p.mask == 0.0f &&
                   !p.vsync && !p.match_refresh && p.variable_refresh && p.smaa && p.fsr && p.sharpness == 0.35f && !p.low_latency,
               "the picture as the display takes it");
+        Settings with = back;
+        with.fsr3 = "native";
+        check(!picture_of(with).smaa, "no SMAA with FSR 3");
     }
     {
         Settings t;

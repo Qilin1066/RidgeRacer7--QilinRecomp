@@ -205,6 +205,24 @@ void test_clip() {
     CHECK(variant_number(Variant{.clip = true}) == 1 && variant_of(true, 1).clip && !variant_of(true, 2).clip && !variant_of(false, 1).clip);
 }
 
+void test_motion() {
+    // The motion form (FSR 3's motion vectors): the program run on two blocks of constants, set 0 bindings 0 and 1, and both
+    // positions at locations 0 and 1, the position built in too; no other output.
+    const CgProgram vp = vertex_reading_constants({{3, false}, {7, false}});
+    const auto plain = translate(vp);
+    const auto motion = translate(vp, Variant{.motion = true});
+    CHECK(plain && motion);
+    if (!plain || !motion) return;
+    write_out("vs_motion", motion->spirv);
+    const std::vector<uint32_t> bindings = decorated(motion->spirv, 33);  // Binding
+    CHECK(decorated(plain->spirv, 33).size() == 1 && bindings.size() == 2);
+    CHECK(at_location(motion->spirv, 0) != 0 && at_location(motion->spirv, 1) != 0 && has_built_in(motion->spirv, 0));
+    CHECK(motion->constants_first == plain->constants_first && motion->constants_end == plain->constants_end);
+    // Not with clip distances, nor for a fragment program.
+    CHECK(!translate(vp, Variant{.clip = true, .motion = true}) && !translate(fragment_reading(1), Variant{.motion = true}));
+    CHECK(variant_number(Variant{.motion = true}) == 2 && variant_of(true, 2).motion && !variant_of(true, 1).motion && !variant_of(false, 2).motion);
+}
+
 }  // namespace
 
 int main() {
@@ -212,6 +230,7 @@ int main() {
     test_two_sided();
     test_clip();
     test_constants_read();
+    test_motion();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

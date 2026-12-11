@@ -41,15 +41,19 @@ namespace qilin::rsx {
 //   vertex programs: 1 clip distances (ClipDistance[6], for SET_USER_CLIP_PLANE_CONTROL: plane n's distance is the
 //     program's output FOGC's y, z, w for planes 0 to 2 and PSZ's for 3 to 5, *a stated reading of NV40's, as Mesa's
 //     driver writes them*; each plane's test is specialisation constant n, 0 off, 1 kept where its distance is below 0
-//     (LT), 2 where it is 0 or more (GE): the pipeline's state, so one module serves every combination).
+//     (LT), 2 where it is 0 or more (GE): the pipeline's state, so one module serves every combination);
+//     2 motion (FSR 3's motion vectors: the program run twice, on this frame's constants at set 0, binding 0 and on the
+//     last frame's at binding 1, a block of 468 vec4 each; both positions, through the viewport's conversion, written at
+//     locations 0 and 1, the first also as the position; nothing else), for 3D programs (four constants or more).
 struct Variant {
     bool flat = false;
     bool two_sided = false;
     bool clip = false;
+    bool motion = false;
 };
-constexpr unsigned variant_number(const Variant& v) { return (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
+constexpr unsigned variant_number(const Variant& v) { return v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
 constexpr Variant variant_of(bool vertex, unsigned number) {
-    return vertex ? Variant{false, false, number == 1} : Variant{(number & 1) != 0, (number & 2) != 0, false};
+    return vertex ? Variant{false, false, number == 1, number == 2} : Variant{(number & 1) != 0, (number & 2) != 0, false, false};
 }
 constexpr unsigned kVariants = 4;  // numbers 0 (the plain form) to 3
 

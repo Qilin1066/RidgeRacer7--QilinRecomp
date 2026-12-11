@@ -198,9 +198,9 @@ Settings default_settings() {
 
 bool apply_preset(Settings& s, const std::string& name) {
     if (name == "original" || name == "low-end") {
-        s.render_resolution = 1, s.anisotropy = 1, s.smaa = false, s.fsr = false;
+        s.render_resolution = 1, s.anisotropy = 1, s.smaa = false, s.fsr = false, s.fsr3 = "off", s.fsr3_frame_generation = false;
     } else if (name == "desktop") {
-        s.render_resolution = 2, s.anisotropy = 16, s.smaa = false, s.fsr = false;
+        s.render_resolution = 2, s.anisotropy = 16, s.smaa = false, s.fsr = false, s.fsr3 = "off", s.fsr3_frame_generation = false;
     } else {
         return false;
     }
@@ -212,7 +212,7 @@ host::Picture picture_of(const Settings& s) {
     host::Picture p;
     p.scaling = s.scaling;
     p.smooth = s.smooth;
-    p.smaa = s.smaa, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
+    p.smaa = s.smaa && fsr3_ratio(s) == 0.0f, p.fsr = s.fsr, p.sharpness = float(s.sharpness) / 100.0f;
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
@@ -358,6 +358,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.smaa)) return false;
             } else if (name == "fsr") {
                 if (!boolean(s.fsr)) return false;
+            } else if (name == "fsr3") {
+                if (v != "off" && v != "native" && v != "quality" && v != "balanced" && v != "performance")
+                    return fail("fsr3 is off, native, quality, balanced or performance");
+                s.fsr3 = v;
+            } else if (name == "fsr3_frame_generation") {
+                if (!boolean(s.fsr3_frame_generation)) return false;
             } else if (name == "sharpness") {
                 if (!number(s.sharpness, 0, 100)) return false;
             } else if (name == "look") {
@@ -382,7 +388,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y anisotropy texture_packs dump_textures interpolate smaa fsr sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (preset fullscreen monitor scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -544,6 +550,12 @@ std::string settings_text(const Settings& s) {
         "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
+        "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"
+        "# quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and upscaled), with the sharpness\n"
+        "# above; in place of smaa. fsr3_frame_generation: with fsr3, FSR 3's frame between each two of the game's (120\n"
+        "# frames a second on a fast display, in place of interpolate).\n"
+        "fsr3 = " + s.fsr3 + "\n"
+        "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
         "sharpness = " + std::to_string(s.sharpness) + "\n"
         "# Its look: plain, or crt (a CRT television: raster lines and phosphor stripes). For crt, how dark the\n"
         "# gaps between lines are and how strong the stripes, 0 to 100.\n"
@@ -628,6 +640,11 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     }
     if (!ok) std::filesystem::remove(tmp, ec);
     return ok;
+}
+
+float fsr3_ratio(const Settings& s) {
+    // (AMD's ratios for its quality modes.)
+    return s.fsr3 == "native" ? 1.0f : s.fsr3 == "quality" ? 1.5f : s.fsr3 == "balanced" ? 1.7f : s.fsr3 == "performance" ? 2.0f : 0.0f;
 }
 
 float widescreen_factor(const Settings& s, float screen_aspect) {

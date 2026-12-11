@@ -69,7 +69,8 @@ jobs:
                    kit/include/qilin/rt/cpu.hpp kit/include/qilin/rt/lifted.hpp kit/include/qilin/rt/shaders.hpp kit/build-flags.txt kit/game.txt \
                    kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe "LICENSES/$PACKAGE/LICENSE.txt" \
                    LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" LICENSES/volk/LICENSE.md \
-                   LICENSES/FreeType/FTL.TXT LICENSES/FFmpeg/COPYING.LGPLv2.1 LICENSES/FFmpeg/README.txt; do
+                   LICENSES/FreeType/FTL.TXT LICENSES/FFmpeg/COPYING.LGPLv2.1 LICENSES/FFmpeg/README.txt \
+                   LICENSES/FidelityFX-FSR3/license.md; do
             [ -f "$top/$f" ] || { echo "missing: $f" >&2; exit 1; }
           done
           tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"

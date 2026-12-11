@@ -122,6 +122,13 @@ void renderer_set_anisotropy(uint32_t at_least);
 // draws again, with their vertex constants (the matrices that place things) halfway; roughly twice the GPU's work. Any
 // thread; from the next flip.
 void renderer_set_interpolation(bool on);
+// AMD FSR 3 (fsr3/, AMD FidelityFX SDK v2.4.0) on the race's 3D scene, before its 2D (docs/runtime.md, "FSR 3"): `ratio`
+// 0 off, 1 anti-aliasing at the render resolution, 1.5 to 2 the scene drawn that many times smaller each way and upscaled
+// (the settings' fsr3: fsr3_ratio); `sharpness` RCAS's, 0 to 1; `frame_generation`, FSR 3's frame between each two of the
+// game's (Frame::between, in place of renderer_set_interpolation's). Any thread; from the next flip.
+void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation);
+// Whether this GPU can run FSR 3 (storage images without a format); false before renderer_start.
+bool renderer_fsr3_available();
 // The render resolution, a whole multiple of the game's (1 to 4; the settings' render_resolution): the surfaces are drawn
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).

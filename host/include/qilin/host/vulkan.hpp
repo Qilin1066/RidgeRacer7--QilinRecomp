@@ -45,6 +45,9 @@ struct Gpu {
     bool fill_non_solid = false;
     // Clip distances written by shaders (shaderClipDistance), for user clip planes: likewise.
     bool clip_distance = false;
+    // Storage images read and written without a format in the shader (shaderStorageImageReadWithoutFormat and
+    // ...WriteWithoutFormat, both): AMD FSR 3's compute passes need them.
+    bool storage_without_format = false;
     // VK_KHR_present_id + VK_KHR_present_wait: the display can wait until a
     // frame is on screen, to keep at most one queued behind it (latency).
     bool present_wait = false;

@@ -41,7 +41,7 @@ for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || f
 ls "$kit"/lib/lib*_kit.a > /dev/null || fail "no kit/lib/lib<game>_kit.a"
 [ -n "$(ls "$top/LICENSES")" ] || fail "LICENSES is empty"
 for f in zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" volk/LICENSE.md FreeType/FTL.TXT \
-         FFmpeg/COPYING.LGPLv2.1 FFmpeg/README.txt; do
+         FFmpeg/COPYING.LGPLv2.1 FFmpeg/README.txt FidelityFX-FSR3/license.md; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
 head -c 8 "$kit/icon.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "kit/icon.png isn't a PNG"

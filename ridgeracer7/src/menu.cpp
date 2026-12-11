@@ -665,15 +665,36 @@ void Menu::display_page() {
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     {
         // The game computes 60 frames a second; 120 is a picture drawn between each two of them (renderer.hpp).
-        static const char* const kRates[] = {"60 (original)", "120 (a frame drawn between each two of the game's)"};
-        int rate = s_.interpolate ? 1 : 0;
-        if (ImGui::Combo("Frame rate", &rate, kRates, 2)) s_.interpolate = rate == 1, renderer_set_interpolation(s_.interpolate);
-        ImGui::TextDisabled(s_.interpolate ? "(for a 120 Hz or faster display, with vsync; twice the graphics work, half a frame later)"
-                                           : "(each of the game's frames as it comes)");
+        // With FSR 3 on, the frame between can be FSR 3's own (frame generation: renderer_set_fsr3).
+        static const char* const kRates[] = {"60 (original)", "120 (a frame drawn between each two of the game's)", "120 (AMD FSR 3 frame generation)"};
+        const bool fsr3 = fsr3_ratio(s_) > 0.0f;
+        int rate = fsr3 && s_.fsr3_frame_generation ? 2 : s_.interpolate ? 1 : 0;
+        if (ImGui::Combo("Frame rate", &rate, kRates, fsr3 ? 3 : 2))
+            s_.interpolate = rate == 1, s_.fsr3_frame_generation = rate == 2, renderer_set_interpolation(s_.interpolate);
+        ImGui::TextDisabled(rate == 2 ? "(for a 120 Hz or faster display, with vsync; made from the last two frames, half a frame later)"
+                            : rate == 1 ? "(for a 120 Hz or faster display, with vsync; twice the graphics work, half a frame later)"
+                                        : "(each of the game's frames as it comes)");
     }
+    {
+        // AMD FSR 3 on the race's 3D scene, before its HUD (renderer_set_fsr3, set from the settings by the window's loop).
+        static const char* const kModes[] = {"Off", "Native (anti-aliasing only)", "Quality (1.5x upscaled)", "Balanced (1.7x upscaled)",
+                                             "Performance (2x upscaled)"};
+        static const char* const kNames[] = {"off", "native", "quality", "balanced", "performance"};
+        int fsr3_mode = 0;
+        for (int i = 0; i < 5; ++i)
+            if (s_.fsr3 == kNames[i]) fsr3_mode = i;
+        ImGui::BeginDisabled(!renderer_fsr3_available());
+        if (ImGui::Combo("AMD FSR 3", &fsr3_mode, kModes, 5)) s_.fsr3 = kNames[fsr3_mode];
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled(!renderer_fsr3_available() ? "(this graphics device lacks storage images without a format)"
+                                                       : "(temporal anti-aliasing of the 3D, the HUD drawn after it)");
+    }
+    ImGui::BeginDisabled(fsr3_ratio(s_) > 0.0f);
     ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa);
+    ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("(smooths jagged edges)");
+    ImGui::TextDisabled(fsr3_ratio(s_) > 0.0f ? "(not with FSR 3)" : "(smooths jagged edges)");
     ImGui::BeginDisabled(!display_.fsr_available());
     ImGui::Checkbox("AMD FSR 1 upscaling", &s_.fsr);
     ImGui::EndDisabled();
@@ -681,7 +702,7 @@ void Menu::display_page() {
     ImGui::TextDisabled(!display_.fsr_available()                    ? "(this graphics device has no compute shaders)"
                         : s_.scaling == host::Scaling::integer ? "(not at whole multiples)"
                                                                : "(where the picture is shown larger than it's drawn)");
-    if (s_.fsr) {
+    if (s_.fsr || fsr3_ratio(s_) > 0.0f) {
         int sharp = int(s_.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = unsigned(sharp);
     }

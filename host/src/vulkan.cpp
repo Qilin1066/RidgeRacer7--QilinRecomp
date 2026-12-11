@@ -255,6 +255,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     g.fill_non_solid = have.fillModeNonSolid;
     f2.features.shaderClipDistance = have.shaderClipDistance;
     g.clip_distance = have.shaderClipDistance;
+    g.storage_without_format = have.shaderStorageImageReadWithoutFormat && have.shaderStorageImageWriteWithoutFormat;
+    f2.features.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat = g.storage_without_format ? VK_TRUE : VK_FALSE;
     if (have.samplerAnisotropy) g.max_anisotropy = g.properties.limits.maxSamplerAnisotropy;
     g.logic_op = have.logicOp;
     g.wide_lines = have.wideLines;

@@ -110,6 +110,12 @@ struct Settings {
     bool smaa = false;                // SMAA 1x anti-aliasing
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn
     unsigned sharpness = 80;          // FSR's sharpening, 0-100
+    // AMD FSR 3 on the race's 3D scene, before its 2D: off, native (anti-aliasing at the render resolution), quality,
+    // balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller each way and upscaled), sharpened by
+    // `sharpness`; not with smaa. With it, fsr3_frame_generation: FSR 3's frame between each two of the game's (in place
+    // of interpolate's).
+    std::string fsr3 = "off";
+    bool fsr3_frame_generation = false;
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
@@ -155,6 +161,8 @@ std::string settings_text(const Settings& s);
 // How many times wider than the game's 16:9 the aspect_ratio setting makes the picture (1 for 16:9; auto: the
 // screen's shape, `screen_aspect` its width over its height, never narrower than 16:9, at most 4).
 float widescreen_factor(const Settings& s, float screen_aspect);
+// How many times smaller FSR 3 draws the scene each way (1: native); 0 when it is off.
+float fsr3_ratio(const Settings& s);
 // The HUD's insets the settings ask for, as fractions of the picture (0-0.25 each; 0, 0 when original).
 void hud_insets(const Settings& s, float& across, float& down);
 // ridgeracer7.ini in `folder`: read it, or write the defaults there if it's

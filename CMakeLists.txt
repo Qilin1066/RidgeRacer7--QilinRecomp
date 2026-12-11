@@ -486,6 +486,9 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/pause.cpp
     ridgeracer7/src/renderer.cpp
     ridgeracer7/src/renderer_pipelines.cpp
+    ridgeracer7/src/fsr3/fsr3_fg.cpp
+    ridgeracer7/src/fsr3/fsr3_inputs.cpp
+    ridgeracer7/src/fsr3/fsr3_upscale.cpp
     ridgeracer7/src/render_formats.cpp
     ridgeracer7/src/render_state.cpp
     ridgeracer7/src/textures.cpp
@@ -512,6 +515,23 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/video.cpp
 )
 target_include_directories(ridgeracer7_machine PUBLIC ridgeracer7/src)
+# AMD FSR 3's compiled passes (fsr3_upscale_spirv.inc, fsr3_fg_spirv.inc) and AMD's licence: the files named in
+# ridgeracer7/src/fsr3/third_party.txt, each fetched once into the build folder and checked against its SHA-256.
+set(RR7_FSR3_SOURCES ${CMAKE_BINARY_DIR}/_deps/fsr3)
+file(STRINGS ridgeracer7/src/fsr3/third_party.txt fsr3_pins REGEX "^[0-9a-f]")
+foreach(pin IN LISTS fsr3_pins)
+    separate_arguments(pin)
+    list(GET pin 0 pin_hash)
+    list(GET pin 1 pin_path)
+    list(GET pin 2 pin_url)
+    if(NOT EXISTS ${RR7_FSR3_SOURCES}/${pin_path})
+        file(DOWNLOAD ${pin_url} ${RR7_FSR3_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
+    endif()
+endforeach()
+# The upscaler also runs FSR 1's RCAS (host/src/fsr_constants.hpp) for its sharpening.
+set_source_files_properties(ridgeracer7/src/fsr3/fsr3_upscale.cpp PROPERTIES INCLUDE_DIRECTORIES
+                            "${CMAKE_CURRENT_SOURCE_DIR}/host/src;${RR7_FSR3_SOURCES}")
+set_source_files_properties(ridgeracer7/src/fsr3/fsr3_fg.cpp PROPERTIES INCLUDE_DIRECTORIES "${RR7_FSR3_SOURCES}")
 # Vulkan structures are written {sType} with the rest zeroed: the idiom, not a mistake (as host/'s sources).
 if(NOT QILIN_REAL_MSVC)
     set_source_files_properties(ridgeracer7/src/renderer.cpp ridgeracer7/src/renderer_pipelines.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
@@ -540,7 +560,7 @@ endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
 add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
-    ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
+    ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
     ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)

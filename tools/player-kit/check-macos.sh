@@ -30,6 +30,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$kit/include/qilin/rt/cpu.hpp" "$kit/include/qilin/rt/lifted.hpp" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
          "$contents/Resources/LICENSES/FreeType/FTL.TXT" "$contents/Resources/LICENSES/FFmpeg/COPYING.LGPLv2.1" \
+         "$contents/Resources/LICENSES/FidelityFX-FSR3/license.md" \
          "$contents/Resources/LICENSES/MoltenVK/LICENSE.txt" "$contents/Resources/LICENSES/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/cereal-LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/qilin/rt/cpu.hpp" "$ios_kit/include/qilin/rt/lifted.hpp" \

@@ -1,0 +1,33 @@
+#version 450
+// FSR 3's motion vectors from the depth buffer (fsr3_inputs.cpp): each pixel
+// of the scene, at its depth, carried to where the camera saw it in the
+// frame before by one matrix (the game's side makes it from the camera's,
+// in doubles), less where it is now, in render pixels: the last frame's
+// position less this one's, without the jitter, as FSR 3 takes it.
+// Moving objects get the camera's motion only. Compiled once to SPIR-V by
+// tools/gen/fsr3_motion_spirv.sh (fsr3_motion_spirv.inc, committed).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth;  // the depth aspect, point sampled
+layout(set = 0, binding = 1, rg16f) uniform writeonly image2D motion;
+
+layout(push_constant) uniform Motion {
+    // Rows of the reprojection: (x, y, depth, 1) in this frame's render
+    // pixels, unjittered, to the homogeneous position in the last frame's.
+    vec4 rows[4];
+    vec2 jitter;  // this frame's, render pixels (the image is moved by it)
+    uvec2 size;   // the render size
+    uint valid;   // 0: no camera known, no motion
+} pc;
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.size.x || id.y >= pc.size.y) return;
+    vec2 m = vec2(0.0);
+    if (pc.valid != 0u) {
+        const vec4 here = vec4(vec2(id) + 0.5 - pc.jitter, texelFetch(depth, ivec2(id), 0).r, 1.0);
+        const vec4 there = vec4(dot(pc.rows[0], here), dot(pc.rows[1], here), dot(pc.rows[2], here), dot(pc.rows[3], here));
+        if (there.w > 1e-6) m = there.xy / there.w - here.xy;
+    }
+    imageStore(motion, ivec2(id), vec4(m, 0.0, 0.0));
+}

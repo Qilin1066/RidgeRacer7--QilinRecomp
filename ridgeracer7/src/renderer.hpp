@@ -133,6 +133,7 @@ bool renderer_fsr3_available();
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
+void renderer_set_original_display(bool original);
 // Widescreen: pictures `wide` times as wide as the game's (1: none; from the next renderer_start), its display buffers'
 // size (cellGcmSetDisplayBuffer: the surfaces that size are made wider). The game's 3D is widened by its own projection
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad

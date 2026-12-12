@@ -17,7 +17,6 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 - **Anti-aliasing and upscaling** — SMAA, AMD FSR 1 upscaling with adjustable sharpening, AMD FSR 3 temporal anti-aliasing, upscaling and frame generation of the 3D scene, and 2x to 16x anisotropic filtering for sharp roads into the distance
 - **Texture packs** — replacement PNGs at any size, loaded without holding up a frame; the game's own textures can be saved out to make one
 - **A CRT look** — raster lines and phosphor stripes, each adjustable
-- **Presets** — original, low-end (a Raspberry Pi 4-class board) and desktop, each a starting point for the settings below it
 
 ### Performance
 
@@ -32,6 +31,8 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 - **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
+
+In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The internal render resolution and widescreen layout are selected at launch.
 
 ## Status
 
@@ -50,7 +51,7 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | 🔨 priorities not honoured yet |
-| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (presets, render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, a frame rate of 60 or 120 by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
+| Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, a frame rate of 60 or 120 by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
 | iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space; `docs/platforms.md`) |

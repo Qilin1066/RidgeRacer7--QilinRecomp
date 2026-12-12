@@ -1203,6 +1203,7 @@ std::string renderer_vulkan_calls(double flips) {
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<bool> g_interpolate{false};   // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
+std::atomic<bool> g_original_display{false};
 void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump) {
     if (g_renderer) g_renderer->packs.configure(load, dump);
 }
@@ -1210,6 +1211,7 @@ void renderer_reload_texture_packs() {
     if (g_renderer) g_renderer->packs.reload();
 }
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
+void renderer_set_original_display(bool original) { g_original_display.store(original, std::memory_order_relaxed); }
 std::atomic<float> g_widescreen{1.0f};
 std::atomic<uint32_t> g_display_width{0}, g_display_height{0};
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
@@ -3792,7 +3794,10 @@ void submit_flip_commands(Renderer& r) {
 namespace {
 // A flip's picture: an image (a surface's in TRANSFER_SRC_OPTIMAL, as the flush before left it; or FSR 3's frame made, in
 // GENERAL) copied into the next of the frames' images, in the flip's command buffer (begun). Its number. g_pending_mutex held.
-int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, uint32_t height) {
+int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, uint32_t height, uint32_t decimate = 1) {
+    const uint32_t source_width = width, source_height = height;
+    width = std::max(1u, width / decimate);
+    height = std::max(1u, height / decimate);
     const host::Gpu& gpu = *r.gpu;
     const int index = static_cast<int>(r.next_frame);
     // (Three in turn; six with interpolated frames, two a flip, so that each is kept as long.)
@@ -3819,10 +3824,19 @@ int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, 
         host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
     }
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkImageCopy copy{};
-    copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    copy.extent = {width, height, 1};
-    vkCmdCopyImage(r.flip_cmd, from, layout, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    const VkImageSubresourceLayers colour{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    if (decimate == 1) {
+        VkImageCopy copy{};
+        copy.srcSubresource = copy.dstSubresource = colour;
+        copy.extent = {width, height, 1};
+        vkCmdCopyImage(r.flip_cmd, from, layout, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    } else {
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = colour;
+        blit.srcOffsets[1] = {int32_t(source_width), int32_t(source_height), 1};
+        blit.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
+        vkCmdBlitImage(r.flip_cmd, from, layout, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    }
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     return index;
 }
@@ -3857,9 +3871,11 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     width = surface.hx(width), height *= r.scale;
     // Interpolated frames: one between the last frame and this first, shown half a frame before it (main.cpp). FSR 3's
     // frame generation's, where it is on and ran this frame; else the game's draws again, halfway.
-    const bool generating = r.fsr3.fg && r.fsr3.ran;
+    const bool original = g_original_display.load(std::memory_order_relaxed);
+    const uint32_t decimate = original ? r.scale : 1;
+    const bool generating = !original && r.fsr3.fg && r.fsr3.ran;
     const SurfaceEntry* between = nullptr;
-    if (!generating && g_interpolate.load(std::memory_order_relaxed) && replay_frame(r))
+    if (!original && !generating && g_interpolate.load(std::memory_order_relaxed) && replay_frame(r))
         if (const auto shadow = r.shadows.find({address, 8u, pitch, 0u}); shadow != r.shadows.end() && shadow->second.shadow_replay == r.replays &&
                                                                           shadow->second.image.width >= width && shadow->second.image.height >= height)
             between = &shadow->second;
@@ -3871,11 +3887,11 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         if (between) between_index = frame_from(r, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height);
         else if (generating && fsr3_make_between(r, surface, width, height))
             between_index = frame_from(r, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height);
-        index = frame_from(r, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height);
+        index = frame_from(r, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, decimate);
         submit_flip_commands(r);
     }
     if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
-    present_frame(Frame{nullptr, index, width, height});
+    present_frame(Frame{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)});
     return true;
 }
 

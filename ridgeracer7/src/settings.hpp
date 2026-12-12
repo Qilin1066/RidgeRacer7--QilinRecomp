@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -84,8 +85,7 @@ const ConsoleSettings& console_settings();
 
 struct Settings {
     // [display]
-    // A preset sets the enhancements (apply_preset): original, low-end or desktop. Keys after it in the file override it.
-    std::string preset = "original";
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
@@ -152,9 +152,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error);
 // The same, reading on past problems: each bad line said in `errors` and left
 // out (its setting stays the default), every good one kept.
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors);
-// Sets a preset's enhancements, and its name: original (the game's own picture), low-end (the same: a Raspberry Pi
-// 4-class board), desktop (twice the game's resolution, 16x anisotropic filtering). False for an unknown name.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 

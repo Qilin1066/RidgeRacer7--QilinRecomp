@@ -66,6 +66,17 @@ HostInput keys(std::initializer_list<const char*> held) {
 }  // namespace
 
 int main() {
+    {
+        rr7::Settings display;
+        display.render_resolution = 3;
+        display.anisotropy = 8;
+        const std::string saved = rr7::settings_text(display);
+        rr7::set_original_display(display, true);
+        check(display.render_resolution == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(rr7::settings_text(display) == saved, "Original does not change the saved picture settings");
+        rr7::set_original_display(display, false);
+        check(display.render_resolution == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+    }
     test_cross_game_settings();
     // ---- The file ----
     const Settings d = default_settings();
@@ -140,7 +151,7 @@ int main() {
     }
     {
         Settings t;
-        check(parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", t, error) && t.preset == "desktop" && t.render_resolution == 2 &&
+        check(parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", t, error) && t.render_resolution == 2 &&
                   t.anisotropy == 4,
               "a preset, and a key after it overriding it");
         check(!parse_settings("[display]\npreset = ultra\n", t, error), "an unknown preset");

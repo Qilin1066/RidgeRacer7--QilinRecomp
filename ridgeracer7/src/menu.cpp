@@ -604,6 +604,12 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
 #if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
@@ -633,16 +639,6 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Picture");
-    {
-        static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
-        if (ImGui::BeginCombo("Preset", s_.preset.c_str())) {
-            for (const char* p : kPresets)
-                if (ImGui::Selectable(p, s_.preset == p)) apply_preset(s_, p);
-            ImGui::EndCombo();
-        }
-        ImGui::SameLine();
-        ImGui::TextDisabled("(sets the render resolution, filtering and smoothing below)");
-    }
     int mode = int(s_.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(host::Scaling::integer));
     ImGui::SameLine();

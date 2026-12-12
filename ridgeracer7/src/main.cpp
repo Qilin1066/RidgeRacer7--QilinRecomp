@@ -469,7 +469,8 @@ int main(int argc, char** argv) {
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
         rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
         display.set_stick_deadzone(settings.stick_deadzone);
-        rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
+        rr7::renderer_set_anisotropy(settings.anisotropy);
+        rr7::renderer_set_original_display(bool(settings.enhanced_display));
         rr7::renderer_set_interpolation(settings.interpolate);
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
         {

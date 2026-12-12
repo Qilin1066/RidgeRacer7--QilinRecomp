@@ -1,0 +1,106 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Ridge Racer 7",
+  "repo": "Qilin1066/RidgeRacer7--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Ridge Racer 7 (BLUS30001, revision 01.02) — USA",
+      "help": "Select your extracted PS3 disc folder containing PS3_GAME and the decrypted EBOOT.elf in PS3_GAME/USRDIR. Use an edition supported by the recomp.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "PS3_GAME/PARAM.SFO"
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Ridge Racer 7.exe",
+      "Play Ridge Racer 7",
+      "Ridge Racer 7.app"
+    ],
+    "args": [
+      "--recomplauncher-play",
+      "--save-env=RIDGERACER7_SAVE_DIR"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Ridge Racer 7.exe",
+      "Play Ridge Racer 7",
+      "Ridge Racer 7.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--save-env=RIDGERACER7_SAVE_DIR",
+      "--disc=game:{input:game}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/ridgeracer7.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/dev_hdd0/home"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}

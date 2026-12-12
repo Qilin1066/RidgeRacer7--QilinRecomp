@@ -161,6 +161,7 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
+cp "$root/recomplauncher.json" "$image/recomplauncher.json"
 ln -s /Applications "$image/Applications"
 rm -f "$out"
 made=no
@@ -171,5 +172,10 @@ for attempt in 1 2 3; do
     sleep 5
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
+# Also ship the signed app as a portable archive for RecompLauncher.
+zip_out="${out%.dmg}-universal.zip"
+rm "$image/Applications"
+rm -f "$zip_out"
+ditto -c -k "$image" "$zip_out"
 rm -rf "$stage"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

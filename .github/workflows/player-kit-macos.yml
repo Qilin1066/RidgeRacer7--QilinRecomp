@@ -132,7 +132,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
-          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+          path: |
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos-universal.zip
           retention-days: 14
 
   # The same download on an Intel Mac: the x86_64 half, and Apple clang's
@@ -181,12 +183,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           dmg="$PACKAGE-$VERSION-macos.dmg"
+          zip="$PACKAGE-$VERSION-macos-universal.zip"
+          test -f "$zip" || exit 1
           mac="On a Mac (macOS 14.5 or newer, Apple silicon or Intel): download $dmg, open it and drag $TITLE.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"$TITLE was blocked\" and confirm; macOS asks only once. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer."
           attach() {
             # The Windows and Linux workflows attach theirs to the same release:
             # whichever comes first creates it.
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber || return 1
+              gh release upload "$GITHUB_REF_NAME" "$dmg" "$zip" --clobber || return 1
               # Another workflow wrote the notes: add the Mac's steps once.
               body=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body) || return 1
               case "$body" in
@@ -194,7 +198,7 @@ jobs:
                 *) gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$mac" || return 1 ;;
               esac
             else
-              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Ridge Racer 7 QilinRecomp $VERSION" \
+              gh release create "$GITHUB_REF_NAME" "$dmg" "$zip" --title "Ridge Racer 7 QilinRecomp $VERSION" \
                 --notes "$mac You need your own copy of the game, $DISC: choose its folder in the app (or drag it onto the window), and the first start builds the game from it. Changes: CHANGELOG.md."
             fi
           }

@@ -534,7 +534,8 @@ set_source_files_properties(ridgeracer7/src/fsr3/fsr3_upscale.cpp PROPERTIES INC
 set_source_files_properties(ridgeracer7/src/fsr3/fsr3_fg.cpp PROPERTIES INCLUDE_DIRECTORIES "${RR7_FSR3_SOURCES}")
 # Vulkan structures are written {sType} with the rest zeroed: the idiom, not a mistake (as host/'s sources).
 if(NOT QILIN_REAL_MSVC)
-    set_source_files_properties(ridgeracer7/src/renderer.cpp ridgeracer7/src/renderer_pipelines.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    set_source_files_properties(ridgeracer7/src/renderer.cpp ridgeracer7/src/renderer_pipelines.cpp
+                                ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 if(NOT TARGET qilin_host)
     message(FATAL_ERROR "the game's machine needs the host layer: configure with -DQILIN_HOST=ON")

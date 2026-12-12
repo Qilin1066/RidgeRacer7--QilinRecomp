@@ -1811,7 +1811,7 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
         const bool sampled = r.depth_sampled;
         e.image = host::Image::create(gpu, e.hx(width), height * r.scale, r.depth_format,
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                          (sampled ? VK_IMAGE_USAGE_SAMPLED_BIT : VkImageUsageFlags{0}));
+                                          (sampled ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : VkImageUsageFlags{0}));
         if (r.scale > 1 || e.wide) e.native = host::Image::create(gpu, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         e.staging = readback_buffer(gpu, VkDeviceSize{width} * height * 5, e.coherent);
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};

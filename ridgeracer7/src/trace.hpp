@@ -17,6 +17,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <chrono>
 #include <cstdint>
 
@@ -71,6 +73,8 @@ enum class State { waiting, recording, stopped };
 struct Buffer {
     std::atomic<State> state{State::waiting};
     std::atomic<uint64_t> writers{0};
+    std::mutex writers_mutex;
+    std::condition_variable writers_done;
     Event* events = nullptr;
     uint64_t capacity = 0;
     std::atomic<uint64_t> next{0};
@@ -83,11 +87,8 @@ inline bool on() { return g_buffer.state.load(std::memory_order_relaxed) == Stat
 
 inline void stop_recording() {
     g_buffer.state.store(State::stopped);
-    uint64_t active = g_buffer.writers.load();
-    while (active) {
-        g_buffer.writers.wait(active);
-        active = g_buffer.writers.load();
-    }
+    std::unique_lock lock(g_buffer.writers_mutex);
+    g_buffer.writers_done.wait(lock, [] { return g_buffer.writers.load() == 0; });
 }
 
 inline uint64_t now_ns() {
@@ -103,8 +104,10 @@ inline void note_at(uint64_t t, Kind kind, uint32_t key = 0, uint32_t arg = 0, u
         const uint64_t i = g_buffer.next.fetch_add(1, std::memory_order_relaxed);
         if (i < g_buffer.capacity) g_buffer.events[i] = {t, t_thread, key, arg, kind, flags};
     }
-    if (g_buffer.writers.fetch_sub(1) == 1 && g_buffer.state.load() == State::stopped)
-        g_buffer.writers.notify_all();
+    if (g_buffer.writers.fetch_sub(1) == 1 && g_buffer.state.load() == State::stopped) {
+        std::lock_guard lock(g_buffer.writers_mutex);
+        g_buffer.writers_done.notify_all();
+    }
 }
 inline void note(Kind kind, uint32_t key = 0, uint32_t arg = 0, uint16_t flags = 0) {
     if (on()) note_at(now_ns(), kind, key, arg, flags);

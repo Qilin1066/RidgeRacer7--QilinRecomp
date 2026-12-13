@@ -176,12 +176,15 @@ void file_semantics() {
     std::filesystem::create_directory(directory);
     std::u8string name;
     for (int i = 0; i < 90; ++i) name += u8"\u4fdd";
-    { std::ofstream output(directory / std::filesystem::path(name)); check(bool(output), "create a long UTF-8 name"); }
+    std::error_code long_name_error;
+    const bool long_name_created = std::filesystem::create_directory(directory / std::filesystem::path(name), long_name_error);
+    check(long_name_created || long_name_error == std::errc::filename_too_long, "create a long UTF-8 name if supported by the host");
     load_path("/dev_hdd0/large-name");
     check(call("cellFsOpendir", {0x1000, 0x2000}) == rr7::kOk, "open the long-name directory");
     fd = rr7::load32(0x2000);
     check(call("cellFsReaddir", {fd, 0, kResult}) == rr7::kEfault, "directory reads check the result pointer");
-    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
+    if (long_name_created)
+        check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
     check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
 }

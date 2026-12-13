@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <barrier>
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
@@ -47,11 +47,12 @@ int main() {
            call(remove_ldd, driver) == not_found, "Shutdown discards driver registrations");
 
     std::array<uint64_t, 8> results{};
-    std::barrier ready(static_cast<std::ptrdiff_t>(results.size()));
+    std::atomic<size_t> ready{results.size()};
     std::array<std::thread, results.size()> threads;
     for (size_t i = 0; i < threads.size(); ++i) {
         threads[i] = std::thread([&, i] {
-            ready.arrive_and_wait();
+            ready.fetch_sub(1);
+            while (ready.load() != 0) std::this_thread::yield();
             results[i] = call(extra, driver);
         });
     }

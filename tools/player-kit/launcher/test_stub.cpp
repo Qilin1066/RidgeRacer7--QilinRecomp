@@ -118,6 +118,23 @@ int identify(const fs::path& input, const std::string& build) {
                     is.c_str(), is.c_str(), build.c_str());
         return 3;
     }
+    if (text == "identify trailing") {
+        std::printf("{\"ok\":true,\"title\":\"Wrong\"}\nfinished\n");
+        return 0;
+    }
+    if (text == "identify invalid field") {
+        std::printf("{\"ok\":true,\"title\":12}\n");
+        return 0;
+    }
+    if (text == "identify invalid exit") {
+        std::printf("{\"ok\":true,\"title\":\"Unverified\"}\n");
+        return 3;
+    }
+    if (text == "identify oversized") {
+        std::string padding((1 << 20) + 1, ' ');
+        std::printf("%s{\"ok\":true}\n", padding.c_str());
+        return 0;
+    }
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
@@ -160,6 +177,7 @@ int extract(const fs::path& image, const fs::path& out) {
     std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
     std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
     if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
+    if (text == "wiiimage mutate") std::ofstream(image, std::ios::binary | std::ios::app) << " changed by fixture";
     return 0;
 }
 
@@ -287,9 +305,14 @@ int main(int argc, char** argv) {
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
+            if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
             std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;
+        }
+        if (std::getenv("QILIN_STUB_EMPTY_LINK")) {
+            std::ofstream empty(target, std::ios::binary);
+            return 0;
         }
         fs::copy_file(native(self), target, fs::copy_options::overwrite_existing);
         std::error_code runnable;

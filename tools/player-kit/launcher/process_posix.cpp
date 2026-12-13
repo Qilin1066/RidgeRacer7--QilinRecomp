@@ -42,6 +42,9 @@ std::string shell_quote(std::string_view s) {
 // The build tools still running (each its own process group).
 std::mutex g_mutex;
 std::set<int> g_tools;
+#if !defined(__linux__)
+std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
+#endif
 
 }  // namespace
 
@@ -86,12 +89,14 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     envp.push_back(nullptr);
 
     const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_TRUNC);
+    // Standard input is /dev/null, never the launcher's own (as on Windows).
     const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (in < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
     const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(command.out.c_str(), flags, 0644);
     if (out < 0) {
         const int e = errno;
-        if (in >= 0) close(in);
-        return std::unexpected("can't write " + command.out.string() + ": " + std::strerror(e));
+        close(in);
+        return std::unexpected("can't write " + (command.out.empty() ? std::string("/dev/null") : command.out.string()) + ": " + std::strerror(e));
     }
     int err = out;
     if (!command.err.empty() && command.err != command.out) {
@@ -99,16 +104,39 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         if (err < 0) {
             const int e = errno;
             close(out);
-            if (in >= 0) close(in);
+            close(in);
             return std::unexpected("can't write " + command.err.string() + ": " + std::strerror(e));
         }
     }
     const std::string cwd = command.cwd.string();
     // A pipe that closes on exec: the child writes errno into it if exec fails.
+    // It must be close-on-exec from the start: the build's workers start
+    // compilers at once, and one forked between another's pipe() and its
+    // fcntl() would keep that pipe's write end for its whole compile, so the
+    // other's read below would wait for it. Linux makes it so in one call;
+    // macOS has no pipe2, so pipe, flags and fork happen under one lock.
     int report[2];
-    if (pipe(report) != 0) return std::unexpected(std::string("can't start a program: ") + std::strerror(errno));
+#if defined(__linux__)
+    std::unique_lock<std::mutex> fork_lock;
+    if (pipe2(report, O_CLOEXEC) != 0) {
+        const int e = errno;
+        close(in);
+        close(out);
+        if (err != out) close(err);
+        return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
+    }
+#else
+    std::unique_lock fork_lock(g_fork_mutex);
+    if (pipe(report) != 0) {
+        const int e = errno;
+        close(in);
+        close(out);
+        if (err != out) close(err);
+        return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
+    }
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
+#endif
 
     const pid_t parent = getpid();
     const pid_t pid = fork();
@@ -121,7 +149,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
 #endif
         }
         if (command.low_priority) setpriority(PRIO_PROCESS, 0, 10);
-        if (in >= 0) dup2(in, 0);
+        dup2(in, 0);
         dup2(out, 1);
         dup2(err, 2);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
@@ -136,8 +164,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     }
     (void)parent;
     const int fork_errno = errno;
+    if (fork_lock.owns_lock()) fork_lock.unlock();
     close(report[1]);
-    if (in >= 0) close(in);
+    close(in);
     close(out);
     if (err != out) close(err);
     if (pid < 0) {
@@ -194,7 +223,9 @@ void forget_tool(int pid) {
 bool Process::running() {
     if (pid_ < 0 || done_) return false;
     int status = 0;
-    const pid_t r = waitpid(pid_, &status, WNOHANG);
+    pid_t r;
+    do r = waitpid(pid_, &status, WNOHANG);
+    while (r < 0 && errno == EINTR);  // a signal isn't its end (as wait() has it)
     if (r == 0) return true;
     done_ = true;
     code_ = r == pid_ ? exit_code(status) : 255;

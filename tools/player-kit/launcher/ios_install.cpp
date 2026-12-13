@@ -953,7 +953,11 @@ bool IosInstall::draw(const Kit& kit) {
     if (ImGui::Button("Check again")) run(kit, Task::Checking);
     if (details) {
         ImGui::SameLine();
-        if (ImGui::Button("Show build.log")) open_with_system(ios_log(kit));
+        if (ImGui::Button("Show build.log"))
+            if (const auto opened = open_with_system(ios_log(kit)); !opened) {
+                const std::lock_guard lock(mutex_);
+                if (result_.find("build.log can't be opened") == std::string::npos) result_ += " (build.log can't be opened: " + opened.error() + ".)";
+            }
     }
     ImGui::SameLine();
     if (ImGui::Button("Back")) open_ = false;

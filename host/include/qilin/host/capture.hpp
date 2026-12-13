@@ -32,6 +32,9 @@ public:
     bool ok() const { return ok_; }
 
 private:
+    bool header(const std::string& name, uint64_t size);
+    bool pad(uint64_t size);
+    std::filesystem::path file_;
     std::FILE* out_ = nullptr;
     bool ok_ = false;
 };

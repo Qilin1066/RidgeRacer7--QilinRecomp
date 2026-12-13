@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 
 namespace qilin::host {
 
@@ -16,6 +17,9 @@ struct Rect {
 // never more than half its height: then as tall as that allows. A margin of
 // 1.5% of the window's smaller side keeps it off the edges.
 inline Rect corner_inset(float window_w, float window_h, float fraction, float aspect) {
+    if (!std::isfinite(window_w) || !std::isfinite(window_h) || !std::isfinite(fraction) ||
+        !std::isfinite(aspect) || window_w <= 0 || window_h <= 0 || aspect <= 0)
+        return {};
     fraction = std::clamp(fraction, 0.05f, 0.5f);
     float w = window_w * fraction, h = w / aspect;
     if (h > window_h * 0.5f) h = window_h * 0.5f, w = h * aspect;
@@ -26,7 +30,7 @@ inline Rect corner_inset(float window_w, float window_h, float fraction, float a
 // Where (px, py) falls in `r`: 0 to 1 across and down. False outside it (u
 // and v are then left as they were).
 inline bool point_in(const Rect& r, float px, float py, float& u, float& v) {
-    if (r.w <= 0 || r.h <= 0 || px < r.x || py < r.y || px >= r.x + r.w || py >= r.y + r.h) return false;
+    if (!(r.w > 0 && r.h > 0 && px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h)) return false;
     u = (px - r.x) / r.w;
     v = (py - r.y) / r.h;
     return true;

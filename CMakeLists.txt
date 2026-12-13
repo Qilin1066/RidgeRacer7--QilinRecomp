@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/pinned_sources.cmake")
 # macOS: what players run (the runtime) is built for macOS 10.15, the oldest
 # macOS a Vulkan 1.3 MoltenVK runs on; so runtime code avoids std::format,
 # which Apple's libc++ only has from 13.3. The developer tools (qilin, the
@@ -171,11 +172,52 @@ enable_testing()
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
 find_package(Threads REQUIRED)
-add_executable(ridgeracer7_gamedata_test ridgeracer7/tests/gamedata_test.cpp ridgeracer7/src/gamedata.cpp)
-target_include_directories(ridgeracer7_gamedata_test PRIVATE runtime/include ridgeracer7/src)
+add_executable(ridgeracer7_trace_test ridgeracer7/tests/trace_test.cpp ridgeracer7/src/trace.cpp host/src/cache_file.cpp)
+target_include_directories(ridgeracer7_trace_test PRIVATE recomp/src ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_trace_test PRIVATE qilin_rt qilin_game qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_trace_concurrent COMMAND ridgeracer7_trace_test)
+set_tests_properties(ridgeracer7_trace_concurrent PROPERTIES ENVIRONMENT "RR7_TRACE=0-2;RR7_TRACE_EVENTS=1024" TIMEOUT 15)
+add_test(NAME ridgeracer7_trace_bad_range COMMAND ridgeracer7_trace_test invalid)
+set_tests_properties(ridgeracer7_trace_bad_range PROPERTIES ENVIRONMENT "RR7_TRACE=1-2omitted" WILL_FAIL TRUE TIMEOUT 15)
+add_test(NAME ridgeracer7_trace_bad_capacity COMMAND ridgeracer7_trace_test invalid)
+set_tests_properties(ridgeracer7_trace_bad_capacity PROPERTIES ENVIRONMENT "RR7_TRACE=1-2;RR7_TRACE_EVENTS=-1" WILL_FAIL TRUE TIMEOUT 15)
+add_executable(ridgeracer7_gamedata_test ridgeracer7/tests/gamedata_test.cpp ridgeracer7/src/gamedata.cpp host/src/cache_file.cpp)
+target_include_directories(ridgeracer7_gamedata_test PRIVATE runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_gamedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_gamedata_test COMMAND ridgeracer7_gamedata_test)
 set_tests_properties(ridgeracer7_gamedata_test PROPERTIES TIMEOUT 20)
+add_executable(ridgeracer7_sysutil_test ridgeracer7/tests/sysutil_test.cpp
+    ridgeracer7/src/sysutil.cpp ridgeracer7/src/net.cpp ridgeracer7/src/np.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_sysutil_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_sysutil_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_sysutil_test COMMAND ridgeracer7_sysutil_test)
+add_executable(ridgeracer7_pad_import_test ridgeracer7/tests/pad_import_test.cpp ridgeracer7/src/pad.cpp)
+target_include_directories(ridgeracer7_pad_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_pad_import_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_pad_import_test COMMAND ridgeracer7_pad_import_test)
+add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_test.cpp
+    ridgeracer7/src/memory.cpp ridgeracer7/src/mempool.cpp ridgeracer7/src/kernel_sched.cpp
+    runtime/src/memory.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_memory_import_test COMMAND ridgeracer7_memory_import_test)
+set_tests_properties(ridgeracer7_memory_import_test PROPERTIES TIMEOUT 15)
+add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
+    ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_timer_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_timer_test COMMAND ridgeracer7_timer_test)
+set_tests_properties(ridgeracer7_timer_test PROPERTIES TIMEOUT 15)
+
+add_executable(ridgeracer7_usbd_test ridgeracer7/tests/usbd_test.cpp ridgeracer7/src/usbd.cpp)
+target_include_directories(ridgeracer7_usbd_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_usbd_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_usbd_test COMMAND ridgeracer7_usbd_test)
+set_tests_properties(ridgeracer7_usbd_test PROPERTIES TIMEOUT 15)
+add_executable(ridgeracer7_rtc_test ridgeracer7/tests/rtc_test.cpp ridgeracer7/src/rtc.cpp)
+target_include_directories(ridgeracer7_rtc_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_rtc_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_rtc_test COMMAND ridgeracer7_rtc_test)
 # The downloads' launcher (tools/player-kit/launcher, the same files in every QilinRecomp project, copied unchanged from
 # Toy Commander's: ADOPTING.md there): its core and tests here, its program in the host section below (where SDL3, Dear
 # ImGui and volk are known). Its build test runs the real build with stand-in children, and qilin's identify.
@@ -185,7 +227,7 @@ add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
     ridgeracer7/src/fs.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_game qilin_warnings Threads::Threads)  # (qilin_game: title.hpp's content helpers, for fs.cpp)
-foreach(case open read-close threads stack)
+foreach(case open read-close files threads stack)
     add_test(NAME ridgeracer7_runtime_io_${case} COMMAND ridgeracer7_runtime_io_test ${case})
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 20)
 endforeach()
@@ -203,11 +245,11 @@ foreach(case tasks group)
 endforeach()
 # The scheduler and the synchronisation objects' waking orders, with guest memory stood in.
 add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
-    ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp)
+    ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
 target_include_directories(ridgeracer7_sched_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Threads)
 foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking free mutex-fifo mutex-priority semaphore-fifo
-        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout events-fifo events-priority events-cancel stress hold)
+        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
     set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -354,16 +396,7 @@ if(QILIN_HOST)
     # (host/src/post.cpp, as Mario Kart Double Dash's recomp has them): the files named in
     # host/shaders/post/third_party.txt, each fetched once and checked against its SHA-256.
     set(QILIN_POST_SOURCES ${CMAKE_BINARY_DIR}/_deps/qilin_post)
-    file(STRINGS host/shaders/post/third_party.txt post_pins REGEX "^[0-9a-f]")
-    foreach(pin IN LISTS post_pins)
-        separate_arguments(pin)
-        list(GET pin 0 pin_hash)
-        list(GET pin 1 pin_path)
-        list(GET pin 2 pin_url)
-        if(NOT EXISTS ${QILIN_POST_SOURCES}/${pin_path})
-            file(DOWNLOAD ${pin_url} ${QILIN_POST_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
-        endif()
-    endforeach()
+    qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp host/src/audio.cpp
                 host/src/paths.cpp host/src/capture.cpp host/src/image.cpp)
@@ -458,6 +491,17 @@ FetchContent_MakeAvailable(freetype)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 include(cmake/ffmpeg.cmake)
 
+add_executable(ridgeracer7_font_test ridgeracer7/tests/font_test.cpp ridgeracer7/src/font.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_font_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_include_directories(ridgeracer7_font_test SYSTEM PRIVATE $<TARGET_PROPERTY:freetype,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(ridgeracer7_font_test PRIVATE freetype qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_font_test COMMAND ridgeracer7_font_test)
+
+add_executable(ridgeracer7_atrac_test ridgeracer7/tests/atrac_test.cpp ridgeracer7/src/atrac.cpp)
+target_include_directories(ridgeracer7_atrac_test PRIVATE recomp/src runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_atrac_test PRIVATE qilin_ffmpeg qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_atrac_test COMMAND ridgeracer7_atrac_test)
+
 add_executable(ridgeracer7_film_test ridgeracer7/tests/film_test.cpp ridgeracer7/src/guest_thread.cpp)
 target_include_directories(ridgeracer7_film_test PRIVATE runtime/include recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_film_test PRIVATE qilin_ffmpeg qilin_warnings Threads::Threads)
@@ -518,16 +562,7 @@ target_include_directories(ridgeracer7_machine PUBLIC ridgeracer7/src)
 # AMD FSR 3's compiled passes (fsr3_upscale_spirv.inc, fsr3_fg_spirv.inc) and AMD's licence: the files named in
 # ridgeracer7/src/fsr3/third_party.txt, each fetched once into the build folder and checked against its SHA-256.
 set(RR7_FSR3_SOURCES ${CMAKE_BINARY_DIR}/_deps/fsr3)
-file(STRINGS ridgeracer7/src/fsr3/third_party.txt fsr3_pins REGEX "^[0-9a-f]")
-foreach(pin IN LISTS fsr3_pins)
-    separate_arguments(pin)
-    list(GET pin 0 pin_hash)
-    list(GET pin 1 pin_path)
-    list(GET pin 2 pin_url)
-    if(NOT EXISTS ${RR7_FSR3_SOURCES}/${pin_path})
-        file(DOWNLOAD ${pin_url} ${RR7_FSR3_SOURCES}/${pin_path} EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
-    endif()
-endforeach()
+qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src/fsr3/third_party.txt" "${RR7_FSR3_SOURCES}")
 # The upscaler also runs FSR 1's RCAS (host/src/fsr_constants.hpp) for its sharpening.
 set_source_files_properties(ridgeracer7/src/fsr3/fsr3_upscale.cpp PROPERTIES INCLUDE_DIRECTORIES
                             "${CMAKE_CURRENT_SOURCE_DIR}/host/src;${RR7_FSR3_SOURCES}")
@@ -541,6 +576,11 @@ if(NOT TARGET qilin_host)
     message(FATAL_ERROR "the game's machine needs the host layer: configure with -DQILIN_HOST=ON")
 endif()
 target_link_libraries(ridgeracer7_machine PUBLIC qilin_game qilin_rt qilin_host PRIVATE qilin_warnings freetype qilin_ffmpeg)
+add_executable(ridgeracer7_audio_import_test ridgeracer7/tests/audio_import_test.cpp ridgeracer7/src/audio.cpp)
+target_include_directories(ridgeracer7_audio_import_test PRIVATE recomp/src ridgeracer7/src)
+target_link_libraries(ridgeracer7_audio_import_test PRIVATE qilin_rt qilin_host qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_audio_imports COMMAND ridgeracer7_audio_import_test)
+set_tests_properties(ridgeracer7_audio_imports PROPERTIES TIMEOUT 10)
 if(WIN32)
     target_link_libraries(ridgeracer7_machine PRIVATE dbghelp)  # (RR7_PROFILE's host threads' names: host_profile.cpp)
 endif()
@@ -572,6 +612,10 @@ if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
+add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)
+add_test(NAME ridgeracer7_optional_features COMMAND ridgeracer7_rsx_bench --frames 1 --optional-features)
+add_test(NAME ridgeracer7_optional_features_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --optional-features-fallback)
 add_test(NAME ridgeracer7_float_texture COMMAND ridgeracer7_rsx_bench --frames 2 --float-texture)
 add_test(NAME ridgeracer7_float_textures COMMAND ridgeracer7_rsx_bench --frames 2 --float-textures)
 add_test(NAME ridgeracer7_float_textures_workers COMMAND ridgeracer7_rsx_bench --frames 2 --float-textures)
@@ -594,6 +638,12 @@ set_tests_properties(ridgeracer7_rsx_bench_pipelines_ahead PROPERTIES FIXTURES_R
 # The pipelines built in (pipeline_seed.inc): whole, and of the key version the renderer reads (else they go unused).
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    add_test(NAME ridgeracer7_fsr3_sdk_regressions COMMAND Python3::Interpreter -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/fsr3_sdk_test.py)
+    add_test(NAME ridgeracer7_pipeline_seed_regressions COMMAND Python3::Interpreter -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/pipeline_seed_test.py)
+    add_test(NAME ridgeracer7_frame_trace_reader COMMAND Python3::Interpreter -B
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/frame_trace_test.py)
     add_test(NAME ridgeracer7_bench_arguments COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/check/bench_arguments_test.py
              "$<TARGET_FILE:ridgeracer7_rsx_bench>")
     add_test(NAME ridgeracer7_pipeline_seed COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/make_pipeline_seed.py

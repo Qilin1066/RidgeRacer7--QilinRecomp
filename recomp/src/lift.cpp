@@ -1012,6 +1012,13 @@ private:
         const auto s64 = [&](unsigned n) { return std::format("static_cast<int64_t>({})", R(n)); };
         const auto u32 = [&](unsigned n) { return std::format("static_cast<uint32_t>({})", R(n)); };
 
+        if (in.link_next(pc)) {
+            std::string pre;
+            if (in.op == Op::bc && !(in.rd() & 4)) pre = std::format("{} -= 1ull; ", CTR());
+            line(std::format("{}{} = {};", pre, LR(), hex64(pc + 4)));
+            return true;
+        }
+
         switch (in.op) {
         // ---------------------------------------------------------------- integer arithmetic
         case Op::addi: result(d, a ? R(a) + plus(in.simm()) : imm64(in.simm())); return true;

@@ -2,6 +2,7 @@
 #include "crash_report.hpp"
 
 #include <chrono>
+#include <ctime>
 #include <fstream>
 
 #include "kit_text.hpp"
@@ -36,7 +37,20 @@ bool capture_timestamp(std::string_view stem) {
     for (std::size_t i = 0; i < stem.size(); ++i) {
         if (i != 8 && (stem[i] < '0' || stem[i] > '9')) return false;
     }
-    return true;
+    const auto number = [&](std::size_t offset, std::size_t count) {
+        int value = 0;
+        while (count-- > 0) value = value * 10 + (stem[offset++] - '0');
+        return value;
+    };
+    const auto year = std::chrono::year(number(0, 4));
+    const auto month = std::chrono::month(static_cast<unsigned>(number(4, 2)));
+    const auto day = std::chrono::day(static_cast<unsigned>(number(6, 2)));
+    return (year / month / day).ok() && year != std::chrono::year(0) &&
+           number(9, 2) < 24 && number(11, 2) < 60 && number(13, 2) < 60;
+}
+
+bool capture_piece(const fs::path& name) {
+    return name == "trace.txt" || name.extension() == ".png" || name.extension() == ".pam";
 }
 
 std::expected<void, std::string> stage_capture(const fs::path& captures, const fs::path& stage) {
@@ -56,6 +70,20 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         const std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
         // A directory beside a TAR means the runtime did not finish packing it.
         if (!capture_timestamp(stamp) || stamp < latest_time || (stamp == latest_time && archive)) continue;
+        std::error_code item_error;
+        if (archive) {
+            const auto size = entry.file_size(item_error);
+            if (item_error || size == 0) continue;
+        } else {
+            bool has_capture = false;
+            for (auto part = fs::directory_iterator(entry.path(), item_error); !item_error && part != end; part.increment(item_error)) {
+                if (capture_piece(part->path().filename()) && fs::is_regular_file(part->symlink_status(item_error))) {
+                    has_capture = true;
+                    break;
+                }
+            }
+            if (!has_capture) continue;
+        }
         latest = entry.path();
         latest_time = stamp;
     }
@@ -72,7 +100,7 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
             const fs::path name = it->path().filename();
             const auto status = it->symlink_status(ec);
             if (ec) break;
-            if (fs::is_regular_file(status) && (name == "trace.txt" || name.extension() == ".png" || name.extension() == ".pam")) {
+            if (fs::is_regular_file(status) && capture_piece(name)) {
                 fs::copy_file(it->path(), target / name, ec);
                 if (ec) break;
             }
@@ -104,28 +132,56 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     if (ec) return std::unexpected("Can't find the report folder: " + ec.message());
     fs::create_directories(long_path(reports), ec);
     if (ec) return std::unexpected("Can't create the report folder: " + ec.message());
-    const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
-    const std::string name = "crash-" + std::to_string(stamp);
-    const fs::path stage = reports / (name + ".tmp");
-    if (!fs::create_directory(long_path(stage), ec)) {
-        return std::unexpected("Can't create a staging folder: " + (ec ? ec.message() : std::string("already exists")));
+    // crash-<YYYYMMDD-HHMMSS> in local time, as the game names its captures (a
+    // name the player can read and sort), and -2, -3... for another in the same second.
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool have_time = localtime_s(&local, &now) == 0;
+#else
+    const bool have_time = localtime_r(&now, &local) != nullptr;
+#endif
+    char when[32] = "unknown-time";
+    if (have_time) std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", &local);
+    std::string name;
+    fs::path stage;
+    for (int n = 1; n <= 100; ++n) {
+        name = "crash-" + std::string(when) + (n > 1 ? "-" + std::to_string(n) : std::string());
+        const fs::path candidate = reports / (name + ".tmp");
+        if (!fs::create_directory(long_path(candidate), ec)) {
+            if (ec && ec != std::errc::file_exists) return std::unexpected("Can't create a staging folder: " + ec.message());
+            continue;
+        }
+        // Check after reserving the name so another reporter cannot publish
+        // this archive between the check and reservation.
+        const auto destination = fs::symlink_status(long_path(reports / (name + ".tar.gz")), ec);
+        if (destination.type() == fs::file_type::not_found) {
+            stage = candidate;
+            break;
+        }
+        const ReportStage occupied{candidate};
+        if (ec) return std::unexpected("Can't inspect the report destination: " + ec.message());
     }
+    if (stage.empty()) return std::unexpected("Can't reserve a name for another report from this second.");
     const ReportStage cleanup{stage};
     const fs::path contents = stage / "contents";
     fs::create_directory(long_path(contents), ec);
     if (ec) return std::unexpected("Can't create a staging folder: " + ec.message());
 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
-    const std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
+    std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
                                  "\nHost: " + release_asset_suffix() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
                                  "\nExit: " + describe_exit(exit_code) + "\n";
-    if (const auto saved = write_file(long_path(contents / "report.txt"), metadata); !saved) return std::unexpected(saved.error());
     for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {
-        if (const auto copied = stage_log(log, contents); !copied) return std::unexpected(copied.error());
+        if (const auto copied = stage_log(log, contents); !copied)
+            metadata += "Log unavailable: " + copied.error() + "\n";
     }
-    if (!captures.empty())
-        if (const auto copied = stage_capture(captures, contents); !copied) return std::unexpected(copied.error());
+    if (!captures.empty()) {
+        if (const auto copied = stage_capture(captures, contents); !copied)
+            metadata += "Capture incomplete: " + copied.error() + "\n";
+    }
+    if (const auto saved = write_file(long_path(contents / "report.txt"), metadata); !saved) return std::unexpected(saved.error());
 
     const fs::path temporary = stage / "report.tar.gz";
     if (const auto packed = pack_staged(temporary, contents); !packed) return std::unexpected("Can't pack the report: " + packed.error());

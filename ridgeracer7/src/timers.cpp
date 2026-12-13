@@ -1,21 +1,18 @@
-// Timers (system calls 70, 71 and 73 to 76): a timer, once connected to an
+// Timers (system calls 70 to 76): a timer, once connected to an
 // event queue and started, sends that queue an event when its time comes,
 // once or every period.
-//
-// Their numbers are among the ten the table of names couldn't confirm
-// (syscall_names.hpp); the game's use of them fits: 70 is given a pointer
-// for an id, 75 a timer, a queue, a name and two numbers, 73 a timer, a time
-// a few milliseconds past the system time, and a period.
 //
 // One host thread serves every timer: it sleeps until the earliest is due, precisely (a condition variable's timeout on
 // Windows is whole milliseconds), and is woken early by any change to the timers.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <new>
+#include <system_error>
 #include <thread>
 
 #include "events.hpp"
 #include "kernel.hpp"
-#include "qilin/rt/report.hpp"
 
 namespace rr7 {
 
@@ -32,11 +29,45 @@ std::mutex g_mutex;  // guards every timer, and the table
 Parker g_changed;    // the service thread's: woken when a timer changes
 std::map<uint32_t, Timer> g_timers;
 uint32_t g_next_id = 0x11000001u;
-std::thread g_service;
+
+struct Service {
+    std::atomic<bool> stopping{false};
+    std::thread worker;
+    ~Service() {
+        if (!worker.joinable()) return;
+        stopping = true;
+        g_changed.unpark();
+        worker.join();
+    }
+};
+Service g_service;
+
+uint64_t saturated_add(uint64_t base, uint64_t delta) {
+    return base + std::min(delta, UINT64_MAX - base);
+}
+
+void check_connection(Timer& timer) {
+    if (timer.queue && !event_queue_exists(timer.queue)) {
+        timer.queue = 0;
+        timer.running = false;
+    }
+}
+
+void expire(Timer& timer, uint64_t now) {
+    if (!timer.running || now < timer.due) return;
+    if (send_event(timer.queue, {timer.source, timer.data1, timer.data2, timer.due}) == kEsrch) {
+        timer.queue = 0;
+        timer.running = false;
+    } else if (timer.period && timer.due < UINT64_MAX) {
+        timer.due = saturated_add(timer.due, timer.period);
+    } else {
+        timer.running = false;
+    }
+}
 
 void serve() {
     std::unique_lock lock(g_mutex);
-    for (;;) {  // (for the life of the process, which ends without unwinding: machine.cpp)
+    while (!g_service.stopping) {
         // The earliest timer due, if any is running.
         Timer* next = nullptr;
         for (auto& [id, timer] : g_timers)
@@ -51,9 +82,7 @@ void serve() {
             lock.lock();
             continue;  // (the table may have changed: look again)
         }
-        if (next->queue) send_event(next->queue, {next->source, next->data1, next->data2, 0});  // a full queue loses the event, as on the console
-        if (next->period) next->due += next->period;
-        else next->running = false;
+        expire(*next, now);
     }
 }
 
@@ -65,14 +94,29 @@ Timer* find(uint64_t id) {
 // sys_timer_create(sys_timer_t* id)
 void sys_timer_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]);
-    if (!out) {
+    if (!out || uint64_t{out} + 4 > (uint64_t{1} << 32)) {
         c.r[3] = kEfault;
         return;
     }
     const std::lock_guard lock(g_mutex);
-    const uint32_t id = g_next_id++;
-    g_timers.emplace(id, Timer{});
-    if (!g_service.joinable()) g_service = std::thread(serve);
+    const uint32_t id = g_next_id;
+    if (!id) {
+        c.r[3] = kEagain;
+        return;
+    }
+    try {
+        g_timers.emplace(id, Timer{});
+        if (!g_service.worker.joinable()) g_service.worker = std::thread(serve);
+    } catch (const std::bad_alloc&) {
+        g_timers.erase(id);
+        c.r[3] = kEagain;
+        return;
+    } catch (const std::system_error&) {
+        g_timers.erase(id);
+        c.r[3] = kEagain;
+        return;
+    }
+    ++g_next_id;
     store32(out, id);
     c.r[3] = kOk;
 }
@@ -85,8 +129,9 @@ void sys_timer_destroy(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
+    check_connection(*timer);
     if (timer->queue) {
-        c.r[3] = 0x80010015u;  // EISCONN
+        c.r[3] = kEisconn;
         return;
     }
     g_timers.erase(static_cast<uint32_t>(c.r[3]));
@@ -94,28 +139,68 @@ void sys_timer_destroy(Cpu& c) {
     c.r[3] = kOk;
 }
 
-// _sys_timer_start(id, when, period): at the system time `when`, then every `period` microseconds if that isn't 0.
-void sys_timer_start(Cpu& c) {
+void sys_timer_get_information(Cpu& c) {
+    const auto out = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
     Timer* timer = find(c.r[3]);
     if (!timer) {
         c.r[3] = kEsrch;
         return;
     }
+    if (!out || uint64_t{out} + 24 > (uint64_t{1} << 32)) {
+        c.r[3] = kEfault;
+        return;
+    }
+    check_connection(*timer);
+    expire(*timer, system_time());
+    store64(out, timer->running ? timer->due : 0);
+    store64(out + 8, timer->running ? timer->period : 0);
+    store32(out + 16, timer->running ? 1 : 0);
+    store32(out + 20, 0);
+    c.r[3] = kOk;
+}
+
+// _sys_timer_start(id, when, period): at the system time `when`, then every `period` microseconds if that isn't 0.
+void sys_timer_start(Cpu& c) {
+    const uint64_t base = c.r[4], period = c.r[5];
+    if (period && period < 100) {
+        c.r[3] = kEinval;
+        return;
+    }
+    const std::lock_guard lock(g_mutex);
+    Timer* timer = find(c.r[3]);
+    if (!timer) {
+        c.r[3] = kEsrch;
+        return;
+    }
+    check_connection(*timer);
+    if (!timer->queue) {
+        c.r[3] = kEnotconn;
+        return;
+    }
+    const uint64_t now = system_time();
+    expire(*timer, now);
     if (timer->running) {
         c.r[3] = kEbusy;
         return;
     }
     if (!timer->queue) {
-        c.r[3] = 0x80010016u;  // ENOTCONN
+        c.r[3] = kEnotconn;
         return;
     }
-    const uint64_t period = c.r[5];
-    if (period != 0 && period < 100) {
-        c.r[3] = kEinval;
+    if (!period && now >= base) {
+        c.r[3] = kEtimedout;
         return;
     }
-    timer->due = c.r[4];
+    uint64_t first = base;
+    if (period) {
+        first = saturated_add(base ? base : now, period);
+        if (first < now) {
+            const uint64_t remainder = (now - first) % period;
+            first = saturated_add(now, remainder ? period - remainder : 0);
+        }
+    }
+    timer->due = first;
     timer->period = period;
     timer->running = true;
     g_changed.unpark();
@@ -130,6 +215,7 @@ void sys_timer_stop(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
+    expire(*timer, system_time());
     timer->running = false;
     g_changed.unpark();
     c.r[3] = kOk;
@@ -143,11 +229,17 @@ void sys_timer_connect_event_queue(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    if (timer->queue) {
-        c.r[3] = 0x80010015u;  // EISCONN
+    const auto queue = static_cast<uint32_t>(c.r[4]);
+    if (!event_queue_exists(queue)) {
+        c.r[3] = kEsrch;
         return;
     }
-    timer->queue = static_cast<uint32_t>(c.r[4]);
+    check_connection(*timer);
+    if (timer->queue) {
+        c.r[3] = kEisconn;
+        return;
+    }
+    timer->queue = queue;
     // With no name given, the event says it came from the process and the timer.
     timer->source = c.r[5] ? c.r[5] : (uint64_t{1} << 32) | static_cast<uint32_t>(c.r[3]);
     timer->data1 = c.r[6];
@@ -163,10 +255,12 @@ void sys_timer_disconnect_event_queue(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
+    check_connection(*timer);
     if (!timer->queue) {
-        c.r[3] = 0x80010016u;  // ENOTCONN
+        c.r[3] = kEnotconn;
         return;
     }
+    expire(*timer, system_time());
     timer->queue = 0;
     timer->running = false;
     g_changed.unpark();
@@ -174,7 +268,8 @@ void sys_timer_disconnect_event_queue(Cpu& c) {
 }
 
 constexpr NativeSystemCall kCalls[] = {
-    {70, sys_timer_create}, {71, sys_timer_destroy}, {73, sys_timer_start}, {74, sys_timer_stop}, {75, sys_timer_connect_event_queue},
+    {70, sys_timer_create}, {71, sys_timer_destroy}, {72, sys_timer_get_information},
+    {73, sys_timer_start}, {74, sys_timer_stop}, {75, sys_timer_connect_event_queue},
     {76, sys_timer_disconnect_event_queue},
 };
 

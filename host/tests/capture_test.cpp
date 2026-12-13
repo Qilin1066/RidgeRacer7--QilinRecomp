@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -41,6 +42,8 @@ int main() {
         }
     const std::vector<uint8_t> png = png_rgb(rgba.data(), w, h);
     const uint8_t signature[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    check(png_rgb(nullptr, w, h).empty() && png_rgb(rgba.data(), 0, h).empty() &&
+          png_rgb(rgba.data(), UINT32_MAX, h).empty(), "invalid dimensions or missing pixels cannot create a PNG");
     check(png.size() > 8 && std::memcmp(png.data(), signature, 8) == 0, "the PNG signature");
     // Walk the chunks: lengths, CRCs, and the image data inflated by hand (stored blocks).
     std::vector<uint8_t> z;
@@ -88,7 +91,7 @@ int main() {
         }
     check(pixels, "the lines: unfiltered RGB, as given");
 
-    const std::filesystem::path file = std::filesystem::temp_directory_path() / "qilin_capture_test.tar";
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
     {
         TarWriter tar(file);
         tar.add("capture/info.txt", "hello\n", 6);
@@ -118,9 +121,40 @@ int main() {
     check(header_ok(1024, "capture/empty", 0) && header_ok(1536, "capture/block.bin", 512), "an empty file and one of exactly a block");
     {
         TarWriter tar(file);
+        check(!tar.ok() && !tar.close(), "an existing capture is kept");
+    }
+    check(std::filesystem::exists(file) && std::filesystem::file_size(file) == t.size(),
+          "refusing an existing capture preserves its bytes");
+
+    auto invalid = file;
+    invalid += ".invalid";
+    {
+        TarWriter tar(invalid);
         tar.add(std::string(100, 'n'), "x", 1);
         check(!tar.ok() && !tar.close(), "a name too long for the header is refused, not cut short");
     }
+    check(!std::filesystem::exists(invalid), "failed captures are removed");
+    {
+        TarWriter tar(invalid);
+        tar.add(std::string("x\0y", 3), "x", 1);
+        check(!tar.ok() && !tar.close(), "an embedded NUL is refused");
+    }
+    {
+        TarWriter tar(invalid);
+        tar.add("invalid", nullptr, 1);
+        check(!tar.ok() && !tar.close(), "a missing data buffer is refused");
+    }
+    if constexpr (sizeof(size_t) >= 8) {
+        TarWriter tar(invalid);
+        tar.add("oversize", "x", static_cast<size_t>(uint64_t{1} << 33));
+        check(!tar.ok() && !tar.close(), "a size too large for ustar is refused");
+    }
+    {
+        TarWriter tar(invalid);
+        check(!tar.add_file("directory", file.parent_path()) && tar.ok(), "a directory is skipped");
+        check(tar.add_file("input.tar", file), "the source file is copied into the archive");
+    }
+    check(!std::filesystem::exists(invalid), "unfinished captures are removed");
     std::error_code ec;
     std::filesystem::remove(file, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

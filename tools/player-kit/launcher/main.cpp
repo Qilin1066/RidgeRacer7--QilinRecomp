@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -94,10 +95,11 @@ bool big_button(const char* label, float width = 0) {
     return pressed;
 }
 
-// Next to the last item if `label`'s button fits on its line, else below it.
-void same_line_if_fits(const char* label) {
+// Next to the last item if `label`'s button fits on its line, else below it
+// (`big`: a big_button's, with its wider padding).
+void same_line_if_fits(const char* label, bool big = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2;
+    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * (big ? 5.0f : 2.0f);
     const float right = ImGui::GetItemRectMax().x + style.ItemSpacing.x + width;
     // (The cursor is at the next line's start: the region's right edge is where it ends.)
     if (right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
@@ -110,6 +112,10 @@ void coloured(const ImVec4& colour, const std::string& text) {
     wrapped(text);
     ImGui::PopStyleColor();
 }
+
+// A quiet line that wraps at the window's edge (a path or a sentence may be
+// longer than the window is wide).
+void quiet(const std::string& text) { coloured(kQuiet, text); }
 
 // The build's progress bar: its words and how far it is.
 std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress& build) {
@@ -169,7 +175,15 @@ public:
         }
         const Kit& first = games_.front().kit;
         SDL_SetWindowTitle(window_, (first.download_title + " QilinRecomp").c_str());
-        if (!claim_folder(first)) {
+        // After an update the old launcher starts this one, then quits: it holds the folder
+        // until it has closed its window, which can take a moment. Asked again for three
+        // seconds (under Windows' five-second "not responding" mark) before giving up.
+        bool claimed = claim_folder(first);
+        for (int attempt = 0; !claimed && attempt < 30; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            claimed = claim_folder(first);
+        }
+        if (!claimed) {
             fail_start("This folder's launcher is already open.");
             return;
         }
@@ -269,6 +283,12 @@ public:
         }
         if (chosen) take_disc(chosen->first, chosen->second);
         else if (scan) scan_folder(*scan);
+        if (no_folder_dialog_.exchange(false)) {
+            scan_notice_ = std::string("This desktop has no folder chooser to scan with: choose each game's ") + games_.front().kit.input_noun +
+                           " instead, or type its path.";
+            scan_notice_good_ = false;
+            no_dialog_ = true;
+        }
         if (playing_ >= 0) watch_game();
         if (worker_.joinable() && !busy_) worker_.join();
         // The next build waiting its turn (not while "Play on iPad" builds).
@@ -337,6 +357,8 @@ private:
     std::optional<fs::path> scan_chosen_;   // (with mutex_) the folder chosen to scan
     std::string scan_notice_;               // what the last scan found
     bool scan_notice_good_ = true;
+    std::atomic<bool> no_folder_dialog_{false};  // the scan's folder chooser couldn't open (any thread)
+    std::string open_failure_;              // why the last "Show build.log" (or a folder) couldn't be opened
 
     // Several games: one build at a time, the rest waiting in turn.
     std::deque<std::pair<std::size_t, bool>> queue_;  // (game, use the cache)
@@ -377,6 +399,12 @@ private:
         for (std::size_t i = 0; i < games_.size(); ++i)
             if (games_[i].kit.game == name) return static_cast<int>(i);
         return -1;
+    }
+
+    // "Show build.log" and the crash report's folder: what the system says if it can't.
+    void show_file(const fs::path& path) {
+        const auto opened = open_with_system(path);
+        open_failure_ = opened ? std::string() : "Can't open it: " + opened.error() + ".";
     }
 
     void fail_start(std::string why) {
@@ -566,6 +594,7 @@ private:
                 if (ec && problem.empty()) problem = show(p) + ": " + ec.message();
             }
             fs::remove(kit.disc_file(), ec);
+            if (ec && problem.empty()) problem = show(kit.disc_file()) + ": " + ec.message();
             post([this, index, problem] {
                 Game& done = games_[index];
                 done.disc.reset();
@@ -661,7 +690,7 @@ private:
             if (ImGui::Button("Save crash report")) make_crash_report(index);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Saves the game's logs and its newest capture on this computer, to send with a problem report.");
         } else if (ImGui::Button("Open the report's folder")) {
-            open_with_system(g.crash_report.parent_path());
+            show_file(g.crash_report.parent_path());
         }
         if (!g.crash_message.empty()) wrapped(g.crash_message);
     }
@@ -752,6 +781,8 @@ private:
             if (files && files[0]) {
                 const std::lock_guard lock(app->mutex_);
                 app->scan_chosen_ = path_from_utf8(files[0]);
+            } else if (!files) {
+                app->no_folder_dialog_ = true;  // said in the window (frame()), not from this thread
             }
             return;
         }
@@ -858,9 +889,17 @@ void App::draw_update() {
             if (download_.unpacking) {
                 ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Unpacking and installing...");
             } else {
+                // Its size unknown (GitHub gave none): moving, not stuck at nothing.
                 const std::string text = "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
-                ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total)) : 0.0f, ImVec2(-1, 0),
-                                   text.c_str());
+                const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
+                ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
+                                         : -1.0f * static_cast<float>(ImGui::GetTime()),
+                                   ImVec2(-stop_width, 0), text.c_str());
+                // The download can be stopped (install_update minds cancel_): nothing is changed then.
+                ImGui::SameLine();
+                ImGui::BeginDisabled(cancel_);
+                if (ImGui::Button("Stop")) cancel_ = true;
+                ImGui::EndDisabled();
             }
             return;
         }
@@ -871,13 +910,16 @@ void App::draw_update() {
     if (ImGui::Button("Check for updates")) check_updates();
     ImGui::EndDisabled();
     if (!update_message_.empty()) {
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
         if (update_ == UpdateState::Failed) {
-            ImGui::NewLine();
             coloured(kWarning, update_message_);
         } else {
-            ImGui::TextColored(kQuiet, "%s", update_message_.c_str());
+            // Beside the button where it fits, else wrapped below it.
+            if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(update_message_.c_str()).x <=
+                ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) {
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+            }
+            quiet(update_message_);
         }
     }
 }
@@ -940,6 +982,8 @@ void App::draw() {
         draw_one(focus_primary);
     }
 
+    if (!open_failure_.empty()) coloured(kWarning, open_failure_);
+
     // The update line at the bottom.
     const float line = ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y * 2;
     const float bottom = ImGui::GetWindowHeight() - style.WindowPadding.y - line * (update_ == UpdateState::Failed ? 2.5f : 1.0f);
@@ -969,11 +1013,11 @@ void App::draw_one(bool focus_primary) {
             if (!g.notice.empty()) wrapped(g.notice);
             const auto [label, fraction] = build_progress(kit, build_);
             ImGui::Spacing();
-            wrapped("Building the game from your " + kit.input_noun + ". This happens once (and after an update): a few minutes, up to 15 on a slower PC.");
+            wrapped("Building the game from your " + kit.input_noun + ". This happens once (and after an update): a few minutes, up to 15 on a slower computer.");
             ImGui::Spacing();
             ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
             ImGui::Spacing();
-            ImGui::TextColored(kQuiet, "Your game files never leave your PC. Closing this window stops the build.");
+            quiet("Your game files never leave this computer. Closing this window stops the build.");
             break;
         }
         case Screen::BuildFailed:
@@ -983,9 +1027,9 @@ void App::draw_one(bool focus_primary) {
             if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (g.disc) {
                 if (big_button("Try again")) request_build(0, true);
-                ImGui::SameLine();
+                same_line_if_fits("Show build.log", true);
             }
-            if (big_button("Show build.log")) open_with_system(kit.build_log());
+            if (big_button("Show build.log")) show_file(kit.build_log());
             ImGui::Spacing();
             draw_disc_prompt();
             ImGui::EndDisabled();
@@ -995,9 +1039,9 @@ void App::draw_one(bool focus_primary) {
             if (const ShaderPreparation shaders = build_.shaders; kit.prepare_shaders && shaders != ShaderPreparation::NotRequested) {
                 ImGui::TextColored(kQuiet, "%s", shaders == ShaderPreparation::Ready ? "Shader preparation finished." : "Shader preparation was skipped.");
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Show build.log")) open_with_system(kit.build_log());
+                if (ImGui::SmallButton("Show build.log")) show_file(kit.build_log());
             }
-            if (g.disc) ImGui::TextColored(kQuiet, "%s: %s", capitalised(kit.input_noun).c_str(), show(*g.disc).c_str());
+            if (g.disc) quiet(capitalised(kit.input_noun) + ": " + show(*g.disc));
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
             ImGui::PushFont(nullptr, style.FontSizeBase * 1.4f);
@@ -1006,13 +1050,13 @@ void App::draw_one(bool focus_primary) {
             ImGui::PopFont();
             ImGui::Spacing();
             if (ImGui::Button(another_label(kit).c_str())) choose_disc(0);
-            ImGui::SameLine();
+            same_line_if_fits("Build again from scratch");
             if (ImGui::Button("Build again from scratch")) {
                 g.notice.clear();
                 request_build(0, false);
             }
             if (!g.shortcut && shortcut_label()) {
-                ImGui::SameLine();
+                same_line_if_fits(shortcut_label());
                 if (ImGui::Button(shortcut_label())) {
                     const auto made = make_desktop_shortcut(kit);
                     g.shortcut = made.has_value();
@@ -1021,7 +1065,7 @@ void App::draw_one(bool focus_primary) {
             }
 #if defined(__APPLE__)
             if (g.disc && kit.ios && IosInstall::available(kit)) {
-                ImGui::SameLine();
+                same_line_if_fits("Play on iPad");
                 if (ImGui::Button("Play on iPad")) ios_.open(kit, *g.disc);
             }
 #endif
@@ -1044,9 +1088,9 @@ void App::draw_one(bool focus_primary) {
             ImGui::BeginDisabled(busy_);
             if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (big_button("Play again")) play(0);
-            ImGui::SameLine();
+            same_line_if_fits(another_label(kit).c_str(), true);
             if (big_button(another_label(kit).c_str())) choose_disc(0);
-            ImGui::SameLine();
+            same_line_if_fits("Quit", true);
             if (big_button("Quit")) quit_ = true;
             draw_crash_report(g, 0);
             ImGui::EndDisabled();
@@ -1060,17 +1104,13 @@ void App::draw_list() {
     const Kit& first = games_.front().kit;
     if (disc_waits_ && building_ >= 0) coloured(kGood, "Your " + first.input_noun + " is checked when the build running is done.");
     else if (!list_notice_.empty()) coloured(list_notice_good_ ? kGood : kWarning, list_notice_);
-    else ImGui::TextColored(kQuiet, "Choose each game's %s, or drag one onto this window: the game it is gets set up.", first.input_noun.c_str());
+    else quiet("Choose each game's " + first.input_noun + ", or drag one onto this window: the game it is gets set up.");
     if (no_dialog_) draw_path_box(first);
     if (first.library_scan) {
         ImGui::BeginDisabled(busy_ || building_ >= 0 || playing_ >= 0);
         if (ImGui::Button("Scan a folder for discs")) choose_scan_folder();
         ImGui::EndDisabled();
-        if (!scan_notice_.empty()) {
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(scan_notice_good_ ? kQuiet : kWarning, "%s", scan_notice_.c_str());
-        }
+        if (!scan_notice_.empty()) coloured(scan_notice_good_ ? kQuiet : kWarning, scan_notice_);  // a path: wrapped below
     }
     ImGui::Spacing();
     const float line = ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y * 2;
@@ -1129,16 +1169,16 @@ void App::draw_row(std::size_t index) {
     switch (g.screen) {
         case Screen::Starting: break;
         case Screen::NeedDisc:
-            ImGui::TextColored(kQuiet, "%s", ("Built from your own " + kit.input_noun + ": " + kit.wanted() + ".").c_str());
+            quiet("Built from your own " + kit.input_noun + ": " + kit.wanted() + ".");
             if (focus) ImGui::SetKeyboardFocusHere();
             if (ImGui::Button(choose_label(kit).c_str())) choose_disc(index);
             if (const char* folder = folder_label(kit)) {
-                ImGui::SameLine();
+                same_line_if_fits(folder);
                 if (ImGui::Button(folder)) choose_disc(index, true);
             }
             // library_scan: what the scan found for it.
             if (!g.found.empty()) {
-                ImGui::TextColored(kQuiet, "Found: %s", show(g.found.front()).c_str());
+                quiet("Found: " + show(g.found.front()));
                 ImGui::BeginDisabled(!idle);
                 if (ImGui::Button("Use the disc found")) offer_disc(g.found.front(), static_cast<int>(index));
                 ImGui::EndDisabled();
@@ -1158,7 +1198,7 @@ void App::draw_row(std::size_t index) {
             if (!g.notice.empty()) wrapped(g.notice);
             const auto [label, fraction] = build_progress(kit, build_);
             ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
-            ImGui::TextColored(kQuiet, "A few minutes, up to 15 on a slower PC. Your game files never leave your PC. Closing this window stops the build.");
+            quiet("A few minutes, up to 15 on a slower computer. Your game files never leave this computer. Closing this window stops the build.");
             break;
         }
         case Screen::BuildFailed:
@@ -1167,14 +1207,14 @@ void App::draw_row(std::size_t index) {
             ImGui::BeginDisabled(!g.disc || queued);
             if (ImGui::Button("Try again")) request_build(index, true);
             ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Show build.log")) open_with_system(kit.build_log());
+            same_line_if_fits("Show build.log");
+            if (ImGui::Button("Show build.log")) show_file(kit.build_log());
             same_line_if_fits(another_label(kit).c_str());
             if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
             remove_button();
             break;
         case Screen::Ready: {
-            if (g.disc) ImGui::TextColored(kQuiet, "%s: %s", capitalised(kit.input_noun).c_str(), show(*g.disc).c_str());
+            if (g.disc) quiet(capitalised(kit.input_noun) + ": " + show(*g.disc));
             ImGui::BeginDisabled(!idle);
             if (focus) ImGui::SetKeyboardFocusHere();
             if (big_button("  Play  ")) play(index);

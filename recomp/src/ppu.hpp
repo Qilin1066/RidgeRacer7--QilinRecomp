@@ -284,6 +284,10 @@ struct Insn {
 
     // Target of b / bc at address pc. An LV2 process's addresses are 32 bits wide.
     uint32_t branch_target(uint32_t pc) const;
+    // A direct link to the following instruction is a fallthrough that records its address in LR.
+    bool link_next(uint32_t pc) const {
+        return (op == Op::b || op == Op::bc) && lk() && branch_target(pc) == pc + 4;
+    }
 };
 
 // The spec of every op (index by Op), and all of them in table order.

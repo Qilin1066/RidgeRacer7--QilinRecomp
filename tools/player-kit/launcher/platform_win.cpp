@@ -112,7 +112,14 @@ std::uint64_t available_memory() {
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
 }
 
-void open_with_system(const fs::path& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+std::expected<void, std::string> open_with_system(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
+    // ShellExecute's own result: above 32 is success, anything else an error code.
+    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (result > 32) return {};
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+}
 
 namespace {
 
@@ -184,6 +191,8 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
                              WINHTTP_NO_HEADER_INDEX))
         return std::unexpected(network_error(GetLastError()));
     if (status == 403 || status == 429) return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+    if (status == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
+    if (status >= 500 && status < 600) return std::unexpected("the server is having trouble (" + std::to_string(status) + "): try again later");
     if (status != 200) return std::unexpected("the server answered " + std::to_string(status));
 
     std::vector<char> buffer(1 << 16);

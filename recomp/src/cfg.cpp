@@ -14,7 +14,7 @@ using ppu::Op;
 
 namespace {
 
-enum : uint8_t { kGap, kNone, kCode, kTable };
+enum : uint8_t { kNone, kCode, kTable };
 
 constexpr uint32_t kNop = 0x60000000;  // ori r0,r0,0
 constexpr unsigned kCtr = 9;           // the count register's number, for mtspr
@@ -55,6 +55,7 @@ bool read_value(std::span<const uint8_t> s, size_t& at, uint8_t encoding, uint64
         uint8_t byte = 0x80;
         while ((byte & 0x80) && at < s.size() && shift < 64) {
             byte = s[at++];
+            if (shift == 63 && byte != 0 && byte != 0x7f) return false;
             value |= uint64_t{byte & 0x7fu} << shift;
             shift += 7;
         }
@@ -73,6 +74,7 @@ bool read_uleb(std::span<const uint8_t> s, size_t& at, uint64_t& value) {
     value = 0;
     for (unsigned shift = 0; at < s.size() && shift < 64; shift += 7) {
         const uint8_t byte = s[at++];
+        if (shift == 63 && byte > 1) return false;
         value |= uint64_t{byte & 0x7fu} << shift;
         if (!(byte & 0x80)) return true;
     }
@@ -111,27 +113,33 @@ std::expected<std::vector<UnwindRange>, std::string> parse_eh_frame(std::span<co
             const std::string_view augmentation(reinterpret_cast<const char*>(s.data() + text), p - text);
             ++p;
             uint64_t skipped = 0;
-            if (!read_uleb(s.first(end), p, skipped) || !read_uleb(s.first(end), p, skipped)) return eh_error(at, "a CIE cut short");
-            if (version == 1) ++p;
+            if (!read_uleb(s.first(end), p, skipped) || !read_value(s.first(end), p, 0x09, skipped))
+                return eh_error(at, "a CIE cut short");
+            if (version == 1) {
+                if (p >= end) return eh_error(at, "a CIE cut short");
+                ++p;
+            }
             else if (!read_uleb(s.first(end), p, skipped)) return eh_error(at, "a CIE cut short");
             Cie cie;
             uint8_t& encoding = cie.addresses;
             if (!augmentation.empty()) {
                 cie.sized = true;
                 if (augmentation[0] != 'z') return eh_error(at, std::format("a CIE with the augmentation \"{}\"", augmentation));
-                if (!read_uleb(s.first(end), p, skipped)) return eh_error(at, "a CIE cut short");
+                if (!read_uleb(s.first(end), p, skipped) || skipped > end - p) return eh_error(at, "a CIE cut short");
+                const size_t augmentation_end = p + static_cast<size_t>(skipped);
                 for (const char letter : augmentation.substr(1)) {
-                    if (p >= end) return eh_error(at, "a CIE cut short");
+                    if (letter == 'S') continue;  // no associated bytes
+                    if (p >= augmentation_end) return eh_error(at, "a CIE augmentation cut short");
                     if (letter == 'R') encoding = s[p++];
                     else if (letter == 'L') cie.lsda = s[p++];
                     else if (letter == 'P') {
                         const uint8_t personality = s[p++];
                         const size_t size = encoded_size(personality);
-                        if (size == 0) return eh_error(at, std::format("a personality pointer encoded as {:#x}", personality));
+                        if (size == 0 || size > augmentation_end - p)
+                            return eh_error(at, std::format("a personality pointer encoded as {:#x} that is invalid or cut short", personality));
                         p += size;
-                    } else if (letter != 'S') return eh_error(at, std::format("a CIE with the augmentation \"{}\"", augmentation));
+                    } else return eh_error(at, std::format("a CIE with the augmentation \"{}\"", augmentation));
                 }
-                if (p > end) return eh_error(at, "a CIE cut short");
             }
             const uint8_t how = encoding & 0x70;
             if (encoding == kEncOmit || (encoding & kEncIndirect) || encoded_size(encoding) == 0 || (how != kEncAbsolute && how != kEncPcRelative))
@@ -147,20 +155,26 @@ std::expected<std::vector<UnwindRange>, std::string> parse_eh_frame(std::span<co
             const size_t size = encoded_size(encoding), p = body + 4;
             if (p + 2 * size > end) return eh_error(at, "an FDE cut short");
             uint64_t begin = read_encoded(s.data() + p, encoding);
-            if ((encoding & 0x70) == kEncPcRelative) begin += uint64_t{address} + p;
+            // The PS3 linker emits some relative displacements in guest-width arithmetic, even in an eight-byte field.
+            if ((encoding & 0x70) == kEncPcRelative) begin = static_cast<uint32_t>(begin + address + p);
             const uint64_t size_of = read_encoded(s.data() + p + size, encoding & 0x0f);
-            begin &= 0xffffffffu;  // an LV2 process's addresses are 32 bits wide
-            if (size_of == 0 || begin + size_of > 0xffffffffu) return eh_error(at, std::format("an FDE for {:#x} bytes at {:#x}", size_of, begin));
+            if (begin > UINT32_MAX || size_of == 0 || size_of > UINT32_MAX - begin)
+                return eh_error(at, std::format("an FDE for {:#x} bytes at {:#x}", size_of, begin));
             UnwindRange range{static_cast<uint32_t>(begin), static_cast<uint32_t>(begin + size_of), 0};
-            if (cie->second.sized && cie->second.lsda != kEncOmit) {
+            if (cie->second.sized) {
                 size_t q = p + 2 * size;
-                uint64_t skipped = 0, lsda = 0;
-                if (!read_uleb(s.first(end), q, skipped)) return eh_error(at, "an FDE cut short");
+                uint64_t augmentation_size = 0, lsda = 0;
+                if (!read_uleb(s.first(end), q, augmentation_size) || augmentation_size > end - q)
+                    return eh_error(at, "an FDE augmentation cut short");
                 const size_t field = q;
-                if (!read_value(s.first(end), q, cie->second.lsda, lsda)) return eh_error(at, "an FDE cut short");
+                if (cie->second.lsda != kEncOmit &&
+                    !read_value(s.first(q + static_cast<size_t>(augmentation_size)), q, cie->second.lsda, lsda))
+                    return eh_error(at, "an FDE augmentation cut short");
                 if (lsda != 0) {
-                    if ((cie->second.lsda & 0x70) == kEncPcRelative) lsda += uint64_t{address} + field;
+                    if ((cie->second.lsda & 0x70) == kEncPcRelative)
+                        lsda = static_cast<uint32_t>(lsda + address + field);
                     else if ((cie->second.lsda & 0x70) != kEncAbsolute) return eh_error(at, std::format("an exception table's address encoded as {:#x}", cie->second.lsda));
+                    if (lsda > UINT32_MAX) return eh_error(at, "an exception table outside the guest address space");
                     range.lsda = static_cast<uint32_t>(lsda);
                 }
             }
@@ -182,23 +196,27 @@ std::expected<std::vector<uint32_t>, std::string> parse_exception_table(std::spa
     uint64_t base = function;  // what landing pads are measured from
     if (const uint8_t encoding = s[at++]; encoding != kEncOmit) {
         const size_t field = at;
-        if ((encoding & kEncIndirect) || !read_value(s, at, encoding, base)) return fail(std::format("a base encoded as {:#x}", encoding));
-        if ((encoding & 0x70) == kEncPcRelative) base += uint64_t{address} + field;
+        if ((encoding & kEncIndirect) || ((encoding & 0x70) != kEncAbsolute && (encoding & 0x70) != kEncPcRelative) ||
+            !read_value(s, at, encoding, base)) return fail(std::format("a base encoded as {:#x}", encoding));
+        if ((encoding & 0x70) == kEncPcRelative) base = static_cast<uint32_t>(base + address + field);
     }
     if (at >= s.size()) return fail("cut short");
     if (s[at++] != kEncOmit && !read_uleb(s, at, value)) return fail("cut short");  // the types' table: not needed
     if (at >= s.size()) return fail("cut short");
     const uint8_t encoding = s[at++];
     uint64_t length = 0;
-    if (!read_uleb(s, at, length) || at + length > s.size()) return fail("its call sites run past the section");
-    if ((encoding & 0x70) != kEncAbsolute) return fail(std::format("call sites encoded as {:#x}", encoding));
+    if (!read_uleb(s, at, length) || length > s.size() - at) return fail("its call sites run past the section");
+    if ((encoding & (0x70 | kEncIndirect)) != kEncAbsolute) return fail(std::format("call sites encoded as {:#x}", encoding));
     const auto sites = s.first(at + static_cast<size_t>(length));
     while (at < sites.size()) {
         uint64_t start = 0, size = 0, pad = 0, action = 0;
         if (!read_value(sites, at, encoding, start) || !read_value(sites, at, encoding, size) || !read_value(sites, at, encoding, pad) ||
             !read_uleb(sites, at, action))
             return fail(std::format("a call site cut short, or encoded as {:#x}", encoding));
-        if (pad != 0) pads.push_back(static_cast<uint32_t>(base + pad));
+        if (pad != 0) {
+            if (base > UINT32_MAX || pad > UINT32_MAX - base) return fail("a landing pad outside the guest address space");
+            pads.push_back(static_cast<uint32_t>(base + pad));
+        }
     }
     std::ranges::sort(pads);
     pads.erase(std::unique(pads.begin(), pads.end()), pads.end());
@@ -227,9 +245,25 @@ std::expected<Cfg, std::string> Cfg::build(const Elf& elf) {
     return cfg;
 }
 
-ppu::Insn Cfg::insn(uint32_t a) const { return in_code(a) ? decoded_[(a - lo_) / 4] : Insn{}; }
+const Cfg::CodeSpan* Cfg::span_at(uint32_t a) const {
+    if (a % 4) return nullptr;
+    if (code_.size() == 1) return a >= code_.front().lo && a < code_.front().hi ? &code_.front() : nullptr;
+    const auto next = std::ranges::upper_bound(code_, a, {}, &CodeSpan::lo);
+    if (next == code_.begin() || a >= (next - 1)->hi) return nullptr;
+    return &*(next - 1);
+}
 
-bool Cfg::in_code(uint32_t a) const { return a >= lo_ && a < hi_ && a % 4 == 0 && kind_[(a - lo_) / 4] != kGap; }
+size_t Cfg::word_index(uint32_t a) const {
+    const auto* span = span_at(a);
+    return span ? span->index + (a - span->lo) / 4 : decoded_.size();
+}
+
+ppu::Insn Cfg::insn(uint32_t a) const {
+    const size_t index = word_index(a);
+    return index < decoded_.size() ? decoded_[index] : Insn{};
+}
+
+bool Cfg::in_code(uint32_t a) const { return span_at(a) != nullptr; }
 
 void Cfg::add_start(uint32_t a, Origin o) {
     const auto [it, added] = starts_.try_emplace(a, o);
@@ -240,27 +274,37 @@ std::optional<std::string> Cfg::prepare() {
     const Elf& elf = *elf_;
     // The code: the executable sections, or the executable segments of a program without sections.
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    const auto add_range = [&](uint64_t address, uint64_t size) {
+        const uint64_t extent = size & ~uint64_t{3};
+        if (address > UINT32_MAX || extent > UINT32_MAX - address || address % 4) return false;
+        ranges.emplace_back(static_cast<uint32_t>(address), static_cast<uint32_t>(address + extent));
+        return true;
+    };
     for (const ElfSection& s : elf.sections())
         if (s.type == kShtProgbits && (s.flags & kShfAlloc) && (s.flags & kShfExec) && s.size >= 4)
-            ranges.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.address + (s.size & ~uint64_t{3})));
+            if (!add_range(s.address, s.size)) return std::format("invalid executable section range at {:#x}", s.address);
     if (ranges.empty())
         for (const ElfSegment& s : elf.segments())
             if (s.type == kPtLoad && (s.flags & kPfExec) && s.file_size >= 4)
-                ranges.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.address + (s.file_size & ~uint64_t{3})));
+                if (!add_range(s.address, s.file_size)) return std::format("invalid executable segment range at {:#x}", s.address);
     if (ranges.empty()) return "the program has no code";
     std::ranges::sort(ranges);
-    lo_ = ranges.front().first;
-    hi_ = ranges.back().second;
-    decoded_.assign((hi_ - lo_) / 4, Insn{});
-    kind_.assign(decoded_.size(), kGap);
     for (const auto& [lo, hi] : ranges) {
-        if (lo % 4) return std::format("the code at {:#x} isn't aligned to a word", lo);
+        if (!code_.empty() && lo <= code_.back().hi) code_.back().hi = std::max(code_.back().hi, hi);
+        else code_.push_back({lo, hi, 0});
+    }
+    size_t words = 0;
+    for (auto& span : code_) {
+        span.index = words;
+        words += (span.hi - span.lo) / 4;
+    }
+    decoded_.assign(words, Insn{});
+    kind_.assign(decoded_.size(), kNone);
+    for (const auto& [lo, hi] : ranges) {
         const auto bytes = elf.bytes_at(lo, hi - lo);
         if (bytes.empty()) return std::format("the code at {:#x} isn't in the file", lo);
-        for (uint32_t a = lo; a < hi; a += 4) {
-            decoded_[(a - lo_) / 4] = ppu::decode(read_be32(bytes.data() + (a - lo)));
-            kind_[(a - lo_) / 4] = kNone;
-        }
+        const size_t first = word_index(lo);
+        for (size_t i = 0; i < bytes.size() / 4; ++i) decoded_[first + i] = ppu::decode(read_be32(bytes.data() + i * 4));
     }
 
     toc_ = elf.entry_toc();
@@ -299,7 +343,9 @@ std::optional<std::string> Cfg::prepare() {
         const auto ranges_found = parse_eh_frame(bytes, static_cast<uint32_t>(s.address));
         if (!ranges_found) return ranges_found.error();
         for (const UnwindRange& r : *ranges_found) {
-            if (!in_code(r.begin) || r.end % 4 || r.end > hi_) return std::format("unwinding tables: a function at {:#x}-{:#x}, which isn't code", r.begin, r.end);
+            const auto* span = span_at(r.begin);
+            if (!span || r.end % 4 || r.end > span->hi)
+                return std::format("unwinding tables: a function at {:#x}-{:#x}, which isn't code", r.begin, r.end);
             unwind_[r.begin] = r.end;
             add_start(r.begin, Origin::Unwind);
             if (!r.lsda) continue;
@@ -330,18 +376,21 @@ std::optional<std::string> Cfg::prepare() {
             }
 
     // Every direct call's target.
-    for (uint32_t a = lo_; a < hi_; a += 4) {
-        const Insn in = decoded_[(a - lo_) / 4];
-        if (in.op == Op::b && in.lk() && in_code(in.branch_target(a))) add_start(in.branch_target(a), Origin::Call);
-    }
+    for (const auto& span : code_)
+        for (uint32_t a = span.lo; a < span.hi; a += 4) {
+            const Insn in = decoded_[span.index + (a - span.lo) / 4];
+            if (in.op == Op::b && in.lk() && !in.link_next(a) && in_code(in.branch_target(a)))
+                add_start(in.branch_target(a), Origin::Call);
+        }
     return std::nullopt;
 }
 
 // ---------------------------------------------------------------- exploring
 
 uint32_t Cfg::bound_of(uint32_t start) const {
-    uint32_t bound = hi_;
-    if (const auto next = starts_.upper_bound(start); next != starts_.end()) bound = next->first;
+    const auto* span = span_at(start);
+    uint32_t bound = span ? span->hi : start;
+    if (const auto next = starts_.upper_bound(start); next != starts_.end()) bound = std::min(bound, next->first);
     if (const auto u = unwind_.find(start); u != unwind_.end()) bound = std::min(bound, u->second);
     return bound;
 }
@@ -530,9 +579,14 @@ Function Cfg::explore(uint32_t start, Origin origin, std::vector<uint32_t>& foun
                 f.runs_off = true;
                 break;
             }
-            uint8_t& kind = kind_[(pc - lo_) / 4];
+            const size_t word = word_index(pc);
+            if (word == decoded_.size()) {
+                f.bad.push_back(pc);
+                break;
+            }
+            uint8_t& kind = kind_[word];
             if (kind == kCode) break;
-            const Insn in = decoded_[(pc - lo_) / 4];
+            const Insn in = decoded_[word];
             if (kind != kNone || !in.valid()) {  // a jump table, a gap between sections, or not an instruction
                 f.bad.push_back(pc);
                 break;
@@ -541,6 +595,7 @@ Function Cfg::explore(uint32_t start, Origin origin, std::vector<uint32_t>& foun
             ++f.words;
             f.insns.push_back(pc);
             f.end = std::max(f.end, pc + 4);
+            if (in.link_next(pc)) continue;
             const bool always = (in.rd() & 0x14) == 0x14;  // of a conditional branch's BO
             if (in.op == Op::b) {
                 const uint32_t to = in.branch_target(pc);
@@ -576,7 +631,7 @@ Function Cfg::explore(uint32_t start, Origin origin, std::vector<uint32_t>& foun
                 JumpTable table;
                 if (always && read_table(pc, start, f.bound, table)) {
                     for (uint32_t entry = table.table; entry < table.end(); entry += 4) {
-                        uint8_t& k = kind_[(entry - lo_) / 4];
+                        uint8_t& k = kind_[word_index(entry)];
                         if (k == kCode) f.bad.push_back(entry);  // a table over instructions already reached
                         else k = kTable;
                     }
@@ -645,11 +700,11 @@ void Cfg::number_system_calls(Function& f) const {
         const uint32_t pc = work.back();
         work.pop_back();
         const Insn in = insn(pc);
-        if (!in.valid() || kind_[(pc - lo_) / 4] != kCode) continue;
+        if (!in.valid() || kind_[word_index(pc)] != kCode) continue;
         int64_t value = at_entry[pc];
         const bool always = (in.rd() & 0x14) == 0x14;
         const bool branch = in.op == Op::b || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr;
-        if (branch && in.lk()) value = kVaries;  // a call
+        if (branch && in.lk() && !in.link_next(pc)) value = kVaries;  // a call
         else if (in.op == Op::addi && in.rd() == 11 && in.ra() == 0) value = static_cast<uint16_t>(in.simm());
         else if (!branch && writes_gpr(in, 11)) value = kVaries;
         if (in.op == Op::b) {
@@ -677,8 +732,7 @@ void Cfg::number_system_calls(Function& f) const {
 void Cfg::run() {
     for (rounds_ = 1;; ++rounds_) {
         functions_.clear();
-        for (uint8_t& kind : kind_)
-            if (kind != kGap) kind = kNone;
+        std::ranges::fill(kind_, kNone);
         std::vector<uint32_t> found;
         for (const auto& [start, origin] : starts_) functions_.emplace(start, explore(start, origin, found));
         bool changed = false;
@@ -718,12 +772,12 @@ bool Cfg::may_return(const Function& f, const std::set<uint32_t>& returning) con
         }
         if (!seen.insert(pc).second) continue;
         const Insn in = insn(pc);
-        if (!in.valid() || kind_[(pc - lo_) / 4] != kCode) return true;
+        if (!in.valid() || kind_[word_index(pc)] != kCode) return true;
         const bool always = (in.rd() & 0x14) == 0x14;
         switch (in.op) {
         case Op::b:
             if (in.lk()) {
-                if (returns(in.branch_target(pc))) work.push_back(pc + 4);
+                if (in.link_next(pc) || returns(in.branch_target(pc))) work.push_back(pc + 4);
             } else {
                 work.push_back(in.branch_target(pc));
             }
@@ -790,33 +844,32 @@ void Cfg::account() {
         if (open) coverage_.unknown_spans.emplace_back(span, at);
         open = false;
     };
-    for (uint32_t a = lo_; a < hi_; a += 4) {
-        const uint8_t kind = kind_[(a - lo_) / 4];
-        if (kind == kGap) {
-            close(a);
-            dead_before = false;
-            continue;
-        }
-        ++coverage_.words;
-        const uint32_t word = decoded_[(a - lo_) / 4].word;
-        if (kind == kCode) ++coverage_.code;
-        else if (kind == kTable) ++coverage_.tables;
-        else if (word == 0 || word == kNop) ++coverage_.padding;
-        else if (decoded_[(a - lo_) / 4].valid() && !open && a > lo_ && !starts_.contains(a) &&
-                 (kind_[(a - lo_) / 4 - 1] == kCode ? (always_traps(decoded_[(a - lo_) / 4 - 1])) : dead_before)) {
-            ++coverage_.dead;
-            dead_before = true;
-            continue;
-        } else {
-            ++coverage_.unknown;
-            if (!open) span = a;
-            open = true;
-            continue;
-        }
+    for (const auto& code : code_) {
         dead_before = false;
-        close(a);
+        for (uint32_t a = code.lo; a < code.hi; a += 4) {
+            const size_t index = code.index + (a - code.lo) / 4;
+            const uint8_t kind = kind_[index];
+            ++coverage_.words;
+            const Insn in = decoded_[index];
+            if (kind == kCode) ++coverage_.code;
+            else if (kind == kTable) ++coverage_.tables;
+            else if (in.word == 0 || in.word == kNop) ++coverage_.padding;
+            else if (in.valid() && !open && a > code.lo && !starts_.contains(a) &&
+                     (kind_[index - 1] == kCode ? always_traps(decoded_[index - 1]) : dead_before)) {
+                ++coverage_.dead;
+                dead_before = true;
+                continue;
+            } else {
+                ++coverage_.unknown;
+                if (!open) span = a;
+                open = true;
+                continue;
+            }
+            dead_before = false;
+            close(a);
+        }
+        close(code.hi);
     }
-    close(hi_);
 }
 
 // ---------------------------------------------------------------- the report

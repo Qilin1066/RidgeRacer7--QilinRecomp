@@ -1,8 +1,43 @@
 # cmake -DAR=<ar> -DMRI=<script> -DOUT=<archive> -P merge.cmake
-# Merges static libraries and objects into one archive with an MRI script
-# (GNU ar and llvm-ar both read them).
-file(REMOVE "${OUT}")
-execute_process(COMMAND "${AR}" -M INPUT_FILE "${MRI}" RESULT_VARIABLE result)
-if(NOT result EQUAL 0)
-    message(FATAL_ERROR "merging the player kit's libraries failed (${result})")
+# Merge object archives with GNU ar or llvm-ar using a staged MRI output.
+foreach(required IN ITEMS AR MRI OUT)
+    if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
+        message(FATAL_ERROR "The player-kit archive merge needs -D${required}")
+    endif()
+endforeach()
+
+get_filename_component(output "${OUT}" ABSOLUTE)
+get_filename_component(parent "${output}" DIRECTORY)
+file(READ "${MRI}" script)
+set(create_line "^[ \t]*[Cc][Rr][Ee][Aa][Tt][Ee][ \t]+[^\r\n]*")
+if(NOT script MATCHES "${create_line}")
+    message(FATAL_ERROR "The player-kit archive script must begin with CREATE")
+endif()
+
+# The temporary archive lives on the same filesystem as the destination,
+# and each merge invocation owns its own paths.
+string(RANDOM LENGTH 20 ALPHABET 0123456789abcdef token)
+set(staged "${parent}/.qilin-merge-${token}.a")
+set(edited "${parent}/.qilin-merge-${token}.mri")
+string(REGEX REPLACE "${create_line}" "CREATE \"${staged}\"" script "${script}")
+file(WRITE "${edited}" "${script}")
+execute_process(COMMAND "${AR}" -M INPUT_FILE "${edited}" RESULT_VARIABLE result)
+file(REMOVE "${edited}")
+if(NOT "${result}" STREQUAL "0")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "Merging the player kit's libraries failed (${result})")
+endif()
+
+if(NOT EXISTS "${staged}")
+    message(FATAL_ERROR "The archiver succeeded without writing the player-kit archive")
+endif()
+file(READ "${staged}" header LIMIT 8 HEX)
+if(NOT header STREQUAL "213c617263683e0a")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "The archiver did not write a regular archive")
+endif()
+file(RENAME "${staged}" "${output}" RESULT result)
+if(NOT "${result}" STREQUAL "0")
+    file(REMOVE "${staged}")
+    message(FATAL_ERROR "Publishing the player-kit archive failed (${result})")
 endif()

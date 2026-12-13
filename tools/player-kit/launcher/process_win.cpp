@@ -1,5 +1,6 @@
 // Running programs without console windows, on Windows (process.hpp).
 #include "process.hpp"
+#include "platform.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9,9 +10,13 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cwchar>
+#include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 
 namespace qilin::launcher {
@@ -82,21 +87,6 @@ std::string describe_exit(unsigned long code) {
 
 namespace {
 
-// The build's job: every build tool is in it, so they all end with the
-// launcher (it's closed with the launcher's last handle) or on request.
-HANDLE build_job() {
-    static HANDLE job = [] {
-        HANDLE j = CreateJobObjectW(nullptr, nullptr);
-        if (j) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(j, JobObjectExtendedLimitInformation, &limits, sizeof limits);
-        }
-        return j;
-    }();
-    return job;
-}
-
 struct Handle {
     HANDLE h = nullptr;
     Handle() = default;
@@ -108,6 +98,74 @@ struct Handle {
     }
 };
 
+std::mutex job_mutex;
+std::atomic<uint64_t> job_generation{0};
+Handle build_job;
+
+std::expected<void, std::string> start_build_tool(const PROCESS_INFORMATION& process, uint64_t generation) {
+    const std::lock_guard lock(job_mutex);
+    if (generation != job_generation.load()) return std::unexpected("the build was stopped");
+    if (!build_job.h) {
+        Handle created(CreateJobObjectW(nullptr, nullptr));
+        if (!created.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(created.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+            return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
+        build_job.h = created.h;
+        created.h = nullptr;
+    }
+    if (!AssignProcessToJobObject(build_job.h, process.hProcess))
+        return std::unexpected("can't put it in the build's job object: " + system_message(GetLastError()));
+    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
+        return std::unexpected("can't resume it: " + system_message(GetLastError()));
+    return {};
+}
+
+std::expected<std::wstring, std::string> command_text(std::string_view text) {
+    if (text.empty()) return std::wstring{};
+    if (text.size() > std::numeric_limits<int>::max()) return std::unexpected("command text is too long");
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (!size) return std::unexpected("invalid UTF-8 in a child command");
+    std::wstring converted(static_cast<size_t>(size), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), converted.data(), size) != size)
+        return std::unexpected("invalid UTF-8 in a child command");
+    return converted;
+}
+
+struct EnvironmentNameLess {
+    bool operator()(const std::wstring& a, const std::wstring& b) const {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    }
+};
+
+std::expected<std::wstring, std::string> environment_block(const Command& command) {
+    if (command.environment.empty()) return std::wstring{};
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> own(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+    if (!own) return std::unexpected("can't read the parent environment: " + system_message(GetLastError()));
+    std::map<std::wstring, std::wstring, EnvironmentNameLess> entries;
+    for (const wchar_t* p = own.get(); *p; p += std::wcslen(p) + 1) {
+        const std::wstring_view entry(p);
+        // Drive working-directory entries begin with '=' and are inherited too.
+        const auto equal = entry.find(L'=', entry.front() == L'=' ? 1 : 0);
+        if (equal != std::wstring_view::npos) entries.emplace(entry.substr(0, equal), entry.substr(equal + 1));
+    }
+    for (const auto& [name, value] : command.environment) {
+        auto key = command_text(name);
+        auto data = command_text(value);
+        if (!key) return std::unexpected(key.error());
+        if (!data) return std::unexpected(data.error());
+        entries.insert_or_assign(std::move(*key), std::move(*data));
+    }
+    std::wstring block;
+    for (const auto& [name, value] : entries) {
+        block.append(name).push_back(L'=');
+        block.append(value).push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
 HANDLE open_output(const std::filesystem::path& path, bool append, SECURITY_ATTRIBUTES* sa) {
     if (path.empty())
         return CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -118,15 +176,28 @@ HANDLE open_output(const std::filesystem::path& path, bool append, SECURITY_ATTR
 }  // namespace
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    const auto generation = job_generation.load();
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
+    std::wstring line = quote_argument(command.exe.wstring());
+    for (const std::string& arg : command.args) {
+        const auto wide = command_text(arg);
+        if (!wide) return std::unexpected(wide.error());
+        line += L' ';
+        line += quote_argument(*wide);
+    }
+    auto block = environment_block(command);
+    if (!block) return std::unexpected(block.error());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     const Handle in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
-    const Handle out(open_output(command.out, command.append, &sa));
+    const auto out_path = command.out.empty() ? std::filesystem::path{} : long_path(command.out);
+    const Handle out(open_output(out_path, command.append, &sa));
     if (!out.h) return std::unexpected("can't write " + narrow(command.out.wstring()) + ": " + system_message(GetLastError()));
     Handle err_own;
-    if (!command.err.empty() && command.err != command.out) {
-        err_own.h = open_output(command.err, command.append, &sa);
+    std::error_code alias_error;
+    const auto err_path = command.err.empty() ? std::filesystem::path{} : long_path(command.err);
+    if (!err_path.empty() && err_path != out_path && (out_path.empty() || !std::filesystem::equivalent(err_path, out_path, alias_error))) {
+        err_own.h = open_output(err_path, command.append, &sa);
         if (err_own.h == INVALID_HANDLE_VALUE) err_own.h = nullptr;
         if (!err_own.h) return std::unexpected("can't write " + narrow(command.err.wstring()) + ": " + system_message(GetLastError()));
     }
@@ -156,39 +227,22 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     si.StartupInfo.hStdError = err;
     si.lpAttributeList = attributes;
 
-    std::wstring line = quote_argument(command.exe.wstring());
-    for (const std::string& a : command.args) {
-        line += L' ';
-        line += quote_argument(widen(a));
-    }
     DWORD flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
     if (command.build_tool) flags |= CREATE_SUSPENDED;
     if (command.low_priority) flags |= BELOW_NORMAL_PRIORITY_CLASS;
-    // The launcher's environment, with the command's own variables set.
-    std::wstring block;
-    if (!command.environment.empty()) {
-        const wchar_t* own = GetEnvironmentStringsW();
-        for (const wchar_t* p = own; p && *p; p += std::wcslen(p) + 1) {
-            const std::wstring_view entry(p);
-            bool replaced = false;
-            for (const auto& [name, value] : command.environment) {
-                const std::wstring key = widen(name) + L"=";
-                if (entry.size() >= key.size() && _wcsnicmp(entry.data(), key.c_str(), key.size()) == 0) replaced = true;
-            }
-            if (!replaced) block.append(entry).push_back(L'\0');
-        }
-        if (own) FreeEnvironmentStringsW(const_cast<wchar_t*>(own));
-        for (const auto& [name, value] : command.environment) block.append(widen(name + "=" + value)).push_back(L'\0');
-        block.push_back(L'\0');
-    }
     PROCESS_INFORMATION pi{};
     const std::wstring cwd = command.cwd.wstring();
-    if (!CreateProcessW(command.exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
+    if (!CreateProcessW(command.exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
                         cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi))
         return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + system_message(GetLastError()));
     if (command.build_tool) {
-        if (const HANDLE job = build_job()) AssignProcessToJobObject(job, pi.hProcess);
-        ResumeThread(pi.hThread);
+        if (const auto started = start_build_tool(pi, generation); !started) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + started.error());
+        }
     }
     CloseHandle(pi.hThread);
     return Process(pi.hProcess);
@@ -212,8 +266,7 @@ Process::~Process() {
 bool Process::running() { return handle_ && WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT; }
 
 unsigned long Process::wait() {
-    if (!handle_) return 0xFFFFFFFFul;
-    WaitForSingleObject(handle_, INFINITE);
+    if (!handle_ || WaitForSingleObject(handle_, INFINITE) != WAIT_OBJECT_0) return 0xFFFFFFFFul;
     DWORD code = 0;
     if (!GetExitCodeProcess(handle_, &code)) code = 0xFFFFFFFFul;
     return code;
@@ -230,7 +283,13 @@ std::expected<unsigned long, std::string> run(const Command& command) {
 }
 
 void stop_build_tools() {
-    if (const HANDLE job = build_job()) TerminateJobObject(job, 1);
+    const std::lock_guard lock(job_mutex);
+    ++job_generation;
+    if (build_job.h) {
+        TerminateJobObject(build_job.h, 1);
+        CloseHandle(build_job.h);
+        build_job.h = nullptr;
+    }
 }
 
 }  // namespace qilin::launcher

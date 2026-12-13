@@ -30,12 +30,13 @@ inline void mark_unwritten(uint8_t* block, size_t bytes) {
 // Whether the game has written the block since it was marked: its first, middle and last words have all changed (a
 // copy in progress, front to back or back to front, has changed one end but not the other).
 inline bool written(const uint8_t* block, size_t bytes) {
+    if (bytes < 4 || bytes % 4) return false;
     const auto word = [&](size_t at) {
         uint32_t v;
         std::memcpy(&v, block + at, 4);
         return v;
     };
-    return word(0) != kUnwritten && word(bytes / 2) != kUnwritten && word(bytes - 4) != kUnwritten;
+    return word(0) != kUnwritten && word((bytes / 8) * 4) != kUnwritten && word(bytes - 4) != kUnwritten;
 }
 
 inline float guest_float(const uint8_t* p) {
@@ -49,7 +50,11 @@ inline float guest_float(const uint8_t* p) {
 // centre, bass, surround left and right, back left and right) is mixed down with the centre and surrounds at -3 dB and
 // no bass: *a stated choice (the usual coefficients), to be compared with the console's own down-mixer.*
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, float* mix) {
-    const auto sample = [&](uint32_t frame, uint32_t channel) { return guest_float(block + (size_t{frame} * channels + channel) * 4); };
+    if (channels != 2 && channels != 8) return;
+    const auto sample = [&](uint32_t frame, uint32_t channel) {
+        const float value = guest_float(block + (size_t{frame} * channels + channel) * 4);
+        return std::isfinite(value) ? value : 0.0f;
+    };
     for (uint32_t i = 0; i < kBlockSamples; ++i) {
         float left, right;
         if (channels == 2) {

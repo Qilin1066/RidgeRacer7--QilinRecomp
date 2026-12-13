@@ -105,6 +105,25 @@ void test_version() {
         const auto answer = newest_release(asset("https://example.invalid/file", size), "v", "Kit-");
         CHECK(answer && !*answer);
     }
+    // GitHub's checksum of the asset: kept (lower case) when it is a SHA-256, the asset
+    // skipped when it is there but isn't one, nothing when GitHub gave none.
+    {
+        const std::string hex(64, 'a');
+        const auto with_digest = [](std::string_view digest) {
+            return std::string(R"([{"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[{"name":"Kit-1.2.3-windows-x64.zip",)") +
+                R"("browser_download_url":"https://example.invalid/file","size":1,"digest":)" + std::string(digest) + "}]}]";
+        };
+        const auto found = newest_release(with_digest("\"sha256:" + std::string(64, 'A') + "\""), "v", "Kit-");
+        CHECK(found && *found && (*found)->asset_sha256 == hex);
+        const auto none = newest_release(with_digest("null"), "v", "Kit-");
+        CHECK(none && *none && (*none)->asset_sha256.empty());
+        const auto absent = newest_release(asset("https://example.invalid/file", "1"), "v", "Kit-");
+        CHECK(absent && *absent && (*absent)->asset_sha256.empty());
+        for (const std::string& bad : {"\"md5:" + hex + "\"", "\"sha256:" + hex.substr(1) + "\"", "\"sha256:" + hex.substr(1) + "g\"", std::string("1")}) {
+            const auto skipped = newest_release(with_digest(bad), "v", "Kit-");
+            CHECK(skipped && !*skipped);
+        }
+    }
     const auto v = parse_version("0.13.0");
     CHECK(v && v->major == 0 && v->minor == 13 && v->patch == 0 && v->ahead == 0);
     CHECK(parse_version("v1.2.3") && parse_version("v1.2.3")->major == 1);
@@ -241,6 +260,30 @@ void test_kit() {
         CHECK(capitalised("disc") == "Disc" && capitalised("ROM set") == "ROM set" && capitalised("").empty());
     }
 
+    // A desktop entry's values (shortcut_posix.cpp): its string escapes, and
+    // in Exec a quoted argument with '%' doubled, so a path with a '%', a '$',
+    // quotes or a backslash starts the launcher it names.
+    CHECK(desktop_entry_value("Toy Commander") == "Toy Commander");
+    CHECK(desktop_entry_value("a\\b\nc\td\re") == "a\\\\b\\nc\\td\\re");
+    CHECK(desktop_exec_argument("/home/p/Play X") == "\"/home/p/Play X\"");
+    CHECK(desktop_exec_argument("/home/p/100% games/Play X") == "\"/home/p/100%% games/Play X\"");
+    CHECK(desktop_exec_argument("/a/$HOME `x` \"q\"") == "\"/a/\\\\$HOME \\\\`x\\\\` \\\\\"q\\\\\"\"");
+    CHECK(desktop_exec_argument("/a\\b") == "\"/a\\\\\\\\b\"");  // four: the quoting's escape, then the value's
+    CHECK(desktop_exec_argument("") == "\"\"");
+    // A shortcut's file name (shortcut_win.cpp): what Windows refuses in a name becomes '-'.
+    CHECK(shortcut_file_name("Toy Commander") == "Toy Commander");
+    CHECK(shortcut_file_name("Wii Sports & Wii Play") == "Wii Sports & Wii Play");
+    CHECK(shortcut_file_name("Game: The Sequel?") == "Game- The Sequel-");
+    CHECK(shortcut_file_name("A/B\\C*D|E<F>G\"H") == "A-B-C-D-E-F-G-H");
+    CHECK(shortcut_file_name("Trailing. ") == "Trailing");
+    CHECK(shortcut_file_name("CON", "game") == "game");
+    CHECK(shortcut_file_name("...", "game") == "game");
+    CHECK(shortcut_file_name("Caf\xC3\xA9") == "Caf\xC3\xA9");
+    // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
+    CHECK(github_repo("Qilin1066/ToyCommander--QilinRecomp"));
+    CHECK(github_repo("a/b.c_d-e"));
+    for (const char* bad : {"", "owner", "/name", "owner/", "a/b/c", "a b/c", "a/b?x=1", "a/b#c", "../x", "a/..", "a/%2e", "a/b\n"})
+        CHECK(!github_repo(bad));
     // The launcher's own SHA-256 (FIPS 180-4's examples), in pieces too.
     CHECK(sha256_hex(std::string_view()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     CHECK(sha256_hex(std::string_view("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");

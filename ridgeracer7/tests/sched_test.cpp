@@ -18,6 +18,7 @@
 
 #include "events.hpp"
 #include "kernel.hpp"
+#include "video.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace {
@@ -668,6 +669,67 @@ void cond_timeout() {
     expect({40}, "the timed-out waiter returned");
 }
 
+void sync_edges() {
+    sync_set_up();
+    rr7::store32(kAttribute, 0);
+    rr7::store32(kAttribute + 4, 0x20);
+    check(sc(100, {kOut, kAttribute}) == rr7::kEinval, "unsupported mutex protocol");
+    check(sc(90, {kOut, kAttribute, 0, 1}) == rr7::kEinval, "unsupported semaphore protocol");
+    rr7::store32(kAttribute, rr7::kSyncFifo);
+    check(sc(90, {kOut, kAttribute, 0, INT32_MAX}) == rr7::kOk, "create a maximum-size semaphore");
+    const uint32_t semaphore = rr7::load32(kOut);
+    check(sc(94, {semaphore, 0}) == rr7::kEinval, "posting zero tokens is invalid");
+    check(sc(114, {semaphore, 0}) == rr7::kEfault, "get_value checks its output pointer");
+    const auto waiting_count = rr7::waits_begun();
+    auto sleeper = guest(60, 50, [semaphore] {
+        check(sc(92, {semaphore, 0}) == rr7::kOk, "the large semaphore wakes a waiter");
+    });
+    until([&] { return rr7::waits_begun() == waiting_count + 1; }, "semaphore waiter in queue");
+    check(sc(94, {semaphore, 1}) == rr7::kOk, "a waiting thread does not overflow maximum capacity");
+    sleeper.join();
+
+    check(sc(100, {kOut, kAttribute}) == rr7::kOk, "create a condition's mutex");
+    const uint32_t mutex = rr7::load32(kOut);
+    check(sc(105, {0, mutex, kAttribute + 0x40}) == rr7::kEfault, "condition creation checks its output");
+    check(sc(105, {kOut, mutex, kAttribute + 0x40}) == rr7::kOk, "create a condition");
+    const uint32_t cond = rr7::load32(kOut);
+    std::vector<std::thread> waiters;
+    const auto first_wait = rr7::waits_begun();
+    for (uint32_t i = 0; i < 3; ++i) {
+        waiters.push_back(guest(61 + i, 50, [i, mutex, cond] {
+            check(sc(102, {mutex, 0}) == rr7::kOk, "a waiter takes the mutex");
+            check(sc(107, {cond, 0}) == rr7::kOk, "the broadcast wakes every waiter");
+            record(i);
+            check(sc(104, {mutex}) == rr7::kOk, "the waiter owns the mutex again");
+        }));
+        until([&] { return rr7::waits_begun() == first_wait + i + 1; }, "condition waiter in queue");
+    }
+    check(sc(102, {mutex, 0}) == rr7::kOk && sc(109, {cond}) == rr7::kOk, "broadcast while the mutex is held");
+    check(recorded() == 0 && sc(104, {mutex}) == rr7::kOk, "all signalled threads wait to regain the mutex");
+    join(waiters);
+    expect({0, 1, 2}, "the broadcast preserves FIFO order");
+    check(sc(106, {cond}) == rr7::kOk && sc(106, {cond}) == rr7::kEsrch && sc(101, {mutex}) == rr7::kOk,
+          "the condition releases its parent mutex exactly once");
+
+    for (uint32_t i = 0; i < 32; ++i) {
+        check(sc(90, {kOut, kAttribute, 0, 1}) == rr7::kOk, "create a semaphore for the close race");
+        const uint32_t raced = rr7::load32(kOut);
+        std::atomic<bool> start{false};
+        uint64_t waited = 0;
+        auto guest_thread = guest(100 + i, 50, [&] {
+            while (!start.load()) std::this_thread::yield();
+            waited = sc(92, {raced, 0});
+        });
+        start = true;
+        const auto destroyed = sc(91, {raced});
+        if (destroyed == rr7::kEbusy) check(sc(94, {raced, 1}) == rr7::kOk, "wake a guest that won the race");
+        guest_thread.join();
+        check((destroyed == rr7::kOk && waited == rr7::kEsrch) ||
+              (destroyed == rr7::kEbusy && waited == rr7::kOk), "a waiter can never enter a closed semaphore");
+        if (destroyed == rr7::kEbusy) check(sc(91, {raced}) == rr7::kOk, "destroy after the waiter completes");
+    }
+}
+
 void events_order(uint32_t protocol) {
     sync_set_up();
     rr7::store32(kAttribute, protocol);
@@ -710,10 +772,43 @@ void events_cancel() {
             record(1);
         }));
     until([waits] { return rr7::waits_begun() == waits + 2; }, "the receivers wait");
-    check(sc(129, {queue, 0}) == rr7::kOk, "sys_event_queue_destroy");
+    check(sc(129, {queue, 2}) == rr7::kEinval, "unrecognized event queue destroy mode");
+    check(sc(129, {queue, 0}) == rr7::kEbusy, "normal destruction refuses to cancel waiters");
+    check(sc(129, {queue, 1}) == rr7::kOk, "forced destruction cancels both receivers");
     join(threads);
     check(recorded() == 2, "both receivers woken");
     check(sc(130, {queue, 0, 0}) == rr7::kEsrch, "the queue is gone");
+}
+
+void events_attributes() {
+    sync_set_up();
+    constexpr uint64_t key = 0x1243;
+    rr7::store32(kAttribute, 0);
+    rr7::store32(kAttribute + 4, 1);
+    check(sc(128, {kOut, kAttribute, key, 4}) == rr7::kEinval, "bad protocol is reported to the caller");
+    rr7::store32(kAttribute, rr7::kSyncFifo);
+    rr7::store32(kAttribute + 4, 3);
+    check(sc(128, {kOut, kAttribute, key, 4}) == rr7::kEinval, "bad queue type is rejected");
+    rr7::store32(kAttribute + 4, 1);
+    check(sc(128, {kOut, kAttribute, key, 4}) == rr7::kOk, "create a keyed queue");
+    const uint32_t id = rr7::load32(kOut);
+    rr7::store32(kOut + 4, 0x11223344);
+    check(sc(128, {kOut + 4, kAttribute, key, 4}) == rr7::kEexist &&
+          rr7::event_queue_by_key(key) == id && rr7::load32(kOut + 4) == 0x11223344,
+          "a duplicate leaves the original queue and the caller's output unchanged");
+    rr7::destroy_event_queue(id);
+    check(rr7::event_queue_by_key(key) == 0, "destroying via the runtime also releases the key");
+    check(sc(128, {kOut, kAttribute, key, 4}) == rr7::kOk && rr7::load32(kOut) != id, "a released key can be reused");
+    const uint32_t replacement = rr7::load32(kOut);
+    check(sc(134, {kOut + 4, 0, 0}) == rr7::kEinval, "invalid port type");
+    check(sc(134, {kOut + 4, 1, 0x77}) == rr7::kOk, "create a local port");
+    const uint32_t port = rr7::load32(kOut + 4);
+    check(sc(136, {port, replacement}) == rr7::kOk && sc(135, {port}) == rr7::kEisconn, "a connected port cannot be destroyed");
+    check(sc(138, {port, 3, 4, 5}) == rr7::kOk, "send a local event from the port");
+    const auto event = call(system_call(130), {replacement, 0, 1000});
+    check(event.r[3] == rr7::kOk && event.r[4] == 0x77 && event.r[7] == 5, "local event data is preserved");
+    check(sc(137, {port}) == rr7::kOk && sc(135, {port}) == rr7::kOk && sc(138, {port, 0, 0, 0}) == rr7::kEsrch,
+          "destroyed ports cannot send");
 }
 
 // ---------------------------------------------------------------- no deadlock
@@ -844,6 +939,44 @@ void hold() {
     check(!h.catch_up(word, [] {}), "no hold outstanding, no wait");
 }
 
+void video_modes() {
+    const auto query = [](const char* name, std::initializer_list<uint64_t> args) {
+        for (const auto& entry : rr7::video_imports()) {
+            if (std::strcmp(entry.name, name) != 0) continue;
+            Cpu c{};
+            std::copy(args.begin(), args.end(), c.r + 3);
+            entry.handler(c);
+            return c.r[3];
+        }
+        check(false, "missing video import");
+        return uint64_t{0};
+    };
+    constexpr uint32_t state = 256, config = 512, info = 768;
+    const auto supported = [&](uint64_t output, uint64_t mode, uint64_t aspect) {
+        return query("cellVideoOutGetResolutionAvailability", {output, mode, aspect, 0});
+    };
+    check(supported(0, 10, 0) == 1 && supported(0, 10, 2) == 1, "anamorphic modes are available on the primary output");
+    check(supported(1, 1, 2) == 0 && supported(0, 255, 2) == 0 && supported(0, 2, 1) == 0,
+          "unsupported modes and aspects can be probed without terminating the game");
+    check(query("cellVideoOutGetDeviceInfo", {0, 0, info}) == rr7::kOk, "read device modes");
+    bool conversion_found = false;
+    for (unsigned i = 0; i < memory[info + 4]; ++i) {
+        const auto at = info + 32 + i * 8;
+        if (memory[at] == 10 && memory[at + 2] == 5) conversion_found = true;
+    }
+    check(conversion_found, "the list advertises 1600-wide 1080 with its conversion");
+    memory[config] = 10;
+    memory[config + 2] = 2;
+    check(query("cellVideoOutConfigure", {0, config, 0, 0}) == 0x8002B223 && !rr7::video_mode().configured,
+          "reject zero pitch without changing the display");
+    rr7::store32(config + 12, 6400);
+    check(query("cellVideoOutConfigure", {0, config, 0, 0}) == rr7::kOk, "configure 1600-wide output");
+    check(query("cellVideoOutGetState", {0, 0, state}) == rr7::kOk &&
+          memory[state + 8] == 10 && memory[state + 10] == 5 && memory[state + 11] == 2,
+          "the queried state reflects the configured mode and conversion");
+    check(query("cellVideoOutGetState", {0, 0, 0}) == 0x8002B222, "a null destination returns an error");
+}
+
 }  // namespace
 
 namespace rr7 {
@@ -907,11 +1040,14 @@ int main(int argc, char** argv) {
     else if (name == "lwmutex-priority") lwmutex_order(rr7::kSyncPriority);
     else if (name == "cond-priority") cond_priority();
     else if (name == "cond-timeout") cond_timeout();
+    else if (name == "sync-edges") sync_edges();
     else if (name == "events-fifo") events_order(rr7::kSyncFifo);
     else if (name == "events-priority") events_order(rr7::kSyncPriority);
     else if (name == "events-cancel") events_cancel();
+    else if (name == "events-attributes") events_attributes();
     else if (name == "stress") stress();
     else if (name == "hold") hold();
+    else if (name == "video") video_modes();
     else check(false, "no such case");
     std::printf("scheduler case %s passed\n", name.c_str());
     return 0;

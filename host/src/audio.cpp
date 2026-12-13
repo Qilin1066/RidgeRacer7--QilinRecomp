@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #ifdef _WIN32
@@ -126,6 +127,7 @@ void AudioOut::lost(const char* why) {
                      "): opening the system's default device");
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
+    started_ = false;
     if (!device_.empty()) fallback_ = true;
     device_.clear();
     warned_ = true;  // (so that playing again is said too)
@@ -170,10 +172,23 @@ AudioOut::~AudioOut() {
 }
 
 void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
+    if (!frames) return;
+    constexpr size_t max_frames = static_cast<size_t>(std::numeric_limits<int>::max()) / 4;
+    if (!lr || !rate || rate > 192000 || frames > max_frames) {
+        notes_.emplace_back("sound: cannot push an invalid buffer or sample rate");
+        return;
+    }
     if (rate != rate_) {
         rate_ = rate;  // (a stream opened later is opened at it)
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate)};
-        if (stream_ && !SDL_SetAudioStreamFormat(stream_, &spec, nullptr)) lost("can't change its rate");
+        if (stream_ && (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFormat(stream_, &spec, nullptr) ||
+                        !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f))) {
+            lost("can't change its rate");
+        }
+        smoothed_ms_ = kTargetMs;
+        ratio_ = 1.0;
+        ratio_ppm_.store(1000000, std::memory_order_relaxed);
+        pulls_->last_frames.store(0, std::memory_order_relaxed);
     }
     if (!ready()) return;
     fresh_ = false;
@@ -181,7 +196,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     if (queued < 0) return lost("can't say what it has queued");
     double ms = double(queued) / 4.0 * 1000.0 / double(rate);
     if (ms > kDropMs) {
-        SDL_ClearAudioStream(stream_);
+        if (!SDL_ClearAudioStream(stream_)) return lost("can't clear its backlog");
         dropped_.fetch_add(1, std::memory_order_relaxed);
         ms = 0, smoothed_ms_ = kTargetMs;
     }
@@ -225,6 +240,11 @@ AudioOut::Stats AudioOut::take_stats() {
 }
 
 void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
+    constexpr size_t max_frames = static_cast<size_t>(std::numeric_limits<int>::max()) / 4;
+    if ((frames && !lr) || frames > max_frames || prime_frames > max_frames) {
+        notes_.emplace_back("sound: cannot put a missing or oversized buffer");
+        return;
+    }
     pulls_->expecting.store(true, std::memory_order_relaxed);
     if (prime_frames) primed_ = prime_frames;
     if (!ready()) return;
@@ -259,7 +279,7 @@ size_t AudioOut::pull_frames() const {
 
 void AudioOut::fade_out() {
     pulls_->expecting.store(false, std::memory_order_relaxed);
-    if (!started_) return;
+    if (!std::exchange(started_, false)) return;
     constexpr size_t kFrames = 256;  // 5.3 ms at 48 kHz
     silence_.resize(kFrames * 2);
     for (size_t i = 0; i < kFrames; ++i) {

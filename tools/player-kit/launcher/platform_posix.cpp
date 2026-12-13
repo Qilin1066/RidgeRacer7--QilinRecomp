@@ -13,6 +13,8 @@
 #include <sys/sysctl.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -188,9 +190,30 @@ fs::path find_program(std::string_view name) {
     return {};
 }
 
+// A folder of this process's own (mkdtemp: a new name, mode 0700), removed
+// when the launcher ends. Files named after the process id in the shared
+// temporary folder could be made first by another user of the computer, and
+// curl writes into a file that is already there (the releases list, which
+// names what to download, among them).
+struct ScratchFolder {
+    fs::path path;
+    ScratchFolder() {
+        std::error_code ec;
+        std::string pattern = (fs::temp_directory_path(ec) / "qilin-launcher-XXXXXX").string();
+        if (!ec && mkdtemp(pattern.data())) path = pattern;
+    }
+    ~ScratchFolder() {
+        std::error_code ec;
+        if (!path.empty()) fs::remove_all(path, ec);
+    }
+};
+
+// Empty when no private folder can be made: transfer() then refuses to run.
 fs::path scratch_file(std::string_view what) {
+    static ScratchFolder folder;
     static std::atomic<unsigned> n{0};
-    return fs::temp_directory_path() / ("qilin-launcher-" + std::to_string(getpid()) + "-" + std::to_string(n++) + "-" + std::string(what));
+    if (folder.path.empty()) return {};
+    return folder.path / (std::to_string(n++) + "-" + std::string(what));
 }
 
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
@@ -198,6 +221,8 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
                                           std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel) {
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
+    if (errors.empty() || to.empty()) return std::unexpected(std::string("can't make a private temporary folder to download into"));
+    bool by_wget = false;
     Command c;
     c.build_tool = false;
     c.out = errors;
@@ -207,8 +232,13 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
                   "--connect-timeout", "15", "--retry", "2", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
         for (const std::string& h : headers) c.args.insert(c.args.end(), {"--header", h});
     } else if (const fs::path wget = find_program("wget"); !wget.empty()) {
+        // wget's --https-only holds only for recursive downloads: it follows a redirect to
+        // http. With --server-response it writes each answer's headers (two spaces in), and
+        // a Location that isn't https refuses the result below, as curl's --proto-redir does.
+        by_wget = true;
         c.exe = wget;
-        c.args = {"--quiet", "--https-only", "--timeout=30", "--tries=3", "--user-agent=QilinRecomp-launcher", "--output-document=" + to.string()};
+        c.args = {"--no-verbose", "--server-response", "--timeout=30", "--tries=3", "--user-agent=QilinRecomp-launcher",
+                  "--output-document=" + to.string()};
         for (const std::string& h : headers) c.args.push_back("--header=" + h);
     } else {
         return std::unexpected(std::string("this system has neither curl nor wget to download with (install curl)"));
@@ -235,13 +265,47 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     std::string said = std::string(trim(read_file(errors).value_or("")));
     std::error_code ec;
     fs::remove(errors, ec);
+    if (by_wget) {
+        // The headers out of what is said; any redirect that left https refuses the download.
+        std::string kept;
+        bool insecure = false;
+        for (std::string_view rest = said; !rest.empty();) {
+            const size_t end = std::min(rest.find('\n'), rest.size());
+            const std::string_view line = rest.substr(0, end);
+            rest.remove_prefix(std::min(end + 1, rest.size()));
+            if (!line.starts_with("  ")) {
+                kept += std::string(line) + "\n";
+                continue;
+            }
+            const std::string_view header = trim(line);
+            if (header.size() > 9 && std::equal(header.begin(), header.begin() + 9, "location:", [](char a, char b) {
+                    return (a >= 'A' && a <= 'Z' ? char(a - 'A' + 'a') : a) == b;
+                })) {
+                const std::string_view where = trim(header.substr(9));
+                if (!where.starts_with("https://") && !where.starts_with("/")) insecure = true;
+            }
+        }
+        said = std::string(trim(kept));
+        if (insecure) {
+            fs::remove(to, ec);
+            return std::unexpected(std::string("the server sent the download to an address that isn't https: refused"));
+        }
+    }
     if (code == 0) {
-        if (received) *received = fs::file_size(to, ec);
+        if (received) {
+            const auto size = fs::file_size(to, ec);  // (uintmax_t)-1 on an error: never a count
+            if (ec) return std::unexpected("the download can't be found after it finished (" + ec.message() + ")");
+            *received = size;
+        }
         return {};
     }
     if (said.find("403") != std::string::npos || said.find("429") != std::string::npos)
         return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
-    if (said.find("resolve") != std::string::npos || said.find("connect") != std::string::npos)
+    std::string lower_said = said;
+    for (char& ch : lower_said)
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve".
+    if (lower_said.find("resolve") != std::string::npos || lower_said.find("connect") != std::string::npos)
         return std::unexpected(std::string("can't reach the server (is this computer online?)"));
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
@@ -275,13 +339,17 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
                                  into, log));
         if (!attached || *attached != 0) return std::unexpected("the disk image can't be opened (" + (attached ? describe_exit(*attached) : attached.error()) + ")");
         std::expected<void, std::string> result;
+        int apps = 0;
         for (fs::directory_iterator it(mount, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->path().extension() != ".app") continue;
+            ++apps;
             Command copy = tool("/usr/bin/ditto", {it->path().string(), (into / it->path().filename()).string()}, into, log);
             copy.append = true;
             const auto copied = run(copy);
             if (!copied || *copied != 0) result = std::unexpected(std::string("copying from the disk image failed"));
         }
+        if (ec) result = std::unexpected("the disk image can't be read (" + ec.message() + ")");
+        else if (result && apps == 0) result = std::unexpected(std::string("the disk image holds no app"));
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
         (void)run(detach);
@@ -323,17 +391,24 @@ std::uint64_t available_memory() {
 #endif
 }
 
-void open_with_system(const fs::path& path) {
+std::expected<void, std::string> open_with_system(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
     Command c;
     c.build_tool = false;
 #if defined(__APPLE__)
     c.exe = "/usr/bin/open";
 #else
     c.exe = find_program("xdg-open");
-    if (c.exe.empty()) return;
+    if (c.exe.empty()) return std::unexpected("this desktop has no xdg-open to open " + show(path) + " with (it is in " + show(path.parent_path()) + ")");
 #endif
     c.args = {path.string()};
-    (void)Process::start(c);  // left to run: it hands the file over and ends
+    auto started = Process::start(c);
+    if (!started) return std::unexpected(started.error());
+    // It hands the file over and ends: waited for on a thread of its own, so it
+    // doesn't stay behind as a zombie until the launcher ends.
+    std::thread([process = std::move(*started)]() mutable { (void)process.wait(); }).detach();
+    return {};
 }
 
 }  // namespace qilin::launcher

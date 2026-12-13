@@ -6,7 +6,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
-#include <sstream>
+#include <initializer_list>
 
 namespace qilin::host {
 
@@ -38,69 +38,77 @@ void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_
 }  // namespace
 
 std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || !rgba) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
     std::vector<uint8_t> header;
     put32(header, width), put32(header, height);
     header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
     chunk(png, "IHDR", header);
-    // The lines, each after a filter byte (0: none).
-    std::vector<uint8_t> raw;
-    raw.reserve((size_t{width} * 3 + 1) * height);
-    for (uint32_t y = 0; y < height; ++y) {
-        raw.push_back(0);
-        const uint8_t* line = rgba + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) raw.insert(raw.end(), line + size_t{x} * 4, line + size_t{x} * 4 + 3);
-    }
-    // A zlib stream of stored blocks (up to 65535 bytes each), then Adler-32 of the data.
-    std::vector<uint8_t> z = {0x78, 0x01};
-    z.reserve(raw.size() + raw.size() / 65535 * 5 + 16);
-    size_t at = 0;
-    do {
-        const size_t n = std::min<size_t>(raw.size() - at, 65535);
-        z.push_back(at + n == raw.size() ? 1 : 0);
-        z.push_back(uint8_t(n)), z.push_back(uint8_t(n >> 8));
-        z.push_back(uint8_t(~n)), z.push_back(uint8_t(~n >> 8));
-        z.insert(z.end(), raw.begin() + std::ptrdiff_t(at), raw.begin() + std::ptrdiff_t(at + n));
-        at += n;
-    } while (at < raw.size());
+    // Write the stored zlib blocks directly into IDAT, buffering one RGB row
+    // rather than keeping both a full unfiltered image and a second zlib stream.
+    const size_t stride = size_t{width} * 3 + 1;
+    constexpr size_t kBlock = 65535, kAdlerBatch = 5552;
+    size_t remaining = stride * height, block_left = 0;
+    const size_t idat_size = remaining + ((remaining + kBlock - 1) / kBlock) * 5 + 6;
+    png.reserve(png.size() + idat_size + 24);  // IDAT overhead and IEND
+    put32(png, static_cast<uint32_t>(idat_size));
+    const size_t idat = png.size();
+    png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
+    std::vector<uint8_t> row(stride);
     uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < raw.size();) {  // (5552 bytes at most before the sums could overflow)
-        const size_t end = std::min(raw.size(), i + 5552);
-        for (; i < end; ++i) a += raw[i], b += a;
-        a %= 65521, b %= 65521;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* line = rgba + size_t{y} * width * 4;
+        uint8_t* out = row.data() + 1;  // first byte is filter 0
+        for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
+        for (size_t i = 0; i < stride;) {
+            if (!block_left) {
+                block_left = std::min(remaining, kBlock);
+                remaining -= block_left;
+                png.insert(png.end(), {uint8_t(remaining == 0), uint8_t(block_left), uint8_t(block_left >> 8),
+                                       uint8_t(~block_left), uint8_t(~block_left >> 8)});
+            }
+            const size_t count = std::min({stride - i, block_left, kAdlerBatch});
+            png.insert(png.end(), row.data() + i, row.data() + i + count);
+            block_left -= count;
+            const size_t end = i + count;
+            for (; i < end; ++i) a += row[i], b += a;
+            a %= 65521, b %= 65521;
+        }
     }
-    put32(z, b << 16 | a);
-    chunk(png, "IDAT", z);
+    put32(png, b << 16 | a);
+    put32(png, crc32(png.data() + idat, png.size() - idat));
     chunk(png, "IEND", {});
     return png;
 }
 
-TarWriter::TarWriter(const std::filesystem::path& file) {
+TarWriter::TarWriter(const std::filesystem::path& file) : file_(file) {
 #if defined(_WIN32)
-    out_ = _wfopen(file.c_str(), L"wb");
+    out_ = _wfopen(file.c_str(), L"wbx");
 #else
-    out_ = std::fopen(file.c_str(), "wb");
+    out_ = std::fopen(file.c_str(), "wbx");
 #endif
     ok_ = out_ != nullptr;
 }
 
 TarWriter::~TarWriter() {
-    if (out_) std::fclose(out_);
+    if (!out_) return;
+    std::fclose(out_);
+    std::error_code ignored;
+    std::filesystem::remove(file_, ignored);
 }
 
-void TarWriter::add(const std::string& name, const void* data, size_t size) {
-    if (!ok_) return;
-    if (name.empty() || name.size() > 99) {
-        ok_ = false;
-        return;
-    }
+bool TarWriter::header(const std::string& name, uint64_t size) {
+    constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;  // eleven octal digits
+    if (name.empty() || name.size() > 99 || name.find('\0') != std::string::npos || size > max_size) return false;
     char h[512] = {};
     std::memcpy(h, name.data(), name.size());
     std::snprintf(h + 100, 8, "%07o", 0644u);
     std::snprintf(h + 108, 8, "%07o", 0u);
     std::snprintf(h + 116, 8, "%07o", 0u);
     std::snprintf(h + 124, 12, "%011llo", static_cast<unsigned long long>(size));
-    std::snprintf(h + 136, 12, "%011llo", static_cast<unsigned long long>(std::time(nullptr)));
+    const auto utc = std::time(nullptr);
+    const auto stamp = utc > 0 ? std::min(static_cast<uint64_t>(utc), max_size) : 0;
+    std::snprintf(h + 136, 12, "%011llo", static_cast<unsigned long long>(stamp));
     std::memset(h + 148, 0x20, 8);  // the checksum's own field counts as spaces
     h[156] = 0x30;                  // "0": a file
     std::memcpy(h + 257, "ustar", 6);
@@ -109,20 +117,35 @@ void TarWriter::add(const std::string& name, const void* data, size_t size) {
     for (const char c : h) sum += static_cast<unsigned char>(c);
     std::snprintf(h + 148, 7, "%06o", sum);
     h[155] = 0x20;
+    return std::fwrite(h, 1, sizeof h, out_) == sizeof h;
+}
+
+bool TarWriter::pad(uint64_t size) {
     static const char zeros[512] = {};
-    const size_t pad = (512 - size % 512) % 512;
-    ok_ = std::fwrite(h, 1, 512, out_) == 512 && (size == 0 || std::fwrite(data, 1, size, out_) == size) &&
-          (pad == 0 || std::fwrite(zeros, 1, pad, out_) == pad);
+    const size_t bytes = static_cast<size_t>((512 - size % 512) % 512);
+    return bytes == 0 || std::fwrite(zeros, 1, bytes, out_) == bytes;
+}
+
+void TarWriter::add(const std::string& name, const void* data, size_t size) {
+    ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
-    std::ifstream in(file, std::ios::binary);
-    if (!in) return false;
-    std::stringstream buf;
-    buf << in.rdbuf();
-    const std::string text = buf.str();
-    add(name, text.data(), text.size());
-    return ok_;
+    if (!ok_) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return false;
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const auto length = in.tellg();
+    if (length < 0 || !in.seekg(0)) return false;
+    const auto size = static_cast<uint64_t>(length);
+    if (!header(name, size)) return ok_ = false;
+    char block[65536];
+    for (uint64_t remaining = size; remaining;) {
+        const size_t bytes = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof block));
+        if (!in.read(block, static_cast<std::streamsize>(bytes)) || std::fwrite(block, 1, bytes, out_) != bytes) return ok_ = false;
+        remaining -= bytes;
+    }
+    return ok_ = pad(size);
 }
 
 bool TarWriter::close() {
@@ -131,6 +154,10 @@ bool TarWriter::close() {
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
+    if (!ok_) {
+        std::error_code ignored;
+        std::filesystem::remove(file_, ignored);
+    }
     return ok_;
 }
 

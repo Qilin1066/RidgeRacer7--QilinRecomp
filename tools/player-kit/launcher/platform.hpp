@@ -64,7 +64,8 @@ std::expected<void, std::string> pack_staged(const std::filesystem::path& archiv
 // with 2 GB has room for one).
 std::uint64_t available_memory();
 
-// Opens a file or folder with what the system opens it with.
-void open_with_system(const std::filesystem::path& path);
+// Opens a file or folder with what the system opens it with; or why it
+// can't (no such file, nothing to open it with), for the window to say.
+std::expected<void, std::string> open_with_system(const std::filesystem::path& path);
 
 }  // namespace qilin::launcher

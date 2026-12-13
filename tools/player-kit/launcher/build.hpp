@@ -74,6 +74,8 @@ std::string show_bytes(std::uintmax_t bytes);
 class BuildLog {
 public:
     explicit BuildLog(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
+    // Whether the log could be made (a full or read-only drive: no).
+    bool ok() const { return file_.is_open() && file_.good(); }
     void line(std::string_view text);
     // A tool's command and output (its own log file, then removed).
     void tool(const Command& command, const std::filesystem::path& output, std::string_view result);
@@ -101,6 +103,12 @@ struct CompileJob {
     // for this computer's game, another target's name for another's.
     std::string target;
     std::filesystem::path include;           // the kit's headers, which every object depends on
+    // The toolchain's own folder (its headers, the compiler, its libraries), in
+    // each cache key by every file's path, size and time: a new toolchain whose
+    // `--version` says the same (patched headers, a rebuilt compiler) mustn't
+    // reuse objects made by the old one. Empty: only the compiler file itself
+    // (one outside the kit, such as Apple's).
+    std::filesystem::path toolchain;
     bool use_cache = true;
     unsigned jobs = 0;                       // 0: one per core (no more than memory allows)
     std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb)

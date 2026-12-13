@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "texture_packs.hpp"
 
@@ -15,10 +16,12 @@ std::condition_variable changed;
 bool first_entered = false, release_first = false, barrier_entered = false;
 unsigned reads = 0;
 std::string first_name, barrier_name;
+std::string corrupt_name;
+std::vector<std::filesystem::path> writes;
 }
 
 namespace qilin::host {
-bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& pixels, std::string&) {
+bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& pixels, std::string& error) {
     std::unique_lock lock(mutex);
     ++reads;
     if (file.filename().string() == first_name) {
@@ -26,10 +29,20 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         changed.wait(lock, [] { return release_first; });
     }
     if (file.filename().string() == barrier_name) { barrier_entered = true; changed.notify_all(); }
-    width = height = 1; pixels = {0xffffffff};
+    if (file.filename().string() == corrupt_name) {
+        error = "fixture is corrupt";
+        return false;
+    }
+    width = height = 1;
+    pixels = {file.parent_path().filename() == "load" ? 0xffffffffu : 0xff000000u};
     return true;
 }
-bool save_png(const std::filesystem::path&, uint32_t, uint32_t, const uint32_t*, std::string&) { return true; }
+bool save_png(const std::filesystem::path& path, uint32_t, uint32_t, const uint32_t*, std::string&) {
+    std::lock_guard lock(mutex);
+    writes.push_back(path.filename());
+    changed.notify_all();
+    return true;
+}
 }
 
 int main(int argc, char** argv) {
@@ -67,5 +80,61 @@ int main(int argc, char** argv) {
     packs.dump(first_name,1,1,{0xffffffff});
     packs.configure(root / "load", root / "dump-b"); (void)packs.update();
     if (!packs.want_dump(first_name)) { ++failures; std::fprintf(stderr,"changing dump folder suppressed its first texture\n"); }
+
+    const auto check = [&](bool ok, const char* text) {
+        if (!ok) { ++failures; std::fprintf(stderr, "%s\n", text); }
+    };
+    uint32_t w = 3, h = 7;
+    uint64_t hash = 83;
+    for (const char* invalid : {"-1x1_0000000000000001.png", "0x1_0000000000000001.png",
+                                "1x1_0000000000000001 .png", "1x1_0000000000000001.png "}) {
+        check(!rr7::pack_hash(invalid, w, h, hash) && w == 3 && h == 7 && hash == 83, "invalid pack name changed its output");
+    }
+    check(rr7::pack_hash("00001x02_000000000000000A.PNG", w, h, hash) && w == 1 && h == 2 && hash == 10,
+          "valid alternate pack name could not be read");
+    std::vector<uint32_t> mip_pixels{0xff000000, 0xffffffff, 0xff000000, 0xffffffff};
+    const auto before = mip_pixels;
+    check(!rr7::mip_chain(mip_pixels, 4, 1, 4) && !rr7::mip_chain(mip_pixels, 3, 1, 1) && mip_pixels == before,
+          "invalid replacement mip geometry modified pixels");
+    check(rr7::mip_chain(mip_pixels, 4, 1, 3) && mip_pixels.size() == 7 &&
+          mip_pixels[4] == 0xff808080 && mip_pixels[5] == mip_pixels[4] && mip_pixels[6] == mip_pixels[4],
+          "the rectangular replacement mip chain was incorrect");
+
+    const std::string duplicate = rr7::pack_name(1, 1, 6);
+    {
+        std::lock_guard lock(mutex);
+        corrupt_name = rr7::pack_name(1, 1, 5);
+    }
+    fs::create_directories(root / "load" / "nested");
+    std::ofstream(root / "load" / corrupt_name) << "mock corrupt image";
+    std::ofstream(root / "load" / "nested" / duplicate) << "mock conflicting image";
+    std::ofstream(root / "load" / duplicate) << "mock winning image";
+    packs.reload(); (void)packs.update();
+    (void)packs.replacement(corrupt_name, false);
+    (void)packs.replacement(duplicate, false);
+    for (const auto until = std::chrono::steady_clock::now() + 5s;
+         !packs.ready(duplicate) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    const auto* winner = packs.replacement(duplicate, false);
+    check(winner && winner->pixels.front() == 0xffffffffu,
+          "duplicate selection ignored the root file, or the corrupt file stopped the worker");
+    check(!packs.ready(corrupt_name), "corrupt replacement was used for drawing");
+    packs.dump("../outside.png", 1, 1, {0xffffffffu});
+    packs.dump("short.png", 2, 2, {0xffffffffu});
+    packs.dump("good.png", 1, 1, {0xffffffffu});
+    {
+        std::unique_lock lock(mutex);
+        const auto wrote = [](const char* name) {
+            for (const auto& path : writes) if (path == name) return true;
+            return false;
+        };
+        if (!changed.wait_for(lock, 5s, [&] { return wrote("good.png"); })) return 2;
+        check(!wrote("outside.png") && !wrote("short.png"), "invalid texture dump reached the image encoder");
+    }
+    std::ofstream(root / "blocked-dump") << "regular file";
+    packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();
+    check(!packs.dumping() && !packs.want_dump("retry.png"), "an unusable dump directory stayed active");
     return failures ? 1 : 0;
 }

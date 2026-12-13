@@ -33,15 +33,19 @@ root=$(cd "$here/../.." && pwd)
 zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # ridgeracer7: no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
 # program per tool).
+mkdir -p "$build"
+build=$(cd "$build" && pwd -P)
 tools="$build/zig-tools"
 mkdir -p "$tools"
+zig_program=$(printf '%s' "$zig_dir/zig" | sed "s/'/'\\\\''/g")
 wrap() {
-    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_dir/zig'" "$2" > "$tools/$1"
+    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
 wrap zig-cc "cc -mcpu=baseline"
@@ -93,11 +97,12 @@ mkdir -p "$lic/zig"
 # zig's (MIT) and those of what it bundles, as zig ships them, at their
 # places in its folder: libc++, libc++abi and libunwind (the LLVM
 # licence), glibc's and musl's notices for their headers and stubs.
-(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \) | LC_ALL=C sort) |
+(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
+LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
 while read -r f; do
     mkdir -p "$lic/zig/$(dirname "$f")"
     cp "$z/$f" "$lic/zig/$f"
-done
+done < "$stage/zig-licenses.txt"
 [ -s "$lic/zig/LICENSE" ] && [ -s "$lic/zig/lib/libcxx/LICENSE.TXT" ] || { echo "zig's licences weren't found" >&2; exit 1; }
 cat > "$lic/zig/README.txt" <<'EOF'
 zig (kit/toolchain/zig) is under the MIT licence: LICENSE.
@@ -112,11 +117,16 @@ EOF
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit/ and LICENSES/, which an older version unpacked over this
 # one left behind (tools/player-kit/launcher/tidy.hpp).
-(cd "$pkg" && { find . -type f | sed 's|^\./||'; echo kit/files.txt; } | LC_ALL=C sort -u > kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$pkg" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Readable by everyone, writable by the owner; programs stay runnable.
 chmod -R u+rwX,go+rX,go-w "$pkg"
-rm -f "$out"
-(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" | gzip -9 > "$out")
-rm -rf "$stage"
+# Let tar check creation and compressor status before replacing the previous archive.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -I 'gzip -9' -cf "$archive_stage/package.tar.gz" "$PACKAGE")
+mv -fT "$archive_stage/package.tar.gz" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

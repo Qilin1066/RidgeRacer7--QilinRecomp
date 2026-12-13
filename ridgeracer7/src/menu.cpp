@@ -141,12 +141,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
-    static VkFormat format;  // the backend keeps a pointer to it
-    format = display.swap_format();
-    VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
-    pr = {};
-    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-    pr.colorAttachmentCount = 1, pr.pColorAttachmentFormats = &format;
+    // The backend can start without a main pipeline. The first actual
+    // presentation provides the attachment format.
     ii.CheckVkResultFn = check;
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
@@ -156,7 +152,19 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock): the
     // backend's own submissions (its font texture's uploads) are made under it too.
     display.set_overlay([this](VkCommandBuffer cb) {
-        if (drawn_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
+        if (!drawn_) return;
+        const VkFormat format = display_.swap_format();
+        if (format == VK_FORMAT_UNDEFINED) return;
+        if (format != overlay_format_) {
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            auto& rendering = pipeline.PipelineRenderingCreateInfo;
+            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = &format;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            overlay_format_ = format;
+        }
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;

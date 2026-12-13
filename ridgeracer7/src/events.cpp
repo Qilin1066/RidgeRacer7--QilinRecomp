@@ -17,7 +17,6 @@
 #include <deque>
 
 #include "kernel.hpp"
-#include "qilin/rt/report.hpp"
 
 namespace rr7 {
 
@@ -39,6 +38,7 @@ struct Port {
     std::mutex mutex;
     uint64_t name = 0;
     uint32_t queue = 0;  // the queue it is connected to, or 0
+    bool destroyed = false;
 };
 ObjectTable<Port> g_ports(0x0E000001u);
 
@@ -46,12 +46,12 @@ ObjectTable<Port> g_ports(0x0E000001u);
 uint64_t receive(Queue& queue, Event& event, uint64_t timeout) {
     Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
     std::unique_lock lock(queue.mutex);
+    if (queue.destroyed) return kEsrch;
     if (!queue.events.empty()) {
         event = queue.events.front();
         queue.events.pop_front();
         return kOk;
     }
-    if (queue.destroyed) return kEcanceled;
     Waiter self;
     self.thread = current_thread();
     queue.receivers.push(self);
@@ -65,29 +65,34 @@ uint64_t receive(Queue& queue, Event& event, uint64_t timeout) {
     return kOk;
 }
 
-// Marks a queue destroyed: its waiting threads are woken with "cancelled".
-void cancel(Queue& queue) {
-    const std::lock_guard lock(queue.mutex);
-    queue.destroyed = true;
-    while (Waiter* const w = queue.receivers.pop()) {
-        w->status = kEcanceled;
-        w->wake();
+uint64_t remove_queue(uint32_t id, bool force) {
+    const auto queue = g_queues.find(id);
+    if (!queue) return kEsrch;
+    {
+        const std::lock_guard lock(queue->mutex);
+        if (queue->destroyed) return kEsrch;
+        if (!force && !queue->receivers.empty()) return kEbusy;
+        queue->destroyed = true;
+        queue->events.clear();
+        while (Waiter* const w = queue->receivers.pop()) {
+            w->status = kEcanceled;
+            w->wake();
+        }
     }
-}
-
-// The waking order an event queue's attribute asks for (it begins with it); anything else stops the game, naming it.
-WakeOrder queue_order(uint32_t attribute) {
-    const uint32_t protocol = load32(attribute);
-    if (protocol != kSyncFifo && protocol != kSyncPriority) qilin::rt::fatal("sys_event_queue_create with protocol %u, which this runtime doesn't know", protocol);
-    return protocol == kSyncFifo ? WakeOrder::Fifo : WakeOrder::Priority;
+    if (queue->key) {
+        const std::lock_guard lock(g_keys_mutex);
+        g_keys.erase(queue->key);
+    }
+    g_queues.remove(id);
+    return kOk;
 }
 
 // sys_event_queue_create(sys_event_queue_t* id, attribute*, key, size)
 void sys_event_queue_create(Cpu& c) {
-    const uint32_t out = static_cast<uint32_t>(c.r[3]);
+    const uint32_t out = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
     const uint64_t key = c.r[5];
     const int32_t size = static_cast<int32_t>(c.r[6]);
-    if (!out || !c.r[4]) {
+    if (!out || !attr) {
         c.r[3] = kEfault;
         return;
     }
@@ -95,34 +100,30 @@ void sys_event_queue_create(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
+    const uint32_t protocol = load32(attr), type = load32(attr + 4);
+    if ((protocol != kSyncFifo && protocol != kSyncPriority) || (type != 1 && type != 2)) {
+        c.r[3] = kEinval;
+        return;
+    }
+    std::unique_lock keys(g_keys_mutex, std::defer_lock);
+    if (key) {
+        keys.lock();
+        if (g_keys.contains(key)) { c.r[3] = kEexist; return; }
+    }
     auto queue = std::make_shared<Queue>();
-    queue->receivers = WaitQueue(queue_order(static_cast<uint32_t>(c.r[4])));
+    queue->receivers = WaitQueue(protocol == kSyncFifo ? WakeOrder::Fifo : WakeOrder::Priority);
     queue->capacity = static_cast<size_t>(size);
     queue->key = key;
     const uint32_t id = g_queues.add(std::move(queue));
-    if (key) {
-        const std::lock_guard lock(g_keys_mutex);
-        g_keys[key] = id;
-    }
+    if (key) g_keys.emplace(key, id);
     store32(out, id);
     c.r[3] = kOk;
 }
 
-// sys_event_queue_destroy(id, mode): threads waiting on it are woken with "cancelled".
+// Forced destruction cancels waiters. Normal destruction leaves a busy queue alone.
 void sys_event_queue_destroy(Cpu& c) {
-    const uint32_t id = static_cast<uint32_t>(c.r[3]);
-    const auto queue = g_queues.find(id);
-    if (!queue) {
-        c.r[3] = kEsrch;
-        return;
-    }
-    cancel(*queue);
-    if (queue->key) {
-        const std::lock_guard lock(g_keys_mutex);
-        g_keys.erase(queue->key);
-    }
-    g_queues.remove(id);
-    c.r[3] = kOk;
+    const auto id = static_cast<uint32_t>(c.r[3]), mode = static_cast<uint32_t>(c.r[4]);
+    c.r[3] = mode > 1 ? kEinval : remove_queue(id, mode == 1);
 }
 
 // sys_event_queue_receive(id, sys_event_t* unused, timeout in microseconds; 0 waits for ever): the event, in r4 to r7.
@@ -153,6 +154,7 @@ void sys_event_port_create(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
+    if (static_cast<uint32_t>(c.r[4]) != 1) { c.r[3] = kEinval; return; }
     auto port = std::make_shared<Port>();
     port->name = c.r[5];
     store32(out, g_ports.add(std::move(port)));
@@ -169,10 +171,12 @@ void sys_event_port_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(port->mutex);
+        if (port->destroyed) { c.r[3] = kEsrch; return; }
         if (port->queue) {
             c.r[3] = kEisconn;
             return;
         }
+        port->destroyed = true;
     }
     g_ports.remove(id);
     c.r[3] = kOk;
@@ -181,17 +185,19 @@ void sys_event_port_destroy(Cpu& c) {
 // sys_event_port_connect_local(port, queue)
 void sys_event_port_connect_local(Cpu& c) {
     const auto port = g_ports.find(static_cast<uint32_t>(c.r[3]));
-    const uint32_t queue = static_cast<uint32_t>(c.r[4]);
-    if (!port || !g_queues.find(queue)) {
+    const uint32_t id = static_cast<uint32_t>(c.r[4]);
+    const auto queue = g_queues.find(id);
+    if (!port || !queue) {
         c.r[3] = kEsrch;
         return;
     }
-    const std::lock_guard lock(port->mutex);
+    const std::scoped_lock lock(port->mutex, queue->mutex);
+    if (port->destroyed || queue->destroyed) { c.r[3] = kEsrch; return; }
     if (port->queue) {
         c.r[3] = kEisconn;
         return;
     }
-    port->queue = queue;
+    port->queue = id;
     c.r[3] = kOk;
 }
 
@@ -203,6 +209,7 @@ void sys_event_port_disconnect(Cpu& c) {
         return;
     }
     const std::lock_guard lock(port->mutex);
+    if (port->destroyed) { c.r[3] = kEsrch; return; }
     if (!port->queue) {
         c.r[3] = kEnotconn;
         return;
@@ -223,6 +230,7 @@ void sys_event_port_send(Cpu& c) {
     uint64_t source;
     {
         const std::lock_guard lock(port->mutex);
+        if (port->destroyed) { c.r[3] = kEsrch; return; }
         queue = port->queue;
         // A port made with no name says its events come from the process and the port itself.
         source = port->name ? port->name : (uint64_t{1} << 32) | id;
@@ -241,10 +249,18 @@ constexpr NativeSystemCall kCalls[] = {
 
 }  // namespace
 
+bool event_queue_exists(uint32_t queue_id) {
+    const auto queue = g_queues.find(queue_id);
+    if (!queue) return false;
+    const std::lock_guard lock(queue->mutex);
+    return !queue->destroyed;
+}
+
 uint64_t send_event(uint32_t queue_id, const Event& event) {
     const auto queue = g_queues.find(queue_id);
     if (!queue) return kEsrch;
     const std::lock_guard lock(queue->mutex);
+    if (queue->destroyed) return kEsrch;
     if (Waiter* const w = queue->receivers.pop()) {
         w->data[0] = event.source, w->data[1] = event.data1, w->data[2] = event.data2, w->data[3] = event.data3;
         w->wake();
@@ -268,10 +284,7 @@ uint32_t make_event_queue(size_t capacity) {
 }
 
 void destroy_event_queue(uint32_t id) {
-    const auto queue = g_queues.find(id);
-    if (!queue) return;
-    cancel(*queue);
-    g_queues.remove(id);
+    (void)remove_queue(id, true);
 }
 
 uint32_t event_queue_by_key(uint64_t key) {

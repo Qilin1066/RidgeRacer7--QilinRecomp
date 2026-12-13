@@ -46,6 +46,7 @@ build=${BUILD_DIR:-$root/build-player-kit-macos}
 moltenvk="${MOLTENVK:?set MOLTENVK to the unpacked MoltenVK-macos.tar}/MoltenVK"
 notices=${MOLTENVK_NOTICES:?set MOLTENVK_NOTICES to the folder of MoltenVK contents licences}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 image="$stage/image"
 app="$image/$TITLE.app"
 contents="$app/Contents"
@@ -151,7 +152,11 @@ EOF
 # Every file the release holds (itself too), relative to the app: the
 # launcher removes anything else from Resources/kit and Resources/LICENSES
 # (tools/player-kit/launcher/tidy.hpp).
-(cd "$app" && { find . -type f | sed 's|^\./||'; echo Contents/Resources/kit/files.txt; } | LC_ALL=C sort -u > Contents/Resources/kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$app" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './Contents/Resources/kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' "$stage/files.sorted" > "$app/Contents/Resources/kit/files.txt"
 
 # Signed ad hoc, the parts inside first, then the whole app (which seals
 # every file in it). Not notarised: that needs a paid Apple developer account.
@@ -162,14 +167,19 @@ codesign --verify --deep --strict --verbose=2 "$app"
 
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
 ln -s /Applications "$image/Applications"
-rm -f "$out"
+if [ -d "$out" ]; then
+    echo "Archive output path must be a file: $out" >&2
+    exit 1
+fi
+# Create beside the destination so a failed build leaves its previous image intact.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
 made=no
 for attempt in 1 2 3; do
     # hdiutil is known to fail now and then on a busy machine ("Resource busy").
-    if hdiutil create -volname "$TITLE" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$out"; then made=yes; break; fi
+    if hdiutil create -volname "$TITLE" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$archive_stage/package.dmg"; then made=yes; break; fi
     echo "hdiutil create failed (attempt $attempt)" >&2
     sleep 5
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
-rm -rf "$stage"
+mv -f "$archive_stage/package.dmg" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

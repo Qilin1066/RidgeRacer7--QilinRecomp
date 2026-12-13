@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the race's 3D scene before the bloom and the HUD (`fsr3 = native | quality | balanced | performance`, the settings menu's AMD FSR 3; off by default, not with SMAA), and frame generation (`fsr3_frame_generation`, the Frame rate's third choice: FSR 3's frame between each two of the game's, shown as the interpolated frames are). The scene's surface is the one most 3D draws go to; it is drawn with AMD's sub-pixel jitter, and 1.5, 1.7 or 2 times smaller in the upscaling modes, until the first draw that leaves it or reads it. Motion vectors come from the game's own vertex constants: each 3D draw whose constants differ from last frame's at the same draw is drawn again into the motion image with its vertex program's new motion form (`qilin shaders`: the program run on both frames' constants). The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned); the SPIR-V and AMD's licence aren't committed: CMake fetches them when it configures, each checked against its SHA-256 (`ridgeracer7/src/fsr3/third_party.txt`), and the downloads carry the licence in `LICENSES/FidelityFX-FSR3`. Not yet measured: frame and GPU times, frame generation's pacing, ghosting. See `docs/runtime.md`, "FSR 3".

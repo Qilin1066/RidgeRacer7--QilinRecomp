@@ -97,18 +97,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
         if (ec) return false;
         fingerprint.add(hash_text(name));
-        const auto elapsed = time.time_since_epoch();
-        std::string timestamp;
-        if constexpr (std::numeric_limits<decltype(elapsed.count())>::digits >
-                      std::numeric_limits<long long>::digits) {
-            // libc++ can use a 128-bit file clock. Split it before formatting.
-            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
-            timestamp = std::to_string(seconds.count()) + ":" +
-                        std::to_string(static_cast<long long>((elapsed - seconds).count()));
-        } else {
-            timestamp = std::to_string(static_cast<long long>(elapsed.count()));
-        }
-        fingerprint.add(std::to_string(size) + ":" + timestamp + "\n");
+        fingerprint.add(std::to_string(size) + ":" + file_timestamp(time.time_since_epoch()) + "\n");
         return true;
     };
     if (fs::is_regular_file(status)) {

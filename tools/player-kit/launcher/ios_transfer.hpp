@@ -103,7 +103,7 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
     for (const auto& file : plan.files) {
         fingerprint.add(sha256_hex(file.destination));
         fingerprint.add(sha256_hex(show(file.source)));
-        fingerprint.add(std::to_string(file.size) + ":" + std::to_string(file.modified.time_since_epoch().count()) + "\n");
+        fingerprint.add(std::to_string(file.size) + ":" + file_timestamp(file.modified.time_since_epoch()) + "\n");
     }
     plan.fingerprint = fingerprint.hex();
     return plan;

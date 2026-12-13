@@ -412,7 +412,10 @@ void Menu::frame_shown() {
 void Menu::take_capture_frame() {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
-    if (frame_source_ && frame_source_(rgba, w, h) && !rgba.empty()) frames_.push_back(qilin::host::png_rgb(rgba.data(), w, h));
+    if (frame_source_ && frame_source_(rgba, w, h)) {
+        auto png = qilin::host::png_rgb(rgba, w, h);
+        if (!png.empty()) frames_.push_back(std::move(png));
+    }
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the log so far, the settings, and what the
@@ -420,13 +423,10 @@ void Menu::take_capture_frame() {
 void Menu::finish_capture() {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // (the log, as far as it has got)
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string name = std::string("capture-") + stamp;
+    const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     qilin::host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());

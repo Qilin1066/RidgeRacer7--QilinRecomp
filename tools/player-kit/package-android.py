@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Stage an Android APK that builds the player’s Ridge Racer 7 disc on-device."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import tempfile
+import zipfile
+
+
+ZIG_ARM64_SHA256 = "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0"
+
+
+def package_device_builder(kit, build, compiler, ndk):
+    with compiler.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != ZIG_ARM64_SHA256:
+            raise ValueError("Use the unmodified Zig 0.17.1 Linux AArch64 executable.")
+    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
+        raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
+    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
+    sysroot = prebuilt / "sysroot"
+    clang = prebuilt / "lib/clang/21"
+    triple = "aarch64-linux-android"
+    lib = sysroot / "usr/lib" / triple
+    builder = kit / "device-builder"
+    native = builder / "jniLibs/arm64-v8a"
+    native.mkdir(parents=True)
+    shutil.copy2(compiler, native / "libqilin_clang.so")
+    shutil.copy2(build / "qilin", native / "libqilin_lift.so")
+    assets = builder / "assets"
+    assets.mkdir()
+    shutil.copytree(kit / "LICENSES", assets / "licenses")
+    shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
+    shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
+    shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
+    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for source, prefix in ((kit / "include", "include"),
+                               (clang / "include", "clang/include"),
+                               (sysroot / "usr/include", "sysroot/usr/include")):
+            for path in sorted(source.rglob("*")):
+                if path.is_file():
+                    archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        archive.write(build / "kit/libridgeracer7_kit.a", "runtime.a")
+        archive.write(build / "kit/libridgeracer7_libs.a", "libs.a")
+        archive.write(clang / "lib/linux/libclang_rt.builtins-aarch64-android.a", "builtins.a")
+        prefix = f"sysroot/usr/lib/{triple}"
+        archive.write(clang / "lib/linux/aarch64/libunwind.a", f"{prefix}/libunwind.a")
+        for name in ("libc++_static.a", "libc++abi.a"):
+            archive.write(lib / name, f"{prefix}/{name}")
+        for name in ("crtbegin_so.o", "crtend_so.o", "libandroid.so", "liblog.so",
+                     "libOpenSLES.so", "libdl.so", "libm.so", "libc.so"):
+            archive.write(lib / "33" / name, f"{prefix}/33/{name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--sdl", type=Path, required=True)
+    parser.add_argument("--licenses", type=Path, required=True)
+    parser.add_argument("--ndk", type=Path, required=True)
+    parser.add_argument("--device-zig", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[2]
+    if args.output.exists():
+        parser.error("choose a new path for the Android project")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
+        kit = Path(temporary) / "project"
+        shutil.copytree(root / "tools/player-kit/android", kit)
+        shutil.copytree(root / "runtime/include", kit / "include")
+        project = args.sdl / "android-project"
+        shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
+        shutil.copytree(project / "gradle", kit / "gradle")
+        (kit / "gradle/wrapper/gradle-wrapper.properties").write_text(
+            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n"
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.12-bin.zip\n"
+            "distributionSha256Sum=7a00d51fb93147819aab76024feece20b6b84e420694101f276be952e08bef03\n"
+            "zipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", encoding="utf-8")
+        shutil.copytree(args.licenses, kit / "LICENSES")
+        shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
+        package_device_builder(kit, args.build, args.device_zig, args.ndk)
+        kit.rename(args.output)
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

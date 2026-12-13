@@ -49,6 +49,10 @@
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
+#if defined(__ANDROID__)
+#include <SDL3/SDL_main.h>
+#endif
+
 #if defined(QILIN_IOS)
 #include <exception>
 #include "qilin/host/ios.hpp"

@@ -1,0 +1,28 @@
+plugins { id 'com.android.application' }
+def deviceBuilder = providers.gradleProperty('qilinDeviceBuilder').getOrElse('device-builder')
+android {
+    namespace 'io.github.qilin1066.ridgeracer7'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '29.0.14206865'
+    if (providers.gradleProperty('qilinNdk').isPresent()) ndkPath providers.gradleProperty('qilinNdk').get()
+    defaultConfig {
+        applicationId 'io.github.qilin1066.ridgeracer7.device'
+        resValue 'string', 'app_name', 'Ridge Racer 7'
+        resValue 'string', 'qilin_game', 'ridgeracer7'
+        minSdk 33
+        targetSdk 35
+        versionCode 1
+        versionName providers.gradleProperty('qilinVersion').getOrElse('development')
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    sourceSets.main.assets.srcDir rootProject.file("${deviceBuilder}/assets")
+    sourceSets.main.jniLibs.srcDir rootProject.file("${deviceBuilder}/jniLibs")
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/*.so']
+        }
+    }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }

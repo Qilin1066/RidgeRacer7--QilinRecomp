@@ -48,9 +48,9 @@ int main() {
 
     std::array<uint64_t, 8> results{};
     std::barrier ready(static_cast<std::ptrdiff_t>(results.size()));
-    std::array<std::jthread, results.size()> threads;
+    std::array<std::thread, results.size()> threads;
     for (size_t i = 0; i < threads.size(); ++i) {
-        threads[i] = std::jthread([&, i] {
+        threads[i] = std::thread([&, i] {
             ready.arrive_and_wait();
             results[i] = call(extra, driver);
         });

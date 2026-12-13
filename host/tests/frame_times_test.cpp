@@ -26,7 +26,8 @@ int main() {
     t.add(-1);
     t.add(std::numeric_limits<double>::denorm_min());
     t.add(std::numeric_limits<double>::infinity());
-    t.add(std::numeric_limits<double>::max());
+    const volatile double oversized = std::numeric_limits<double>::max();
+    t.add(oversized);
     check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.

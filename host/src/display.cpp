@@ -557,15 +557,15 @@ struct Display::Impl {
             if (rounded_width >= 1.0 && rounded_width <= size.width) {
                 const auto base_width = static_cast<uint32_t>(rounded_width);
                 const uint32_t scale = std::min(size.width / base_width, size.height / lines);
-                const VkExtent2D extent{base_width * scale, lines * scale};
-                return {{int32_t((size.width - extent.width) / 2), int32_t((size.height - extent.height) / 2)}, extent};
+                const VkExtent2D placed{base_width * scale, lines * scale};
+                return {{int32_t((size.width - placed.width) / 2), int32_t((size.height - placed.height) / 2)}, placed};
             }
         }
         double w = size.width, h = w / aspect;
         if (h > size.height) h = size.height, w = h * aspect;
-        const VkExtent2D extent{static_cast<uint32_t>(std::max(1.0, std::round(w))),
+        const VkExtent2D placed{static_cast<uint32_t>(std::max(1.0, std::round(w))),
                                 static_cast<uint32_t>(std::max(1.0, std::round(h)))};
-        return {{int32_t((size.width - extent.width) / 2), int32_t((size.height - extent.height) / 2)}, extent};
+        return {{int32_t((size.width - placed.width) / 2), int32_t((size.height - placed.height) / 2)}, placed};
     }
 
     // A source ready to sample: the uploaded frame copied in, or the caller's image waited for.

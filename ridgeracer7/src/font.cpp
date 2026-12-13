@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernel.hpp"
@@ -307,7 +308,8 @@ void cellFontOpenFontset(Cpu& c) {
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
-        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(qilin::open_file(path, "rb"), std::fclose);
+        const auto close_file = [](std::FILE* handle) { std::fclose(handle); };
+        const std::unique_ptr<std::FILE, decltype(close_file)> file(qilin::open_file(path, "rb"), close_file);
         if (!file) fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         std::vector<uint8_t> bytes;
         uint8_t block[65536];
@@ -341,8 +343,7 @@ void cellFontOpenFontset(Cpu& c) {
 void cellFontOpenFontMemory(Cpu& c) {
     const uint32_t address = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]), sub = static_cast<uint32_t>(c.r[6]), out = static_cast<uint32_t>(c.r[8]);
     if (!size || !font_span(address, size) || !font_span(out, 8) ||
-        size > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()) ||
-        sub > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max())) {
+        !std::in_range<FT_Long>(size) || !std::in_range<FT_Long>(sub)) {
         c.r[3] = kInvalidParameter;
         return;
     }

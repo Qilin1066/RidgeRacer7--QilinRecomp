@@ -31,18 +31,19 @@ int main(int argc, char**) {
     if (started) {
         trace::at_flip(2);
         trace::note(trace::Kind::Part, trace::kPartDraws, 42);
-        std::array<std::jthread, 4> producers;
+        std::array<std::thread, 4> producers;
         for (auto& producer : producers) {
-            producer = std::jthread([] {
+            producer = std::thread([] {
                 while (trace::on()) trace::note(trace::Kind::Label, 0x12345678, 0xabcdef);
             });
         }
         while (trace::g_buffer.next.load() <= trace::g_buffer.capacity) std::this_thread::yield();
         trace::finish_flip(2);
+        for (auto& producer : producers) producer.join();
     }
     const bool first_failed_safely = fs::is_directory("trace.bin");
     fs::remove("trace.bin");
-    std::jthread second([] { trace::write(); });
+    std::thread second([] { trace::write(); });
     trace::write();  // One caller waits until the successful publication is complete.
     second.join();
 

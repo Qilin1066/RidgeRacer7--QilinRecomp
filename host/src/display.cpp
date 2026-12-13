@@ -24,6 +24,7 @@
 #include <utility>
 
 #include "qilin/host/layout.hpp"
+#include "qilin/host/viewport.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "shaders.inc"
 
@@ -264,7 +265,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(const Src& main, const Src* second);
+    bool show(Src main, const Src* second);
     void fullscreen_on(bool on, SDL_DisplayID display);
     void upload(Buffer& stage, Image& im, uint32_t width, uint32_t height, const uint8_t* rgba) {
         const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
@@ -498,17 +499,9 @@ struct Display::Impl {
 
     // The picture's place in a target this size: see Scaling.
     VkRect2D place(VkExtent2D size, float aspect, uint32_t lines) const {
-        const float W = float(size.width), H = float(size.height);
         if (picture.scaling == Scaling::stretch) return {{0, 0}, size};
-        if (picture.scaling == Scaling::integer && lines) {
-            const uint32_t bh = lines, bw = uint32_t(std::lround(lines * aspect));
-            const uint32_t k = bw ? std::min(size.width / bw, size.height / bh) : 0;  // (a picture too narrow to have a column)
-            if (k >= 1) return {{int32_t((size.width - bw * k) / 2), int32_t((size.height - bh * k) / 2)}, {bw * k, bh * k}};
-        }
-        float w = W, h = W / aspect;  // fit, and whole multiples where even 1x doesn't fit
-        if (h > H) h = H, w = H * aspect;
-        const int32_t x = int32_t((W - w) / 2), y = int32_t((H - h) / 2);
-        return {{x, y}, {uint32_t(std::lround(w)), uint32_t(std::lround(h))}};
+        const auto r = picture_viewport(size.width, size.height, aspect, picture.scaling == Scaling::integer ? lines : 0);
+        return {{static_cast<int32_t>(r.x), static_cast<int32_t>(r.y)}, {r.w, r.h}};
     }
 
     // A source ready to sample: the uploaded frame copied in, or the caller's image waited for.
@@ -554,7 +547,7 @@ struct Display::Impl {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         const uint32_t lines = main.lines;
-        const Push p{{lines ? float(std::lround(lines * main.aspect)) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
+        const Push p{{lines ? static_cast<float>(std::clamp(rounded_raster_width(lines, main.aspect), 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
                      picture.mask};
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -562,12 +555,17 @@ struct Display::Impl {
         if (second) {  // plain, always: the CRT look is the television's
             inset = corner_inset(float(dst_size.width), float(dst_size.height), inset_fraction, second->aspect);
             const VkViewport ivp{std::round(inset.x), std::round(inset.y), std::round(inset.w), std::round(inset.h), 0, 1};
-            vkCmdSetViewport(cmd, 0, 1, &ivp);
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set2, 0, nullptr);
-            const Push q{{ivp.width, ivp.height}, 0, 0};
-            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
-            vkCmdDraw(cmd, 3, 1, 0, 0);
+            if (ivp.width > 0 && ivp.height > 0) {
+                inset = {ivp.x, ivp.y, ivp.width, ivp.height};
+                vkCmdSetViewport(cmd, 0, 1, &ivp);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set2, 0, nullptr);
+                const Push q{{ivp.width, ivp.height}, 0, 0};
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            } else {
+                inset = {};
+            }
         }
         if (overlay) {
             const VkViewport full{0, 0, float(dst_size.width), float(dst_size.height), 0, 1};
@@ -881,9 +879,16 @@ void Display::rumble(bool on) {
     d.rumble_until = now + 100;
 }
 
-void Display::Impl::show(const Src& main, const Src* second) {
+bool Display::Impl::show(Src main, const Src* second) {
     Impl& d = *this;
     if (second && inset_fraction <= 0) second = nullptr;  // not wanted
+    main.aspect = picture_aspect(main.aspect, main.w, main.h);
+    Src adjusted_second{};
+    if (second) {
+        adjusted_second = *second;
+        adjusted_second.aspect = picture_aspect(second->aspect, second->w, second->h);
+        second = &adjusted_second;
+    }
     last = main;
     last_had_second = second != nullptr;
     if (second) last_second = *second;
@@ -893,11 +898,14 @@ void Display::Impl::show(const Src& main, const Src* second) {
     VkExtent2D dst_size;
     uint32_t index = 0;
     if (d.window) {
-        if (d.background) return;  // iPadOS: nothing drawn in the background
+        if (d.background || (SDL_GetWindowFlags(d.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+            if (!d.background) d.wait_hidden();
+            return false;
+        }
         if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
         if (d.extent.width == 0 || !d.swapchain) {  // minimised
             d.wait_hidden();
-            return;
+            return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
@@ -905,9 +913,12 @@ void Display::Impl::show(const Src& main, const Src* second) {
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.need_rebuild = true;
-                return;
+                return false;
             }
-            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+            if (w == VK_ERROR_SURFACE_LOST_KHR) {
+                d.recreate_surface();
+                return false;
+            }
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -915,12 +926,14 @@ void Display::Impl::show(const Src& main, const Src* second) {
         const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
-            return;
+            return false;
         }
-        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return;  // (the semaphore wasn't signalled: nothing to undo)
+        if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            d.recreate_surface();
+            return false;
+        }
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;  // (the semaphore wasn't signalled: nothing to undo)
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
-        ++d.present_stats.presents;
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
         dst = d.swap_images[index];
         dst_view = d.swap_views[index];
@@ -954,6 +967,7 @@ void Display::Impl::show(const Src& main, const Src* second) {
     // (From here to the present, the queue is in use: the overlay's own submissions too, a font's upload.)
     auto q = d.lock_queue();
     bool surface_lost = false;
+    bool presented = !d.window;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -995,49 +1009,63 @@ void Display::Impl::show(const Src& main, const Src* second) {
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
         else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
         else if (r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
+        presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+        if (presented) {
+            d.waitable_id = id;
+            d.surfaces_lost = 0;
+            ++d.present_stats.presents;
+        }
         surface_lost = r == VK_ERROR_SURFACE_LOST_KHR;
     }
     if (surface_lost) {  // (it waits for the queue itself)
         if (q.owns_lock()) q.unlock();
         d.recreate_surface();
     }
+    return presented;
 }
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (!rgba || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.upload(d.staging, d.frame, width, height, rgba);
-    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
-    d.count_new();
+    if (d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr)) d.count_new();
+    else d.counting = false;
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
+    if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) return;
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    d.show({image, view, width, height, aspect, lines}, nullptr);
-    d.count_new();
+    if (d.show({image, view, width, height, aspect, lines}, nullptr)) d.count_new();
+    else d.counting = false;
 }
 
 void Display::present_pair(const Frame& main, const Frame& second) {
     Impl& d = *impl_;
+    const auto limit = d.gpu.properties.limits.maxImageDimension2D;
+    if (!main.rgba || !picture_size_fits(main.width, main.height, limit)) return;
+    const bool has_second = second.rgba && picture_size_fits(second.width, second.height, limit);
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.upload(d.staging, d.frame, main.width, main.height, main.rgba);
-    d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
+    if (has_second) d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
     const Impl::Src b{VK_NULL_HANDLE, VK_NULL_HANDLE, second.width, second.height, second.aspect, second.lines};
-    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, main.width, main.height, main.aspect, main.lines}, &b);
-    d.count_new();
+    if (d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, main.width, main.height, main.aspect, main.lines}, has_second ? &b : nullptr)) d.count_new();
+    else d.counting = false;
 }
 
 void Display::present_images(const Drawn& main, const Drawn& second) {
     Impl& d = *impl_;
+    const auto limit = d.gpu.properties.limits.maxImageDimension2D;
+    if (!main.image || !main.view || !picture_size_fits(main.width, main.height, limit)) return;
+    const bool has_second = second.image && second.view && picture_size_fits(second.width, second.height, limit);
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const Impl::Src b{second.image, second.view, second.width, second.height, second.aspect, second.lines};
-    d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, &b);
-    d.count_new();
+    if (d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, has_second ? &b : nullptr)) d.count_new();
+    else d.counting = false;
 }
 
-void Display::set_inset(float fraction) { impl_->inset_fraction = fraction; }
+void Display::set_inset(float fraction) { impl_->inset_fraction = std::isfinite(fraction) ? fraction : 0.0f; }
 
 bool Display::mouse_on_inset(float& u, float& v) const {
     const Impl& d = *impl_;

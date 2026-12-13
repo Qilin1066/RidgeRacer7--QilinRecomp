@@ -1,6 +1,7 @@
 // FrameTimes (averages, lows, the rolling window) and the sound queue's steering.
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/viewport.hpp"
 
 #include <cmath>
 #include <limits>
@@ -20,6 +21,23 @@ static void check(bool ok, const char* what) {
 static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 
 int main() {
+    {
+        using namespace qilin::host;
+        const auto centre = picture_viewport(8, 8, 0.55f, 0);
+        check(centre.x == 2 && centre.y == 0 && centre.w == 4 && centre.h == 8,
+              "the rounded picture is centered on whole pixels");
+        const auto scaled = picture_viewport(1920, 1080, 4.0f / 3, 240);
+        check(scaled.x == 320 && scaled.y == 60 && scaled.w == 1280 && scaled.h == 960,
+              "whole-number scale uses the largest console picture that fits");
+        const auto tiny = picture_viewport(1, 400, std::numeric_limits<float>::max(), UINT32_MAX);
+        check(tiny.w == 1 && tiny.h == 1 && tiny.y == 199, "a narrow target gets a nonempty bounded viewport");
+        const auto unknown = picture_aspect(std::numeric_limits<float>::quiet_NaN(), 400, 300);
+        check(near(unknown, 4.0 / 3) && picture_aspect(-1, 0, 0) == 1,
+              "an invalid picture aspect falls back to the source dimensions");
+        check(picture_size_fits(640, 480, 4096) && !picture_size_fits(0, 480, 4096) &&
+              !picture_size_fits(4097, 480, 4096), "uploads must fit the device and have pixels in both dimensions");
+    }
+
     FrameTimes t;
     check(t.summary().frames == 0 && t.summary().fps == 0, "empty");
     t.add(-1);

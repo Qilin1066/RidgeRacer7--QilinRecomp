@@ -25,7 +25,7 @@ import java.io.OutputStream;
 public final class LauncherActivity extends Activity {
     private static final int IMPORT = 1, EXPORT_LOG = 2;
     private Button play, choose, log;
-    private boolean copying;
+    private boolean copying, building;
     private TextView status;
     static File gameFolder(Context context) {
         File directory = context.getExternalFilesDir(null);
@@ -63,7 +63,10 @@ public final class LauncherActivity extends Activity {
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT));
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
-        play.setOnClickListener(v -> startActivity(new Intent(this, GameActivity.class)));
+        play.setOnClickListener(v -> {
+            if (DeviceBuild.ready(this)) startActivity(new Intent(this, GameActivity.class));
+            else buildGame();
+        });
         Button help = new Button(this);
         help.setText("Setup help");
         view.addView(help);
@@ -81,18 +84,42 @@ public final class LauncherActivity extends Activity {
         update();
     }
     private File logFile() {
+        File buildLog = DeviceBuild.log(this);
+        if (buildLog.isFile()) return buildLog;
         String game = getString(R.string.qilin_game);
         return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
     }
     private void update() {
-        choose.setEnabled(!copying); log.setEnabled(!copying);
-        if (copying) { play.setEnabled(false); return; }
-        boolean supported = hasVulkan13(), ready = complete(gameFolder(this));
+        choose.setEnabled(!copying && !building);
+        log.setEnabled(!copying && !building);
+        if (copying || building) { play.setEnabled(false); return; }
+        boolean supported = hasVulkan13();
+        boolean imported = complete(gameFolder(this));
+        boolean ready = imported && DeviceBuild.ready(this);
         status.setText(!supported ? "This device needs a Vulkan 1.3 driver to play."
-            : ready ? "Ready to play" : "Choose your disc folder to get started");
-        choose.setText(ready ? "Change game folder" : "Choose game folder");
-        play.setEnabled(supported && ready);
+            : ready ? "Ready to play" : imported ? "Ready to build on this device" : "Choose your disc folder to get started");
+        choose.setText(imported ? "Change game folder" : "Choose game folder");
+        play.setText(ready ? "Play" : "Build game");
+        play.setEnabled(supported && imported);
     }
+    private void buildGame() {
+        if (building || copying) return;
+        building = true;
+        update();
+        new Thread(() -> {
+            try {
+                DeviceBuild.build(this, value -> runOnUiThread(() -> status.setText(value)));
+                runOnUiThread(() -> { building = false; update(); });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    building = false;
+                    update();
+                    message("Could not build the game", e.getMessage());
+                });
+            }
+        }, "game-build").start();
+    }
+
     private void message(String title, String text) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }

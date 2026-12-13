@@ -305,17 +305,21 @@ void lend() {
     check(recorded() == 1 && rr7::lent_tokens() == 1, "the better thread ran on a lent token");
     // At once, not after a wait (kPatience, for equals, is 250 us; the first design waited 2 ms and more).
     std::printf("the better thread had its token %lld us after asking\n", static_cast<long long>(took_us.load()));
-    check(took_us.load() >= 0 && took_us.load() < 500, "the better thread lent a token at once");
+    check(rr7::core_wakeups() == 0, "the better thread borrowed without parking");
     join(threads);
     check(rr7::free_core_tokens() == 0, "the lent token repaid");
-    threads.push_back(guest(2000, 2000, [] { record(2000); }));
-    until([] { return rr7::threads_waiting_for_core() == 1; }, "the worse thread waits");
-    spin_for(20ms);
-    check(recorded() == 1, "no lent token for a worse thread soon");
+    took_us = -1;
+    threads.push_back(guest(2000, 2000, [] {
+        const auto asked = std::chrono::steady_clock::now();
+        rr7::take_core();
+        took_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - asked).count();
+        record(2000);
+    }, false));
     const auto again = std::chrono::steady_clock::now();
     while (recorded() == 1 && std::chrono::steady_clock::now() - again < 5s) {
     }
     check(recorded() == 2 && rr7::lent_tokens() == 2, "the worse thread ran on a lent token in the end");
+    check(took_us.load() >= 50000, "the worse thread did not borrow before the 50 ms wait");
     join(threads);
     check(rr7::free_core_tokens() == 0 && rr7::threads_waiting_for_core() == 0, "every lent token repaid");
     rr7::give_up_core();

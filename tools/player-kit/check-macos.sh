@@ -95,8 +95,9 @@ cat "$scratch/identify.json"
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
 flags_file="$kit/build-flags.txt"
 flags() {
     smoke_flag_value "$1" "$flags_file" || true

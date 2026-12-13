@@ -28,8 +28,8 @@ set -- "$scratch"/unpacked/*
 [ $# -eq 1 ] && [ -d "$1" ] || fail "the download should hold one folder"
 top=$1
 kit="$top/kit"
-title=$(sed -n 's/^title=//p' "$kit/game.txt")
-exe=$(sed -n 's/^exe=//p' "$kit/game.txt")
+title=$(smoke_flag_value title "$kit/game.txt" || true)
+exe=$(smoke_flag_value exe "$kit/game.txt" || true)
 [ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"

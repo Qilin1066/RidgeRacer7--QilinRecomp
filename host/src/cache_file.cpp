@@ -27,7 +27,7 @@ namespace qilin::host::cache_file {
 
 namespace {
 // Road Rage's checked replacement: a unique sibling temporary, synced and
-// closed before replacing the last complete cache. No game data belongs here.
+// closed before replacing the destination file.
 std::atomic<unsigned> serial{0};
 template <typename Write>
 bool replace(const std::filesystem::path& path, Write write_contents) {

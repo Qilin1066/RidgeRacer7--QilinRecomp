@@ -54,6 +54,18 @@ int main() {
         check(out.take_paced_stats().pulls > 0, "the card takes what is put");
     }
     {
+        AudioOut out(48000);
+        out.put(nullptr, 0, kBlock);
+        for (unsigned i = 0; i < 20; ++i) {
+            out.put(nullptr, 0);
+            SDL_Delay(10);
+        }
+        const auto idle = out.take_paced_stats();
+        check(idle.pulls > 0 && idle.underruns == 0 && idle.short_frames == 0, "idle probes and a silence-only prime do not count underruns");
+        const volatile double zero_target = 0;
+        check(qilin::host::audio_rate_ratio(0, zero_target) == 1.0, "an invalid queue target leaves the nominal rate alone");
+    }
+    {
         // A device asked for by a name nothing has: the system's default.
         AudioOut out(48000, "A device that isn't there");
         check(out.playing() && out.device().empty(), "a device that isn't connected: the system's default");

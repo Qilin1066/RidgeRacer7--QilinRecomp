@@ -86,8 +86,10 @@ public:
 
 private:
 #if defined(_WIN32)
-    explicit Process(void* handle) : handle_(handle) {}
+    Process(void* handle, void* job) : handle_(handle), job_(job) {}
+    void close();
     void* handle_ = nullptr;
+    void* job_ = nullptr;
 #else
     explicit Process(int pid) : pid_(pid) {}
     int pid_ = -1;

@@ -269,6 +269,10 @@ int main(int argc, char** argv) {
     if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
+        if (std::getenv("QILIN_STUB_MUTATE_LIFT_INPUT")) {
+            std::ofstream changed(native(args[2]), std::ios::binary | std::ios::app);
+            if (!(changed << " changed during lift")) return 7;
+        }
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
         lifted(dir / "fixture.cpp", "// fixture\n");

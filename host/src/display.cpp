@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -32,6 +33,23 @@
 namespace qilin::host {
 
 namespace {
+bool accepts_event(const SDL_Event& event, SDL_WindowID window) {
+    if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
+        return event.window.windowID == window;
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: return event.key.windowID == window;
+    case SDL_EVENT_TEXT_INPUT: return event.text.windowID == window;
+    case SDL_EVENT_TEXT_EDITING: return event.edit.windowID == window;
+    case SDL_EVENT_TEXT_EDITING_CANDIDATES: return event.edit_candidates.windowID == window;
+    case SDL_EVENT_MOUSE_MOTION: return event.motion.windowID == window;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: return event.button.windowID == window;
+    case SDL_EVENT_MOUSE_WHEEL: return event.wheel.windowID == window;
+    default: return true;
+    }
+}
+
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 #if !defined(QILIN_IOS)
@@ -232,6 +250,7 @@ struct Display::Impl {
     bool mouse_right = false;
     bool mouse_captured = false;
     float gyro[3] = {};  // rad/s
+    bool gyro_ready = false;
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
     std::function<void(VkCommandBuffer)> overlay;
@@ -748,7 +767,7 @@ bool Display::poll() {
     d.mouse_dx = d.mouse_dy = 0;
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     while (SDL_PollEvent(&e)) {
-        if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST && e.window.windowID != window_id) continue;
+        if (!accepts_event(e, window_id)) continue;
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -796,6 +815,7 @@ bool Display::poll() {
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
     d.left_trigger = d.right_trigger = 0;
     d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
+    d.gyro_ready = false;
     if (!focused()) {  // nothing is held while another window has the focus
         d.buttons = 0;
         d.mouse_right = false;
@@ -805,7 +825,6 @@ bool Display::poll() {
         return true;
     }
     uint32_t b = 0;
-    bool gyro_read = false;
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* const p = pad.pad;
         uint32_t held = 0;
@@ -845,10 +864,14 @@ bool Display::poll() {
         stick(x, y, d.left_x, d.left_y);
         d.left_trigger = std::max(d.left_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
         d.right_trigger = std::max(d.right_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
-        // (The gyroscope of the first controller that has one.)
-        if (pad.gyro && !gyro_read) {
-            gyro_read = true;
-            if (!SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, d.gyro, 3)) d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
+        // Use the first controller with a readable, finite sample.
+        if (pad.gyro && !d.gyro_ready) {
+            float sample[3]{};
+            if (SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, sample, 3) &&
+                std::all_of(std::begin(sample), std::end(sample), [](float axis) { return std::isfinite(axis); })) {
+                std::copy_n(sample, 3, d.gyro);
+                d.gyro_ready = true;
+            }
         }
         b |= held;
         if (!pad.pressed && held) {
@@ -900,7 +923,7 @@ bool Display::mouse_moved(float& x, float& y) const {
 bool Display::gyro(float& x, float& y, float& z) const {
     const Impl& d = *impl_;
     x = d.gyro[0], y = d.gyro[1], z = d.gyro[2];
-    return d.any_gyro();
+    return d.gyro_ready;
 }
 void Display::capture_mouse(bool on) {
     Impl& d = *impl_;

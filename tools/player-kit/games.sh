@@ -16,11 +16,39 @@ FULL_TITLE="Ridge Racer 7"
 FILE_KB=2048
 COMPILE_MEMORY_MB=900
 # Fills a template's @NAME@ places with the game's details.
-fill() {
-    sed -e "s|@GAME@|$game|g" -e "s|@FULL_TITLE@|$FULL_TITLE|g" -e "s|@TITLE@|$TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" -e "s|@EXE@|$EXE|g" \
-        -e "s|@BOOT@|$BOOT|g" -e "s|@BUILD_TITLE@|$BUILD_TITLE|g" -e "s|@RELEASE@|$RELEASE|g" -e "s|@STUDIO@|$STUDIO|g" \
-        -e "s|@REPO@|$REPO|g" -e "s|@COMPILE_MEMORY_MB@|$COMPILE_MEMORY_MB|g" "$1"
-}
+fill() (
+    export FILL_GAME="$game"
+    export FILL_FULL_TITLE="$FULL_TITLE"
+    export FILL_TITLE="$TITLE"
+    export FILL_PACKAGE="$PACKAGE"
+    export FILL_EXE="$EXE"
+    export FILL_BOOT="$BOOT"
+    export FILL_BUILD_TITLE="$BUILD_TITLE"
+    export FILL_RELEASE="$RELEASE"
+    export FILL_STUDIO="$STUDIO"
+    export FILL_REPO="$REPO"
+    export FILL_COMPILE_MEMORY_MB="$COMPILE_MEMORY_MB"
+    awk '
+        function subst(line,   out, i, rest, j, name) {
+            out = ""
+            while ((i = index(line, "@")) > 0) {
+                rest = substr(line, i + 1)
+                j = index(rest, "@")
+                if (j == 0) break
+                name = substr(rest, 1, j - 1)
+                if (name ~ /^[A-Z][A-Z0-9_]*$/ && ("FILL_" name) in ENVIRON) {
+                    out = out substr(line, 1, i - 1) ENVIRON["FILL_" name]
+                    line = substr(rest, j + 1)
+                } else {
+                    out = out substr(line, 1, i)
+                    line = rest
+                }
+            }
+            return out line
+        }
+        { print subst($0) }
+    ' "$1"
+)
 # Writes kit/game.txt, one name=value a line:
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the launcher's defaults too, so the file says the

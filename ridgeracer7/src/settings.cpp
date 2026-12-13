@@ -9,9 +9,9 @@
 #include <set>
 #include <system_error>
 
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
-#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -649,8 +649,8 @@ std::string settings_text(const Settings& s) {
          "# (as on Japanese ones); the other goes back.\n"
          "enter_button = " + s.enter_button + "\n"
          "# The console's nickname and the user's name, as the system gives them to the game.\n"
-         "nickname = " + s.nickname + "\n"
-         "user_name = " + s.user_name + "\n"
+         "nickname = " + q(s.nickname) + "\n"
+         "user_name = " + q(s.user_name) + "\n"
          "# The time zone, in minutes from UTC (-300: New York, 0: London, 540: Tokyo).\n"
          "time_zone = " + std::to_string(s.time_zone) + "\n";
     return t;
@@ -659,23 +659,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.ini"; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";  // (not through string(): a name outside the code page would throw there)
-    // Flushed to the disk and closed before it takes the old file's place; either failing leaves the old file as it was.
-    std::FILE* out = qilin::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
-    std::error_code ec;
-    if (ok) {
-        std::filesystem::rename(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    return host::cache_file::write(settings_file(folder), settings_text(s));
 }
 
 float fsr3_ratio(const Settings& s) {
@@ -724,15 +708,16 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const bool backed_up = host::cache_file::write(bad, text);
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", name.c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        const bool kept = backed_up && save_settings(folder, s);
+        if (!kept) qilin::rt::log("settings: could not repair %s on disk", name.c_str());
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                        kept ? " (the file as it was is ridgeracer7.ini.bad; the rest is kept)" : "");
         if (problems) {
             problems->push_back("ridgeracer7.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is ridgeracer7.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is ridgeracer7.ini.bad)" : "") + ":");
+            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }

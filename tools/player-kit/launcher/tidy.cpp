@@ -141,18 +141,29 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
     // kit\ and LICENSES\: exactly what this release holds.
     if (const auto text = read_file(kit.kit / "files.txt")) {
         std::set<std::string> listed;
-        for (std::string_view rest = *text; !rest.empty();) {
+        bool valid = true;
+        std::string_view rest = *text;
+        if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
+        while (!rest.empty()) {
             const size_t end = std::min(rest.find('\n'), rest.size());
-            const std::string_view line = trim(rest.substr(0, end));
-            rest.remove_prefix(std::min(end + 1, rest.size()));
-            if (!line.empty()) listed.insert(key(from_utf8(line)));
+            auto line = rest.substr(0, end);
+            rest.remove_prefix(end < rest.size() ? end + 1 : end);
+            if (line.ends_with('\r')) line.remove_suffix(1);
+            if (line.empty()) continue;
+            const auto path = from_utf8(line);
+            if (line.contains('\0') || path.empty() || path.has_root_path() ||
+                std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; })) {
+                valid = false;
+                break;
+            }
+            listed.insert(key(path.lexically_normal()));
         }
         // A list that doesn't name the files the launcher is reading from is
         // the wrong one (or damaged): then nothing is removed. Paths are the
         // download's (macOS: the app's), so the kit is Contents/Resources/kit
         // there; LICENSES is beside the kit.
         const fs::path kit_rel = kit.kit.lexically_relative(kit.top);
-        if (listed.contains(key(kit_rel / "game.txt")) && listed.contains(key(kit_rel / "files.txt")) &&
+        if (valid && listed.contains(key(kit_rel / "game.txt")) && listed.contains(key(kit_rel / "files.txt")) &&
             listed.contains(key(kit_rel / from_utf8("qilin" + std::string(executable_suffix()))))) {
             keep_listed(kit.top, kit.kit, listed, out);
             keep_listed(kit.top, kit.kit.parent_path() / "LICENSES", listed, out);

@@ -55,6 +55,10 @@ void store64(uint32_t address, uint64_t value) {
 }
 
 int main() {
+    check(call(128, {UINT32_MAX, 32, 10, 2}).r[3] == rr7::kEfault &&
+          call(128, {id_out, UINT32_MAX - 5, 10, 2}).r[3] == rr7::kEfault &&
+          call(134, {UINT32_MAX - 1, 1, 0}).r[3] == rr7::kEfault,
+          "event constructors reject guest spans crossing the address limit");
     check(call(70, {UINT32_MAX}).r[3] == rr7::kEfault && call(70, {id_out}).r[3] == 0, "create validates destination");
     const uint32_t timer = rr7::load32(id_out), queue = rr7::make_event_queue(2);
     memory.fill(0xcc);
@@ -86,7 +90,37 @@ int main() {
     now = UINT64_MAX;
     check(call(72, {timer, info}).r[3] == 0 && integer(info, 8) == 0 && call(130, {queue, 0, 10000}).r[7] == UINT64_MAX,
           "saturated timer terminates rather than wrap");
+    now = 20000;
+    check(call(73, {timer, 0, 100}).r[3] == 0, "start the catch-up timer");
+    now = 20202;
+    check(call(72, {timer, info}).r[3] == 0 && call(72, {timer, info}).r[3] == 0 && integer(info, 8) == 20300,
+          "two polls advance through both due periods");
+    check(call(130, {queue, 0, 10000}).r[7] == 20100 && call(130, {queue, 0, 10000}).r[7] == 20200,
+          "catch-up delivers both due periods in order when they fit");
+
+    check(rr7::send_event(queue, {1, 0, 0, 9}) == 0 && rr7::send_event(queue, {1, 0, 0, 10}) == 0,
+          "fill the timer queue");
+    now = 1'000'000'000'220ull;
+    check(call(72, {timer, info}).r[3] == 0 && integer(info, 8) == 1'000'000'000'300ull,
+          "a full queue skips overdue periods while preserving the timer phase");
+    check(call(130, {queue, 0, 10000}).r[7] == 9 && call(130, {queue, 0, 10000}).r[7] == 10,
+          "full-queue catch-up preserves events already buffered");
+    now = 1'000'000'000'300ull;
+    check(call(72, {timer, info}).r[3] == 0 && call(130, {queue, 0, 10000}).r[7] == now,
+          "the next scheduled event arrives after the queue drains");
+
+    check(call(134, {id_out, 1, 0x4521}).r[3] == 0, "create an event port");
+    const uint32_t port = rr7::load32(id_out);
+    check(call(136, {port, queue}).r[3] == 0 && call(135, {port}).r[3] == rr7::kEisconn,
+          "a live queue keeps its port connected");
     rr7::destroy_event_queue(queue);
+    check(call(137, {port}).r[3] == rr7::kEnotconn && call(138, {port, 1, 2, 3}).r[3] == rr7::kEnotconn,
+          "a destroyed queue no longer counts as a connected port");
+    const uint32_t new_queue = rr7::make_event_queue(1);
+    check(call(136, {port, new_queue}).r[3] == 0 && call(138, {port, 1, 2, 3}).r[3] == 0 &&
+          call(130, {new_queue, 0, 10000}).r[4] == 0x4521, "a port can reconnect and send after queue destruction");
+    rr7::destroy_event_queue(new_queue);
+    check(call(135, {port}).r[3] == 0, "destroying the queue permits port destruction");
     check(!rr7::event_queue_exists(queue) && call(76, {timer}).r[3] == rr7::kEnotconn && call(71, {timer}).r[3] == 0,
           "destroying an event queue unblocks timer cleanup");
 }

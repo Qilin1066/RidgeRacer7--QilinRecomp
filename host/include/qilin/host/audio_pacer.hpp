@@ -76,6 +76,7 @@ public:
     void reset(int64_t now) {
         due_ = now;
         first_look_.reset();
+        waiting_ = false;
         smoothed_ = c_.target_frames;
         ratio_ = 1.0;
     }
@@ -100,6 +101,7 @@ public:
         if (ready) return {Step::Kind::take, now, false};
         const int64_t give_up = *first_look_ + c_.answer_wait_ns;
         if (now >= give_up) return {Step::Kind::take, now, true};
+        waiting_ = true;
         return {Step::Kind::wait, std::min(now + c_.poll_ns, give_up), false};
     }
 
@@ -109,13 +111,15 @@ public:
     // is best primed with silence.
     bool taken(int64_t now, bool forced, std::optional<double> queued) {
         ++s_.blocks;
-        if (first_look_ && now > *first_look_) {
+        if (waiting_ && first_look_ && now > *first_look_) {
             ++s_.waits;
             s_.max_wait_ns = std::max(s_.max_wait_ns, now - *first_look_);
         }
         if (forced) ++s_.forced;
         first_look_.reset();
+        waiting_ = false;
         ratio_ = 1.0;
+        if (!queued) smoothed_ = c_.target_frames;
         if (queued && std::isfinite(*queued) && *queued >= 0) {
             smoothed_ += (*queued - smoothed_) * c_.smoothing;
             if (c_.block_frames > 0)
@@ -125,11 +129,12 @@ public:
             s_.sum_queued += *queued;
             ++s_.queue_readings;
         }
-        due_ += std::llround(static_cast<double>(c_.period_ns) * ratio_);
+        const auto period = std::llround(static_cast<double>(c_.period_ns) * ratio_);
+        due_ += period;
         // After giving up on the guest, on from now: catching up the wait would hand it a burst of blocks.
         if (forced) due_ = std::max(due_, now + c_.period_ns);
         if (now - due_ > c_.resync_ns) {
-            due_ = now;
+            due_ = now + period;
             ++s_.resyncs;
             return true;
         }
@@ -145,7 +150,8 @@ public:
 private:
     Config c_;
     int64_t due_ = 0;
-    std::optional<int64_t> first_look_;  // when the current block first became eligible
+    std::optional<int64_t> first_look_;
+    bool waiting_ = false;  // when the current block first became eligible
     double smoothed_ = 0, ratio_ = 1.0;
     Stats s_;
 };

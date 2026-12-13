@@ -33,6 +33,8 @@ std::filesystem::path user_data_base();
 
 // Replaces `to` with `from` in one step (a rename over it).
 std::expected<void, std::string> rename_over(const std::filesystem::path& from, const std::filesystem::path& to);
+// Publishes a complete staged file only if the destination is free.
+std::expected<bool, std::string> publish_new_file(const std::filesystem::path& from, const std::filesystem::path& to);
 // Puts `staged` in `target`'s place, keeping the old one as `previous`; a
 // failure leaves `target` as it was. (`target` may not exist yet.)
 std::expected<void, std::string> swap_in(const std::filesystem::path& target, const std::filesystem::path& staged,

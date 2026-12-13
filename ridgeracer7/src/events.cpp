@@ -42,6 +42,16 @@ struct Port {
 };
 ObjectTable<Port> g_ports(0x0E000001u);
 
+bool guest_span(uint32_t address, uint32_t size) {
+    return address && uint64_t{address} + size <= (uint64_t{1} << 32);
+}
+
+// Called with the port locked, before acquiring the mutex of a new queue.
+bool port_connected(Port& port) {
+    if (port.queue && !event_queue_exists(port.queue)) port.queue = 0;
+    return port.queue != 0;
+}
+
 // Takes the next event from a queue, waiting for one (for `timeout` microseconds if that isn't 0).
 uint64_t receive(Queue& queue, Event& event, uint64_t timeout) {
     Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
@@ -92,7 +102,7 @@ void sys_event_queue_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
     const uint64_t key = c.r[5];
     const int32_t size = static_cast<int32_t>(c.r[6]);
-    if (!out || !attr) {
+    if (!guest_span(out, 4) || !guest_span(attr, 8)) {
         c.r[3] = kEfault;
         return;
     }
@@ -150,7 +160,7 @@ void sys_event_queue_receive(Cpu& c) {
 // sys_event_port_create(sys_event_port_t* id, type, name): `name` is what its events say they came from.
 void sys_event_port_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]);
-    if (!out) {
+    if (!guest_span(out, 4)) {
         c.r[3] = kEfault;
         return;
     }
@@ -172,7 +182,7 @@ void sys_event_port_destroy(Cpu& c) {
     {
         const std::lock_guard lock(port->mutex);
         if (port->destroyed) { c.r[3] = kEsrch; return; }
-        if (port->queue) {
+        if (port_connected(*port)) {
             c.r[3] = kEisconn;
             return;
         }
@@ -191,9 +201,12 @@ void sys_event_port_connect_local(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    const std::scoped_lock lock(port->mutex, queue->mutex);
-    if (port->destroyed || queue->destroyed) { c.r[3] = kEsrch; return; }
-    if (port->queue) {
+    const std::lock_guard port_lock(port->mutex);
+    if (port->destroyed) { c.r[3] = kEsrch; return; }
+    const bool connected = port_connected(*port);
+    const std::lock_guard queue_lock(queue->mutex);
+    if (queue->destroyed) { c.r[3] = kEsrch; return; }
+    if (connected) {
         c.r[3] = kEisconn;
         return;
     }
@@ -210,7 +223,7 @@ void sys_event_port_disconnect(Cpu& c) {
     }
     const std::lock_guard lock(port->mutex);
     if (port->destroyed) { c.r[3] = kEsrch; return; }
-    if (!port->queue) {
+    if (!port_connected(*port)) {
         c.r[3] = kEnotconn;
         return;
     }
@@ -239,7 +252,8 @@ void sys_event_port_send(Cpu& c) {
         c.r[3] = kEnotconn;
         return;
     }
-    c.r[3] = send_event(queue, {source, c.r[4], c.r[5], c.r[6]});
+    const uint64_t result = send_event(queue, {source, c.r[4], c.r[5], c.r[6]});
+    c.r[3] = result == kEsrch ? kEnotconn : result;
 }
 
 constexpr NativeSystemCall kCalls[] = {

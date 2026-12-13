@@ -55,11 +55,19 @@ void check_connection(Timer& timer) {
 
 void expire(Timer& timer, uint64_t now) {
     if (!timer.running || now < timer.due) return;
-    if (send_event(timer.queue, {timer.source, timer.data1, timer.data2, timer.due}) == kEsrch) {
+    const uint64_t result = send_event(timer.queue, {timer.source, timer.data1, timer.data2, timer.due});
+    if (result == kEsrch) {
         timer.queue = 0;
         timer.running = false;
     } else if (timer.period && timer.due < UINT64_MAX) {
-        timer.due = saturated_add(timer.due, timer.period);
+        if (result == kEbusy) {
+            // Past occurrences cannot fit in the queue. Resume at the first future time on the same phase.
+            const uint64_t delay = timer.period - (now - timer.due) % timer.period;
+            timer.due = saturated_add(now, delay);
+            if (timer.due == now) timer.running = false;
+        } else {
+            timer.due = saturated_add(timer.due, timer.period);
+        }
     } else {
         timer.running = false;
     }

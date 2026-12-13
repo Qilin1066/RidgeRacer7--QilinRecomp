@@ -119,6 +119,7 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
         if (!assets || !assets->is_array()) continue;
         for (const json::Value& a : assets->items) {
             if (a.string_or("name", "") != want) continue;
+            if (const auto* state = a.find("state"); state && (!state->is_string() || state->string != "uploaded")) continue;
             const std::string_view url = a.string_or("browser_download_url", "");
             if (!url.starts_with("https://")) continue;
             if (url.size() <= 8 || url[8] == '/' || url[8] == '?' || url[8] == '#') continue;
@@ -129,7 +130,7 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
             found.asset_name = want;
             found.asset_url = std::string(url);
             if (const json::Value* size = a.find("size")) {
-                if (!size->is_number() || size->number < 0 || size->number > 9007199254740991.0 || std::floor(size->number) != size->number) continue;
+                if (!size->is_number() || size->number <= 0 || size->number > 9007199254740991.0 || std::floor(size->number) != size->number) continue;
                 found.asset_size = size->number;
             }
             // A digest that is there but isn't a SHA-256 skips the asset, as a bad size does:

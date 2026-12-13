@@ -2,6 +2,7 @@
 #include "build.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 #endif
 
+#include "disc_files.hpp"
 #include "hash.hpp"
 #include "input.hpp"
 #include "kit_text.hpp"
@@ -69,7 +71,10 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
     auto it = fs::recursive_directory_iterator(native, ec);
     if (optional && ec == std::errc::no_such_file_or_directory) return out;
     for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        const auto status = it->status(ec);
+        if (ec == std::errc::no_such_file_or_directory) ec.clear();
+        if (ec) break;
+        if (!fs::is_regular_file(status)) continue;
         const auto name = it->path().lexically_relative(native).generic_u8string();
         out.emplace_back(std::string(name.begin(), name.end()), it->path());
     }
@@ -78,12 +83,120 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
     return out;
 }
 
+std::expected<std::string, std::string> build_input_identity(const fs::path& input) {
+    if (input.empty()) return std::unexpected("No build input was specified.");
+    std::error_code ec;
+    const auto root = fs::weakly_canonical(long_path(input), ec);
+    if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
+    const auto status = fs::status(root, ec);
+    if (ec) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
+    Sha256 fingerprint;
+    fingerprint.add(hash_text(show(root)));
+    const auto add = [&](std::string_view name, const fs::path& path) {
+        const auto size = fs::file_size(path, ec);
+        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
+        if (ec) return false;
+        fingerprint.add(hash_text(name));
+        fingerprint.add(std::to_string(size) + ":" + std::to_string(time.time_since_epoch().count()) + "\n");
+        return true;
+    };
+    if (fs::is_regular_file(status)) {
+        if (!add({}, root)) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
+        const auto extension = lower(show(input.extension()));
+        if (extension == ".cue" || extension == ".gdi") {
+            const auto descriptor = read_file(root, 1 << 20);
+            if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
+            const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
+            if (!files) return std::unexpected("Can't list tracks in " + show(input) + ": " + files.error() + ".");
+            fingerprint.add(hash_text(*descriptor));
+            // The disc reader resolves tracks beside the selected descriptor,
+            // including when that descriptor is itself a symbolic link.
+            const auto directory = fs::absolute(input, ec).parent_path();
+            if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
+            for (std::size_t i = 1; i < files->size(); ++i) {
+                const auto track = directory / from_utf8((*files)[i]);
+                const auto resolved = fs::canonical(long_path(track), ec);
+                if (ec || !add(show(resolved), resolved)) return std::unexpected("Can't inspect track " + show(track) + ": " + ec.message() + ".");
+            }
+        }
+    } else if (fs::is_directory(status)) {
+        const auto files = files_under(root);
+        if (!files) return std::unexpected(files.error());
+        for (const auto& [name, path] : *files)
+            if (!add(name, path)) return std::unexpected("Can't inspect " + show(path) + ": " + ec.message() + ".");
+    } else {
+        return std::unexpected(show(input) + " is not a file or folder.");
+    }
+    return fingerprint.hex();
+}
+
+struct BuildStamp {
+    std::string_view kit, input, executable;
+};
+
+BuildStamp parse_build_stamp(std::string_view text) {
+    const auto line = [&] {
+        const auto end = std::min(text.find('\n'), text.size());
+        const auto value = trim(text.substr(0, end));
+        text.remove_prefix(std::min(end + 1, text.size()));
+        return value;
+    };
+    return {line(), line(), line()};
+}
+
 bool nonempty_file(const fs::path& path) {
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return false;
     const auto size = fs::file_size(native, ec);
     return !ec && size > 0;
+}
+
+// The cache stores the digest and object together so a writer publishes both
+// in one rename. The digest also covers the key to detect misplaced records.
+bool stream_object(std::istream& input, std::ostream& output, Sha256& checksum) {
+    std::array<char, 65536> buffer;
+    bool nonempty = false;
+    for (;;) {
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto count = input.gcount();
+        if (input.bad() || (input.fail() && !input.eof())) return false;
+        if (count > 0) {
+            nonempty = true;
+            checksum.add(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+            if (!output.write(buffer.data(), count)) return false;
+        }
+        if (input.eof()) return nonempty;
+    }
+}
+
+bool restore_cached_object(const fs::path& cached, const fs::path& object, std::string_view key) {
+    if (!nonempty_file(cached)) return false;
+    std::ifstream input(cached, std::ios::binary);
+    std::array<char, 64> expected;
+    if (!input.read(expected.data(), static_cast<std::streamsize>(expected.size()))) return false;
+    std::ofstream output(long_path(object), std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    Sha256 checksum;
+    checksum.add(key);
+    const bool verified = stream_object(input, output, checksum) &&
+                          checksum.hex() == std::string_view(expected.data(), expected.size());
+    output.close();
+    return verified && !output.fail();
+}
+
+bool write_cached_object(const fs::path& object, const fs::path& staged, std::string_view key) {
+    std::ifstream input(long_path(object), std::ios::binary);
+    if (!input) return false;
+    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+    if (!output.seekp(64)) return false;
+    Sha256 checksum;
+    checksum.add(key);
+    if (!stream_object(input, output, checksum)) return false;
+    output.seekp(0);
+    output << checksum.hex();
+    output.close();
+    return !output.fail();
 }
 
 unsigned memory_job_limit(unsigned jobs, std::uint64_t available, std::uint64_t estimate_mb) {
@@ -285,11 +398,21 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 std::optional<std::string> built_with(const Kit& kit) {
     const auto text = read_file(kit.work / "built-with.txt", 8192);
     if (!text) return std::nullopt;
-    return std::string(trim(*text));
+    const auto stamp = parse_build_stamp(*text);
+    return std::string(stamp.kit);
 }
 
-bool up_to_date(const Kit& kit, const std::string& identity) {
-    return nonempty_file(kit.game_exe()) && built_with(kit) == identity;
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+    const auto recorded = read_file(kit.work / "built-with.txt", 8192);
+    if (!recorded) return false;
+    const auto stamp = parse_build_stamp(*recorded);
+    if (stamp.kit != identity || stamp.executable.size() != 64) return false;
+    if (!input.empty()) {
+        const auto current = build_input_identity(input);
+        if (!current || *current != stamp.input) return false;
+    }
+    const auto executable = sha256_file(kit.game_exe());
+    return executable && *executable == stamp.executable;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -338,7 +461,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v2";
+    std::string common = "object-cache-v3";
     const auto key_part = [&](std::string_view value) {
         common += std::to_string(value.size());
         common += ':';
@@ -367,9 +490,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     for (const auto& [rel, path] : *generated) {
         if (cancel) return stopped();
         const std::string ext = lower(show(path.extension()));
-        if (ext != ".hpp" && ext != ".h") continue;
+        if (ext == ".cpp") continue;  // source units are keyed individually
         const auto h = sha256_file(path);
-        if (!h) return std::unexpected("The recompiler's header " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
+        if (!h) return std::unexpected("The recompiler's dependency " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
         key_part("gen/" + rel);
         key_part(*h);
     }
@@ -430,7 +553,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::error_code copy;
         fs::create_directories(long_path(object.parent_path()), copy);
         if (copy) return std::unexpected("Can't create " + show(object.parent_path()) + ": " + copy.message() + "." + job.see_log);
-        if (job.use_cache && nonempty_file(cached) && fs::copy_file(cached, long_path(object), fs::copy_options::overwrite_existing, copy) && !copy) {
+        if (job.use_cache && restore_cached_object(cached, object, s.key)) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
             ++progress.cached;
@@ -469,12 +592,16 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const Source& s = *misses[i];
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
-                fs::remove(object, rm);
-                Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
-                cc.low_priority = true;
-                cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                const auto code = run(cc);
-                log.tool(cc, cc.out, code ? describe_exit(*code) : code.error());
+                fs::remove(long_path(object), rm);
+                const auto code = [&]() -> std::expected<unsigned long, std::string> {
+                    if (rm) return std::unexpected("can't remove the previous object: " + rm.message());
+                    Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
+                    cc.low_priority = true;
+                    cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
+                    const auto result = run(cc);
+                    log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
+                    return result;
+                }();
                 if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel) return;
                     const std::lock_guard lock(error_mutex);
@@ -491,15 +618,12 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const fs::path cached = cache / from_utf8(s.key + ".o");
                 fs::path temporary = cached;
                 temporary += from_utf8("." + unique_suffix() + ".tmp");
-                if (fs::copy_file(object, temporary, fs::copy_options::overwrite_existing, keep) && !keep) {
-                    fs::rename(temporary, cached, keep);
-                    if (keep) {
-                        log.line("Not cached (" + keep.message() + "): " + s.name);
-                        std::error_code rm2;
-                        fs::remove(temporary, rm2);
-                    }
-                } else {
+                if (write_cached_object(object, temporary, s.key)) fs::rename(temporary, cached, keep);
+                else keep = std::make_error_code(std::errc::io_error);
+                if (keep) {
                     log.line("Not cached (" + keep.message() + "): " + s.name);
+                    std::error_code cleanup;
+                    fs::remove(temporary, cleanup);
                 }
                 ++progress.done;
             }
@@ -663,6 +787,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
+    const auto input_identity = build_input_identity(input);
+    if (!input_identity) return failed(input_identity.error());
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
     const fs::space_info space = fs::space(work, ec);
@@ -777,7 +903,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // Link.
     progress.stage = Stage::Linking;
     const fs::path linked = work / "obj" / from_utf8(kit.exe);  // moved to work/<exe> below
-    fs::remove(linked, ec);
+    fs::remove(long_path(linked), ec);
+    if (ec) return failed("Can't remove the previous linker output " + show(linked) + ": " + ec.message() + ".");
     {
         Command link = compiler_tool(ldflags, work / "logs" / "link.log");
         link.args.push_back("-o");
@@ -794,6 +921,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
     }
 
+    const auto final_input_identity = build_input_identity(input);
+    if (!final_input_identity) return failed(final_input_identity.error());
+    if (*final_input_identity != *input_identity)
+        return failed("The build input changed during the build. Choose it again and rebuild.");
+    const auto executable_identity = sha256_file(linked);
+    if (!executable_identity) return failed(executable_identity.error());
+
     // Stage beside the old one and swap: a failure leaves the old game working.
     const fs::path game = kit.game_exe();
     fs::path staged = game;
@@ -807,7 +941,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         fs::remove(staged, ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
-    if (const auto stamp = write_file(work / "built-with.txt", *identity); !stamp) return failed(stamp.error());
+    const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
+    if (const auto stamp = write_file(work / "built-with.txt", record); !stamp) return failed(stamp.error());
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
              " files from the cache.");

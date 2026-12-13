@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <sstream>
 #include <string>
@@ -40,10 +41,12 @@ int main() {
             uint8_t* p = &rgba[(size_t{y} * w + x) * 4];
             p[0] = uint8_t(x), p[1] = uint8_t(y), p[2] = uint8_t(x ^ y), p[3] = 7;
         }
-    const std::vector<uint8_t> png = png_rgb(rgba.data(), w, h);
+    const std::vector<uint8_t> png = png_rgb(rgba, w, h);
     const uint8_t signature[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
-    check(png_rgb(nullptr, w, h).empty() && png_rgb(rgba.data(), 0, h).empty() &&
-          png_rgb(rgba.data(), UINT32_MAX, h).empty(), "invalid dimensions or missing pixels cannot create a PNG");
+    check(png_rgb({}, w, h).empty() && png_rgb(rgba, 0, h).empty() && png_rgb(rgba, UINT32_MAX, h).empty(),
+          "invalid dimensions or missing pixels cannot create a PNG");
+    check(png_rgb(std::span(rgba).first(rgba.size() - 1), w, h).empty() && png_rgb(rgba, 1, 1).empty(),
+          "source pixels must match the dimensions");
     check(png.size() > 8 && std::memcmp(png.data(), signature, 8) == 0, "the PNG signature");
     // Walk the chunks: lengths, CRCs, and the image data inflated by hand (stored blocks).
     std::vector<uint8_t> z;
@@ -91,14 +94,24 @@ int main() {
         }
     check(pixels, "the lines: unfiltered RGB, as given");
 
-    const std::filesystem::path file = std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
+    // Named for this run: the sister projects' tests, run at once, wrote and removed one file of that name.
+    const std::filesystem::path file =
+        std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
     {
         TarWriter tar(file);
         tar.add("capture/info.txt", "hello\n", 6);
         tar.add("capture/empty", "", 0);
         const std::vector<uint8_t> block(512, 0x55);
         tar.add("capture/block.bin", block.data(), block.size());
+        check(!std::filesystem::exists(file), "a capture is hidden until it is complete");
         check(tar.close(), "a tar is written");
+        const bool closed = tar.close();
+        check(closed, "closing a completed archive confirms the earlier result");
+        if (closed) {
+            tar.add("capture/late", "x", 1);
+            check(!tar.add_file("capture/late-file", file) && tar.ok() && tar.close(),
+                  "adding to a closed archive preserves the completed result");
+        }
     }
     std::string t;
     {
@@ -130,7 +143,7 @@ int main() {
     invalid += ".invalid";
     {
         TarWriter tar(invalid);
-        tar.add(std::string(100, 'n'), "x", 1);
+        tar.add(std::string(101, 'n'), "x", 1);
         check(!tar.ok() && !tar.close(), "a name too long for the header is refused, not cut short");
     }
     check(!std::filesystem::exists(invalid), "failed captures are removed");
@@ -138,6 +151,11 @@ int main() {
         TarWriter tar(invalid);
         tar.add(std::string("x\0y", 3), "x", 1);
         check(!tar.ok() && !tar.close(), "an embedded NUL is refused");
+    }
+    for (const char* name : {"/absolute", "capture//empty", "capture/../above", "capture/./dot", "C:/drive", "a\\b", "control\n"}) {
+        TarWriter tar(invalid);
+        tar.add(name, "x", 1);
+        check(!tar.ok() && !tar.close(), "ambiguous member paths are refused");
     }
     {
         TarWriter tar(invalid);
@@ -155,8 +173,79 @@ int main() {
         check(tar.add_file("input.tar", file), "the source file is copied into the archive");
     }
     check(!std::filesystem::exists(invalid), "unfinished captures are removed");
+    {
+        TarWriter first(invalid), second(invalid);
+        check(first.ok() && second.ok(), "two captures can stage independently");
+        first.add("first", "x", 1);
+        second.add("second", "y", 1);
+        check(first.close() && !second.close(), "only the first publisher can claim the filename");
+        std::ifstream in(invalid, std::ios::binary);
+        char name[7]{};
+        in.read(name, 6);
+        check(in && std::strcmp(name, "first") == 0, "the second publisher preserves the completed archive");
+    }
+    {
+        auto with_prefix = file;
+        with_prefix += ".prefix";
+        const std::string basename(100, 'n'), prefix(155, 'd');
+        TarWriter arch(with_prefix);
+        arch.add(basename, "x", 1);
+        arch.add(prefix + "/" + basename, "y", 1);
+        check(arch.close(), "ustar accepts full-length name and prefix fields");
+        std::ifstream in(with_prefix, std::ios::binary);
+        char header[512];
+        in.read(header, sizeof header);
+        check(in && std::string_view(header, 100) == basename && header[345] == '\0',
+              "a full filename occupies the entire name field");
+        in.seekg(1024);
+        in.read(header, sizeof header);
+        check(in && std::string_view(header, 100) == basename && std::string_view(header + 345, 155) == prefix,
+              "the directory prefix and final name are written in their separate fields");
+        in.close();
+        std::filesystem::remove(with_prefix);
+    }
+    {
+        auto parent = file.parent_path();
+#ifdef _WIN32
+        const auto native = parent.native();
+        if (!native.starts_with(L"\\\\?\\"))
+            parent = native.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + native.substr(2) : L"\\\\?\\" + native;
+#endif
+        auto name = file.stem().string();
+        name.resize(250, 'z');
+        const auto long_output = parent / (name + ".tar");
+        TarWriter arch(long_output);
+        arch.add("frame", "x", 1);
+        check(arch.close() && std::filesystem::is_regular_file(long_output), "a valid long basename leaves space for staging");
+        std::filesystem::remove(long_output);
+    }
+    {
+        const auto original = std::filesystem::current_path();
+        auto directory = file;
+        directory += ".cwd";
+        const auto first = directory / "first";
+        const auto second = directory / "second";
+        std::filesystem::create_directories(first);
+        std::filesystem::create_directories(second);
+        std::filesystem::current_path(first);
+        TarWriter relative("capture.tar");
+        {
+            TarWriter unfinished("unfinished.tar");
+            check(relative.ok() && unfinished.ok(), "relative captures stage in the starting directory");
+            std::filesystem::current_path(second);
+        }
+        relative.add("frame", "x", 1);
+        check(relative.close() && std::filesystem::is_regular_file(first / "capture.tar") &&
+                  std::filesystem::is_empty(second),
+              "a working-directory change preserves the intended archive destination");
+        check(std::distance(std::filesystem::directory_iterator(first), std::filesystem::directory_iterator{}) == 1,
+              "a working-directory change leaves no abandoned staging files");
+        std::filesystem::current_path(original);
+        std::filesystem::remove_all(directory);
+    }
     std::error_code ec;
     std::filesystem::remove(file, ec);
+    std::filesystem::remove(invalid, ec);
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

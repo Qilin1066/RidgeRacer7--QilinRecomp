@@ -47,24 +47,41 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build-game"
 $gen = Join-Path $build "gen"
 $gameFile = Join-Path $build "game-path.txt"
+
+function Read-GameSelection([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        return ([string](Get-Content -LiteralPath $path -Raw)).Trim()
+    }
+    return ""
+}
+
+# Start-Process joins ArgumentList into one command line. Escape backslashes
+# before the closing quote so a directory root is passed intact.
+function Quote-GamePath([string]$path) {
+    '"' + [regex]::Replace($path, '(\\+)$', '$1$1') + '"'
+}
+
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
 
 $exe = if ($onWindows) { ".exe" } else { "" }
 function Find-Built([string]$name) {
     # (Visual Studio's build puts it in Release, Ninja's in the folder itself.)
-    return @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    return @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
-if ($Play) {
+if ($Play -and -not $Game -and -not $ChooseGame -and -not $Pull) {
     $built = Find-Built "ridgeracer7"
-    if ($built -and (Test-Path $gameFile)) {
-        $last = (Get-Content $gameFile -Raw).Trim()
-        Start-Process -FilePath $built -ArgumentList "`"$last`"" -WorkingDirectory (Split-Path -Parent $built)
+    if ($built -and (Test-Path -LiteralPath $gameFile -PathType Leaf)) {
+        $last = Read-GameSelection $gameFile
+        if (-not $last -or -not (Test-Path -LiteralPath $last)) {
+            throw "The remembered game has moved. Use -ChooseGame to select it again."
+        }
+        Start-Process -FilePath $built -ArgumentList (Quote-GamePath $last) -WorkingDirectory (Split-Path -Parent $built)
         exit 0
     }
     Write-Host "Ridge Racer 7 isn't built yet: building it now. The first build takes a long while."
-    $Run = $true
 }
+if ($Play) { $Run = $true }
 
 function Invoke-Step([string]$what, [string]$exe, [string[]]$arguments) {
     Write-Host "== $what" -ForegroundColor Cyan
@@ -163,8 +180,8 @@ if ($Pull) {
 }
 
 # Your copy of the game: the one used last, else ask.
-if (-not $Game -and -not $ChooseGame -and (Test-Path $gameFile)) { $Game = (Get-Content $gameFile -Raw).Trim() }
-if (-not $Game -or -not (Test-Path $Game)) {
+if (-not $Game -and -not $ChooseGame) { $Game = (Read-GameSelection $gameFile) }
+if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     if ($Game) { Write-Host "$Game isn't there any more: choose your copy again." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give your copy of the game with -Game <path>" }
     Add-Type -AssemblyName System.Windows.Forms
@@ -188,7 +205,6 @@ if ($onWindows -and -not (Test-Path $cache)) {
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
-Set-Content -Path $gameFile -Value $Game -Encoding UTF8
 Invoke-Step "Building the qilin tool" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
@@ -229,6 +245,7 @@ $ridgeracer7 = Find-Built "ridgeracer7"
 if (-not $ridgeracer7) { throw "built, but ridgeracer7$exe isn't where it should be" }
 
 Write-Host ""
+Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Write-Host "Built: $ridgeracer7" -ForegroundColor Green
 Write-Host "It is made from your copy of the game: keep it on this PC."
 if ($Run) {

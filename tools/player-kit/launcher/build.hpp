@@ -54,8 +54,8 @@ struct BuildOptions {
 std::expected<std::string, std::string> build_identity(const Kit& kit);
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
-// Whether the game's .exe is there and was built from this kit.
-bool up_to_date(const Kit& kit, const std::string& identity);
+// Whether the recorded executable still matches the kit and, when supplied, the input.
+bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
 
 // Builds; the error is a plain message for the player (pointing to
 // build.log where there's more). `cancel` stops it between steps.

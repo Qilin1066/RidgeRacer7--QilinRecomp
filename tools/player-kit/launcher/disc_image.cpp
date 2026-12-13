@@ -199,7 +199,8 @@ std::string gigabytes(std::uint64_t bytes) {
 // drive too full) a "QilinRecomp discs" folder beside the image, on its drive.
 std::vector<fs::path> disc_places(const Kit& kit, const fs::path& image) {
     std::error_code ec;
-    std::vector<fs::path> out{kit.discs()};
+    const fs::path preferred = fs::absolute(kit.discs(), ec);
+    std::vector<fs::path> out{ec ? kit.discs() : preferred};
     const fs::path beside = fs::absolute(image, ec).parent_path() / "QilinRecomp discs";
     if (!ec && beside != out.front()) out.push_back(beside);
     return out;
@@ -435,7 +436,10 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
 
-    const auto is_whole = [](const fs::path& folder) { return check_unpacked(folder).has_value(); };
+    const auto is_whole = [](const fs::path& folder) {
+        const auto id = disc_id(folder);
+        return id && show(folder.filename()).starts_with(*id + "-") && check_unpacked(folder).has_value();
+    };
     if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
 
     // Where there is room: DolphinTool says nothing when a write fails (a

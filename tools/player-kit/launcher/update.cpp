@@ -63,11 +63,11 @@ std::expected<void, std::string> move(const fs::path& from, const fs::path& to) 
 // whose folders or launcher are links could point the swap anywhere.
 bool plain_directory(const fs::path& p) {
     std::error_code ec;
-    return fs::symlink_status(p, ec).type() == fs::file_type::directory && !ec;
+    return fs::symlink_status(long_path(p), ec).type() == fs::file_type::directory && !ec;
 }
 bool plain_file(const fs::path& p) {
     std::error_code ec;
-    return fs::symlink_status(p, ec).type() == fs::file_type::regular && !ec;
+    return fs::symlink_status(long_path(p), ec).type() == fs::file_type::regular && !ec;
 }
 
 // What the update says about itself, kept in the data folder: the download,
@@ -148,7 +148,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return give_up("The download failed: " + got.error() + ".");
     }
     if (cancel) return give_up("The update was stopped.");
-    if (progress.total && progress.received != progress.total) return give_up("The download size differs from the published size.");
+    const auto stored_size = fs::file_size(long_path(archive), ec);
+    if (ec || stored_size == 0) return give_up("The download did not produce a readable, nonempty archive.");
+    if (progress.total && stored_size != progress.total) return give_up("The download size differs from the published size.");
     // GitHub's own checksum of the file it was given: a download that differs is refused.
     if (!release.asset_sha256.empty()) {
         const auto sum = sha256_file(archive);
@@ -217,6 +219,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         }
     }
     if (cancel) return give_up("The update was stopped.");
+    if (!plain_directory(kit.kit) || !plain_file(kit.launcher))
+        return give_up("The current app is incomplete. Its previous version was kept.");
     // Named after the new app, so the new launcher's start-up (clean_after_update) removes it.
     const fs::path old_app = with_suffix(target, ".old");
     fs::remove_all(old_app, ec);
@@ -257,6 +261,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
             return give_up("The new launcher name is already in use (" + new_name + ").");
     }
     if (cancel) return give_up("The update was stopped.");
+
+    if (!plain_directory(kit.kit) || !plain_file(kit.launcher))
+        return give_up("The current installation is incomplete. Its previous version was kept.");
 
     // The new launcher first goes beside this one under a name of its own, so
     // the moment with no launcher in the folder is one rename long; then kit/
@@ -332,11 +339,12 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 }
 
 void clean_after_update(const Kit& kit) {
-    std::thread([top = kit.top] {
+    std::thread([top = kit.top, live_kit = kit.kit, live_launcher = kit.launcher] {
         for (int attempt = 0; attempt < 20; ++attempt) {
             bool left = false;
             {
                 const std::lock_guard lock(update_files);
+                if (!plain_directory(live_kit) || !plain_file(live_launcher)) return;
                 std::error_code ec;
                 std::vector<fs::path> leftovers = {top / "kit.old", top / "LICENSES.old"};
 #if defined(__APPLE__)
@@ -365,7 +373,8 @@ void clean_after_update(const Kit& kit) {
 bool start_detached(const fs::path& exe, const fs::path& cwd) {
     Command c;
     c.exe = exe;
-    c.cwd = cwd;
+    std::error_code ec;
+    c.cwd = fs::is_directory(long_path(cwd), ec) ? cwd : exe.parent_path();
     c.build_tool = false;
     return Process::start(c).has_value();
 }

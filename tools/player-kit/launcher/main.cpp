@@ -144,7 +144,6 @@ struct Game {
     Kit kit;
     Screen screen = Screen::Starting;
     Screen drawn = Screen::Starting;  // the screen last drawn (a new one gets the keyboard's focus)
-    std::string identity;             // what the game is built from now (build.hpp's build_identity)
     std::optional<fs::path> disc;
     std::string notice;               // what the last disc check or step said
     bool notice_good = false;         // a download of several: shown in green, not as a warning
@@ -195,8 +194,7 @@ public:
             // What older downloads unpacked over this one left behind.
             (void)tidy_folder(kits);
             struct Found {
-                bool shortcut = false;
-                std::string identity;
+                bool shortcut = false, ready = false;
                 std::optional<fs::path> disc;
                 InputCheck check;
             };
@@ -214,15 +212,16 @@ public:
                         post([this, why = identity.error()] { fail_start(why); });
                         return;
                     }
-                    f.identity = *identity;
+                    if (f.disc) {
+                        f.check = check_input(kit, *f.disc);
+                        if (f.check.ok) f.ready = up_to_date(kit, *identity, *f.disc);
+                    }
                 }
-                if (f.disc) f.check = check_input(kit, *f.disc);
             }
             post([this, found] {
                 for (std::size_t i = 0; i < found.size(); ++i) {
                     Game& g = games_[i];
                     const Found& f = found[i];
-                    g.identity = f.identity;
                     g.shortcut = f.shortcut;
                     if (!f.disc) {
                         g.screen = Screen::NeedDisc;
@@ -235,7 +234,7 @@ public:
                         continue;
                     }
                     g.disc = *f.disc;
-                    if (up_to_date(g.kit, g.identity)) {
+                    if (f.ready) {
                         g.screen = Screen::Ready;
                     } else {
                         // A new folder, an update or another CPU: build again.
@@ -439,11 +438,7 @@ private:
 
     void take_disc(const fs::path& disc, int preferred) {
         std::vector<Kit> kits;
-        std::vector<bool> need_identity;
-        for (const Game& g : games_) {
-            kits.push_back(g.kit);
-            need_identity.push_back(g.identity.empty());
-        }
+        for (const Game& g : games_) kits.push_back(g.kit);
         std::vector<Screen> before;
         for (const Game& g : games_) before.push_back(g.screen);
         const Kit& first = games_.front().kit;
@@ -459,7 +454,7 @@ private:
             list_notice_ = checking;
             list_notice_good_ = true;
         }
-        run_task([this, disc, preferred, kits, need_identity, before] {
+        run_task([this, disc, preferred, kits, before] {
             // A disc image is unpacked by Dolphin first, and its folder is the input.
             const Prepared prepared = prepare_input(kits.front(), disc);
             const fs::path input = prepared.input;
@@ -472,9 +467,13 @@ private:
                 if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
             }
             std::expected<std::string, std::string> identity = std::string();
-            if (routed.game >= 0 && need_identity[static_cast<std::size_t>(routed.game)])
-                identity = build_identity(kits[static_cast<std::size_t>(routed.game)]);
-            post([this, input, preferred, routed, identity, before] {
+            bool ready = false;
+            if (routed.game >= 0) {
+                const Kit& kit = kits[static_cast<std::size_t>(routed.game)];
+                identity = build_identity(kit);
+                if (identity) ready = up_to_date(kit, *identity, input);
+            }
+            post([this, input, preferred, routed, identity, before, ready] {
                 if (!identity) {
                     fail_start(identity.error());
                     return;
@@ -498,7 +497,6 @@ private:
                 }
                 const auto index = static_cast<std::size_t>(routed.game);
                 Game& g = games_[index];
-                if (!identity->empty()) g.identity = *identity;
                 if (const auto saved = write_file(g.kit.disc_file(), show(input)); !saved) {
                     g.notice = check.message + " (It can't be remembered: " + saved.error() + ".)";
                 } else {
@@ -513,7 +511,7 @@ private:
                     focus_game_ = routed.game;
                 }
                 g.disc = input;
-                if (up_to_date(g.kit, g.identity)) g.screen = Screen::Ready;
+                if (ready) g.screen = Screen::Ready;
                 else request_build(index, true);
             });
         });
@@ -561,11 +559,9 @@ private:
             options.game_environment = apple_game_environment(kit);
 #endif
             const auto built = build_game(kit, disc, build_, cancel_, options);
-            auto identity = build_identity(kit);
-            post([this, index, built, identity] {
+            post([this, index, built] {
                 building_ = -1;
                 Game& done = games_[index];
-                if (identity) done.identity = *identity;
                 if (built) {
                     done.screen = Screen::Ready;
                     done.notice = "The game is built.";

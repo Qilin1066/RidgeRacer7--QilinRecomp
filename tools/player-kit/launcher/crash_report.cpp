@@ -1,6 +1,7 @@
 // "Save crash report" (crash_report.hpp).
 #include "crash_report.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -67,7 +68,8 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         if (ec) break;
         const bool archive = fs::is_regular_file(status) && entry.path().extension() == ".tar";
         if (!archive && !fs::is_directory(status)) continue;
-        const std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
+        std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
+        if (stamp.starts_with("capture-")) stamp.erase(0, 8);
         // A directory beside a TAR means the runtime did not finish packing it.
         if (!capture_timestamp(stamp) || stamp < latest_time || (stamp == latest_time && archive)) continue;
         std::error_code item_error;
@@ -143,26 +145,21 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
 #endif
     char when[32] = "unknown-time";
     if (have_time) std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", &local);
-    std::string name;
+    // Private staging is independent of the final name. A reporter can
+    // finish packing while another one publishes and removes its staging.
+    static std::atomic<unsigned> serial{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     fs::path stage;
-    for (int n = 1; n <= 100; ++n) {
-        name = "crash-" + std::string(when) + (n > 1 ? "-" + std::to_string(n) : std::string());
-        const fs::path candidate = reports / (name + ".tmp");
-        if (!fs::create_directory(long_path(candidate), ec)) {
-            if (ec && ec != std::errc::file_exists) return std::unexpected("Can't create a staging folder: " + ec.message());
-            continue;
-        }
-        // Check after reserving the name so another reporter cannot publish
-        // this archive between the check and reservation.
-        const auto destination = fs::symlink_status(long_path(reports / (name + ".tar.gz")), ec);
-        if (destination.type() == fs::file_type::not_found) {
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const auto candidate = reports / (".qilin-report-" + std::to_string(tick) + "-" +
+                                          std::to_string(serial.fetch_add(1, std::memory_order_relaxed)) + ".tmp");
+        if (fs::create_directory(long_path(candidate), ec)) {
             stage = candidate;
             break;
         }
-        const ReportStage occupied{candidate};
-        if (ec) return std::unexpected("Can't inspect the report destination: " + ec.message());
+        if (ec && ec != std::errc::file_exists) return std::unexpected("Can't create a staging folder: " + ec.message());
     }
-    if (stage.empty()) return std::unexpected("Can't reserve a name for another report from this second.");
+    if (stage.empty()) return std::unexpected("Can't reserve a staging folder for the report.");
     const ReportStage cleanup{stage};
     const fs::path contents = stage / "contents";
     fs::create_directory(long_path(contents), ec);
@@ -185,10 +182,14 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
 
     const fs::path temporary = stage / "report.tar.gz";
     if (const auto packed = pack_staged(temporary, contents); !packed) return std::unexpected("Can't pack the report: " + packed.error());
-    const fs::path archive = reports / (name + ".tar.gz");
-    fs::rename(long_path(temporary), long_path(archive), ec);
-    if (ec) return std::unexpected("Can't save the report: " + ec.message());
-    return archive;
+    for (int n = 1; n <= 100; ++n) {
+        const auto name = "crash-" + std::string(when) + (n > 1 ? "-" + std::to_string(n) : std::string());
+        const fs::path archive = reports / (name + ".tar.gz");
+        const auto published = publish_new_file(long_path(temporary), long_path(archive));
+        if (!published) return std::unexpected("Can't save the report: " + published.error());
+        if (*published) return archive;
+    }
+    return std::unexpected("Can't reserve a name for another report from this second.");
 }
 
 }  // namespace qilin::launcher

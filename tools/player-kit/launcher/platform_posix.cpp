@@ -8,6 +8,9 @@
 #include <sys/file.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
@@ -75,6 +78,22 @@ fs::path own_path() {
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
     if (std::rename(from.c_str(), to.c_str()) == 0) return {};
     return std::unexpected(std::string(std::strerror(errno)));
+}
+
+std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned rename_noreplace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), rename_noreplace) == 0) return true;
+    if (errno == EEXIST) return false;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return std::unexpected(system_message(errno));
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno == EEXIST) return false;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return std::unexpected(system_message(errno));
+#endif
+    if (link(from.c_str(), to.c_str()) == 0) return true;  // caller removes the private staging directory
+    if (errno == EEXIST) return false;
+    return std::unexpected(system_message(errno));
 }
 
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {

@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <type_traits>
 
 namespace qilin::launcher {
@@ -93,6 +94,7 @@ struct Handle {
     explicit Handle(HANDLE v) : h(v == INVALID_HANDLE_VALUE ? nullptr : v) {}
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
+    HANDLE release() { return std::exchange(h, nullptr); }
     ~Handle() {
         if (h) CloseHandle(h);
     }
@@ -100,26 +102,16 @@ struct Handle {
 
 std::mutex job_mutex;
 std::atomic<uint64_t> job_generation{0};
-Handle build_job;
+std::set<HANDLE> build_jobs;
 
-std::expected<void, std::string> start_build_tool(const PROCESS_INFORMATION& process, uint64_t generation) {
-    const std::lock_guard lock(job_mutex);
-    if (generation != job_generation.load()) return std::unexpected("the build was stopped");
-    if (!build_job.h) {
-        Handle created(CreateJobObjectW(nullptr, nullptr));
-        if (!created.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(created.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
-            return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
-        build_job.h = created.h;
-        created.h = nullptr;
-    }
-    if (!AssignProcessToJobObject(build_job.h, process.hProcess))
-        return std::unexpected("can't put it in the build's job object: " + system_message(GetLastError()));
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
-        return std::unexpected("can't resume it: " + system_message(GetLastError()));
-    return {};
+std::expected<HANDLE, std::string> make_build_job() {
+    Handle job(CreateJobObjectW(nullptr, nullptr));
+    if (!job.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
+        return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
+    return job.release();
 }
 
 std::expected<std::wstring, std::string> command_text(std::string_view text) {
@@ -170,12 +162,13 @@ HANDLE open_output(const std::filesystem::path& path, bool append, SECURITY_ATTR
     if (path.empty())
         return CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     return CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, sa,
-                       append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 }  // namespace
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    if (command.exe.empty()) return std::unexpected("no program was specified");
     const auto generation = job_generation.load();
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
     std::wstring line = quote_argument(command.exe.wstring());
@@ -185,6 +178,8 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         line += L' ';
         line += quote_argument(*wide);
     }
+    // The CreateProcessW limit includes the terminating NUL.
+    if (line.size() > 32766) return std::unexpected("command line is too long");
     auto block = environment_block(command);
     if (!block) return std::unexpected(block.error());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
@@ -192,14 +187,20 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
     const auto out_path = command.out.empty() ? std::filesystem::path{} : long_path(command.out);
     const Handle out(open_output(out_path, command.append, &sa));
-    if (!out.h) return std::unexpected("can't write " + narrow(command.out.wstring()) + ": " + system_message(GetLastError()));
+    if (!out.h) {
+        const DWORD error = GetLastError();
+        return std::unexpected("can't write " + narrow(command.out.wstring()) + ": " + system_message(error));
+    }
     Handle err_own;
     std::error_code alias_error;
     const auto err_path = command.err.empty() ? std::filesystem::path{} : long_path(command.err);
     if (!err_path.empty() && err_path != out_path && (out_path.empty() || !std::filesystem::equivalent(err_path, out_path, alias_error))) {
         err_own.h = open_output(err_path, command.append, &sa);
         if (err_own.h == INVALID_HANDLE_VALUE) err_own.h = nullptr;
-        if (!err_own.h) return std::unexpected("can't write " + narrow(command.err.wstring()) + ": " + system_message(GetLastError()));
+        if (!err_own.h) {
+            const DWORD error = GetLastError();
+            return std::unexpected("can't write " + narrow(command.err.wstring()) + ": " + system_message(error));
+        }
     }
     const HANDLE err = err_own.h ? err_own.h : out.h;
 
@@ -227,40 +228,76 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     si.StartupInfo.hStdError = err;
     si.lpAttributeList = attributes;
 
-    DWORD flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-    if (command.build_tool) flags |= CREATE_SUSPENDED;
+    // Keeping the first thread suspended lets startup failures preserve the old logs.
+    DWORD flags = CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     if (command.low_priority) flags |= BELOW_NORMAL_PRIORITY_CLASS;
+    Handle job;
+    if (command.build_tool) {
+        const auto made = make_build_job();
+        if (!made) return std::unexpected(made.error());
+        job.h = *made;
+    }
     PROCESS_INFORMATION pi{};
     const std::wstring cwd = command.cwd.wstring();
     if (!CreateProcessW(command.exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
-                        cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi))
-        return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + system_message(GetLastError()));
-    if (command.build_tool) {
-        if (const auto started = start_build_tool(pi, generation); !started) {
-            TerminateProcess(pi.hProcess, 1);
-            WaitForSingleObject(pi.hProcess, INFINITE);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + started.error());
+                        cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi)) {
+        const DWORD error = GetLastError();
+        return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + system_message(error));
+    }
+    Handle child(pi.hProcess), thread(pi.hThread);
+    const auto failed = [&](std::string reason) -> std::expected<Process, std::string> {
+        TerminateProcess(child.h, 1);
+        WaitForSingleObject(child.h, INFINITE);
+        return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + reason);
+    };
+
+    std::unique_lock lock(job_mutex, std::defer_lock);
+    if (job.h) {
+        lock.lock();
+        if (generation != job_generation.load()) return failed("the build was stopped");
+        if (!AssignProcessToJobObject(job.h, child.h))
+            return failed("can't put it in the build's job object: " + system_message(GetLastError()));
+    }
+    if (!command.append) {
+        if (!out_path.empty() && GetFileType(out.h) == FILE_TYPE_DISK && !SetEndOfFile(out.h)) {
+            const DWORD error = GetLastError();
+            return failed("can't clear " + narrow(command.out.wstring()) + ": " + system_message(error));
+        }
+        if (err_own.h && GetFileType(err_own.h) == FILE_TYPE_DISK && !SetEndOfFile(err_own.h)) {
+            const DWORD error = GetLastError();
+            return failed("can't clear " + narrow(command.err.wstring()) + ": " + system_message(error));
         }
     }
-    CloseHandle(pi.hThread);
-    return Process(pi.hProcess);
+    if (job.h) build_jobs.insert(job.h);
+    if (ResumeThread(thread.h) == static_cast<DWORD>(-1)) {
+        const DWORD error = GetLastError();
+        if (job.h) build_jobs.erase(job.h);
+        return failed("can't resume it: " + system_message(error));
+    }
+    return Process(child.release(), job.release());
 }
 
-Process::Process(Process&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+Process::Process(Process&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)), job_(std::exchange(other.job_, nullptr)) {}
 
 Process& Process::operator=(Process&& other) noexcept {
     if (this != &other) {
-        if (handle_) CloseHandle(handle_);
-        handle_ = other.handle_;
-        other.handle_ = nullptr;
+        close();
+        handle_ = std::exchange(other.handle_, nullptr);
+        job_ = std::exchange(other.job_, nullptr);
     }
     return *this;
 }
 
-Process::~Process() {
-    if (handle_) CloseHandle(handle_);
+Process::~Process() { close(); }
+
+void Process::close() {
+    if (job_) {
+        const std::lock_guard lock(job_mutex);
+        build_jobs.erase(job_);
+        CloseHandle(std::exchange(job_, nullptr));
+    }
+    if (handle_) CloseHandle(std::exchange(handle_, nullptr));
 }
 
 bool Process::running() { return handle_ && WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT; }
@@ -273,7 +310,8 @@ unsigned long Process::wait() {
 }
 
 void Process::terminate() {
-    if (handle_) TerminateProcess(handle_, 1);
+    if (job_) TerminateJobObject(job_, 1);
+    else if (handle_) TerminateProcess(handle_, 1);
 }
 
 std::expected<unsigned long, std::string> run(const Command& command) {
@@ -285,11 +323,7 @@ std::expected<unsigned long, std::string> run(const Command& command) {
 void stop_build_tools() {
     const std::lock_guard lock(job_mutex);
     ++job_generation;
-    if (build_job.h) {
-        TerminateJobObject(build_job.h, 1);
-        CloseHandle(build_job.h);
-        build_job.h = nullptr;
-    }
+    for (const auto job : build_jobs) TerminateJobObject(job, 1);
 }
 
 }  // namespace qilin::launcher

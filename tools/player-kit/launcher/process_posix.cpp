@@ -64,6 +64,7 @@ std::string describe_exit(unsigned long code) {
 }
 
 std::expected<Process, std::string> Process::start(const Command& command) {
+    if (command.exe.empty()) return std::unexpected("no program was specified");
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
     // Everything the child needs is made before the fork: after it, in a
     // program with threads, only async-signal-safe calls are allowed.

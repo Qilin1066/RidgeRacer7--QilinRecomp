@@ -26,6 +26,13 @@ struct AudioOut::Pulls {
 };
 
 namespace {
+struct StreamLock {
+    SDL_AudioStream* const stream;
+    const bool locked;
+    explicit StreamLock(SDL_AudioStream* s) : stream(s), locked(SDL_LockAudioStream(s)) {}
+    ~StreamLock() { if (locked) SDL_UnlockAudioStream(stream); }
+};
+
 // Called by SDL on the card's thread before it takes from the stream, with the stream locked (SDL's locks are
 // re-entrant, so its queue can be read here). `total` is what it takes, in the stream's own bytes (with a few frames
 // of the resampler's margin when the card's rate differs); a queue short of it by more than that margin ran dry.
@@ -92,6 +99,7 @@ bool AudioOut::open() {
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
     SDL_AudioSpec card{};
     int device_frames = 0;
+    device_frames_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
         device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate_) / double(card.freq)));
     pulls_->last_frames.store(0, std::memory_order_relaxed);
@@ -128,6 +136,9 @@ void AudioOut::lost(const char* why) {
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     started_ = false;
+    pulls_->expecting.store(false, std::memory_order_relaxed);
+    pulls_->last_frames.store(0, std::memory_order_relaxed);
+    device_frames_ = 0;
     if (!device_.empty()) fallback_ = true;
     device_.clear();
     warned_ = true;  // (so that playing again is said too)
@@ -245,21 +256,29 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
         notes_.emplace_back("sound: cannot put a missing or oversized buffer");
         return;
     }
-    pulls_->expecting.store(true, std::memory_order_relaxed);
     if (prime_frames) primed_ = prime_frames;
-    if (!ready()) return;
-    // (A stream just opened, at the start or in a lost one's place, is primed as the producer last asked.)
-    if (std::exchange(fresh_, false)) prime_frames = std::max(prime_frames, primed_);
-    const size_t queued = prime_frames ? queued_frames() : 0;
-    if (!stream_) return;
-    if (queued + frames < prime_frames) {
-        silence_.assign((prime_frames - queued - frames) * 2, 0);
-        if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) return lost("can't be given sound");
-    }
-    if (!frames) return;
-    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return lost("can't be given sound");
-    last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
-    started_ = true;
+    if (!ready() || (!frames && !prime_frames)) return;
+    const auto submit = [&]() -> const char* {
+        const StreamLock lock(stream_);
+        if (!lock.locked) return "can't lock its stream";
+        if (std::exchange(fresh_, false)) prime_frames = std::max(prime_frames, primed_);
+        const int queued = prime_frames ? SDL_GetAudioStreamQueued(stream_) : 0;
+        if (queued < 0) return "can't say what it has queued";
+        const size_t queued_frames = static_cast<size_t>(queued) / 4;
+        if (queued_frames + frames < prime_frames) {
+            silence_.assign((prime_frames - queued_frames - frames) * 2, 0);
+            if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2)))
+                return "can't be given priming silence";
+        }
+        if (frames && !SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return "can't be given sound";
+        if (frames) {
+            last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
+            started_ = true;
+            pulls_->expecting.store(true, std::memory_order_relaxed);
+        }
+        return nullptr;
+    };
+    if (const char* reason = submit()) lost(reason);
 }
 
 size_t AudioOut::queued_frames() {

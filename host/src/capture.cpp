@@ -3,10 +3,21 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <initializer_list>
+#include <string_view>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace qilin::host {
 
@@ -35,10 +46,36 @@ void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_
     png.insert(png.end(), data.begin(), data.end());
     put32(png, crc32(png.data() + from, png.size() - from));
 }
+
+std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::path& stage) {
+    static std::atomic<uint64_t> next{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        stage = file.parent_path() /
+                (".qilin-capture-" + std::to_string(tick) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".part");
+#if defined(_WIN32)
+        auto* out = _wfopen(stage.c_str(), L"wbx");
+#else
+        auto* out = std::fopen(stage.c_str(), "wbx");
+#endif
+        if (out || errno != EEXIST) return out;
+    }
+    return nullptr;
+}
+
+bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path& destination) {
+#if defined(_WIN32)
+    return MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    std::error_code ec;
+    std::filesystem::create_hard_link(stage, destination, ec);
+    return !ec;
+#endif
+}
 }  // namespace
 
-std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height) {
-    if (width == 0 || height == 0 || width > 16384 || height > 16384 || !rgba) return {};
+std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
     std::vector<uint8_t> header;
     put32(header, width), put32(header, height);
@@ -57,7 +94,7 @@ std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t heigh
     std::vector<uint8_t> row(stride);
     uint32_t a = 1, b = 0;
     for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* line = rgba + size_t{y} * width * 4;
+        const uint8_t* line = rgba.data() + size_t{y} * width * 4;
         uint8_t* out = row.data() + 1;  // first byte is filter 0
         for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
         for (size_t i = 0; i < stride;) {
@@ -81,12 +118,12 @@ std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t heigh
     return png;
 }
 
-TarWriter::TarWriter(const std::filesystem::path& file) : file_(file) {
-#if defined(_WIN32)
-    out_ = _wfopen(file.c_str(), L"wbx");
-#else
-    out_ = std::fopen(file.c_str(), "wbx");
-#endif
+TarWriter::TarWriter(const std::filesystem::path& file) {
+    if (file.empty()) return;
+    std::error_code ec;
+    file_ = std::filesystem::absolute(file, ec);
+    if (ec || std::filesystem::exists(file_, ec) || ec) return;
+    out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
 
@@ -94,14 +131,32 @@ TarWriter::~TarWriter() {
     if (!out_) return;
     std::fclose(out_);
     std::error_code ignored;
-    std::filesystem::remove(file_, ignored);
+    std::filesystem::remove(temporary_, ignored);
 }
 
 bool TarWriter::header(const std::string& name, uint64_t size) {
     constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;  // eleven octal digits
-    if (name.empty() || name.size() > 99 || name.find('\0') != std::string::npos || size > max_size) return false;
+    constexpr std::size_t name_bytes = 100, prefix_bytes = 155;
+    if (name.empty() || name.size() > prefix_bytes + 1 + name_bytes || size > max_size) return false;
+    for (const unsigned char c : name)
+        if (c < 0x20 || c == 0x7f || c == '\\' || c == ':') return false;
+    std::string_view components(name);
+    for (;;) {
+        const auto slash = components.find('/');
+        const auto component = components.substr(0, slash);
+        if (component.empty() || component == "." || component == "..") return false;
+        if (slash == components.npos) break;
+        components.remove_prefix(slash + 1);
+    }
     char h[512] = {};
-    std::memcpy(h, name.data(), name.size());
+    std::string_view member(name);
+    if (member.size() > name_bytes) {
+        const auto split = member.rfind('/', prefix_bytes);
+        if (split == member.npos || member.size() - split - 1 > name_bytes) return false;
+        std::memcpy(h + 345, member.data(), split);
+        member.remove_prefix(split + 1);
+    }
+    std::memcpy(h, member.data(), member.size());
     std::snprintf(h + 100, 8, "%07o", 0644u);
     std::snprintf(h + 108, 8, "%07o", 0u);
     std::snprintf(h + 116, 8, "%07o", 0u);
@@ -127,11 +182,12 @@ bool TarWriter::pad(uint64_t size) {
 }
 
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
+    if (!out_) return;
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
-    if (!ok_) return false;
+    if (!out_ || !ok_) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
@@ -149,15 +205,14 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
 }
 
 bool TarWriter::close() {
-    if (!out_) return false;
+    if (!out_) return ok_;
     static const char zeros[1024] = {};
     ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
-    if (!ok_) {
-        std::error_code ignored;
-        std::filesystem::remove(file_, ignored);
-    }
+    ok_ = ok_ && publish_tar(temporary_, file_);
+    std::error_code ignored;
+    std::filesystem::remove(temporary_, ignored);
     return ok_;
 }
 

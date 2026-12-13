@@ -72,6 +72,14 @@ std::expected<void, std::string> rename_over(const fs::path& from, const fs::pat
     return std::unexpected(system_message(GetLastError()));
 }
 
+std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ||
+        GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    return std::unexpected(system_message(error));
+}
+
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {
     const auto destination = long_path(target), incoming = long_path(staged), backup = long_path(previous);
     std::error_code ec;

@@ -803,6 +803,11 @@ if(QILIN_PLAYER_KIT)
             set(kit_ldflags "-static -O2 -Wl,--stack,8388608")
             set(kit_icon " $kit/lib/icon.o")
             set(kit_native "")  # the launcher's default, -march=native
+        elseif(ANDROID)
+            set(kit_system_libraries android log OpenSLES dl m)
+            set(kit_ldflags "")
+            set(kit_icon "")
+            set(kit_native "")
         elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             # SDL3 loads X11, Wayland, the sound servers and Vulkan at run time: the game links only glibc's own
             # libraries (and zig's libc++).
@@ -829,7 +834,12 @@ if(QILIN_PLAYER_KIT)
             "ldflags = ${kit_ldflags}\n"
             "libs = ${kit_whole_flags} $kit/lib/libridgeracer7_libs.a${kit_icon} ${kit_system_text}\n")
         # Linked with stand-ins for the lifted code: the kit is complete.
-        add_executable(ridgeracer7_kit_link_check tools/player-kit/link_check.cpp)
+        if(ANDROID)
+            add_library(ridgeracer7_kit_link_check SHARED tools/player-kit/link_check.cpp)
+            target_link_options(ridgeracer7_kit_link_check PRIVATE -Wl,--no-undefined -Wl,-z,max-page-size=16384)
+        else()
+            add_executable(ridgeracer7_kit_link_check tools/player-kit/link_check.cpp)
+        endif()
         target_include_directories(ridgeracer7_kit_link_check PRIVATE runtime/include)
         target_link_libraries(ridgeracer7_kit_link_check PRIVATE -Wl,--whole-archive "${kit_runtime}" -Wl,--no-whole-archive
                               "${kit_archive}" ${kit_system_libraries})

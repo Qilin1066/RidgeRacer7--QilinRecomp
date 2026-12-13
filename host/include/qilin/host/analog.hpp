@@ -16,13 +16,19 @@ inline bool axis_pressed(int value, unsigned threshold, bool held) {
 // from 0 to 1 again, in the same direction (a round dead zone, not one per
 // axis: a diagonal isn't pulled towards an axis). Past the edge: the edge.
 inline void stick_deadzone(float& x, float& y, unsigned deadzone) {
-    const float zone = float(std::min(deadzone, 95u)) / 100.0f;
-    const float r = std::sqrt(x * x + y * y);
-    if (r <= zone || r <= 0.0f) {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
         x = y = 0.0f;
         return;
     }
-    const float k = std::min((r - zone) / (1.0f - zone), 1.0f) / r;
-    x *= k, y *= k;
+    const float zone = float(std::min(deadzone, 95u)) / 100.0f;
+    // Widen before squaring so even oversized coordinates preserve direction.
+    const double r = std::sqrt(double(x) * x + double(y) * y);
+    if (r <= zone || r <= 0.0) {
+        x = y = 0.0f;
+        return;
+    }
+    const double k = std::min((r - zone) / (1.0 - zone), 1.0) / r;
+    x = static_cast<float>(x * k);
+    y = static_cast<float>(y * k);
 }
 }  // namespace qilin::host

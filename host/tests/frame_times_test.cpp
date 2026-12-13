@@ -3,6 +3,8 @@
 #include "qilin/host/audio.hpp"
 
 #include <cmath>
+#include <limits>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,6 +22,10 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 int main() {
     FrameTimes t;
     check(t.summary().frames == 0 && t.summary().fps == 0, "empty");
+    t.add(-1);
+    t.add(std::numeric_limits<double>::quiet_NaN());
+    t.add(std::numeric_limits<double>::max());
+    check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.
     for (int i = 0; i < 990; ++i) t.add(16.0);
@@ -47,6 +53,12 @@ int main() {
     const auto r = t.recent(3);
     check(r.size() == 3 && r[0] == 10.0f && r[2] == 40.0f, "recent, oldest first");
     check(t.recent(100).size() == 10, "recent clamps");
+    std::array<float, 3> graph;
+    const auto graph_samples = t.recent(graph);
+    check(graph_samples.data() == graph.data() && graph_samples.size() == 3 && graph[0] == 10.0f && graph[2] == 40.0f,
+          "the graph fills caller-owned storage, oldest first");
+    t.clear();
+    check(t.recent(graph).empty(), "an empty timing window leaves the graph empty");
 
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.

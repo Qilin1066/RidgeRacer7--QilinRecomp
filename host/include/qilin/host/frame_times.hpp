@@ -8,6 +8,9 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
+#include <cmath>
+#include <span>
 #include <array>
 #include <cstddef>
 #include <functional>
@@ -29,18 +32,30 @@ public:
     };
 
     void add(double ms) {
-        ring_[next_] = static_cast<float>(ms);
+        if (!std::isfinite(ms) || ms <= 0 || ms > std::numeric_limits<float>::max()) return;
+        const auto sample = static_cast<float>(ms);
+        if (sample == 0) return;  // A positive double can underflow the stored float.
+        ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;
         if (count_ < kWindow) ++count_;
     }
     void clear() { count_ = next_ = 0; }
     size_t size() const { return count_; }
 
-    // The most recent n frame times, oldest first (for a graph).
+    // Fill caller-owned storage with the most recent frame times, oldest first.
+    std::span<const float> recent(std::span<float> out) const {
+        const size_t n = std::min(out.size(), count_);
+        size_t first = (next_ + kWindow - n) % kWindow;
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = ring_[first];
+            first = (first + 1) % kWindow;
+        }
+        return out.first(n);
+    }
+
     std::vector<float> recent(size_t n) const {
-        n = std::min(n, count_);
-        std::vector<float> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = ring_[(next_ + kWindow - n + i) % kWindow];
+        std::vector<float> out(std::min(n, count_));
+        recent(std::span<float>(out));
         return out;
     }
 
@@ -48,12 +63,14 @@ public:
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
-        std::vector<float> t(ring_.begin(), ring_.begin() + count_);
+        std::array<float, kWindow> t;
+        const auto end = std::copy_n(ring_.begin(), count_, t.begin());
         double sum = 0;
-        for (float v : t) sum += v;
+        for (auto it = t.begin(); it != end; ++it) sum += *it;
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
-        std::sort(t.begin(), t.end(), std::greater<float>());
+        const size_t slowest = std::max<size_t>(1, count_ / 100);
+        std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);

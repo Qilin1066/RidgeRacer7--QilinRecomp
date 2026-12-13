@@ -1,6 +1,7 @@
 #include "qilin/host/analog.hpp"
 #include <cstdio>
 #include <cmath>
+#include <limits>
 #include <utility>
 int main() {
     using namespace qilin::host;
@@ -34,5 +35,12 @@ int main() {
     }
     check(near(stick(0.4f, 0.0f, 0).first, 0.4f), "no dead zone: the stick as it is");
     check(std::isfinite(stick(1.0f, 0.0f, 100).first) && std::isfinite(stick(0.0f, 0.0f, 0).first), "an invalid dead zone, or the centre, cannot divide by zero");
+    const float huge = std::numeric_limits<float>::max();
+    const auto large = stick(huge, -huge, 20);
+    check(near(large.first, 0.70710678f) && near(large.second, -0.70710678f), "oversized finite vectors keep direction");
+    const auto nan = stick(std::numeric_limits<float>::quiet_NaN(), 1.0f, 20);
+    const auto inf = stick(1.0f, std::numeric_limits<float>::infinity(), 20);
+    check(nan == std::pair<float, float>(0.0f, 0.0f) && inf == std::pair<float, float>(0.0f, 0.0f),
+          "nonfinite controller samples return to centre");
     return failures ? 1 : 0;
 }

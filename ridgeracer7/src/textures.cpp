@@ -26,6 +26,7 @@ std::string what(const char* format, uint32_t value) {
 // B8 (1) is NV40's L8: its byte is in source channel B, the only one Mesa's nouveau driver reads (its nv30_format.c), so a
 // remap that takes another channel of it is refused.
 enum : uint32_t { kB8 = 1, kA1R5G5B5 = 2, kA4R4G4B4 = 3, kR5G6B5 = 4, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8, kX32Float = kTextureX32Float };
+constexpr uint32_t kMaxTextureSide = 4096;
 bool compressed(uint32_t f) { return f == kDxt1 || f == kDxt23 || f == kDxt45; }
 uint32_t unit_bytes(uint32_t f) {
     switch (f) {
@@ -170,7 +171,10 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     if (cube && (t.rect >> 16) != (t.rect & 0xffff)) return std::unexpected(std::string("a cube map that isn't square"));
     const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, levels = (t.format >> 16) & 0xffff, depth = t.control3 >> 20, pitch = t.control3 & 0xfffff;
     if (!width || !height || !levels) return std::unexpected(what("a texture with no texels (%08x)", t.rect));
+    if (width > kMaxTextureSide || height > kMaxTextureSide) return std::unexpected(what("a texture exceeding the RSX dimensions (%08x)", t.rect));
     if (levels > kMostTextureLevels) return std::unexpected(what("a texture of %u levels", levels));
+    if (levels > static_cast<uint32_t>(std::bit_width(std::max(width, height))))
+        return std::unexpected(what("a texture with %u mip levels past its terminal level", levels));
     if (depth != 1) return std::unexpected(what("a texture of depth %u", depth));
     if (linear && !compressed(f) && levels > 1) return std::unexpected(std::string("a linear texture with mipmaps"));
     if (!linear && !compressed(f) && !(std::has_single_bit(width) && std::has_single_bit(height))) return std::unexpected(std::string("a swizzled texture whose sides aren't powers of two"));
@@ -197,13 +201,13 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
 uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
     const uint32_t f = (t.format >> 8) & 0x1f, levels = (t.format >> 16) & 0xffff;
     const bool linear = (t.format >> 13) & 1, cube = (t.format & 4) != 0;
-    if (f != kA8R8G8B8 || !linear || levels != 1 || ((t.format >> 4) & 0xf) != 2 || ((t.format >> 14) & 1) || (t.control3 >> 20) != 1) return 0;
+    if (f != kA8R8G8B8 || !linear || levels != 1) return 0;
     // The remap as stored: each output (A, R, G, B) its own input.
     for (unsigned c = 0; c < 4; ++c)
         if (((t.remap >> (2 * c)) & 3) != c || ((t.remap >> (8 + 2 * c)) & 3) != 2) return 0;
     if (t.remap >> 16) return 0;
-    const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
-    if (!width || !height || pitch < width * 4 || (cube && width != height)) return 0;
+    if (!texture_extent(t)) return 0;
+    const uint32_t height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
     // (Each face begins on 128 bytes, as texture_extent lays them out.)
     if (face_bytes) *face_bytes = (size_t{pitch} * height + 127) & ~size_t{127};
     return cube ? 6 : 1;
@@ -312,6 +316,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
 }
 
 static std::expected<Texels, std::string> decode_texture_impl(const TextureUnit& t, const uint8_t* memory, bool preview) {
+    if (!memory) return std::unexpected(std::string("texture has no guest memory"));
     const auto layout = texture_layout(t);
     if (!layout) return std::unexpected(layout.error());
     const size_t placed = size_t{layout->faces} * layout->levels;

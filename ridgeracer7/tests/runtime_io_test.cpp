@@ -14,6 +14,13 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
@@ -92,11 +99,11 @@ void full_table() {
         check(open_file("probe.bin", 0, fd) == rr7::kOk, "fill descriptor table");
         descriptors.push_back(fd);
     }
-    check(open_file("probe.bin", 1 | 01000, fd) == 0x8001002Bu, "full table must reject truncation");
+    check(open_file("probe.bin", 1 | 01000, fd) == 0x8001002Cu, "full table must report too many files before truncating");
     std::ifstream input(info.hdd / "probe.bin", std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(input)), {});
     check(bytes == "hello", "failed open truncated the existing file");
-    check(open_file("new.bin", 1 | 0100, fd) == 0x8001002Bu, "full table must reject creation");
+    check(open_file("new.bin", 1 | 0100, fd) == 0x8001002Cu, "full table must report too many files before creating");
     check(!std::filesystem::exists(info.hdd / "new.bin"), "failed open created a file");
     for (uint32_t descriptor : descriptors) close_file(descriptor);
 }
@@ -126,6 +133,57 @@ void read_close() {
     closer.get();
     block_read = false;
     check(rr7::load64(0x4000) == 5 && std::memcmp(memory.data() + 0x3000, "hello", 5) == 0, "read data changed");
+}
+void file_semantics() {
+    const auto call = [](const char* name, std::initializer_list<uint64_t> args) {
+        Cpu cpu{};
+        std::copy(args.begin(), args.end(), cpu.r + 3);
+        file_call(name)(cpu);
+        return cpu.r[3];
+    };
+    const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
+    constexpr uint32_t kResult = 0x4000, kBuffer = 0x3000;
+    uint32_t fd = 0;
+    check(open_file("created.bin", 0100, fd) == rr7::kOk, "create a file with a read-only descriptor");
+    check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 0,
+          "the new file is empty");
+    check((rr7::load32(kResult) & 0777) == 0666, "file permissions follow the mount, independent of the descriptor's access");
+    check(call("cellFsWrite", {fd, kBuffer, 1, kResult}) == 0x8001002Au, "read-only descriptor rejects a write");
+    close_file(fd);
+    check(open_file("probe.bin", 1 | 0100 | 0200, fd) == 0x80010014u, "exclusive creation preserves the existing file");
+    check(open_file("probe.bin", 1 | 02000, fd) == rr7::kOk, "open a write-only append descriptor");
+    check(call("cellFsRead", {fd, kBuffer, 1, kResult}) == 0x8001002Au, "write-only descriptor rejects a read");
+    check(call("cellFsLseek", {fd, 0, 0, kResult}) == rr7::kOk, "seek before appending");
+    std::memcpy(memory.data() + kBuffer, "++", 2);
+    check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "append writes at the end");
+    check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 7, "descriptor gives the updated size");
+    check(call("cellFsFstat", {fd, 0}) == rr7::kEfault, "fstat checks its output pointer");
+    close_file(fd);
+    std::ifstream input(info.hdd / "probe.bin", std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    input.close();
+    check(bytes == "hello++", "access and append leave the original bytes intact");
+    check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
+#ifdef _WIN32
+    const HANDLE locked = CreateFileW((info.hdd / "probe.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(locked != INVALID_HANDLE_VALUE, "lock the fixture");
+    check(open_file("probe.bin", 0, fd) == 0x80010029u, "a host sharing failure returns an access error");
+    load_path("/dev_hdd0/probe.bin");
+    check(call("cellFsUnlink", {0x1000}) == 0x80010029u, "an unlink refused by the host returns immediately");
+    CloseHandle(locked);
+#endif
+    const auto directory = info.hdd / "large-name";
+    std::filesystem::create_directory(directory);
+    std::u8string name;
+    for (int i = 0; i < 90; ++i) name += u8"\u4fdd";
+    { std::ofstream output(directory / std::filesystem::path(name)); check(bool(output), "create a long UTF-8 name"); }
+    load_path("/dev_hdd0/large-name");
+    check(call("cellFsOpendir", {0x1000, 0x2000}) == rr7::kOk, "open the long-name directory");
+    fd = rr7::load32(0x2000);
+    check(call("cellFsReaddir", {fd, 0, kResult}) == rr7::kEfault, "directory reads check the result pointer");
+    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
+    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
+    check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
 }
 uint32_t create_thread(bool joinable) {
     reset_gate();
@@ -229,7 +287,7 @@ void log(const char*, ...) {}
 }  // namespace qilin::rt
 
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close, threads or stack");
+    check(argc == 2, "select open, read-close, files, threads or stack");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -237,6 +295,7 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     if (mode == "open") full_table();
     else if (mode == "read-close") read_close();
+    else if (mode == "files") file_semantics();
     else if (mode == "threads") threads();
     else if (mode == "stack") stack();
     else check(false, "unknown test case");

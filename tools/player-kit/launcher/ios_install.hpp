@@ -19,8 +19,8 @@
 //      on an entitlement), and the player is told what that means; if the kit
 //      says the game needs them, a free team is told before building;
 //   4. remembers when and with which team, and, for a free team's 7-day
-//      profile, shows until when it works, with "Reinstall on iPad" (sign and
-//      install again, no compiling, no copying).
+//      profile, shows until when it works. "Reinstall on iPad" can reuse the
+//      compiled game and a previous transfer to the same app and device.
 //
 // Everything is logged to work/ios/build.log (the checks to work/ios/checks.log).
 // What it reads from Apple's tools is parsed by ios_text.hpp (portable, tested).

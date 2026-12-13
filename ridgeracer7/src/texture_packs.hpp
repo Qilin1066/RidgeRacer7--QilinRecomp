@@ -33,7 +33,7 @@ struct PackImage {
     std::vector<uint32_t> pixels;
 };
 // The levels below the largest, each the average of 2x2 of the one above (a side of 1 stays 1), after it in `px`.
-void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
+bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
 
 class TexturePacks {
 public:
@@ -90,8 +90,12 @@ private:
     std::mutex m_;
     std::condition_variable work_;
     std::deque<Job> queue_;
-    std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
-    std::vector<uint64_t> done_generation_;
+    struct Completed {
+        uint64_t generation;
+        std::string name;
+        std::unique_ptr<PackImage> image;
+    };
+    std::vector<Completed> done_;
     bool stop_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

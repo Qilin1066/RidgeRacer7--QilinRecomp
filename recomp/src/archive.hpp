@@ -7,18 +7,17 @@
 // sectors (so it can be unpacked in place, from the front of the buffer it
 // was read into). The program holds two tables, one after the other:
 //
-//   files, 20 bytes each:  a position in sectors (see below), the number of
-//       sectors the file spans, its alignment (64 or 2048), its size, its
-//       offset in its pack's unpacked bytes, the address of its name;
-//   packs, 36 bytes each:  the first sector, the number of sectors, the
+//   files, 20 bytes each:  the address of the name, a position in sectors (see below),
+//       the number of sectors it spans, its alignment (64 or 2048), its size,
+//       and its offset in the pack's unpacked bytes;
+//   packs, 36 bytes each:  the address of the name, the first sector, the number of sectors, the
 //       first file's number and one past the last's, whether it is
-//       compressed, the stored and unpacked sizes if so, three words (the
-//       first is small and usually 0; not understood), the address of its
-//       name.
+//       compressed, the stored and unpacked sizes if so, and three words (the
+//       first is small and usually 0; not understood).
 //
 // All of it as read from the owner's program (docs/data-files.md); the
 // reader finds the tables by their shape and checks every relation between
-// them, so a build that differs fails here, not later. A file's first field
+// them, so a build that differs fails here, not later. A file's sector field
 // is its first sector in the archive when its pack is stored plain; for a
 // compressed pack it is some position in the unpacked image, not understood
 // and not used.

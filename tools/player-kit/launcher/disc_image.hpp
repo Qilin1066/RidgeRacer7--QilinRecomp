@@ -8,7 +8,7 @@
 //
 // game.txt's `dolphin_images` (with input = folder): a .wbfs, .iso or .rvz is unpacked
 // by the player's own Dolphin, its DolphinTool (`extract`, the game's DATA
-// partition), into the data folder's discs/<disc ID>, and that folder is then
+// partition), into the data folder's discs/<disc ID>-<image key>, and that folder is then
 // the input, as one extracted by hand in Dolphin would be. The launcher
 // carries no disc reader and no Nintendo key: reading the disc is Dolphin's.
 //
@@ -48,10 +48,10 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit);
 std::expected<void, std::string> remember_dolphin_tool(const Kit& kit, const DolphinTool& tool);
 
 // Checks an unpacked disc's folder (sys, files) against its own
-// sys/fst.bin: main.dol there, and every file the disc lists, of its size.
+// sys/fst.bin: main.dol is present, and the extracted files have the expected sizes.
 std::expected<void, std::string> check_unpacked(const std::filesystem::path& folder);
 
-// Unpacks `image` with `tool` into discs/<disc ID> (the log in
+// Unpacks `image` with `tool` into discs/<disc ID>-<image key> (the log in
 // discs/unpack.log): the folder, ready for identify. The folder from an
 // earlier unpacking of the same file (path, size and time alike) is used
 // again as it is, if it is still whole.

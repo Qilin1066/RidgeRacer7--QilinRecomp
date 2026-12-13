@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <thread>
 #include "kit.hpp"
+#include "platform.hpp"
 #include "process.hpp"
 #include "tidy.hpp"
 
@@ -89,6 +90,25 @@ int main(int argc, char** argv) {
     check(bad_writes == 0 && published && (*published == first || *published == second),
           "concurrent writes should publish one complete record");
     check(read_file(legacy_temp).value_or("") == "separate file", "write clobbered an existing sibling file");
+
+    // Package manifests are literal paths, with an optional BOM and CRLF.
+    const auto manifest = kit.kit / "files.txt";
+    const auto current = kit.kit / " shipped.txt";
+    const auto obsolete = kit.kit / "obsolete.txt";
+    write(kit.kit / "game.txt", "");
+    const auto recompiler = from_utf8("qilin" + std::string(executable_suffix()));
+    write(kit.kit / recompiler, "");
+    const std::string entries = "\xEF\xBB\xBF" "kit/game.txt\r\nkit/files.txt\r\nkit/" +
+                                show(recompiler) + "\r\nkit/ shipped.txt\r\n";
+    write(current, "keep");
+    write(obsolete, "remove");
+    check(write_file(manifest, entries + "../outside.txt\n").has_value(), "invalid manifest fixture");
+    (void)tidy_folder(kit);
+    check(fs::exists(obsolete), "malformed manifest allowed partial cleanup");
+    check(write_file(manifest, entries).has_value(), "manifest fixture");
+    (void)tidy_folder(kit);
+    check(fs::exists(current) && !fs::exists(obsolete), "cleanup changed a literal manifest path or ignored its BOM");
+    fs::remove(manifest);
 
     // A blocked destination must not destroy the only remembered disc path.
     write(kit.user, "not a directory");

@@ -1,6 +1,7 @@
 // The second picture's place in the window, and points in a picture.
 #include <cmath>
 #include <cstdio>
+#include <limits>
 
 #include "qilin/host/layout.hpp"
 
@@ -37,6 +38,11 @@ int main() {
     check(!point_in(p, 300, 100, u, v) && u == -1 && v == -1, "the right edge is out, and nothing written");
     check(!point_in(p, 99, 60, u, v), "left of it");
     check(!point_in(Rect{}, 0, 0, u, v), "an empty rectangle holds nothing");
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    check(!point_in(p, nan, 60, u, v) && u == -1 && v == -1, "a missing coordinate leaves the outputs alone");
+    check(!point_in(Rect{0, 0, 100, nan}, 50, 60, u, v), "invalid picture bounds reject input");
+    check(corner_inset(800, 600, 0.3f, nan).w == 0 && corner_inset(800, 600, 0.3f, -1).h == 0,
+          "a missing aspect does not make an inset");
     if (failures == 0) std::puts("layout_test: all passed");
     return failures ? 1 : 0;
 }

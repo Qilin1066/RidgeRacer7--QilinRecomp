@@ -48,6 +48,7 @@ void easu_constants(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h
 
 void rcas_constants(float sharpness, uint32_t out[16]) {
     for (int i = 0; i < 16; ++i) out[i] = 0;
+    if (!std::isfinite(sharpness)) sharpness = 0.8f;
     // 0 stops is the sharpest RCAS gives; each stop halves it.
     const float stops = 2.0f * (1.0f - (sharpness < 0 ? 0 : sharpness > 1 ? 1 : sharpness));
     FsrRcasCon(out, AF1(stops));

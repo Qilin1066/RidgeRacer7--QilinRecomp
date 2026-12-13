@@ -70,6 +70,8 @@ void test_lift_dataflow() {
     // A field read after a call (which may change it) is read from the field, and the compare keeps no operands.
     const std::string after = lifted({0x2f830000, bl(0x10004), 0x419e0008, 0x38800001, 0x4e800020});
     CHECK(has(after, "(cr7 & 2u)") && !has(after, "k7a"));
+    const std::string pc_link = lifted({0x7c0802a6, 0x48000005, 0x42000005, 0x7c6802a6, 0x7c0803a6, 0x4e800020});
+    CHECK(has(pc_link, "lr = 0x000000000001000Cull") && has(pc_link, "ctr -= 1ull"));
     // Fields set by different kinds of compare on two paths (signed, unsigned) can't be read either way.
     const std::string mixed = lifted({0x2f830000, 0x419e000c, 0x2b830005, 0x60000000, 0x419d0008, 0x38c00003, 0x4e800020});
     CHECK(has(mixed, "(cr7 & 4u)"));
@@ -341,6 +343,15 @@ void test_elf() {
     CHECK(has(with(55, 32), "program header size"));
     CHECK(has(with(59, 40), "section header size"));
     CHECK(has(with(63, 9), "name table"));
+    {
+        Bytes b = file;
+        put_be16(b, 62, 0);
+        for (unsigned i = 0; i < 4; ++i) put_be32(b, kSectionsAt + i * 64, 0);
+        const auto unnamed = Elf::parse(b);
+        CHECK(unnamed && unnamed->sections().size() == 4 && unnamed->entry_code() == kText);
+        put_be64(b, kSectionsAt + 64 + 24, b.size());
+        CHECK(has(elf_error(b), "section 1 runs past the end"));
+    }
     const auto text = [](uint32_t address) { return kTextAt + (address - kText); };
     CHECK(has(with(text(kProcParam) + 4, 0), "process parameters' magic"));
     CHECK(has(with(text(kPrxParam) + 4, 0), "PRX parameters' magic"));
@@ -368,6 +379,34 @@ void test_elf() {
         b = file;
         put_be64(b, kSegmentsAt + 56 + 40, 4);
         CHECK(has(elf_error(b), "more bytes in the file"));
+    }
+    {
+        Bytes b = file;
+        put_be32(b, kDataAt, kText + 2);
+        CHECK(has(elf_error(b), "not code"));
+        put_be32(b, kDataAt, kText + kTextSize);
+        put_be64(b, kSegmentsAt + 40, kTextSize + 4);
+        CHECK(has(elf_error(b), "not code"));  // executable permissions on zero-filled memory are insufficient
+    }
+    {
+        Bytes b = file;
+        put_segment(b, 2, 7, 4, kDataAt + 0x10, kTlsData, 4, 0x40, 7);
+        CHECK(has(elf_error(b), "thread-local storage segment is malformed"));
+        put_segment(b, 2, 7, 4, kDataAt + 0x10, kData + 0x30, 4, 0x40, 8);
+        CHECK(has(elf_error(b), "initial image is not mapped"));
+        put_segment(b, 2, 7, 4, kDataAt + 0x10, 0, 0, uint64_t{1} << 32, 8);
+        CHECK(has(elf_error(b), "thread-local storage segment is malformed"));
+    }
+    {
+        Bytes b = file;
+        b.resize(0x914);
+        put_be16(b, 56, 7);
+        put_segment(b, 5, 1, 4, 0x900, 0xfffffffcu, 4, 4, 4);
+        put_segment(b, 6, 1, 4, 0x910, 0, 4, 4, 4);
+        put_text(b, 0x900, "cell");
+        put_text(b, 0x910, "Bad");
+        put_be32(b, text(kImport) + 16, 0xfffffffcu);
+        CHECK(has(elf_error(b), "library name"));  // cannot wrap a name into a different load segment
     }
     // Any truncation is an error or a smaller valid file, never a crash.
     for (size_t n = 0; n < file.size(); ++n) (void)Elf::parse(Bytes(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(n)));
@@ -531,6 +570,37 @@ void test_cfg() {
     bad = eh;
     put_be32(bad, 0x38, 0x100);  // a record longer than the section
     CHECK(!parse_eh_frame(bad, 0x20000).has_value());
+    bad = eh;
+    bad[15] = 0;  // pointer encoding lies outside the CIE augmentation
+    CHECK(!parse_eh_frame(bad, 0x20000).has_value());
+    bad = eh;
+    bad[0x18 + 24] = 0x20;  // FDE augmentation lies outside the record
+    CHECK(!parse_eh_frame(bad, 0x20000).has_value());
+    bad = eh;
+    put_be64(bad, 0x18 + 16, UINT64_MAX);  // adding the span to the start would wrap
+    CHECK(!parse_eh_frame(bad, 0x20000).has_value());
+    bad = eh;
+    put_be32(bad, 0, 8);  // version one CIE ends before the register byte
+    bad[9] = 0;
+    bad[10] = 4;
+    bad[11] = 0x78;
+    bad.resize(12);
+    CHECK(!parse_eh_frame(bad, 0x20000).has_value());
+    const Bytes overflowing_length{0xff, 0xff, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2};
+    CHECK(!parse_exception_table(overflowing_length, 0x20000, 0x10000).has_value());
+    const Bytes wrapped_table{0xff, 0xff, 1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1};
+    CHECK(!parse_exception_table(wrapped_table, 0x20000, 0x10000).has_value());
+    bad = eh;
+    put_be64(bad, 0x18 + 8, (uint64_t{1} << 32) + 0x10400 - (0x20000 + 0x18 + 8));
+    const auto modular = parse_eh_frame(bad, 0x20000);
+    CHECK(modular && modular->front().begin == 0x10400);
+    bad[16] = 0x04;
+    put_be64(bad, 0x18 + 8, (uint64_t{1} << 32) + 0x10400);
+    CHECK(!parse_eh_frame(bad, 0x20000).has_value());  // an absolute high address must not alias a real function
+    const Bytes wrapped_pad{4, 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff, 0xff, 1, 4, 0,1,1,0};
+    CHECK(!parse_exception_table(wrapped_pad, 0x20000, 0x10000).has_value());
+    const Bytes indirect_sites{0xff,0xff,0x81,0};
+    CHECK(!parse_exception_table(indirect_sites, 0x20000, 0x10000).has_value());
 
     // The test program: its one function and its two import stubs.
     const auto elf = Elf::parse(make_elf());
@@ -547,6 +617,54 @@ void test_cfg() {
     CHECK(functions.contains(kStub0) && functions.at(kStub0).stub && functions.at(kStub0).stub->id == kId0);
     CHECK(functions.contains(kStub1) && functions.at(kStub1).indirect_tails.size() == 1);
     for (const auto& [start, f] : functions) CHECK(f.bad.empty());
+    {
+        // An overlapping section can end before the section containing it.
+        Bytes nested = make_elf();
+        nested.resize(kSectionsAt + 5 * 64);
+        put_be16(nested, 60, 5);
+        put_section(nested, 4, 0, 1, 6, kText + 4, kTextAt + 4, 4);
+        const auto input = Elf::parse(nested);
+        CHECK(input.has_value());
+        if (input) {
+            const auto found = Cfg::build(*input);
+            CHECK(found && found->insn(kStub1).valid() && found->coverage().words == cfg->coverage().words);
+        }
+        put_section(nested, 4, 0, 1, 6, (uint64_t{1} << 32) + kText, kTextAt, 4);
+        const auto alias = Elf::parse(std::move(nested));
+        CHECK(alias && !Cfg::build(*alias));
+    }
+    {
+        Bytes sparse = make_elf();
+        sparse.resize(0x904);
+        constexpr uint32_t far = 0x90000000;
+        put_be16(sparse, 56, 6);
+        put_be16(sparse, 60, 5);
+        put_segment(sparse, 5, 1, 5, 0x900, far, 4, 4, 4);
+        put_section(sparse, 4, 0, 1, 6, far, 0x900, 4);
+        put_be32(sparse, 0x900, 0x4e800020);
+        const auto input = Elf::parse(std::move(sparse));
+        CHECK(input.has_value());
+        if (input) {
+            const auto found = Cfg::build(*input);
+            CHECK(found && found->insn(far).valid() && !found->insn(far - 4).valid() &&
+                  found->coverage().words == cfg->coverage().words + 1);
+        }
+    }
+    {
+        Bytes inline_link = make_elf();
+        const uint32_t words[] = {0x7c0802a6, 0x39600321, 0x48000005, 0x7c6802a6, 0x44000002, 0x7c0803a6, 0x4e800020};
+        for (size_t i = 0; i < std::size(words); ++i) put_be32(inline_link, kTextAt + 4 * i, words[i]);
+        const auto input = Elf::parse(std::move(inline_link));
+        CHECK(input.has_value());
+        if (input) {
+            const auto found = Cfg::build(*input);
+            CHECK(found && !found->functions().contains(kText + 12));
+            if (found) {
+                const auto& entry = found->functions().at(kText);
+                CHECK(entry.calls.empty() && entry.system_calls.size() == 1 && entry.system_calls[0].number == 801u);
+            }
+        }
+    }
 
     // A function with a switch, reached by a tail call from the entry point:
     // the table's address comes from the TOC, its size from the bound check,
@@ -785,6 +903,14 @@ void test_archive() {
     bad = ArchiveData();
     bad.pack(1, 5, 1, 2, 3, false, 0, 0, 0x28);  // the packs don't follow one another: no table
     CHECK(has(bad.error(), "wasn't found"));
+    bad = ArchiveData();
+    bad.pack(0, 0, 2, 0, 2, true, 0xc00, 0xffffffff, 0x20);
+    bad.file(0, 0, 0xffffff00u, 0x10);
+    bad.file(1, 0xffffff00u, 0x40, 0x18);
+    CHECK(has(bad.error(), "spans"));
+    const ArchiveMemory outside[] = {{0xfffffff0, data.bytes}};
+    const auto rejected = find_archive(outside, [](uint32_t) { return std::string("name"); });
+    CHECK(!rejected && has(rejected.error(), "32-bit address space"));
 }
 
 // ---------------------------------------------------------------- compiled shaders
@@ -1165,6 +1291,16 @@ void test_sfo() {
         put_le32(b, 20 + 16 + 12, 0x10000);
         bad = Sfo::parse(b);
         CHECK(!bad && has(bad.error(), "outside the file"));
+        b = file;
+        put_le32(b, 8, 20);
+        CHECK(!Sfo::parse(b));
+        b = make_sfo({{"KEY", "text"}});
+        put_le16(b, 20, 4);  // The data table, not another key.
+        CHECK(!Sfo::parse(b));
+        b = make_sfo({{"KEY", "text"}});
+        put_le32(b, 20 + 8, 1);
+        CHECK(!Sfo::parse(b));
+        CHECK(!Sfo::parse(make_sfo({{"TITLE", "first"}, {"TITLE", "second"}})));
     }
     for (size_t n = 0; n < file.size(); ++n) (void)Sfo::parse(std::span(file).first(n));
     for (size_t n = 0; n < 20; ++n) CHECK(!Sfo::parse(std::span(file).first(n)));
@@ -1472,7 +1608,7 @@ void test_lift_exceptions() {
     CHECK(!missing.ok && has(missing.why, "landing pad") && missing.why_at == 0x10008);
 }
 
-int main() {
+int main(int argc, char** argv) {
     test_lift_effects();
     test_lift_exceptions();
     test_lift_dataflow();
@@ -1494,6 +1630,18 @@ int main() {
     test_spu_image();
     test_title();
     test_content();
+    for (int i = 1; i < argc; ++i) {
+        const auto elf = Elf::load(argv[i]);
+        CHECK(elf.has_value());
+        if (!elf) {
+            std::println(stderr, "{}", elf.error());
+            continue;
+        }
+        const auto cfg = Cfg::build(*elf);
+        CHECK(cfg.has_value());
+        if (cfg) std::println("{} functions identified from the installed ELF", cfg->functions().size());
+        else std::println(stderr, "{}", cfg.error());
+    }
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;

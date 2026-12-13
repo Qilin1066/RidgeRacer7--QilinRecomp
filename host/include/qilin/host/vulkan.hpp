@@ -38,8 +38,7 @@ struct Gpu {
     // widths and its point sizes.
     bool logic_op = false, wide_lines = false, large_points = false;
     float max_line_width = 1.0f, max_point_size = 1.0f;
-    // The depth bounds test (a game that uses it stops without it: it can't be
-    // approximated, since it reads the depth already stored).
+    // The optional depth bounds test compares the depth already stored.
     bool depth_bounds = false;
     // Polygons drawn as lines or points (fillModeNonSolid): a game that draws them stops without it.
     bool fill_non_solid = false;

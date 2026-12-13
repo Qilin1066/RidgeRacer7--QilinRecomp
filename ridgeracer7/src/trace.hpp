@@ -6,7 +6,7 @@
 // current folder when the run ends (RR7_SECONDS) or the last flip is reached; `tools/frame_trace.py` reads it and says
 // per flip where each thread's time went.
 //
-// An event costs a clock read, an atomic add and a 24-byte store; with RR7_TRACE unset, one relaxed load. The events go
+// Recording adds a clock read and a 24-byte store. With RR7_TRACE unset it costs one relaxed load. The events go
 // into one buffer made at the start (RR7_TRACE_EVENTS, 8 million if not given: 192 MB); once it is full the rest are
 // counted, not kept.
 //
@@ -66,8 +66,11 @@ struct Event {
 };
 static_assert(sizeof(Event) == 24);
 
+enum class State { waiting, recording, stopped };
+
 struct Buffer {
-    std::atomic<bool> on{false};
+    std::atomic<State> state{State::waiting};
+    std::atomic<uint64_t> writers{0};
     Event* events = nullptr;
     uint64_t capacity = 0;
     std::atomic<uint64_t> next{0};
@@ -76,7 +79,16 @@ struct Buffer {
 inline Buffer g_buffer;
 inline thread_local uint32_t t_thread = 0;  // the calling thread's id in the trace (set_current_thread's, or kRsxThread)
 
-inline bool on() { return g_buffer.on.load(std::memory_order_relaxed); }
+inline bool on() { return g_buffer.state.load(std::memory_order_relaxed) == State::recording; }
+
+inline void stop_recording() {
+    g_buffer.state.store(State::stopped);
+    uint64_t active = g_buffer.writers.load();
+    while (active) {
+        g_buffer.writers.wait(active);
+        active = g_buffer.writers.load();
+    }
+}
 
 inline uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_buffer.start).count());
@@ -84,17 +96,25 @@ inline uint64_t now_ns() {
 
 // An event of the calling thread's, at `t` (now_ns()).
 inline void note_at(uint64_t t, Kind kind, uint32_t key = 0, uint32_t arg = 0, uint16_t flags = 0) {
-    const uint64_t i = g_buffer.next.fetch_add(1, std::memory_order_relaxed);
-    if (i < g_buffer.capacity) g_buffer.events[i] = {t, t_thread, key, arg, kind, flags};
+    if (!on()) return;
+    ++g_buffer.writers;
+    // Admission is ordered with stop_recording even when the initial fast check was stale.
+    if (g_buffer.state.load() == State::recording) {
+        const uint64_t i = g_buffer.next.fetch_add(1, std::memory_order_relaxed);
+        if (i < g_buffer.capacity) g_buffer.events[i] = {t, t_thread, key, arg, kind, flags};
+    }
+    if (g_buffer.writers.fetch_sub(1) == 1 && g_buffer.state.load() == State::stopped)
+        g_buffer.writers.notify_all();
 }
 inline void note(Kind kind, uint32_t key = 0, uint32_t arg = 0, uint16_t flags = 0) {
     if (on()) note_at(now_ns(), kind, key, arg, flags);
 }
 
 // The machine's (trace.cpp). start: reads RR7_TRACE (at the program's start). at_flip: the RSX's thread at each flip it
-// hands on (turns the record on and off). write: writes trace.bin, if a trace was asked for (once).
+// hands on. finish_flip: stops at the last requested flip after its frame details have been recorded.
 void start();
 void at_flip(uint64_t flip);
+void finish_flip(uint64_t flip);
 void write();
 // A name for the trace's table (a SPURS task's program), by its number: the same text, the same number.
 uint32_t name(const char* text);

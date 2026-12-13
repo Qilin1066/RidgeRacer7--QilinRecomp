@@ -139,6 +139,9 @@ private:
     Function explore(uint32_t start, Origin origin, std::vector<uint32_t>& found);
     bool read_table(uint32_t at, uint32_t start, uint32_t bound, JumpTable& out) const;
     bool in_code(uint32_t a) const;
+    struct CodeSpan { uint32_t lo, hi; size_t index; };
+    const CodeSpan* span_at(uint32_t a) const;
+    size_t word_index(uint32_t a) const;
     uint32_t bound_of(uint32_t start) const;
     void number_system_calls(Function& f) const;
     bool may_return(const Function& f, const std::set<uint32_t>& returning) const;
@@ -147,9 +150,9 @@ private:
     void account();
 
     const Elf* elf_;
-    uint32_t lo_ = 0, hi_ = 0;        // the span of the executable sections
-    std::vector<ppu::Insn> decoded_;  // one per word of [lo_, hi_)
-    std::vector<uint8_t> kind_;       // per word: kNone, kCode, kTable, or kGap (between sections)
+    std::vector<CodeSpan> code_;
+    std::vector<ppu::Insn> decoded_;  // one per word inside the merged executable spans
+    std::vector<uint8_t> kind_;       // per word: kNone, kCode or kTable
     uint32_t toc_ = 0;
     size_t descriptors_ = 0;
     std::map<uint32_t, uint32_t> unwind_;  // begin -> end

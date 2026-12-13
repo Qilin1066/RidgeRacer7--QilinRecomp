@@ -33,7 +33,10 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
     };
     std::error_code ec;
     const fs::file_status status = fs::status(input, ec);
-    if (ec || !fs::exists(status)) return fail("Can't find " + show(input) + ". Choose your " + kit.input_noun + " again.");
+    // Missing, or there but out of reach (no permission, a drive gone): each said as it is.
+    if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory)
+        return fail("Can't open " + show(input) + " (" + ec.message() + "). Choose your " + kit.input_noun + " again.");
+    if (!fs::exists(status)) return fail("Can't find " + show(input) + ". Choose your " + kit.input_noun + " again.");
     if (fs::is_directory(status)) {
         if (kit.input == InputKind::File) return fail("That's a folder, not your " + kit.input_noun + ". " + kit.input_hint);
     } else {
@@ -54,25 +57,27 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
     const auto code = run(c);
     const std::string checking = "Checking " + kit.the_input() + " failed";
     if (!code) return fail(checking + ": the recompiler didn't start (" + code.error() + ").");
-    const std::string text = read_file(c.out).value_or("");
-    const std::size_t open = text.find('{'), close = text.rfind('}');
-    auto doc = open != std::string::npos && close != std::string::npos && close > open
-                   ? json::parse(std::string_view(text).substr(open, close - open + 1))
-                   : std::expected<json::Value, std::string>(std::unexpected(std::string("no JSON")));
+    const auto text = read_file(c.out, 1 << 20);
+    if (!text) return fail(checking + ": " + text.error() + ".");
+    const auto doc = json::parse(*text);
     const auto first_error = [&] {
         const std::string errors = tail(c.err, 3);
         return errors.empty() ? std::string() : ": " + std::string(trim(errors.substr(0, errors.find('\n'))));
     };
     if (!doc || !doc->is_object() || !doc->find("ok") || !doc->find("ok")->is_bool())
         return fail(checking + " (the recompiler gave no answer, " + describe_exit(*code) + ")" + first_error() + ".");
-    out.title = std::string(doc->string_or("title", ""));
-    out.id = std::string(doc->string_or("id", ""));
-    out.version = std::string(doc->string_or("version", ""));
-    out.message = std::string(doc->string_or("message", ""));
+    for (const char* field : {"title", "id", "version", "message"}) {
+        const auto* value = doc->find(field);
+        if (value && !value->is_string()) return fail(checking + " (the recompiler returned an invalid " + field + ").");
+    }
     const bool ok = doc->bool_or("ok", false);
     // Both must agree: a tool that says ok but fails (or the reverse) is broken.
     if (ok != (*code == 0) || (*code != 0 && *code != 2 && *code != 3))
         return fail(checking + " (the recompiler's answer and its " + describe_exit(*code) + " disagree)" + first_error() + ".");
+    out.title = std::string(doc->string_or("title", ""));
+    out.id = std::string(doc->string_or("id", ""));
+    out.version = std::string(doc->string_or("version", ""));
+    out.message = std::string(doc->string_or("message", ""));
     out.ok = ok;
     if (out.message.empty()) {
         if (ok) out.message = "This is " + (out.title.empty() ? kit.build : out.title) + ": the right " + kit.input_noun + ".";

@@ -1,5 +1,7 @@
 #include "sfo.hpp"
 
+#include <unordered_set>
+
 #include "bytes.hpp"
 #include "qilin/path.hpp"
 #include "elf.hpp"
@@ -19,20 +21,25 @@ std::expected<Sfo, std::string> Sfo::parse(std::span<const uint8_t> file) {
         return std::unexpected(std::string("not a PARAM.SFO"));
     const uint8_t* d = file.data();
     const uint32_t keys = read_le32(d + 8), data = read_le32(d + 12), count = read_le32(d + 16);
-    if (keys > file.size() || data > file.size() || count > (file.size() - 20) / 16)
-        return std::unexpected(std::string("the PARAM.SFO's tables are outside the file"));
+    if (data > file.size() || keys > data || keys < 20 || count > (keys - 20) / 16)
+        return std::unexpected(std::string("the PARAM.SFO's tables overlap or extend outside the file"));
+    const std::string_view key_table(reinterpret_cast<const char*>(d + keys), data - keys);
+    std::unordered_set<std::string_view> seen;
     Sfo sfo;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t* e = d + 20 + i * 16;
-        const uint32_t key = read_le16(e), format = read_le16(e + 2), length = read_le32(e + 4), at = read_le32(e + 12);
+        const uint8_t* e = d + 20 + size_t(i) * 16;
+        const uint32_t key = read_le16(e), format = read_le16(e + 2), length = read_le32(e + 4), capacity = read_le32(e + 8),
+                       at = read_le32(e + 12);
         SfoEntry entry;
-        for (size_t k = size_t(keys) + key;; ++k) {
-            if (k >= file.size()) return std::unexpected("PARAM.SFO entry " + std::to_string(i) + "'s key has no end");
-            if (d[k] == 0) break;
-            entry.key.push_back(static_cast<char>(d[k]));
-        }
+        const size_t key_end = key_table.find('\0', key);
+        if (key_end == key_table.npos || key_end == key)
+            return std::unexpected("PARAM.SFO entry " + std::to_string(i) + " has no complete key in the key table");
+        const auto name = key_table.substr(key, key_end - key);
+        if (!seen.insert(name).second) return std::unexpected("duplicate PARAM.SFO key " + std::string(name));
+        entry.key = name;
         if (at > file.size() - data || length > file.size() - data - at)
             return std::unexpected("PARAM.SFO's " + entry.key + " is outside the file");
+        if (length > capacity) return std::unexpected("PARAM.SFO's " + entry.key + " exceeds its declared capacity");
         const uint8_t* value = d + data + at;
         if (format == 0x0404) {
             if (length != 4) return std::unexpected("PARAM.SFO's " + entry.key + " is a number of " + std::to_string(length) + " bytes");

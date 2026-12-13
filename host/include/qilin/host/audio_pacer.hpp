@@ -75,12 +75,16 @@ public:
     // Start, or start again (after a pause): the next block is due now.
     void reset(int64_t now) {
         due_ = now;
-        first_look_ = -1;
+        first_look_.reset();
+        waiting_ = false;
         smoothed_ = c_.target_frames;
+        ratio_ = 1.0;
     }
 
     // A new target (the card's request has become known).
-    void set_target_frames(double frames) { c_.target_frames = frames; }
+    void set_target_frames(double frames) {
+        if (std::isfinite(frames) && frames >= 0) c_.target_frames = frames;
+    }
 
     int64_t due() const { return due_; }
     double smoothed_queue() const { return smoothed_; }
@@ -88,15 +92,16 @@ public:
 
     Step step(int64_t now, bool ready) {
         if (now < due_) return {Step::Kind::wait, due_, false};
-        if (first_look_ < 0) {
+        if (!first_look_) {
             first_look_ = now;
             const int64_t late = now - due_;
             if (late > c_.late_ns) ++s_.late_wakes;
             s_.max_late_ns = std::max(s_.max_late_ns, late);
         }
         if (ready) return {Step::Kind::take, now, false};
-        const int64_t give_up = first_look_ + c_.answer_wait_ns;
+        const int64_t give_up = *first_look_ + c_.answer_wait_ns;
         if (now >= give_up) return {Step::Kind::take, now, true};
+        waiting_ = true;
         return {Step::Kind::wait, std::min(now + c_.poll_ns, give_up), false};
     }
 
@@ -106,26 +111,30 @@ public:
     // is best primed with silence.
     bool taken(int64_t now, bool forced, std::optional<double> queued) {
         ++s_.blocks;
-        if (first_look_ >= 0 && now > first_look_) {
+        if (waiting_ && first_look_ && now > *first_look_) {
             ++s_.waits;
-            s_.max_wait_ns = std::max(s_.max_wait_ns, now - first_look_);
+            s_.max_wait_ns = std::max(s_.max_wait_ns, now - *first_look_);
         }
         if (forced) ++s_.forced;
-        first_look_ = -1;
+        first_look_.reset();
+        waiting_ = false;
         ratio_ = 1.0;
-        if (queued) {
+        if (!queued) smoothed_ = c_.target_frames;
+        if (queued && std::isfinite(*queued) && *queued >= 0) {
             smoothed_ += (*queued - smoothed_) * c_.smoothing;
-            ratio_ = 1.0 + std::clamp(c_.gain * (smoothed_ - c_.target_frames) / c_.block_frames, -c_.max_change, c_.max_change);
+            if (c_.block_frames > 0)
+                ratio_ = 1.0 + std::clamp(c_.gain * (smoothed_ - c_.target_frames) / c_.block_frames, -c_.max_change, c_.max_change);
             s_.min_queued = s_.queue_readings ? std::min(s_.min_queued, *queued) : *queued;
             s_.max_queued = s_.queue_readings ? std::max(s_.max_queued, *queued) : *queued;
             s_.sum_queued += *queued;
             ++s_.queue_readings;
         }
-        due_ += std::llround(static_cast<double>(c_.period_ns) * ratio_);
+        const auto period = std::llround(static_cast<double>(c_.period_ns) * ratio_);
+        due_ += period;
         // After giving up on the guest, on from now: catching up the wait would hand it a burst of blocks.
         if (forced) due_ = std::max(due_, now + c_.period_ns);
         if (now - due_ > c_.resync_ns) {
-            due_ = now;
+            due_ = now + period;
             ++s_.resyncs;
             return true;
         }
@@ -141,7 +150,8 @@ public:
 private:
     Config c_;
     int64_t due_ = 0;
-    int64_t first_look_ = -1;  // when the block due was first looked at (its wake-up), or -1
+    std::optional<int64_t> first_look_;
+    bool waiting_ = false;  // when the current block first became eligible
     double smoothed_ = 0, ratio_ = 1.0;
     Stats s_;
 };

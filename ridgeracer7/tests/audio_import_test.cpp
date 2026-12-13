@@ -1,0 +1,174 @@
+// Exercise the imported guest ABI with the mixer and synthetic memory/event queues.
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "audio_blocks.hpp"
+#include "events.hpp"
+#include "kernel.hpp"
+#include "pause.hpp"
+#include "qilin/host/audio.hpp"
+
+namespace {
+using namespace std::chrono_literals;
+std::vector<uint8_t> memory(2u << 20);
+uint32_t next_address = 0x10000;
+bool refuse_allocation = false;
+std::atomic<bool> paused{true}, parked{false};
+std::atomic<uint32_t> live_queue{0}, deliveries{0};
+constexpr uint64_t key = 0x123456789abcdef0;
+
+void check(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "audio import: %s\n", message);
+    std::_Exit(1);
+}
+
+template <typename Predicate>
+bool wait_for(Predicate predicate) {
+    for (int tries = 0; tries < 200 && !predicate(); ++tries) std::this_thread::sleep_for(1ms);
+    return predicate();
+}
+
+uint64_t call(std::string_view name, uint64_t a = 0, uint64_t b = 0, double level = 0.0) {
+    for (const rr7::NativeImport& entry : rr7::audio_imports()) {
+        if (name != entry.name) continue;
+        rr7::Cpu cpu;
+        cpu.r[3] = a;
+        cpu.r[4] = b;
+        cpu.f[1] = level;
+        entry.handler(cpu);
+        return cpu.r[3];
+    }
+    check(false, "missing cellAudio import");
+    return 0;
+}
+
+uint64_t open(uint64_t channels, uint64_t blocks, uint64_t flags = 0) {
+    rr7::store64(0x1000, channels);
+    rr7::store64(0x1008, blocks);
+    rr7::store64(0x1010, flags);
+    rr7::store32(0x1018, std::bit_cast<uint32_t>(std::numeric_limits<float>::infinity()));
+    return call("cellAudioPortOpen", 0x1000, 0x1100);
+}
+}  // namespace
+
+namespace rr7 {
+uint8_t* guest_memory() { return memory.data(); }
+uint32_t allocate(uint32_t size, uint32_t alignment) {
+    const uint32_t at = (next_address + alignment - 1) & ~(alignment - 1);
+    next_address = at + size;
+    check(next_address <= memory.size(), "guest allocation exceeded fixture");
+    return at;
+}
+uint32_t try_allocate(uint32_t size, uint32_t alignment) {
+    return refuse_allocation ? 0 : allocate(size, alignment);
+}
+uint32_t load32(uint32_t at) {
+    check(at <= memory.size() - 4, "guest read exceeded fixture");
+    uint32_t value = 0;
+    for (unsigned i = 0; i < 4; ++i) value = (value << 8) | memory[at + i];
+    return value;
+}
+void store32(uint32_t at, uint32_t value) {
+    check(at <= memory.size() - 4, "guest write exceeded fixture");
+    for (unsigned i = 0; i < 4; ++i) memory[at + i] = static_cast<uint8_t>(value >> (8 * (3 - i)));
+}
+uint64_t load64(uint32_t at) { return (uint64_t{load32(at)} << 32) | load32(at + 4); }
+void store64(uint32_t at, uint64_t value) {
+    store32(at, static_cast<uint32_t>(value >> 32));
+    store32(at + 4, static_cast<uint32_t>(value));
+}
+bool pause_requested() { return paused.load(); }
+bool hold_while_paused(HoldPoint) {
+    parked = true;
+    while (paused) paused.wait(true);
+    parked = false;
+    return true;
+}
+uint32_t event_queue_by_key(uint64_t number) { return number == key ? live_queue.load() : 0; }
+uint64_t send_event(uint32_t queue, const Event&) {
+    if (queue == live_queue && queue != 0) { ++deliveries; return 0; }
+    return 0x80010005;
+}
+}  // namespace rr7
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "failed-output") {
+        rr7::set_audio_output([]() -> std::unique_ptr<qilin::host::AudioOut> {
+            throw std::runtime_error("test audio device refused to open");
+        });
+        check(call("cellAudioInit") == 0 && wait_for([] { return parked.load(); }), "the mixer runs after host open throws");
+        check(open(0, 2) == 0 && call("cellAudioPortStart", 0) == 0, "the guest can still start a clock-only port");
+        live_queue = 5;
+        check(call("cellAudioSetNotifyEventQueue", key) == 0, "register clock notifications after host failure");
+        paused = false;
+        paused.notify_all();
+        check(wait_for([] { return deliveries.load() > 0; }), "a failed output still delivers the guest clock");
+        std::_Exit(0);
+    }
+    check(call("cellAudioPortStart", 0) == 0x80310703, "uninitialised calls return NOT_INIT");
+    check(call("cellAudioInit") == 0x80310702, "audio system setup failure has an error result");
+    rr7::set_audio_output([] { return std::unique_ptr<qilin::host::AudioOut>{}; });
+    check(call("cellAudioInit") == 0 && wait_for([] { return parked.load(); }), "initialise with a quiet mixer");
+    check(call("cellAudioInit") == 0x80310701, "initialize twice");
+    check(call("cellAudioGetPortConfig", 0, 0) == 0x80310704, "config validates its destination");
+    check(call("cellAudioPortOpen", 0xfffffff0, 0x1100) == 0x80310704, "port parameters must fit in guest memory");
+    check(call("cellAudioPortOpen", 0x1000, 0xffffffff) == 0x80310704, "the port number must fit in guest memory");
+    check(call("cellAudioGetPortConfig", 0, 0xfffffff0) == 0x80310704, "the complete port configuration must fit in guest memory");
+    check(call("cellAudioGetPortConfig", 0, 0x1200) == 0 && rr7::load32(0x1204) == 0x1010, "closed config returns a status");
+    check(call("cellAudioPortStart", 0) == 0x80310707, "start checks the port is open");
+    check(call("cellAudioPortStop", 0) == 0x80310708, "stop checks the port is running");
+    check(open(6, 2) == 0x80310704 && open(2, 3) == 0x80310704, "invalid dimensions are rejected");
+    rr7::store32(0x1100, 0xFEED);
+    refuse_allocation = true;
+    check(open(2, 2) == 0x8031070b && rr7::load32(0x1100) == 0xFEED, "allocation failure leaves the output untouched");
+    check(call("cellAudioGetPortConfig", 0, 0x1200) == 0 && rr7::load32(0x1204) == 0x1010,
+          "allocation failure leaves the port closed");
+    refuse_allocation = false;
+    check(open(0, 2) == 0, "clock-only port with two blocks opens");
+    const uint32_t clock_port = rr7::load32(0x1100);
+    check(call("cellAudioGetPortConfig", clock_port, 0x1200) == 0 &&
+          rr7::load64(0x1208) == 0 && rr7::load32(0x1218) == 2048, "clock-only port exposes storage and zero channels");
+    check(call("cellAudioPortStart", clock_port) == 0, "start clock-only port");
+    check(open(2, 4, 0x101010) == 0, "open a small stereo port with routing and level flags");
+    const uint32_t stereo_port = rr7::load32(0x1100);
+    check(call("cellAudioGetPortConfig", stereo_port, 0x1200) == 0 && rr7::load64(0x1210) == 4, "four output blocks");
+    const uint32_t buffer = rr7::load32(0x121c);
+    std::fill_n(memory.data() + buffer, rr7::audio::block_bytes(2), uint8_t{0});
+    check(rr7::audio::written(memory.data() + buffer, rr7::audio::block_bytes(2)), "prefill an old block");
+    check(call("cellAudioPortStart", stereo_port) == 0 &&
+          !rr7::audio::written(memory.data() + buffer, rr7::audio::block_bytes(2)), "restart marks prior samples unwritten");
+    check(call("cellAudioSetPortLevel", stereo_port, 0, 0.25) == 0, "live port level is accepted");
+
+    check(call("cellAudioSetNotifyEventQueue", key) == 0x80310709, "a missing queue is rejected");
+    live_queue = 5;
+    check(call("cellAudioSetNotifyEventQueue", key) == 0, "subscribe to the live queue");
+    check(call("cellAudioSetNotifyEventQueue", key) == 0x80310709, "duplicate subscription is rejected");
+    live_queue = 6;
+    paused = false;
+    paused.notify_all();
+    check(wait_for([] { return !parked.load(); }), "run the mixer");
+    std::this_thread::sleep_for(30ms);
+    check(deliveries == 0, "reusing a key does not redirect a subscription");
+    check(call("cellAudioSetNotifyEventQueue", key) == 0 && wait_for([] { return deliveries.load() > 0; }), "replacement subscribes independently");
+    check(call("cellAudioRemoveNotifyEventQueue", key) == 0, "remove registration");
+    check(call("cellAudioRemoveNotifyEventQueue", key) == 0x80310709, "removing absent registration reports transfer error");
+    check(call("cellAudioSetNotifyEventQueue", key) == 0, "register again before quit");
+    check(call("cellAudioQuit") == 0 && call("cellAudioQuit") == 0x80310703, "quit resets initialisation state");
+    const uint32_t count_at_quit = deliveries.load();
+    std::this_thread::sleep_for(30ms);
+    check(deliveries == count_at_quit, "audio quit stops notifications before returning");
+    check(call("cellAudioInit") == 0 && call("cellAudioRemoveNotifyEventQueue", key) == 0,
+          "guest-owned queue registration survives audio reinitialisation");
+    std::_Exit(0);  // The runtime's mixer is process-lived, as it is in the player.
+}

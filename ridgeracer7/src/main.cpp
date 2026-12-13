@@ -512,9 +512,10 @@ int main(int argc, char** argv) {
             uint32_t buttons = 0;
             // A development aid: RR7_ANSWER=<1 yes or OK, 2 no, 3 back> answers the system's dialogs without showing them.
             static const char* const answer = std::getenv("RR7_ANSWER");
-            if (answer && rr7::take_dialog(text, buttons)) {
-                rr7::answer_dialog(std::atoi(answer));
-            } else if (!answer && rr7::take_dialog(text, buttons)) {
+            const uint64_t dialog = rr7::take_dialog(text, buttons);
+            if (dialog && answer) {
+                rr7::answer_dialog(dialog, std::atoi(answer));
+            } else if (dialog) {
                 const SDL_MessageBoxButtonData yes_no[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes"}, {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 2, "No"}};
                 const SDL_MessageBoxButtonData ok[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 1, "OK"}};
                 SDL_MessageBoxData box{};
@@ -529,7 +530,7 @@ int main(int argc, char** argv) {
                 const bool shown_box = SDL_ShowMessageBox(&box, &chosen);
                 in_dialog = false;
                 if (!shown_box) qilin::rt::fatal("the host can't show the system's dialog: %s", SDL_GetError());
-                rr7::answer_dialog(chosen < 0 ? 3 : chosen);
+                rr7::answer_dialog(dialog, chosen < 0 ? 3 : chosen);
             }
         }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).

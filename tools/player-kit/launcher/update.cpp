@@ -36,23 +36,31 @@ std::expected<void, std::string> move(const fs::path& from, const fs::path& to) 
 
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     if (kit.repo.empty()) return std::unexpected(std::string("This download doesn't say where its updates are published (game.txt has no repo)."));
-    const auto body = fetch_text("https://api.github.com/repos/" + kit.repo + "/releases?per_page=100",
-                                 {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
-    if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
-    const auto newest = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix());
-    if (!newest) return std::unexpected("GitHub's list of releases can't be read (" + newest.error() + ").");
+    constexpr size_t page_size = 100;
+    const std::string url = "https://api.github.com/repos/" + kit.repo + "/releases?per_page=" + std::to_string(page_size);
+    std::optional<Release> newest;
+    for (size_t page = 1;; ++page) {
+        const auto body = fetch_text(url + "&page=" + std::to_string(page),
+                                     {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
+        if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
+        size_t release_count = 0;
+        auto candidate = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix(), &release_count);
+        if (!candidate) return std::unexpected("GitHub's list of releases can't be read (" + candidate.error() + ").");
+        if (*candidate && (!newest || (*candidate)->version > newest->version)) newest = std::move(**candidate);
+        if (release_count < page_size) break;
+    }
     UpdateCheck out;
-    if (!*newest) {
+    if (!newest) {
         out.message = "There's no " + kit.download_title + " release for this system on GitHub yet.";
         return out;
     }
     const auto here = parse_version(kit.version);
-    if (here && (*newest)->version <= *here) {
+    if (here && newest->version <= *here) {
         out.message = "This is the newest version (" + to_string(*here) + ").";
         return out;
     }
-    out.newer = **newest;
-    out.message = "Version " + to_string((*newest)->version) + " is out" + (here ? " (this is " + to_string(*here) + ")" : "") + ".";
+    out.newer = *newest;
+    out.message = "Version " + to_string(newest->version) + " is out" + (here ? " (this is " + to_string(*here) + ")" : "") + ".";
     return out;
 }
 

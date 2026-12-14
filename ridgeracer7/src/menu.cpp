@@ -232,7 +232,16 @@ bool Menu::handle(const void* event) {
     if (!ok_) return false;
     const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
                             e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
-    if (lost_focus) menu_shortcut_.clear();
+    if (lost_focus) {
+        menu_shortcut_.clear();
+        preview_input_.clear();
+    }
+    const bool sync_backend = e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
+                              e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+                              e.type == SDL_EVENT_WINDOW_FOCUS_LOST;
+    if (sync_backend) ImGui_ImplSDL3_ProcessEvent(&e);
+    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
+        ImGui::GetIO().AddFocusEvent(false);
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
         menu_shortcut_.remove(e.gdevice.which);
 
@@ -241,7 +250,7 @@ bool Menu::handle(const void* event) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             display_.focused() && !peek_ && capture_ < 0 && !wait_release_);
+                                             display_.focused() && !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_);
     }
     if (capture_ >= 0 && lost_focus) {
         end_capture(0);
@@ -254,11 +263,15 @@ bool Menu::handle(const void* event) {
         e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_WHEEL ||
         e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
         e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION || e.type == SDL_EVENT_TEXT_INPUT)) return false;
-    // Looking at the picture: any key or button brings the menu back.
-    if (peek_ && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
-        if (e.type != SDL_EVENT_KEY_DOWN || !e.key.repeat) peek_ = false;
-        return true;
+    const auto preview_event = preview_input_.update(e, peek_);
+    if (preview_event.reveal) {
+        peek_ = false;
+        auto& io = ImGui::GetIO();
+        io.ClearEventsQueue();
+        io.ClearInputKeys();
+        io.ClearInputMouse();
     }
+    if (preview_event.consume) return true;
     // Setting a control: the key pressed (pad buttons and clicks are read in tick).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
         if (!capture_ready()) return true;
@@ -304,7 +317,8 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
+    if (!sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
+        ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -335,6 +349,7 @@ void Menu::close() {
     if (open_) save();
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = opening_ = peek_ = false;
+    preview_input_.clear();
     capture_ = -1;
     drawn_ = false;
     ImGuiIO& io = ImGui::GetIO();
@@ -437,6 +452,8 @@ void Menu::tick() {
     ImGui_ImplVulkan_NewFrame();
     follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
     ImGui_ImplSDL3_NewFrame();
+    if (!display_.focused() || peek_ || preview_input_.waiting())
+        ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
     ImGui::NewFrame();
     if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();

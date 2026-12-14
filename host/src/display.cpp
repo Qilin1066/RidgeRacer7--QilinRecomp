@@ -187,10 +187,11 @@ struct Display::Impl {
         SDL_JoystickID id = 0;
         bool gyro = false;     // it has a gyroscope, and it is on
         bool pressed = false;  // a button seen since it was opened (said once)
+        bool rumbling = false;
+        uint64_t rumble_until = 0;
     };
     std::vector<Pad> pads;  // every controller, as opened
-    bool rumbling = false;
-    uint64_t rumble_until = 0;  // SDL's ticks: when the rumble asked for is asked for again
+
     bool log_input = false;    // RIDGERACER7_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
 
@@ -211,7 +212,6 @@ struct Display::Impl {
         entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
         if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
         pads.push_back(entry);
-        rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
     void close_pad(SDL_JoystickID id) {
         for (size_t i = 0; i < pads.size(); ++i)
@@ -234,10 +234,15 @@ struct Display::Impl {
     bool any_gyro() const {
         return std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
     }
-    void rumble_off() {
-        if (!rumbling) return;
-        for (const Pad& p : pads) SDL_RumbleGamepad(p.pad, 0, 0, 0);
-        rumbling = false;
+    void rumble_pads(bool active) {
+        const uint64_t now = SDL_GetTicks();
+        for (Pad& p : pads) {
+            if (active == p.rumbling && (!active || now < p.rumble_until)) continue;
+            if (SDL_RumbleGamepad(p.pad, active ? 0xFFFF : 0, active ? 0xFFFF : 0, active ? 250 : 0)) {
+                p.rumbling = active;
+                p.rumble_until = now + 100;
+            }
+        }
     }
     float stick_x = 0, stick_y = 0, left_x = 0, left_y = 0;
     float left_trigger = 0, right_trigger = 0;
@@ -769,7 +774,7 @@ bool Display::poll() {
     const auto clear_focus_input = [&] {
         d.buttons = 0;
         d.mouse_right = false;
-        d.rumble_off();
+        d.rumble_pads(false);
         d.moved = false;
         d.mouse_dx = d.mouse_dy = 0;
     };
@@ -943,15 +948,8 @@ void Display::mouse_delta(float& dx, float& dy) const {
 bool Display::mouse_right() const { return impl_->mouse_right; }
 
 void Display::rumble(bool on) {
-    Impl& d = *impl_;
-    // SDL's rumble runs for a set time: each call asks for a quarter of a second, renewed every 100 ms while it's
-    // on, so a program that stops stops the rumble (and rumble held for longer than one request goes on).
-    const bool active = on && focused();
-    const uint64_t now = SDL_GetTicks();
-    if (active == d.rumbling && (!active || now < d.rumble_until)) return;
-    for (const Impl::Pad& p : d.pads) SDL_RumbleGamepad(p.pad, active ? 0xFFFF : 0, active ? 0xFFFF : 0, active ? 250 : 0);
-    d.rumbling = active;
-    d.rumble_until = now + 100;
+    // Renew each controller's quarter-second rumble every 100 ms.
+    impl_->rumble_pads(on && focused());
 }
 
 bool Display::Impl::show(Src main, const Src* second) {

@@ -1,3 +1,4 @@
+#include "qilin/host/image.hpp"
 #include "texture_packs.hpp"
 #include <chrono>
 #include <condition_variable>
@@ -20,6 +21,10 @@ bool save_png(const std::filesystem::path&, uint32_t, uint32_t, const uint32_t*,
     changed.wait(lock, [] { return released; });
     return true;
 }
+NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* pixels, std::string& error) {
+    return save_png(file, width, height, pixels, error) ? NewPng::written : NewPng::failed;
+}
+
 }
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;

@@ -168,6 +168,28 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     return png;
 }
 
+bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+    if (!valid_path(file) || !emit) return false;
+    std::error_code ec;
+    const auto destination = std::filesystem::absolute(file, ec);
+    if (ec) return false;
+    std::filesystem::path stage;
+    std::FILE* out = open_staged_tar(destination, stage);
+    if (!out) return false;
+    bool ok;
+    try {
+        ok = emit(out) && !std::ferror(out) && sync_capture(out);
+    } catch (...) {
+        std::fclose(out);
+        std::filesystem::remove(stage, ec);
+        throw;
+    }
+    ok = std::fclose(out) == 0 && ok;
+    ok = ok && publish_tar(stage, destination);
+    std::filesystem::remove(stage, ec);
+    return ok;
+}
+
 TarWriter::TarWriter(const std::filesystem::path& file) {
     if (!valid_path(file)) return;
     std::error_code ec;

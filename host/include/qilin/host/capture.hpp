@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -23,6 +24,9 @@ std::string capture_archive_name();
 // A tar archive (ustar), written file by file. Only close() publishes a completed
 // archive, and it refuses to overwrite an existing archive. Closing ends all
 // additions and preserves the result for any subsequent calls to close().
+// Write and close a sibling temporary before publishing a new file. Never replace an existing entry.
+bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
+
 class TarWriter {
 public:
     explicit TarWriter(const std::filesystem::path& file);

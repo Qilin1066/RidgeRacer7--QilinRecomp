@@ -120,6 +120,7 @@ SDL_DisplayID display_named(const std::string& name) {
 
 struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
+    std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
 
     // A picture to show: drawn by the caller (image), or uploaded (null: frame, or frame2 for the second).
     struct Src {
@@ -747,16 +748,25 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
+        const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
+            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
+        // A non-repeating down starts a new press even if focus changes hid
+        // the preceding release. Repeats keep the original press's owner.
+        if (local_key && (e.type == SDL_EVENT_KEY_UP || !e.key.repeat))
+            d.consumed_keys[e.key.scancode] = false;
         // Full screen, whatever else is going on.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
             (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+            if (local_key) d.consumed_keys[e.key.scancode] = true;
             set_fullscreen(!fullscreen());
             continue;
         }
-        if (d.hook && d.hook(&e)) continue;
+        if (d.hook && d.hook(&e)) {
+            if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
+            continue;
+        }
         // SDL's held state is already up for a press and release in this poll.
-        if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys &&
-            e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT)
+        if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
         if (e.type == SDL_EVENT_MOUSE_MOTION) {
             const float density = SDL_GetWindowPixelDensity(d.window);
@@ -847,7 +857,7 @@ bool Display::key_down(int code) const {
     if (impl_->window == nullptr || code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT || !focused()) return false;
     int n = 0;
     const bool* k = SDL_GetKeyboardState(&n);
-    return impl_->tapped_keys[code] || (k && code < n && k[code]);
+    return impl_->tapped_keys[code] || (k && code < n && k[code] && !impl_->consumed_keys[code]);
 }
 void Display::right_stick(float& x, float& y) const {
     x = impl_->stick_x;

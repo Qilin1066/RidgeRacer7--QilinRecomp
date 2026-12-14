@@ -27,6 +27,7 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit);
 struct UpdateProgress {
     std::atomic<std::uint64_t> received{0};
     std::atomic<std::uint64_t> total{0};  // 0 while unknown
+    std::atomic<bool> verifying{false};
     std::atomic<bool> unpacking{false};
 };
 

@@ -32,6 +32,17 @@ std::expected<void, std::string> move(const fs::path& from, const fs::path& to) 
     return {};
 }
 
+struct ProgressStage {
+    std::atomic<bool>& flag;
+    explicit ProgressStage(std::atomic<bool>& active) : flag(active) { flag = true; }
+    ~ProgressStage() { flag = false; }
+};
+
+void note_update(const Kit& kit, const Release& release, std::string_view what) {
+    (void)write_file(kit.user / "update.log", "version " + to_string(release.version) + "\n" + "download " + release.asset_name + "\n" +
+                                              std::string(what) + "\n");
+}
+
 }  // namespace
 
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
@@ -60,6 +71,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                                                     const std::atomic<bool>& cancel) {
     progress.received = 0;
     progress.total = 0;
+    progress.verifying = false;
     progress.unpacking = false;
     if (cancel) return std::unexpected("The update was stopped.");
     if (!portable_plain_name(release.asset_name)) return std::unexpected("The release has an invalid download name.");
@@ -89,13 +101,36 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return give_up("The download failed: " + got.error() + ".");
     }
     if (cancel) return give_up("The update was stopped.");
-    if (progress.total && progress.received != progress.total) return give_up("The download size differs from the published size.");
+    const auto stored_size = fs::file_size(long_path(archive), ec);
+    if (ec || stored_size == 0) return give_up("The download did not produce a readable, nonempty archive.");
+    if (progress.total && stored_size != progress.total) return give_up("The download size differs from the published size.");
+
+    // Check GitHub's published bytes before asking the archive tool to open them.
+    if (!release.asset_sha256.empty()) {
+        const ProgressStage verifying{progress.verifying};
+        const auto sum = sha256_file(archive, &cancel);
+        if (cancel) return give_up("The update was stopped.");
+        if (!sum) return give_up("The download can't be read back (" + sum.error() + ").");
+        if (*sum != release.asset_sha256) {
+            note_update(kit, release, "sha256 " + *sum + " differs from GitHub's " + release.asset_sha256 + ": refused");
+            return give_up("The download doesn't match the checksum GitHub published for it.");
+        }
+        note_update(kit, release, "sha256 " + *sum + " matches GitHub's");
+    } else {
+        note_update(kit, release, "GitHub published no checksum for it: not checked");
+    }
 
     // Unpack.
-    progress.unpacking = true;
-    if (const auto unpacked = unpack(archive, staging / "unpacked", staging / "unpack.log"); !unpacked)
-        return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+    const ProgressStage unpacking{progress.unpacking};
     if (cancel) return give_up("The update was stopped.");
+    const fs::path unpack_log = staging / "unpack.log";
+    const auto unpacked = unpack(archive, staging / "unpacked", unpack_log);
+    if (cancel) return give_up("The update was stopped.");
+    if (!unpacked) {
+        const std::string detail = tail(unpack_log, 20);
+        note_update(kit, release, "Unpacking failed: " + unpacked.error() + "\n" + detail);
+        return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+    }
 
 #if defined(__APPLE__)
     // The whole app at once: <Title>.app, beside the one running.

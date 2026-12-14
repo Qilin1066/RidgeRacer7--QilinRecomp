@@ -75,6 +75,11 @@ struct Release {
     std::string asset_name;
     std::string asset_url;  // browser_download_url
     double asset_size = 0;  // bytes, as GitHub gives it
+    // The download's SHA-256 (64 lowercase hex digits) from GitHub's `digest`
+    // ("sha256:<hex>", which GitHub computes for each uploaded asset); empty
+    // when GitHub gave none. It catches a corrupt or swapped download; a
+    // signature would also catch a release published by someone else.
+    std::string asset_sha256;
 };
 
 // `tag_prefix` and `asset_prefix` are game.txt's release_tag_prefix
@@ -111,6 +116,22 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
             if (const json::Value* size = a.find("size")) {
                 if (!size->is_number() || size->number < 0 || size->number > 9007199254740991.0 || std::floor(size->number) != size->number) continue;
                 found.asset_size = size->number;
+            }
+            // A digest that is there but isn't a SHA-256 skips the asset, as a bad size does:
+            // an update the launcher can't check is never taken for one it checked.
+            if (const json::Value* digest = a.find("digest"); digest && !digest->is_null()) {
+                if (!digest->is_string()) continue;
+                const std::string_view text = digest->string;
+                if (!text.starts_with("sha256:") || text.size() != 7 + 64) continue;
+                std::string hex;
+                for (const char c : text.substr(7)) {
+                    if (c >= '0' && c <= '9') hex += c;
+                    else if (c >= 'a' && c <= 'f') hex += c;
+                    else if (c >= 'A' && c <= 'F') hex += static_cast<char>(c - 'A' + 'a');
+                    else break;
+                }
+                if (hex.size() != 64) continue;
+                found.asset_sha256 = std::move(hex);
             }
             best = std::move(found);
             break;

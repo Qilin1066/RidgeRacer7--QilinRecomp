@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <thread>
 #include "kit.hpp"
+#include "platform.hpp"
 #include "process.hpp"
 #include "tidy.hpp"
 
@@ -109,6 +110,45 @@ int main(int argc, char** argv) {
     (void)tidy_folder(kit);
     const auto recovered = read_file(kit.disc_file());
     check(recovered && *recovered == "D:/recovered.iso", "empty destination discarded the legacy record");
+    check(write_file(kit.disc_file(), "\xEF\xBB\xBF\r\n").has_value(), "BOM-only fixture");
+    write(kit.top / "old.txt", "D:/from-bom.iso");
+    (void)tidy_folder(kit);
+    check(read_file(kit.disc_file()).value_or("") == "D:/from-bom.iso", "BOM-only destination discarded the legacy record");
+
+    kit.old_input_files.clear();
+    kit.old_files = {fs::relative(kit.disc_file(), kit.top).generic_string()};
+    (void)tidy_folder(kit);
+    check(fs::exists(kit.disc_file()), "legacy cleanup removed the current disc record");
+    kit.old_files.clear();
+
+    const auto shipped = kit.top / "shipped.txt";
+    write(shipped, "current release");
+    write(kit.kit / "game.txt", "");
+    const auto tool = from_utf8("qilin" + std::string(executable_suffix()));
+    write(kit.kit / tool, "");
+    check(write_file(kit.kit / "files.txt", "kit/game.txt\nkit/files.txt\nkit/" + show(tool) + "\nshipped.txt\n").has_value(),
+          "current release manifest fixture");
+    kit.old_files = {"shipped.txt"};
+    (void)tidy_folder(kit);
+    check(fs::exists(shipped), "a legacy rule removed a file listed in the current release");
+    kit.old_files.clear();
+    fs::remove(kit.kit / "files.txt");
+    kit.old_input_files = {"old.txt"};
+
+#if defined(_WIN32)
+    const auto deep_root = kit.top / "long legacy fixture";
+    auto deep = deep_root;
+    while (deep.native().size() < 280) deep /= "subdirectory of a download";
+    fs::create_directories(long_path(deep));
+    const auto old_deep = deep / "obsolete.txt";
+    write(long_path(old_deep), "old");
+    kit.old_files = {show(old_deep.lexically_relative(kit.top))};
+    (void)tidy_folder(kit);
+    check(!fs::exists(long_path(old_deep)), "cleanup missed an obsolete file on a long Windows path");
+    fs::remove_all(long_path(deep_root));
+    kit.old_files.clear();
+#endif
+
     // A destination directory is not a valid remembered path.
     fs::remove(kit.disc_file()); fs::create_directory(kit.disc_file());
     write(kit.top / "old.txt", "D:/other.iso");

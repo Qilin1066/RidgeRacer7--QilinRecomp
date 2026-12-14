@@ -94,6 +94,8 @@ bool AudioOut::open() {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
         device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate_) / double(card.freq)));
     pulls_->last_frames.store(0, std::memory_order_relaxed);
+    pulls_->expecting.store(false, std::memory_order_relaxed);
+    started_ = false;
     if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) || !SDL_SetAudioStreamGain(stream_, gain_) ||
         !SDL_ResumeAudioStreamDevice(stream_)) {
         unavailable("the sound output device won't start");
@@ -225,9 +227,8 @@ AudioOut::Stats AudioOut::take_stats() {
 }
 
 void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
-    pulls_->expecting.store(true, std::memory_order_relaxed);
     if (prime_frames) primed_ = prime_frames;
-    if (!ready()) return;
+    if (!ready() || (!frames && !prime_frames)) return;
     // (A stream just opened, at the start or in a lost one's place, is primed as the producer last asked.)
     if (std::exchange(fresh_, false)) prime_frames = std::max(prime_frames, primed_);
     const size_t queued = prime_frames ? queued_frames() : 0;
@@ -238,6 +239,7 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
     }
     if (!frames) return;
     if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return lost("can't be given sound");
+    pulls_->expecting.store(true, std::memory_order_relaxed);
     last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
     started_ = true;
 }

@@ -869,14 +869,14 @@ private:
         cancel_ = false;
         run_task([this, kit = games_.front().kit, release = *release_] {
             auto installed = install_update(kit, release, download_, cancel_);
-            post([this, installed, top = kit.top] {
+            post([this, installed] {
                 if (!installed) {
                     update_ = UpdateState::Failed;
                     update_message_ = installed.error();
                     return;
                 }
                 // The new launcher sees the new version and builds the games set up again.
-                if (start_detached(*installed, top)) {
+                if (start_detached(*installed)) {
                     quit_ = true;
                 } else {
                     update_ = UpdateState::Known;

@@ -33,7 +33,7 @@ struct PackImage {
     std::vector<uint32_t> pixels;
 };
 // The levels below the largest, each the average of 2x2 of the one above (a side of 1 stays 1), after it in `px`.
-void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
+bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
 
 class TexturePacks {
 public:
@@ -70,7 +70,7 @@ private:
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
     std::filesystem::path asked_load_, asked_dump_;
-    bool asked_ = false;
+    bool asked_ = false, dump_config_changed_ = false, retry_failed_dumps_ = false;
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
     std::unordered_map<std::string, std::filesystem::path> index_;
@@ -90,6 +90,9 @@ private:
     std::mutex m_;
     std::condition_variable work_;
     std::deque<Job> queue_;
+    uint64_t dump_generation_ = 0;  // shared with the worker under m_
+    std::vector<std::string> failed_dumps_;
+    size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
     std::vector<uint64_t> done_generation_;
     bool stop_ = false;

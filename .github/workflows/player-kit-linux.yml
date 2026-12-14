@@ -26,10 +26,11 @@ env:
   TITLE: Ridge Racer 7
   DISC: "Ridge Racer 7, any region's disc (BLUS30001, BLJS10001, BCAS20001 or BCES00009), or another release unchecked: its folder holding PS3_GAME, with the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN (Utilities, Decrypt PS3 Binaries) and the PS3's system software installed in RPCS3 for its fonts"
 
-# New runs supersede older automatic runs for the same ref. Tag and manual runs each have their own group.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   package:

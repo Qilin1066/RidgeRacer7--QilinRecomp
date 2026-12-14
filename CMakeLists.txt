@@ -600,7 +600,8 @@ if(Python3_Interpreter_FOUND)
              --check ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src/pipeline_seed.inc)
 endif()
 # The settings file and the controller from its bindings, and the pause's holding and letting go: no game, no window.
-add_executable(ridgeracer7_settings_test ridgeracer7/tests/settings_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp)
+add_executable(ridgeracer7_settings_test ridgeracer7/tests/settings_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp
+               host/src/cache_file.cpp)
 target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)

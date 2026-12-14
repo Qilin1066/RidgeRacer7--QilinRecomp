@@ -4,6 +4,7 @@
 // the same on every system. Text is UTF-8 throughout.
 #pragma once
 
+#include <cstddef>
 #include <atomic>
 #include <cstdint>
 #include <expected>
@@ -49,13 +50,14 @@ std::string_view executable_suffix();
 std::string host_architecture();
 
 // HTTPS, sending only a generic program name: a short answer as text...
+inline constexpr std::size_t kMaxFetchedTextBytes = 64u << 20;
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers);
 // ...or a download to a file. `received` counts as it goes; `cancel` stops it.
 std::expected<void, std::string> download(const std::string& url, const std::filesystem::path& to, std::atomic<std::uint64_t>& received,
                                           const std::atomic<bool>& cancel);
 // A release download unpacked into `into` (a .zip, .tar.gz or .dmg).
 std::expected<void, std::string> unpack(const std::filesystem::path& archive, const std::filesystem::path& into,
-                                        const std::filesystem::path& log);
+                                        const std::filesystem::path& log, const std::atomic<bool>* cancel = nullptr);
 // Packages the contents of a launcher-owned staging directory as a .tar.gz.
 std::expected<void, std::string> pack_staged(const std::filesystem::path& archive, const std::filesystem::path& from);
 

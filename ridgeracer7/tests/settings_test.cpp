@@ -320,6 +320,17 @@ int main() {
         const Settings again = save_settings(dir, edited) ? load_settings(dir) : s;
         check(again.look == host::Look::crt && settings_text(again) == settings_text(edited), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "ridgeracer7.ini.tmp"), "the temporary file is gone");
+        {
+            const auto legacy_stage = dir / "ridgeracer7.ini.tmp";
+            { std::ofstream(legacy_stage, std::ios::binary) << "another writer"; }
+            const bool saved = save_settings(dir, edited);
+            {
+                std::ifstream staged(legacy_stage, std::ios::binary);
+                const std::string bytes{std::istreambuf_iterator<char>(staged), {}};
+                check(saved && bytes == "another writer", "a settings save leaves another writer's staging file untouched");
+            }
+            std::filesystem::remove(legacy_stage);
+        }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
         const Settings unwritable = load_settings(dir / "not-a-folder");

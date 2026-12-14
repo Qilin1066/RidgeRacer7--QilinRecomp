@@ -81,10 +81,12 @@ struct Release {
 // (`<game>-v` by default) and release_asset_prefix (`<package>-`).
 inline std::expected<std::optional<Release>, std::string> newest_release(std::string_view releases_json, std::string_view tag_prefix,
                                                                          std::string_view asset_prefix,
-                                                                         std::string_view suffix = "windows-x64.zip") {
+                                                                         std::string_view suffix = "windows-x64.zip",
+                                                                         size_t* release_count = nullptr) {
     auto doc = json::parse(releases_json);
     if (!doc) return std::unexpected(doc.error());
     if (!doc->is_array()) return std::unexpected(std::string("GitHub's answer isn't a list of releases"));
+    if (release_count) *release_count = doc->items.size();
     const std::string prefix(tag_prefix);
     const std::string package(asset_prefix);
     std::optional<Release> best;

@@ -209,19 +209,22 @@ fs::path system_tool(const wchar_t* name) {
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     std::string body;
+    bool oversized = false;
     const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
-        constexpr std::size_t limit = 64u << 20;
-        if (n > limit - body.size()) return false;
+        oversized = n > kMaxFetchedTextBytes - body.size();
+        if (oversized) return false;
         body.append(p, n);
         return true;
     });
+    if (oversized) return std::unexpected("the server's response exceeds the size limit");
     if (!got) return std::unexpected(got.error());
     return body;
 }
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
                                           const std::atomic<bool>& cancel) {
-    std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    if (cancel.load()) return std::unexpected("stopped");
+    std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
     const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
         if (cancel) return false;
@@ -237,12 +240,14 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return {};
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     // Windows' own tar.exe (Windows 10 1803 and later) reads zips.
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
-    const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log));
+    const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

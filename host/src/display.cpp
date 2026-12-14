@@ -31,6 +31,23 @@
 namespace qilin::host {
 
 namespace {
+bool accepts_event(const SDL_Event& event, SDL_WindowID window) {
+    if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST)
+        return event.window.windowID == window;
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: return event.key.windowID == window;
+    case SDL_EVENT_TEXT_INPUT: return event.text.windowID == window;
+    case SDL_EVENT_TEXT_EDITING: return event.edit.windowID == window;
+    case SDL_EVENT_TEXT_EDITING_CANDIDATES: return event.edit_candidates.windowID == window;
+    case SDL_EVENT_MOUSE_MOTION: return event.motion.windowID == window;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: return event.button.windowID == window;
+    case SDL_EVENT_MOUSE_WHEEL: return event.wheel.windowID == window;
+    default: return true;
+    }
+}
+
 constexpr VkFormat kFrameFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 #if !defined(QILIN_IOS)
@@ -748,7 +765,9 @@ bool Display::poll() {
     SDL_Event e;
     d.moved = false;
     d.mouse_dx = d.mouse_dy = 0;
+    const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     while (SDL_PollEvent(&e)) {
+        if (!accepts_event(e, window_id)) continue;
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -823,8 +842,10 @@ bool Display::poll() {
         };
         for (const Map& m : kMap)
             if (SDL_GetGamepadButton(p, m.sdl)) held |= m.bit;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) held |= kPadLT;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) held |= kPadRT;
+        const int trigger_l = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        const int trigger_r = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+        if (trigger_l > 16384) held |= kPadLT;
+        if (trigger_r > 16384) held |= kPadRT;
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
         if (d.stick_as_dpad) {
             if (x < -16384) held |= kPadLeft;
@@ -841,8 +862,8 @@ bool Display::poll() {
         };
         stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
         stick(x, y, d.left_x, d.left_y);
-        d.left_trigger = std::max(d.left_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
-        d.right_trigger = std::max(d.right_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
+        d.left_trigger = std::max(d.left_trigger, std::clamp(trigger_l / 32767.0f, 0.0f, 1.0f));
+        d.right_trigger = std::max(d.right_trigger, std::clamp(trigger_r / 32767.0f, 0.0f, 1.0f));
         // (The gyroscope of the first controller that has one.)
         if (pad.gyro && !gyro_read) {
             gyro_read = true;

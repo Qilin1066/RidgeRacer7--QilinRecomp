@@ -421,36 +421,65 @@ struct Display::Impl {
         std::this_thread::sleep_until(hidden_next);
     }
 
-    void build_swapchain() {
-        {
-            const auto q = lock_queue();
-            vkDeviceWaitIdle(gpu.device);
+    bool surface_ready(VkResult result, const char* operation) {
+        if (result == VK_ERROR_SURFACE_LOST_KHR) {
+            recreate_surface();
+            return false;
         }
+        if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_INCOMPLETE) {
+            need_rebuild = true;
+            return false;
+        }
+        check(result, operation);
+        return true;
+    }
+
+    bool build_swapchain() {
+        need_rebuild = true;
         VkSurfaceCapabilitiesKHR caps;
-        check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+        if (!surface_ready(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps),
+                           "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return false;
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
-        int w = 0, h = 0;
-        SDL_GetWindowSizeInPixels(window, &w, &h);
-        extent = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent
-                                                          : VkExtent2D{static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
-        if (extent.width == 0 || extent.height == 0) return;  // minimised
         uint32_t n = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr);
+        if (!surface_ready(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, nullptr), "vkGetPhysicalDeviceSurfaceFormatsKHR")) return false;
+        if (!n) die("the window's surface offers no pixel format");
         std::vector<VkSurfaceFormatKHR> formats(n);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data());
-        if (formats.empty()) die("the window's surface offers no pixel format (the graphics driver's fault: update it)");
+        if (!surface_ready(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, &n, formats.data()), "vkGetPhysicalDeviceSurfaceFormatsKHR")) return false;
+        if (!n) die("the window's surface offers no pixel format");
+        formats.resize(n);
         VkSurfaceFormatKHR chosen = formats.front();
         for (const auto& f : formats)
             if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
                 f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
                 chosen = f;
+        // Keep the overlay pipeline's attachment format when the driver reorders its preferences.
+        if (overlay && swap_format != VK_FORMAT_UNDEFINED && chosen.format != swap_format) {
+            const auto current = std::find_if(formats.begin(), formats.end(), [&](const auto& format) {
+                return format.format == swap_format;
+            });
+            if (current == formats.end())
+                die("the window's pixel format changed (%d to %d) after the settings menu was made for it",
+                    static_cast<int>(swap_format), static_cast<int>(chosen.format));
+            chosen = *current;
+        }
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
+        int w = 0, h = 0;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return false;
+        const auto within = [](int v, uint32_t least, uint32_t most) { return std::clamp(static_cast<uint32_t>(v), least, most); };
+        extent = caps.currentExtent.width != UINT32_MAX
+                     ? caps.currentExtent
+                     : VkExtent2D{within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                                  within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
+        if (!extent.width || !extent.height) return false;  // minimised
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
         uint32_t mn = 0;
-        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, nullptr);
+        if (!surface_ready(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, nullptr), "vkGetPhysicalDeviceSurfacePresentModesKHR")) return false;
+        if (!mn) die("the window's surface offers no present mode");
         std::vector<VkPresentModeKHR> modes(mn);
-        vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, modes.data());
+        if (!surface_ready(vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, &mn, modes.data()), "vkGetPhysicalDeviceSurfacePresentModesKHR")) return false;
+        if (!mn) die("the window's surface offers no present mode");
+        modes.resize(mn);
         const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
         if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
@@ -459,7 +488,8 @@ struct Display::Impl {
         vsync_built = picture.vsync;
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sci.surface = surface;
-        sci.minImageCount = std::min(caps.minImageCount + 1, caps.maxImageCount ? caps.maxImageCount : 8u);
+        sci.minImageCount = caps.minImageCount;
+        if (sci.minImageCount < (caps.maxImageCount ? caps.maxImageCount : UINT32_MAX)) ++sci.minImageCount;
         sci.imageFormat = chosen.format;
         sci.imageColorSpace = chosen.colorSpace;
         sci.imageExtent = extent;
@@ -470,14 +500,25 @@ struct Display::Impl {
         sci.presentMode = mode;
         sci.clipped = VK_TRUE;
         sci.oldSwapchain = swapchain;
-        VkSwapchainKHR next;
-        check(vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next), "vkCreateSwapchainKHR");
+        {
+            const auto q = lock_queue();
+            vkDeviceWaitIdle(gpu.device);
+        }
+        VkSwapchainKHR next = VK_NULL_HANDLE;
+        const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
+        // oldSwapchain is retired even when vkCreateSwapchainKHR fails.
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
+        swapchain = VK_NULL_HANDLE;
+        waitable_id = 0;
+        if (!surface_ready(made, "vkCreateSwapchainKHR")) return false;
         swapchain = next;
-        vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, nullptr);
+        if (!surface_ready(vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, nullptr), "vkGetSwapchainImagesKHR")) return false;
+        if (!n) return false;
         swap_images.resize(n);
-        vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, swap_images.data());
+        if (!surface_ready(vkGetSwapchainImagesKHR(gpu.device, swapchain, &n, swap_images.data()), "vkGetSwapchainImagesKHR")) return false;
+        if (!n) return false;
+        swap_images.resize(n);
         for (VkImage im : swap_images) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vci.image = im;
@@ -494,7 +535,7 @@ struct Display::Impl {
         for (auto& s : rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &s), "vkCreateSemaphore");
         make_pipelines(swap_format);
         need_rebuild = false;
-        waitable_id = 0;  // ids belong to a swapchain
+        return true;
     }
 
     // The picture's place in a target this size: see Scaling.
@@ -636,7 +677,12 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
                 "frames");
     d.make_drawing();
     d.post.create(d.gpu);
-    if (d.window) d.build_swapchain();
+    if (d.window) {
+        // An overlay still needs a format when there is no drawable extent.
+        for (int attempt = 0; attempt < 3 && d.swap_format == VK_FORMAT_UNDEFINED; ++attempt)
+            d.build_swapchain();
+        if (d.swap_format == VK_FORMAT_UNDEFINED) die("the window's surface did not provide a pixel format");
+    }
     else d.make_pipelines(kFrameFormat);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -897,12 +943,16 @@ bool Display::Impl::show(Src main, const Src* second) {
     VkImageView dst_view;
     VkExtent2D dst_size;
     uint32_t index = 0;
+    bool acquire_suboptimal = false;
     if (d.window) {
         if (d.background || (SDL_GetWindowFlags(d.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
             if (!d.background) d.wait_hidden();
             return false;
         }
-        if (d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) d.build_swapchain();
+        if ((d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain) && !d.build_swapchain()) {
+            d.wait_hidden();
+            return false;
+        }
         if (d.extent.width == 0 || !d.swapchain) {  // minimised
             d.wait_hidden();
             return false;
@@ -933,7 +983,8 @@ bool Display::Impl::show(Src main, const Src* second) {
             return false;
         }
         if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;  // (the semaphore wasn't signalled: nothing to undo)
-        if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
+        acquire_suboptimal = r == VK_SUBOPTIMAL_KHR;
+        if (!acquire_suboptimal) check(r, "vkAcquireNextImageKHR");
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
         dst = d.swap_images[index];
         dst_view = d.swap_views[index];
@@ -1007,7 +1058,12 @@ bool Display::Impl::show(Src main, const Src* second) {
         if (d.gpu.present_wait) pi.pNext = &pid;
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) d.need_rebuild = true;
-        else if (r == VK_SUBOPTIMAL_KHR) d.need_rebuild = d.suboptimal_rebuilds++ < 3;  // (see suboptimal_rebuilds)
+        else if (r == VK_SUBOPTIMAL_KHR || (r == VK_SUCCESS && acquire_suboptimal)) {
+            if (d.suboptimal_rebuilds < 3) {
+                ++d.suboptimal_rebuilds;
+                d.need_rebuild = true;
+            }
+        }
         else if (r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
         presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
         if (presented) {

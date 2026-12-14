@@ -441,7 +441,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     return {};
 }
 
-std::expected<std::string, std::string> sha256_file(const fs::path& path) {
+std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
@@ -450,6 +450,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
     Sha256 h;
     std::vector<char> buffer(1 << 20);
     while (f) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return std::unexpected(std::string("The build was stopped."));
         f.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));

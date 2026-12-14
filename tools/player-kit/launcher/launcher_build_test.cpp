@@ -202,7 +202,8 @@ int main(int argc, char** argv) {
     put(archive, "fixture");
     put(top / "kit" / "build-flags.txt", "cxxflags = -O2 -I$kit/include\nldflags = -static\nlibs = $kit/lib/libfixture_kit.a\n");
     const fs::path disc = top / fs::path(u8"disc %PATH% & \u4fdd\u5b58.cue");
-    put(disc, "right: a synthetic cue, no game data");  // what the stub's identify reads
+    put(top / "track.bin", "synthetic track");
+    put(disc, "right: a synthetic cue\nFILE track.bin BINARY\n  TRACK 01 MODE1/2352\n");
 
     auto loaded = load_kit(launcher, top / "user");
     CHECK(loaded.has_value());
@@ -1080,6 +1081,38 @@ int main(int argc, char** argv) {
         CHECK(!upgrade && upgrade.error().find("built-with.txt") != std::string::npos);
         CHECK(read_file(rollback.game_exe()).value_or("") == "previous executable");
         CHECK(fs::is_directory(rollback.work / "built-with.txt"));
+    }
+
+    // Replacing bytes without changing size or mtime must invalidate the installed build.
+    {
+        Kit selected = kit;
+        selected.work = top / "content-identity";
+        const auto data = top / "content-files";
+        fs::create_directories(data);
+        const auto image = data / "image.bin";
+        const auto cue = top / "content.cue";
+        const auto gdi = top / "content.gdi";
+        put(cue, "FILE \"content-files/image.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
+        put(gdi, "1\n1 0 4 2352 content-files/image.bin 0\n");
+        const auto id = build_identity(selected);
+        CHECK(id.has_value());
+        auto identity_options = options;
+        identity_options.check_input = false;
+        identity_options.prepare_shaders = false;
+        for (const auto& input : {image, cue, gdi, data}) {
+            put(image, "original");
+            const auto written = fs::last_write_time(image);
+            CHECK(build_game(selected, input, progress, cancel, identity_options).has_value());
+            CHECK(id && up_to_date(selected, *id, input));
+            put(image, "modified");
+            fs::last_write_time(image, written);
+            CHECK(id && !up_to_date(selected, *id, input));
+            put(image, "original");
+            CHECK(id && up_to_date(selected, *id, input));
+        }
+        cancel = true;
+        CHECK(!sha256_file(image, &cancel));
+        cancel = false;
     }
 
     if (failures) {

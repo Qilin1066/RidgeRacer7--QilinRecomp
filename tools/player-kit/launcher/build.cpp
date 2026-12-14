@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "disc_files.hpp"
 #include "hash.hpp"
 #include "input.hpp"
 #include "kit_text.hpp"
@@ -65,6 +66,93 @@ std::vector<std::pair<std::string, fs::path>> files_under(const fs::path& root) 
     }
     std::sort(out.begin(), out.end());
     return out;
+}
+
+// Every regular file under root, by portable relative name, sorted.
+using FileList = std::vector<std::pair<std::string, fs::path>>;
+std::expected<FileList, std::string> input_files_under(const fs::path& root, bool optional = false) {
+    if (optional && root.empty()) return FileList{};
+    const fs::path native = long_path(root);
+    FileList out;
+    std::error_code ec;
+    auto it = fs::recursive_directory_iterator(native, ec);
+    if (optional && ec == std::errc::no_such_file_or_directory) return out;
+    for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        const auto status = it->status(ec);
+        if (ec == std::errc::no_such_file_or_directory) ec.clear();
+        if (ec) break;
+        if (!fs::is_regular_file(status)) continue;
+        const auto name = it->path().lexically_relative(native).generic_u8string();
+        out.emplace_back(std::string(name.begin(), name.end()), it->path());
+    }
+    if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel = nullptr) {
+    if (input.empty()) return std::unexpected("No build input was specified.");
+    std::error_code ec;
+    const auto root = fs::weakly_canonical(long_path(input), ec);
+    if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
+    const auto status = fs::status(root, ec);
+    if (ec) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
+    Sha256 fingerprint;
+    fingerprint.add(hash_text(show(root)));
+    const auto add_digest = [&](std::string_view name, std::string_view digest) {
+        fingerprint.add(hash_text(name));
+        fingerprint.add(digest);
+    };
+    const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
+        const auto digest = sha256_file(path, cancel);
+        if (!digest) return std::unexpected(digest.error());
+        add_digest(name, *digest);
+        return {};
+    };
+    if (fs::is_regular_file(status)) {
+        const auto extension = lower(show(input.extension()));
+        if (extension == ".cue" || extension == ".gdi") {
+            const auto descriptor = read_file(root, 1 << 20);
+            if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
+            const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
+            if (!files) return std::unexpected("Can't list tracks in " + show(input) + ": " + files.error() + ".");
+            add_digest({}, hash_text(*descriptor));
+            // The disc reader resolves tracks beside the selected descriptor,
+            // including when that descriptor is itself a symbolic link.
+            const auto directory = fs::absolute(input, ec).parent_path();
+            if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
+            for (std::size_t i = 1; i < files->size(); ++i) {
+                const auto track = directory / from_utf8((*files)[i]);
+                const auto resolved = fs::canonical(long_path(track), ec);
+                if (ec) return std::unexpected("Can't resolve track " + show(track) + ": " + ec.message() + ".");
+                if (auto added = add_file(show(resolved), resolved); !added) return std::unexpected(added.error());
+            }
+        } else if (auto added = add_file({}, root); !added) {
+            return std::unexpected(added.error());
+        }
+    } else if (fs::is_directory(status)) {
+        const auto files = input_files_under(root);
+        if (!files) return std::unexpected(files.error());
+        for (const auto& [name, path] : *files)
+            if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
+    } else {
+        return std::unexpected(show(input) + " is not a file or folder.");
+    }
+    return fingerprint.hex();
+}
+
+struct BuildStamp {
+    std::string_view kit, input, executable;
+};
+
+BuildStamp parse_build_stamp(std::string_view text) {
+    const auto line = [&] {
+        const auto end = std::min(text.find('\n'), text.size());
+        const auto value = trim(text.substr(0, end));
+        text.remove_prefix(std::min(end + 1, text.size()));
+        return value;
+    };
+    return {line(), line(), line()};
 }
 
 std::uintmax_t size_under(const fs::path& root) {
@@ -228,12 +316,20 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
 std::optional<std::string> built_with(const Kit& kit) {
     const auto text = read_file(kit.work / "built-with.txt", 8192);
     if (!text) return std::nullopt;
-    return std::string(trim(*text));
+    const auto stamp = parse_build_stamp(*text);
+    return std::string(stamp.kit);
 }
 
-bool up_to_date(const Kit& kit, const std::string& identity) {
-    std::error_code ec;
-    return fs::is_regular_file(kit.game_exe(), ec) && built_with(kit) == identity;
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+    const auto recorded = read_file(kit.work / "built-with.txt", 8192);
+    if (!recorded) return false;
+    const auto stamp = parse_build_stamp(*recorded);
+    if (stamp.kit != identity || stamp.executable.size() != 64) return false;
+    const auto executable = sha256_file(kit.game_exe());
+    if (!executable || *executable != stamp.executable) return false;
+    if (input.empty()) return true;
+    const auto current = build_input_identity(input);
+    return current && *current == stamp.input;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -544,6 +640,9 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
+    const auto input_identity = build_input_identity(input, &cancel);
+    if (cancel) return stopped();
+    if (!input_identity) return failed(input_identity.error());
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
     const fs::space_info space = fs::space(work, ec);
@@ -667,7 +766,18 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (cancel) return stopped();
         if (!code || *code != 0 || !fs::is_regular_file(linked, ec))
             return failed("Linking the game failed (" + (code ? describe_exit(*code) : code.error()) + ")." + kSeeLog);
+        const auto size = fs::file_size(linked, ec);
+        if (ec || size == 0) return failed("The linker produced no executable." + std::string(kSeeLog));
     }
+
+    const auto final_input_identity = build_input_identity(input, &cancel);
+    if (cancel) return stopped();
+    if (!final_input_identity) return failed(final_input_identity.error());
+    if (*final_input_identity != *input_identity)
+        return failed("The build input changed during the build. Choose it again and rebuild.");
+    const auto executable_identity = sha256_file(linked, &cancel);
+    if (cancel) return stopped();
+    if (!executable_identity) return failed(executable_identity.error());
 
     // Stage beside the old one and swap: a failure leaves the old game working.
     const fs::path game = kit.game_exe();
@@ -688,7 +798,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         fs::remove(staged, ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
-    if (const auto stamp = write_file(work / "built-with.txt", *identity); !stamp) {
+    const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
+    if (const auto stamp = write_file(work / "built-with.txt", record); !stamp) {
         if (had_game) {
             const auto restored = rename_over(long_path(previous), long_path(game));
             if (!restored)

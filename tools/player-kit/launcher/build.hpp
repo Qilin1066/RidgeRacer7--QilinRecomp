@@ -55,10 +55,10 @@ std::expected<std::string, std::string> build_identity(const Kit& kit);
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the game's .exe is there and was built from this kit.
-bool up_to_date(const Kit& kit, const std::string& identity);
+bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
 
 // Builds; the error is a plain message for the player (pointing to
-// build.log where there's more). `cancel` stops it between steps.
+// build.log where there's more). `cancel` stops it between steps and during input hashing.
 std::expected<void, std::string> build_game(const Kit& kit, const std::filesystem::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options = {});
 

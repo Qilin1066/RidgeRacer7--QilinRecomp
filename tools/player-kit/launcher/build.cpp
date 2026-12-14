@@ -97,7 +97,8 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
         if (ec) return false;
         fingerprint.add(hash_text(name));
-        fingerprint.add(std::to_string(size) + ":" + std::to_string(time.time_since_epoch().count()) + "\n");
+        const auto ticks = static_cast<long long>(time.time_since_epoch().count());
+        fingerprint.add(std::to_string(size) + ":" + std::to_string(ticks) + "\n");
         return true;
     };
     if (fs::is_regular_file(status)) {

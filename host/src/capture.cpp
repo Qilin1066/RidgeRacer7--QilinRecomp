@@ -31,6 +31,14 @@ namespace qilin::host {
 
 namespace {
 
+constexpr uint64_t kMaxTarMemberSize = (uint64_t{1} << 33) - 1;  // eleven octal digits
+
+bool capture_destination_vacant(const std::filesystem::path& path) {
+    std::error_code ec;
+    // A dangling symlink still occupies the destination.
+    return std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::not_found;
+}
+
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
@@ -175,7 +183,7 @@ bool write_new_capture(const std::filesystem::path& file, const std::function<bo
     if (!valid_path(file) || !emit) return false;
     std::error_code ec;
     const auto destination = std::filesystem::absolute(file, ec);
-    if (ec) return false;
+    if (ec || !capture_destination_vacant(destination)) return false;
     std::filesystem::path stage;
     std::FILE* out = open_staged_tar(destination, stage);
     if (!out) return false;
@@ -197,7 +205,7 @@ TarWriter::TarWriter(const std::filesystem::path& file) {
     if (!valid_path(file)) return;
     std::error_code ec;
     file_ = std::filesystem::absolute(file, ec);
-    if (ec || std::filesystem::exists(file_, ec) || ec) return;
+    if (ec || !capture_destination_vacant(file_)) return;
     out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
@@ -210,9 +218,8 @@ TarWriter::~TarWriter() {
 }
 
 bool TarWriter::header(const std::string& name, uint64_t size) {
-    constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;  // eleven octal digits
     constexpr std::size_t name_bytes = 100, prefix_bytes = 155;
-    if (name.empty() || name.size() > prefix_bytes + 1 + name_bytes || size > max_size) return false;
+    if (name.empty() || name.size() > prefix_bytes + 1 + name_bytes || size > kMaxTarMemberSize) return false;
     for (const unsigned char c : name)
         if (c < 0x20 || c == 0x7f || c == '\\' || c == ':') return false;
     std::string_view components(name);
@@ -237,7 +244,7 @@ bool TarWriter::header(const std::string& name, uint64_t size) {
     std::snprintf(h + 116, 8, "%07o", 0u);
     std::snprintf(h + 124, 12, "%011llo", static_cast<unsigned long long>(size));
     const auto utc = std::time(nullptr);
-    const auto stamp = utc > 0 ? std::min(static_cast<uint64_t>(utc), max_size) : 0;
+    const auto stamp = utc > 0 ? std::min(static_cast<uint64_t>(utc), kMaxTarMemberSize) : 0;
     std::snprintf(h + 136, 12, "%011llo", static_cast<unsigned long long>(stamp));
     std::memset(h + 148, 0x20, 8);  // the checksum's own field counts as spaces
     h[156] = 0x30;                  // "0": a file
@@ -268,8 +275,10 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
     if (!std::filesystem::is_regular_file(file, ec)) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
     const auto length = in.tellg();
-    if (length < 0 || !in.seekg(0)) return false;
+    if (length < 0) return false;
     const auto size = static_cast<uint64_t>(length);
+    // An optional log that cannot fit in ustar must not invalidate the capture.
+    if (size > kMaxTarMemberSize || !in.seekg(0)) return false;
 #if defined(_WIN32)
     const auto member_start = _ftelli64(out_);
 #else

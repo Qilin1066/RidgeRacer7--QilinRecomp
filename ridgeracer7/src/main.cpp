@@ -174,20 +174,18 @@ std::vector<Press> presses_asked() {
 // is in front again. A pause the menu asked for is left to the menu. The system allows no GPU work in the background, and
 // the RSX's thread is held only at its next flip: the GPU's queue is kept here meanwhile, so what the renderer would
 // still submit of the frame it is in waits until the app is in front.
-void park_in_background(qilin::host::Display& display, std::mutex& queue) {
+bool park_in_background(qilin::host::Display& display, std::mutex& queue) {
     const bool ours = !rr7::pause_requested();
     if (ours) rr7::request_pause(true);
     {
         const std::lock_guard held(queue);
         while (display.in_background()) {
-            if (!display.poll()) {
-                qilin::rt::log("the window was closed");
-                rr7::exit_process(0);
-            }
+            if (!display.poll()) return false;
             SDL_Delay(50);  // the system suspends the app meanwhile: this runs only on the way out and back
         }
     }
     if (ours) rr7::request_pause(false);
+    return true;
 }
 
 // iPadOS and iOS: started by main at the end of this file, which finds the game's folder in the app's Documents.
@@ -450,13 +448,14 @@ int main(int argc, char** argv) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
         if (display.in_background()) {
-            park_in_background(display, queue);
+            if (!park_in_background(display, queue)) break;
             continue;
         }
 #endif
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
+            menu.finish_pending_capture();
             std::fflush(nullptr);
             rr7::exit_process(0);
         }
@@ -491,6 +490,7 @@ int main(int argc, char** argv) {
             rr7::trace::write();
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
+            menu.finish_pending_capture();
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
         }
         {
@@ -551,22 +551,29 @@ int main(int argc, char** argv) {
         }
         if (pictures != shown) {
             int on_gpu = -1;
+            uint64_t candidate;
             {
                 const std::lock_guard lock(frame_mutex);
                 on_gpu = gpu_frame;
                 if (on_gpu < 0) picture = frame;
                 width = frame_width, height = frame_height;
-                shown = pictures;
+                candidate = pictures;
             }
+            bool presented;
             if (on_gpu >= 0) {
                 VkImage image = VK_NULL_HANDLE;
                 VkImageView view = VK_NULL_HANDLE;
                 const std::lock_guard frames(rr7::renderer_frames_mutex());
                 rr7::renderer_frame_image(on_gpu, image, view);
-                display.present_image(image, view, width, height, 16.0f / 9.0f, height);
+                presented = display.present_image(image, view, width, height, 16.0f / 9.0f, height);
             } else {
-                display.present(width, height, picture.data(), 16.0f / 9.0f, height);
+                presented = display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
+            if (!presented) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            shown = candidate;
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
             if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
@@ -579,6 +586,7 @@ int main(int argc, char** argv) {
         }
     }
     qilin::rt::log("the window was closed");
+    menu.finish_pending_capture();
     rr7::exit_process(0);
 }
 

@@ -1124,35 +1124,39 @@ bool Display::Impl::show(Src main, const Src* second) {
     return presented;
 }
 
-void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
+bool Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     if (!rgba || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) {
         d.counting = false;
-        return;
+        return false;
     }
     if (d.background) {  // no uploads or GPU waits while the app is suspended
         d.counting = false;
-        return;
+        return false;
     }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     d.upload(d.staging, d.frame, width, height, rgba);
-    if (d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr)) d.count_new();
+    const bool shown = d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
+    if (shown) d.count_new();
     else d.counting = false;
+    return shown;
 }
 
-void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
+bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) {
         d.counting = false;
-        return;
+        return false;
     }
     if (d.background) {  // no uploads or GPU waits while the app is suspended
         d.counting = false;
-        return;
+        return false;
     }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    if (d.show({image, view, width, height, aspect, lines}, nullptr)) d.count_new();
+    const bool shown = d.show({image, view, width, height, aspect, lines}, nullptr);
+    if (shown) d.count_new();
     else d.counting = false;
+    return shown;
 }
 
 void Display::present_pair(const Frame& main, const Frame& second) {

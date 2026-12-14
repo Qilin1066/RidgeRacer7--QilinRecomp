@@ -60,6 +60,8 @@ public:
     // As F9 does (RR7_CAPTURE, a development aid, asks so at a flip).
     void request_capture();
 
+    void finish_pending_capture();
+
 private:
     qilin::MenuShortcut menu_shortcut_;
     qilin::MenuPreviewInput preview_input_;
@@ -74,7 +76,7 @@ private:
     void draw_hint();
     void draw_banner();
     bool take_capture_frame();
-    void finish_capture();
+    void finish_capture(bool exiting = false);
     void draw_frame_times();
     void begin_capture(int control);
     void end_capture(uint32_t release_buttons);

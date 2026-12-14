@@ -132,6 +132,18 @@ bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path
     return link(stage.c_str(), destination.c_str()) == 0;
 #endif
 }
+#if !defined(_WIN32)
+void sync_capture_parent(const std::filesystem::path& published) {
+    // Persist the directory entry after handing off the staged file.
+    // Some filesystems cannot sync directories. Publication still succeeded.
+    const int dir = open(published.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) {
+        (void)fsync(dir);
+        ::close(dir);
+    }
+}
+#endif
+
 bool sync_capture(std::FILE* file) {
     if (std::fflush(file) != 0) return false;
 #if defined(_WIN32)
@@ -221,6 +233,9 @@ static bool write_capture(const std::filesystem::path& file, const std::function
         ok = publish_tar(stage, destination);
     }
     remove_staging_file(stage);
+#if !defined(_WIN32)
+    if (ok) sync_capture_parent(destination);
+#endif
     return ok;
 }
 
@@ -348,10 +363,7 @@ bool TarWriter::close() {
     ok_ = ok_ && publish_tar(temporary_, file_);
     remove_staging_file(temporary_);
 #if !defined(_WIN32)
-    if (ok_) {
-        const int dir = open(file_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dir >= 0) { (void)fsync(dir); ::close(dir); }
-    }
+    if (ok_) sync_capture_parent(file_);
 #endif
     return ok_;
 }

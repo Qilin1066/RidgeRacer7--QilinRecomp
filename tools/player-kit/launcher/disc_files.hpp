@@ -61,6 +61,8 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(
         }
         return w;
     };
+    if ((ext == ".cue" || ext == ".gdi") && text.find('\0') != std::string_view::npos)
+        return std::unexpected("not a text track sheet (a NUL in it)");
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
     if (ext == ".cue") {
         for (std::string_view rest = text; !rest.empty();) {
@@ -105,21 +107,23 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(
             if (first) {
                 first = false;
                 const auto [end, error] = std::from_chars(line.data(), line.data() + line.size(), count);
-                if (error != std::errc{} || end != line.data() + line.size())
+                if (error != std::errc{} || end != line.data() + line.size() || count > 99)
                     return std::unexpected(std::string("invalid or oversized .gdi track count"));
                 continue;
             }
             // number, start sector, type, sector size, file name, offset
-            uint64_t metadata[4]{};
+            uint32_t metadata[4]{};
             for (auto& field : metadata) {
-                const auto token = word(line);
-                if (!token || token->empty()) return std::unexpected(std::string("a .gdi track line is cut short"));
-                const auto [end, error] = std::from_chars(token->data(), token->data() + token->size(), field);
-                if (error != std::errc{} || end != token->data() + token->size())
-                    return std::unexpected(std::string("invalid numeric .gdi track metadata"));
+                line = trim(line);
+                if (line.empty()) return std::unexpected("a .gdi track line is cut short");
+                const auto token = line.substr(0, line.find_first_of(" \t"));
+                line.remove_prefix(token.size());
+                const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), field);
+                if (error != std::errc{} || end != token.data() + token.size())
+                    return std::unexpected("invalid numeric .gdi track metadata");
             }
             if (metadata[0] != tracks + 1 || (metadata[2] != 0 && metadata[2] != 4) ||
-                (metadata[3] != 2048 && metadata[3] != 2352))
+                (metadata[3] != 2352 && !(metadata[2] == 4 && metadata[3] == 2048)))
                 return std::unexpected(std::string("invalid .gdi track number, type or sector size"));
             line = trim(line);
             const auto separator = line.find_last_of(" \t");

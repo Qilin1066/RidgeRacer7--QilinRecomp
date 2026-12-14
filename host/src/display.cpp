@@ -766,8 +766,17 @@ bool Display::poll() {
     d.moved = false;
     d.mouse_dx = d.mouse_dy = 0;
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
+    const auto clear_focus_input = [&] {
+        d.buttons = 0;
+        d.mouse_right = false;
+        d.rumble_off();
+        d.moved = false;
+        d.mouse_dx = d.mouse_dy = 0;
+    };
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
+        // Clear input even when focus returns before this poll drains the queue.
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
         // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -781,6 +790,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
             if (!d.background) {
                 d.background = true;
+                clear_focus_input();
                 {
                     const auto q = d.lock_queue();
                     vkDeviceWaitIdle(d.gpu.device);
@@ -815,10 +825,8 @@ bool Display::poll() {
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
     d.left_trigger = d.right_trigger = 0;
     d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
-    if (!focused()) {  // nothing is held while another window has the focus
-        d.buttons = 0;
-        d.mouse_right = false;
-        d.rumble_off();
+    if (!focused()) {
+        clear_focus_input();
         return true;
     }
     uint32_t b = 0;

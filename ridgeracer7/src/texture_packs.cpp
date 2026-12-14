@@ -158,10 +158,17 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
 }
 
 void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
-    if (!dumped_.insert(name).second) return;
+    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return;
+
+    static constexpr size_t kDumpBacklog = size_t{64} << 20;
+    const size_t bytes = rgba.capacity() * sizeof(uint32_t);
     {
         const std::lock_guard lock(m_);
+        // A single large snapshot can still be written when the queue is empty.
+        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
+        dumped_.insert(name);
         queue_.push_back(Job{generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
+        dump_bytes_ += bytes;
     }
     work_.notify_one();
 }
@@ -181,6 +188,10 @@ void TexturePacks::run() {
             // (A file already there is kept: a pack's author may have edited it in place.)
             if (qilin::host::save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == qilin::host::NewPng::failed)
                 qilin::rt::log("texture packs: %s can't be written: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+            const size_t bytes = job.pixels.capacity() * sizeof(uint32_t);
+            std::vector<uint32_t>().swap(job.pixels);
+            const std::lock_guard lock(m_);
+            dump_bytes_ -= bytes;
             continue;
         }
         auto image = std::make_unique<PackImage>();

@@ -90,6 +90,7 @@ private:
     std::mutex m_;
     std::condition_variable work_;
     std::deque<Job> queue_;
+    size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
     std::vector<uint64_t> done_generation_;
     bool stop_ = false;

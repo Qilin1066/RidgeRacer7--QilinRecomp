@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -68,13 +69,20 @@ std::set<uint64_t> flips_asked(const char* variable) {
 }
 
 // A picture as a 32-bit BMP (bottom row first, B, G, R, A), as <what>-<n>.bmp.
-void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height, const char* what = "frame") {
+void write_bmp(uint64_t n, std::span<const uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
     char name[64];
     std::snprintf(name, sizeof name, "%s-%llu.bmp", what, static_cast<unsigned long long>(n));
+    constexpr uint32_t header_size = 54;
+    constexpr uint32_t max_pixels = (UINT32_MAX - header_size) / 4;
+    const uint64_t pixels = uint64_t{width} * height;
+    if (pixels == 0 || pixels > max_pixels || rgba.size() < pixels * 4) {
+        qilin::rt::log("cannot write %s: invalid or missing %ux%u pixel data", name, width, height);
+        return;
+    }
     std::FILE* f = std::fopen(name, "wb");
     if (!f) return;
-    const uint32_t image = width * height * 4, file = 54 + image;
-    uint8_t header[54] = {'B', 'M'};
+    const uint32_t image = static_cast<uint32_t>(pixels * 4), file = header_size + image;
+    uint8_t header[header_size] = {'B', 'M'};
     const auto put = [&](size_t at, uint32_t v) { for (unsigned i = 0; i < 4; ++i) header[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
     put(2, file), put(10, 54), put(14, 40), put(18, width), put(22, height);
     header[26] = 1, header[28] = 32;
@@ -82,7 +90,7 @@ void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height,
     std::fwrite(header, 1, sizeof header, f);
     std::vector<uint8_t> row(size_t{width} * 4);
     for (uint32_t y = height; y-- > 0;) {
-        const uint8_t* p = rgba + size_t{y} * width * 4;
+        const uint8_t* p = rgba.data() + size_t{y} * width * 4;
         for (uint32_t x = 0; x < width; ++x) row[4 * x] = p[4 * x + 2], row[4 * x + 1] = p[4 * x + 1], row[4 * x + 2] = p[4 * x], row[4 * x + 3] = p[4 * x + 3];
         std::fwrite(row.data(), 1, row.size(), f);
     }
@@ -352,6 +360,8 @@ int main(int argc, char** argv) {
     // frame after the interpolated frame before it was handed over (renderer_set_interpolation): its number on the GPU, its
     // size, when it is due.
     static std::atomic<uint64_t> pictures{0};
+    // The latest guest flip represented by each picture slot.
+    static uint64_t frame_flip = 0, held_flip = 0;
     static int held_frame = -1;
     static uint32_t held_width = 0, held_height = 0;
     static std::chrono::steady_clock::time_point held_due{}, between_at{}, last_flip{};
@@ -367,11 +377,12 @@ int main(int argc, char** argv) {
                 held_frame = -1;
                 gpu_frame = f.gpu_frame, frame.clear();
                 frame_width = f.width, frame_height = f.height;
+                frame_flip = flips.load();
                 ++pictures, between_at = now;
                 if (save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
                     rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                    write_bmp(flips + 1, pixels.data(), f.width, f.height, "between");
+                    write_bmp(flips + 1, pixels, f.width, f.height, "between");
                 }
                 return;
             }
@@ -379,22 +390,27 @@ int main(int argc, char** argv) {
             if (last_flip != std::chrono::steady_clock::time_point{})
                 flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
             last_flip = now;
+            const uint64_t n = flips.load() + 1;  // only this sink advances the flip counter
             if (!f.rgba && now - between_at < flip_period) {
                 held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = between_at + flip_period / 2;
+                held_flip = n;
             } else {
                 // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
                 gpu_frame = f.gpu_frame;
                 frame_width = f.width, frame_height = f.height;
+                frame_flip = n;
+                held_frame = -1;
                 ++pictures;
             }
-            const uint64_t n = ++flips;
+            flips.store(n);
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
                 if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                write_bmp(n, f.rgba ? f.rgba : pixels.data(), f.width, f.height);
+                if (f.rgba) write_bmp(n, {f.rgba, size_t{f.width} * f.height * 4}, f.width, f.height);
+                else write_bmp(n, pixels, f.width, f.height);
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -482,7 +498,7 @@ int main(int argc, char** argv) {
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);
-            if (!frame.empty()) write_bmp(0, frame.data(), frame_width, frame_height);
+            if (!frame.empty()) write_bmp(0, frame, frame_width, frame_height);
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
@@ -546,18 +562,26 @@ int main(int argc, char** argv) {
         {
             // (A flip held back after an interpolated frame, once due.)
             const std::lock_guard lock(frame_mutex);
-            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
-                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
+            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due) {
+                gpu_frame = held_frame;
+                frame.clear();
+                frame_width = held_width;
+                frame_height = held_height;
+                frame_flip = held_flip;
+                held_frame = -1;
+                ++pictures;
+            }
         }
         if (pictures != shown) {
             int on_gpu = -1;
-            uint64_t candidate;
+            uint64_t candidate, candidate_flip;
             {
                 const std::lock_guard lock(frame_mutex);
                 on_gpu = gpu_frame;
                 if (on_gpu < 0) picture = frame;
                 width = frame_width, height = frame_height;
                 candidate = pictures;
+                candidate_flip = frame_flip;
             }
             bool presented;
             if (on_gpu >= 0) {
@@ -576,10 +600,12 @@ int main(int argc, char** argv) {
             shown = candidate;
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
-            if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
+            if (quiet && !save_shown.empty() && candidate_flip >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();
-                write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
-                save_shown.erase(save_shown.begin());
+                for (auto it = save_shown.begin(); it != save_shown.end() && *it <= candidate_flip;) {
+                    write_bmp(*it, pixels, o.width, o.height, "shown");
+                    it = save_shown.erase(it);
+                }
             }
         } else {
             display.present_again();

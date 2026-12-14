@@ -5,10 +5,13 @@
 // build tool). Paths and arguments are UTF-8 here.
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -98,6 +101,24 @@ private:
 
 // Starts and waits: the exit code, or why it couldn't start.
 std::expected<unsigned long, std::string> run(const Command& command);
+
+// Reap the child before returning, so the caller can remove its staging files.
+inline std::expected<unsigned long, std::string> run(const Command& command, const std::atomic<bool>* cancel) {
+    if (!cancel) return run(command);
+    if (cancel->load()) return std::unexpected("stopped");
+    auto process = Process::start(command);
+    if (!process) return std::unexpected(process.error());
+    while (process->running()) {
+        if (cancel->load()) {
+            process->terminate();
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    const auto code = process->wait();
+    if (cancel->load()) return std::unexpected("stopped");
+    return code;
+}
 
 // Ends every build tool still running (closing the launcher does the same).
 void stop_build_tools();

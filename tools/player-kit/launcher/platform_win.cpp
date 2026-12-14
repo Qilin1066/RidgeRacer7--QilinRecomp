@@ -239,12 +239,14 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return {};
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     // Windows' own tar.exe (Windows 10 1803 and later) reads zips.
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
-    const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log));
+    const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

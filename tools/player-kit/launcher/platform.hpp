@@ -57,7 +57,7 @@ std::expected<void, std::string> download(const std::string& url, const std::fil
                                           const std::atomic<bool>& cancel);
 // A release download unpacked into `into` (a .zip, .tar.gz or .dmg).
 std::expected<void, std::string> unpack(const std::filesystem::path& archive, const std::filesystem::path& into,
-                                        const std::filesystem::path& log);
+                                        const std::filesystem::path& log, const std::atomic<bool>* cancel = nullptr);
 // Packages the contents of a launcher-owned staging directory as a .tar.gz.
 std::expected<void, std::string> pack_staged(const std::filesystem::path& archive, const std::filesystem::path& from);
 

@@ -262,7 +262,9 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return transfer(url, {}, to, &received, &cancel);
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     const std::string name = archive.filename().string();
     std::error_code ec;
     fs::create_directories(into, ec);
@@ -279,13 +281,17 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
             if (it->path().extension() != ".app") continue;
             Command copy = tool("/usr/bin/ditto", {it->path().string(), (into / it->path().filename()).string()}, into, log);
             copy.append = true;
-            const auto copied = run(copy);
-            if (!copied || *copied != 0) result = std::unexpected(std::string("copying from the disk image failed"));
+            const auto copied = run(copy, cancel);
+            if (!copied || *copied != 0) {
+                result = std::unexpected(copied ? std::string("copying from the disk image failed") : copied.error());
+                break;
+            }
         }
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
         (void)run(detach);
         fs::remove(mount, ec);
+        if (cancel && cancel->load()) return std::unexpected("stopped");
         return result;
 #else
         return std::unexpected(std::string("a .dmg is a macOS download"));
@@ -293,7 +299,7 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log));
+    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

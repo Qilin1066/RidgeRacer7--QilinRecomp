@@ -227,11 +227,18 @@ void Post::make_fsr() {
     check(vkAllocateDescriptorSets(gpu.device, &ai, fsr_sets_), "vkAllocateDescriptorSets");
 }
 
+bool Post::fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) const {
+    return compute_ && w && h && out_w >= w && out_h >= h && (out_w > w || out_h > h) &&
+           out_w <= gpu_->properties.limits.maxImageDimension2D && out_h <= gpu_->properties.limits.maxImageDimension2D;
+}
+
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
-    const Gpu& gpu = *gpu_;
-    fsr = fsr && compute_ && out_w && out_h;
-    smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
+    smaa_ = fsr_ = false;
     Result r{source, w, h};
+    if (!source || !w || !h) return r;
+    const Gpu& gpu = *gpu_;
+    fsr = fsr && fsr_upscales(w, h, out_w, out_h);
+    smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
     if (!smaa && !fsr) return r;
     make_shared();
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

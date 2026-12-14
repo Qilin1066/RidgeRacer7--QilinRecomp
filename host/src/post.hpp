@@ -19,6 +19,7 @@ public:
     void destroy();
     // FSR's passes are compute shaders: not on a device whose queue has none.
     bool fsr_available() const { return compute_; }
+    bool fsr_upscales(uint32_t w, uint32_t h, uint32_t out_w, uint32_t out_h) const;
 
     struct Result {
         VkImageView view;

@@ -1042,7 +1042,8 @@ bool Display::Impl::show(Src main, const Src* second) {
     // The main picture's SMAA and FSR (FSR where it is shown larger than it is, and not at whole multiples, where its
     // pixels are the point): what the look samples is their result.
     const VkRect2D placed = d.place(dst_size, main.aspect, main.lines);
-    const bool fsr = d.picture.fsr && d.picture.scaling != Scaling::integer && (placed.extent.width > main.w || placed.extent.height > main.h);
+    const bool fsr = d.picture.fsr && d.picture.scaling != Scaling::integer &&
+                     d.post.fsr_upscales(main.w, main.h, placed.extent.width, placed.extent.height);
     const Post::Result shown = d.post.prepare(main.image ? main.view : d.frame.view, main.w, main.h, d.picture.smaa, fsr, placed.extent.width,
                                               placed.extent.height, d.picture.sharpness);
     VkDescriptorImageInfo ii[2]{

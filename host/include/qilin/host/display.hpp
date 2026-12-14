@@ -89,7 +89,7 @@ public:
     // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
     // layout, with sampled usage and a colour view, its work submitted to the
     // same queue before this call), the same way. It's left as it was given.
-    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    bool present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines, bool new_picture = true);
     // Two pictures: the television's, placed as above, and a second (the
     // one) in the window's bottom-right corner over it, at the size
     // set_inset gives (not drawn while that is 0). Uploaded, or drawn on this

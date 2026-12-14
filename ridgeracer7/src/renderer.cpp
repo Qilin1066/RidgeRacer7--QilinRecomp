@@ -3794,7 +3794,8 @@ void submit_flip_commands(Renderer& r) {
 namespace {
 // A flip's picture: an image (a surface's in TRANSFER_SRC_OPTIMAL, as the flush before left it; or FSR 3's frame made, in
 // GENERAL) copied into the next of the frames' images, in the flip's command buffer (begun). Its number. g_pending_mutex held.
-int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, uint32_t height, uint32_t decimate = 1) {
+int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, uint32_t height,
+               std::unique_lock<std::mutex>& frames_lock, uint32_t decimate = 1) {
     const uint32_t source_width = width, source_height = height;
     width = std::max(1u, width / decimate);
     height = std::max(1u, height / decimate);
@@ -3803,18 +3804,16 @@ int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, 
     // (Three in turn; six with interpolated frames, two a flip, so that each is kept as long.)
     r.next_frame = (r.next_frame + 1) % (g_interpolate.load(std::memory_order_relaxed) || r.fsr3.fg ? r.frames.size() : 3);
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
-    if (f.image.image && (f.image.width != width || f.image.height != height)) {
-        // (A new size: rare. The window may still be showing the old one, or about to.)
-        const std::lock_guard frames_lock(g_frames_mutex);
-        {
+    if (!f.image.image || f.image.width != width || f.image.height != height) {
+        // Keep the new handles private until the copy has been submitted.
+        if (!frames_lock.owns_lock()) frames_lock = std::unique_lock(g_frames_mutex);
+        if (f.image.image) {
             const std::lock_guard queue_lock(*r.queue);
             host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
+            vkDestroyImageView(gpu.device, f.opaque, nullptr);
+            f.image.destroy(gpu);
+            f = {};
         }
-        vkDestroyImageView(gpu.device, f.opaque, nullptr);
-        f.image.destroy(gpu);
-        f = {};
-    }
-    if (!f.image.image) {
         f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM,
                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -3884,10 +3883,11 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         const std::lock_guard lock(g_pending_mutex);
         if (!surface.pending) return false;
         begin_flip_commands(r);  // (no batch runs while the lock is held)
-        if (between) between_index = frame_from(r, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height);
+        std::unique_lock<std::mutex> frames_lock;
+        if (between) between_index = frame_from(r, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, frames_lock);
         else if (generating && fsr3_make_between(r, surface, width, height))
-            between_index = frame_from(r, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height);
-        index = frame_from(r, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, decimate);
+            between_index = frame_from(r, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, frames_lock);
+        index = frame_from(r, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, frames_lock, decimate);
         submit_flip_commands(r);
     }
     if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
@@ -3895,9 +3895,10 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     return true;
 }
 
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view) {
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height) {
     const Renderer::FrameImage& f = g_renderer->frames.at(static_cast<size_t>(gpu_frame));
     image = f.image.image, view = f.opaque;
+    width = f.image.width, height = f.image.height;
 }
 
 std::mutex& renderer_frames_mutex() { return g_frames_mutex; }

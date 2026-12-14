@@ -1150,7 +1150,8 @@ bool Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
     return shown;
 }
 
-bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
+bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                            bool new_picture) {
     Impl& d = *impl_;
     if (!image || !view || !picture_size_fits(width, height, d.gpu.properties.limits.maxImageDimension2D)) {
         d.counting = false;
@@ -1162,8 +1163,8 @@ bool Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
     }
     check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     const bool shown = d.show({image, view, width, height, aspect, lines}, nullptr);
-    if (shown) d.count_new();
-    else d.counting = false;
+    if (!shown) d.counting = false;
+    else if (new_picture) d.count_new();
     return shown;
 }
 

@@ -267,7 +267,7 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
 // A picture renderer_flip made: its image (TRANSFER_SRC_OPTIMAL, sampled; its copy submitted to the queue before the
 // flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later (and the frames
 // between them).
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view);
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height);
 // Held from renderer_frame_image until the picture is presented: a flip of a new size, which makes its picture's image
 // again, waits for it.
 std::mutex& renderer_frames_mutex();

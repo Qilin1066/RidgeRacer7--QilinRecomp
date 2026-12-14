@@ -476,6 +476,7 @@ int main(int argc, char** argv) {
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
     uint64_t shown = 0;
+    int shown_gpu = -1;
     std::vector<uint8_t> picture;
     const std::vector<Press> presses = presses_asked();
     uint32_t width = 0, height = 0;
@@ -507,6 +508,14 @@ int main(int argc, char** argv) {
             }
         }
     }).detach();
+    const auto show_gpu = [&](int slot, bool new_picture) {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t gpu_width = 0, gpu_height = 0;
+        const std::lock_guard frames(rr7::renderer_frames_mutex());
+        rr7::renderer_frame_image(slot, image, view, gpu_width, gpu_height);
+        return display.present_image(image, view, gpu_width, gpu_height, 16.0f / 9.0f, gpu_height, new_picture);
+    };
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
@@ -633,21 +642,14 @@ int main(int argc, char** argv) {
                 candidate = pictures;
                 candidate_flip = frame_flip;
             }
-            bool presented;
-            if (on_gpu >= 0) {
-                VkImage image = VK_NULL_HANDLE;
-                VkImageView view = VK_NULL_HANDLE;
-                const std::lock_guard frames(rr7::renderer_frames_mutex());
-                rr7::renderer_frame_image(on_gpu, image, view);
-                presented = display.present_image(image, view, width, height, 16.0f / 9.0f, height);
-            } else {
-                presented = display.present(width, height, picture.data(), 16.0f / 9.0f, height);
-            }
+            const bool presented = on_gpu >= 0 ? show_gpu(on_gpu, true) :
+                display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             if (!presented) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
             shown = candidate;
+            shown_gpu = on_gpu;
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
             if (quiet && !save_shown.empty() && candidate_flip >= *save_shown.begin()) {
@@ -657,6 +659,8 @@ int main(int argc, char** argv) {
                     it = save_shown.erase(it);
                 }
             }
+        } else if (shown_gpu >= 0) {
+            show_gpu(shown_gpu, false);
         } else {
             display.present_again();
         }

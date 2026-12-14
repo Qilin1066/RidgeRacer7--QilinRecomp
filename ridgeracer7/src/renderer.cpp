@@ -754,6 +754,8 @@ struct Renderer {
     uint32_t area_width = 0, area_height = 0;  // and its area
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     bool depth_sampled = false;                   // and the GPU samples it (FSR 3 reads the scene's depth)
+    bool reported_missing_depth_bounds = false;
+    bool reported_missing_logic_op = false;
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
     float area_xk = 1.0f;  // the rendering instance's image pixels across to the game's
@@ -3628,6 +3630,10 @@ void renderer_draw(const Draw& d) {
     lap(DrawStep::rendering);
     // What the draw binds and sets, where it differs from what the command buffer has.
     const VkPrimitiveTopology topology = vulkan_topology(assembly->topology);
+    if (d.logic && !gpu.logic_op && !r.reported_missing_logic_op) {
+        r.reported_missing_logic_op = true;
+        qilin::rt::log("renderer: this GPU uses a colour write fallback for logic operations");
+    }
     const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats));
     if (!pipeline) {
         // The graphics driver refused to make this draw's pipeline (said in the log, once for each: renderer_pipelines.cpp).
@@ -3637,9 +3643,14 @@ void renderer_draw(const Draw& d) {
     }
     if (pipeline != bound.pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
     lap(DrawStep::pipeline);
-    DynamicState dynamic = dynamic_state(d, topology, *raster, gpu.depth_bounds);
+    const bool bounds_dynamic = r.cache.bounds_dynamic();
+    if (d.depth_bounds && !bounds_dynamic && !r.reported_missing_depth_bounds) {
+        r.reported_missing_depth_bounds = true;
+        qilin::rt::log("renderer: draws continue with depth bounds disabled because this GPU doesn't support the test");
+    }
+    DynamicState dynamic = dynamic_state(d, topology, *raster, bounds_dynamic);
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
-    set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, r.cache.bounds_dynamic());
+    set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic);
     bound.dynamic = dynamic, bound.have_dynamic = true;
     VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
     if (scene) {

@@ -13,6 +13,8 @@
 //     --expect-ahead  fails unless every pipeline drawn with was made ahead (a second run on the same folder)
 //     --native-write  checks that native output holds off page changes until its guard is released
 //     --float-textures  checks X32_FLOAT image formats, remapped views and exact upload bytes
+//     --depth-bounds or --depth-bounds-fallback  checks draws on GPUs with or without depth bounds
+//     --optional-features or --optional-features-fallback  checks logic operations and sampler limits
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -45,6 +47,14 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
+enum class DepthBoundsCase { none, supported, unavailable };
+DepthBoundsCase g_depth_bounds = DepthBoundsCase::none;
+constexpr float kBoundsMin = 0.25f, kBoundsMax = 0.75f;
+enum class OptionalFeatures { none, supported, unavailable };
+OptionalFeatures g_optional_features = OptionalFeatures::none;
+constexpr std::array<uint32_t, 3> kGuestLogic{0x1503, 0x1505, 0x1506};
+constexpr std::array<VkLogicOp, 3> kVulkanLogic{VK_LOGIC_OP_COPY, VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_XOR};
+bool g_checked_positive_bias = false, g_checked_negative_bias = false;
 uint32_t g_float_images = 0, g_float_views = 0, g_float_remapped_views = 0, g_float_uploads = 0;
 std::unordered_map<VkImage, VkFormat> g_image_formats;
 constexpr uint32_t kIo = 0x20000000u, kIoSize = 16u << 20;  // main memory the RSX reads: the command stream
@@ -271,6 +281,23 @@ void digest_draw(uint32_t vertices) {
     if (p.dynamic & kBoundsTest) s.bounds = d.bounds;
     if (p.dynamic & kBounds) s.bounds_min = d.bounds_min, s.bounds_max = d.bounds_max;
     if (p.dynamic & kStencilTest) s.stencil = d.stencil;
+    if (g_depth_bounds != DepthBoundsCase::none) {
+        const bool supported = g_depth_bounds == DepthBoundsCase::supported;
+        const auto bounds_states = p.dynamic & (kBoundsTest | kBounds);
+        const auto expected_states = supported ? kBoundsTest | kBounds : 0u;
+        if (bounds_states != expected_states || s.bounds != (supported ? VK_TRUE : VK_FALSE) ||
+            (supported && (s.bounds_min != kBoundsMin || s.bounds_max != kBoundsMax)) ||
+            !s.depth_test || !s.depth_write || !s.stencil)
+            qilin::rt::fatal("the draw has incorrect depth bounds, depth or stencil state");
+    }
+    if (g_optional_features != OptionalFeatures::none) {
+        const auto op = kVulkanLogic[((g_vk_draws - 1) % kDraws) % kVulkanLogic.size()];
+        if (g_optional_features == OptionalFeatures::supported) {
+            if (!p.logic || p.logic_op != op || p.blend.colorWriteMask != 15u) qilin::rt::fatal("incorrect hardware logic operation");
+        } else if (p.logic || p.blend.blendEnable || p.blend.colorWriteMask != (op == VK_LOGIC_OP_NO_OP ? 0u : 15u)) {
+            qilin::rt::fatal("incorrect logic operation fallback");
+        }
+    }
     if (p.dynamic & kBiasEnable) s.bias = d.bias;
     if (p.dynamic & kBias) s.bias_constant = d.bias_constant, s.bias_clamp = d.bias_clamp, s.bias_slope = d.bias_slope;
     const std::pair<VkStencilOpState*, const VkStencilOpState*> faces[2] = {{&s.stencil_front, &d.stencil_front}, {&s.stencil_back, &d.stencil_back}};
@@ -367,6 +394,16 @@ void stub_vulkan() {
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
     vkCreateSampler = [](VkDevice, const VkSamplerCreateInfo* info, const VkAllocationCallbacks*, VkSampler* out) {
+        if (g_optional_features != OptionalFeatures::none && info->mipLodBias != 0.0f) {
+            const bool supported = g_optional_features == OptionalFeatures::supported;
+            if ((info->mipLodBias != 2.0f && info->mipLodBias != -2.0f) ||
+                info->minLod != 3.0f || info->maxLod != 3.0f ||
+                info->anisotropyEnable != (supported ? VK_TRUE : VK_FALSE) ||
+                info->maxAnisotropy != (supported ? 4.0f : 1.0f))
+                qilin::rt::fatal("incorrect sampler limits or anisotropy fallback");
+            if (info->mipLodBias > 0.0f) g_checked_positive_bias = true;
+            else g_checked_negative_bias = true;
+        }
         digest_value(info->magFilter), digest_value(info->minFilter), digest_value(info->addressModeU), digest_value(info->maxLod);
         return *out = fake_handle<VkSampler>(), VK_SUCCESS;
     };
@@ -443,8 +480,14 @@ void stub_vulkan() {
     vkCmdSetDepthTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.depth_test = v; };
     vkCmdSetDepthWriteEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.depth_write = v; };
     vkCmdSetDepthCompareOp = [](VkCommandBuffer, VkCompareOp v) { g_bound.dynamic.depth_compare = v; };
-    vkCmdSetDepthBoundsTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.bounds = v; };
-    vkCmdSetDepthBounds = [](VkCommandBuffer, float lo, float hi) { g_bound.dynamic.bounds_min = lo, g_bound.dynamic.bounds_max = hi; };
+    vkCmdSetDepthBoundsTestEnable = [](VkCommandBuffer, VkBool32 v) {
+        if (g_depth_bounds == DepthBoundsCase::unavailable) qilin::rt::fatal("set depth bounds enable without the feature");
+        g_bound.dynamic.bounds = v;
+    };
+    vkCmdSetDepthBounds = [](VkCommandBuffer, float lo, float hi) {
+        if (g_depth_bounds == DepthBoundsCase::unavailable) qilin::rt::fatal("set depth bounds without the feature");
+        g_bound.dynamic.bounds_min = lo, g_bound.dynamic.bounds_max = hi;
+    };
     vkCmdSetStencilTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.stencil = v; };
     vkCmdSetDepthBiasEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.bias = v; };
     vkCmdSetDepthBias = [](VkCommandBuffer, float constant, float clamp, float slope) {
@@ -759,6 +802,10 @@ std::vector<uint32_t> frame_commands() {
     s.method(0x1d88, {kHeight | 1u << 12});
     s.method(0x08c0, {kWidth << 16, kHeight << 16});
     s.method(0x0324, {0x01010101u});
+    if (g_depth_bounds != DepthBoundsCase::none) {
+        s.method(0x0328, {1, 0xff, 0x207, 1, 0xff, 0x1e00, 0x1e00, 0x1e00});
+        s.method(0x0380, {1, f(kBoundsMin), f(kBoundsMax)});
+    }
     s.method(0x1454, {1});
     s.method(0x1d8c, {0xffffff00u, 0x00000000u});  // the clear values
     s.method(0x1d98, {0x0fff0000u, 0x0fff0000u});
@@ -772,6 +819,8 @@ std::vector<uint32_t> frame_commands() {
         if (d % 4 == 0) s.method(0x0a6c, {0x203u + d / 4 % 2, 1, 1});            // depth function, mask, test
         if (d % 10 == 0) s.method(0x0310, {d / 10 % 2, 0x03030302u, 0x03030303u});  // blending
         if (d % 10 == 0) s.method(0x0320, {0x80068006u});
+        if (g_optional_features != OptionalFeatures::none)
+            s.method(0x0374, {1, kGuestLogic[d % kGuestLogic.size()]});
         if (d % 20 == 0) s.method(0x1830, {0x405u, 0x901u});
         if (d % 20 == 0) s.method(0x183c, {d / 20 % 2});
         if (d % 7 == 0) s.method(0x08c0, {(kWidth - d % 64) << 16, kHeight << 16});
@@ -796,6 +845,10 @@ std::vector<uint32_t> frame_commands() {
             s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
             s.method(0x1840 + 4 * u, {1u << 20});
+            if (g_optional_features != OptionalFeatures::none) {
+                s.method(0x1a0c + 32 * u, {0x80000000u | 768u << 19 | 256u << 7 | 7u << 4});
+                s.method(0x1a14 + 32 * u, {0x02060000u | (d % 2 == 0 ? 0x0800u : 0x1800u)});
+            }
             if (g_float_textures) {
                 s.method(0x1a04 + 32 * u, {0x0001bc29u});  // issue #7: X32_FLOAT, linear
                 s.method(0x1a10 + 32 * u, {which % 2 ? 0xa1e4u : 0xaae4u});
@@ -895,8 +948,14 @@ int main(int argc, char** argv) {
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
+        else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
+        else if (a == "--depth-bounds-fallback") g_depth_bounds = DepthBoundsCase::unavailable;
+        else if (a == "--optional-features") g_optional_features = OptionalFeatures::supported;
+        else if (a == "--optional-features-fallback") g_optional_features = OptionalFeatures::unavailable;
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] "
+                                 "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
+                                 "[--pipelines FOLDER [--expect-ahead]]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -913,7 +972,11 @@ int main(int argc, char** argv) {
     gpu.properties.limits.minUniformBufferOffsetAlignment = 256, gpu.properties.limits.optimalBufferCopyOffsetAlignment = 16;
     gpu.properties.limits.maxUniformBufferRange = 65536, gpu.properties.limits.timestampPeriod = 1.0f;
     vkGetPhysicalDeviceMemoryProperties(gpu.physical, &gpu.memory);
-    gpu.fill_non_solid = gpu.logic_op = gpu.clip_distance = gpu.depth_bounds = true;
+    gpu.fill_non_solid = gpu.clip_distance = true;
+    gpu.depth_bounds = g_depth_bounds != DepthBoundsCase::unavailable;
+    gpu.logic_op = g_optional_features != OptionalFeatures::unavailable;
+    gpu.max_anisotropy = g_optional_features == OptionalFeatures::supported ? 4.0f : 1.0f;
+    gpu.properties.limits.maxSamplerLodBias = 2.0f;
     static std::mutex queue;
     rr7::renderer_start(gpu, queue, pipelines);
     rr7::renderer_pipelines_wait();
@@ -1068,6 +1131,8 @@ int main(int argc, char** argv) {
     }
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
     if (g_vk_draws != uint64_t{kDraws} * (uint64_t{frames} + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
+    if (g_optional_features != OptionalFeatures::none && (!g_checked_positive_bias || !g_checked_negative_bias))
+        return std::fprintf(stderr, "both sampler LOD bias limits must be exercised\n"), 1;
     if (g_float_textures) {
         if (!g_float_images || !g_float_views || !g_float_remapped_views || !g_float_uploads)
             return std::fprintf(stderr, "float texture path was not exercised completely\n"), 1;

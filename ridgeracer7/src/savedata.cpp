@@ -85,7 +85,8 @@ bool good_name(const std::string& name) {
     return !name.empty() && name.size() < 32 && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == name.npos;
 }
 bool good_file_name(const std::string& name) {
-    return !name.empty() && name.size() <= 12 && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == name.npos;
+    return !name.empty() && name != "." && name != ".." && name.size() <= 12 &&
+           name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == name.npos;
 }
 
 uint32_t kilobytes(uintmax_t bytes) { return static_cast<uint32_t>((bytes + 1023) / 1024); }

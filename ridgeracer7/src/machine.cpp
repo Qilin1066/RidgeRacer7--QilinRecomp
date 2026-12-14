@@ -207,24 +207,35 @@ uint32_t native_function(void (*handler)(Cpu&)) {
     return descriptor;
 }
 
-void commit(uint32_t address, uint32_t size) {
+bool try_commit(uint32_t address, uint32_t size) {
     // (Committing pages makes them readable again: a surface still to be written back there is written back first, or
     // its pages would be readable while the renderer takes them for unreadable, and a later fault would write the old
     // picture over what the game put there since.)
     renderer_guest_access(address, size);
-    if (!g_machine->space.commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
+    return g_machine->space.commit(address, size);
 }
 
-uint32_t allocate(uint32_t size, uint32_t alignment) {
+void commit(uint32_t address, uint32_t size) {
+    if (!try_commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
+}
+
+uint32_t try_allocate(uint32_t size, uint32_t alignment) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
-    const uint32_t at = (g_machine->next_allocation + alignment - 1) & ~(alignment - 1);
-    if (size > kRuntimeAreaEnd - at) fatal("the runtime's own area of guest memory is full (%u more bytes wanted)", size);
-    commit(at, size ? size : 1);
+    if (!alignment || (alignment & (alignment - 1))) return 0;
+    const uint64_t aligned = (uint64_t{g_machine->next_allocation} + alignment - 1) & ~(uint64_t{alignment} - 1);
+    const uint32_t commit_size = size ? size : 1;
+    if (aligned >= kRuntimeAreaEnd || commit_size > kRuntimeAreaEnd - aligned) return 0;
+    const auto at = static_cast<uint32_t>(aligned);
+    if (!try_commit(at, commit_size)) return 0;
     g_machine->next_allocation = at + size;
     return at;
 }
 
+uint32_t allocate(uint32_t size, uint32_t alignment) {
+    if (const uint32_t at = try_allocate(size, alignment)) return at;
+    fatal("the runtime could not allocate %u bytes of guest memory with alignment %u", size, alignment);
+}
 int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functions, std::span<const qilin::rt::LiftedSpuProgram> spu_programs, GameInfo info) {
     Machine machine;
     g_machine = &machine;

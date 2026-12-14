@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -122,6 +123,7 @@ private:
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,
 // so 40 ms too much drains in about 10 s.
 inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
     const double err = (smoothed_ms - target_ms) / target_ms;
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }

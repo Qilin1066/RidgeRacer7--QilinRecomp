@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -34,14 +36,23 @@ namespace {
 using qilin::rt::fatal;
 
 // The library's errors (the SDK's CELL_FONT_ERROR_...).
-constexpr uint64_t kInvalidParameter = 0x80540002u, kUninitialised = 0x80540003u, kAlreadyInitialised = 0x80540004u, kRendererUnbound = 0x80540021u;
+constexpr uint64_t kInvalidParameter = 0x80540002u, kUninitialised = 0x80540003u, kInitialiseFailed = 0x80540004u,
+                   kAlreadyInitialised = 0x80540006u, kUnsupportedSet = 0x80540008u, kReadFailed = 0x8054000au,
+                   kFontOpenFailed = 0x8054000bu, kAlreadyOpen = 0x8054000fu, kNoCode = 0x80540011u, kNoGlyph = 0x80540012u,
+                   kRendererBound = 0x80540020u, kRendererUnbound = 0x80540021u, kRendererAllocationFailed = 0x80540023u,
+                   kUnsupportedSurface = 0x80540040u;
 
 constexpr uint32_t kFontMagic = 0x51464e54u, kRendererMagic = 0x5146524eu;  // what marks the game's structures as holding one of ours
 
+struct DoneFace {
+    void operator()(FT_Face face) const { FT_Done_Face(face); }
+};
+using Face = std::unique_ptr<FT_FaceRec, DoneFace>;
+
 struct Font {
     std::vector<std::vector<uint8_t>> files;  // a set's fonts, as read (FreeType reads from these)
-    std::vector<FT_Face> faces;               // in the order a glyph is looked for
-    float scale_w = 0, scale_h = 0;
+    std::vector<Face> faces;                  // in the order a glyph is looked for
+    FT_F26Dot6 scale_w = 0, scale_h = 0;
     uint32_t renderer = 0;  // bound to this renderer, or 0
 };
 struct Renderer {
@@ -54,6 +65,7 @@ uint32_t g_library = 0;  // the rasteriser's handle, in guest memory: the game h
 FT_Library g_freetype = nullptr;
 std::map<uint32_t, Font> g_fonts;
 std::map<uint32_t, Renderer> g_renderers;
+std::multimap<uint32_t, uint32_t> g_free_images;
 uint32_t g_next_id = 1;
 
 // The font sets this runtime knows, by the SDK's number for them, and the firmware's files each is made of.
@@ -70,31 +82,78 @@ constexpr FontSet kFontSets[] = {
 
 void store_float(uint32_t address, float value) { store32(address, std::bit_cast<uint32_t>(value)); }
 
+bool font_span(uint32_t address, uint64_t size) {
+    return address && size <= (uint64_t{1} << 32) - address;
+}
+
+uint64_t check_library(uint32_t address) {
+    if (!g_initialised || !g_library) return kUninitialised;
+    return address == g_library ? kOk : kInvalidParameter;
+}
+
 Font* font_of(uint32_t structure) {
-    if (!structure || load32(structure) != kFontMagic) return nullptr;
+    if (!font_span(structure, 8) || load32(structure) != kFontMagic) return nullptr;
     const auto it = g_fonts.find(load32(structure + 4));
     return it == g_fonts.end() ? nullptr : &it->second;
 }
 Renderer* renderer_of(uint32_t structure) {
-    if (!structure || load32(structure) != kRendererMagic) return nullptr;
+    if (!font_span(structure, 8) || load32(structure) != kRendererMagic) return nullptr;
     const auto it = g_renderers.find(load32(structure + 4));
     return it == g_renderers.end() ? nullptr : &it->second;
 }
 
-void apply_scale(Font& font) {
-    for (const FT_Face face : font.faces)
-        if (FT_Set_Char_Size(face, std::lround(font.scale_w * 64), std::lround(font.scale_h * 64), 72, 72))
-            fatal("the font library can't set a font to %g by %g pixels", static_cast<double>(font.scale_w), static_cast<double>(font.scale_h));
+void release_image(Renderer& renderer) {
+    if (renderer.image) g_free_images.emplace(renderer.capacity, renderer.image);
+    renderer = {};
 }
+
+bool allocate_image(Renderer& renderer, uint64_t pixels) {
+    if (pixels <= renderer.capacity) return true;
+    if (pixels > kRuntimeAreaEnd - kRuntimeArea) return false;
+    const uint32_t size = std::max(static_cast<uint32_t>(pixels), 0x4000u);
+    Renderer next;
+    const auto reusable = g_free_images.lower_bound(size);
+    if (reusable != g_free_images.end()) {
+        next = {reusable->second, reusable->first};
+        g_free_images.erase(reusable);
+    } else {
+        next = {try_allocate(size, 16), size};
+        if (!next.image) return false;
+    }
+    release_image(renderer);
+    renderer = next;
+    return true;
+}
+
+bool apply_scale(Font& font, double width, double height) {
+    const double limit = static_cast<double>(std::numeric_limits<FT_F26Dot6>::max());
+    const double w = std::round(width * 64), h = std::round(height * 64);
+    if (!std::isfinite(w) || !std::isfinite(h) || w < 0 || h < 0 || w >= limit || h >= limit) return false;
+    const auto new_w = static_cast<FT_F26Dot6>(w), new_h = static_cast<FT_F26Dot6>(h);
+    for (const auto& face : font.faces) {
+        if (FT_Set_Char_Size(face.get(), new_w, new_h, 72, 72)) {
+            for (const auto& previous : font.faces) {
+                if (previous == face) break;
+                FT_Set_Char_Size(previous.get(), font.scale_w, font.scale_h, 72, 72);
+            }
+            return false;
+        }
+    }
+    font.scale_w = new_w;
+    font.scale_h = new_h;
+    return true;
+}
+
+bool unicode_scalar(uint32_t code) { return code <= 0x10ffff && (code < 0xd800 || code > 0xdfff); }
 
 // The face of the font that has this character, with its glyph loaded; null if none has it.
 FT_Face load_glyph(Font& font, uint32_t code, bool render) {
-    for (const FT_Face face : font.faces) {
-        const FT_UInt index = FT_Get_Char_Index(face, code);
+    for (const auto& face : font.faces) {
+        const FT_UInt index = FT_Get_Char_Index(face.get(), code);
         if (!index) continue;
-        if (FT_Load_Glyph(face, index, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) fatal("the font library can't load the glyph of character U+%04X", code);
-        if (render && FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL)) fatal("the font library can't draw the glyph of character U+%04X", code);
-        return face;
+        if (FT_Load_Glyph(face.get(), index, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
+        if (render && FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL)) continue;
+        return face.get();
     }
     return nullptr;
 }
@@ -120,7 +179,10 @@ void cellFontInitializeWithRevision(Cpu& c) {
         c.r[3] = kAlreadyInitialised;
         return;
     }
-    if (FT_Init_FreeType(&g_freetype)) fatal("FreeType wouldn't start");
+    if (FT_Init_FreeType(&g_freetype)) {
+        c.r[3] = kInitialiseFailed;
+        return;
+    }
     g_initialised = true;
     c.r[3] = kOk;
 }
@@ -129,7 +191,7 @@ void cellFontInitializeWithRevision(Cpu& c) {
 // Makes the rasteriser the library draws with, and hands back a handle to it.
 void cellFontInitLibraryFreeTypeWithRevision(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[5]);
-    if (!c.r[4] || !out) {
+    if (!c.r[4] || !font_span(out, 4)) {
         c.r[3] = kInvalidParameter;
         return;
     }
@@ -138,8 +200,28 @@ void cellFontInitLibraryFreeTypeWithRevision(Cpu& c) {
         c.r[3] = kUninitialised;
         return;
     }
-    if (!g_library) g_library = allocate(16, 16);
+    if (!g_library) g_library = try_allocate(16, 16);
+    if (!g_library) {
+        c.r[3] = kInitialiseFailed;
+        return;
+    }
     store32(out, g_library);
+    c.r[3] = kOk;
+}
+
+void cellFontEnd(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    if (!g_initialised) {
+        c.r[3] = kUninitialised;
+        return;
+    }
+    g_fonts.clear();
+    for (auto& [id, renderer] : g_renderers) release_image(renderer);
+    g_renderers.clear();
+    FT_Done_FreeType(g_freetype);
+    g_freetype = nullptr;
+    g_library = 0;
+    g_initialised = false;
     c.r[3] = kOk;
 }
 
@@ -148,11 +230,19 @@ void cellFontInitLibraryFreeTypeWithRevision(Cpu& c) {
 // sizes on a console; here the buffer is the runtime's and grows as glyphs need.)
 void cellFontCreateRenderer(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[5]);
-    if (!c.r[3] || !c.r[4] || !out) {
+    if (!c.r[4] || !font_span(out, 8)) {
         c.r[3] = kInvalidParameter;
         return;
     }
     const std::lock_guard lock(g_mutex);
+    if (const auto error = check_library(static_cast<uint32_t>(c.r[3])); error != kOk) {
+        c.r[3] = error;
+        return;
+    }
+    if (renderer_of(out)) {
+        c.r[3] = kAlreadyOpen;
+        return;
+    }
     const uint32_t id = g_next_id++;
     g_renderers.emplace(id, Renderer{});
     store32(out, kRendererMagic);
@@ -164,12 +254,18 @@ void cellFontCreateRenderer(Cpu& c) {
 void cellFontDestroyRenderer(Cpu& c) {
     const uint32_t structure = static_cast<uint32_t>(c.r[3]);
     const std::lock_guard lock(g_mutex);
-    if (!renderer_of(structure)) {
+    Renderer* renderer = renderer_of(structure);
+    if (!renderer) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    g_renderers.erase(load32(structure + 4));
+    const uint32_t id = load32(structure + 4);
+    for (auto& [font_id, font] : g_fonts)
+        if (font.renderer == id) font.renderer = 0;
+    release_image(*renderer);
+    g_renderers.erase(id);
     store32(structure, 0);
+    store32(structure + 4, 0);
     c.r[3] = kOk;
 }
 
@@ -184,35 +280,57 @@ uint32_t add_font(uint32_t structure, Font font) {
 // cellFontOpenFontset(library, CellFontType* {type, map}, CellFont* font): one of the console's own sets of fonts.
 void cellFontOpenFontset(Cpu& c) {
     const uint32_t type_at = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
-    if (!c.r[3] || !type_at || !out) {
+    if (!font_span(type_at, 8) || !font_span(out, 8)) {
         c.r[3] = kInvalidParameter;
+        return;
+    }
+    const std::lock_guard lock(g_mutex);
+    if (const auto error = check_library(static_cast<uint32_t>(c.r[3])); error != kOk) {
+        c.r[3] = error;
+        return;
+    }
+    if (font_of(out)) {
+        c.r[3] = kAlreadyOpen;
         return;
     }
     const uint32_t type = load32(type_at), map = load32(type_at + 4);
     const FontSet* set = nullptr;
     for (const FontSet& s : kFontSets)
         if (s.type == type) set = &s;
-    if (!set) fatal("the game opens the console's font set %#x (map %#x), which this runtime doesn't know yet", type, map);
-    if (map != 1) fatal("the game opens font set %#x with character map %#x, which this runtime doesn't know (only Unicode, 1)", type, map);
+    if (!set || map != 1) {
+        c.r[3] = kUnsupportedSet;
+        return;
+    }
     if (game().flash.empty())
         fatal("the game needs the console's own fonts, and no system software folder was given or found: start with --flash <dev_flash> (docs/runtime.md says how to get one)");
-    const std::lock_guard lock(g_mutex);
     Font font;
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
-        std::FILE* file = qilin::open_file(path, "rb");
+        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(qilin::open_file(path, "rb"), std::fclose);
         if (!file) fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         std::vector<uint8_t> bytes;
         uint8_t block[65536];
-        for (size_t n; (n = std::fread(block, 1, sizeof block, file)) > 0;) bytes.insert(bytes.end(), block, block + n);
-        std::fclose(file);
+        for (size_t n; (n = std::fread(block, 1, sizeof block, file.get())) > 0;) {
+            if (n > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()) - bytes.size()) {
+                c.r[3] = kReadFailed;
+                return;
+            }
+            bytes.insert(bytes.end(), block, block + n);
+        }
+        if (std::ferror(file.get())) {
+            c.r[3] = kReadFailed;
+            return;
+        }
         font.files.push_back(std::move(bytes));
     }
     for (const auto& bytes : font.files) {
         FT_Face face;
-        if (FT_New_Memory_Face(g_freetype, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &face)) fatal("FreeType can't read one of the fonts of set %#x", type);
-        font.faces.push_back(face);
+        if (FT_New_Memory_Face(g_freetype, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &face)) {
+            c.r[3] = kFontOpenFailed;
+            return;
+        }
+        font.faces.push_back(Face(face));
     }
     add_font(out, std::move(font));
     c.r[3] = kOk;
@@ -222,16 +340,28 @@ void cellFontOpenFontset(Cpu& c) {
 // (It is read where it is, as on the console: the game keeps it there while the font is open.)
 void cellFontOpenFontMemory(Cpu& c) {
     const uint32_t address = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]), sub = static_cast<uint32_t>(c.r[6]), out = static_cast<uint32_t>(c.r[8]);
-    if (!c.r[3] || !address || !size || !out) {
+    if (!size || !font_span(address, size) || !font_span(out, 8) ||
+        size > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()) ||
+        sub > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max())) {
         c.r[3] = kInvalidParameter;
         return;
     }
     const std::lock_guard lock(g_mutex);
+    if (const auto error = check_library(static_cast<uint32_t>(c.r[3])); error != kOk) {
+        c.r[3] = error;
+        return;
+    }
+    if (font_of(out)) {
+        c.r[3] = kAlreadyOpen;
+        return;
+    }
     FT_Face face;
-    if (FT_New_Memory_Face(g_freetype, guest_memory() + address, static_cast<FT_Long>(size), static_cast<FT_Long>(sub), &face))
-        fatal("FreeType can't read the font the game holds at %08x (%u bytes, sub-font %u)", address, size, sub);
+    if (FT_New_Memory_Face(g_freetype, guest_memory() + address, static_cast<FT_Long>(size), static_cast<FT_Long>(sub), &face)) {
+        c.r[3] = kFontOpenFailed;
+        return;
+    }
     Font font;
-    font.faces.push_back(face);
+    font.faces.push_back(Face(face));
     add_font(out, std::move(font));
     c.r[3] = kOk;
 }
@@ -245,9 +375,9 @@ void cellFontCloseFont(Cpu& c) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    for (const FT_Face face : font->faces) FT_Done_Face(face);
     g_fonts.erase(load32(structure + 4));
     store32(structure, 0);
+    store32(structure + 4, 0);
     c.r[3] = kOk;
 }
 
@@ -259,10 +389,7 @@ void cellFontSetScalePixel(Cpu& c) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    font->scale_w = static_cast<float>(c.f[1]);
-    font->scale_h = static_cast<float>(c.f[2]);
-    apply_scale(*font);
-    c.r[3] = kOk;
+    c.r[3] = apply_scale(*font, c.f[1], c.f[2]) ? kOk : kInvalidParameter;
 }
 
 // cellFontBindRenderer(font, renderer), cellFontUnbindRenderer(font)
@@ -272,6 +399,10 @@ void cellFontBindRenderer(Cpu& c) {
     const uint32_t renderer = static_cast<uint32_t>(c.r[4]);
     if (!font || !renderer_of(renderer)) {
         c.r[3] = kInvalidParameter;
+        return;
+    }
+    if (font->renderer) {
+        c.r[3] = kRendererBound;
         return;
     }
     font->renderer = load32(renderer + 4);
@@ -284,6 +415,10 @@ void cellFontUnbindRenderer(Cpu& c) {
         c.r[3] = kInvalidParameter;
         return;
     }
+    if (!font->renderer) {
+        c.r[3] = kRendererUnbound;
+        return;
+    }
     font->renderer = 0;
     c.r[3] = kOk;
 }
@@ -292,23 +427,27 @@ void cellFontUnbindRenderer(Cpu& c) {
 // The surface: buffer, bytes to a row, bytes to a pixel, width, height, then the scissor's x0, y0, x1, y1.
 void cellFontRenderSurfaceInit(Cpu& c) {
     const uint32_t surface = static_cast<uint32_t>(c.r[3]);
-    for (uint32_t i = 0; i < 5; ++i) store32(surface + 4 * i, static_cast<uint32_t>(c.r[4 + i]));
+    if (!font_span(surface, 36)) return;
+    const auto width = std::max(0, static_cast<int32_t>(c.r[7])), height = std::max(0, static_cast<int32_t>(c.r[8]));
+    for (uint32_t i = 0; i < 3; ++i) store32(surface + 4 * i, static_cast<uint32_t>(c.r[4 + i]));
+    store32(surface + 12, static_cast<uint32_t>(width));
+    store32(surface + 16, static_cast<uint32_t>(height));
     store32(surface + 20, 0);
     store32(surface + 24, 0);
-    store32(surface + 28, static_cast<uint32_t>(c.r[7]));
-    store32(surface + 32, static_cast<uint32_t>(c.r[8]));
+    store32(surface + 28, static_cast<uint32_t>(width));
+    store32(surface + 32, static_cast<uint32_t>(height));
 }
 
 // cellFontRenderSurfaceSetScissor(surface, x0, y0, width, height): kept within the surface.
 void cellFontRenderSurfaceSetScissor(Cpu& c) {
     const uint32_t surface = static_cast<uint32_t>(c.r[3]);
-    const int32_t width = static_cast<int32_t>(load32(surface + 12)), height = static_cast<int32_t>(load32(surface + 16));
-    const int32_t x0 = std::clamp(static_cast<int32_t>(c.r[4]), 0, width), y0 = std::clamp(static_cast<int32_t>(c.r[5]), 0, height);
-    const int32_t x1 = std::clamp(x0 + static_cast<int32_t>(c.r[6]), x0, width), y1 = std::clamp(y0 + static_cast<int32_t>(c.r[7]), y0, height);
-    store32(surface + 20, static_cast<uint32_t>(x0));
-    store32(surface + 24, static_cast<uint32_t>(y0));
-    store32(surface + 28, static_cast<uint32_t>(x1));
-    store32(surface + 32, static_cast<uint32_t>(y1));
+    if (!font_span(surface, 36)) return;
+    const int64_t width = load32(surface + 12), height = load32(surface + 16);
+    const int64_t x = static_cast<int32_t>(c.r[4]), y = static_cast<int32_t>(c.r[5]);
+    store32(surface + 20, static_cast<uint32_t>(std::clamp<int64_t>(x, 0, width)));
+    store32(surface + 24, static_cast<uint32_t>(std::clamp<int64_t>(y, 0, height)));
+    store32(surface + 28, static_cast<uint32_t>(std::clamp<int64_t>(x + static_cast<uint32_t>(c.r[6]), 0, width)));
+    store32(surface + 32, static_cast<uint32_t>(std::clamp<int64_t>(y + static_cast<uint32_t>(c.r[7]), 0, height)));
 }
 
 // cellFontGetHorizontalLayout(font, CellFontHorizontalLayout* {baseline's y, line height, effect height})
@@ -318,11 +457,19 @@ void cellFontRenderSurfaceSetScissor(Cpu& c) {
 // A character no font has gets the first font, as the glyph lookup's fallback does.
 void cellFontGetFontIdCode(Cpu& c) {
     const uint32_t code = static_cast<uint32_t>(c.r[4]), id_at = static_cast<uint32_t>(c.r[5]), code_at = static_cast<uint32_t>(c.r[6]);
+    const std::lock_guard lock(g_mutex);
     Font* font = font_of(static_cast<uint32_t>(c.r[3]));
-    if (!font || font->faces.empty()) fatal("cellFontGetFontIdCode on a font that isn't open");
+    if (!font || font->faces.empty() || (id_at && !font_span(id_at, 4)) || (code_at && !font_span(code_at, 4))) {
+        c.r[3] = kInvalidParameter;
+        return;
+    }
+    if (!unicode_scalar(code)) {
+        c.r[3] = kNoCode;
+        return;
+    }
     uint32_t id = 0;
     for (uint32_t i = 0; i < font->faces.size(); ++i)
-        if (FT_Get_Char_Index(font->faces[i], code)) {
+        if (FT_Get_Char_Index(font->faces[i].get(), code)) {
             id = i;
             break;
         }
@@ -335,7 +482,7 @@ void cellFontGetHorizontalLayout(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     Font* font = font_of(static_cast<uint32_t>(c.r[3]));
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
-    if (!font || font->faces.empty() || !out) {
+    if (!font || font->faces.empty() || !font_span(out, 12)) {
         c.r[3] = kInvalidParameter;
         return;
     }
@@ -352,7 +499,7 @@ void glyph_metrics(Cpu& c, bool rendered) {
     const std::lock_guard lock(g_mutex);
     Font* font = font_of(static_cast<uint32_t>(c.r[3]));
     const uint32_t code = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
-    if (!font || !out) {
+    if (!font || !font_span(out, 32)) {
         c.r[3] = kInvalidParameter;
         return;
     }
@@ -360,13 +507,48 @@ void glyph_metrics(Cpu& c, bool rendered) {
         c.r[3] = kRendererUnbound;
         return;
     }
+    if (!unicode_scalar(code)) {
+        c.r[3] = kNoCode;
+        return;
+    }
     const FT_Face face = load_glyph(*font, code, false);
-    if (!face) fatal("the game asks the font library for character U+%04X, which the font doesn't have: the library's answer to that isn't known here", code);
+    if (!face) {
+        c.r[3] = kNoGlyph;
+        return;
+    }
     store_metrics(out, face->glyph->metrics);
     c.r[3] = kOk;
 }
 void cellFontGetCharGlyphMetrics(Cpu& c) { glyph_metrics(c, false); }
 void cellFontGetRenderCharGlyphMetrics(Cpu& c) { glyph_metrics(c, true); }
+
+bool copy_coverage(uint8_t* out, const FT_Bitmap& bitmap) {
+    unsigned bits = 0;
+    switch (bitmap.pixel_mode) {
+    case FT_PIXEL_MODE_MONO: bits = 1; break;
+    case FT_PIXEL_MODE_GRAY2: bits = 2; break;
+    case FT_PIXEL_MODE_GRAY4: bits = 4; break;
+    case FT_PIXEL_MODE_GRAY: bits = 8; break;
+    default: return false;
+    }
+    const auto pitch = static_cast<std::size_t>(std::abs(int64_t{bitmap.pitch}));
+    if (!bitmap.buffer || pitch < (uint64_t{bitmap.width} * bits + 7) / 8) return false;
+    const unsigned mask = (1u << bits) - 1;
+    for (unsigned y = 0; y < bitmap.rows; ++y) {
+        const auto* row = bitmap.buffer + pitch * (bitmap.pitch < 0 ? bitmap.rows - y - 1 : y);
+        if (bits == 8) {
+            std::memcpy(out, row, bitmap.width);
+        } else {
+            for (unsigned x = 0; x < bitmap.width; ++x) {
+                const uint64_t bit = uint64_t{x} * bits;
+                const auto coverage = (row[bit / 8] >> (8 - bits - (bit % 8))) & mask;
+                out[x] = static_cast<uint8_t>(coverage * 255 / mask);
+            }
+        }
+        out += bitmap.width;
+    }
+    return true;
+}
 
 // cellFontRenderCharGlyphImage(font, character, surface, float x, float y, CellFontGlyphMetrics* metrics, CellFontImageTransInfo* info)
 //
@@ -379,18 +561,35 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
     Font* font = font_of(static_cast<uint32_t>(c.r[3]));
     const uint32_t code = static_cast<uint32_t>(c.r[4]), surface = static_cast<uint32_t>(c.r[5]), metrics = static_cast<uint32_t>(c.r[8]),
                    info = static_cast<uint32_t>(c.r[9]);
-    const float x = static_cast<float>(c.f[1]), y = static_cast<float>(c.f[2]);
-    if (!font || !surface) {
+    const double x = std::floor(c.f[1]), y = std::floor(c.f[2]);
+    if (!font || !font_span(surface, 36) || (metrics && !font_span(metrics, 32)) || (info && !font_span(info, 24)) ||
+        !std::isfinite(x) || !std::isfinite(y) || x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    if (!font->renderer) {
+    const auto target = g_renderers.find(font->renderer);
+    if (target == g_renderers.end()) {
         c.r[3] = kRendererUnbound;
         return;
     }
-    Renderer& renderer = g_renderers[font->renderer];
+    if (!unicode_scalar(code)) {
+        c.r[3] = kNoCode;
+        return;
+    }
+    const uint32_t buffer = load32(surface), row_bytes = load32(surface + 4), pixel_bytes = load32(surface + 8);
+    const uint32_t surface_w = load32(surface + 12), surface_h = load32(surface + 16);
+    if (info && surface_w && surface_h &&
+        (!pixel_bytes || uint64_t{pixel_bytes} * surface_w > row_bytes ||
+         !font_span(buffer, uint64_t{surface_h - 1} * row_bytes + uint64_t{surface_w} * pixel_bytes))) {
+        c.r[3] = kUnsupportedSurface;
+        return;
+    }
+    Renderer& renderer = target->second;
     const FT_Face face = load_glyph(*font, code, true);
-    if (!face) fatal("the game has the font library draw character U+%04X, which the font doesn't have: the library's answer to that isn't known here", code);
+    if (!face) {
+        c.r[3] = kNoGlyph;
+        return;
+    }
     const FT_GlyphSlot glyph = face->glyph;
     if (metrics) store_metrics(metrics, glyph->metrics);
     if (!info) {
@@ -399,31 +598,32 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
     }
     const FT_Bitmap& bitmap = glyph->bitmap;
     const uint32_t width = bitmap.width, height = bitmap.rows;
-    // The image, in guest memory, rows packed.
-    if (width * height > renderer.capacity) {
-        renderer.capacity = std::max<uint32_t>(width * height, 0x4000);
-        renderer.image = allocate(renderer.capacity, 16);
-    }
-    for (uint32_t row = 0; row < height; ++row) std::memcpy(guest_memory() + renderer.image + row * width, bitmap.buffer + static_cast<ptrdiff_t>(row) * bitmap.pitch, width);
     // Where it goes, and what the scissor leaves of it.
-    const int32_t left = static_cast<int32_t>(std::floor(x)) + glyph->bitmap_left, top = static_cast<int32_t>(std::floor(y)) - glyph->bitmap_top;
-    const int32_t x0 = static_cast<int32_t>(load32(surface + 20)), y0 = static_cast<int32_t>(load32(surface + 24)), x1 = static_cast<int32_t>(load32(surface + 28)),
-                  y1 = static_cast<int32_t>(load32(surface + 32));
-    const int32_t cut_left = std::max(left, x0), cut_top = std::max(top, y0);
-    const int32_t cut_right = std::min(left + static_cast<int32_t>(width), x1), cut_bottom = std::min(top + static_cast<int32_t>(height), y1);
-    const uint32_t row_bytes = load32(surface + 4), pixel_bytes = load32(surface + 8);
+    const int64_t left = static_cast<int64_t>(x) + glyph->bitmap_left, top = static_cast<int64_t>(y) - glyph->bitmap_top;
+    const int64_t x0 = std::min(load32(surface + 20), surface_w), y0 = std::min(load32(surface + 24), surface_h);
+    const int64_t x1 = std::min(load32(surface + 28), surface_w), y1 = std::min(load32(surface + 32), surface_h);
+    const int64_t cut_left = std::max(left, x0), cut_top = std::max(top, y0);
+    const int64_t cut_right = std::min(left + width, x1), cut_bottom = std::min(top + height, y1);
     if (cut_right <= cut_left || cut_bottom <= cut_top) {
         for (uint32_t i = 0; i < 6; ++i) store32(info + 4 * i, 0);
         store32(info, renderer.image);
         store32(info + 4, width);
-        store32(info + 16, load32(surface));
+        store32(info + 16, buffer);
         store32(info + 20, row_bytes);
     } else {
+        if (!allocate_image(renderer, uint64_t{width} * height)) {
+            c.r[3] = kRendererAllocationFailed;
+            return;
+        }
+        if (!copy_coverage(guest_memory() + renderer.image, bitmap)) {
+            c.r[3] = kNoGlyph;
+            return;
+        }
         store32(info, renderer.image + static_cast<uint32_t>(cut_top - top) * width + static_cast<uint32_t>(cut_left - left));
         store32(info + 4, width);
         store32(info + 8, static_cast<uint32_t>(cut_right - cut_left));
         store32(info + 12, static_cast<uint32_t>(cut_bottom - cut_top));
-        store32(info + 16, load32(surface) + static_cast<uint32_t>(cut_top) * row_bytes + static_cast<uint32_t>(cut_left) * pixel_bytes);
+        store32(info + 16, buffer + static_cast<uint32_t>(cut_top) * row_bytes + static_cast<uint32_t>(cut_left) * pixel_bytes);
         store32(info + 20, row_bytes);
     }
     c.r[3] = kOk;
@@ -431,6 +631,7 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
 
 constexpr NativeImport kImports[] = {
     {"cellFont", "cellFontInitializeWithRevision", cellFontInitializeWithRevision},
+    {"cellFont", "cellFontEnd", cellFontEnd},
     {"cellFontFT", "cellFontInitLibraryFreeTypeWithRevision", cellFontInitLibraryFreeTypeWithRevision},
     {"cellFont", "cellFontCreateRenderer", cellFontCreateRenderer},
     {"cellFont", "cellFontDestroyRenderer", cellFontDestroyRenderer},

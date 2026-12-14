@@ -15,6 +15,7 @@
 #include <iterator>
 #include <system_error>
 
+#include "kit_text.hpp"
 #include "process.hpp"
 
 namespace qilin::launcher {
@@ -24,13 +25,21 @@ namespace fs = std::filesystem;
 namespace {
 
 // COM for this thread while it lives (apartment-threaded, as the shell wants).
+// A thread whose COM something else (SDL, a dialog) already started
+// multithreaded says RPC_E_CHANGED_MODE: COM is there all the same, and only
+// what this one started is ended.
 struct Com {
     bool ok;
-    Com() : ok(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) {}
+    bool started;
+    Com() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        started = SUCCEEDED(hr);
+        ok = started || hr == RPC_E_CHANGED_MODE;
+    }
     Com(const Com&) = delete;
     Com& operator=(const Com&) = delete;
     ~Com() {
-        if (ok) CoUninitialize();
+        if (started) CoUninitialize();
     }
 };
 
@@ -77,7 +86,9 @@ const char* shortcut_label() { return "Add a desktop shortcut"; }
 fs::path desktop_shortcut(const Kit& kit) {
     PWSTR desktop = nullptr;
     fs::path out;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop) out = fs::path(desktop) / widen(kit.title + ".lnk");
+    // The title as a file name: "Name: Subtitle" can't be one as it is.
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktop)) && desktop)
+        out = fs::path(desktop) / widen(shortcut_file_name(kit.title, kit.game) + ".lnk");
     CoTaskMemFree(desktop);
     return out;
 }
@@ -98,11 +109,13 @@ std::expected<void, std::string> make_desktop_shortcut(const Kit& kit) {
     Ref<IShellLinkW> shell;
     HRESULT hr = CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, reinterpret_cast<void**>(&shell.p));
     if (FAILED(hr)) return std::unexpected(hresult(hr));
-    shell.p->SetPath(kit.launcher.c_str());
-    if (kit.one_of_several()) shell.p->SetArguments(arguments_for(kit).c_str());
-    shell.p->SetWorkingDirectory(kit.top.c_str());
-    shell.p->SetIconLocation(kit.launcher.c_str(), 0);
-    shell.p->SetDescription(widen("Play " + kit.title).c_str());
+    // Each part checked: a shortcut saved without its target or folder would start nothing.
+    hr = shell.p->SetPath(kit.launcher.c_str());
+    if (SUCCEEDED(hr) && kit.one_of_several()) hr = shell.p->SetArguments(arguments_for(kit).c_str());
+    if (SUCCEEDED(hr)) hr = shell.p->SetWorkingDirectory(kit.top.c_str());
+    if (SUCCEEDED(hr)) hr = shell.p->SetIconLocation(kit.launcher.c_str(), 0);
+    if (SUCCEEDED(hr)) hr = shell.p->SetDescription(widen("Play " + kit.title).c_str());
+    if (FAILED(hr)) return std::unexpected(hresult(hr));
     Ref<IPersistFile> file;
     hr = shell.p->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file.p));
     if (SUCCEEDED(hr)) hr = file.p->Save(link.c_str(), TRUE);

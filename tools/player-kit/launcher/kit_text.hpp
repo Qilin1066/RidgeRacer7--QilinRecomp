@@ -228,6 +228,52 @@ inline std::string list_extensions(const std::vector<std::string>& extensions) {
     return out;
 }
 
+// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=): its
+// escapes for a backslash and the characters that would end the line.
+inline std::string desktop_entry_value(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out += c;
+    }
+    return out;
+}
+
+// One argument of a desktop entry's Exec key: in double quotes, with `"`, `` ` ``,
+// `$` and `\` escaped inside them, then the value's own escapes over that (so a
+// path's backslash is four), and `%` doubled (a lone one is a field code:
+// "100% games" would be refused or expanded).
+inline std::string desktop_exec_argument(std::string_view arg) {
+    std::string quoted = "\"";
+    for (const char c : arg) {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') quoted += '\\';
+        quoted += c;
+    }
+    quoted += '"';
+    std::string out;
+    for (const char c : desktop_entry_value(quoted)) {
+        if (c == '%') out += '%';
+        out += c;
+    }
+    return out;
+}
+
+// A shortcut's file name from a title ("Toy Commander.lnk"): what Windows
+// can't have in a name (`:` `?` `/` and the rest) becomes '-', trailing dots
+// and spaces go; a title that leaves nothing usable is `fallback`.
+inline std::string shortcut_file_name(std::string_view title, std::string_view fallback = "QilinRecomp") {
+    std::string out;
+    for (const char c : title) {
+        const auto u = static_cast<unsigned char>(c);
+        out += u < 32 || std::string_view("<>:\"/\\|?*").find(c) != std::string_view::npos ? '-' : c;
+    }
+    while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
+    return portable_plain_name(out) ? out : std::string(fallback);
+}
+
 // "disc" as "Disc".
 inline std::string capitalised(std::string s) {
     if (!s.empty() && s.front() >= 'a' && s.front() <= 'z') s.front() = static_cast<char>(s.front() - 'a' + 'A');

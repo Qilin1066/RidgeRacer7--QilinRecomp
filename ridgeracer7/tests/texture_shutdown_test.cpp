@@ -1,4 +1,5 @@
 #include "texture_packs.hpp"
+#include "qilin/host/image.hpp"
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -14,11 +15,11 @@ unsigned saves = 0;
 }
 namespace qilin::host {
 bool load_png(const std::filesystem::path&, uint32_t&, uint32_t&, std::vector<uint32_t>&, std::string&) { return false; }
-bool save_png(const std::filesystem::path&, uint32_t, uint32_t, const uint32_t*, std::string&) {
+NewPng save_new_png(const std::filesystem::path&, uint32_t, uint32_t, const uint32_t*, std::string&) {
     std::unique_lock lock(mutex);
     ++saves; entered = true; changed.notify_all();
     changed.wait(lock, [] { return released; });
-    return true;
+    return NewPng::written;
 }
 }
 int main(int argc, char** argv) {

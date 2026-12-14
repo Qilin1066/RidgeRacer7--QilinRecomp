@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -14,7 +15,8 @@ namespace qilin::host {
 
 // An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped). Stored, not
 // compressed: a capture is a few frames, and the archive is what gets sent.
-std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height);
+// Returns an empty result if the dimensions or source buffer are invalid.
+std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
 
 // Write and close a sibling temporary before publishing a new file. Never replace an existing entry.
 bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);

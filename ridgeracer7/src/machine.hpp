@@ -151,6 +151,7 @@ void guest_protect_writes(uint64_t from, uint64_t to);
 uint8_t* guest_memory();
 // Backs guest memory with zeroed pages; stops the game if the host refuses.
 void commit(uint32_t address, uint32_t size);
+bool try_commit(uint32_t address, uint32_t size);
 // The hooks every guest thread's Cpu is given.
 const qilin::rt::CpuHooks& guest_hooks();
 // Calls the lifted function at a code address; stops the game if there is none.
@@ -182,8 +183,8 @@ int32_t console_time_zone_minutes();
 int32_t console_summer_time_minutes();
 // The system's message dialog, for the window's thread to show (sysutil.cpp): a dialog that asks the player something, if one
 // is waiting to be shown (its text, and its buttons: 1 yes and no, 2 OK); and the player's answer (1 yes or OK, 2 no, 3 escaped).
-bool take_dialog(std::string& text, uint32_t& buttons);
-void answer_dialog(int32_t button);
+uint64_t take_dialog(std::string& text, uint32_t& buttons);
+void answer_dialog(uint64_t id, int32_t button);
 // The player's controller as the console's first (pad.cpp): the buttons as the console has them (digital1: select 1, L3 2,
 // R3 4, start 8, up 0x10, right 0x20, down 0x40, left 0x80; digital2: L2 1, R2 2, L1 4, R1 8, triangle 0x10, circle 0x20,
 // cross 0x40, square 0x80), the sticks (0 to 255, 128 the middle, y down) and the pressures (right, left, up, down, triangle,
@@ -230,6 +231,7 @@ uint64_t system_time();
 [[noreturn]] void exit_process(int code);
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);
+uint32_t try_allocate(uint32_t size, uint32_t alignment);
 // The bytes from `address` to the end of the block sys_memory_allocate gave that holds it, or UINT64_MAX if no such block
 // holds it (other memory: the runtime's, the stacks, the RSX's).
 uint64_t heap_room(uint32_t address);

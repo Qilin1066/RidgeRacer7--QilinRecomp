@@ -18,7 +18,9 @@
 # Optional from the project: a qilin_warnings target (linked to each target)
 # and a qilin_tool(<target>) function (called for each).
 set(QILIN_LAUNCHER_DIR ${CMAKE_CURRENT_LIST_DIR})
-file(READ "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION" QILIN_LAUNCHER_VERSION)
+set(qilin_launcher_version_file "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${qilin_launcher_version_file}")
+file(READ "${qilin_launcher_version_file}" QILIN_LAUNCHER_VERSION)
 string(STRIP "${QILIN_LAUNCHER_VERSION}" QILIN_LAUNCHER_VERSION)
 if(NOT QILIN_LAUNCHER_VERSION MATCHES "^[0-9]+$")
     message(FATAL_ERROR "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION must hold a number")

@@ -27,12 +27,13 @@ std::expected<Archive, std::string> find_archive(std::span<const ArchiveMemory> 
     // the game's own table of pointers to the records, seen at run time, settled it.)
     for (const ArchiveMemory& m : memory) {
         const size_t size = m.bytes.size();
+        if (size > (uint64_t{1} << 32) - m.address) return std::unexpected("archive search region is outside the 32-bit address space");
         for (size_t at = 0; at + kFewestPacks * kArchivePackRecord <= size; at += 4) {
             const uint8_t* p = m.bytes.data() + at;
             // Cheap tests first: sector 0, some sectors, files from number 0.
             if (read_be32(p + 4) != 0 || read_be16(p + 8) == 0 || read_be16(p + 10) != 0 || read_be16(p + 14) > 1) continue;
             std::vector<PackRecord> records;
-            uint32_t next_sector = 0;
+            uint64_t next_sector = 0;
             for (size_t q = at; q + kArchivePackRecord <= size; q += kArchivePackRecord) {
                 const PackRecord r = pack_at(m.bytes.data() + q);
                 if (r.sector != next_sector || r.compressed > 1 || text(r.name).empty()) break;
@@ -97,7 +98,7 @@ std::expected<Archive, std::string> find_archive(std::span<const ArchiveMemory> 
                         file.pack = index;
                         // (Checked for files in packs only: the few in none say they span no sectors.)
                         const uint8_t* f = m.bytes.data() + files_at + size_t{i} * kArchiveFileRecord;
-                        const uint32_t spans = (file.offset % kArchiveSector + file.size + kArchiveSector - 1) / kArchiveSector;
+                        const uint64_t spans = (uint64_t{file.offset % kArchiveSector} + file.size + kArchiveSector - 1) / kArchiveSector;
                         if (read_be16(f + 8) != spans)
                             return fail(std::format("file {} ({}) says it spans {} sectors, and its size says {}", i, file.name, read_be16(f + 8), spans));
                         if (file.offset < previous_end || uint64_t{file.offset} + file.size > pack.size)
@@ -126,7 +127,7 @@ std::expected<Archive, std::string> find_archive(const Elf& elf) {
     // A name: printable ASCII with its zero byte, anywhere in the file's image.
     const auto text = [&](uint32_t address) -> std::string {
         std::string name;
-        for (uint32_t a = address; name.size() < 256; ++a) {
+        for (uint64_t a = address; a < (uint64_t{1} << 32) && name.size() < 256; ++a) {
             const auto byte = elf.bytes_at(a, 1);
             if (byte.empty()) return {};
             if (byte[0] == 0) return name;

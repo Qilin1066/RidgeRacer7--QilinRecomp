@@ -105,6 +105,33 @@ void test_version() {
         const auto answer = newest_release(asset("https://example.invalid/file", size), "v", "Kit-");
         CHECK(answer && !*answer);
     }
+    for (const char* state : {"\"starter\"", "null", "\"uploaded\""}) {
+        auto body = asset("https://example.invalid/file", "1");
+        body.insert(body.size() - 4, std::string(",\"state\":") + state);
+        const auto answer = newest_release(body, "v", "Kit-");
+        CHECK(answer && answer->has_value() == (std::string_view(state) == "\"uploaded\""));
+    }
+    const auto empty = newest_release(asset("https://example.invalid/file", "0"), "v", "Kit-");
+    CHECK(empty && !*empty);
+    // GitHub's checksum of the asset: kept (lower case) when it is a SHA-256, the asset
+    // skipped when it is there but isn't one, nothing when GitHub gave none.
+    {
+        const std::string hex(64, 'a');
+        const auto with_digest = [](std::string_view digest) {
+            return std::string(R"([{"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[{"name":"Kit-1.2.3-windows-x64.zip",)") +
+                R"("browser_download_url":"https://example.invalid/file","size":1,"digest":)" + std::string(digest) + "}]}]";
+        };
+        const auto found = newest_release(with_digest("\"sha256:" + std::string(64, 'A') + "\""), "v", "Kit-");
+        CHECK(found && *found && (*found)->asset_sha256 == hex);
+        const auto none = newest_release(with_digest("null"), "v", "Kit-");
+        CHECK(none && *none && (*none)->asset_sha256.empty());
+        const auto absent = newest_release(asset("https://example.invalid/file", "1"), "v", "Kit-");
+        CHECK(absent && *absent && (*absent)->asset_sha256.empty());
+        for (const std::string& bad : {"\"md5:" + hex + "\"", "\"sha256:" + hex.substr(1) + "\"", "\"sha256:" + hex.substr(1) + "g\"", std::string("1")}) {
+            const auto skipped = newest_release(with_digest(bad), "v", "Kit-");
+            CHECK(skipped && !*skipped);
+        }
+    }
     const auto v = parse_version("0.13.0");
     CHECK(v && v->major == 0 && v->minor == 13 && v->patch == 0 && v->ahead == 0);
     CHECK(parse_version("v1.2.3") && parse_version("v1.2.3")->major == 1);
@@ -241,6 +268,30 @@ void test_kit() {
         CHECK(capitalised("disc") == "Disc" && capitalised("ROM set") == "ROM set" && capitalised("").empty());
     }
 
+    // A desktop entry's values (shortcut_posix.cpp): its string escapes, and
+    // in Exec a quoted argument with '%' doubled, so a path with a '%', a '$',
+    // quotes or a backslash starts the launcher it names.
+    CHECK(desktop_entry_value("Toy Commander") == "Toy Commander");
+    CHECK(desktop_entry_value("a\\b\nc\td\re") == "a\\\\b\\nc\\td\\re");
+    CHECK(desktop_exec_argument("/home/p/Play X") == "\"/home/p/Play X\"");
+    CHECK(desktop_exec_argument("/home/p/100% games/Play X") == "\"/home/p/100%% games/Play X\"");
+    CHECK(desktop_exec_argument("/a/$HOME `x` \"q\"") == "\"/a/\\\\$HOME \\\\`x\\\\` \\\\\"q\\\\\"\"");
+    CHECK(desktop_exec_argument("/a\\b") == "\"/a\\\\\\\\b\"");  // four: the quoting's escape, then the value's
+    CHECK(desktop_exec_argument("") == "\"\"");
+    // A shortcut's file name (shortcut_win.cpp): what Windows refuses in a name becomes '-'.
+    CHECK(shortcut_file_name("Toy Commander") == "Toy Commander");
+    CHECK(shortcut_file_name("Wii Sports & Wii Play") == "Wii Sports & Wii Play");
+    CHECK(shortcut_file_name("Game: The Sequel?") == "Game- The Sequel-");
+    CHECK(shortcut_file_name("A/B\\C*D|E<F>G\"H") == "A-B-C-D-E-F-G-H");
+    CHECK(shortcut_file_name("Trailing. ") == "Trailing");
+    CHECK(shortcut_file_name("CON", "game") == "game");
+    CHECK(shortcut_file_name("...", "game") == "game");
+    CHECK(shortcut_file_name("Caf\xC3\xA9") == "Caf\xC3\xA9");
+    // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
+    CHECK(github_repo("Qilin1066/ToyCommander--QilinRecomp"));
+    CHECK(github_repo("a/b.c_d-e"));
+    for (const char* bad : {"", "owner", "/name", "owner/", "a/b/c", "a b/c", "a/b?x=1", "a/b#c", "../x", "a/..", "a/%2e", "a/b\n"})
+        CHECK(!github_repo(bad));
     // The launcher's own SHA-256 (FIPS 180-4's examples), in pieces too.
     CHECK(sha256_hex(std::string_view()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     CHECK(sha256_hex(std::string_view("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
@@ -528,9 +579,9 @@ void test_ios() {
           (*cue_files)[1] == "Toy Commander (USA) (Track 01).bin" && (*cue_files)[3] == "Toy Commander (USA) (Track 03).bin");
     const auto plain = disc_files("/discs/game.CUE", "file track 01.bin BINARY\nFILE track02.bin BINARY\nFILE track02.bin BINARY\n");
     CHECK(plain && plain->size() == 3 && (*plain)[0] == "game.CUE" && (*plain)[1] == "track 01.bin" && (*plain)[2] == "track02.bin");
-    const char* gdi = "3\r\n1 0 4 2352 track01.bin 0\r\n2 756 0 2352 \"track 02.raw\" 0\r\n3 45000 4 2352 track03.bin 0\r\n";
+    const char* gdi = "3\r\n1 0 4 2352 track01.bin 0\r\n2 756 0 2352 \"track 02.raw\" 0\r\n3 45000 4 2352 track 03.bin 0\r\n";
     const auto gdi_files = disc_files("disc.gdi", gdi);
-    CHECK(gdi_files && gdi_files->size() == 4 && (*gdi_files)[2] == "track 02.raw" && (*gdi_files)[3] == "track03.bin");
+    CHECK(gdi_files && gdi_files->size() == 4 && (*gdi_files)[2] == "track 02.raw" && (*gdi_files)[3] == "track 03.bin");
     CHECK(!disc_files("disc.gdi", "3\n1 0 4 2352 track01.bin 0\n").has_value());  // says 3, lists 1
     CHECK(!disc_files("disc.gdi", "1\n1 0 4\n").has_value());
     CHECK(!disc_files("disc.cue", "REM nothing\n").has_value());
@@ -549,6 +600,13 @@ void test_ios() {
     CHECK(already_there(remote, "game.cue", 1234) && !already_there(remote, "game.cue", 1235));
     CHECK(already_there(remote, "track01.bin", 700000000) && !already_there(remote, "track02.bin", 1));
     CHECK(parse_remote_files("not json").empty());
+    Install transfer_record;
+    transfer_record.installed = 1;
+    transfer_record.transfer_fingerprint = "saved fingerprint";
+    const auto restored_record = parse_install(format_install(transfer_record));
+    CHECK(restored_record && matches_transfer(*restored_record, "saved fingerprint"));
+    const auto legacy_record = parse_install("installed=1\ndisc=disc.cue\n");
+    CHECK(legacy_record && !matches_transfer(*legacy_record, "saved fingerprint"));
 
     // The bundle identifier, the iOS kit's layout and the remembered install.
     CHECK(make_bundle_id("toycommander", 0x0a1b2c3du) == "io.github.qilinrecomp.toycommander.r0a1b2c3d");

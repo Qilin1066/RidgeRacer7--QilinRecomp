@@ -649,8 +649,8 @@ std::string settings_text(const Settings& s) {
          "# (as on Japanese ones); the other goes back.\n"
          "enter_button = " + s.enter_button + "\n"
          "# The console's nickname and the user's name, as the system gives them to the game.\n"
-         "nickname = " + s.nickname + "\n"
-         "user_name = " + s.user_name + "\n"
+         "nickname = " + q(s.nickname) + "\n"
+         "user_name = " + q(s.user_name) + "\n"
          "# The time zone, in minutes from UTC (-300: New York, 0: London, 540: Tokyo).\n"
          "time_zone = " + std::to_string(s.time_zone) + "\n";
     return t;
@@ -708,15 +708,16 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        std::error_code ec;
-        std::filesystem::copy_file(file, bad, std::filesystem::copy_options::overwrite_existing, ec);
+        const bool backed_up = host::cache_file::write(bad, text);
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", name.c_str(), e.c_str());
-        const bool kept = !ec && save_settings(folder, s);
+        const bool kept = backed_up && save_settings(folder, s);
+        if (!kept) qilin::rt::log("settings: could not repair %s on disk", name.c_str());
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                        kept ? " (the file as it was is ridgeracer7.ini.bad; the rest is kept)" : "");
         if (problems) {
             problems->push_back("ridgeracer7.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (kept ? " (the old file is ridgeracer7.ini.bad)" : "") + ":");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is ridgeracer7.ini.bad)" : "") + ":");
+            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }

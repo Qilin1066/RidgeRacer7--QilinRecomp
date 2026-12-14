@@ -2,6 +2,8 @@
 // Synthetic pictures stand in for decoded MPEG frames; no game or GPU is needed.
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <future>
 
@@ -67,6 +69,244 @@ void picture(uint32_t format, uint64_t room = UINT64_MAX, uint32_t width = 64, u
     }
     g_decoders.clear();
 }
+
+void program_stream() {
+    using namespace rr7;
+    const std::array<uint8_t, 10> video{0,0,1,0xe0, 0,4, 0x80,0,0, 0x42};
+    const std::array<uint8_t, 14> audio{0,0,1,0xbd, 0,8, 0x80,0,0, 0x80,0,0,0, 0x24};
+    std::vector<uint8_t> stream{0,0,1,0xba, 0,0,0,0, 0,0,0,0,0,1, 0xff};
+    stream.insert(stream.end(), video.begin(), video.end());
+    stream.insert(stream.end(), audio.begin(), audio.end());
+    stream.insert(stream.end(), {0,0,1,0xb9,0});
+    const auto packets = program_packets(stream);
+    check(packets && packets->size() == 3 && packets->at(0).payload.size() == 1 &&
+          packets->at(0).payload.front() == 0x42 && packets->at(1).payload.size() == 5 &&
+          packets->at(1).payload.back() == 0x24 && packets->at(2).code == 0xb9, "valid ordered film packets");
+    check(!program_packets(std::span(stream).first(4)), "pack header checked before reading stuffing length");
+    check(!program_packets(std::span(stream).first(14)), "pack stuffing must fit");
+    check(!program_packets(std::span(video).first(5)), "packet length must fit");
+    check(!program_packets(std::span(video).first(9)), "PES packet must fit");
+    auto bad = video;
+    bad[8] = 8;
+    check(!program_packets(bad), "PES optional header lies inside its envelope");
+    auto bad_audio = audio;
+    bad_audio[8] = 2;
+    check(!program_packets(bad_audio), "private audio prefix must lie inside its payload");
+    stream.back() = 1;
+    check(!program_packets(stream), "non-padding bytes cannot end the chunk");
+
+    const std::array<uint8_t, 1> input{0x42};
+    Unit padded(input.data(), input.size());
+    const auto suffix = std::span(padded.data() + padded.size(), AV_INPUT_BUFFER_PADDING_SIZE);
+    check(std::ranges::all_of(suffix, [](uint8_t byte) { return byte == 0; }), "zeroed FFmpeg parser padding");
+    Unit flush(nullptr, 0);
+    check(flush.size() == 0 && flush.data()[0] == 0, "zero-sized parser flush has valid padding");
+}
+
+void demux_state() {
+    using namespace rr7;
+    using namespace std::chrono_literals;
+    auto d = std::make_shared<Demuxer>();
+    auto e = std::make_shared<Es>();
+    d->handle = 5;
+    e->handle = 10;
+    e->demuxer = d->handle;
+    e->memory = 0x20000;
+    e->memory_size = 4096;
+    g_demuxers[d->handle] = d;
+    g_es[e->handle] = e;
+    d->es[e->handle] = e;
+    e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+    check(ring_room(*e, 1) == 0, "full access-unit metadata ring blocks reuse");
+
+    Cpu c;
+    c.r[3] = e->handle;
+    c.r[4] = 0;
+    cellDmuxGetAu(c);
+    check(c.r[3] == kDmuxArgument && e->ready.size() == kInfoSlots, "null output does not consume a unit");
+    c.r[3] = e->handle;
+    cellDmuxReleaseAu(c);
+    check(c.r[3] == kDmuxSequence && e->ready.size() == kInfoSlots, "out-of-sequence release preserves queued units");
+    c.r[3] = e->handle;
+    c.r[4] = 0x1400;
+    cellDmuxGetAu(c);
+    check(c.r[3] == kOk && load32(0x1400) == 0x1100 && ring_room(*e, 1) == 0, "taken units still occupy metadata");
+    c.r[3] = e->handle;
+    cellDmuxReleaseAu(c);
+    check(c.r[3] == kOk && ring_room(*e, 1) == e->memory, "release makes the metadata slot available");
+    e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+
+    for (bool disable : {false, true}) {
+        const uint8_t byte = 0;
+        auto producer = std::async(std::launch::async, [&] {
+            Cpu thread_cpu;
+            std::unique_lock lock(g_mutex);
+            found(thread_cpu, *d, *e, &byte, 1, lock);
+        });
+        check(producer.wait_for(25ms) == std::future_status::timeout, "producer waits when the ring is full");
+        c.r[3] = e->handle;
+        if (disable) cellDmuxDisableEs(c);
+        else cellDmuxResetEs(c);
+        check(c.r[3] == kOk && producer.wait_for(1s) == std::future_status::ready, "reset or disable wakes the producer");
+        producer.get();
+        if (!disable) {
+            check(e->ready.empty(), "reset leaves the previous access unit discarded");
+            e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+        }
+    }
+    c.r[3] = d->handle;
+    c.r[4] = UINT32_MAX - 3;
+    c.r[5] = 8;
+    cellDmuxSetStream(c);
+    check(c.r[3] == kDmuxArgument && d->chunks.empty(), "wrapping guest stream is rejected");
+    c.r[3] = d->handle;
+    c.r[4] = 0x4000;
+    c.r[5] = 16;
+    c.r[7] = UINT64_C(0xfedcba9876543210);
+    cellDmuxSetStream(c);
+    check(c.r[3] == kOk && d->chunks.front().user == UINT64_C(0xfedcba9876543210), "preserve a chunk's guest metadata");
+    d->worker = std::this_thread::get_id();
+    c.r[3] = d->handle;
+    cellDmuxClose(c);
+    check(c.r[3] == kDmuxSequence && !d->closing, "a demux callback cannot join its own worker");
+    g_demuxers.clear();
+}
+
+void pamf_reader() {
+    using namespace rr7;
+    constexpr uint32_t header = 0x15000, reader = 0x16000, out = 0x17000;
+    std::memset(memory + header, 0, 2048);
+    std::memcpy(memory + header, "PAMF0041", 8);
+    store32(header + 8, 1);
+    store32(header + 12, 2);
+    store16(header + 0x86, 2);
+    auto* first = memory + header + kPamfTable;
+    first[0] = 0x02; first[4] = 0xe4; first[0x10] = 0xff; first[0x12] = 0xc4;
+    auto* second = first + kPamfEntrySize;
+    second[0] = 0xdc; second[4] = 0xbd; second[5] = 3; second[0x12] = 6;
+    Cpu c;
+    const auto measure = [&](uint64_t file, uint32_t result) {
+        c.r[3] = header; c.r[4] = file; c.r[5] = result;
+        cellPamfGetHeaderSize(c);
+        return c.r[3];
+    };
+    check(measure(6144, out) == kOk && load32(out + 4) == 2048, "read the correct sector-scaled header size");
+    check(measure(0, 0) == kOk, "PAMF size probe accepts optional file size and output");
+    check(measure(6143, out) == kPamfInvalid && load32(out + 4) == 2048, "explicit file size must match the PAMF layout");
+    check(measure(0, UINT32_MAX - 3) == kPamfArgument, "size output cannot wrap guest memory");
+    memory[header + 7] = '2';
+    check(measure(0, out) == kPamfVersion, "unsupported PAMF version reports an error");
+    memory[header + 7] = '1';
+    const auto init = [&] {
+        c.r[3] = reader; c.r[4] = header; c.r[5] = 6144; c.r[6] = 1;
+        cellPamfReaderInitialize(c);
+        return c.r[3];
+    };
+    store16(header + 0x86, 100);
+    check(init() == kPamfInvalid && g_readers.empty(), "stream entries cannot extend beyond the header");
+    store16(header + 0x86, 2);
+    check(init() == kOk, "initialize the first stream with supported validation flags");
+    c.r[3] = reader; c.r[4] = out; c.r[5] = out + 1;
+    cellPamfReaderGetStreamTypeAndChannel(c);
+    check(c.r[3] == kOk && memory[out] == 1 && memory[out + 1] == 4, "stream channel comes from its encoded ID");
+    std::memset(memory + out, 0xee, 128);
+    c.r[3] = reader; c.r[4] = out; c.r[5] = 13;
+    cellPamfReaderGetStreamInfo(c);
+    check(c.r[3] == kPamfArgument && memory[out] == 0xee && memory[out + 12] == 0xee, "short metadata output stays intact");
+    c.r[3] = reader; c.r[4] = out; c.r[5] = 128;
+    cellPamfReaderGetStreamInfo(c);
+    check(c.r[3] == kOk && memory[out] == 255 && memory[out + 1] == 1 && memory[out + 2] == 1 && memory[out + 24] == 0xee,
+          "unknown video profile and flags use their ABI fields without clearing unrelated bytes");
+    c.r[3] = reader; c.r[4] = 5; c.r[5] = 0;
+    cellPamfReaderSetStreamWithTypeAndIndex(c);
+    check(c.r[3] == kPamfNotFound, "requesting an absent stream is recoverable");
+    c.r[3] = 3; c.r[4] = 7; c.r[5] = out;
+    cellPamfStreamTypeToEsFilterId(c);
+    check(c.r[3] == kOk && load32(out) == 0xbd && load32(out + 4) == 0x47, "LPCM metadata encodes its private stream ID");
+    c.r[3] = 1; c.r[4] = 16; c.r[5] = out;
+    cellPamfStreamTypeToEsFilterId(c);
+    check(c.r[3] == kPamfArgument && load32(out + 4) == 0x47, "an invalid channel leaves the filter intact");
+    g_readers.clear();
+}
+
+void real_pamf(const std::filesystem::path& path) {
+    using namespace rr7;
+    constexpr uint32_t header = 0x15000, reader = 0x16000, out = 0x17000;
+    std::ifstream file(path, std::ios::binary);
+    check(bool(file.read(reinterpret_cast<char*>(memory + header), 2048)), "read real PAMF header");
+    Cpu c;
+    c.r[3] = reader; c.r[4] = header; c.r[5] = std::filesystem::file_size(path);
+    cellPamfReaderInitialize(c);
+    check(c.r[3] == kOk, "initialise real PAMF metadata");
+    c.r[3] = reader; c.r[4] = out; c.r[5] = 24;
+    cellPamfReaderGetStreamInfo(c);
+    check(c.r[3] == kOk && memory[out] != 0 && rr7::be16(memory + out + 10) > 0, "read real MPEG-2 picture metadata");
+    std::vector<uint8_t> first_packs(2048 * 64);
+    check(bool(file.read(reinterpret_cast<char*>(first_packs.data()), static_cast<std::streamsize>(first_packs.size()))),
+          "read representative real PES packs");
+    const auto packets = program_packets(first_packs);
+    check(packets && !packets->empty(), "validate representative real PES structures");
+    g_readers.clear();
+}
+
+void decoder_guards() {
+    using namespace rr7;
+    uint8_t pixels[]{1,2,3,0,4,5,6,0};
+    AVFrame frame{};
+    frame.data[0] = pixels + 4;
+    frame.linesize[0] = -4;
+    std::vector<uint8_t> plane;
+    check(copy_plane(frame, 0, 3, 2, plane) && plane == std::vector<uint8_t>{4,5,6,1,2,3},
+          "negative FFmpeg stride preserves plane row order");
+    frame.linesize[0] = -2;
+    check(!copy_plane(frame, 0, 3, 2, plane), "decoder rejects a stride shorter than a row");
+
+    auto vdec = std::make_shared<Decoder>();
+    vdec->item = 0x1c00;
+    vdec->pictures.push_back(Picture{3, 5, std::vector<uint8_t>(15), std::vector<uint8_t>(6), std::vector<uint8_t>(6)});
+    g_decoders[1] = vdec;
+    Cpu c;
+    c.r[3] = 1; c.r[4] = 0x1a00;
+    cellVdecGetPicItem(c);
+    check(c.r[3] == kOk && load32(0x1a00) == vdec->item && load32(vdec->item + 8) == 27,
+          "odd dimensions report both complete padded chroma planes");
+    store32(0x1a00, 9);
+    c.r[3] = 1; c.r[4] = 0x1a00; c.r[5] = destination;
+    cellVdecGetPicture(c);
+    check(c.r[3] == kVdecArgument && vdec->pictures.size() == 1, "invalid pixel format leaves queued output intact");
+    store32(0x1a80, 0x2000); store32(0x1a84, 0x80000000);
+    c.r[3] = 1; c.r[4] = 0; c.r[5] = 0x1a80;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecAu && vdec->units.empty(), "access unit size must fit FFmpeg's signed packet size");
+    g_decoders.clear();
+
+    auto adec = std::make_shared<SoundDecoder>();
+    adec->item = 0x1c00;
+    adec->pcm.push_back(Pcm{{0xaa,0xbb,0xcc,0xdd}});
+    g_sound[1] = adec;
+    c.r[3] = 1; c.r[4] = 0;
+    cellAdecGetPcmItem(c);
+    check(c.r[3] == kAdecArgument && adec->pcm.size() == 1, "PCM item checks output argument");
+    c.r[3] = 1; c.r[4] = destination; capacity = 3;
+    cellAdecGetPcm(c);
+    check(c.r[3] == kAdecArgument && adec->pcm.size() == 1, "short PCM destination does not consume output");
+    c.r[3] = 1; c.r[4] = destination; capacity = UINT64_MAX;
+    expected_bytes = 4; prepared = 0;
+    protect_output(false);
+    cellAdecGetPcm(c);
+    check(c.r[3] == kOk && adec->pcm.empty() && prepared == 1 && load32(destination) == 0xaabbccdd,
+          "PCM goes through the watched memory write guard");
+    store32(0x1a80, 0x2000); store32(0x1a84, 16);
+    std::memset(memory + 0x2000, 0, 16);
+    c.r[3] = 1; c.r[4] = 0x1a80;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecArgument && adec->units.empty(), "invalid ATS header is rejected before queueing");
+    memory[0x2000] = 0x0f; memory[0x2001] = 0xd0;
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
+    g_sound.clear();
+}
 }  // namespace
 
 namespace rr7 {
@@ -101,7 +341,7 @@ void log(const char*, ...) {}
 [[noreturn]] void fatal(const char* format, ...) { std::fprintf(stderr, "unexpected fatal: %s\n", format); std::abort(); }
 }  // namespace qilin::rt
 
-int main() {
+int main(int argc, char** argv) {
 #if defined(_WIN32)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SYSTEM_INFO system{}; GetSystemInfo(&system); page = system.dwPageSize;
@@ -113,7 +353,12 @@ int main() {
     memory = mapped == MAP_FAILED ? nullptr : static_cast<uint8_t*>(mapped);
 #endif
     check(memory != nullptr, "allocate guest memory");
+    program_stream();
+    demux_state();
+    pamf_reader();
+    for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480
+    decoder_guards();
     picture(3);  // all three YUV planes, across page boundaries
     picture(0);  // ARGB conversion
     picture(3, 1000);  // the existing short-buffer path

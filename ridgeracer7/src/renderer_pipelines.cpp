@@ -81,8 +81,14 @@ VkSamplerAddressMode address_mode(uint32_t mode) {
 }  // namespace
 
 VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s, uint32_t levels) {
-    const std::array<uint32_t, 12> key{s.mag, s.min, s.mip, s.wrap[0], s.wrap[1], s.wrap[2], std::bit_cast<uint32_t>(s.bias), std::bit_cast<uint32_t>(s.min_lod),
-                                       std::bit_cast<uint32_t>(s.max_lod), s.anisotropy, s.border, levels > 1};
+    const float bias_limit = gpu_->properties.limits.maxSamplerLodBias;
+    const float bias = std::clamp(s.bias, -bias_limit, bias_limit);
+    const float min_lod = s.mip ? s.min_lod : 0.0f;
+    const float max_lod = s.mip ? std::max(s.min_lod, s.max_lod) : 0.25f;
+    const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
+    const std::array<uint32_t, 12> key{s.mag, s.min, s.mip, s.wrap[0], s.wrap[1], s.wrap[2], std::bit_cast<uint32_t>(bias),
+                                      std::bit_cast<uint32_t>(min_lod), std::bit_cast<uint32_t>(max_lod), std::bit_cast<uint32_t>(anisotropy),
+                                      s.border, levels > 1};
     VkSampler& made = samplers_[key];
     if (made) return made;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -90,15 +96,12 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s, uint32_t
     info.minFilter = s.min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     info.mipmapMode = s.mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     info.addressModeU = address_mode(s.wrap[0]), info.addressModeV = address_mode(s.wrap[1]), info.addressModeW = address_mode(s.wrap[2]);
-    info.mipLodBias = s.bias;
+    info.mipLodBias = bias;
     // With no mipmapping, level 0 alone (Vulkan's way of saying so: a range of a quarter).
-    info.minLod = s.mip ? s.min_lod : 0.0f;
-    info.maxLod = s.mip ? s.max_lod : 0.25f;
-    if (s.anisotropy > 1) {
-        if (gpu_->max_anisotropy < 1.0f) fatal("texture %u is sampled anisotropically, and this GPU can't", unit);
-        info.anisotropyEnable = VK_TRUE;
-        info.maxAnisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
-    }
+    info.minLod = min_lod;
+    info.maxLod = max_lod;
+    info.anisotropyEnable = anisotropy > 1.0f;
+    info.maxAnisotropy = anisotropy;
     if (s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4) {
         // The border colour (A, R, G, B): Vulkan's three standard ones are taken.
         switch (s.border) {
@@ -296,8 +299,7 @@ DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Ra
         s.depth_write = d.depth_write ? VK_TRUE : VK_FALSE;
         s.depth_compare = compare_op(d.depth_func);
     }
-    if (d.depth_bounds) {
-        if (!gpu_depth_bounds) fatal("a draw with the depth bounds test, which this GPU doesn't have");
+    if (d.depth_bounds && gpu_depth_bounds) {
         // Vulkan takes bounds within [0, 1] only; the depth stored is within it, so clamping them changes no result.
         s.bounds_test = VK_TRUE;
         s.bounds_min = std::clamp(d.bounds_min, 0.0f, 1.0f), s.bounds_max = std::clamp(d.bounds_max, 0.0f, 1.0f);
@@ -346,13 +348,17 @@ void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const Dyna
 PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,
                                VkPrimitiveTopology topology, const Rasterisation& rasterising, const std::array<uint8_t, 16>& vertex_formats) const {
     uint32_t logic = 0;
+    const bool floating_colour = format == VK_FORMAT_R32_SFLOAT;
+    const bool hardware_logic = d.logic && !floating_colour && gpu_->logic_op;
+    const bool blend = d.blend && (!d.logic || hardware_logic);
+    bool suppress_writes = false;
     if (d.logic) {
-        // In place of blending, in Vulkan as on the RSX. (Vulkan applies none to a float surface.)
+        // Logic operations replace blending. A zero write mask implements NO_OP
+        // when hardware logic is unavailable. Other operations fall back to a copy.
         const std::optional<uint32_t> op = logic_op(d.logic_op);
         if (!op) fatal("a logic operation %#x, which the renderer doesn't know", d.logic_op);
-        if (!gpu_->logic_op) fatal("a draw with a logic operation, which this GPU can't (logicOp)");
-        if (format == VK_FORMAT_R32_SFLOAT) fatal("a logic operation on a float surface, which Vulkan doesn't apply");
-        logic = *op;
+        if (hardware_logic) logic = *op;
+        else suppress_writes = !floating_colour && *op == VK_LOGIC_OP_NO_OP;
     }
     // The RSX's colour mask is blue bit 0, green 8, red 16, alpha 24.
     constexpr VkColorComponentFlags kR = VK_COLOR_COMPONENT_R_BIT, kG = VK_COLOR_COMPONENT_G_BIT, kB = VK_COLOR_COMPONENT_B_BIT,
@@ -362,11 +368,11 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     PipelineKey k{};
     k[0] = static_cast<uint32_t>(vs.key), k[1] = static_cast<uint32_t>(vs.key >> 32), k[2] = static_cast<uint32_t>(fs.key), k[3] = static_cast<uint32_t>(fs.key >> 32);
     k[4] = forms.vertex | forms.fragment << 8 | topology_class(topology) << 16 | static_cast<uint32_t>(rasterising.mode) << 20 | uint32_t{d.depth_surface} << 24 |
-           uint32_t{d.blend} << 25 | uint32_t{d.logic} << 26;
+           uint32_t{blend} << 25 | uint32_t{hardware_logic} << 26;
     k[5] = forms.vertex == 1 ? d.clip_planes : 0;
     k[6] = static_cast<uint32_t>(format);
-    k[7] = write_mask;
-    if (d.blend) k[8] = d.blend_src, k[9] = d.blend_dst, k[10] = d.blend_equation;
+    k[7] = suppress_writes ? 0u : write_mask;
+    if (blend) k[8] = d.blend_src, k[9] = d.blend_dst, k[10] = d.blend_equation;
     k[11] = logic;
     for (uint32_t a = 0; a < 16; ++a) k[12 + a / 4] |= uint32_t{vertex_formats[a]} << (8 * (a % 4));
     return k;

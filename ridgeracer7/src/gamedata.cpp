@@ -16,17 +16,18 @@
 // 4,844 (version), 4,852 (parental level) and 4,856 (attribute), and the
 // system's own size at 5,120.
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <random>
 #include <string>
 #include <system_error>
 #include <vector>
 
 #include "bytes.hpp"
 #include "kernel.hpp"
+#include "qilin/host/cache_file.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "sfo.hpp"
@@ -35,11 +36,10 @@ namespace rr7 {
 
 namespace {
 
-using qilin::rt::fatal;
-
 // The utility's results and errors (the SDK's CELL_GAMEDATA_...).
 constexpr uint64_t kRetOk = 0;
-constexpr uint64_t kErrorCallback = 0x8002cb01u, kErrorAccess = 0x8002cb02u, kErrorParam = 0x8002cb04u, kErrorBroken = 0x8002cb06u;
+constexpr uint64_t kErrorCallback = 0x8002b601u, kErrorAccess = 0x8002b602u, kErrorParam = 0x8002b604u,
+                   kErrorBroken = 0x8002b606u, kErrorFailure = 0x8002b607u;
 constexpr int32_t kCallbackOkCancel = 1, kCallbackOk = 0;
 
 constexpr uint32_t kGetSize = 5192, kPath = 1055;
@@ -49,6 +49,7 @@ constexpr uint32_t kGetSizeKb = kGetParam + kParamSize, kGetSystemSizeKb = kGetS
 static_assert(kGetParam == 2144 && kGetSystemSizeKb == 5120 && kGetSystemSizeKb + 4 + 68 == kGetSize);
 
 std::mutex g_mutex;  // one at a time, as the utility is
+thread_local bool g_in_utility = false;
 uint32_t g_block = 0;  // the three structures, in guest memory
 
 std::string guest_string(uint32_t address, size_t most) {
@@ -62,24 +63,31 @@ void put_string(uint32_t address, const std::string& text, size_t room) {
 }
 
 // Kilobytes of the files under a folder, each rounded up.
-uint64_t folder_kb(const std::filesystem::path& folder) {
+uint32_t folder_kb(const std::filesystem::path& folder) {
     uint64_t kb = 0;
     std::error_code error;
-    for (std::filesystem::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
-        if (it->is_regular_file(error)) kb += (it->file_size(error) + 1023) / 1024;
-    return kb;
+    for (std::filesystem::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        if (!std::filesystem::is_regular_file(it->symlink_status(error))) continue;
+        const auto bytes = it->file_size(error);
+        if (!error) kb = std::min<uint64_t>(0x7fffffffu, kb + bytes / 1024 + (bytes % 1024 != 0));
+    }
+    return error ? UINT32_MAX : static_cast<uint32_t>(kb);
 }
 
 // The description, from the game's structure to a PARAM.SFO and back.
-qilin::Sfo sfo_from(uint32_t param) {
-    qilin::Sfo sfo;
+void update_sfo(qilin::Sfo& sfo, uint32_t param) {
+    const auto update = [&](qilin::SfoEntry value) {
+        const auto previous = std::ranges::find(sfo.entries, value.key, &qilin::SfoEntry::key);
+        if (previous == sfo.entries.end()) sfo.entries.push_back(std::move(value));
+        else *previous = std::move(value);
+    };
     const auto text = [&](std::string key, uint32_t at, size_t room) {
         const std::string value = guest_string(param + at, room);
-        if (!value.empty() || key == "TITLE") sfo.entries.push_back({std::move(key), false, 0, value});
+        if (!value.empty() || key == "TITLE") update({std::move(key), false, 0, value});
     };
-    sfo.entries.push_back({"ATTRIBUTE", true, load32(param + kParamAttribute), {}});
-    sfo.entries.push_back({"CATEGORY", false, 0, "GD"});
-    sfo.entries.push_back({"PARENTAL_LEVEL", true, load32(param + kParamParental), {}});
+    update({"ATTRIBUTE", true, load32(param + kParamAttribute), {}});
+    if (!sfo.text("CATEGORY")) update({"CATEGORY", false, 0, "GD"});
+    update({"PARENTAL_LEVEL", true, load32(param + kParamParental), {}});
     text("TITLE", kParamTitle, 128);
     for (uint32_t i = 0; i < 20; ++i) {
         char key[16];
@@ -88,7 +96,6 @@ qilin::Sfo sfo_from(uint32_t param) {
     }
     text("TITLE_ID", kParamTitleId, 10);
     text("VERSION", kParamVersion, 6);
-    return sfo;
 }
 void sfo_to(uint32_t param, const qilin::Sfo& sfo) {
     put_string(param + kParamTitle, sfo.text("TITLE").value_or(""), 128);
@@ -98,7 +105,7 @@ void sfo_to(uint32_t param, const qilin::Sfo& sfo) {
         put_string(param + kParamTitleLang + 128 * i, sfo.text(key).value_or(""), 128);
     }
     put_string(param + kParamTitleId, sfo.text("TITLE_ID").value_or(""), 10);
-    put_string(param + kParamVersion, sfo.text("VERSION").value_or(""), 6);
+    put_string(param + kParamVersion, sfo.text("VERSION").value_or(sfo.text("APP_VER").value_or("")), 6);
     store32(param + kParamParental, sfo.number("PARENTAL_LEVEL").value_or(0));
     store32(param + kParamAttribute, sfo.number("ATTRIBUTE").value_or(0));
 }
@@ -107,22 +114,32 @@ void sfo_to(uint32_t param, const qilin::Sfo& sfo) {
 void cellGameDataCheckCreate2(Cpu& c) {
     const uint32_t version = static_cast<uint32_t>(c.r[3]), name_at = static_cast<uint32_t>(c.r[4]), dialogs = static_cast<uint32_t>(c.r[5]),
                    function = static_cast<uint32_t>(c.r[6]);
-    if (!name_at || !function) {
+    if (version || dialogs > 1 || !name_at || name_at > UINT32_MAX - 31 || !function ||
+        function > UINT32_MAX - 7 || !c.hooks || !c.hooks->call) {
         c.r[3] = kErrorParam;
         return;
     }
     const std::string name = guest_string(name_at, 32);
     // A folder's name is capitals, digits, '_' and '-' on a console; anything else here would also be a path of the host's.
-    if (name.empty() || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != name.npos) {
+    if (name.empty() || name.size() >= 32 || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != name.npos) {
         c.r[3] = kErrorParam;
         return;
     }
-    if (game().hdd.empty()) fatal("the game asks for its folder on the hard disk (%s), and this run has no hard disk folder", name.c_str());
-    const std::lock_guard lock(g_mutex);
+    if (game().hdd.empty()) { c.r[3] = kErrorAccess; return; }
+    if (g_in_utility) { c.r[3] = kErrorFailure; return; }
+    const std::unique_lock lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) { c.r[3] = kErrorFailure; return; }
+    struct CallScope {
+        CallScope() { g_in_utility = true; }
+        ~CallScope() { g_in_utility = false; }
+    } scope;
     const std::filesystem::path folder = game().hdd / "game" / name, description = folder / "PARAM.SFO";
     std::error_code error;
     const bool exists = std::filesystem::is_regular_file(description, error);
-    if (!exists && std::filesystem::exists(folder, error)) {
+    if (error && error != std::errc::no_such_file_or_directory) { c.r[3] = kErrorAccess; return; }
+    const bool folder_exists = !exists && std::filesystem::exists(folder, error);
+    if (error) { c.r[3] = kErrorAccess; return; }
+    if (folder_exists) {
         // A folder with no description: broken data, on a console. The game's function isn't called.
         qilin::rt::log("the game's folder %s is there without its PARAM.SFO: reported as broken", qilin::utf8_path(folder).c_str());
         c.r[3] = kErrorBroken;
@@ -139,18 +156,21 @@ void cellGameDataCheckCreate2(Cpu& c) {
     put_string(get + kGetContentPath, "/dev_hdd0/game/" + name, kPath);
     put_string(get + kGetDataPath, "/dev_hdd0/game/" + name + "/USRDIR", kPath);
     uint64_t system_kb = 0;
+    qilin::Sfo metadata;
     if (exists) {
-        const auto sfo = qilin::Sfo::load(description);
+        auto sfo = qilin::Sfo::load(description);
         if (!sfo) {
             qilin::rt::log("%s: reported as broken", sfo.error().c_str());
             c.r[3] = kErrorBroken;
             return;
         }
-        sfo_to(get + kGetParam, *sfo);
-        const auto modified = std::chrono::duration_cast<std::chrono::seconds>(std::filesystem::last_write_time(description, error).time_since_epoch()).count();
-        (void)modified;  // (the host's file clock is not the calendar's on every host: the times are left at 0 until the game is seen to read them)
-        system_kb = (std::filesystem::file_size(description, error) + 1023) / 1024;
-        store32(get + kGetSizeKb, static_cast<uint32_t>(folder_kb(folder)));
+        metadata = std::move(*sfo);
+        const auto category = metadata.text("CATEGORY");
+        if (!category || (*category != "GD" && *category != "DG")) { c.r[3] = kErrorBroken; return; }
+        sfo_to(get + kGetParam, metadata);
+        const auto bytes = std::filesystem::file_size(description, error);
+        if (!error) system_kb = std::min<uint64_t>(0x7fffffffu, bytes / 1024 + (bytes % 1024 != 0));
+        store32(get + kGetSizeKb, folder_kb(folder));
     }
     // What the system's own files take: here, the description alone (a kilobyte, when it is yet to be written).
     store32(get + kGetSystemSizeKb, static_cast<uint32_t>(exists ? system_kb : 1));
@@ -189,11 +209,27 @@ void cellGameDataCheckCreate2(Cpu& c) {
         c.r[3] = kRetOk;
         return;
     }
-    std::filesystem::create_directories(folder / "USRDIR", error);
-    if (error) fatal("can't create %s: %s", qilin::utf8_path(folder / "USRDIR").c_str(), error.message().c_str());
-    const std::vector<uint8_t> bytes = sfo_from(param).bytes();
-    std::FILE* file = qilin::open_file(description, "wb");
-    if (!file || std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size() || std::fclose(file) != 0) {
+    if (param > UINT32_MAX - (kParamSize - 1)) { c.r[3] = kErrorParam; return; }
+    update_sfo(metadata, param);
+    const auto bytes = metadata.bytes();
+    const auto path = exists ? folder : folder.parent_path() / (".install-" + std::to_string(std::random_device{}()));
+    if (!exists) {
+        std::filesystem::create_directories(folder.parent_path(), error);
+        if (error || !std::filesystem::create_directory(path, error)) { c.r[3] = kErrorAccess; return; }
+    }
+    std::filesystem::create_directories(path / "USRDIR", error);
+    bool installed = !error && qilin::host::cache_file::write(path / "PARAM.SFO",
+        {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    if (!exists && installed) {
+        std::filesystem::rename(path, folder, error);
+        installed = !error;
+    }
+    if (!installed) {
+        if (!exists) {
+            std::filesystem::remove(path / "PARAM.SFO", error);
+            std::filesystem::remove(path / "USRDIR", error);
+            std::filesystem::remove(path, error);
+        }
         qilin::rt::log("can't write %s", qilin::utf8_path(description).c_str());
         c.r[3] = kErrorAccess;
         return;

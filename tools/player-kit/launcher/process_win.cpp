@@ -189,9 +189,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         // The process's working directory must fit the legacy limit. Use the
         // filesystem's existing short spelling where one is available.
         wchar_t buffer[MAX_PATH + 8];
-        const DWORD size = GetShortPathNameW(long_path(command.cwd).c_str(), buffer, MAX_PATH + 8);
-        if (size && size < MAX_PATH + 8) {
-            std::wstring short_cwd(buffer, size);
+        const DWORD short_length = GetShortPathNameW(long_path(command.cwd).c_str(), buffer, MAX_PATH + 8);
+        if (short_length && short_length < MAX_PATH + 8) {
+            std::wstring short_cwd(buffer, short_length);
             if (short_cwd.starts_with(L"\\\\?\\UNC\\")) short_cwd.replace(0, 8, L"\\\\");
             else if (short_cwd.starts_with(L"\\\\?\\") && short_cwd.size() >= 7 && short_cwd[5] == L':')
                 short_cwd.erase(0, 4);

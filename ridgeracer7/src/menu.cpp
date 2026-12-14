@@ -8,6 +8,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <cmath>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
 
@@ -95,6 +96,34 @@ void name_field(const char* label, std::string& value, size_t most) {
     }
 }
 
+float menu_scale(SDL_Window* window) {
+    float dpi = SDL_GetWindowDisplayScale(window);
+    // ImGui's framebuffer scale already accounts for physical pixels per window coordinate.
+    const float density = SDL_GetWindowPixelDensity(window);
+    if (std::isfinite(density) && density > 0.0f) dpi /= density;
+    if (!std::isfinite(dpi) || dpi <= 0.0f) return 1.0f;
+#if defined(QILIN_IOS)
+    dpi = std::max(1.0f, dpi);
+#endif
+    return dpi;
+}
+
+void scale_style(float dpi) {
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.ScaleAllSizes(1.25f * dpi);
+    style.FontScaleMain = 1.25f;
+    style.FontScaleDpi = dpi;
+    ImGui::GetStyle() = style;
+}
+
+void follow_scale(SDL_Window* window, float& dpi) {
+    const float current = menu_scale(window);
+    if (current == dpi) return;
+    scale_style(current);
+    dpi = current;
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, std::mutex& queue)
@@ -107,19 +136,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui::StyleColorsDark();
-    // 1.25x, as the other recomps have it, times the display's own scale.
-    float dpi = SDL_GetWindowDisplayScale(window);
-#if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly its pixel density, which ImGui's framebuffer
-    // scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
-#endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
-    ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
-    ImGui::GetStyle().FontScaleMain = 1.25f;
-    ImGui::GetStyle().FontScaleDpi = dpi;
+    dpi_ = menu_scale(window);
+    scale_style(dpi_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists (which can be a virtual pad, or a wheel's base).
@@ -274,7 +292,7 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_) ImGui_ImplSDL3_ProcessEvent(&e);
+    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -368,6 +386,7 @@ void Menu::tick() {
                                static_cast<unsigned long long>(kPauseWaitMs));
             opening_ = false, open_ = true, hint_ = false;
             ImGui::GetIO().ClearInputKeys();
+            ImGui::GetIO().ClearInputMouse();
         }
     }
     ImGuiIO& io = ImGui::GetIO();
@@ -402,6 +421,7 @@ void Menu::tick() {
         return;
     }
     ImGui_ImplVulkan_NewFrame();
+    follow_scale(static_cast<SDL_Window*>(display_.sdl_window()), dpi_);
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     if (open_ && !peek_) draw_menu();
@@ -538,10 +558,14 @@ void Menu::draw_menu() {
     ImGui::TextUnformatted("Ridge Racer 7 - settings (the game is paused)");
     // Close and Quit, top right on every page.
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x + 4 * st.FramePadding.x + st.ItemSpacing.x;
-    ImGui::SameLine(ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX());
+    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
+                          4 * st.FramePadding.x + st.ItemSpacing.x;
+    const float available = ImGui::GetContentRegionAvail().x;
+    const float offset = available - buttons;
+    if (offset >= ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + st.ItemSpacing.x)
+        ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
-    ImGui::SameLine();
+    if (available >= buttons) ImGui::SameLine();
     if (ImGui::Button("Quit the game")) quit_ = true;
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {

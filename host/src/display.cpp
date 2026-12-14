@@ -413,7 +413,7 @@ struct Display::Impl {
         if (++surfaces_lost > 5) die("the window's Vulkan surface is lost again and again: the display driver may have stopped");
         {
             const auto q = lock_queue();
-            vkDeviceWaitIdle(gpu.device);
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before surface recreation");
         }
         destroy_views();
         if (swapchain) vkDestroySwapchainKHR(gpu.device, swapchain, nullptr);
@@ -425,9 +425,11 @@ struct Display::Impl {
         surface = make_sdl_surface(gpu.instance, window);
 #endif
         VkBool32 can = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can),
+              "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         need_rebuild = true;
+        suboptimal_rebuilds = 0;
         waitable_id = 0;
         say("the window's surface was lost: made again");
     }
@@ -524,7 +526,7 @@ struct Display::Impl {
         sci.oldSwapchain = swapchain;
         {
             const auto q = lock_queue();
-            vkDeviceWaitIdle(gpu.device);
+            check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before swapchain recreation");
         }
         VkSwapchainKHR next = VK_NULL_HANDLE;
         const VkResult made = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
@@ -789,11 +791,13 @@ bool Display::poll() {
         // Clear input even when focus returns before this poll drains the queue.
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
-        // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
+        const bool fullscreen_event = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN;
+        const bool display_event = e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED || e.type == SDL_EVENT_DISPLAY_ORIENTATION;
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
-            e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
+            e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_RESTORED || fullscreen_event ||
+            (display_event && e.display.displayID == SDL_GetDisplayForWindow(d.window)))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
-        if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
+        if (fullscreen_event) d.fullscreen_changed = true;
 #if defined(QILIN_IOS)
         // iPadOS allows no GPU work in the background: from "will enter the background" (Control Centre, a call, the
         // home screen) nothing is presented, and what was submitted is let finish; the game is paused (main.cpp) until
@@ -991,6 +995,7 @@ bool Display::Impl::show(Src main, const Src* second) {
             return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
+        bool present_timed_out = false;
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
@@ -1002,11 +1007,12 @@ bool Display::Impl::show(Src main, const Src* second) {
                 d.recreate_surface();
                 return false;
             }
-            if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
+            present_timed_out = w == VK_TIMEOUT;
+            if (!present_timed_out && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
         // Wayland ones, a display asleep) drops this picture instead of stopping the game.
-        const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, present_timed_out ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
             return false;
@@ -1097,7 +1103,10 @@ bool Display::Impl::show(Src main, const Src* second) {
                 d.need_rebuild = true;
             }
         }
-        else if (r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
+        else if (r != VK_ERROR_SURFACE_LOST_KHR) {
+            check(r, "vkQueuePresentKHR");
+            d.suboptimal_rebuilds = 0;
+        }
         presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
         if (presented) {
             d.waitable_id = id;

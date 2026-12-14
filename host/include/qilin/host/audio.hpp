@@ -98,7 +98,7 @@ private:
     std::string device_;  // the device asked for by name and found ("": the default)
     SDL_AudioStream* stream_ = nullptr;  // null while there is no device to play on
     bool audio_up_ = false;   // SDL's audio subsystem is started (and is this object's to stop)
-    bool fallback_ = false;   // the device asked for by name was lost: the default from then on
+    bool fallback_ = false;  // try the default once after a named device is lost
     bool warned_ = false;     // having no device was said (once, until one plays again)
     bool fresh_ = true;       // the stream was just opened: its queue is still to be primed
     unsigned silent_ = 0;     // looks in a row that found the card not asking

@@ -62,7 +62,7 @@ AudioOut::AudioOut(unsigned rate, const std::string& device) : wanted_(device), 
     open();
 }
 
-// A stream on the device asked for by its name, if it's there now (and wasn't lost: fallback_); else on the system's
+// A stream on the device asked for by its name, if it's there now (unless this attempt is falling back); else on the system's
 // default, which follows the system's changes. False, and said once, if there is none: tried again in three seconds.
 bool AudioOut::open() {
     using namespace std::chrono;
@@ -74,7 +74,8 @@ bool AudioOut::open() {
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate_)};
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     device_.clear();
-    if (!wanted_.empty() && !fallback_) {
+    const bool prefer_default = std::exchange(fallback_, false);
+    if (!wanted_.empty() && !prefer_default) {
         int n = 0;
         if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
             for (int i = 0; i < n; ++i)
@@ -126,7 +127,7 @@ void AudioOut::lost(const char* why) {
                      "): opening the system's default device");
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
-    if (!device_.empty()) fallback_ = true;
+    fallback_ = !device_.empty();
     device_.clear();
     warned_ = true;  // (so that playing again is said too)
     retry_at_ = {};

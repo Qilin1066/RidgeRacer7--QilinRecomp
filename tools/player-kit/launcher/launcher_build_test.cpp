@@ -329,6 +329,48 @@ int main(int argc, char** argv) {
     };
 
     // The first build compiles; the .exe is in place and up to date.
+#if defined(_WIN32)
+    {
+        const auto relative = fs::path(std::string(125, 'a')) / std::string(125, 'b');
+        const auto deep = fs::absolute(kit.kit) / relative;
+        CHECK(deep.native().size() >= MAX_PATH);
+        fs::create_directories(long_path(deep));
+        const auto compiler_in_kit = deep / "compiler.exe";
+        fs::copy_file(stub, long_path(compiler_in_kit), fs::copy_options::overwrite_existing);
+        Kit nested = kit;
+        nested.compiler_path = show(relative / "compiler.exe");
+        CHECK(build_identity(nested).has_value());
+        const auto probe = run(tool(compiler_in_kit, {"--version"}, top, top / "deep-compiler.log"));
+        CHECK(probe && *probe == 0);
+
+        // An explicitly named bundled tool must invalidate a build when it changes.
+        const auto step = relative / "step.exe";
+        CHECK(write_file(deep / "step.exe", "first step").has_value());
+        nested.steps = {show(step)};
+        const auto old_step = build_identity(nested);
+        CHECK(write_file(deep / "step.exe", "second step, different size").has_value());
+        const auto new_step = build_identity(nested);
+        CHECK(old_step && new_step && old_step != new_step);
+
+        wchar_t short_folder[MAX_PATH];
+        const auto short_length = GetShortPathNameW(long_path(deep).c_str(), short_folder, MAX_PATH);
+        if (short_length && short_length < MAX_PATH) {
+            put(long_path(deep / "relative.cue"), "right");
+            const auto child = run(tool(stub, {"identify", "relative.cue", "--json"}, deep, top / "deep-cwd.log"));
+            CHECK(child && *child == 0);
+        }
+        const auto sheet = deep / "test.cue";
+        const auto track = deep / "track.bin";
+        CHECK(write_file(sheet, "FILE \"track.bin\" BINARY\n  TRACK 01 MODE1/2352\n").has_value());
+        CHECK(write_file(track, "synthetic track").has_value());
+        const auto original_disc = build_input_identity(sheet);
+        CHECK(write_file(track, "changed track").has_value());
+        const auto changed_disc = build_input_identity(sheet);
+        CHECK(original_disc && changed_disc && original_disc != changed_disc);
+        std::error_code cleanup;
+        fs::remove_all(long_path(fs::absolute(kit.kit) / *relative.begin()), cleanup);
+    }
+#endif
     auto identity = build_identity(kit);
     CHECK(identity.has_value());
     CHECK(!up_to_date(kit, *identity));

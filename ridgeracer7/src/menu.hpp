@@ -71,6 +71,9 @@ private:
     void take_capture_frame();
     void finish_capture();
     void draw_frame_times();
+    void begin_capture(int control);
+    void end_capture(uint32_t release_buttons);
+    bool capture_ready();
     void bind(const Binding& b);
 
     qilin::host::Display& display_;
@@ -94,7 +97,7 @@ private:
     // Setting a control by pressing it.
     int capture_ = -1;           // the Control being set, or -1
     uint64_t capture_until_ = 0;
-    uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
+    uint32_t capture_held_ = 0;  // held inputs to ignore during capture, or wait for after it
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
 };

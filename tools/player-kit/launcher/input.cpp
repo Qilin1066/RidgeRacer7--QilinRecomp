@@ -32,7 +32,7 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
         return out;
     };
     std::error_code ec;
-    const fs::file_status status = fs::status(input, ec);
+    const fs::file_status status = fs::status(long_path(input), ec);
     if (ec || !fs::exists(status)) return fail("Can't find " + show(input) + ". Choose your " + kit.input_noun + " again.");
     if (fs::is_directory(status)) {
         if (kit.input == InputKind::File) return fail("That's a folder, not your " + kit.input_noun + ". " + kit.input_hint);

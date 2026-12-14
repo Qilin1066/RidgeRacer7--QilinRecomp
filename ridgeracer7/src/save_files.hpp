@@ -33,7 +33,7 @@ public:
 
     // Keeps the folder as it stands (if it holds anything) in `history`/1, the older copies moved down one and the
     // oldest dropped, then writes the changes. False, with the folder as it was, if the copy can't be kept; false
-    // also if a file can't be written (each file is then either the old one or the new one, never part of either).
+    // also if a file can't be written. Changes already published are rolled back, with the history kept for recovery.
     bool commit(const std::filesystem::path& history) const;
 
     // A temporary left by a write that never finished (cache_file's "<name>.tmp.<process>.<serial>"): not part of the save.

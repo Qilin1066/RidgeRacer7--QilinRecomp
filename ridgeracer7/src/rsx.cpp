@@ -841,6 +841,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         timed(g_times.flip_ns, trace::kRsxFlip, [&] { flip(argument, at); });
         trace::at_flip(g_flips);
         if (trace::on()) trace_parts();
+        trace::finish_flip(g_flips);
         if (g_times.every) g_times.flipped();
         if (g_times.every && g_flips - g_times.first_flip >= g_times.every) g_times.report(g_flips);
         return;

@@ -22,26 +22,18 @@ std::expected<void, std::string> make_desktop_shortcut(const Kit&) { return {}; 
 
 namespace {
 
-// A desktop entry's value: its own escapes for the Exec key's quoting.
-std::string exec_quoted(const std::string& path) {
-    std::string out = "\"";
-    for (const char c : path) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') out += '\\';
-        out += c;
-    }
-    return out + "\"";
-}
-
 std::string entry_text(const Kit& kit) {
     std::string text = "[Desktop Entry]\n";
     text += "Type=Application\n";
     text += "Version=1.0\n";
-    text += "Name=" + kit.title + "\n";
-    text += "Comment=Play " + kit.title + " (QilinRecomp), built from your own " + kit.input_noun + "\n";
+    // Every value with the desktop entry's escapes (kit_text.hpp): a path may hold a backslash or a '%'.
+    text += "Name=" + desktop_entry_value(kit.title) + "\n";
+    text += "Comment=" + desktop_entry_value("Play " + kit.title + " (QilinRecomp), built from your own " + kit.input_noun) + "\n";
     // A game of several is started by name (the launcher's --game).
-    text += "Exec=" + exec_quoted(show(kit.launcher)) + (kit.one_of_several() ? " --game " + exec_quoted(kit.game) : std::string()) + "\n";
-    text += "Path=" + show(kit.top) + "\n";
-    text += "Icon=" + show(kit.kit / "icon.png") + "\n";
+    text += "Exec=" + desktop_exec_argument(show(kit.launcher)) +
+            (kit.one_of_several() ? " --game " + desktop_exec_argument(kit.game) : std::string()) + "\n";
+    text += "Path=" + desktop_entry_value(show(kit.top)) + "\n";
+    text += "Icon=" + desktop_entry_value(show(kit.kit / "icon.png")) + "\n";
     text += "Terminal=false\n";
     text += "Categories=Game;\n";
     text += "StartupNotify=true\n";

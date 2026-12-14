@@ -3,6 +3,7 @@
 #include "qilin/host/audio.hpp"
 
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,6 +21,13 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 int main() {
     FrameTimes t;
     check(t.summary().frames == 0 && t.summary().fps == 0, "empty");
+    t.add(std::nan(""));
+    t.add(0);
+    t.add(-1);
+    t.add(std::numeric_limits<double>::denorm_min());
+    t.add(std::numeric_limits<double>::infinity());
+    t.add(std::numeric_limits<double>::max());
+    check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.
     for (int i = 0; i < 990; ++i) t.add(16.0);

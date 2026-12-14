@@ -4,12 +4,66 @@
 // QILIN_REQUIRE_GRAPHICS set (CI under Xvfb and Mesa) that is a failure.
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "../src/swapchain.hpp"
 
 namespace {
+bool swapchain_capabilities() {
+    using namespace qilin::host::detail;
+    VkSurfaceCapabilitiesKHR caps{};
+    caps.currentExtent = {UINT32_MAX, UINT32_MAX};
+    caps.minImageExtent = {32, 48};
+    caps.maxImageExtent = {1000, 1200};
+    const auto clamped = swapchain_extent(caps, 10, 1500);
+    if (clamped.width != 32 || clamped.height != 1200 || swapchain_extent(caps, -1, 600).width != 0 ||
+        swapchain_extent(caps, 800, 0).height != 0) return false;
+    caps.currentExtent = {640, 480};
+    const auto fixed = swapchain_extent(caps, 10, 1500);
+    if (fixed.width != 640 || fixed.height != 480) return false;
+    caps.minImageCount = 12;
+    if (swapchain_image_count(caps) != 13) return false;
+    caps.maxImageCount = 12;
+    if (swapchain_image_count(caps) != 12) return false;
+    caps.maxImageCount = 0;
+    caps.minImageCount = UINT32_MAX;
+    if (swapchain_image_count(caps) != UINT32_MAX) return false;
+    if (swapchain_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
+        swapchain_alpha(VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) return false;
+    const VkSurfaceFormatKHR formats[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+                                          {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (swapchain_format(formats, VK_FORMAT_UNDEFINED).format != VK_FORMAT_R8G8B8A8_UNORM ||
+        swapchain_format(formats, VK_FORMAT_B8G8R8A8_UNORM).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    unsigned attempts = 0;
+    if (!swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUCCESS, attempts) ||
+        swapchain_needs_refresh(VK_SUCCESS, VK_SUCCESS, attempts) ||
+        !swapchain_needs_refresh(VK_SUCCESS, VK_SUBOPTIMAL_KHR, attempts) ||
+        !swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUBOPTIMAL_KHR, attempts) ||
+        swapchain_needs_refresh(VK_SUCCESS, VK_SUBOPTIMAL_KHR, attempts) ||
+        !swapchain_needs_refresh(VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, attempts)) return false;
+    std::vector<int> items{99};
+    unsigned calls = 0;
+    const auto list = [&](uint32_t* count, int* values) {
+        if (!values) {
+            *count = ++calls;
+            return VK_SUCCESS;
+        }
+        values[0] = 1;
+        if (*count == 1) return VK_INCOMPLETE;
+        values[1] = 2;
+        return VK_SUCCESS;
+    };
+    if (surface_list(items, list) != VK_SUCCESS || items != std::vector<int>{1, 2}) return false;
+    const auto lost = [](uint32_t* count, int* values) {
+        *count = 1;
+        return values ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+    };
+    return surface_list(items, lost) == VK_ERROR_SURFACE_LOST_KHR && items == std::vector<int>{1, 2};
+}
+
 bool vulkan_13_device() {
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -35,6 +89,10 @@ bool vulkan_13_device() {
 }  // namespace
 
 int main() {
+    if (!swapchain_capabilities()) {
+        std::fputs("vktest: swapchain capability selection failed\n", stderr);
+        return 1;
+    }
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;  // CI under Xvfb and Mesa: a skip is a failure
@@ -133,6 +191,49 @@ int main() {
     d.present_pair(tv, pad);
     if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 0) {
         std::puts("vktest: the inset is drawn while it's set to 0");
+        ++failures;
+    }
+    d.set_inset(0.5f);
+    d.present_again();
+    if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 255) {
+        std::puts("vktest: showing the inset again lost the last second picture");
+        ++failures;
+    }
+    d.set_inset(std::numeric_limits<float>::quiet_NaN());
+    d.present_pair(tv, pad);
+    const auto main_only = d.read_back();
+    if (main_only[(30 * 64 + 50) * 4 + 1] != 0) {
+        std::puts("vktest: a nonfinite inset setting did not disable the inset");
+        ++failures;
+    }
+    d.set_inset(0.5f);
+    d.present_pair(tv, {4, 4, nullptr, 1.0f, 4});
+    if (d.read_back() != main_only) {
+        std::puts("vktest: malformed inset altered the main frame");
+        ++failures;
+    }
+    d.present(0, 4, green.data(), 1.0f, 4);
+    d.present(UINT32_MAX, 4, green.data(), 1.0f, 4);
+    d.present(4, 4, nullptr, 1.0f, 4);
+    d.present_image(VK_NULL_HANDLE, VK_NULL_HANDLE, 4, 4, 1.0f, 4);
+    d.present_again();
+    if (d.read_back() != main_only) {
+        std::puts("vktest: malformed frames replaced the last good frame");
+        ++failures;
+    }
+    pic.scaling = qilin::host::Scaling::fit;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), std::numeric_limits<float>::quiet_NaN(), 4);
+    if (d.read_back() != px) {
+        std::puts("vktest: invalid aspect did not fall back to the frame dimensions");
+        ++failures;
+    }
+    pic.scaling = qilin::host::Scaling::integer;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), std::numeric_limits<float>::max(), UINT32_MAX);
+    const auto thin = d.read_back();
+    if (thin[(17 * 64 + 32) * 4] != 255 || thin[(16 * 64 + 32) * 4] != 0 || thin[(18 * 64 + 32) * 4] != 0) {
+        std::puts("vktest: an extreme aspect did not fit a drawable row");
         ++failures;
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());

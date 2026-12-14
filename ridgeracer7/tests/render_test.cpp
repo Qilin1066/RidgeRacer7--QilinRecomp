@@ -313,6 +313,16 @@ void test_texture_layout() {
     TextureUnit deep = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
     deep.format = (deep.format & 0xffffu) | (17u << 16);
     CHECK(!rr7::texture_layout(deep));
+    TextureUnit past_terminal = unit(kDxt1, 4, 2, 0, kIdentity);
+    past_terminal.format = (past_terminal.format & 0xffffu) | (3u << 16);
+    CHECK(rr7::texture_layout(past_terminal));
+    past_terminal.format += 1u << 16;
+    CHECK(!rr7::texture_layout(past_terminal));
+    CHECK(rr7::texture_extent(unit(kDxt1, 4096, 1, 0, kIdentity)));
+    CHECK(!rr7::texture_extent(unit(kDxt1, 4097, 1, 0, kIdentity)));
+    CHECK(!rr7::texture_extent(unit(kDxt1, 1, 4097, 0, kIdentity)));
+    CHECK(!rr7::decode_texture(t, nullptr));
+    CHECK(!rr7::decode_texture_preview(t, nullptr));
 }
 
 // The texture pool's room in a block: aligned places, pieces given back joining their neighbours, a full block refusing.
@@ -371,6 +381,13 @@ void test_surfaces_as_textures() {
     CHECK(rr7::texture_surface_faces(odd, &face_bytes) == 6 && face_bytes == 128u && rr7::texture_extent(odd) == 5u * 128u + 100u);
     CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)) == 1);
     CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8, 16, 1, 64, kIdentity)) == 0);
+    TextureUnit invalid_surface = unit(kA8R8G8B8 | kLinear, 4, 4, 16, kIdentity);
+    invalid_surface.address = UINT32_MAX - 15;
+    face_bytes = 42;
+    CHECK(!rr7::texture_surface_faces(invalid_surface, &face_bytes) && face_bytes == 42);
+    invalid_surface.address = 0;
+    invalid_surface.format &= ~3u;
+    CHECK(!rr7::texture_surface_faces(invalid_surface, &face_bytes) && face_bytes == 42);
 }
 
 void test_format_word() {

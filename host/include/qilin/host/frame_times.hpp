@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace qilin::host {
@@ -29,7 +31,10 @@ public:
     };
 
     void add(double ms) {
-        ring_[next_] = static_cast<float>(ms);
+        if (!std::isfinite(ms) || ms <= 0 || ms > std::numeric_limits<float>::max()) return;
+        const auto sample = static_cast<float>(ms);
+        if (sample == 0) return;  // a positive double can still underflow the stored float
+        ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;
         if (count_ < kWindow) ++count_;
     }
@@ -48,12 +53,14 @@ public:
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
-        std::vector<float> t(ring_.begin(), ring_.begin() + count_);
+        std::array<float, kWindow> t;
+        const auto end = std::copy_n(ring_.begin(), count_, t.begin());
         double sum = 0;
-        for (float v : t) sum += v;
+        for (auto it = t.begin(); it != end; ++it) sum += *it;
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
-        std::sort(t.begin(), t.end(), std::greater<float>());
+        const size_t slowest = std::max<size_t>(1, count_ / 100);
+        std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);

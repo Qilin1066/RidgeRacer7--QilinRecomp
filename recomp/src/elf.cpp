@@ -180,21 +180,25 @@ bool calls_through(const Elf& elf, uint32_t code, uint32_t slot) {
 std::optional<std::string> Elf::read_tables() {
     const uint64_t size = file_.size();
 
-    // Section names.
-    if (!layout_.sections.empty()) {
+    // A zero e_shstrndx is SHN_UNDEF: there may be a section table without names.
+    std::optional<std::string_view> table;
+    if (!layout_.sections.empty() && layout_.section_names) {
         const ElfSection& names = layout_.sections[layout_.section_names];
         if (names.type != kShtStrtab || !within(names.offset, names.size, size))
             return "the section name table is not a string table inside the file";
-        const std::string_view table(reinterpret_cast<const char*>(file_.data() + names.offset),
-                                     static_cast<size_t>(names.size));
-        for (ElfSection& s : layout_.sections) {
-            if (s.name_offset >= table.size()) return "section " + std::to_string(s.index) + "'s name is outside the name table";
-            const size_t end = table.find('\0', s.name_offset);
-            if (end == table.npos) return "section " + std::to_string(s.index) + "'s name has no end";
-            s.name = table.substr(s.name_offset, end - s.name_offset);
-            if (s.type != kShtNobits && s.type != kShtNull && !within(s.offset, s.size, size))
-                return "section " + s.name + " runs past the end of the file";
+        table.emplace(reinterpret_cast<const char*>(file_.data() + names.offset), static_cast<size_t>(names.size));
+    }
+    for (ElfSection& s : layout_.sections) {
+        if (table) {
+            if (s.name_offset >= table->size()) return "section " + std::to_string(s.index) + "'s name is outside the name table";
+            const size_t end = table->find('\0', s.name_offset);
+            if (end == table->npos) return "section " + std::to_string(s.index) + "'s name has no end";
+            s.name = table->substr(s.name_offset, end - s.name_offset);
+        } else if (s.name_offset) {
+            return "section " + std::to_string(s.index) + " names a missing string table";
         }
+        if (s.type != kShtNobits && s.type != kShtNull && !within(s.offset, s.size, size))
+            return "section " + (s.name.empty() ? std::to_string(s.index) : s.name) + " runs past the end of the file";
     }
 
     // Segments: inside the file, inside a 32-bit address space, not overlapping.
@@ -219,7 +223,7 @@ std::optional<std::string> Elf::read_tables() {
     if (entry.empty()) return "the entry point (" + hex(layout_.entry) + ") is not a descriptor in the file";
     entry_code_ = read_be32(entry.data());
     entry_toc_ = read_be32(entry.data() + 4);
-    if (!executable(entry_code_))
+    if (!executable(entry_code_) || entry_code_ % 4 || bytes_at(entry_code_, 4).empty())
         return "the entry point's descriptor names " + hex(entry_code_) + ", which is not code";
 
     const auto reads = [&](uint64_t address, uint64_t count, const std::string& what) -> std::expected<const uint8_t*, std::string> {
@@ -229,7 +233,7 @@ std::optional<std::string> Elf::read_tables() {
     };
     const auto text = [&](uint32_t address, const std::string& what) -> std::expected<std::string, std::string> {
         std::string s;
-        for (uint32_t a = address; s.size() <= 256; ++a) {
+        for (uint64_t a = address; a <= UINT32_MAX && s.size() <= 256; ++a) {
             const auto b = bytes_at(a, 1);
             if (b.empty()) return std::unexpected(what + " (" + hex(address) + ") is not in the file");
             if (b[0] == 0) return s;
@@ -242,8 +246,12 @@ std::optional<std::string> Elf::read_tables() {
     for (const ElfSegment& s : layout_.segments) {
         if (s.type == kPtTls) {
             if (tls_) return "more than one thread-local storage segment";
-            if (!within(s.address, s.memory_size, uint64_t(1) << 32) || s.file_size > s.memory_size)
+            if (!within(s.address, s.memory_size, uint64_t(1) << 32) || s.address > UINT32_MAX ||
+                s.memory_size > UINT32_MAX || s.file_size > s.memory_size ||
+                s.align > UINT32_MAX || (s.align && (s.align & (s.align - 1))))
                 return "the thread-local storage segment is malformed";
+            if (s.file_size && bytes_at(s.address, s.file_size).empty())
+                return "the thread-local storage initial image is not mapped from the file";
             tls_ = TlsImage{static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.file_size),
                             static_cast<uint32_t>(s.memory_size), static_cast<uint32_t>(s.align)};
         } else if (s.type == kPtProcParam && s.file_size != 0) {

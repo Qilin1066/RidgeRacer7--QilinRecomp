@@ -31,9 +31,13 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+
+from shader_build_common import checked_words, write_bytes, write_generated
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -184,7 +188,7 @@ def sha256(data):
 
 def download(url):
     req = urllib.request.Request(url, headers={"User-Agent": "fsr3_sdk.py"})
-    with urllib.request.urlopen(req) as r:
+    with urllib.request.urlopen(req, timeout=60) as r:
         return r.read()
 
 
@@ -202,19 +206,22 @@ def fetch_sdk(src, pinning):
         if rel in seen:
             continue
         path = src / rel
-        if not path.exists():
+        data = path.read_bytes() if path.is_file() else None
+        if data is None or (not pinning and sha256(data) != FILES[rel]):
+            data = download(SDK_RAW + rel)
+            if not pinning and sha256(data) != FILES[rel]:
+                sys.exit(f"{rel}: downloaded SHA-256 {sha256(data)}, expected {FILES[rel]}")
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(download(SDK_RAW + rel))
-        data = path.read_bytes()
+            write_bytes(path, data)
         seen[rel] = sha256(data)
         if not pinning:
-            if seen[rel] != FILES[rel]:
-                sys.exit(f"{rel}: SHA-256 {seen[rel]}, expected {FILES[rel]}")
             continue
         for inc in re.findall(rb'^\s*#\s*include\s+"([^"]+)"', data, re.M):
             inc = inc.decode()
             for base in (Path(rel).parent, Path(K + "api/internal/gpu"), Path(UP + "include/gpu"), Path(FG + "include/gpu")):
                 cand = os.path.normpath(base / inc).replace(os.sep, "/")
+                if cand == ".." or cand.startswith(("../", "/")) or ":" in cand:
+                    raise ValueError(f"{rel}: include {inc!r} escapes the SDK")
                 if cand in seen or cand in todo:
                     break
                 if probe(src, cand):
@@ -223,22 +230,18 @@ def fetch_sdk(src, pinning):
     return seen
 
 
-_missing = set()
-
-
 def probe(src, rel):
     """Whether rel exists in the SDK: GLSL-only and console headers don't."""
     if (src / rel).exists():
         return True
-    if rel in _missing:
-        return False
     try:
         data = download(SDK_RAW + rel)
-    except Exception:
-        _missing.add(rel)
-        return False
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
     (src / rel).parent.mkdir(parents=True, exist_ok=True)
-    (src / rel).write_bytes(data)
+    write_bytes(src / rel, data)
     return True
 
 
@@ -270,6 +273,7 @@ def fetch_dxc(work):
 def compile_pass(dxc, src, hlsl, defines, tmp):
     gpu = [src / K / "api/internal/gpu", src / UP / "include/gpu", src / FG / "include/gpu"]
     out = tmp / "out.spv"
+    out.unlink(missing_ok=True)
     cmd = [dxc, "-spirv", "-fspv-target-env=vulkan1.1", "-T", "cs_6_2", "-E", "CS", "-HV", "2021", "-O3",
            "-fvk-use-dx-layout",
            # Unknown storage-image formats, so a view of any format binds (DXC's own would be named from the
@@ -283,7 +287,7 @@ def compile_pass(dxc, src, hlsl, defines, tmp):
     for d in gpu:
         cmd += ["-I", str(d)]
     cmd.append(str(src / hlsl))
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
     if r.returncode:
         sys.exit(f"dxc failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
     spv = image_formats(widen_writes(out.read_bytes()))
@@ -291,11 +295,30 @@ def compile_pass(dxc, src, hlsl, defines, tmp):
     return spv
 
 
+# Minimum lengths for the instructions inspected or rewritten below.
+_MIN_WORDS = {5: 3, 16: 3, 17: 2, 21: 4, 22: 3, 23: 4, 25: 9, 26: 2,
+              27: 3, 28: 4, 29: 3, 30: 2, 32: 4, 43: 4, 59: 4, 60: 6,
+              61: 4, 71: 3, 98: 5, 99: 4}
+
+
+def decode_spirv(spv):
+    if len(spv) % 4:
+        raise ValueError("FSR3: compiler output is missing a complete SPIR-V word")
+    words = checked_words(struct.unpack(f"<{len(spv) // 4}I", spv), "FSR3")
+    offset = 5
+    while offset < len(words):
+        op, count = words[offset] & 0xFFFF, words[offset] >> 16
+        if count < _MIN_WORDS.get(op, 1):
+            raise ValueError(f"FSR3: instruction {op} at word {offset} is missing operands")
+        offset += count
+    return words
+
+
 def widen_writes(spv):
     """Frame interpolation writes rw_output as a float3 (RWTexture2D<float3>), which leaves alpha
     undefined in an RGBA view (VUID-vkCmdDispatch-OpImageWrite-08795). This makes every
     3-component float write to a storage image a 4-component one with alpha 1."""
-    words = list(struct.unpack(f"<{len(spv) // 4}I", spv))
+    words = list(decode_spirv(spv))
     bound = words[3]
     float32 = vec4 = one = None
     vec3, result_type, writes = set(), {}, []
@@ -313,7 +336,9 @@ def widen_writes(spv):
             one = words[i + 2]  # OpConstant float 1.0
         elif op == 99:  # OpImageWrite image coordinate texel
             writes.append(i)
-        elif n >= 3 and op not in (71, 72, 5, 6):  # a value: result type, result id
+        elif n >= 3 and words[i + 1] in vec3:
+            # Typed result instructions carry the type ID first. An OpStore
+            # can use the same value ID without defining its type again.
             result_type[words[i + 2]] = words[i + 1]
         i += n
     widen = [at for at in writes if result_type.get(words[at + 3]) in vec3]
@@ -340,7 +365,7 @@ def widen_writes(spv):
 def image_formats(spv):
     """Gives the storage images used atomically the format atomics need (R32ui or R32i),
     and declares the capabilities that reading and writing the others then need."""
-    words = list(struct.unpack(f"<{len(spv) // 4}I", spv))
+    words = list(decode_spirv(spv))
     images, ints, ptrs, var_type, loaded, atomic, caps = {}, {}, {}, {}, {}, set(), set()
     accesses = []  # (capability, image type)
     first_cap = None
@@ -384,7 +409,7 @@ KINDS = ("FSR3_SAMPLED", "FSR3_STORAGE_IMAGE", "FSR3_UNIFORM", "FSR3_SAMPLER", "
 
 def reflect(spv):
     """Returns (local size, [(set, binding, kind, name)]) from a SPIR-V module."""
-    words = struct.unpack(f"<{len(spv) // 4}I", spv)
+    words = decode_spirv(spv)
     names, deco, types, ptrs, variables, block = {}, {}, {}, {}, [], set()
     local = None
     i = 5
@@ -397,6 +422,8 @@ def reflect(spv):
             local = tuple(a[2:5])
         elif op == 71:  # OpDecorate
             if a[1] in (33, 34):
+                if len(a) < 3:
+                    raise ValueError("FSR3: incomplete descriptor decoration")
                 deco.setdefault(a[0], {})[a[1]] = a[2]
             elif a[1] == 3:  # BufferBlock
                 block.add(a[0])
@@ -409,7 +436,7 @@ def reflect(spv):
         i += n
     out = []
     for ptype, var, storage in variables:
-        if var not in deco:
+        if var not in deco or 33 not in deco[var]:
             continue
         t = ptrs[ptype][1]
         if types.get(t, (0,))[0] in (28, 29):
@@ -434,6 +461,8 @@ def reflect(spv):
         if (s, b) in seen:
             sys.exit(f"{name}: binding {s}.{b} used twice")
         seen.add((s, b))
+    if local is None or len(local) != 3 or any(size == 0 for size in local):
+        raise ValueError("FSR3: compute shader has no valid local workgroup size")
     return local, out
 
 
@@ -449,9 +478,14 @@ def emit(lines, name, spv, local, binds, note):
     lines += [f"    {{{s}, {b}, {KINDS[k]}}}," for s, b, k, _ in binds]
     lines.append("};")
     lines.append(f"static const char* const fsr3_{name}_names[] = {{")
-    lines += [f'    "{n}",' for *_, n in binds]
+    lines += [f"    {c_string(n)}," for *_, n in binds]
     lines.append("};")
     lines.append("")
+
+
+def c_string(text):
+    return '"' + "".join(chr(byte) if 32 <= byte <= 126 and byte not in (34, 92)
+                         else f"\\{byte:03o}" for byte in text.encode("utf-8")) + '"'
 
 
 def header(what):
@@ -485,16 +519,17 @@ def main():
         if not rel.endswith("license.md") and f"- `{rel.replace('/', chr(92))}`" not in mit:
             sys.exit(f"{rel} isn't listed under the MIT licence")
     dxc = args.dxc or fetch_dxc(args.work)
-    tmp = args.work / "tmp"
-    tmp.mkdir(parents=True, exist_ok=True)
+    args.work.mkdir(parents=True, exist_ok=True)
 
     def build(hlsl, defines):
-        spv = compile_pass(dxc, src, hlsl, defines, tmp)
-        if args.spirv_val:
-            r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", str(tmp / "out.spv")],
-                               capture_output=True, text=True)
-            if r.returncode:
-                sys.exit(f"spirv-val failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
+        with tempfile.TemporaryDirectory(dir=args.work, prefix="pass-") as scratch:
+            tmp = Path(scratch)
+            spv = compile_pass(dxc, src, hlsl, defines, tmp)
+            if args.spirv_val:
+                r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.1", str(tmp / "out.spv")],
+                                   capture_output=True, encoding="utf-8", errors="replace")
+                if r.returncode:
+                    sys.exit(f"spirv-val failed on {hlsl} {defines}:\n{r.stdout}{r.stderr}")
         return spv, *reflect(spv)
 
     up = header("FSR 3.1.6 upscaler: render-resolution unjittered motion, depth not inverted, 32-bit math")
@@ -519,9 +554,12 @@ def main():
     OUT = args.out or args.work / "out"
     OUT.mkdir(parents=True, exist_ok=True)
     for fname, lines in (("fsr3_upscale_spirv.inc", up), ("fsr3_fg_spirv.inc", fg)):
-        (OUT / fname).write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        write_generated(OUT / fname, lines[:-1])
         print(f"wrote {OUT / fname}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        sys.exit(f"fsr3_sdk: {error}")

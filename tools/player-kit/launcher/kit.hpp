@@ -81,7 +81,7 @@ struct Kit {
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
     // dolphin_images (input = folder only): disc images, "wbfs;iso;rvz", that
-    // the player's Dolphin unpacks into discs/<disc ID> to stand for the
+    // the player's Dolphin unpacks into discs/<disc ID>-<image key> to stand for the
     // folder (disc_image.hpp). Empty: folders only.
     std::vector<std::string> disc_images;
     // extract_disc_images (input = either only): a file the player chooses is

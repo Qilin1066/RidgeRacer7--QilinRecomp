@@ -1,6 +1,7 @@
 #include "texture_packs.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <new>
 #include <bit>
 #include <cstdio>
@@ -21,12 +22,24 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 }
 
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
-    unsigned w = 0, h = 0;
-    char hex[17] = {}, rest[8] = {};
-    if (std::sscanf(name.c_str(), "%5ux%5u_%16[0-9a-fA-F]%7s", &w, &h, hex, rest) != 4 || std::strlen(hex) != 16) return false;
-    const std::string ext = rest;
+    const std::string_view input = name;
+    const auto x = input.find('x'), underscore = input.find('_');
+    if (x == input.npos || underscore == input.npos || x >= underscore) return false;
+    const auto hash_and_extension = input.substr(underscore + 1);
+    if (hash_and_extension.size() != 20) return false;
+    const auto ext = hash_and_extension.substr(16);
     if (ext != ".png" && ext != ".PNG") return false;
-    width = w, height = h, hash = std::strtoull(hex, nullptr, 16);
+    const auto read = [](std::string_view field, auto& value, int base) {
+        const auto end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, value, base);
+        return result.ec == std::errc{} && result.ptr == end;
+    };
+    const auto w = input.substr(0, x), h = input.substr(x + 1, underscore - x - 1);
+    uint32_t parsed_width = 0, parsed_height = 0;
+    uint64_t parsed_hash = 0;
+    if (w.size() > 5 || h.size() > 5 || !read(w, parsed_width, 10) || !read(h, parsed_height, 10) ||
+        !parsed_width || !parsed_height || !read(hash_and_extension.substr(0, 16), parsed_hash, 16)) return false;
+    width = parsed_width, height = parsed_height, hash = parsed_hash;
     return true;
 }
 
@@ -38,9 +51,14 @@ uint64_t pack_key(uint64_t bytes_hash, uint32_t format, uint32_t remap) {
 }
 
 bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
-    size_t total = size_t{width} * height;
-    for (uint32_t l = 1; l < levels; ++l)
-        total += size_t{std::max(width >> l, 1u)} * std::max(height >> l, 1u);
+    if (!width || !height || !levels || levels > static_cast<uint32_t>(std::bit_width(std::max(width, height))) ||
+        uint64_t{width} * height != px.size()) return false;
+    size_t total = px.size();
+    for (uint32_t l = 1; l < levels; ++l) {
+        const uint64_t next = uint64_t{std::max(width >> l, 1u)} * std::max(height >> l, 1u);
+        if (next > px.max_size() - total) return false;
+        total += static_cast<size_t>(next);
+    }
     try {
         px.resize(total);
     } catch (const std::bad_alloc&) {
@@ -142,7 +160,11 @@ bool TexturePacks::update() {
                     const std::string name = pack_name(w, h, hash);
                     if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
                         auto ignored = it->path();
-                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
+                        const auto current = at->second.lexically_relative(load_);
+                        const auto candidate = ignored.lexically_relative(load_);
+                        const auto current_depth = std::distance(current.begin(), current.end());
+                        const auto candidate_depth = std::distance(candidate.begin(), candidate.end());
+                        if (candidate_depth < current_depth || (candidate_depth == current_depth && candidate < current))
                             std::swap(at->second, ignored);
                         qilin::rt::log("texture packs: using %s; ignoring duplicate %s",
                                        qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
@@ -151,8 +173,14 @@ bool TexturePacks::update() {
                 qilin::rt::log("texture packs: %zu replacements in %s", index_.size(), qilin::utf8_path(load_).c_str());
             }
             if (!dump_.empty()) {
+                ec.clear();
                 std::filesystem::create_directories(dump_, ec);
-                qilin::rt::log("texture packs: dumping the textures drawn to %s", qilin::utf8_path(dump_).c_str());
+                if (ec) {
+                    qilin::rt::log("texture packs: cannot use dump folder %s", qilin::utf8_path(dump_).c_str());
+                    dump_.clear();
+                } else {
+                    qilin::rt::log("texture packs: dumping the textures drawn to %s", qilin::utf8_path(dump_).c_str());
+                }
             }
             return true;
         }
@@ -184,7 +212,9 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
 void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
     const std::lock_guard asked(asked_m_);
     if (dump_config_changed_) return;
-    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return;
+    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height ||
+        name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos ||
+        name.find('\0') != std::string::npos) return;
 
     static constexpr size_t kDumpBacklog = size_t{64} << 20;
     const size_t bytes = rgba.capacity() * sizeof(uint32_t);
@@ -223,19 +253,26 @@ void TexturePacks::run() {
             if (failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
             continue;
         }
-        auto image = std::make_unique<PackImage>();
-        if (qilin::host::load_png(job.file, image->width, image->height, image->pixels, error)) {
-            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
+        try {
+            auto image = std::make_unique<PackImage>();
+            if (!qilin::host::load_png(job.file, image->width, image->height, image->pixels, error)) {
+                qilin::rt::log("texture packs: %s cannot be read: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+                continue;
+            }
+            const bool halves = std::has_single_bit(image->width) && std::has_single_bit(image->height);
             image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
-            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
-        } else {
-            qilin::rt::log("texture packs: %s can't be read: %s; the game's own texture is drawn",
-                           qilin::utf8_path(job.file).c_str(), error.c_str());
-            image.reset();
+            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) {
+                qilin::rt::log("texture packs: cannot prepare mip levels for %s", qilin::utf8_path(job.file).c_str());
+                continue;
+            }
+            const std::lock_guard lock(m_);
+            done_.emplace_back(std::move(job.name), std::move(image));
+            done_generation_.push_back(job.generation);
+        } catch (const std::filesystem::filesystem_error&) {
+            qilin::rt::log("texture packs: a replacement was skipped after a filesystem error");
+        } catch (const std::bad_alloc&) {
+            qilin::rt::log("texture packs: a replacement was skipped after a memory allocation failed");
         }
-        const std::lock_guard lock(m_);
-        done_.emplace_back(std::move(job.name), std::move(image));
-        done_generation_.push_back(job.generation);
     }
 }
 

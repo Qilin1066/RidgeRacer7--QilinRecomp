@@ -4,11 +4,20 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
 
 #include "save_files.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 using rr7::SaveChanges;
 namespace stdfs = std::filesystem;
@@ -40,6 +49,11 @@ int main() {
         check(text(changes.read("DATA")) == std::string("hello\0\0\0!", 9), "the gap past the end reads as zeros");
         check(changes.write("DATA", 1, u8("E"), 1, false), "a write inside it");
         check(text(changes.read("DATA")) == std::string("hEllo\0\0\0!", 9), "a write inside it reads back");
+        check(!changes.write("DATA", std::numeric_limits<uint64_t>::max(), u8("x"), 1, false),
+              "an overflowing range is rejected");
+        check(!changes.write("DATA", 0, nullptr, 1, false), "nonempty writes require a buffer");
+        check(changes.write("DATA", 100, nullptr, 0, false) &&
+              text(changes.read("DATA")) == std::string("hEllo\0\0\0!", 9), "an empty write does not extend the file");
         changes.describe("sfo 1");
         check(!stdfs::exists(folder / "DATA") && !stdfs::exists(folder / "PARAM.SFO"), "nothing written before the commit");
         check(changes.commit(history), "the first commit");
@@ -84,12 +98,46 @@ int main() {
         std::FILE* f = std::fopen((folder / "DATA.tmp.123.0").string().c_str(), "wb");
         check(f != nullptr, "a stale temporary made");
         if (f) std::fclose(f);
-        check(SaveChanges::temporary("DATA.tmp.123.0") && !SaveChanges::temporary("DATA"), "a temporary told by its name");
+        { std::ofstream genuine(folder / "DATA.tmp.notes"); genuine << "notes"; }
+        check(SaveChanges::temporary("DATA.tmp.123.0") && !SaveChanges::temporary("DATA.tmp.notes"),
+              "only the temporary writer's exact suffix is reserved");
         SaveChanges changes(folder);
         check(changes.write("DATA", 0, u8("z"), 1, true), "a save beside a temporary");
         check(changes.commit(history), "a commit beside a temporary");
         check(!stdfs::exists(history / "1" / "DATA.tmp.123.0"), "the temporary isn't kept in the history");
+        check(text(rr7::read_whole_file(history / "1" / "DATA.tmp.notes")) == "notes",
+              "a genuine save name that contains .tmp. stays in history");
     }
+#ifdef _WIN32
+    {
+        std::vector<std::optional<std::string>> prior;
+        for (int i = 1; i <= 5; ++i) prior.push_back(rr7::read_whole_file(history / std::to_string(i) / "DATA"));
+        const HANDLE held = CreateFileW((history / "3").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "lock one middle history directory");
+        if (held != INVALID_HANDLE_VALUE) {
+            check(!rr7::keep_save_history(folder, history, 5), "a locked history slot stops rotation");
+            CloseHandle(held);
+            for (int i = 1; i <= 5; ++i)
+                check(rr7::read_whole_file(history / std::to_string(i) / "DATA") == prior[static_cast<size_t>(i - 1)],
+                      "rollback restores each of the five original history slots");
+        }
+
+        { std::ofstream initial(folder / "Z_LOCK"); initial << "old locked"; }
+        SaveChanges changes(folder);
+        check(changes.write("DATA", 0, u8("new first"), 9, true) &&
+              changes.write("Z_LOCK", 0, u8("new second"), 10, true), "queue two files for one save");
+        const HANDLE locked_file = CreateFileW((folder / "Z_LOCK").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                              OPEN_EXISTING, 0, nullptr);
+        check(locked_file != INVALID_HANDLE_VALUE, "lock the second destination");
+        if (locked_file != INVALID_HANDLE_VALUE) {
+            check(!changes.commit(history), "a failed later file makes the save fail");
+            CloseHandle(locked_file);
+            check(text(rr7::read_whole_file(folder / "DATA")) == "z" &&
+                  text(rr7::read_whole_file(folder / "Z_LOCK")) == "old locked", "commit failure restores already published files");
+        }
+    }
+#endif
     // A commit leaves no temporaries of its own.
     for (const auto& e : stdfs::directory_iterator(folder))
         if (e.path().filename() != "DATA.tmp.123.0") check(!SaveChanges::temporary(e.path().filename()), "no temporary left by a commit");

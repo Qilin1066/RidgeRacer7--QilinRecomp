@@ -33,7 +33,10 @@ constexpr Resolution kResolutions[] = {
 };
 constexpr uint32_t kCurrent = 1;
 constexpr uint32_t kPrimary = 0, kSecondary = 1;
-constexpr uint32_t kAspect16x9 = 2;
+constexpr uint32_t kAspectAuto = 0, kAspect16x9 = 2;
+constexpr uint32_t kBadConfiguration = 0x8002B221, kBadParameter = 0x8002B222, kBadValue = 0x8002B223;
+constexpr uint32_t kMissingDevice = 0x8002B224, kUnsupportedOutput = 0x8002B225;
+constexpr uint8_t kTo1080 = 5;
 
 std::mutex g_mutex;
 VideoMode g_mode;
@@ -49,7 +52,7 @@ void cellVideoOutGetNumberOfDevice(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]);
     if (output == kPrimary) c.r[3] = 1;
     else if (output == kSecondary) c.r[3] = 0;
-    else fatal("cellVideoOutGetNumberOfDevice: video output %u, which isn't one of the two", output);
+    else c.r[3] = kUnsupportedOutput;
 }
 
 // cellVideoOutGetState(output, device, CellVideoOutState* state)
@@ -57,18 +60,19 @@ void cellVideoOutGetNumberOfDevice(Cpu& c) {
 // scan mode (1: progressive), conversion (0: none), aspect, two bytes kept back, refresh rates (1: 59.94 Hz).
 void cellVideoOutGetState(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), device = static_cast<uint32_t>(c.r[4]), state = static_cast<uint32_t>(c.r[5]);
-    if (output != kPrimary || device != 0) fatal("cellVideoOutGetState: output %u, device %u, where there is no display", output, device);
+    if (!state) { c.r[3] = kBadParameter; return; }
+    if (output != kPrimary || device != 0) { c.r[3] = kMissingDevice; return; }
     uint8_t* const p = guest_memory() + state;
     std::memset(p, 0, 16);
     p[0] = 0;
     p[1] = 1;
+    p[9] = 1;
     {
         const std::lock_guard lock(g_mutex);
         p[8] = static_cast<uint8_t>(g_mode.configured ? g_mode.resolution : kCurrent);
+        p[10] = g_mode.configured && g_mode.height == 1080 && g_mode.width < 1920 ? kTo1080 : 0;
+        p[11] = static_cast<uint8_t>(g_mode.configured && g_mode.aspect != kAspectAuto ? g_mode.aspect : kAspect16x9);
     }
-    p[9] = 1;
-    p[10] = 0;
-    p[11] = kAspect16x9;
     p[14] = 0;
     p[15] = 1;
     c.r[3] = kOk;
@@ -77,8 +81,8 @@ void cellVideoOutGetState(Cpu& c) {
 // cellVideoOutGetResolution(resolution, CellVideoOutResolution* {width, height})
 void cellVideoOutGetResolution(Cpu& c) {
     const Resolution* r = find(static_cast<uint32_t>(c.r[3]));
-    if (!r) fatal("cellVideoOutGetResolution: resolution %u, which this runtime doesn't know", static_cast<uint32_t>(c.r[3]));
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    if (!r || !out) { c.r[3] = kBadParameter; return; }
     guest_memory()[out] = static_cast<uint8_t>(r->width >> 8);
     guest_memory()[out + 1] = static_cast<uint8_t>(r->width);
     guest_memory()[out + 2] = static_cast<uint8_t>(r->height >> 8);
@@ -90,21 +94,23 @@ void cellVideoOutGetResolution(Cpu& c) {
 void cellVideoOutGetResolutionAvailability(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]);
     const Resolution* r = find(static_cast<uint32_t>(c.r[4]));
-    if (output != kPrimary) fatal("cellVideoOutGetResolutionAvailability: video output %u, where there is no display", output);
-    if (!r) fatal("cellVideoOutGetResolutionAvailability: resolution %u, which this runtime doesn't know", static_cast<uint32_t>(c.r[4]));
-    c.r[3] = r->available ? 1 : 0;
+    const uint32_t aspect = static_cast<uint32_t>(c.r[5]);
+    if (output != kPrimary && output != kSecondary) { c.r[3] = kUnsupportedOutput; return; }
+    c.r[3] = output == kPrimary && r && r->available && (aspect == kAspectAuto || aspect == kAspect16x9) ? 1 : 0;
 }
 
 // cellVideoOutConfigure(output, CellVideoOutConfiguration* {resolution, format, aspect, nine bytes kept back, pitch}, option*, wait)
 void cellVideoOutConfigure(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), config = static_cast<uint32_t>(c.r[4]);
-    if (output != kPrimary) fatal("cellVideoOutConfigure: video output %u, where there is no display", output);
+    if (!config) { c.r[3] = kBadParameter; return; }
+    if (output != kPrimary) { c.r[3] = kUnsupportedOutput; return; }
     const uint8_t* const p = guest_memory() + config;
     const Resolution* r = find(p[0]);
-    if (!r || !r->available) fatal("cellVideoOutConfigure: resolution %u, which the display doesn't take", p[0]);
-    if (p[1] > 2) fatal("cellVideoOutConfigure: buffer format %u, which this runtime doesn't know", p[1]);
+    if (!r || !r->available || p[1] > 2 || p[2] > kAspect16x9) { c.r[3] = kBadConfiguration; return; }
+    const uint32_t pitch = load32(config + 12);
+    if (!pitch) { c.r[3] = kBadValue; return; }
     const std::lock_guard lock(g_mutex);
-    g_mode = {true, r->id, r->width, r->height, p[1], p[2], load32(config + 12)};
+    g_mode = {true, r->id, r->width, r->height, p[1], p[2], pitch};
     qilin::rt::log("the game sets the video output: %ux%u, format %u, aspect %u, pitch %u", r->width, r->height, p[1], p[2], g_mode.pitch);
     c.r[3] = kOk;
 }
@@ -117,11 +123,13 @@ void cellVideoOutConfigure(Cpu& c) {
 // *The colours' coordinates are left zero: their encoding isn't known here, and the game reads none of them.*
 void cellVideoOutGetDeviceInfo(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), device = static_cast<uint32_t>(c.r[4]), info = static_cast<uint32_t>(c.r[5]);
-    if (output != kPrimary || device != 0) fatal("cellVideoOutGetDeviceInfo: output %u, device %u, where there is no display", output, device);
+    if (!info) { c.r[3] = kBadParameter; return; }
+    if (output != kPrimary || device != 0) { c.r[3] = kMissingDevice; return; }
     struct Mode {
-        uint8_t resolution, scan;
+        uint8_t resolution, scan, conversion = 0;
     };
-    static constexpr Mode kModes[] = {{1, 1}, {1, 0}, {2, 1}, {4, 1}, {4, 0}};  // 1080p, 1080i, 720p, 480p, 480i
+    static constexpr Mode kModes[] = {{1, 1}, {1, 0}, {2, 1}, {4, 1}, {4, 0},
+                                     {10, 1, kTo1080}, {11, 1, kTo1080}, {12, 1, kTo1080}, {13, 1, kTo1080}};
     uint8_t* const p = guest_memory() + info;
     std::memset(p, 0, 32 + 32 * 8);
     p[0] = 1;
@@ -133,6 +141,7 @@ void cellVideoOutGetDeviceInfo(Cpu& c) {
     for (const Mode& m : kModes) {
         mode[0] = m.resolution;
         mode[1] = m.scan;
+        mode[2] = m.conversion;
         mode[3] = kAspect16x9;
         mode[7] = 1;  // 59.94 Hz
         mode += 8;

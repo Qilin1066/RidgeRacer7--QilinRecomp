@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -10,6 +13,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <initializer_list>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -172,40 +177,46 @@ bool sync_capture(std::FILE* file) {
 }
 }  // namespace
 
-std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height) {
+std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
     std::vector<uint8_t> header;
     put32(header, width), put32(header, height);
     header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
     chunk(png, "IHDR", header);
-    // The lines, each after a filter byte (0: none).
-    std::vector<uint8_t> raw;
-    raw.reserve((size_t{width} * 3 + 1) * height);
-    for (uint32_t y = 0; y < height; ++y) {
-        raw.push_back(0);
-        const uint8_t* line = rgba + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) raw.insert(raw.end(), line + size_t{x} * 4, line + size_t{x} * 4 + 3);
-    }
-    // A zlib stream of stored blocks (up to 65535 bytes each), then Adler-32 of the data.
-    std::vector<uint8_t> z = {0x78, 0x01};
-    z.reserve(raw.size() + raw.size() / 65535 * 5 + 16);
-    size_t at = 0;
-    do {
-        const size_t n = std::min<size_t>(raw.size() - at, 65535);
-        z.push_back(at + n == raw.size() ? 1 : 0);
-        z.push_back(uint8_t(n)), z.push_back(uint8_t(n >> 8));
-        z.push_back(uint8_t(~n)), z.push_back(uint8_t(~n >> 8));
-        z.insert(z.end(), raw.begin() + std::ptrdiff_t(at), raw.begin() + std::ptrdiff_t(at + n));
-        at += n;
-    } while (at < raw.size());
+    // Write the stored zlib blocks directly into IDAT, buffering one RGB row
+    // rather than keeping both a full unfiltered image and a second zlib stream.
+    const size_t stride = size_t{width} * 3 + 1;
+    constexpr size_t kBlock = 65535, kAdlerBatch = 5552;
+    size_t remaining = stride * height, block_left = 0;
+    const size_t idat_size = remaining + ((remaining + kBlock - 1) / kBlock) * 5 + 6;
+    png.reserve(png.size() + idat_size + 24);  // IDAT overhead and IEND
+    put32(png, static_cast<uint32_t>(idat_size));
+    const size_t idat = png.size();
+    png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
+    std::vector<uint8_t> row(stride);
     uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < raw.size();) {  // (5552 bytes at most before the sums could overflow)
-        const size_t end = std::min(raw.size(), i + 5552);
-        for (; i < end; ++i) a += raw[i], b += a;
-        a %= 65521, b %= 65521;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t* line = rgba.data() + size_t{y} * width * 4;
+        uint8_t* out = row.data() + 1;  // first byte is filter 0
+        for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
+        for (size_t i = 0; i < stride;) {
+            if (!block_left) {
+                block_left = std::min(remaining, kBlock);
+                remaining -= block_left;
+                png.insert(png.end(), {uint8_t(remaining == 0), uint8_t(block_left), uint8_t(block_left >> 8),
+                                       uint8_t(~block_left), uint8_t(~block_left >> 8)});
+            }
+            const size_t count = std::min({stride - i, block_left, kAdlerBatch});
+            png.insert(png.end(), row.data() + i, row.data() + i + count);
+            block_left -= count;
+            const size_t end = i + count;
+            for (; i < end; ++i) a += row[i], b += a;
+            a %= 65521, b %= 65521;
+        }
     }
-    put32(z, b << 16 | a);
-    chunk(png, "IDAT", z);
+    put32(png, b << 16 | a);
+    put32(png, crc32(png.data() + idat, png.size() - idat));
     chunk(png, "IEND", {});
     return png;
 }

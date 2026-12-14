@@ -3,13 +3,14 @@
 // The language, which button confirms, the nickname, the user's name and the
 // time zone are the settings menu's "Game" page ([console] in the settings
 // file: settings.hpp, given before the game starts); the rest are the fixed
-// values below, a console set up in the United States. A parameter the game
-// asks for that isn't here stops the game with its number, so that none is
-// answered blindly.
+// values below, a console set up in the United States.
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include "kernel.hpp"
@@ -22,7 +23,14 @@ namespace {
 
 // The parameters' numbers (the SDK's CELL_SYSUTIL_SYSTEMPARAM_ID_...).
 constexpr uint32_t kLanguage = 0x0111, kEnterButton = 0x0112, kNickname = 0x0113, kDateFormat = 0x0114, kTimeFormat = 0x0115, kTimeZone = 0x0116,
-                   kSummerTime = 0x0117, kParentalLevel = 0x0121, kUserName = 0x0131;
+                   kSummerTime = 0x0117, kParentalLevel = 0x0121, kRestrictLevelZero = 0x0123, kUserName = 0x0131,
+                   kHasNetworkAccount = 0x0141;
+constexpr uint64_t kErrorValue = 0x8002b102u, kErrorSize = 0x8002b103u, kErrorBusy = 0x8002b105u;
+constexpr uint64_t kDialogParam = 0x8002b301u, kDialogNotOpen = 0x8002b302u, kDiscParam = 0x8002bd03u;
+
+bool guest_range(uint32_t address, uint32_t size) {
+    return address != 0 && uint64_t{address} + size <= (uint64_t{1} << 32);
+}
 
 // The fixed ones (the settings' are console_settings()). The date and time formats' numbers are kept as they were: their
 // meanings aren't confirmed by a public header, so they aren't offered as settings.
@@ -37,6 +45,10 @@ constexpr FixedSettings g_settings;
 // cellSysutilGetSystemParamInt(id, int* value)
 void cellSysutilGetSystemParamInt(Cpu& c) {
     const uint32_t id = static_cast<uint32_t>(c.r[3]), out = static_cast<uint32_t>(c.r[4]);
+    if (!guest_range(out, sizeof(uint32_t))) {
+        c.r[3] = kErrorValue;
+        return;
+    }
     int32_t value;
     switch (id) {
     case kLanguage: value = console_settings().language; break;
@@ -46,7 +58,9 @@ void cellSysutilGetSystemParamInt(Cpu& c) {
     case kTimeZone: value = console_settings().time_zone; break;
     case kSummerTime: value = g_settings.summer_time; break;
     case kParentalLevel: value = g_settings.parental_level; break;
-    default: qilin::rt::fatal("cellSysutilGetSystemParamInt: the game asks for system parameter %#x, which this runtime has no value for yet", id);
+    case kRestrictLevelZero:
+    case kHasNetworkAccount: value = 0; break;
+    default: c.r[3] = kErrorValue; return;
     }
     store32(out, static_cast<uint32_t>(value));
     c.r[3] = kOk;
@@ -55,19 +69,25 @@ void cellSysutilGetSystemParamInt(Cpu& c) {
 // cellSysutilGetSystemParamString(id, char* buffer, size)
 void cellSysutilGetSystemParamString(Cpu& c) {
     const uint32_t id = static_cast<uint32_t>(c.r[3]), buffer = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]);
-    const char* value;
+    const std::string* value;
+    uint32_t required_size;
     switch (id) {
-    case kNickname: value = console_settings().nickname.c_str(); break;
-    case kUserName: value = console_settings().user_name.c_str(); break;
-    default: qilin::rt::fatal("cellSysutilGetSystemParamString: the game asks for system parameter %#x, which this runtime has no value for yet", id);
+    case kNickname: value = &console_settings().nickname; required_size = 128; break;
+    case kUserName: value = &console_settings().user_name; required_size = 64; break;
+    default: c.r[3] = kErrorValue; return;
     }
-    if (size == 0) {
-        c.r[3] = kEinval;
+    if (!guest_range(buffer, required_size)) {
+        c.r[3] = kErrorValue;
         return;
     }
-    const size_t length = std::min<size_t>(std::strlen(value), size - 1);
-    std::memcpy(guest_memory() + buffer, value, length);
-    guest_memory()[buffer + length] = 0;
+    if (size != required_size) {
+        c.r[3] = kErrorSize;
+        return;
+    }
+    const size_t length = std::min<size_t>(value->size(), size - 1);
+    auto* const out = guest_memory() + buffer;
+    std::memcpy(out, value->data(), length);
+    std::memset(out + length, 0, size - length);
     c.r[3] = kOk;
 }
 
@@ -76,8 +96,8 @@ void cellSysutilGetSystemParamString(Cpu& c) {
 // bytes of padding, its parental level, both from the disc's PARAM.SFO.
 void cellDiscGameGetBootDiscInfo(Cpu& c) {
     const uint32_t param = static_cast<uint32_t>(c.r[3]);
-    if (!param) {
-        c.r[3] = 0x8002bd04u;  // CELL_DISCGAME_ERROR_PARAM
+    if (!guest_range(param, 32)) {
+        c.r[3] = kDiscParam;
         return;
     }
     std::memset(guest_memory() + param, 0, 32);
@@ -92,25 +112,30 @@ void cellDiscGameGetBootDiscInfo(Cpu& c) {
 struct Callback {
     uint32_t function = 0, user = 0;
 };
+struct Event {
+    Callback callback;
+    uint64_t status, parameter;
+};
 std::mutex g_callbacks_mutex;
-Callback g_callbacks[4];
-std::deque<std::pair<uint64_t, uint64_t>> g_events;  // status, parameter
+std::array<Callback, 4> g_callbacks;
+std::deque<Event> g_events;
 
 // cellSysutilRegisterCallback(slot, function, user data), cellSysutilUnregisterCallback(slot)
 void cellSysutilRegisterCallback(Cpu& c) {
     const uint32_t slot = static_cast<uint32_t>(c.r[3]);
-    if (slot > 3) {
-        c.r[3] = 0x8002b102u;  // CELL_SYSUTIL_ERROR_VALUE
+    const auto function = static_cast<uint32_t>(c.r[4]);
+    if (slot >= g_callbacks.size() || (function && !guest_range(function, 8))) {
+        c.r[3] = kErrorValue;
         return;
     }
     const std::lock_guard lock(g_callbacks_mutex);
-    g_callbacks[slot] = {static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5])};
+    g_callbacks[slot] = {function, static_cast<uint32_t>(c.r[5])};
     c.r[3] = kOk;
 }
 void cellSysutilUnregisterCallback(Cpu& c) {
     const uint32_t slot = static_cast<uint32_t>(c.r[3]);
-    if (slot > 3) {
-        c.r[3] = 0x8002b102u;
+    if (slot >= g_callbacks.size()) {
+        c.r[3] = kErrorValue;
         return;
     }
     const std::lock_guard lock(g_callbacks_mutex);
@@ -128,8 +153,11 @@ struct Dialog {
     uint32_t type = 0, function = 0, user = 0;
     int32_t answer = 0;
     std::string text;
+    uint64_t id = 0;
+    std::optional<uint64_t> close_at;
 };
 Dialog g_dialog;  // guarded by g_callbacks_mutex
+uint64_t g_dialog_id = 0;
 
 // The dialog's buttons, from its type (bits 4 to 6): 1 yes and no, 2 OK. *0 is taken as OK too, a stated reading of this first
 // version of the call (cellMsgDialogOpen, before Open2): the game opens its notice at start-up with 0 and then waits for the
@@ -142,14 +170,24 @@ uint32_t dialog_buttons(uint32_t type) {
 // cellMsgDialogOpen(type, const char* message, function, user data, extra parameter)
 void cellMsgDialogOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), message = static_cast<uint32_t>(c.r[4]);
-    const std::lock_guard lock(g_callbacks_mutex);
-    if (g_dialog.open) {
-        c.r[3] = 0x8002b301u;  // CELL_SYSUTIL_ERROR_BUSY *(as recalled)*
+    const uint32_t function = static_cast<uint32_t>(c.r[5]);
+    if (!message || dialog_buttons(type) > 2 || (function && !guest_range(function, 8))) {
+        c.r[3] = kDialogParam;
         return;
     }
-    if (!message || dialog_buttons(type) > 2) qilin::rt::fatal("cellMsgDialogOpen: type %#x, message %08x: the system's answer to that isn't known here", type, message);
     const char* const p = reinterpret_cast<const char*>(guest_memory() + message);
-    g_dialog = {true, dialog_buttons(type) != 0, false, type, static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), 0, std::string(p, strnlen(p, 512))};
+    const size_t limit = static_cast<size_t>(std::min<uint64_t>(512, (uint64_t{1} << 32) - message));
+    const auto* const terminator = static_cast<const char*>(std::memchr(p, 0, limit));
+    if (!terminator) {
+        c.r[3] = kDialogParam;
+        return;
+    }
+    const std::lock_guard lock(g_callbacks_mutex);
+    if (g_dialog.open) {
+        c.r[3] = kErrorBusy;
+        return;
+    }
+    g_dialog = {true, true, false, type, function, static_cast<uint32_t>(c.r[6]), 0, std::string(p, terminator), ++g_dialog_id, {}};
     qilin::rt::log("the game opens a dialog (type %#x): \"%s\"", type, g_dialog.text.c_str());
     c.r[3] = kOk;
 }
@@ -157,14 +195,28 @@ void cellMsgDialogOpen(Cpu& c) {
 // cellMsgDialogClose(delay in milliseconds): the dialog goes, and its function is told: no button (-1).
 void cellMsgDialogClose(Cpu& c) {
     const std::lock_guard lock(g_callbacks_mutex);
-    if (!g_dialog.open) {
-        c.r[3] = 0x8002b302u;  // *(as recalled)*
+    if (!g_dialog.open || g_dialog.answered) {
+        c.r[3] = kDialogNotOpen;
         return;
     }
-    g_dialog.waiting = false;
-    g_dialog.answered = true;
-    g_dialog.answer = -1;
+    const double delay = c.f[1];
+    if (!std::isfinite(delay)) {
+        c.r[3] = kDialogParam;
+        return;
+    }
+    const uint64_t now = system_time();
+    const double microseconds = std::max(0.0, delay) * 1000;
+    const uint64_t room = UINT64_MAX - now;
+    g_dialog.close_at = microseconds >= static_cast<double>(room) ? UINT64_MAX : now + static_cast<uint64_t>(microseconds);
     c.r[3] = kOk;
+}
+
+void complete_due_dialog() {
+    if (!g_dialog.answered && g_dialog.close_at && system_time() >= *g_dialog.close_at) {
+        g_dialog.waiting = false;
+        g_dialog.answered = true;
+        g_dialog.answer = -1;
+    }
 }
 
 // cellSysutilCheckCallback(): calls each registered function(status, parameter, user data) for each event waiting.
@@ -174,8 +226,9 @@ void cellSysutilCheckCallback(Cpu& c) {
         Dialog done;
         {
             const std::lock_guard lock(g_callbacks_mutex);
+            complete_due_dialog();
             if (g_dialog.open && g_dialog.answered) {
-                done = g_dialog;
+                done = std::move(g_dialog);
                 g_dialog = {};
             }
         }
@@ -189,27 +242,21 @@ void cellSysutilCheckCallback(Cpu& c) {
             c.lr = lr;
         }
     }
-    for (;;) {
-        std::pair<uint64_t, uint64_t> event;
-        Callback callbacks[4];
-        {
-            const std::lock_guard lock(g_callbacks_mutex);
-            if (g_events.empty()) break;
-            event = g_events.front();
-            g_events.pop_front();
-            for (uint32_t i = 0; i < 4; ++i) callbacks[i] = g_callbacks[i];
-        }
-        for (const Callback& callback : callbacks) {
-            if (!callback.function) continue;
-            const uint64_t toc = c.r[2], lr = c.lr;
-            c.r[3] = event.first;
-            c.r[4] = event.second;
-            c.r[5] = callback.user;
-            c.r[2] = load32(callback.function + 4);
-            c.hooks->call(c, load32(callback.function));
-            c.r[2] = toc;
-            c.lr = lr;
-        }
+    std::deque<Event> events;
+    {
+        const std::lock_guard lock(g_callbacks_mutex);
+        events.swap(g_events);
+    }
+    for (const Event& event : events) {
+        const auto [function, user] = event.callback;
+        const uint64_t toc = c.r[2], lr = c.lr;
+        c.r[3] = event.status;
+        c.r[4] = event.parameter;
+        c.r[5] = user;
+        c.r[2] = load32(function + 4);
+        c.hooks->call(c, load32(function));
+        c.r[2] = toc;
+        c.lr = lr;
     }
     c.r[3] = kOk;
 }
@@ -230,17 +277,19 @@ constexpr NativeImport kImports[] = {
 int32_t console_time_zone_minutes() { return console_settings().time_zone; }
 int32_t console_summer_time_minutes() { return g_settings.summer_time; }
 
-bool take_dialog(std::string& text, uint32_t& buttons) {
+uint64_t take_dialog(std::string& text, uint32_t& buttons) {
     const std::lock_guard lock(g_callbacks_mutex);
-    if (!g_dialog.open || !g_dialog.waiting) return false;
-    g_dialog.waiting = false;
+    complete_due_dialog();
+    if (!g_dialog.open || !g_dialog.waiting) return 0;
     text = g_dialog.text;
     buttons = dialog_buttons(g_dialog.type);
-    return true;
+    g_dialog.waiting = false;
+    return g_dialog.id;
 }
-void answer_dialog(int32_t button) {
+void answer_dialog(uint64_t id, int32_t button) {
     const std::lock_guard lock(g_callbacks_mutex);
-    if (!g_dialog.open) return;
+    complete_due_dialog();
+    if (!g_dialog.open || g_dialog.id != id || g_dialog.waiting || g_dialog.answered) return;
     g_dialog.answered = true;
     g_dialog.answer = button;
     qilin::rt::log("the player answers the dialog: %d", button);
@@ -248,7 +297,8 @@ void answer_dialog(int32_t button) {
 
 void system_event(uint64_t status, uint64_t parameter) {
     const std::lock_guard lock(g_callbacks_mutex);
-    g_events.emplace_back(status, parameter);
+    for (const Callback& callback : g_callbacks)
+        if (callback.function) g_events.push_back({callback, status, parameter});
 }
 
 std::span<const NativeImport> sysutil_imports() { return kImports; }

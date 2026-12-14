@@ -34,6 +34,10 @@ int main() {
     check(!cache::write(root / "missing" / "cache", "bad") && read(path) == "newtail", "missing parent does not alter another cache");
     check(fs::remove(blocked), "remove blocked destination");
     check(cache::append(blocked, "retry") && read(blocked) == "retry", "failed destinations can be retried");
+    std::string journal(2 * 65536 + 31, '\0');
+    for (size_t i = 0; i < journal.size(); ++i) journal[i] = static_cast<char>(i % 251);
+    check(cache::write(path, journal) && cache::append(path, "batch") && read(path) == journal + "batch",
+          "a journal spanning multiple blocks is copied without changing binary data");
     const std::string first(10000, 'a'), second(10000, 'b');
     bool first_ok = false, second_ok = false;
     std::thread a([&] { first_ok = cache::write(path, first); });

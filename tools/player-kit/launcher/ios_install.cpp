@@ -8,6 +8,8 @@
 #include <system_error>
 
 #include "imgui.h"
+#include "ios_archive.hpp"
+#include "ios_transfer.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -497,9 +499,40 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                       true, false);
     const std::string bundle = bundle_id(kit);
     log.line("Bundle identifier: " + bundle);
+    const auto selected_disc = show(disc_);
+    const bool same_target = before && ios::same_transfer_target(*before, device.identifier, bundle, selected_disc);
+    const auto local = fs::status(disc_, ec);
+    const bool source_missing = ec == std::errc::no_such_file_or_directory || (!ec && local.type() == fs::file_type::not_found);
+    std::optional<ios::TransferPlan> transfer;
+    if (!reinstall || !same_target || !source_missing) {
+        auto plan = ios::plan_transfer(disc_);
+        if (!plan) return finish(plan.error(), true, false);
+        transfer = std::move(*plan);
+    }
+    if (cancel_) return finish("The build was stopped.", true, false);
     const fs::path archive = lifted_archive(kit);
+    const auto versions = run_tool("/usr/bin/xcrun", {"--sdk", "iphoneos", "clang++", "--version"}, here, env, log);
+    if (cancel_) return finish("The build was stopped.", true, false);
+    if (!versions.ok() || trim(versions.text).empty())
+        return finish("The iOS compiler didn't start (" + versions.describe() + ")." + kSeeLog, true, true);
+    const auto headers = ios::archive_tree_digest(kit_dir / "include");
+    const auto sources = ios::archive_tree_digest(work / "gen");
+    if (!headers) return finish(headers.error(), true, false);
+    if (!sources) return finish(sources.error(), true, false);
+    const auto desktop_stamp = read_file(work / "built-with.txt", 8192);
+    Sha256 fingerprint;
+    for (const auto& part : {kit.game, *flag_text, c.developer_dir, c.sdk_path, versions.text, *headers, desktop_stamp.value_or("")})
+        fingerprint.add(sha256_hex(part));
+    if (!game_library.empty()) {
+        const auto library_digest = sha256_file(game_library);
+        if (!library_digest) return finish(library_digest.error(), true, false);
+        fingerprint.add(*library_digest);
+    }
+    const auto recipe = fingerprint.hex();
+    const bool allow_missing_sources = desktop_stamp && !desktop_stamp->empty();
+    const bool reuse_archive = reinstall && ios::reusable_lifted_archive(archive, recipe, *sources, allow_missing_sources);
 
-    if (!reinstall || !fs::is_regular_file(archive, ec)) {
+    if (!reuse_archive) {
         // The lifted C++ of the Mac build (work/gen, subfolders too), compiled for iOS.
         bool have_sources = false;
         for (fs::recursive_directory_iterator it(work / "gen", ec), end; !ec && it != end && !have_sources; it.increment(ec))
@@ -539,14 +572,22 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                  " files from the cache.");
 
         step_ = Step::Archiving;
-        fs::remove(archive, ec);
-        std::vector<std::string> args = {"libtool", "-static", "-no_warning_for_no_symbols", "-o", "ios/libqilin_lifted.a"};
+        const auto stage = ios::reserve_archive_stage(here);
+        if (!stage) return finish("Can't stage the iOS archive: " + stage.error() + ".", true, false);
+        const ios::ArchiveStage cleanup{*stage};
+        const auto staged = *stage / archive.filename();
+        std::vector<std::string> args = {"libtool", "-static", "-no_warning_for_no_symbols", "-o", staged.string()};
         args.insert(args.end(), objects->begin(), objects->end());
         if (!game_library.empty()) args.push_back(game_library.string());  // the game's own part, merged in (KitLayout's game_lib)
         const Ran archived = run_tool("/usr/bin/xcrun", args, work, env, log);
         if (cancel_) return finish("The build was stopped.", true, false);
-        if (!archived.ok() || !fs::is_regular_file(archive, ec))
+        if (!archived.ok())
             return finish("Making the game's library for iOS failed (" + archived.describe() + ")." + kSeeLog, true, true);
+        const auto final_sources = ios::archive_tree_digest(work / "gen");
+        if (!final_sources || *final_sources != *sources)
+            return finish("The recompiled files changed while building the iOS archive. Try again.", true, false);
+        const auto saved = ios::publish_lifted_archive(staged, archive, recipe, *sources);
+        if (!saved) return finish(saved.error() + kSeeLog, true, true);
     }
     if (cancel_) return finish("The build was stopped.", true, false);
 
@@ -557,12 +598,14 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     const fs::path copy_from = project_rel.has_parent_path() ? kit_dir / *project_rel.begin() : project_source;
     const fs::path copy_to = here / (project_rel.has_parent_path() ? *project_rel.begin() : project_rel.filename());
     fs::remove_all(copy_to, ec);
+    if (ec) return finish("Can't remove the previous Xcode project: " + ec.message() + ".", true, false);
     fs::copy(copy_from, copy_to, fs::copy_options::recursive, ec);
     if (ec) return finish("Can't copy the Xcode project to " + show(here) + ": " + ec.message() + ".", true, false);
     const fs::path project = here / project_rel;
     const fs::path derived = here / "DerivedData";
     const fs::path products = derived / "Build" / "Products" / (layout.configuration + "-iphoneos");
     fs::remove_all(products, ec);
+    if (ec) return finish("Can't remove the previous iOS build products: " + ec.message() + ".", true, false);
     std::vector<std::string> args = {"-project", project.string(), "-scheme", layout.scheme, "-configuration", layout.configuration,
                                      "-destination", device.udid.empty() ? std::string("generic/platform=iOS") : "platform=iOS,id=" + device.udid,
                                      "-derivedDataPath", derived.string(), "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration",
@@ -597,6 +640,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             std::vector<std::string> again = args;
             again.insert(again.end() - 1, c.entitlements_setting + "=");
             fs::remove_all(products, ec);
+            if (ec) return finish("Can't clear the iOS build products before retrying: " + ec.message() + ".", true, false);
             built = run_tool("/usr/bin/xcodebuild", again, here, env, log);
             if (cancel_) return finish("The build was stopped.", true, false);
             app = built_app();
@@ -635,46 +679,8 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                    env, log);
     if (cancel_) return finish("The build was stopped.", true, false);
     if (!installed.ok()) return finish(install_failure(installed.text, device.name) + kSeeLog, true, true);
-    record.disc = before ? before->disc : std::string();
-
-    // A reinstall on the same device keeps its Documents: no copying.
-    if (!reinstall || !before || before->device != device.identifier || before->disc.empty()) {
-        // The player's data into the app's Documents, unless already there: a
-        // disc image's files (a .cue's or .gdi's tracks beside it), or a
-        // folder's every file as Documents/<folder>/... (ADOPTING.md: the
-        // iOS runtime finds it there).
+    if (transfer) {
         step_ = Step::Copying;
-        std::expected<std::vector<std::string>, std::string> names;
-        if (kit.input == InputKind::Folder) {
-            const std::string top = show(disc_.filename());
-            std::vector<std::string> found;
-            for (fs::recursive_directory_iterator it(disc_, ec), end; !ec && it != end; it.increment(ec)) {
-                if (!it->is_regular_file(ec)) continue;
-                std::string rel = show(it->path().lexically_relative(disc_));
-                std::replace(rel.begin(), rel.end(), '\\', '/');
-                found.push_back(top + "/" + rel);
-            }
-            if (ec) return finish("Can't read the folder " + show(disc_) + ": " + ec.message() + ".", true, false);
-            std::sort(found.begin(), found.end());
-            names = std::move(found);
-        } else {
-            const auto image_text = read_file(disc_);
-            const std::string ext = disc_.extension().string();
-            const bool listed = says(ext, ".cue") || says(ext, ".gdi");
-            if (listed && !image_text) return finish("Can't read " + show(disc_) + ".", true, false);
-            names = ios::disc_files(disc_.filename().string(), listed ? *image_text : std::string());
-        }
-        if (!names) return finish(show(disc_.filename()) + " can't be copied: " + names.error() + ".", true, false);
-        std::vector<std::pair<std::string, std::uint64_t>> files;
-        std::uint64_t total = 0;
-        for (const std::string& name : *names) {
-            const fs::path local = disc_.parent_path() / from_utf8(name);
-            const auto size = fs::file_size(local, ec);
-            if (ec) return finish("The file " + show(local) + " is missing.", true, false);
-            files.emplace_back(name, size);
-            total += size;
-        }
-        // What's in Documents already (assumed: devicectl's `device info files`).
         const fs::path json = here / "documents.json";
         fs::remove(json, ec);
         const Ran there = run_tool("/usr/bin/xcrun", {"devicectl", "device", "info", "files", "--device", device.identifier, "--domain-type",
@@ -683,22 +689,33 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                    here, env, log);
         const std::vector<ios::RemoteFile> remote = there.ok() ? ios::parse_remote_files(read_file(json).value_or("")) : std::vector<ios::RemoteFile>{};
         fs::remove(json, ec);
-        copy_count_ = static_cast<int>(files.size());
-        copy_total_ = total;
+        const bool previously_copied = same_target && ios::matches_transfer(*before, transfer->fingerprint);
+        if (!previously_copied && before && before->device == device.identifier && before->bundle_id == bundle &&
+            !before->transfer_fingerprint.empty()) {
+            // A failed transfer may already have replaced files from the old one.
+            before->transfer_fingerprint.clear();
+            const auto invalidated = write_file(install_file(kit), ios::format_install(*before));
+            if (!invalidated) return finish("Can't update the previous transfer record (" + invalidated.error() + ").", true, true);
+            const std::lock_guard lock(mutex_);
+            install_ = before;
+        }
+        copy_count_ = static_cast<int>(transfer->files.size());
+        copy_total_ = transfer->total;
         copy_done_ = 0;
-        for (std::size_t i = 0; i < files.size(); ++i) {
-            const auto& [name, size] = files[i];
+        for (std::size_t i = 0; i < transfer->files.size(); ++i) {
+            if (cancel_) return finish("The copy was stopped.", true, false);
+            const auto& file = transfer->files[i];
             copy_index_ = static_cast<int>(i) + 1;
             {
                 const std::lock_guard lock(mutex_);
-                copying_ = name;
+                copying_ = file.destination;
             }
-            if (ios::already_there(remote, name, size)) {
-                log.line("Already on the device: Documents/" + name);
+            if (previously_copied && ios::already_there(remote, file.destination, file.size)) {
+                log.line("Already on the device: Documents/" + file.destination);
             } else {
                 const Ran copied = run_tool("/usr/bin/xcrun", {"devicectl", "device", "copy", "to", "--device", device.identifier, "--domain-type",
                                                                "appDataContainer", "--domain-identifier", bundle, "--source",
-                                                               (disc_.parent_path() / from_utf8(name)).string(), "--destination", "Documents/" + name},
+                                                               file.source.string(), "--destination", "Documents/" + file.destination},
                                            here, env, log);
                 if (cancel_) return finish("The copy was stopped.", true, false);
                 if (!copied.ok()) {
@@ -707,12 +724,20 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                     return finish(why + kSeeLog, true, true);
                 }
             }
-            copy_done_ += size;
+            copy_done_ += file.size;
         }
-        record.disc = disc_.string();
+        const auto final_plan = ios::plan_transfer(disc_);
+        if (!final_plan || final_plan->fingerprint != transfer->fingerprint)
+            return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
+        record.disc = selected_disc;
+        record.transfer_fingerprint = transfer->fingerprint;
+    } else {
+        record.disc = before->disc;
+        record.transfer_fingerprint = before->transfer_fingerprint;
     }
 
-    (void)write_file(install_file(kit), ios::format_install(record));
+    const auto saved = write_file(install_file(kit), ios::format_install(record));
+    if (!saved) return finish("The game is installed, but its install record couldn't be saved (" + saved.error() + ").", true, true);
     {
         const std::lock_guard lock(mutex_);
         install_ = record;
@@ -942,7 +967,7 @@ bool IosInstall::draw(const Kit& kit) {
     ImGui::BeginDisabled(!idle);
     ImGui::BeginDisabled(!all_ready);
     if (ImGui::Button(install ? "Build again and install" : "Build and install")) run(kit, Task::Building);
-    // Signed and installed again with what was built: no compiling, no copying.
+    // Renew the signature, reusing the compiled game when its inputs match.
     std::error_code ec;
     if (install && fs::is_regular_file(lifted_archive(kit), ec)) {
         ImGui::SameLine();
@@ -953,7 +978,11 @@ bool IosInstall::draw(const Kit& kit) {
     if (ImGui::Button("Check again")) run(kit, Task::Checking);
     if (details) {
         ImGui::SameLine();
-        if (ImGui::Button("Show build.log")) open_with_system(ios_log(kit));
+        if (ImGui::Button("Show build.log"))
+            if (const auto opened = open_with_system(ios_log(kit)); !opened) {
+                const std::lock_guard lock(mutex_);
+                if (result_.find("build.log can't be opened") == std::string::npos) result_ += " (build.log can't be opened: " + opened.error() + ".)";
+            }
     }
     ImGui::SameLine();
     if (ImGui::Button("Back")) open_ = false;

@@ -16,6 +16,8 @@
 // Everything here runs on the main thread. Runtime code: no std::format.
 #pragma once
 
+#include "qilin/host/menu_shortcut.hpp"
+
 #include <cstdint>
 #include <filesystem>
 #include <vector>
@@ -58,6 +60,7 @@ public:
     void request_capture();
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
     bool handle(const void* sdl_event);
     void toggle();
     void close();

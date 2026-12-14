@@ -1,6 +1,8 @@
 #include "texture_packs.hpp"
 
 #include <algorithm>
+#include <string_view>
+#include <charconv>
 #include <new>
 #include <bit>
 #include <cstdio>
@@ -21,12 +23,22 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 }
 
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
-    unsigned w = 0, h = 0;
-    char hex[17] = {}, rest[8] = {};
-    if (std::sscanf(name.c_str(), "%5ux%5u_%16[0-9a-fA-F]%7s", &w, &h, hex, rest) != 4 || std::strlen(hex) != 16) return false;
-    const std::string ext = rest;
-    if (ext != ".png" && ext != ".PNG") return false;
-    width = w, height = h, hash = std::strtoull(hex, nullptr, 16);
+    const auto x = name.find('x'), underscore = name.find('_');
+    if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 ||
+        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG")))
+        return false;
+    const auto parse = [](std::string_view text, auto& value, int base) {
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value, base);
+        return result.ec == std::errc{} && result.ptr == end;
+    };
+    const std::string_view text = name;
+    uint32_t w = 0, h = 0;
+    uint64_t key = 0;
+    if (!parse(text.substr(0, x), w, 10) || !parse(text.substr(x + 1, underscore - x - 1), h, 10) ||
+        !parse(text.substr(underscore + 1, 16), key, 16) || !w || !h)
+        return false;
+    width = w, height = h, hash = key;
     return true;
 }
 

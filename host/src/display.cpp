@@ -118,11 +118,29 @@ SDL_DisplayID display_named(const std::string& name) {
 }
 }  // namespace
 
+namespace {
+struct Map {
+    SDL_GamepadButton sdl;
+    uint32_t bit;
+};
+static constexpr Map kGamepadButtons[] = {
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, kPadUp},         {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kPadDown},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kPadLeft},     {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kPadRight},
+    {SDL_GAMEPAD_BUTTON_SOUTH, kPadA},            {SDL_GAMEPAD_BUTTON_EAST, kPadB},
+    {SDL_GAMEPAD_BUTTON_WEST, kPadX},             {SDL_GAMEPAD_BUTTON_NORTH, kPadY},
+    {SDL_GAMEPAD_BUTTON_START, kPadStart},        {SDL_GAMEPAD_BUTTON_BACK, kPadBack},
+    {SDL_GAMEPAD_BUTTON_GUIDE, kPadGuide},        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadLB},
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
+};
+}  // namespace
+
 struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
     std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
     SDL_MouseButtonFlags consumed_mouse = 0;
     SDL_MouseButtonFlags menu_mouse_buttons = 0;
+    uint32_t menu_pad_buttons = 0;
 
     // A picture to show: drawn by the caller (image), or uploaded (null: frame, or frame2 for the second).
     struct Src {
@@ -175,6 +193,7 @@ struct Display::Impl {
         SDL_JoystickID id = 0;
         bool gyro = false;     // it has a gyroscope, and it is on
         bool pressed = false;  // a button seen since it was opened (said once)
+        uint32_t consumed_buttons = 0, menu_tapped = 0;
     };
     std::vector<Pad> pads;  // every controller, as opened
     bool rumbling = false;
@@ -707,6 +726,8 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.menu_pad_buttons = 0;
+    for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
@@ -721,6 +742,7 @@ bool Display::poll() {
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
+            for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
                    (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
@@ -782,7 +804,22 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window)
             d.menu_mouse_buttons = 0;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
-        if (d.hook && d.hook(&e)) {
+        const bool handled = d.hook && d.hook(&e);
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+            for (Impl::Pad& pad : d.pads) {
+                if (pad.id != e.gbutton.which) continue;
+                for (const auto& mapping : kGamepadButtons) {
+                    if (mapping.sdl != e.gbutton.button) continue;
+                    pad.consumed_buttons &= ~mapping.bit;
+                    if (handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                        pad.consumed_buttons |= mapping.bit;
+                        if (accepts_keys) pad.menu_tapped |= mapping.bit;
+                    }
+                }
+                break;
+            }
+        }
+        if (handled) {
             if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) d.consumed_mouse |= mouse_button;
             continue;
@@ -815,22 +852,12 @@ bool Display::poll() {
     for (Impl::Pad& pad : d.pads) {
         SDL_Gamepad* const p = pad.pad;
         uint32_t held = 0;
-        struct Map {
-            SDL_GamepadButton sdl;
-            uint32_t bit;
-        };
-        static constexpr Map kMap[] = {
-            {SDL_GAMEPAD_BUTTON_DPAD_UP, kPadUp},         {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kPadDown},
-            {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kPadLeft},     {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kPadRight},
-            {SDL_GAMEPAD_BUTTON_SOUTH, kPadA},            {SDL_GAMEPAD_BUTTON_EAST, kPadB},
-            {SDL_GAMEPAD_BUTTON_WEST, kPadX},             {SDL_GAMEPAD_BUTTON_NORTH, kPadY},
-            {SDL_GAMEPAD_BUTTON_START, kPadStart},        {SDL_GAMEPAD_BUTTON_BACK, kPadBack},
-            {SDL_GAMEPAD_BUTTON_GUIDE, kPadGuide},        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadLB},
-            {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
-            {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
-        };
-        for (const Map& m : kMap)
-            if (SDL_GetGamepadButton(p, m.sdl)) held |= m.bit;
+        uint32_t physical_buttons = 0;
+        for (const auto& m : kGamepadButtons)
+            if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= m.bit;
+        pad.consumed_buttons &= physical_buttons;
+        d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
+        held |= physical_buttons & ~pad.consumed_buttons;
         if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) held |= kPadLT;
         if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) held |= kPadRT;
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
@@ -878,7 +905,7 @@ bool Display::poll() {
 
 uint32_t Display::buttons() const { return impl_->buttons; }
 uint32_t Display::buttons_for_menu() const {
-    uint32_t buttons = impl_->buttons;
+    uint32_t buttons = impl_->buttons | impl_->menu_pad_buttons;
     if (impl_->menu_mouse_buttons & SDL_BUTTON_LMASK) buttons |= kPadClick;
     return buttons;
 }

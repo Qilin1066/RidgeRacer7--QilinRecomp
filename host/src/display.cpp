@@ -122,6 +122,7 @@ struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
     std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
     SDL_MouseButtonFlags consumed_mouse = 0;
+    SDL_MouseButtonFlags menu_mouse_buttons = 0;
 
     // A picture to show: drawn by the caller (image), or uploaded (null: frame, or frame2 for the second).
     struct Src {
@@ -706,6 +707,7 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
     const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
@@ -717,6 +719,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
             d.tapped_keys.fill(false);
+            d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
@@ -776,6 +779,9 @@ bool Display::poll() {
         }();
         // A press starts fresh, and a release clears any menu ownership.
         d.consumed_mouse &= ~mouse_button;
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window)
+            d.menu_mouse_buttons = 0;
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) d.menu_mouse_buttons |= mouse_button;
         if (d.hook && d.hook(&e)) {
             if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
             if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) d.consumed_mouse |= mouse_button;
@@ -862,11 +868,20 @@ bool Display::poll() {
     d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
+    if (SDL_GetMouseFocus() == d.window)
+        d.menu_mouse_buttons |= SDL_GetMouseState(nullptr, nullptr);
+    else
+        d.menu_mouse_buttons = 0;
     d.buttons = b;
     return true;
 }
 
 uint32_t Display::buttons() const { return impl_->buttons; }
+uint32_t Display::buttons_for_menu() const {
+    uint32_t buttons = impl_->buttons;
+    if (impl_->menu_mouse_buttons & SDL_BUTTON_LMASK) buttons |= kPadClick;
+    return buttons;
+}
 int Display::key_code(const char* name) const {
     const SDL_Scancode sc = SDL_GetScancodeFromName(name);
     return sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc);

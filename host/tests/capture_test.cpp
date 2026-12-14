@@ -116,10 +116,16 @@ int main() {
     };
     check(header_ok(0, "capture/info.txt", 6) && t.compare(512, 6, "hello\n") == 0, "the first file's header, checksum and contents");
     check(header_ok(1024, "capture/empty", 0) && header_ok(1536, "capture/block.bin", 512), "an empty file and one of exactly a block");
+    const auto rejected = file.parent_path() / (file.filename().string() + ".rejected");
     {
-        TarWriter tar(file);
-        tar.add(std::string(100, 'n'), "x", 1);
+        TarWriter tar(rejected);
+        check(tar.ok(), "an archive under a new name can be staged");
+        tar.add(std::string(101, 'n'), "x", 1);
         check(!tar.ok() && !tar.close(), "a name too long for the header is refused, not cut short");
+    }
+    {
+        TarWriter duplicate(file);
+        check(!duplicate.ok() && !duplicate.close(), "an existing archive cannot be reopened for writing");
     }
     std::error_code ec;
     std::filesystem::remove(file, ec);

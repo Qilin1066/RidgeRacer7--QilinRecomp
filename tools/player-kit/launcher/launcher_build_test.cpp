@@ -867,11 +867,118 @@ int main(int argc, char** argv) {
         };
         compile(0);
         compile(1);
+#if defined(_WIN32)
+        // A replaced PE may have exactly the old size, mtime and version string.
+        const auto overlay_compiler = job.cwd / "cache-compiler.exe";
+        copy_program(compiler, overlay_compiler);
+        const auto base_bytes = read_file(overlay_compiler);
+        CHECK(base_bytes.has_value());
+        if (base_bytes) {
+            put(overlay_compiler, *base_bytes + "A");
+            const auto stamp = fs::last_write_time(overlay_compiler);
+            const auto original_cache = job.cache;
+            job.cache = job.cwd / "replacement-compiler-cache";
+            job.compiler = overlay_compiler;
+            compile(0);
+            compile(1);
+            put(overlay_compiler, *base_bytes + "B");
+            fs::last_write_time(overlay_compiler, stamp);
+            compile(0);
+            compile(1);
+            job.compiler = compiler;
+            job.cache = original_cache;
+        }
+#endif
+        const auto record = fs::directory_iterator(job.cache)->path();
+        const auto good_record = read_file(record);
+        CHECK(good_record && !good_record->empty());
+        if (good_record && !good_record->empty()) {
+            auto corrupt = *good_record;
+            corrupt.back() ^= 1;
+            put(record, corrupt);
+            compile(0);
+            CHECK(read_file(record) == *good_record);
+            compile(1);
+
+            corrupt = *good_record;
+            corrupt.pop_back();
+            put(record, corrupt);
+            compile(0);
+            CHECK(read_file(record) == *good_record);
+        }
+        for (const auto& cached_object : fs::directory_iterator(job.cache)) put(cached_object.path(), "");
+        compile(0);
+        compile(1);
+        const fs::path preserved = job.cache / "user-notes.txt";
+        const fs::path abandoned = job.cache / "old.o.1-0.tmp";
+        put(preserved, "keep");
+        put(abandoned, "partial");
+        const auto yesterday = fs::file_time_type::clock::now() - std::chrono::hours(48);
+        fs::last_write_time(preserved, yesterday);
+        fs::last_write_time(abandoned, yesterday);
+        trim_cache(job.cache, UINT64_MAX);
+        CHECK(fs::is_regular_file(preserved) && !fs::exists(abandoned));
+        const auto large = job.cache / "large.o";
+        const auto good_size = fs::file_size(record);
+        put(large, std::string(static_cast<std::size_t>(good_size + 1), 'x'));
+        trim_cache(job.cache, good_size);
+        CHECK(!fs::exists(large));
+        CHECK(std::any_of(fs::directory_iterator(job.cache), fs::directory_iterator(), [](const auto& entry) {
+            return entry.path().extension() == ".o";
+        }));
+        const auto original_logs = job.logs;
+        job.logs = job.cwd / "never-start-log-directory";
+        const std::atomic<bool> cancelled(true);
+        BuildProgress cancelled_progress;
+        CHECK(!compile_lifted(job, log, cancelled_progress, cancelled) && !fs::exists(job.logs));
+        job.logs = original_logs;
+        job.environment = {{"QILIN_STUB_EMPTY_COMPILE", "1"}};
+#if defined(_WIN32)
+        const auto stale = job.cwd / job.obj / "a.o";
+        const HANDLE locked = CreateFileW(stale.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(locked != INVALID_HANDLE_VALUE);
+        if (locked != INVALID_HANDLE_VALUE) {
+            BuildProgress locked_progress;
+            const auto blocked = compile_lifted(job, log, locked_progress, cancel);
+            CHECK(!blocked && blocked.error().find("can't remove the previous object") != std::string::npos);
+            CloseHandle(locked);
+        }
+#endif
+        BuildProgress empty_progress;
+        const auto empty = compile_lifted(job, log, empty_progress, cancel);
+        CHECK(!empty && empty.error().find("the compiler produced no object") != std::string::npos);
+        job.environment.clear();
+        job.memory_mb = UINT64_C(1) << 44;
+        job.jobs = 0;
         fs::rename(source_dir / "a.cpp", source_dir / "b.cpp");
         compile(0);
         job.compiler_args = {"c++"};
         compile(0);
         job.environment = {{"QILIN_CACHE_TEST", "changed"}};
+        compile(0);
+        compile(1);
+        const fs::path old_include = job.include;
+        job.include = job.cwd / "plain-file-instead-of-include";
+        put(job.include, "not a directory");
+        BuildProgress listing_progress;
+        const auto bad_headers = compile_lifted(job, log, listing_progress, cancel);
+        CHECK(!bad_headers && bad_headers.error().find("Can't list") != std::string::npos);
+        job.include = old_include;
+        const auto generated_include = source_dir / "table.inc";
+        put(generated_include, "// first table");
+        compile(0);
+        compile(1);
+        put(generated_include, "// patched table");
+        compile(0);
+        compile(1);
+        // A toolchain whose files change (a patched header), its --version the same.
+        const fs::path toolchain = top / "cache-test-toolchain";
+        fs::create_directories(toolchain / "include" / "c++");
+        put(toolchain / "include" / "c++" / "vector", "// one\n");
+        job.toolchain = toolchain;
+        compile(0);
+        compile(1);
+        put(toolchain / "include" / "c++" / "vector", "// one, patched\n");
         compile(0);
         compile(1);
     }

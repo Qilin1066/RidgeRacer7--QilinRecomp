@@ -104,6 +104,7 @@ struct CompileJob {
     // for this computer's game, another target's name for another's.
     std::string target;
     std::filesystem::path include;           // the kit's headers, which every object depends on
+    std::filesystem::path toolchain;         // bundled toolchain dependencies, when available
     bool use_cache = true;
     unsigned jobs = 0;                       // 0: one per core (no more than memory allows)
     std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb)

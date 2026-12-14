@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
+            if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
             std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;

@@ -2,15 +2,22 @@
 #include "build.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <system_error>
 #include <thread>
 #include <vector>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "disc_files.hpp"
 #include "hash.hpp"
@@ -171,7 +178,86 @@ std::uintmax_t size_under(const fs::path& root) {
     return total;
 }
 
-std::string unique_suffix() { return std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())); }
+bool nonempty_file(const fs::path& path) {
+    const auto native = long_path(path);
+    std::error_code ec;
+    if (!fs::is_regular_file(native, ec)) return false;
+    const auto size = fs::file_size(native, ec);
+    return !ec && size > 0;
+}
+
+// The cache stores the digest and object together so a writer publishes both
+// in one rename. The digest also covers the key to detect misplaced records.
+std::string unique_suffix();
+
+bool stream_object(std::istream& input, std::ostream& output, Sha256& checksum, const std::atomic<bool>& cancel) {
+    std::array<char, 65536> buffer;
+    bool nonempty = false;
+    for (;;) {
+        if (cancel) return false;
+        input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const auto count = input.gcount();
+        if (input.bad() || (input.fail() && !input.eof())) return false;
+        if (count > 0) {
+            nonempty = true;
+            checksum.add(std::string_view(buffer.data(), static_cast<std::size_t>(count)));
+            if (!output.write(buffer.data(), count)) return false;
+        }
+        if (input.eof()) return nonempty;
+    }
+}
+
+bool restore_cached_object(const fs::path& cached, const fs::path& object, std::string_view key,
+                           const std::atomic<bool>& cancel) {
+    if (!nonempty_file(cached)) return false;
+    std::ifstream input(cached, std::ios::binary);
+    std::array<char, 64> expected;
+    if (!input.read(expected.data(), static_cast<std::streamsize>(expected.size()))) return false;
+    const auto destination = long_path(object);
+    auto staged = destination;
+    staged += from_utf8("." + unique_suffix() + ".tmp");
+    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+    if (!output) return false;
+    Sha256 checksum;
+    checksum.add(key);
+    const bool verified = stream_object(input, output, checksum, cancel) &&
+                          checksum.hex() == std::string_view(expected.data(), expected.size());
+    output.close();
+    if (verified && !output.fail() && !cancel && rename_over(staged, destination)) return true;
+    std::error_code ignored;
+    fs::remove(staged, ignored);
+    return false;
+}
+
+bool write_cached_object(const fs::path& object, const fs::path& staged, std::string_view key,
+                         const std::atomic<bool>& cancel) {
+    std::ifstream input(long_path(object), std::ios::binary);
+    if (!input) return false;
+    std::ofstream output(staged, std::ios::binary | std::ios::trunc);
+    if (!output.seekp(64)) return false;
+    Sha256 checksum;
+    checksum.add(key);
+    if (!stream_object(input, output, checksum, cancel)) return false;
+    output.seekp(0);
+    output << checksum.hex();
+    output.close();
+    return !output.fail();
+}
+
+unsigned memory_job_limit(unsigned jobs, std::uint64_t available, std::uint64_t estimate_mb) {
+    constexpr auto maximum_mb = UINT64_MAX >> 20;
+    const auto each = std::clamp<std::uint64_t>(estimate_mb, 1, maximum_mb) << 20;
+    return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, 1, jobs));
+}
+
+std::string unique_suffix() {
+#if defined(_WIN32)
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    return std::to_string(pid) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+}
 
 }  // namespace
 
@@ -208,10 +294,12 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
     std::vector<Entry> entries;
     std::error_code ec;
     for (fs::directory_iterator it(cache, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) continue;
         const fs::path& p = it->path();
         if (p.extension() != ".o") {
-            // A temporary file from a build that stopped: a day old is surely abandoned.
+            // The compiler cache's temporary names are "<key>.o.<pid>-<thread>.tmp".
+            if (p.extension() != ".tmp" || p.stem().stem().extension() != ".o") continue;
             std::error_code age;
             const auto modified = it->last_write_time(age);
             if (!age && modified < fs::file_time_type::clock::now() - std::chrono::hours(24)) fs::remove(p, age);
@@ -223,11 +311,12 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
         const auto bytes = it->file_size(metadata_error);
         if (!metadata_error) entries.push_back({p, modified, bytes});
     }
-    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.time > b.time; });
-    std::uintmax_t total = 0;
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        return a.time != b.time ? a.time > b.time : a.path < b.path;
+    });
     for (const Entry& e : entries) {
-        total += e.size;
-        if (total > keep) fs::remove(e.path, ec);
+        if (e.size == 0 || e.size > keep) fs::remove(e.path, ec);
+        else keep -= e.size;
     }
 }
 
@@ -338,6 +427,8 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
                                                                    const std::atomic<bool>& cancel) {
+    const auto stopped = [] { return std::unexpected(std::string("The build was stopped.")); };
+    if (cancel) return stopped();
     std::error_code ec;
     const fs::path& work = job.cwd;
     const fs::path gen = work / from_utf8(job.gen);
@@ -361,7 +452,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::size_t index = 0;   // its compiler's own log: logs/compile-<index>.log
     };
     std::vector<Source> sources;
-    for (const auto& [rel, path] : files_under(gen)) {
+    const auto generated = input_files_under(gen);
+    if (!generated) return std::unexpected(generated.error() + job.see_log);
+    for (const auto& [rel, path] : *generated) {
         if (lower(show(path.extension())) != ".cpp") continue;
         std::error_code size_ec;
         const auto size = fs::file_size(path, size_ec);
@@ -369,6 +462,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         sources.push_back({rel, rel.substr(0, rel.size() - 4), size, {}, sources.size()});
     }
     if (sources.empty()) return std::unexpected("The recompiler wrote no C++ files." + job.see_log);
+    if (sources.size() > std::numeric_limits<int>::max()) return std::unexpected("Too many generated C++ files." + job.see_log);
     // The largest first, so the longest compiles don't start last.
     std::sort(sources.begin(), sources.end(), [](const Source& a, const Source& b) {
         return a.size != b.size ? a.size > b.size : a.name < b.name;
@@ -377,7 +471,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v2";
+    std::string common = "object-cache-v4";
     const auto key_part = [&](std::string_view value) {
         common += std::to_string(value.size());
         common += ':';
@@ -385,6 +479,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     };
     key_part(job.target);
     key_part(show(job.compiler));
+    const auto compiler_content = sha256_file(job.compiler, &cancel);
+    if (cancel) return stopped();
+    if (!compiler_content) return std::unexpected("Can't fingerprint the compiler: " + compiler_content.error() + "." + job.see_log);
+    key_part(*compiler_content);
     key_part(std::to_string(job.compiler_args.size()));
     for (const auto& arg : job.compiler_args) key_part(arg);
     key_part(std::to_string(job.cxxflags.size()));
@@ -397,25 +495,55 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
         const auto code = run(version);
-        const auto text = read_file(version.out);
+        const auto text = read_file(version.out, 4 * 1024 * 1024);
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
         key_part(*text);
     }
-    for (const auto& [rel, path] : files_under(gen)) {
+    for (const auto& [rel, path] : *generated) {
+        if (cancel) return stopped();
         const std::string ext = lower(show(path.extension()));
-        if (ext != ".hpp" && ext != ".h") continue;
-        const auto h = sha256_file(path);
-        if (!h) return std::unexpected("Can't read " + show(gen / from_utf8(rel)) + ".");
+        if (ext == ".cpp") continue;  // source units are keyed individually
+        const auto h = sha256_file(path, &cancel);
+        if (cancel) return stopped();
+        if (!h) return std::unexpected("The recompiler's dependency " + show(gen / from_utf8(rel)) + " can't be read (" + h.error() + ")." + job.see_log);
         key_part("gen/" + rel);
         key_part(*h);
     }
-    for (const auto& [rel, path] : files_under(job.include)) {
-        const auto h = sha256_file(path);
+    const auto headers = input_files_under(job.include, true);
+    if (!headers) return std::unexpected(headers.error() + job.see_log);
+    for (const auto& [rel, path] : *headers) {
+        if (cancel) return stopped();
+        const auto h = sha256_file(path, &cancel);
+        if (cancel) return stopped();
         if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
         key_part("include/" + rel);
         key_part(*h);
+    }
+    {
+        // The toolchain by each file's path, size and modification time (stat only: the
+        // toolchain is tens of thousands of files, too many to read for every build on a
+        // Raspberry Pi). The compiler executable itself was hashed above.
+        std::string listing;
+        const auto add = [&](std::string_view rel, const fs::path& path) {
+            std::error_code stat_error;  // (not `ec`: GCC's -Wshadow, an outer one)
+            const auto size = fs::file_size(path, stat_error);
+            const auto time = stat_error ? fs::file_time_type{} : fs::last_write_time(path, stat_error);
+            listing += std::string(rel) + "|" + (stat_error ? std::string("?") : std::to_string(size) + "|" +
+                                                     std::to_string(static_cast<long long>(time.time_since_epoch().count()))) + "\n";
+        };
+        add("compiler", job.compiler);
+        if (!job.toolchain.empty()) {
+            const auto tools = input_files_under(job.toolchain);
+            if (!tools) return std::unexpected(tools.error() + job.see_log);
+            for (const auto& [rel, path] : *tools) {
+                if (cancel) return stopped();
+                add(rel, path);
+            }
+        }
+        key_part("toolchain");
+        key_part(hash_text(listing));
     }
     const std::string common_key = hash_text(common);
 
@@ -425,18 +553,24 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // past Windows' 260-character limit it still works (platform.hpp).
     const fs::path cache = long_path(job.cache);
     fs::create_directories(obj, ec);
+    if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
+    // Without a cache folder the build still works (every file is compiled), but says why it is slow.
     fs::create_directories(cache, ec);
+    if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
     std::vector<const Source*> misses;
     for (Source& s : sources) {
-        const auto text = read_file(gen / from_utf8(s.name));
-        if (!text) return std::unexpected("Can't read " + show(gen / from_utf8(s.name)) + ".");
+        if (cancel) return stopped();
+        const auto digest = sha256_file(gen / from_utf8(s.name), &cancel);
+        if (cancel) return stopped();
+        if (!digest) return std::unexpected("The recompiler's output can't be read (" + digest.error() + ")." + job.see_log);
         const auto compiler_input = job.gen + "/" + s.name;
-        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *text);
+        s.key = hash_text(common_key + std::to_string(compiler_input.size()) + ":" + compiler_input + *digest);
         const fs::path cached = cache / from_utf8(s.key + ".o");
         const fs::path object = obj / from_utf8(s.stem + ".o");
         std::error_code copy;
-        fs::create_directories(object.parent_path(), copy);
-        if (job.use_cache && fs::is_regular_file(cached, copy) && fs::copy_file(cached, object, fs::copy_options::overwrite_existing, copy) && !copy) {
+        fs::create_directories(long_path(object.parent_path()), copy);
+        if (copy) return std::unexpected("Can't create " + show(object.parent_path()) + ": " + copy.message() + "." + job.see_log);
+        if (job.use_cache && restore_cached_object(cached, object, s.key, cancel)) {
             fs::last_write_time(cached, fs::file_time_type::clock::now(), copy);  // the newest stay when the cache is trimmed
             log.line("From the cache: " + s.name);
             ++progress.cached;
@@ -454,8 +588,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         // compiles one file at a time).
         if (!job.jobs) {
             if (const std::uint64_t room = available_memory(); room > 0) {
-                const std::uint64_t each = std::max<std::uint64_t>(1, job.memory_mb) << 20;
-                const auto fit = static_cast<unsigned>(std::max<std::uint64_t>(1, room / each));
+                const auto fit = memory_job_limit(jobs, room, job.memory_mb);
                 if (fit < jobs) {
                     log.line("Compiling " + std::to_string(fit) + " at a time, not " + std::to_string(jobs) + ": " + show_bytes(room) +
                              " of memory free.");
@@ -476,17 +609,23 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const Source& s = *misses[i];
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
-                fs::remove(object, rm);
-                Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
-                cc.low_priority = true;
-                cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                const auto code = run(cc);
-                log.tool(cc, cc.out, code ? describe_exit(*code) : code.error());
-                if (!code || *code != 0) {
+                fs::remove(long_path(object), rm);
+                const auto code = [&]() -> std::expected<unsigned long, std::string> {
+                    if (rm) return std::unexpected("can't remove the previous object: " + rm.message());
+                    Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
+                    cc.low_priority = true;
+                    cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
+                    const auto result = run(cc);
+                    log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
+                    return result;
+                }();
+                if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel) return;
                     const std::lock_guard lock(error_mutex);
-                    if (!broken.exchange(true))
-                        error = "Compiling " + s.name + " failed (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log;
+                    if (!broken.exchange(true)) {
+                        const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
+                        error = "Compiling " + s.name + " failed (" + reason + ")." + job.see_log;
+                    }
                     return;
                 }
                 // Into the cache: written beside, then renamed, so a half-written object is never taken.
@@ -496,23 +635,34 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const fs::path cached = cache / from_utf8(s.key + ".o");
                 fs::path temporary = cached;
                 temporary += from_utf8("." + unique_suffix() + ".tmp");
-                if (fs::copy_file(object, temporary, fs::copy_options::overwrite_existing, keep) && !keep) {
+                if (write_cached_object(object, temporary, s.key, cancel) && !cancel)
                     fs::rename(temporary, cached, keep);
-                    if (keep) {
-                        log.line("Not cached (" + keep.message() + "): " + s.name);
-                        std::error_code rm2;
-                        fs::remove(temporary, rm2);
-                    }
-                } else {
-                    log.line("Not cached (" + keep.message() + "): " + s.name);
+                else keep = std::make_error_code(std::errc::io_error);
+                if (keep) {
+                    if (!cancel) log.line("Not cached (" + keep.message() + "): " + s.name);
+                    std::error_code cleanup;
+                    fs::remove(temporary, cleanup);
                 }
                 ++progress.done;
             }
         };
         // std::thread, joined here: the Intel Macs' Apple Clang has no std::jthread.
         std::vector<std::thread> pool;
-        for (unsigned j = 0; j < jobs; ++j) pool.emplace_back(worker);
+        pool.reserve(jobs);
+        std::error_code worker_error;
+        for (unsigned j = 0; j < jobs; ++j) {
+            try {
+                pool.emplace_back(worker);
+            } catch (const std::system_error& e) {
+                worker_error = e.code();
+                break;
+            }
+        }
+        if (pool.empty()) worker();
         for (std::thread& t : pool) t.join();
+        if (worker_error)
+            log.line("Could not start all compiler workers (" + worker_error.message() + "). Used " +
+                     std::to_string(std::max<std::size_t>(1, pool.size())) + " instead.");
         if (cancel) return std::unexpected(std::string("The build was stopped."));
         if (broken) return std::unexpected(error);
     }
@@ -746,6 +896,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     job.target = "cpu\n" + cpu_identity() + "\n";
     if (!kit.runner_lib.empty()) job.target += "game\n" + kit.game + "\n";
     job.include = kit.kit / "include";
+    // A compiler in the kit: the kit's folder it is in (toolchain/), all of it.
+    if (const fs::path rel = job.compiler.lexically_relative(kit.kit); !rel.empty() && !rel.is_absolute() && *rel.begin() != ".." &&
+                                                                         std::distance(rel.begin(), rel.end()) > 1)
+        job.toolchain = kit.kit / *rel.begin();
     job.use_cache = options.use_cache;
     job.jobs = options.jobs;
     job.memory_mb = kit.compile_memory_mb;

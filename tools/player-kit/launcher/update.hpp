@@ -36,9 +36,8 @@ struct UpdateProgress {
 std::expected<std::filesystem::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                 const std::atomic<bool>& cancel);
 
-// What an earlier update left behind: kit.old\, the old launcher (.old) and
-// the unpacking folder. Called at start-up; retries while the old launcher
-// is still closing.
+// Removes retired launchers after a successful update. Called at start-up;
+// retries while the old launcher is still closing.
 void clean_after_update(const Kit& kit);
 
 // Starts a program on its own (not a build tool), for the relaunch.

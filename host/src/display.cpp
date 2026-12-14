@@ -780,6 +780,12 @@ bool Display::poll() {
     };
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
+        // No present may have been attempted during the visibility gap.
+        // Reset here even if hide and show are delivered in the same poll.
+        if (e.type == SDL_EVENT_WINDOW_HIDDEN || e.type == SDL_EVENT_WINDOW_SHOWN ||
+            e.type == SDL_EVENT_WINDOW_MINIMIZED || e.type == SDL_EVENT_WINDOW_RESTORED ||
+            e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            d.counting = false;
         // Clear input even when focus returns before this poll drains the queue.
         if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) clear_focus_input();
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;

@@ -9,9 +9,9 @@
 #include <set>
 #include <system_error>
 
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
-#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -659,23 +659,7 @@ std::string settings_text(const Settings& s) {
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.ini"; }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    const std::filesystem::path file = settings_file(folder);
-    std::filesystem::path tmp = file;
-    tmp += ".tmp";  // (not through string(): a name outside the code page would throw there)
-    // Flushed to the disk and closed before it takes the old file's place; either failing leaves the old file as it was.
-    std::FILE* out = qilin::open_file(tmp, "wb");
-    if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = qilin::rt::sync_file(out) && ok;
-    ok = std::fclose(out) == 0 && ok;
-    std::error_code ec;
-    if (ok) {
-        std::filesystem::rename(tmp, file, ec);
-        ok = !ec;
-    }
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    return host::cache_file::write(settings_file(folder), settings_text(s));
 }
 
 float fsr3_ratio(const Settings& s) {

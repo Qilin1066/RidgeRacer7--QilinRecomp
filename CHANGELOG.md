@@ -16,6 +16,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - The game's saves are written whole, with a history (as the sister recomps' saves): what the game writes while it saves is gathered and reaches the disk only once it says it is done, each file through a temporary that is flushed, synced and renamed over the old one, `PARAM.SFO` last. Before, each file was emptied and written in place, so a crash or a power cut part way through a save could leave one the game can't read. The save as it was is kept first in `save-history/<name>/1` to `5` beside the hard disk folder (the newest first); a save the game gives up part way changes nothing. The first save of a new data folder (830 KB) and the save after it took 58 and 56 ms with the history, on the guest thread that saves. Test `ridgeracer7_save_files_test`.
 
+## [0.16.3] - 2026-12-14
+
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Keep paced audio timing consistent after stalls and rate changes
+
 ## [0.16.1] - 2026-12-10
 
 ### Performance

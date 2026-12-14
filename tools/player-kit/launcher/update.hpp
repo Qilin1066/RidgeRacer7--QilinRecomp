@@ -40,7 +40,7 @@ std::expected<std::filesystem::path, std::string> install_update(const Kit& kit,
 // is still closing.
 void clean_after_update(const Kit& kit);
 
-// Starts a program on its own (not a build tool), for the relaunch.
-bool start_detached(const std::filesystem::path& exe, const std::filesystem::path& cwd);
+// Relaunch the installed executable from its new installation folder.
+bool start_detached(const std::filesystem::path& exe);
 
 }  // namespace qilin::launcher

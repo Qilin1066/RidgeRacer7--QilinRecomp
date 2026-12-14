@@ -26,6 +26,16 @@
 namespace qilin::host::cache_file {
 
 namespace {
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+#endif
+
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
@@ -57,7 +67,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
 #else
-    if (ok) ok = fsync(fileno(file)) == 0;
+    if (ok) ok = sync_descriptor(fileno(file));
 #endif
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
@@ -70,7 +80,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         if (ok) {
             const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-            if (directory >= 0) { (void)fsync(directory); close(directory); }
+            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif
     }

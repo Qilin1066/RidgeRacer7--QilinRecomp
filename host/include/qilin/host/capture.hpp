@@ -27,6 +27,9 @@ std::string capture_archive_name();
 // Write and close a sibling temporary before publishing a new file. Never replace an existing entry.
 bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
 
+// Write and close a sibling temporary before replacing the destination file.
+bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
+
 class TarWriter {
 public:
     explicit TarWriter(const std::filesystem::path& file);

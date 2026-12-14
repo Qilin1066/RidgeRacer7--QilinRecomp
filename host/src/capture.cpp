@@ -179,11 +179,20 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     return {};
 }
 
-bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+static bool write_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit, bool replace) {
     if (!valid_path(file) || !emit) return false;
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(file, ec);
-    if (ec || !capture_destination_vacant(destination)) return false;
+    auto destination = std::filesystem::absolute(file, ec);
+    if (ec) return false;
+    if (replace) {
+        std::error_code status_error;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(destination, status_error))) {
+            destination = std::filesystem::canonical(destination, ec);
+            if (ec) return false;
+        }
+    } else if (!capture_destination_vacant(destination)) {
+        return false;
+    }
     std::filesystem::path stage;
     std::FILE* out = open_staged_tar(destination, stage);
     if (!out) return false;
@@ -196,9 +205,26 @@ bool write_new_capture(const std::filesystem::path& file, const std::function<bo
         throw;
     }
     ok = std::fclose(out) == 0 && ok;
-    ok = ok && publish_tar(stage, destination);
+    if (ok && replace) {
+#if defined(_WIN32)
+        ok = MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        std::filesystem::rename(stage, destination, ec);
+        ok = !ec;
+#endif
+    } else if (ok) {
+        ok = publish_tar(stage, destination);
+    }
     std::filesystem::remove(stage, ec);
     return ok;
+}
+
+bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+    return write_capture(file, emit, false);
+}
+
+bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+    return write_capture(file, emit, true);
 }
 
 TarWriter::TarWriter(const std::filesystem::path& file) {

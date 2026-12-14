@@ -402,6 +402,28 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     return text;
 }
 
+std::optional<fs::path> read_remembered_disc(const Kit& kit) {
+    const auto contents = read_file(kit.disc_file(), 64 * 1024);
+    if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
+    std::string_view text(*contents);
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    if (trim(text).empty()) return std::nullopt;
+
+    const auto last = text.find_last_not_of("\r\n");
+    if (last + 1 != text.size()) {
+#if !defined(_WIN32)
+        // A native filename may itself end in a line break.
+        const auto exact = from_utf8(text);
+        std::error_code ec;
+        if (fs::exists(exact, ec)) return exact;
+#endif
+        text = text.substr(0, last + 1);
+    }
+    auto path = from_utf8(text);
+    if (path.empty()) return std::nullopt;
+    return path;
+}
+
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
     // Match the runtime file store's exclusive temporary-file creation.
     static std::atomic<unsigned> serial{0};

@@ -207,11 +207,10 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const auto pick = std::find_if(picks.begin(), picks.end(), [&](const auto& item) { return item.first == input_id; });
         if (!picks.empty() && pick == picks.end()) continue;
 
-        const auto remembered = read_file(kit.disc_file(), 64 * 1024);
-        std::string disc = pick == picks.end() ? remembered.value_or("") : std::string(pick->second);
-        if (disc.empty()) continue;
+        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(from_utf8(pick->second));
+        if (!disc || disc->empty()) continue;
         std::error_code ec;
-        fs::path input = fs::absolute(from_utf8(disc), ec);
+        fs::path input = fs::absolute(*disc, ec);
         if (ec) return fail("Couldn't resolve the game input: " + ec.message());
 
         const auto identity = build_identity(kit);
@@ -343,8 +342,7 @@ public:
                 const Kit& kit = kits[i];
                 Found& f = found[i];
                 f.shortcut = has_desktop_shortcut(kit);
-                if (const auto text = read_file(kit.disc_file()))
-                    if (const auto line = trim(*text); !line.empty()) f.disc = from_utf8(line);
+                f.disc = read_remembered_disc(kit);
                 // A game of several that isn't set up needs no identity yet.
                 if (kits.size() == 1 || f.disc) {
                     auto identity = build_identity(kit);

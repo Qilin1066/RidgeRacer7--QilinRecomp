@@ -223,7 +223,7 @@ std::expected<std::string, std::string> fetch_text(const std::string& url, const
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
                                           const std::atomic<bool>& cancel) {
-    std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
     const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
         if (cancel) return false;

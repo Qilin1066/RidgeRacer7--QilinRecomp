@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <new>
 #include <initializer_list>
 #include <string_view>
 
@@ -124,7 +125,7 @@ std::string capture_archive_name() {
            std::to_string(tick) + "-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
 }
 
-std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
+std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) try {
     if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
     std::vector<uint8_t> header;
@@ -166,6 +167,8 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     put32(png, crc32(png.data() + idat, png.size() - idat));
     chunk(png, "IEND", {});
     return png;
+} catch (const std::bad_alloc&) {
+    return {};
 }
 
 bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {

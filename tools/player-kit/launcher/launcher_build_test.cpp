@@ -187,6 +187,18 @@ int main(int argc, char** argv) {
     fs::remove_all(top, ec);
     for (const char* dir : {"kit/lib", "kit/include", "user"}) fs::create_directories(top / dir);
     fs::create_directories(compiler.parent_path());
+#if defined(_WIN32)
+    {
+        // Build identity reopens the verbatim paths produced by directory enumeration.
+        const auto icon = top / "kit" / "lib" / "icon.o";
+        put(icon, "fixture icon");
+        const auto prefixed = long_path(icon);
+        CHECK(long_path(prefixed).native() == prefixed.native());
+        const auto digest = sha256_file(icon);
+        CHECK(digest.has_value() && sha256_file(prefixed) == digest);
+        fs::remove(icon);
+    }
+#endif
     const fs::path launcher = top / ("Play Fixture" + suffix);
     copy_program(stub, launcher);
     copy_program(stub, top / "kit" / ("qilin" + suffix));

@@ -386,9 +386,10 @@ std::expected<std::string, std::string> read_file(const fs::path& path) {
 }
 
 std::expected<std::string, std::string> read_file(const fs::path& path, size_t limit) {
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(path, std::ios::binary);
+    if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
+    std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     std::string text;
     char buffer[8192];
@@ -410,10 +411,11 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
 #else
     const auto pid = getpid();
 #endif
+    const auto native = long_path(path);
     fs::path temporary;
     std::FILE* file = nullptr;
     for (int attempt = 0; attempt < 32; ++attempt) {
-        temporary = path;
+        temporary = native;
         temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
 #if defined(_WIN32)
         file = _wfopen(temporary.c_str(), L"wbx");
@@ -433,7 +435,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     // writer owns a distinct temporary. Serialize publication in this process.
     static std::mutex publish;
     const std::lock_guard guard(publish);
-    if (const auto moved = rename_over(temporary, path); !moved) {
+    if (const auto moved = rename_over(temporary, native); !moved) {
         std::error_code ec;
         fs::remove(temporary, ec);
         return std::unexpected("can't write " + show(path) + ": " + moved.error());
@@ -443,9 +445,10 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
 
 std::expected<std::string, std::string> sha256_file(const fs::path& path) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return std::unexpected("can't open " + show(path));
-    std::ifstream f(path, std::ios::binary);
+    if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
+    std::ifstream f(native, std::ios::binary);
     if (!f) return std::unexpected("can't open " + show(path));
     Sha256 h;
     std::vector<char> buffer(1 << 20);
@@ -460,9 +463,10 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
 
 std::string tail(const fs::path& path, int lines) {
     if (lines <= 0) return {};
+    const auto native = long_path(path);
     std::error_code ec;
-    if (!fs::is_regular_file(path, ec)) return {};
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!fs::is_regular_file(native, ec)) return {};
+    std::ifstream f(native, std::ios::binary | std::ios::ate);
     const auto length = f.tellg();
     if (length < 0) return {};
     const auto bytes = std::min<std::streamoff>(static_cast<std::streamoff>(length), 256 * 1024);

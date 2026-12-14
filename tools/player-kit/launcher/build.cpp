@@ -175,7 +175,7 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
             if (exe.is_relative()) exe = kit.kit / exe;
             const std::string rel = show(exe.lexically_relative(kit.kit));
             std::error_code ec;
-            if (!rel.empty() && !rel.starts_with("..") && fs::is_regular_file(exe, ec)) programs.push_back(exe);
+            if (!rel.empty() && !rel.starts_with("..") && fs::is_regular_file(long_path(exe), ec)) programs.push_back(exe);
         }
         for (const fs::path& p : programs)
             if (p != kit.qilin() && std::none_of(parts.begin(), parts.end(), [&](const auto& part) { return part.second == p; }))
@@ -203,8 +203,9 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     std::string lines;
     for (const auto& [name, path] : parts) {
         std::error_code ec;
-        const auto size = fs::file_size(path, ec);
-        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(path, ec);
+        const auto native = long_path(path);
+        const auto size = fs::file_size(native, ec);
+        const auto time = ec ? fs::file_time_type{} : fs::last_write_time(native, ec);
         if (ec) return std::unexpected("Can't inspect " + show(path) + ": " + ec.message());
         const auto absolute = fs::absolute(path, ec);
         if (ec) return std::unexpected("Can't resolve " + show(path) + ": " + ec.message());

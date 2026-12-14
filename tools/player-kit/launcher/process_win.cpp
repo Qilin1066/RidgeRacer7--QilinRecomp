@@ -1,5 +1,6 @@
 // Running programs without console windows, on Windows (process.hpp).
 #include "process.hpp"
+#include "platform.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -182,8 +183,22 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         block.push_back(L'\0');
     }
     PROCESS_INFORMATION pi{};
-    const std::wstring cwd = command.cwd.wstring();
-    if (!CreateProcessW(command.exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
+    const auto exe = command.exe.native().size() >= MAX_PATH ? long_path(command.exe) : command.exe;
+    auto cwd = command.cwd.native();
+    if (cwd.size() >= MAX_PATH) {
+        // The process's working directory must fit the legacy limit. Use the
+        // filesystem's existing short spelling where one is available.
+        wchar_t buffer[MAX_PATH + 8];
+        const DWORD size = GetShortPathNameW(long_path(command.cwd).c_str(), buffer, MAX_PATH + 8);
+        if (size && size < MAX_PATH + 8) {
+            std::wstring short_cwd(buffer, size);
+            if (short_cwd.starts_with(L"\\\\?\\UNC\\")) short_cwd.replace(0, 8, L"\\\\");
+            else if (short_cwd.starts_with(L"\\\\?\\") && short_cwd.size() >= 7 && short_cwd[5] == L':')
+                short_cwd.erase(0, 4);
+            if (short_cwd.size() < MAX_PATH) cwd = std::move(short_cwd);
+        }
+    }
+    if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block.empty() ? nullptr : block.data(),
                         cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi))
         return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + system_message(GetLastError()));
     if (command.build_tool) {

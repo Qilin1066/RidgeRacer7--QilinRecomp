@@ -196,6 +196,7 @@ fs::path scratch_file(std::string_view what) {
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
 std::expected<void, std::string> transfer(const std::string& url, const std::vector<std::string>& headers, const fs::path& to,
                                           std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
     Command c;

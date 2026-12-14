@@ -1,6 +1,7 @@
 #include "texture_packs.hpp"
 
 #include <algorithm>
+#include <new>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -36,13 +37,20 @@ uint64_t pack_key(uint64_t bytes_hash, uint32_t format, uint32_t remap) {
     return h ^ (h >> 29);
 }
 
-void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
+bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
+    size_t total = size_t{width} * height;
+    for (uint32_t l = 1; l < levels; ++l)
+        total += size_t{std::max(width >> l, 1u)} * std::max(height >> l, 1u);
+    try {
+        px.resize(total);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     size_t from = 0;
     for (uint32_t l = 1; l < levels; ++l) {
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
-        const size_t to = px.size();
-        px.resize(to + size_t{nw} * nh);
+        const size_t to = from + size_t{w} * h;
         for (uint32_t y = 0; y < nh; ++y)
             for (uint32_t x = 0; x < nw; ++x) {
                 uint32_t sum[4] = {};
@@ -57,6 +65,7 @@ void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
             }
         from = to;
     }
+    return true;
 }
 
 TexturePacks::TexturePacks() : thread_([this] { run(); }) {}
@@ -132,7 +141,7 @@ bool TexturePacks::update() {
         done.swap(done_), generations.swap(done_generation_);
     }
     for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_) ready_[done[i].first] = std::move(done[i].second);
+        if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
     return false;
 }
 
@@ -175,11 +184,15 @@ void TexturePacks::run() {
             continue;
         }
         auto image = std::make_unique<PackImage>();
-        if (!qilin::host::load_png(job.file, image->width, image->height, image->pixels, error))
-            qilin::rt::fatal("the texture pack's %s can't be read: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
-        const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
-        image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
-        mip_chain(image->pixels, image->width, image->height, image->levels);
+        if (qilin::host::load_png(job.file, image->width, image->height, image->pixels, error)) {
+            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
+            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
+            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
+        } else {
+            qilin::rt::log("texture packs: %s can't be read: %s; the game's own texture is drawn",
+                           qilin::utf8_path(job.file).c_str(), error.c_str());
+            image.reset();
+        }
         const std::lock_guard lock(m_);
         done_.emplace_back(std::move(job.name), std::move(image));
         done_generation_.push_back(job.generation);

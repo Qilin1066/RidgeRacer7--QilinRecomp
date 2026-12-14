@@ -50,7 +50,8 @@ std::vector<std::string> AudioOut::playback_devices() {
     int n = 0;
     if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i])) names.emplace_back(name);
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name &&
+                std::ranges::find(names, name) == names.end()) names.emplace_back(name);
         SDL_free(ids);
     }
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -72,36 +73,42 @@ bool AudioOut::open() {
         audio_up_ = true;
     }
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate_)};
-    SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     device_.clear();
+    const auto start = [&](SDL_AudioDeviceID id) -> SDL_AudioStream* {
+        SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
+        if (!stream) return nullptr;
+        if (SDL_SetAudioStreamGetCallback(stream, on_pull, pulls_.get()) && SDL_SetAudioStreamGain(stream, gain_) &&
+            SDL_ResumeAudioStreamDevice(stream)) return stream;
+        const std::string error = SDL_GetError();
+        SDL_DestroyAudioStream(stream);
+        SDL_SetError("%s", error.c_str());
+        return nullptr;
+    };
     const bool prefer_default = std::exchange(fallback_, false);
-    if (!wanted_.empty() && !prefer_default) {
+    pulls_->expecting.store(false, std::memory_order_relaxed);
+    pulls_->last_frames.store(0, std::memory_order_relaxed);
+    if (prefer_default) stream_ = start(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    if (!stream_ && !wanted_.empty()) {
         int n = 0;
         if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-            for (int i = 0; i < n; ++i)
-                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted_ == name) id = ids[i], device_ = wanted_;
+            for (int i = 0; i < n; ++i) {
+                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted_ == name) {
+                    if ((stream_ = start(ids[i]))) {
+                        device_ = wanted_;
+                        break;
+                    }
+                }
+            }
             SDL_free(ids);
         }
     }
-    stream_ = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
-    if (!stream_ && id != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {  // (connected, but it won't open: the default, as Billy Hatcher's)
-        device_.clear();
-        stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
-    }
-    if (!stream_) return unavailable("there is no sound output device");
-    // The card's buffer, in this stream's frames: what it takes at a time until it has said.
+    if (!stream_ && !prefer_default) stream_ = start(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
+    if (!stream_) return unavailable("there is no usable sound output device");
     SDL_AudioSpec card{};
     int device_frames = 0;
+    device_frames_ = 0;
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
         device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate_) / double(card.freq)));
-    pulls_->last_frames.store(0, std::memory_order_relaxed);
-    if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) || !SDL_SetAudioStreamGain(stream_, gain_) ||
-        !SDL_ResumeAudioStreamDevice(stream_)) {
-        unavailable("the sound output device won't start");
-        SDL_DestroyAudioStream(stream_);
-        stream_ = nullptr;
-        return false;
-    }
     fresh_ = true;
     silent_ = 0;
     checked_ = steady_clock::now();
@@ -178,11 +185,12 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     }
     if (!ready()) return;
     fresh_ = false;
-    const int queued = SDL_GetAudioStreamQueued(stream_);
+    int queued = SDL_GetAudioStreamQueued(stream_);
     if (queued < 0) return lost("can't say what it has queued");
     double ms = double(queued) / 4.0 * 1000.0 / double(rate);
     if (ms > kDropMs) {
-        SDL_ClearAudioStream(stream_);
+        if (!SDL_ClearAudioStream(stream_)) return lost("can't clear the delayed samples");
+        queued = 0;
         dropped_.fetch_add(1, std::memory_order_relaxed);
         ms = 0, smoothed_ms_ = kTargetMs;
     }
@@ -226,7 +234,6 @@ AudioOut::Stats AudioOut::take_stats() {
 }
 
 void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
-    pulls_->expecting.store(true, std::memory_order_relaxed);
     if (prime_frames) primed_ = prime_frames;
     if (!ready()) return;
     // (A stream just opened, at the start or in a lost one's place, is primed as the producer last asked.)
@@ -239,6 +246,7 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
     }
     if (!frames) return;
     if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return lost("can't be given sound");
+    pulls_->expecting.store(true, std::memory_order_relaxed);
     last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
     started_ = true;
 }
@@ -260,8 +268,8 @@ size_t AudioOut::pull_frames() const {
 
 void AudioOut::fade_out() {
     pulls_->expecting.store(false, std::memory_order_relaxed);
-    if (!started_) return;
-    constexpr size_t kFrames = 256;  // 5.3 ms at 48 kHz
+    if (!std::exchange(started_, false)) return;
+    const size_t kFrames = std::max(size_t{1}, (size_t(rate_) * 256 + 24000) / 48000);  // 5.3 ms
     silence_.resize(kFrames * 2);
     for (size_t i = 0; i < kFrames; ++i) {
         const double k = 1.0 - double(i + 1) / double(kFrames);

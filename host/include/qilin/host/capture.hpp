@@ -36,8 +36,8 @@ public:
 
     // Paths use / and must fit ustar's 100-byte name and optional 155-byte prefix.
     void add(const std::string& name, const void* data, size_t size);
-    // An unavailable file can be skipped. A failed write after the file is
-    // opened makes the archive fail.
+    // An unavailable or interrupted source is skipped when possible.
+    // A failed archive write or rollback stops publication.
     bool add_file(const std::string& name, const std::filesystem::path& file);
     bool close();  // the end marker; true if everything was written
     bool ok() const { return ok_; }

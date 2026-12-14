@@ -267,11 +267,30 @@ bool TarWriter::add_file(const std::string& name, const std::filesystem::path& f
     const auto length = in.tellg();
     if (length < 0 || !in.seekg(0)) return false;
     const auto size = static_cast<uint64_t>(length);
-    if (!header(name, size)) return ok_ = false;
+#if defined(_WIN32)
+    const auto member_start = _ftelli64(out_);
+#else
+    const auto member_start = ftello(out_);
+#endif
+    if (member_start < 0 || !header(name, size)) return ok_ = false;
     char block[65536];
     for (uint64_t remaining = size; remaining;) {
         const size_t bytes = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof block));
-        if (!in.read(block, static_cast<std::streamsize>(bytes)) || std::fwrite(block, 1, bytes, out_) != bytes) return ok_ = false;
+        if (!in.read(block, static_cast<std::streamsize>(bytes))) {
+            // The optional source changed or became unreadable after its
+            // header was written. Discard the whole member, including any
+            // blocks already copied. An output error still fails the archive.
+            ok_ = std::fflush(out_) == 0;
+#if defined(_WIN32)
+            ok_ = ok_ && _chsize_s(_fileno(out_), member_start) == 0 &&
+                  _fseeki64(out_, member_start, SEEK_SET) == 0;
+#else
+            ok_ = ok_ && ftruncate(fileno(out_), member_start) == 0 &&
+                  fseeko(out_, member_start, SEEK_SET) == 0;
+#endif
+            return false;
+        }
+        if (std::fwrite(block, 1, bytes, out_) != bytes) return ok_ = false;
         remaining -= bytes;
     }
     return ok_ = pad(size);

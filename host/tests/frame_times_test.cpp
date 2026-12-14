@@ -55,11 +55,25 @@ int main() {
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
 
-    // The window rolls: after 1200 more even frames the slow ones are gone.
-    for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
+    // Histories at both ends of the refresh-rate range cover the same playing time.
+    t.clear();
+    for (int i = 0; i < 800; ++i) t.add(32.0);
+    check(t.summary().frames == 625 && near(t.summary().fps, 31.25), "a slow run expires old samples at twenty seconds");
+    t.clear();
+    t.add(150.0);
+    for (int i = 0; i < 4999; ++i) t.add(4.0);
+    check(t.summary().frames == 5000 && near(t.summary().worst_ms, 150.0),
+          "a fast run keeps every sample ending in the last twenty seconds");
+    t.add(4.0);
     s = t.summary();
-    check(s.frames == FrameTimes::kWindow, "window size");
-    check(near(s.fps, 100.0) && near(s.low01_fps, 100.0) && near(s.worst_ms, 10.0), "rolled out");
+    check(s.frames == 5000 && near(s.fps, 250.0) && near(s.low01_fps, 250.0) && near(s.worst_ms, 4.0),
+          "the stall expires at the same twenty-second boundary at high refresh");
+    check(t.recent(3) == std::vector<float>(3, 4.0f), "recent reads the duration-trimmed ring");
+
+    t.clear();
+    for (size_t i = 0; i < FrameTimes::kWindow + 4; ++i) t.add(0.5);
+    check(t.summary().frames == FrameTimes::kWindow && near(t.summary().fps, 2000.0),
+          "unlimited rendering still has a fixed sample cap");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();

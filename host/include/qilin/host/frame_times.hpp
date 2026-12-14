@@ -20,7 +20,8 @@ namespace qilin::host {
 
 class FrameTimes {
 public:
-    static constexpr size_t kWindow = 1200;  // 20 s at 60 fps
+    static constexpr double kHistoryMs = 20'000.0;
+    static constexpr size_t kWindow = 20'000;  // 20 s at 1000 fps; caps unlimited rendering
 
     struct Summary {
         size_t frames = 0;      // in the window
@@ -35,11 +36,23 @@ public:
         if (!std::isfinite(ms) || ms <= 0 || ms > std::numeric_limits<float>::max()) return;
         const auto sample = static_cast<float>(ms);
         if (sample == 0) return;  // A positive double can underflow the stored float.
+        if (count_ == kWindow) discard_oldest();
         ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;
-        if (count_ < kWindow) ++count_;
+        ++count_;
+        elapsed_ms_ += contribution(sample);
+        // Keep an interval that ends inside the window, including a long
+        // stall that starts before it. Its full length matters to the lows.
+        while (count_ > 1 && elapsed_ms_ - contribution(ring_[oldest()]) >= kHistoryMs)
+            discard_oldest();
+        summary_current_ = false;
     }
-    void clear() { count_ = next_ = 0; }
+
+    void clear() {
+        count_ = next_ = 0;
+        elapsed_ms_ = 0;
+        summary_current_ = false;
+    }
     size_t size() const { return count_; }
 
     // Fill caller-owned storage with the most recent frame times, oldest first.
@@ -60,11 +73,13 @@ public:
     }
 
     Summary summary() const {
+        if (count_ == 0) return {};
+        if (summary_current_) return cached_summary_;
         Summary s;
         s.frames = count_;
-        if (count_ == 0) return s;
         std::array<float, kWindow> t;
-        const auto end = std::copy_n(ring_.begin(), count_, t.begin());
+        recent(std::span<float>(t).first(count_));
+        const auto end = t.begin() + count_;
         double sum = 0;
         for (auto it = t.begin(); it != end; ++it) sum += *it;
         s.average_ms = sum / double(count_);
@@ -81,12 +96,27 @@ public:
         };
         s.low1_fps = low(10);
         s.low01_fps = low(1);
+        cached_summary_ = s;
+        summary_current_ = true;
         return s;
     }
 
 private:
+    // Anything longer than the entire window contributes the same cutoff.
+    // Bounding the bookkeeping also avoids losing short intervals in sums
+    // that contain an extremely large recorded stall.
+    static double contribution(float sample) { return std::min(double(sample), kHistoryMs); }
+    size_t oldest() const { return (next_ + kWindow - count_) % kWindow; }
+    void discard_oldest() {
+        elapsed_ms_ -= contribution(ring_[oldest()]);
+        --count_;
+    }
+
     std::array<float, kWindow> ring_{};
     size_t next_ = 0, count_ = 0;
+    double elapsed_ms_ = 0;
+    mutable Summary cached_summary_;
+    mutable bool summary_current_ = false;
 };
 
 }  // namespace qilin::host

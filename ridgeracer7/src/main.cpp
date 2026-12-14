@@ -12,6 +12,7 @@
 // data is read from your copy each time; nothing of the game is in this
 // repository.
 #include <cstdio>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <tuple>
 #include <atomic>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +41,7 @@
 #include "qilin/host/audio.hpp"
 #include <SDL3/SDL.h>
 
+#include "qilin/host/cache_file.hpp"
 #include "qilin/host/display.hpp"
 #include "qilin/host/pad.hpp"
 #include "renderer.hpp"
@@ -56,46 +59,88 @@
 #include "qilin/rt/memory.hpp"
 #endif
 
-// Flip numbers from the environment variable `variable`, separated by commas (RR7_SAVE_FRAME, RR7_SAVE_SHOWN).
+bool capture_number(std::string_view text, uint64_t& value) {
+    constexpr std::string_view whitespace = " \t\r\n\f\v";
+    const auto begin = text.find_first_not_of(whitespace);
+    if (begin == text.npos) return false;
+    text = text.substr(begin, text.find_last_not_of(whitespace) - begin + 1);
+    if (text.front() == '+') text.remove_prefix(1);
+    if (text.empty()) return false;
+    const char* end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+// Flip numbers from the environment variable, separated by commas.
 std::set<uint64_t> flips_asked(const char* variable) {
-    std::set<uint64_t> s;
-    for (const char* p = std::getenv(variable); p && *p;) {
-        char* end = nullptr;
-        s.insert(std::strtoull(p, &end, 10));
-        if (end == p || (*end && *end != ',')) qilin::rt::fatal("%s: flip numbers separated by commas, not \"%s\"", variable, p);
-        p = *end == ',' ? end + 1 : end;
+    std::set<uint64_t> result;
+    const char* value = std::getenv(variable);
+    if (!value || !*value) return result;
+    std::string_view list(value);
+    for (;;) {
+        const auto separator = list.find(',');
+        uint64_t flip = 0;
+        if (!capture_number(list.substr(0, separator), flip))
+            qilin::rt::fatal("%s: expected comma-separated flip numbers, got \"%s\"", variable, value);
+        result.insert(flip);
+        if (separator == list.npos) return result;
+        list.remove_prefix(separator + 1);
     }
-    return s;
+}
+
+bool capture_size(std::string_view text, uint32_t& width, uint32_t& height) {
+    const auto separator = text.find('x');
+    uint64_t w = 0, h = 0;
+    if (separator == text.npos || !capture_number(text.substr(0, separator), w) ||
+        !capture_number(text.substr(separator + 1), h) || !w || !h || w > 8192 || h > 8192) return false;
+    width = static_cast<uint32_t>(w);
+    height = static_cast<uint32_t>(h);
+    return true;
 }
 
 // A picture as a 32-bit BMP (bottom row first, B, G, R, A), as <what>-<n>.bmp.
-void write_bmp(uint64_t n, std::span<const uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
-    char name[64];
-    std::snprintf(name, sizeof name, "%s-%llu.bmp", what, static_cast<unsigned long long>(n));
+bool write_bmp(uint64_t n, std::span<const uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
+    const std::string name = std::string(what) + "-" + std::to_string(n) + ".bmp";
     constexpr uint32_t header_size = 54;
     constexpr uint32_t max_pixels = (UINT32_MAX - header_size) / 4;
     const uint64_t pixels = uint64_t{width} * height;
     if (pixels == 0 || pixels > max_pixels || rgba.size() < pixels * 4) {
-        qilin::rt::log("cannot write %s: invalid or missing %ux%u pixel data", name, width, height);
-        return;
+        qilin::rt::log("cannot write %s: invalid or missing %ux%u pixel data", name.c_str(), width, height);
+        return false;
     }
-    std::FILE* f = std::fopen(name, "wb");
-    if (!f) return;
-    const uint32_t image = static_cast<uint32_t>(pixels * 4), file = header_size + image;
-    uint8_t header[header_size] = {'B', 'M'};
-    const auto put = [&](size_t at, uint32_t v) { for (unsigned i = 0; i < 4; ++i) header[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
-    put(2, file), put(10, 54), put(14, 40), put(18, width), put(22, height);
-    header[26] = 1, header[28] = 32;
-    put(34, image);
-    std::fwrite(header, 1, sizeof header, f);
-    std::vector<uint8_t> row(size_t{width} * 4);
+    const uint32_t image_size = static_cast<uint32_t>(pixels * 4);
+    const uint32_t file_size = header_size + image_size;
+    std::string image(file_size, '\0');
+    auto* bytes = reinterpret_cast<uint8_t*>(image.data());
+    const auto put = [&](size_t at, uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) bytes[at + i] = static_cast<uint8_t>(value >> (8 * i));
+    };
+    bytes[0] = 'B';
+    bytes[1] = 'M';
+    put(2, file_size);
+    put(10, header_size);
+    put(14, 40);
+    put(18, width);
+    put(22, height);
+    bytes[26] = 1;
+    bytes[28] = 32;
+    put(34, image_size);
+    uint8_t* output = bytes + header_size;
+    const size_t stride = size_t{width} * 4;
     for (uint32_t y = height; y-- > 0;) {
-        const uint8_t* p = rgba.data() + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) row[4 * x] = p[4 * x + 2], row[4 * x + 1] = p[4 * x + 1], row[4 * x + 2] = p[4 * x], row[4 * x + 3] = p[4 * x + 3];
-        std::fwrite(row.data(), 1, row.size(), f);
+        const uint8_t* row = rgba.data() + size_t{y} * stride;
+        for (size_t x = 0; x < stride; x += 4) {
+            output[x] = row[x + 2];
+            output[x + 1] = row[x + 1];
+            output[x + 2] = row[x];
+            output[x + 3] = row[x + 3];
+        }
+        output += stride;
     }
-    std::fclose(f);
-    qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name);
+    if (!qilin::host::cache_file::write(name, image))
+        qilin::rt::fatal("cannot publish capture %s", name.c_str());
+    qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name.c_str());
+    return true;
 }
 
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
@@ -305,9 +350,7 @@ int main(int argc, char** argv) {
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
     if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
-        unsigned w = 0, h = 0;
-        if (std::sscanf(size, "%ux%u", &w, &h) != 2 || !w || !h || w > 8192 || h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
-        o.width = w, o.height = h;
+        if (!capture_size(size, o.width, o.height)) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
     }
     o.headless = quiet;
     o.fullscreen = settings.fullscreen && !quiet;
@@ -367,7 +410,13 @@ int main(int argc, char** argv) {
     static std::chrono::steady_clock::time_point held_due{}, between_at{}, last_flip{};
     static std::chrono::steady_clock::duration flip_period = std::chrono::microseconds(16683);
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
-    static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
+    static std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
+    if (save_frames.contains(0)) fatal("RR7_SAVE_FRAME: the first flip is 1");
+    std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
+    if (!quiet && !save_shown.empty()) fatal("RR7_SAVE_SHOWN requires RR7_QUIET=1");
+    const char* seconds = std::getenv("RR7_SECONDS");
+    uint64_t run_seconds = 0;
+    if (seconds && !capture_number(seconds, run_seconds)) fatal("RR7_SECONDS: expected whole seconds, got \"%s\"", seconds);
     rr7::set_present_sink([](const rr7::Frame& f) {
         {
             const std::lock_guard lock(frame_mutex);
@@ -409,8 +458,9 @@ int main(int argc, char** argv) {
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
                 if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                if (f.rgba) write_bmp(n, {f.rgba, size_t{f.width} * f.height * 4}, f.width, f.height);
-                else write_bmp(n, pixels, f.width, f.height);
+                const bool written = f.rgba ? write_bmp(n, {f.rgba, size_t{f.width} * f.height * 4}, f.width, f.height)
+                                            : write_bmp(n, pixels, f.width, f.height);
+                if (written) save_frames.erase(n);
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -431,10 +481,7 @@ int main(int argc, char** argv) {
     uint32_t width = 0, height = 0;
     // A development aid: RR7_SECONDS=<n> ends the run after n seconds, writing the last flip's picture (frame-0.bmp) and
     // where the renderer's time went.
-    const char* seconds = std::getenv("RR7_SECONDS");
-    const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(seconds ? std::strtoull(seconds, nullptr, 10) : 0);
-    // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
-    std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
+    const auto run_started = std::chrono::steady_clock::now();
     // A thread that only watches, as the other recomps have: it says in the log when the game shows no new frame for
     // 10 s while not paused (stuck, or a long load), when this loop (input, the menu, presenting) stops for 5 s, and
     // when each goes again. It changes nothing: the log is for working out what happened.
@@ -495,7 +542,8 @@ int main(int argc, char** argv) {
         }
         rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
                                         settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
-        if (seconds && std::chrono::steady_clock::now() > ends) {
+        const auto elapsed = std::chrono::steady_clock::now() - run_started;
+        if (seconds && static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(elapsed).count()) >= run_seconds) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);
             if (!frame.empty()) write_bmp(0, frame, frame_width, frame_height);
@@ -507,7 +555,9 @@ int main(int argc, char** argv) {
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             menu.finish_pending_capture();
-            rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
+            if (!save_frames.empty()) qilin::rt::log("RR7_SAVE_FRAME: %zu requested flips not saved", save_frames.size());
+            if (!save_shown.empty()) qilin::rt::log("RR7_SAVE_SHOWN: %zu requested pictures not saved", save_shown.size());
+            rr7::exit_process(save_frames.empty() && save_shown.empty() ? EXIT_SUCCESS : EXIT_FAILURE);
         }
         {
             uint16_t pressed1 = 0, pressed2 = 0;
@@ -603,7 +653,7 @@ int main(int argc, char** argv) {
             if (quiet && !save_shown.empty() && candidate_flip >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();
                 for (auto it = save_shown.begin(); it != save_shown.end() && *it <= candidate_flip;) {
-                    write_bmp(*it, pixels, o.width, o.height, "shown");
+                    if (!write_bmp(*it, pixels, o.width, o.height, "shown")) break;
                     it = save_shown.erase(it);
                 }
             }

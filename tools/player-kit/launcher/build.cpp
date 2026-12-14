@@ -671,6 +671,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
 
     // Stage beside the old one and swap: a failure leaves the old game working.
     const fs::path game = kit.game_exe();
+    const bool had_game = fs::exists(long_path(game), ec);
+    if (ec) return failed("Can't check " + show(game) + ": " + ec.message() + ".");
     fs::path staged = game;
     staged += ".new";
     fs::path previous = game;
@@ -678,11 +680,25 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     fs::remove(staged, ec);
     fs::rename(linked, staged, ec);
     if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + ".");
+    if (cancel) {
+        fs::remove(long_path(staged), ec);
+        return stopped();
+    }
     if (const auto replaced = swap_in(game, staged, previous); !replaced) {
         fs::remove(staged, ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
-    if (const auto stamp = write_file(work / "built-with.txt", *identity); !stamp) return failed(stamp.error());
+    if (const auto stamp = write_file(work / "built-with.txt", *identity); !stamp) {
+        if (had_game) {
+            const auto restored = rename_over(long_path(previous), long_path(game));
+            if (!restored)
+                return failed(stamp.error() + " Can't restore the previous game from " + show(previous) + ": " + restored.error() + ".");
+        } else {
+            fs::remove(long_path(game), ec);
+            if (ec) return failed(stamp.error() + " Can't remove the incomplete installation: " + ec.message() + ".");
+        }
+        return failed(stamp.error());
+    }
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
              " files from the cache.");

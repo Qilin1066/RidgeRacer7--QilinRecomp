@@ -1067,6 +1067,21 @@ int main(int argc, char** argv) {
         fs::remove_all(rk.work, ec);
     }
 
+    // A stamp that cannot be replaced must leave the installed game as it was.
+    {
+        Kit rollback = kit;
+        rollback.work = top / "publish-rollback";
+        fs::create_directories(rollback.work / "built-with.txt");
+        const auto fresh = build_game(rollback, disc, progress, cancel, options);
+        CHECK(!fresh && fresh.error().find("built-with.txt") != std::string::npos);
+        CHECK(!fs::exists(rollback.game_exe()));
+        put(rollback.game_exe(), "previous executable");
+        const auto upgrade = build_game(rollback, disc, progress, cancel, options);
+        CHECK(!upgrade && upgrade.error().find("built-with.txt") != std::string::npos);
+        CHECK(read_file(rollback.game_exe()).value_or("") == "previous executable");
+        CHECK(fs::is_directory(rollback.work / "built-with.txt"));
+    }
+
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

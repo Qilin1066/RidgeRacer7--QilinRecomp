@@ -50,6 +50,33 @@ inline bool read_text(const std::filesystem::path& file, std::string& bytes, boo
     return true;
 }
 
+inline std::FILE* open_new_file(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), L"wbx");
+#else
+    return std::fopen(path.c_str(), "wbx");
+#endif
+}
+
+// This takes ownership of the stream and closes it on success or failure.
+inline bool write_synced(std::FILE* out, std::string_view bytes) {
+    bool ok = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size()) &&
+              std::fflush(out) == 0;
+    if (ok) {
+#if defined(_WIN32)
+        ok = _commit(_fileno(out)) == 0;
+#else
+        const int fd = fileno(out);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+        ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0;
+#else
+        ok = fsync(fd) == 0;
+#endif
+#endif
+    }
+    return std::fclose(out) == 0 && ok;
+}
+
 // The first recovery uses the familiar .bad name. Later recoveries reserve
 // a new sibling exclusively so previous files, links and directories survive.
 inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, std::string_view bytes) {
@@ -59,11 +86,7 @@ inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, st
     for (unsigned version = 0; version < 10000; ++version) {
         auto backup = base;
         if (version) backup += "." + std::to_string(version);
-#if defined(_WIN32)
-        std::FILE* out = _wfopen(backup.c_str(), L"wbx");
-#else
-        std::FILE* out = std::fopen(backup.c_str(), "wbx");
-#endif
+        std::FILE* out = open_new_file(backup);
         if (!out) {
             if (errno == EEXIST) continue;
             std::error_code ec;
@@ -71,21 +94,7 @@ inline std::filesystem::path keep_bad_copy(const std::filesystem::path& file, st
             if (!ec && fs::exists(entry)) continue;
             return {};
         }
-        bool ok = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size()) &&
-                  std::fflush(out) == 0;
-        if (ok) {
-#if defined(_WIN32)
-            ok = _commit(_fileno(out)) == 0;
-#else
-            const int fd = fileno(out);
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-            ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0;
-#else
-            ok = fsync(fd) == 0;
-#endif
-#endif
-        }
-        if (std::fclose(out) == 0 && ok) return backup;
+        if (write_synced(out, bytes)) return backup;
         std::error_code ec;
         fs::remove(backup, ec);
         return {};

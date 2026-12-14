@@ -138,6 +138,10 @@ struct Settings {
     std::string nickname = "PS3";
     std::string user_name = "User";
     int time_zone = 0;  // minutes from UTC, -720 to 840
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 Settings default_settings();

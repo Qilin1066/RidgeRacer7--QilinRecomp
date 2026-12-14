@@ -662,7 +662,9 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     if (!s.save_allowed) return false;
-    return qilin::settings_io::write_settings(settings_file(folder), settings_text(s), [](const auto& from, const auto& to, std::error_code& error) {
+    const auto text = settings_text(s);
+    if (text.size() > qilin::settings_io::max_settings_bytes) return false;
+    return qilin::settings_io::write_settings(settings_file(folder), text, [](const auto& from, const auto& to, std::error_code& error) {
         std::filesystem::rename(from, to, error);
     });
 }
@@ -720,8 +722,14 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     }
     // There, but it can't be read (another program has it, or the disk failed): stopping keeps it,
     // where going on would write the defaults over it.
-    if (!missing)
-        qilin::rt::fatal("cannot read %s (the existing settings have been kept)", name.c_str());
+    if (!missing) {
+        Settings s = default_settings();
+        s.save_allowed = false;
+        qilin::rt::log("settings: cannot read %s; using defaults and preserving the file", qilin::utf8_path(file).c_str());
+        if (problems)
+            problems->push_back(qilin::utf8_path(file.filename()) + " can't be read: playing with defaults, and changes won't be saved");
+        return s;
+    }
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))

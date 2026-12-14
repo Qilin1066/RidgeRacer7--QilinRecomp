@@ -4,6 +4,7 @@
 // the same on every system. Text is UTF-8 throughout.
 #pragma once
 
+#include <cstddef>
 #include <atomic>
 #include <cstdint>
 #include <expected>
@@ -49,6 +50,7 @@ std::string_view executable_suffix();
 std::string host_architecture();
 
 // HTTPS, sending only a generic program name: a short answer as text...
+inline constexpr std::size_t kMaxFetchedTextBytes = 64u << 20;
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers);
 // ...or a download to a file. `received` counts as it goes; `cancel` stops it.
 std::expected<void, std::string> download(const std::string& url, const std::filesystem::path& to, std::atomic<std::uint64_t>& received,

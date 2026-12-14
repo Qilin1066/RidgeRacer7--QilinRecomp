@@ -251,7 +251,7 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     const fs::path file = scratch_file("answer.txt");
     auto got = transfer(url, headers, file, nullptr, nullptr);
-    auto text = got ? read_file(file) : std::expected<std::string, std::string>(std::unexpected(got.error()));
+    auto text = got ? read_file(file, kMaxFetchedTextBytes) : std::expected<std::string, std::string>(std::unexpected(got.error()));
     std::error_code ec;
     fs::remove(file, ec);
     return text;

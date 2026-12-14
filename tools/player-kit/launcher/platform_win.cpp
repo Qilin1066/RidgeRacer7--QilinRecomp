@@ -209,12 +209,14 @@ fs::path system_tool(const wchar_t* name) {
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     std::string body;
+    bool oversized = false;
     const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
-        constexpr std::size_t limit = 64u << 20;
-        if (n > limit - body.size()) return false;
+        oversized = n > kMaxFetchedTextBytes - body.size();
+        if (oversized) return false;
         body.append(p, n);
         return true;
     });
+    if (oversized) return std::unexpected("the server's response exceeds the size limit");
     if (!got) return std::unexpected(got.error());
     return body;
 }

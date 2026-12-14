@@ -120,9 +120,13 @@ bool TexturePacks::update() {
                     const std::string file = qilin::utf8_path(it->path().filename());
                     if (!pack_hash(file, w, h, hash)) continue;
                     const std::string name = pack_name(w, h, hash);
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh)
-                        qilin::rt::fatal("two texture pack files for one texture: %s and %s", qilin::utf8_path(at->second).c_str(),
-                                         qilin::utf8_path(it->path()).c_str());
+                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
+                        auto ignored = it->path();
+                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
+                            std::swap(at->second, ignored);
+                        qilin::rt::log("texture packs: using %s; ignoring duplicate %s",
+                                       qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
+                    }
                 }
                 qilin::rt::log("texture packs: %zu replacements in %s", index_.size(), qilin::utf8_path(load_).c_str());
             }

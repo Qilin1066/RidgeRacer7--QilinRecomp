@@ -73,7 +73,7 @@ private:
     void game_page();
     void draw_hint();
     void draw_banner();
-    void take_capture_frame();
+    bool take_capture_frame();
     void finish_capture();
     void draw_frame_times();
     void begin_capture(int control);
@@ -95,7 +95,7 @@ private:
     std::function<bool(std::vector<uint8_t>&, uint32_t&, uint32_t&)> frame_source_;
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;
-    uint64_t capture_asked_ms_ = 0, frames_shown_ = 0, capture_asked_frame_ = 0;
+    uint64_t capture_last_frame_ms_ = 0, capture_last_picture_ms_ = 0, frames_shown_ = 0;
     bool capture_stuck_ = false;
     std::string banner_;
     uint64_t banner_until_ = 0;

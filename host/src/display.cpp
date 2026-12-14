@@ -121,6 +121,7 @@ SDL_DisplayID display_named(const std::string& name) {
 struct Display::Impl {
     std::array<bool, SDL_SCANCODE_COUNT> tapped_keys{};
     std::array<bool, SDL_SCANCODE_COUNT> consumed_keys{};
+    SDL_MouseButtonFlags consumed_mouse = 0;
 
     // A picture to show: drawn by the caller (image), or uploaded (null: frame, or frame2 for the second).
     struct Src {
@@ -706,6 +707,7 @@ bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
     d.tapped_keys.fill(false);
+    SDL_MouseButtonFlags mouse_pressed = 0;
     const SDL_WindowID keyboard_window = SDL_GetWindowID(d.window);
     bool accepts_keys = focused();
     SDL_Event e;
@@ -715,6 +717,7 @@ bool Display::poll() {
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
             d.tapped_keys.fill(false);
+            mouse_pressed = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
                    (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
@@ -761,10 +764,25 @@ bool Display::poll() {
             set_fullscreen(!fullscreen());
             continue;
         }
+        const SDL_MouseButtonFlags mouse_button = [&] {
+            if ((e.type != SDL_EVENT_MOUSE_BUTTON_DOWN && e.type != SDL_EVENT_MOUSE_BUTTON_UP) ||
+                e.button.windowID != keyboard_window) return SDL_MouseButtonFlags{0};
+            switch (e.button.button) {
+            case SDL_BUTTON_LEFT: return SDL_BUTTON_LMASK;
+            case SDL_BUTTON_RIGHT: return SDL_BUTTON_RMASK;
+            case SDL_BUTTON_MIDDLE: return SDL_BUTTON_MMASK;
+            default: return SDL_MouseButtonFlags{0};
+            }
+        }();
+        // A press starts fresh, and a release clears any menu ownership.
+        d.consumed_mouse &= ~mouse_button;
         if (d.hook && d.hook(&e)) {
             if (local_key && e.type == SDL_EVENT_KEY_DOWN) d.consumed_keys[e.key.scancode] = true;
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) d.consumed_mouse |= mouse_button;
             continue;
         }
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && accepts_keys) mouse_pressed |= mouse_button;
+        if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE && e.window.windowID == keyboard_window) mouse_pressed = 0;
         // SDL's held state is already up for a press and release in this poll.
         if (local_key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && accepts_keys)
             d.tapped_keys[e.key.scancode] = true;
@@ -839,7 +857,7 @@ bool Display::poll() {
         }
     }
     // (The mouse's buttons only while it is over this window: a click on another window isn't the game's.)
-    const SDL_MouseButtonFlags mouse = SDL_GetMouseFocus() == d.window ? SDL_GetMouseState(nullptr, nullptr) : SDL_MouseButtonFlags{0};
+    const SDL_MouseButtonFlags mouse = SDL_GetMouseFocus() == d.window ? ((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) : SDL_MouseButtonFlags{0};
     if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
     d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);

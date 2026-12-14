@@ -259,11 +259,11 @@ size_t AudioOut::pull_frames() const {
 
 void AudioOut::fade_out() {
     pulls_->expecting.store(false, std::memory_order_relaxed);
-    if (!started_) return;
-    constexpr size_t kFrames = 256;  // 5.3 ms at 48 kHz
-    silence_.resize(kFrames * 2);
-    for (size_t i = 0; i < kFrames; ++i) {
-        const double k = 1.0 - double(i + 1) / double(kFrames);
+    if (!std::exchange(started_, false)) return;
+    const size_t frames = std::max(size_t{1}, (size_t(rate_) * 256 + 24000) / 48000);  // 5.3 ms
+    silence_.resize(frames * 2);
+    for (size_t i = 0; i < frames; ++i) {
+        const double k = 1.0 - double(i + 1) / double(frames);
         silence_[2 * i] = static_cast<int16_t>(std::lround(last_[0] * k));
         silence_[2 * i + 1] = static_cast<int16_t>(std::lround(last_[1] * k));
     }

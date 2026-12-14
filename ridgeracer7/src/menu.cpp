@@ -137,16 +137,17 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
-    static VkFormat format;  // the backend keeps a pointer to it
-    format = display.swap_format();
-    VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
-    pr = {};
-    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-    pr.colorAttachmentCount = 1, pr.pColorAttachmentFormats = &format;
+    VkFormat format = display.swap_format();
+    if (format != VK_FORMAT_UNDEFINED) {
+        auto& rendering = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+    }
     ii.CheckVkResultFn = check;
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
@@ -155,8 +156,21 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     }
     // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock): the
     // backend's own submissions (its font texture's uploads) are made under it too.
-    display.set_overlay([this](VkCommandBuffer cb) {
-        if (drawn_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
+    display.set_overlay([this, format](VkCommandBuffer cb) mutable {
+        if (!drawn_) return;
+        const VkFormat current = display_.swap_format();
+        if (current == VK_FORMAT_UNDEFINED) return;
+        if (current != format) {
+            // The old swapchain's draws have finished. Match the new attachment before recording.
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            auto& rendering = pipeline.PipelineRenderingCreateInfo;
+            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = &current;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            format = current;
+        }
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
     ok_ = true;

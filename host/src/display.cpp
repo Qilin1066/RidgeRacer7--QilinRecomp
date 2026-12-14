@@ -477,15 +477,12 @@ struct Display::Impl {
             if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
                 f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
                 chosen = f;
-        // Keep the overlay pipeline's attachment format when the driver reorders its preferences.
+        // Keep the overlay format when available to avoid rebuilding its pipeline.
         if (overlay && swap_format != VK_FORMAT_UNDEFINED && chosen.format != swap_format) {
             const auto current = std::find_if(formats.begin(), formats.end(), [&](const auto& format) {
                 return format.format == swap_format;
             });
-            if (current == formats.end())
-                die("the window's pixel format changed (%d to %d) after the settings menu was made for it",
-                    static_cast<int>(swap_format), static_cast<int>(chosen.format));
-            chosen = *current;
+            if (current != formats.end()) chosen = *current;
         }
         swap_format = chosen.format;
         need_format(gpu, swap_format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");

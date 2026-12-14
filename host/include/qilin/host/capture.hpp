@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,13 @@ namespace qilin::host {
 // An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped). Stored, not
 // compressed: a capture is a few frames, and the archive is what gets sent.
 std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height);
+
+// Write and close a sibling temporary before publishing a new file. Never replace an existing entry.
+bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
+
+// Write and close a sibling temporary before replacing the destination file.
+bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);
+
 
 // A tar archive (ustar), written file by file. Any failure makes ok() false
 // from then on, close() included.

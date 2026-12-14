@@ -7,10 +7,37 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#endif
 
 namespace qilin::host {
 
 namespace {
+
+bool capture_destination_vacant(const std::filesystem::path& path) {
+    std::error_code ec;
+    // A dangling symlink still occupies the destination.
+    return std::filesystem::symlink_status(path, ec).type() == std::filesystem::file_type::not_found;
+}
+
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
 uint32_t crc32(const uint8_t* p, size_t n) {
     static const std::array<uint32_t, 256> table = [] {
         std::array<uint32_t, 256> t{};
@@ -34,6 +61,52 @@ void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_
     png.insert(png.end(), type, type + 4);
     png.insert(png.end(), data.begin(), data.end());
     put32(png, crc32(png.data() + from, png.size() - from));
+}
+std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::path& stage) {
+    static std::atomic<uint64_t> next{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        stage = file.parent_path() /
+                (".qilin-capture-" + std::to_string(tick) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".part");
+#if defined(_WIN32)
+        auto* out = _wfopen(stage.c_str(), L"wbx");
+#else
+        auto* out = std::fopen(stage.c_str(), "wbx");
+#endif
+        if (out || errno != EEXIST) return out;
+    }
+    return nullptr;
+}
+
+bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path& destination) {
+#if defined(_WIN32)
+    return MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned dont_replace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, stage.c_str(), AT_FDCWD, destination.c_str(), dont_replace) == 0)
+        return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(stage.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+#endif
+    // Older systems can publish a new name with a hard link. The caller
+    // removes the staging name after publication.
+    return link(stage.c_str(), destination.c_str()) == 0;
+#endif
+}
+bool sync_capture(std::FILE* file) {
+    if (std::fflush(file) != 0) return false;
+#if defined(_WIN32)
+    return _commit(_fileno(file)) == 0;
+#else
+    const int fd = fileno(file);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fd) == 0;
+#endif
 }
 }  // namespace
 
@@ -73,6 +146,54 @@ std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t heigh
     chunk(png, "IDAT", z);
     chunk(png, "IEND", {});
     return png;
+}
+
+static bool write_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit, bool replace) {
+    if (!valid_path(file) || !emit) return false;
+    std::error_code ec;
+    auto destination = std::filesystem::absolute(file, ec);
+    if (ec) return false;
+    if (replace) {
+        std::error_code status_error;
+        if (std::filesystem::is_symlink(std::filesystem::symlink_status(destination, status_error))) {
+            destination = std::filesystem::canonical(destination, ec);
+            if (ec) return false;
+        }
+    } else if (!capture_destination_vacant(destination)) {
+        return false;
+    }
+    std::filesystem::path stage;
+    std::FILE* out = open_staged_tar(destination, stage);
+    if (!out) return false;
+    bool ok;
+    try {
+        ok = emit(out) && !std::ferror(out) && sync_capture(out);
+    } catch (...) {
+        std::fclose(out);
+        std::filesystem::remove(stage, ec);
+        throw;
+    }
+    ok = std::fclose(out) == 0 && ok;
+    if (ok && replace) {
+#if defined(_WIN32)
+        ok = MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+        std::filesystem::rename(stage, destination, ec);
+        ok = !ec;
+#endif
+    } else if (ok) {
+        ok = publish_tar(stage, destination);
+    }
+    std::filesystem::remove(stage, ec);
+    return ok;
+}
+
+bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+    return write_capture(file, emit, false);
+}
+
+bool replace_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit) {
+    return write_capture(file, emit, true);
 }
 
 TarWriter::TarWriter(const std::filesystem::path& file) {

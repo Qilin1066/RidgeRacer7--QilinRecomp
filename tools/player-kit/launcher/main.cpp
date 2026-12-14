@@ -145,39 +145,59 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
     if (!data || !*data || !from_utf8(data).is_absolute())
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
 
-    std::string_view wanted;
-    std::string save_env = "QILIN_SAVE_DIR";
     auto loaded = load_kits(own_path(), from_utf8(data));
     if (!loaded) return fail(loaded.error());
     auto& kits = *loaded;
-    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const bool several = kits.size() > 1;
 
+    std::string_view wanted;
+    std::string_view save_env_option;
     std::vector<std::pair<std::string_view, std::string_view>> picks;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (arg.starts_with("--game=")) wanted = arg.substr(7);
+        if (arg.starts_with("--game=")) {
+            if (!wanted.empty()) return fail("Specify --game only once.");
+            wanted = arg.substr(7);
+            if (wanted.empty()) return fail("Expected --game=<game id>.");
+            continue;
+        }
         if (arg.starts_with("--save-env=")) {
+            if (!save_env_option.empty()) return fail("Specify --save-env only once.");
             const auto name = arg.substr(11);
             if (!name.ends_with("_SAVE_DIR") || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string_view::npos)
                 return fail("Invalid save folder environment variable.");
-            save_env = name;
+            save_env_option = name;
+            continue;
         }
-        if (!arg.starts_with("--disc=")) continue;
+        if (!arg.starts_with("--disc="))
+            return fail("Unknown RecompLauncher argument: " + std::string(arg));
         arg.remove_prefix(7);
         const auto split = arg.find(':');
         if (split == std::string_view::npos || split == 0 || split + 1 == arg.size())
             return fail("Expected --disc=<input id>:<path>.");
-        picks.emplace_back(arg.substr(0, split), arg.substr(split + 1));
+        auto id = arg.substr(0, split);
+        if (!several && id == kits.front().game) id = "game";
+        if ((several || id != "game") &&
+            std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
+            return fail("This release has no game for input " + std::string(id) + ".");
+        if (std::any_of(picks.begin(), picks.end(), [&](const auto& pick) { return pick.first == id; }))
+            return fail("Specify only one disc for input " + std::string(id) + ".");
+        picks.emplace_back(id, arg.substr(split + 1));
     }
 
-    const bool several = kits.size() > 1;
-    for (const auto& pick : picks) {
-        const auto id = pick.first;
-        if (id == "game" && !several) continue;
-        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
-            return fail("This release has no game for input " + std::string(id) + ".");
+    if (!wanted.empty()) {
+        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == wanted; }))
+            return fail("This release has no game named " + std::string(wanted) + ".");
+        if (!picks.empty() && std::none_of(picks.begin(), picks.end(), [&](const auto& pick) {
+                return pick.first == (several ? wanted : "game");
+            }))
+            return fail("No disc argument was supplied for the selected game " + std::string(wanted) + ".");
+    } else if (!prepare && several) {
+        return fail("Choose a game in RecompLauncher.");
     }
-    if (!prepare && several && wanted.empty()) return fail("Choose a game in RecompLauncher.");
+
+    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const std::string save_env = save_env_option.empty() ? "QILIN_SAVE_DIR" : std::string(save_env_option);
     bool finished = false;
     bool built_game = false;
     for (Kit& kit : kits) {

@@ -84,6 +84,15 @@ TexturePacks::~TexturePacks() {
 void TexturePacks::configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
     const std::lock_guard lock(asked_m_);
     if (load == asked_load_ && dump == asked_dump_) return;  // (the same as asked before: nothing to do)
+    if (dump != asked_dump_) {
+        const std::lock_guard jobs(m_);
+        std::erase_if(queue_, [this](const Job& job) {
+            if (!job.save) return false;
+            dump_bytes_ -= job.pixels.capacity() * sizeof(uint32_t);
+            return true;
+        });
+        dump_config_changed_ = true;
+    }
     asked_load_ = load, asked_dump_ = dump, asked_ = true;
 }
 
@@ -97,19 +106,21 @@ bool TexturePacks::update() {
         const std::lock_guard lock(asked_m_);
         if (asked_) {
             asked_ = false;
-            if (dump_ != asked_dump_) dumped_.clear();
+            if (dump_config_changed_) {
+                dumped_.clear();
+                dump_config_changed_ = false;
+            }
             load_ = asked_load_, dump_ = asked_dump_;
             ++generation_;
-            // A reload makes pending replacements obsolete. Keep requested saves,
-            // but stop spending I/O and decode time on the old load generation.
+            // A reload makes pending replacements obsolete. Keep queued saves for the current dump folder.
+            // Stop spending I/O and decode time on the old load generation.
             {
                 const std::lock_guard jobs(m_);
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
             }
 
             index_.clear(), ready_.clear(), requested_.clear();
-            // The load folder's files named as pack_name names them, in it or in folders in it. (Two for one texture stop
-            // the game, naming both: which was meant can't be known.)
+            // Index replacements in the load folder and its subdirectories.
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
                 for (auto it = std::filesystem::recursive_directory_iterator(load_, ec); !ec && it != std::filesystem::recursive_directory_iterator();
@@ -162,6 +173,8 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
 }
 
 void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
+    const std::lock_guard asked(asked_m_);
+    if (dump_config_changed_) return;
     if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return;
 
     static constexpr size_t kDumpBacklog = size_t{64} << 20;

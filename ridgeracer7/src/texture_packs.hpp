@@ -70,7 +70,7 @@ private:
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
     std::filesystem::path asked_load_, asked_dump_;
-    bool asked_ = false;
+    bool asked_ = false, dump_config_changed_ = false;
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
     std::unordered_map<std::string, std::filesystem::path> index_;

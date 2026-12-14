@@ -52,6 +52,9 @@ struct BuildOptions {
 // SHA-256 of everything the build reads from the kit (and of this launcher).
 // A different one at start-up means the build is out of date.
 std::expected<std::string, std::string> build_identity(const Kit& kit);
+// The selected input and its contents, including tracks named by a disc descriptor.
+std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
+                                                             const std::atomic<bool>* cancel = nullptr);
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the game's .exe is there and was built from this kit.

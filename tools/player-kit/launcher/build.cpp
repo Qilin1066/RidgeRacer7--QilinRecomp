@@ -90,7 +90,9 @@ std::expected<FileList, std::string> input_files_under(const fs::path& root, boo
     return out;
 }
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel = nullptr) {
+}  // namespace
+
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
@@ -140,6 +142,8 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
     }
     return fingerprint.hex();
 }
+
+namespace {
 
 struct BuildStamp {
     std::string_view kit, input, executable;

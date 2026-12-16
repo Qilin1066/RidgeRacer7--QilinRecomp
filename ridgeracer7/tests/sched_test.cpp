@@ -135,6 +135,41 @@ void spin_for(std::chrono::microseconds time) {
     }
 }
 
+int64_t micros(std::chrono::steady_clock::duration d) { return std::chrono::duration_cast<std::chrono::microseconds>(d).count(); }
+// The value `percent` of the way up `v` (50: the median).
+int64_t percentile(std::vector<int64_t> v, size_t percent) {
+    std::ranges::sort(v);
+    return v[v.size() * percent / 100];
+}
+int64_t median(const std::vector<int64_t>& v) { return percentile(v, 50); }
+// The controls for an upper bound on a wait's time: how late the host runs this thread just now, by a wait of the same
+// shape made of the host's primitives alone, beside the measured one. On a quiet machine microseconds (or the timer's
+// own lateness); when every core is busy, as long as the host leaves a thread that gave up its core waiting for one
+// again, which no wait of ours can beat (a 30 us sleep took 140 ms with the machine's busy threads half as many again as
+// its cores, every 50 us of the timer's floor was measured at 90 ms, and a thread due at 250 us ran at 91 ms). An upper
+// bound is the property's plus the control's: on a quiet machine the property's alone; on a busy one, what our code
+// adds to the host's lateness (a wait on a coarse timer, or that misses its wake, is late beyond its control).
+//
+// A precise wait, as sleep_until_precisely and the scheduler's timed waits make one: parked on the host's timer until
+// its floor before the end (if the wait is longer), the rest by yields of the core between looks at the clock.
+int64_t precise_late_us(std::chrono::microseconds length) {
+    using Clock = std::chrono::steady_clock;
+    const auto end = Clock::now() + length;
+    if (const auto floor = rr7::timer_floor(); length > floor) {
+        rr7::Parker parker;
+        parker.park_until(end - floor);
+    }
+    while (Clock::now() < end) rr7::yield_host();
+    return micros(Clock::now() - end);
+}
+// A plain timed park, as a doorbell's waiter makes one between looks (and is woken from when rung).
+int64_t park_late_us(std::chrono::microseconds length) {
+    rr7::Parker parker;
+    const auto end = std::chrono::steady_clock::now() + length;
+    parker.park_until(end);
+    return micros(std::chrono::steady_clock::now() - end);
+}
+
 // ---------------------------------------------------------------- the tokens
 
 // Taking and giving back with tokens free: the word alone.
@@ -308,14 +343,21 @@ void lend() {
     check(took_us.load() >= 0 && took_us.load() < 500, "the better thread lent a token at once");
     join(threads);
     check(rr7::free_core_tokens() == 0, "the lent token repaid");
-    threads.push_back(guest(2000, 2000, [] { record(2000); }));
-    until([] { return rr7::threads_waiting_for_core() == 1; }, "the worse thread waits");
-    spin_for(20ms);
-    check(recorded() == 1, "no lent token for a worse thread soon");
+    // (Timed by the thread itself, as above: watched from here, a test thread the host is slow to run again on a busy
+    // machine could miss the 50 ms in which it waits.)
+    took_us = -1;
+    threads.push_back(guest(2000, 2000, [] {
+        const auto asked = std::chrono::steady_clock::now();
+        rr7::take_core();
+        took_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - asked).count();
+        record(2000);
+    }, false));
     const auto again = std::chrono::steady_clock::now();
     while (recorded() == 1 && std::chrono::steady_clock::now() - again < 5s) {
     }
     check(recorded() == 2 && rr7::lent_tokens() == 2, "the worse thread ran on a lent token in the end");
+    std::printf("the worse thread had its token %lld us after asking\n", static_cast<long long>(took_us.load()));
+    check(took_us.load() >= 50000, "no lent token for a worse thread before 50 ms");
     join(threads);
     check(rr7::free_core_tokens() == 0 && rr7::threads_waiting_for_core() == 0, "every lent token repaid");
     rr7::give_up_core();
@@ -323,33 +365,54 @@ void lend() {
 }
 
 // A thread waiting for a lent token wakes when it may borrow, not every so often to look: a worse thread behind a holder
-// that never calls the system (lent after kLongPatience, 50 ms) and an equal one (after kPatience, 250 us) each wake a
-// few times at most, and on time.
+// that never calls the system and an equal one are let borrow after kLongPatience (50 ms) and kPatience (250 us) of
+// waiting, the scheduler's decision (last_lend_patience), never before, having woken a few times at most; and on time,
+// woken by a precise timer then. Each try holds all but the last; "on time" is a bound on how late after its time the
+// thread ran, which on a busy machine is the host's to decide (see precise_late_us): the bound is the property's plus how
+// late the host ran this thread just after, and a try late beyond that is made again (five times at most). A scheduler
+// that polls is caught by the wake-ups, one that waits for the wrong time by the patience, one that loses the wake by the
+// lent token never coming, and one on a coarse timer is late beyond the host's on every try.
 void lend_wakes() {
+    rr7::run_above_background();  // (as the game runs: above the machine's other programs, on Windows)
     rr7::configure_scheduler(1, false, true);
     become_guest(500);
     std::vector<std::thread> threads;
-    static std::atomic<int64_t> took_us{-1};
+    static std::atomic<int64_t> took_us{-1}, host_us{-1};
     const auto timed = [] {
         const auto asked = std::chrono::steady_clock::now();
         rr7::take_core();
-        took_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - asked).count();
+        took_us = micros(std::chrono::steady_clock::now() - asked);
+        // (This thread's, just after, by a precise wait as long as its own: for the worse thread mostly on the timer, for
+        // the equal one, shorter than the timer's floor, all yields.)
+        host_us = precise_late_us(rr7::current_priority() == 1000 ? std::chrono::microseconds(50000) : std::chrono::microseconds(250));
     };
+    constexpr uint32_t kTries = 5;
     for (const int32_t priority : {1000, 500}) {
-        took_us = -1;
-        const uint64_t before = rr7::core_wakeups();
-        threads.push_back(guest(static_cast<uint32_t>(priority) + 1, priority, timed, false));
-        const auto from = std::chrono::steady_clock::now();
-        while (took_us.load() < 0 && std::chrono::steady_clock::now() - from < 5s) {
+        const bool worse = priority == 1000;
+        const int64_t patience_us = worse ? 50000 : 250;
+        const int64_t late_us = worse ? slack(30000) : slack(750);  // (the property: within this of its time)
+        bool on_time = false;
+        for (uint32_t attempt = 0; attempt < kTries && !on_time; ++attempt) {
+            took_us = -1, host_us = -1;
+            const uint64_t before = rr7::core_wakeups();
+            threads.push_back(guest(static_cast<uint32_t>(priority) + 1 + attempt, priority, timed, false));
+            const auto from = std::chrono::steady_clock::now();
+            while (took_us.load() < 0 && std::chrono::steady_clock::now() - from < 5s) {
+            }
+            check(took_us.load() >= 0, "the waiting thread was lent a token");  // (else it would never end: not joined)
+            join(threads);
+            const uint64_t woke = rr7::core_wakeups() - before;
+            std::printf("a thread of priority %d (the holder's 500) had a lent token after %lld us (let borrow after %lld us), having woken %llu "
+                        "times; the host ran it %lld us late just after\n",
+                        priority, static_cast<long long>(took_us.load()), static_cast<long long>(rr7::last_lend_patience().count()),
+                        static_cast<unsigned long long>(woke), static_cast<long long>(host_us.load()));
+            check(woke <= 3, "a thread waiting for a lent token wakes only when it may borrow");
+            check(rr7::last_lend_patience().count() == patience_us,
+                  worse ? "a worse thread is let borrow after 50 ms of waiting" : "an equal thread is let borrow after 250 us of waiting");
+            check(took_us.load() >= patience_us, worse ? "a worse thread is lent a token after 50 ms, not before" : "an equal thread is lent a token after 250 us, not before");
+            on_time = took_us.load() - patience_us < late_us + host_us.load();
         }
-        join(threads);
-        const uint64_t woke = rr7::core_wakeups() - before;
-        std::printf("a thread of priority %d (the holder's 500) had a lent token after %lld us, having woken %llu times\n", priority,
-                    static_cast<long long>(took_us.load()), static_cast<unsigned long long>(woke));
-        check(took_us.load() >= 0, "the waiting thread was lent a token");
-        check(woke <= 3, "a thread waiting for a lent token wakes only when it may borrow");
-        if (priority == 1000) check(took_us.load() >= 50000 && took_us.load() < slack(80000), "a worse thread is lent a token after 50 ms");
-        else check(took_us.load() >= 250 && took_us.load() < slack(1000), "an equal thread is lent a token soon after 250 us");
+        check(on_time, worse ? "a worse thread is lent a token soon after 50 ms" : "an equal thread is lent a token soon after 250 us");
     }
     check(rr7::free_core_tokens() == 0 && rr7::threads_waiting_for_core() == 0, "every lent token repaid");
     rr7::give_up_core();
@@ -361,25 +424,51 @@ void lend_hurry() {
     rr7::configure_scheduler(1, false, true);
     become_guest(100);
     std::vector<std::thread> threads;
-    static std::atomic<int64_t> took_at{-1};
-    const auto origin = std::chrono::steady_clock::now();
-    threads.push_back(guest(600, 500, [origin] {
-        rr7::take_core();
-        took_at = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - origin).count();
-    }, false));
-    until([] { return rr7::threads_waiting_for_core() == 1; }, "the worse thread waits");
-    spin_for(5ms);
-    check(took_at.load() < 0, "no lent token yet for a thread worse than the holder");
-    const uint64_t before = rr7::core_wakeups();
-    const auto changed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - origin).count();
-    rr7::set_sched_priority(rr7::kFirstThreadId, 1000);  // (the holder, now worse than the waiting thread)
-    const auto from = std::chrono::steady_clock::now();
-    while (took_at.load() < 0 && std::chrono::steady_clock::now() - from < 5s) {
+    using Clock = std::chrono::steady_clock;
+    static std::atomic<int64_t> asked_at{-1}, took_at{-1};
+    const auto origin = Clock::now();
+    const auto since = [origin] { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count(); };
+    // Woken for the change, the thread borrows before its 50 ms are up (left to them, never: checked on every try). That
+    // needs the priority changed well inside them and the thread run soon after; on a busy machine the host may not run a
+    // thread in time, and such a try (seen from the times, not guessed) is made again, up to three times.
+    constexpr uint32_t kTries = 3;
+    bool tried = false;
+    for (uint32_t attempt = 0; attempt < kTries && !tried; ++attempt) {
+        asked_at = -1, took_at = -1;
+        threads.push_back(guest(600 + attempt, 500, [since] {
+            asked_at = since();
+            rr7::take_core();
+            took_at = since();
+        }, false));
+        // (Spun, not slept: a sleep's wake-up alone can take much of the 50 ms on a busy host.)
+        const auto started = Clock::now();
+        while (!(asked_at.load() >= 0 && (rr7::threads_waiting_for_core() == 1 || took_at.load() >= 0)))
+            check(Clock::now() - started < 5s, "the worse thread waits");
+        spin_for(5ms);
+        const uint64_t before = rr7::core_wakeups();
+        const int64_t changed = since();
+        if (took_at.load() >= 0 || changed - asked_at.load() > 30000) {
+            // Too late to tell the change's wake from the patience's: never early, though.
+            join(threads);
+            std::printf("try %u: the priority would have changed %lld us after the thread asked; again\n", attempt,
+                        static_cast<long long>(changed - asked_at.load()));
+            check(took_at.load() - asked_at.load() >= 50000, "no lent token before 50 ms for a thread worse than the holder");
+            continue;
+        }
+        rr7::set_sched_priority(rr7::kFirstThreadId, 1000);  // (the holder, now worse than the waiting thread)
+        const auto from = Clock::now();
+        while (took_at.load() < 0 && Clock::now() - from < 5s) {
+        }
+        join(threads);
+        std::printf("lent a token %lld us after the holder became worse (woken %llu times)\n", static_cast<long long>(took_at.load() - changed),
+                    static_cast<unsigned long long>(rr7::core_wakeups() - before));
+        check(took_at.load() >= changed, "no lent token yet for a thread worse than the holder");
+        // Before its 50 ms (so woken for the change) and soon after it (not found by some coarser look later); a host
+        // slow to run the thread again makes the try again.
+        tried = took_at.load() - asked_at.load() < 50000 && took_at.load() - changed < slack(20000);
+        rr7::set_sched_priority(rr7::kFirstThreadId, 100);
     }
-    join(threads);
-    std::printf("lent a token %lld us after the holder became worse (woken %llu times)\n", static_cast<long long>(took_at.load() - changed),
-                static_cast<unsigned long long>(rr7::core_wakeups() - before));
-    check(took_at.load() >= 0 && took_at.load() - changed < 20000, "a thread let borrow by a change of priority is woken for it");
+    check(tried, "a thread let borrow by a change of priority is woken for it, soon (three tries)");
     rr7::give_up_core();
 }
 
@@ -425,91 +514,189 @@ void bench() {
 // ---------------------------------------------------------------- waiting without spinning
 
 // Short sleeps are short (the game polls the RSX with sys_timer_usleep(30)), and a doorbell's waiter wakes when rung, and
-// otherwise seldom: the wake-ups are counted.
+// otherwise seldom: the wake-ups are counted. The lower bounds and the counts hold however busy the machine is; each upper
+// bound is the property's plus the host's own lateness just then (precise_late_us), measured alongside: on a quiet machine
+// the property's alone, on a busy one what our waits add to the host's (a wait on a coarse timer, a lost ring, a park
+// too long, or too short and woken too often, still fail). A one-off measure late beyond that is made again, three times
+// at most.
 void waking() {
     using Clock = std::chrono::steady_clock;
+    rr7::run_above_background();  // (as the game runs: above the machine's other programs, on Windows)
     rr7::configure_scheduler(2, false, true);
-    // sys_timer_usleep(30), as the game's wait for the RSX's reference makes it.
+    // sys_timer_usleep(30), as the game's wait for the RSX's reference makes it, a hundred times; then sys_timer_usleep(5000),
+    // longer than the timer's floor and so mostly the timer's (few yields), eight times. Each sleep is beside a control of
+    // the same length. The sleeps' median is held to the property's bound plus the controls' upper quartile, not their
+    // median: when the host runs half the waits late (by a millisecond or two, in bursts), two medians of such waits, taken
+    // side by side, differ by as much as that spread (seen: 1685 against 968 us; for eight 5 ms sleeps, 9550 against a
+    // control's 6358, its upper quartile 7529); when it runs them on time it is about zero. A round late beyond that is
+    // made again, three rounds at most: a sleep on a coarse timer (or one that misses its end) is late in every round on a
+    // quiet machine. That a sleep is never short is checked on every one.
     become_guest(100);
-    std::vector<int64_t> slept;
-    std::printf("the host's timer floor: %lld us\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(rr7::timer_floor()).count()));
-    const uint64_t yields_before = rr7::host_yields();
-    for (int i = 0; i < 100; ++i) {
-        const auto from = Clock::now();
-        check(sc(141, {30}) == rr7::kOk, "sys_timer_usleep");
-        slept.push_back(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count());
-    }
-    std::ranges::sort(slept);
-    std::printf("sys_timer_usleep(30) slept %lld us (median), %lld us (90th percentile), yielding the host core %.1f times a sleep\n",
-                static_cast<long long>(slept[50]), static_cast<long long>(slept[90]), static_cast<double>(rr7::host_yields() - yields_before) / 100);
-    check(slept[0] >= 30, "a sleep is never short");
-    check(slept[50] < slack(200), "a 30 us sleep is about 30 us");
-    // A sleep longer than the timer's floor is mostly the timer's: few yields.
-    {
-        const uint64_t before = rr7::host_yields();
-        const auto from = Clock::now();
-        check(sc(141, {5000}) == rr7::kOk, "sys_timer_usleep");
-        const auto took = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - from).count();
-        std::printf("sys_timer_usleep(5000) slept %lld us, yielding %llu times\n", static_cast<long long>(took),
-                    static_cast<unsigned long long>(rr7::host_yields() - before));
-        check(took >= 5000 && took < slack(6000), "a 5 ms sleep is 5 ms");
-    }
+    std::printf("the host's timer floor: %lld us\n", static_cast<long long>(micros(rr7::timer_floor())));
+    const auto precise_sleeps = [](uint64_t length_us, int count, long long bound_us, const char* what) {
+        for (int round = 0;; ++round) {
+            std::vector<int64_t> slept, control;
+            uint64_t yields = 0;
+            for (int i = 0; i < count; ++i) {
+                const uint64_t yields_before = rr7::host_yields();
+                const auto from = Clock::now();
+                check(sc(141, {length_us}) == rr7::kOk, "sys_timer_usleep");
+                slept.push_back(micros(Clock::now() - from));
+                yields += rr7::host_yields() - yields_before;
+                check(slept.back() >= static_cast<int64_t>(length_us), "a sleep is never short");
+                control.push_back(precise_late_us(std::chrono::microseconds(length_us)));
+            }
+            const int64_t bound = bound_us + percentile(control, 75);
+            std::printf("sys_timer_usleep(%llu) slept %lld us (median), %lld us (90th percentile), yielding the host core %.1f times a sleep; "
+                        "the host %lld us late (median), %lld us (upper quartile)\n",
+                        static_cast<unsigned long long>(length_us), static_cast<long long>(median(slept)), static_cast<long long>(percentile(slept, 90)),
+                        static_cast<double>(yields) / count, static_cast<long long>(median(control)), static_cast<long long>(percentile(control, 75)));
+            if (median(slept) < bound) return;
+            check(round < 2, what);
+        }
+    };
+    precise_sleeps(30, 100, slack(200), "a 30 us sleep is about 30 us");
+    precise_sleeps(5000, 8, slack(6000), "a 5 ms sleep is 5 ms");
     rr7::give_up_core();
 
     // A doorbell rung by every change: its waiter parks for long, and wakes once a ring.
     rr7::Doorbell bell;
     std::atomic<int> value{0};
     constexpr rr7::WaitPlan kRung{.spin = std::chrono::microseconds(20), .yielding = std::chrono::microseconds(20), .park = 100ms};
-    std::atomic<int64_t> latency_sum{0};
+    std::array<std::atomic<int64_t>, 21> rung_at{};  // (when ring i was made: stored before the value, published by it)
+    std::vector<int64_t> latency;
+    Clock::duration waited{};
     std::atomic<int> done{0};
     std::thread ringer([&] {
         for (int i = 1; i <= 20; ++i) {
             until([&] { return done.load() == i - 1 && bell.waited_on(); }, "the doorbell's waiter parks");
             std::this_thread::sleep_for(2ms);
-            value.store(i, std::memory_order_relaxed);
-            latency_sum -= std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+            rung_at[static_cast<size_t>(i)].store(micros(Clock::now().time_since_epoch()), std::memory_order_relaxed);
+            value.store(i, std::memory_order_release);
             bell.ring();
         }
     });
     for (int i = 1; i <= 20; ++i) {
-        check(bell.wait([&] { return value.load(std::memory_order_relaxed) >= i; }, Clock::now(), Clock::time_point::max(), kRung), "the doorbell's wait came");
-        latency_sum += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+        const auto since = Clock::now();
+        check(bell.wait([&] { return value.load(std::memory_order_acquire) >= i; }, since, Clock::time_point::max(), kRung), "the doorbell's wait came");
+        waited += Clock::now() - since;
+        latency.push_back(micros(Clock::now().time_since_epoch()) - rung_at[static_cast<size_t>(i)].load(std::memory_order_relaxed));
         done = i;
     }
     ringer.join();
-    std::printf("a rung doorbell: 20 waits, %llu wake-ups, %llu rings, %lld us from ring to waking (mean)\n", static_cast<unsigned long long>(bell.wakeups()),
-                static_cast<unsigned long long>(bell.rings()), static_cast<long long>(latency_sum.load() / 20));
-    check(bell.wakeups() <= 25, "a waiter wakes about once a ring");
-    check(latency_sum.load() / 20 < 2000, "a rung waiter wakes soon");
+    const int64_t rung_host = park_late_us(std::chrono::microseconds(1000));  // (its waiter parks, and is run again when rung)
+    std::printf("a rung doorbell: 20 waits, %llu wake-ups, %llu rings, %lld us from ring to waking (median), %lld us (most); the host %lld us late\n",
+                static_cast<unsigned long long>(bell.wakeups()), static_cast<unsigned long long>(bell.rings()), static_cast<long long>(median(latency)),
+                static_cast<long long>(std::ranges::max(latency)), static_cast<long long>(rung_host));
+    // (Once a ring, and a few more; and once a park, 100 ms, that runs out: none unless a busy host runs the ringer late.)
+    check(bell.wakeups() <= 25 + static_cast<uint64_t>(waited / kRung.park), "a waiter wakes about once a ring");
+    check(median(latency) < 2000 + rung_host, "a rung waiter wakes soon");
 
     // A change nobody rings for (the game's own store, as of put): seen within microseconds while the waiter yields (its
-    // first 2 ms), within a park (1 ms) after; the yields and wake-ups it costs are counted.
+    // first 2 ms), within a park (1 ms) after; the yields and wake-ups it costs are counted. Which of the two the store
+    // fell in is the store's own time: a busy host can run the writer of the 1 ms one after the yields are over.
     for (const auto after : {std::chrono::microseconds(1000), std::chrono::microseconds(10000)}) {
-        rr7::Doorbell quiet;
-        std::atomic<int> word{0};
-        std::atomic<int64_t> stored_at{0};
-        const auto from = Clock::now();
-        const uint64_t yields = rr7::host_yields();
-        std::thread writer([&] {
-            rr7::sleep_until_precisely(from + after);
-            stored_at = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
-            word.store(1, std::memory_order_relaxed);
-        });
-        check(quiet.wait([&] { return word.load(std::memory_order_relaxed) == 1; }, from), "the unrung wait came");
-        const int64_t seen = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count() - stored_at.load();
-        writer.join();
-        const double ms = static_cast<double>(after.count()) / 1000;
-        std::printf("an unrung store after %.0f ms: seen %lld us after it; %.0f yields and %.1f wake-ups a millisecond of waiting\n", ms,
-                    static_cast<long long>(seen), static_cast<double>(rr7::host_yields() - yields) / ms, static_cast<double>(quiet.wakeups()) / ms);
-        check(seen < slack(after.count() < 2000 ? 200 : 3000), "an unrung change is seen soon");
-        check(quiet.wakeups() < 30, "an unrung wait parks after its yields");
+        for (int attempt = 0;; ++attempt) {
+            rr7::Doorbell quiet;
+            std::atomic<int> word{0};
+            std::atomic<int64_t> stored_at{0};
+            const auto from = Clock::now();
+            const uint64_t yields_before = rr7::host_yields();
+            std::thread writer([&] {
+                rr7::sleep_until_precisely(from + after);
+                stored_at.store(micros(Clock::now().time_since_epoch()), std::memory_order_relaxed);
+                word.store(1, std::memory_order_release);  // (publishes stored_at)
+            });
+            check(quiet.wait([&] { return word.load(std::memory_order_acquire) == 1; }, from), "the unrung wait came");
+            const auto seen_at = Clock::now();
+            const int64_t seen = micros(seen_at.time_since_epoch()) - stored_at.load(std::memory_order_relaxed);
+            const uint64_t yielded = rr7::host_yields() - yields_before;
+            writer.join();
+            // (Stored within the yields, less the time of a look the waiter may just have made before it parked.)
+            const int64_t stored_after = stored_at.load(std::memory_order_relaxed) - micros(from.time_since_epoch());
+            const bool yielding = stored_after < 1800;
+            const int64_t host = yielding ? precise_late_us(std::chrono::microseconds(100)) : park_late_us(std::chrono::microseconds(1000));
+            const double ms = static_cast<double>(after.count()) / 1000;
+            std::printf("an unrung store after %.0f ms (made at %lld us): seen %lld us after it; %.0f yields and %.1f wake-ups a millisecond of "
+                        "waiting; the host %lld us late\n",
+                        ms, static_cast<long long>(stored_after), static_cast<long long>(seen), static_cast<double>(yielded) / ms,
+                        static_cast<double>(quiet.wakeups()) / ms, static_cast<long long>(host));
+            // (Parked a millisecond at a time once its 2 ms of yields are past, never woken sooner by itself: a busy host
+            // that runs the writer late only makes the wait, and the parks, longer.)
+            const int64_t parks = std::max<int64_t>(0, micros(seen_at - from) - 2000) / 1000;
+            check(quiet.wakeups() <= static_cast<uint64_t>(parks) + 3, "an unrung wait parks after its yields");
+            if (seen < slack(yielding ? 200 : 3000) + host) break;
+            check(attempt < 2, "an unrung change is seen soon");
+        }
     }
 
     // A wait that runs out.
-    rr7::Doorbell late;
-    const auto from = Clock::now();
-    check(!late.wait([] { return false; }, from, from + 5ms), "a wait that never comes runs out");
-    check(Clock::now() - from >= 5ms && Clock::now() - from < 50ms, "on time");
+    for (int attempt = 0;; ++attempt) {
+        rr7::Doorbell late;
+        const auto from = Clock::now();
+        check(!late.wait([] { return false; }, from, from + 5ms), "a wait that never comes runs out");
+        const auto took = Clock::now() - from;
+        check(took >= 5ms, "a wait that runs out is never short");
+        const int64_t host = park_late_us(std::chrono::microseconds(3000));  // (yields for 2 ms, then parks)
+        if (micros(took) < 50000 + host) break;
+        std::printf("a wait of 5 ms ran out after %lld us; the host %lld us late\n", static_cast<long long>(micros(took)), static_cast<long long>(host));
+        check(attempt < 2, "a wait that runs out does so on time");
+    }
+}
+
+// The timer's floor from made-up measures (no clock: what a busy host does to them is given, not waited for). A start-up
+// measured on a busy machine (all nine sleeps 82 to 178 ms late) is held to the ceiling and gives way to the waits that
+// follow within a window of them; a few late waits among good ones move it not at all; a timer that really is later
+// raises it; and the live floor stays within the bounds.
+void timer_floor_estimate() {
+    using std::chrono::nanoseconds;
+    constexpr nanoseconds ceiling = 4ms, good = 500us, expected = good + good / 8;
+    constexpr size_t window = rr7::TimerFloorEstimate::kWindow;
+
+    rr7::TimerFloorEstimate busy(ceiling);
+    check(busy.floor() == ceiling, "no measures: the ceiling");
+    for (int i = 0; i < 9; ++i) busy.add(i % 2 ? 82ms : 178ms);
+    check(busy.floor() == ceiling, "a start-up measured on a busy machine is held to the ceiling");
+    nanoseconds before = busy.floor();
+    size_t taken = 0;
+    for (; taken < window && busy.floor() != expected; ++taken) {
+        busy.add(good);
+        check(busy.floor() <= before, "good measures never raise the floor");
+        before = busy.floor();
+    }
+    std::printf("a busy start-up gave way after %zu good waits\n", taken);
+    check(busy.floor() == expected, "a busy start-up gives way to the waits that follow, within a window of them");
+
+    rr7::TimerFloorEstimate mixed(ceiling);
+    for (int i = 0; i < 9; ++i) mixed.add(i < 7 ? good : 150ms);
+    check(mixed.floor() == expected, "two late sleeps of nine at start-up don't move the floor");
+
+    rr7::TimerFloorEstimate steady(ceiling);
+    for (size_t i = 0; i < window; ++i) steady.add(good);
+    for (int i = 0; i < 4; ++i) steady.add(30ms);
+    check(steady.floor() == expected, "a burst of four late waits in a window doesn't move the floor");
+    for (size_t i = 0; i < window; ++i) steady.add(good);
+    check(steady.floor() == expected, "and is forgotten");
+
+    rr7::TimerFloorEstimate later(ceiling);
+    for (size_t i = 0; i < window; ++i) later.add(good);
+    for (size_t i = 0; i < window; ++i) later.add(1ms);
+    check(later.floor() == nanoseconds(1ms) + nanoseconds(1ms) / 8, "a timer that is later raises the floor");
+    for (size_t i = 0; i < window; ++i) later.add(-5us);
+    check(later.floor() == rr7::TimerFloorEstimate::kLeast, "never below the least floor (early wakes count as on time)");
+
+    const nanoseconds live = rr7::timer_floor();
+    std::printf("the host's timer floor: %lld us\n", static_cast<long long>(micros(live)));
+    check(live >= rr7::TimerFloorEstimate::kLeast && live <= 20ms, "the live floor within its bounds");
+    // (The live floor follows the precise waits: some of them, each longer than it, still end on time and never short.)
+    for (int i = 0; i < 10; ++i) {
+        const auto from = std::chrono::steady_clock::now();
+        rr7::sleep_until_precisely(from + 5ms);
+        check(std::chrono::steady_clock::now() - from >= 5ms, "a precise sleep is never short");
+    }
+    const nanoseconds after = rr7::timer_floor();
+    std::printf("after ten 5 ms sleeps: %lld us\n", static_cast<long long>(micros(after)));
+    check(after >= rr7::TimerFloorEstimate::kLeast && after <= 20ms, "the live floor stays within its bounds");
 }
 
 // RR7_FREE_THREADS: no tokens; every thread runs at once.
@@ -1030,6 +1217,7 @@ int main(int argc, char** argv) {
     else if (name == "lend-wakes") lend_wakes();
     else if (name == "lend-hurry") lend_hurry();
     else if (name == "waking") waking();
+    else if (name == "timer-floor") timer_floor_estimate();
     else if (name == "bench") bench();
     else if (name == "free") free_threads();
     else if (name == "mutex-fifo") mutex_order(rr7::kSyncFifo);

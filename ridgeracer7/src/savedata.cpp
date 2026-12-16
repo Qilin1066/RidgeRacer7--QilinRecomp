@@ -248,8 +248,8 @@ void auto_load_or_save(Cpu& c, bool saving) {
     // Now to the disk, whole: the save as it was into its history, then the files.
     if (!changes.empty()) {
         const auto from = std::chrono::steady_clock::now();
-        if (!changes.commit(game().hdd.parent_path() / "save-history" / name)) {
-            qilin::rt::log("save data %s: couldn't be written whole (the save history or a file refused): the game is told so", name.c_str());
+        if (std::string why; !changes.commit(game().hdd.parent_path() / "save-history" / name, &why)) {
+            qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
             c.r[3] = kErrorAccess;
             return;
         }

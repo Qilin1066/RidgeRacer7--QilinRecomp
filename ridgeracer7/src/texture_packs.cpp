@@ -4,6 +4,7 @@
 #include <iterator>
 #include <new>
 #include <bit>
+#include <cctype>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -150,14 +151,27 @@ bool TexturePacks::update() {
             // Index replacements in the load folder and its subdirectories.
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
+                // PNG files whose names aren't a replacement's: counted, and the first named, so a pack's author can see
+                // why a texture isn't replaced (a renamed file, a hash of another tool's).
+                size_t misnamed = 0;
+                std::string first_misnamed;
                 const auto options = std::filesystem::directory_options::skip_permission_denied;
                 for (auto it = std::filesystem::recursive_directory_iterator(load_, options, ec);
                      !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                    if (!it->is_regular_file(ec)) continue;
+                    // (Its own error: one entry that can't be looked at must not end the scan, as the loop's ec would.)
+                    std::error_code entry_error;
+                    if (!it->is_regular_file(entry_error)) continue;
                     uint32_t w = 0, h = 0;
                     uint64_t hash = 0;
                     const std::string file = qilin::utf8_path(it->path().filename());
-                    if (!pack_hash(file, w, h, hash)) continue;
+                    if (!pack_hash(file, w, h, hash)) {
+                        std::string ext = qilin::utf8_path(it->path().extension());
+                        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        if (ext == ".png") {
+                            if (!misnamed++) first_misnamed = qilin::utf8_path(it->path().lexically_relative(load_));
+                        }
+                        continue;
+                    }
                     const std::string name = pack_name(w, h, hash);
                     if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
                         auto ignored = it->path();
@@ -171,13 +185,21 @@ bool TexturePacks::update() {
                                        qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
                     }
                 }
+                if (ec)
+                    qilin::rt::log("texture packs: the search of %s stopped early (%s): replacements past there aren't used",
+                                   qilin::utf8_path(load_).c_str(), ec.message().c_str());
                 qilin::rt::log("texture packs: %zu replacements in %s", index_.size(), qilin::utf8_path(load_).c_str());
+                if (misnamed)
+                    qilin::rt::log("texture packs: %zu PNG file%s not named <width>x<height>_<16 hex digits>.png, as the dump names "
+                                   "them, so not used (%s%s)", misnamed, misnamed == 1 ? " is" : "s are", first_misnamed.c_str(),
+                                   misnamed > 1 ? ", ..." : "");
             }
             if (!dump_.empty()) {
                 ec.clear();
                 std::filesystem::create_directories(dump_, ec);
                 if (ec) {
-                    qilin::rt::log("texture packs: cannot use dump folder %s", qilin::utf8_path(dump_).c_str());
+                    qilin::rt::log("texture packs: cannot use dump folder %s (%s): no textures are dumped", qilin::utf8_path(dump_).c_str(),
+                                   ec.message().c_str());
                     dump_.clear();
                 } else {
                     qilin::rt::log("texture packs: dumping the textures drawn to %s", qilin::utf8_path(dump_).c_str());

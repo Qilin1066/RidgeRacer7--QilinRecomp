@@ -78,7 +78,11 @@ static fs::path program_in(const fs::path& folder) {
     return file_in(folder, "EBOOT.BIN.elf");
 }
 
-std::expected<GameFiles, std::string> find_game(const fs::path& game) {
+std::expected<GameFiles, std::string> find_game(const fs::path& given) {
+    // A folder named with a separator at its end (as a shell's completion gives it: .../PS3_GAME/USRDIR/) is that folder:
+    // its parent is the one above it. (Left as it was, USRDIR/'s parent was USRDIR itself: no PARAM.SFO was found, and
+    // the disc's folder, /dev_bdvd, was taken to be PS3_GAME.)
+    const fs::path game = given.has_relative_path() && !given.has_filename() ? given.parent_path() : given;
     std::error_code ec;
     GameFiles files;
     if (fs::is_directory(game, ec)) {

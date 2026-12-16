@@ -680,7 +680,10 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     if (cancel_) return finish("The build was stopped.", true, false);
     if (!installed.ok()) return finish(install_failure(installed.text, device.name) + kSeeLog, true, true);
     if (transfer) {
-        step_ = Step::Copying;
+        step_ = Step::CheckingFiles;
+        const auto transfer_fingerprint = ios::transfer_contents(*transfer, &cancel_);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
         const fs::path json = here / "documents.json";
         fs::remove(json, ec);
         const Ran there = run_tool("/usr/bin/xcrun", {"devicectl", "device", "info", "files", "--device", device.identifier, "--domain-type",
@@ -689,19 +692,12 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
                                    here, env, log);
         const std::vector<ios::RemoteFile> remote = there.ok() ? ios::parse_remote_files(read_file(json).value_or("")) : std::vector<ios::RemoteFile>{};
         fs::remove(json, ec);
-        const bool previously_copied = same_target && ios::matches_transfer(*before, transfer->fingerprint);
-        if (!previously_copied && before && before->device == device.identifier && before->bundle_id == bundle &&
-            !before->transfer_fingerprint.empty()) {
-            // A failed transfer may already have replaced files from the old one.
-            before->transfer_fingerprint.clear();
-            const auto invalidated = write_file(install_file(kit), ios::format_install(*before));
-            if (!invalidated) return finish("Can't update the previous transfer record (" + invalidated.error() + ").", true, true);
-            const std::lock_guard lock(mutex_);
-            install_ = before;
-        }
+        const bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
         copy_count_ = static_cast<int>(transfer->files.size());
         copy_total_ = transfer->total;
         copy_done_ = 0;
+        copy_index_ = 0;
+        step_ = Step::Copying;
         for (std::size_t i = 0; i < transfer->files.size(); ++i) {
             if (cancel_) return finish("The copy was stopped.", true, false);
             const auto& file = transfer->files[i];
@@ -713,6 +709,17 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             if (previously_copied && ios::already_there(remote, file.destination, file.size)) {
                 log.line("Already on the device: Documents/" + file.destination);
             } else {
+                if (before && before->device == device.identifier && before->bundle_id == bundle &&
+                    (!before->disc.empty() || !before->transfer_fingerprint.empty())) {
+                    // A copy can leave partial data even when repairing a previously copied transfer.
+                    before->disc.clear();
+                    before->transfer_fingerprint.clear();
+                    const auto invalidated = write_file(install_file(kit), ios::format_install(*before));
+                    if (!invalidated) return finish("Can't update the previous transfer record (" + invalidated.error() + ").", true, true);
+                    const std::lock_guard lock(mutex_);
+                    install_ = before;
+                }
+                if (cancel_) return finish("The copy was stopped.", true, false);
                 const Ran copied = run_tool("/usr/bin/xcrun", {"devicectl", "device", "copy", "to", "--device", device.identifier, "--domain-type",
                                                                "appDataContainer", "--domain-identifier", bundle, "--source",
                                                                file.source.string(), "--destination", "Documents/" + file.destination},
@@ -726,11 +733,17 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             }
             copy_done_ += file.size;
         }
+        step_ = Step::VerifyingFiles;
         const auto final_plan = ios::plan_transfer(disc_);
         if (!final_plan || final_plan->fingerprint != transfer->fingerprint)
             return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
+        const auto final_fingerprint = ios::transfer_contents(*final_plan, &cancel_);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!final_fingerprint) return finish(final_fingerprint.error(), true, false);
+        if (*final_fingerprint != *transfer_fingerprint)
+            return finish("The game files changed during the transfer. Choose them again and retry.", true, false);
         record.disc = selected_disc;
-        record.transfer_fingerprint = transfer->fingerprint;
+        record.transfer_fingerprint = *transfer_fingerprint;
     } else {
         record.disc = before->disc;
         record.transfer_fingerprint = before->transfer_fingerprint;
@@ -772,6 +785,10 @@ void IosInstall::draw_progress(const Kit& kit) {
             label = "Installing on the device";
             fraction = 0.72f;
             break;
+        case Step::CheckingFiles:
+            label = "Checking " + kit.the_input() + " files";
+            fraction = 0.75f;
+            break;
         case Step::Copying: {
             std::string name;
             {
@@ -781,9 +798,13 @@ void IosInstall::draw_progress(const Kit& kit) {
             const std::uint64_t done = copy_done_, total = copy_total_;
             label = "Copying " + kit.the_input() + ": " + name + " (" + std::to_string(copy_index_.load()) + " of " + std::to_string(copy_count_.load()) + ", " +
                     show_bytes(done) + " of " + show_bytes(total) + ")";
-            fraction = 0.75f + 0.25f * (total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.0f);
+            fraction = 0.76f + 0.22f * (total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.0f);
             break;
         }
+        case Step::VerifyingFiles:
+            label = "Verifying " + kit.the_input() + " files";
+            fraction = 0.99f;
+            break;
     }
     ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
     ImGui::TextColored(kQuiet, "Keep the device plugged in and unlocked. Closing this window stops it.");

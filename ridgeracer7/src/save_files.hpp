@@ -34,9 +34,11 @@ public:
     // Keeps the folder as it stands (if it holds anything) in `history`/1, the older copies moved down one and the
     // oldest dropped, then writes the changes. False, with the folder as it was, if the copy can't be kept; false
     // also if a file can't be written. Changes already published are rolled back, with the history kept for recovery.
-    bool commit(const std::filesystem::path& history) const;
+    // `why`, if given, is set to what failed and the system's reason (for the log).
+    bool commit(const std::filesystem::path& history, std::string* why = nullptr) const;
 
-    // A temporary left by a write that never finished (cache_file's "<name>.tmp.<process>.<serial>"): not part of the save.
+    // A temporary left by a write that never finished (cache_file's ".qilin.tmp.cache.<process>.<serial>", or the
+    // "<name>.tmp.<process>.<serial>" of earlier versions): not part of the save.
     static bool temporary(const std::filesystem::path& name);
 
 private:
@@ -48,7 +50,8 @@ private:
 // The whole file, or nothing if it isn't there or can't be read.
 std::optional<std::string> read_whole_file(const std::filesystem::path& path);
 // The folder's regular files (temporaries left out) copied into `history`/1, the older copies moved down one (the
-// copy is made whole beside them first). False if it can't be made or put in place; the folder itself is only read.
-bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies);
+// copy is made whole beside them first). False if it can't be made or put in place, with `why` (if given) saying what
+// and the system's reason; the folder itself is only read.
+bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies, std::string* why = nullptr);
 
 }  // namespace rr7

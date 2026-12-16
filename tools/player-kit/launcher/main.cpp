@@ -150,39 +150,66 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
     if (!data || !*data || !from_utf8(data).is_absolute())
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
 
-    std::string_view wanted;
-    std::string save_env = "QILIN_SAVE_DIR";
-    auto loaded = load_kits(own_path(), from_utf8(data));
+    auto loaded = load_kits(own_path(), plain_path(from_utf8(data)));
     if (!loaded) return fail(loaded.error());
     auto& kits = *loaded;
-    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const bool several = kits.size() > 1;
 
+    std::string_view wanted;
+    std::string_view save_env_option;
     std::vector<std::pair<std::string_view, std::string_view>> picks;
     for (int i = 2; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (arg.starts_with("--game=")) wanted = arg.substr(7);
+        if (arg.starts_with("--game=")) {
+            if (!wanted.empty()) return fail("Specify --game only once.");
+            wanted = arg.substr(7);
+            if (wanted.empty()) return fail("Expected --game=<game id>.");
+            continue;
+        }
         if (arg.starts_with("--save-env=")) {
+            if (!save_env_option.empty()) return fail("Specify --save-env only once.");
             const auto name = arg.substr(11);
             if (!name.ends_with("_SAVE_DIR") || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string_view::npos)
                 return fail("Invalid save folder environment variable.");
-            save_env = name;
+            save_env_option = name;
+            continue;
         }
-        if (!arg.starts_with("--disc=")) continue;
+        if (!arg.starts_with("--disc=")) {
+            // recomplauncher.json says what the frontend passes; a frontend may add
+            // something of its own (macOS's -psn_ process number, a newer frontend's
+            // option), which must not stop the game. A misspelling of one of ours does.
+            for (const std::string_view ours : {"--disc", "--game", "--save", "--recomplauncher"})
+                if (arg.starts_with(ours)) return fail("Unknown RecompLauncher argument: " + std::string(arg));
+            std::fprintf(stderr, "Ignoring an argument this launcher doesn't use: %s\n", std::string(arg).c_str());
+            continue;
+        }
         arg.remove_prefix(7);
         const auto split = arg.find(':');
         if (split == std::string_view::npos || split == 0 || split + 1 == arg.size())
             return fail("Expected --disc=<input id>:<path>.");
-        picks.emplace_back(arg.substr(0, split), arg.substr(split + 1));
+        auto id = arg.substr(0, split);
+        if (!several && id == kits.front().game) id = "game";
+        if ((several || id != "game") &&
+            std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
+            return fail("This release has no game for input " + std::string(id) + ".");
+        if (std::any_of(picks.begin(), picks.end(), [&](const auto& pick) { return pick.first == id; }))
+            return fail("Specify only one disc for input " + std::string(id) + ".");
+        picks.emplace_back(id, arg.substr(split + 1));
     }
 
-    const bool several = kits.size() > 1;
-    for (const auto& pick : picks) {
-        const auto id = pick.first;
-        if (id == "game" && !several) continue;
-        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
-            return fail("This release has no game for input " + std::string(id) + ".");
+    if (!wanted.empty()) {
+        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == wanted; }))
+            return fail("This release has no game named " + std::string(wanted) + ".");
+        if (!picks.empty() && std::none_of(picks.begin(), picks.end(), [&](const auto& pick) {
+                return pick.first == (several ? wanted : "game");
+            }))
+            return fail("No disc argument was supplied for the selected game " + std::string(wanted) + ".");
+    } else if (!prepare && several) {
+        return fail("Choose a game in RecompLauncher.");
     }
-    if (!prepare && several && wanted.empty()) return fail("Choose a game in RecompLauncher.");
+
+    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const std::string save_env = save_env_option.empty() ? "QILIN_SAVE_DIR" : std::string(save_env_option);
     bool finished = false;
     bool built_game = false;
     for (Kit& kit : kits) {
@@ -192,20 +219,19 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const auto pick = std::find_if(picks.begin(), picks.end(), [&](const auto& item) { return item.first == input_id; });
         if (!picks.empty() && pick == picks.end()) continue;
 
-        const auto remembered = read_file(kit.disc_file(), 64 * 1024);
-        std::string disc = pick == picks.end() ? remembered.value_or("") : std::string(pick->second);
-        if (disc.empty()) continue;
+        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(plain_path(from_utf8(pick->second)));
+        if (!disc || disc->empty()) continue;
         std::error_code ec;
-        fs::path input = fs::absolute(from_utf8(disc), ec);
+        fs::path input = fs::absolute(*disc, ec);
         if (ec) return fail("Couldn't resolve the game input: " + ec.message());
 
         const auto identity = build_identity(kit);
         if (!identity) return fail(identity.error());
-        const bool current = up_to_date(kit, *identity);
         if (!prepare) {
-            if (!current) return fail("Run RecompLauncher setup to build this version of the game.");
             if (!fs::exists(input, ec))
                 return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
+            if (!up_to_date(kit, *identity, input))
+                return fail("Run RecompLauncher setup to build this version of the game from this input.");
             auto command = game_command(kit, input);
             if (!command) return fail(command.error());
 #if defined(__APPLE__)
@@ -228,7 +254,6 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         input = prepared.input;
         const auto check = check_input(kit, input);
         if (!check.ok) {
-            if (prepared.unpacked) forget_unpacked(input);
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), check.message.c_str());
             return 1;
         }
@@ -236,7 +261,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         // A different copy can be a different supported region or revision.
         // Rebuild when the input changes even if the kit itself is unchanged.
         const std::string input_path = show(input);
-        const bool rebuild = !current || remembered != input_path;
+        const bool rebuild = !up_to_date(kit, *identity, input);
         if (rebuild) {
             BuildOptions options;
             options.check_input = false;  // checked above, with the launcher's input error protocol
@@ -246,11 +271,6 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             options.game_environment = apple_game_environment(kit);
 #endif
             options.game_environment.emplace_back(save_env, show(kit.user));
-            // If setup is interrupted after the executable changes, retry even
-            // when the kit is still current and the old disc is still available.
-            fs::remove(kit.work / "built-with.txt", ec);
-            if (ec) return fail("Couldn't clear the earlier build stamp: " + ec.message());
-
             BuildProgress progress;
             const std::atomic<bool> cancel{false};
             auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
@@ -265,10 +285,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             if (const auto result = build.get(); !result) return fail(result.error());
         }
 
-        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) {
-            fs::remove(kit.work / "built-with.txt", ec);
-            return fail(saved.error());
-        }
+        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) return fail(saved.error());
         built_game |= rebuild;
         finished = true;
     }
@@ -342,8 +359,7 @@ public:
                 const Kit& kit = kits[i];
                 Found& f = found[i];
                 f.shortcut = has_desktop_shortcut(kit);
-                if (const auto text = read_file(kit.disc_file()))
-                    if (const auto line = trim(*text); !line.empty()) f.disc = from_utf8(line);
+                f.disc = read_remembered_disc(kit);
                 // A game of several that isn't set up needs no identity yet.
                 if (kits.size() == 1 || f.disc) {
                     auto identity = build_identity(kit);
@@ -603,7 +619,6 @@ private:
                 routed.check.message = prepared.message;
             } else {
                 routed = identify_input(kits, input, preferred);
-                if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
             }
             std::expected<std::string, std::string> identity = std::string();
             bool ready = false;
@@ -889,6 +904,7 @@ private:
         update_ = UpdateState::Installing;
         download_.received = 0;
         download_.total = 0;
+        download_.verifying = false;
         download_.unpacking = false;
         cancel_ = false;
         run_task([this, kit = games_.front().kit, release = *release_] {
@@ -1029,9 +1045,11 @@ void App::draw_update() {
                 ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Unpacking and installing...");
             } else {
                 // Its size unknown (GitHub gave none): moving, not stuck at nothing.
-                const std::string text = "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
+                const bool verifying = download_.verifying;
+                const std::string text = verifying ? "Verifying download..." :
+                    "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
                 const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
-                ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
+                ImGui::ProgressBar(!verifying && total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
                                          : -1.0f * static_cast<float>(ImGui::GetTime()),
                                    ImVec2(-stop_width, 0), text.c_str());
                 // The download can be stopped (install_update minds cancel_): nothing is changed then.

@@ -29,6 +29,9 @@ uint64_t run_check(uint32_t version = 0);
 void callback(rr7::Cpu& c, uint32_t target) {
     check(target == 0x1234 && c.r[2] == 0x5678, "callback descriptor");
     check(rr7::load32(static_cast<uint32_t>(c.r[4]) + 4) == (expected_new ? 1u : 0u), "new/existing data flag");
+    // gameDataPath, which the game keeps (0x1a6a0) and lists at start-up for its downloadable content (0x1b3f8).
+    check(std::strcmp(reinterpret_cast<const char*>(memory.data() + c.r[4] + 8 + 1055), "/dev_hdd0/game/BLJS10001/USRDIR") == 0,
+          "the folder's USRDIR is handed to the game");
     rr7::store32(static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(answer));
     // A valid description is deliberately supplied even for OK_CANCEL: it must
     // neither create new data nor overwrite existing data on that result.
@@ -121,6 +124,17 @@ int main() {
     type->text = "SD";
     write_sfo(*sfo);
     check(run_check() == 0x8002b606u && callbacks == 5, "a save-data description cannot pass as game data");
+
+    // Downloadable content as `qilin dlc` installs it: the package's own description (game data, GD) and decrypted
+    // EDATs in USRDIR. The game's check-only callback answers OK_CANCEL; the utility must return 0 (not an error, whose
+    // sign bit at 0x1ac38 would skip the content listing and leave DISC 2: Net DISC greyed out).
+    type->text = "GD";
+    write_sfo(*sfo);
+    { std::ofstream track(folder / "USRDIR" / "BGM0000000000003.nub.edat.unedat", std::ios::binary); track << "track"; }
+    answer = 1;
+    check(run_check() == 0 && callbacks == 6, "installed downloadable content passes the start-up check");
+    std::filesystem::remove(folder / "USRDIR" / "BGM0000000000003.nub.edat.unedat");
+    answer = 0;
 
     std::filesystem::remove(folder / "PARAM.SFO");
     std::filesystem::remove(folder / "USRDIR");

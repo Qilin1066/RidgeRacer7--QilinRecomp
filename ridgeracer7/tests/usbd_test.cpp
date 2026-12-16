@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <barrier>
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
@@ -47,11 +47,13 @@ int main() {
            call(remove_ldd, driver) == not_found, "Shutdown discards driver registrations");
 
     std::array<uint64_t, 8> results{};
-    std::barrier ready(static_cast<std::ptrdiff_t>(results.size()));
-    std::array<std::jthread, results.size()> threads;
+    // (A counter and std::thread, not std::barrier and std::jthread: neither is there for macOS 10.15.)
+    std::atomic<size_t> waiting{results.size()};
+    std::array<std::thread, results.size()> threads;
     for (size_t i = 0; i < threads.size(); ++i) {
-        threads[i] = std::jthread([&, i] {
-            ready.arrive_and_wait();
+        threads[i] = std::thread([&, i] {
+            --waiting;
+            while (waiting.load()) std::this_thread::yield();
             results[i] = call(extra, driver);
         });
     }

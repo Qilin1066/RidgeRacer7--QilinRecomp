@@ -51,14 +51,10 @@ std::expected<void, std::string> remember_dolphin_tool(const Kit& kit, const Dol
 // sys/fst.bin: main.dol is present, and the extracted files have the expected sizes.
 std::expected<void, std::string> check_unpacked(const std::filesystem::path& folder);
 
-// Unpacks `image` with `tool` into discs/<disc ID>-<image key> (the log in
-// discs/unpack.log): the folder, ready for identify. The folder from an
-// earlier unpacking of the same file (path, size and time alike) is used
-// again as it is, if it is still whole.
-std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const DolphinTool& tool, const std::filesystem::path& image);
-
-// Removes a folder unpack_disc_image made (a disc no game here builds from).
-void forget_unpacked(const std::filesystem::path& folder);
+// Reuses an extraction of this image when its content identity and files still match.
+// If there is no cache entry, uses the configured DolphinTool or finds one.
+std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
+                                                                  const std::filesystem::path& image);
 
 // What the launcher makes of a chosen or dropped path before identify. For
 // a kit without dolphin_images or extract_disc_images, the path as it is. Dolphin shown: it is

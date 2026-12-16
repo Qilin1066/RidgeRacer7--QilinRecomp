@@ -1,6 +1,8 @@
 // Disc images unpacked into a folder: by the player's Dolphin, or by the kit's own recompiler (disc_image.hpp).
 #include "disc_image.hpp"
 
+#include "build.hpp"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -114,11 +116,6 @@ struct ImageInfo {
     fs::path path;
     std::uint64_t size;
     fs::file_time_type time;
-
-    std::string signature() const {
-        return show(path) + "\n" + std::to_string(size) + "\n" +
-               std::to_string(static_cast<long long>(time.time_since_epoch().count())) + "\n";
-    }
 };
 
 std::expected<ImageInfo, std::string> image_info(const fs::path& image) {
@@ -138,6 +135,18 @@ std::expected<ImageInfo, std::string> image_info(const fs::path& image) {
 bool unchanged(const ImageInfo& before) {
     const auto after = image_info(before.path);
     return after && before.size == after->size && before.time == after->time;
+}
+
+std::expected<std::string, std::string> extraction_input(const ImageInfo& info) {
+    auto identity = build_input_identity(info.path);
+    if (!identity) return identity;
+    if (!unchanged(info)) return std::unexpected(std::string("The disc image changed while it was being read. Choose it again."));
+    return identity;
+}
+
+bool same_input(const ImageInfo& info, std::string_view expected) {
+    const auto current = extraction_input(info);
+    return current && *current == expected;
 }
 
 void remove_quietly(const fs::path& p) {
@@ -257,9 +266,54 @@ std::optional<fs::path> cached_disc(const std::vector<fs::path>& places, std::st
     return std::nullopt;
 }
 
+// Moves an unpacked folder out of its place in one rename, into `aside`
+// (which must not exist yet). Only a folder that was there whole ever
+// appears under a disc's name (it is renamed into place), and the launcher
+// never deletes one there file by file: a folder under a disc's name is
+// whole, or damaged by something else, and is never one half-deleted, so
+// another launcher finding it can judge it by its contents alone.
+bool move_aside(const fs::path& folder, const fs::path& aside) {
+    std::error_code ec;
+    fs::rename(long_path(folder), long_path(aside), ec);
+    return !ec;
+}
+
+// Removes an unpacked folder and what is written about it beside it. One
+// that can't be moved (a file in it open, on Windows) stays, as it was.
+void forget_folder(const fs::path& folder) {
+    const auto trash = extraction_stage(folder.parent_path());
+    if (!trash) return;
+    const RemoveStage cleanup{*trash};
+    if (!move_aside(folder, *trash / "forgotten")) return;
+    std::error_code ec;
+    for (const char* suffix : {".source.txt", ".image.txt"})
+        fs::remove(long_path(folder.parent_path() / (show(folder.filename()) + suffix)), ec);
+}
+
+// The folders unpacked earlier from the same image file for the same reader
+// (`image`, written beside each as <folder>.image.txt), apart from `kept`: a
+// changed or repaired image is unpacked again, and the copy it replaces
+// (gigabytes for a Wii disc) goes, as when a disc's folder was replaced in
+// place. Another image's folders, even of the same disc, stay.
+void forget_replaced(const std::vector<fs::path>& places, const fs::path& kept, std::string_view image) {
+    for (const fs::path& place : places) {
+        std::error_code ec;
+        std::vector<fs::path> replaced;
+        for (auto it = fs::directory_iterator(long_path(place), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const fs::path marker = it->path();
+            if (marker.extension() != ".txt" || marker.stem().extension() != ".image") continue;
+            const fs::path folder = place / marker.stem().stem().filename();
+            if (folder == kept) continue;
+            if (const auto text = read_file(place / marker.filename(), 64 * 1024); text && *text == image) replaced.push_back(folder);
+        }
+        for (const fs::path& folder : replaced) forget_folder(folder);
+    }
+}
+
 template <typename IsWhole>
 std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs::path& stage, const fs::path& discs,
-                                                const std::string& key, std::string_view source, IsWhole is_whole) {
+                                                const std::string& key, std::string_view source, std::string_view image,
+                                                const std::vector<fs::path>& places, IsWhole is_whole) {
     fs::path folder = discs / key;
     fs::path marker = discs / (key + ".source.txt");
     const auto reusable = [&] {
@@ -269,9 +323,19 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     if (reusable()) return folder;
     std::error_code ec;
     fs::rename(long_path(data), long_path(folder), ec);
+    // Already there: the same contents (the key says so), whole, from
+    // another launcher or prepare that got there first and may not have
+    // written its marker yet. Used, and this copy goes with the stage.
+    if (ec && is_whole(folder)) ec.clear();
+    else if (ec && move_aside(folder, stage / "replaced")) {
+        // An earlier unpacking of the same contents that is no longer whole
+        // (a file in it changed or went): taken away in one rename (to go
+        // with this stage), and this one put in its place.
+        fs::rename(long_path(data), long_path(folder), ec);
+        if (ec && is_whole(folder)) ec.clear();  // another one got there in between
+    }
     if (ec) {
-        if (reusable()) return folder;
-        // Keep an older or concurrent extraction intact. The suffix belongs to this stage.
+        // Still there (a file in it open): kept, and this one beside it. The suffix belongs to this stage.
         const std::string alternate = key + "-" + show(stage.filename()).substr(std::string_view(".extract-").size());
         folder = discs / alternate;
         marker = discs / (alternate + ".source.txt");
@@ -279,17 +343,23 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
     }
     (void)write_file(marker, source);  // Without metadata, this cache entry will not be reused.
+    (void)write_file(discs / (show(folder.filename()) + ".image.txt"), image);
+    forget_replaced(places, folder, image);
     return folder;
 }
 
 // extract_disc_images: the kit's own recompiler unpacks the image
 // (`{qilin} extract <image> --out <folder>`, exit 0 when the folder is
-// whole) into discs/<key>, <key> from the image's path, size and time.
+// whole) into discs/<key>, keyed by the source contents and the kit's extractor.
 std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const std::string from = info->signature();
+    const auto input_identity = extraction_input(*info);
+    if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
+    const auto extractor = sha256_file(kit.qilin());
+    if (!extractor) return std::unexpected(extractor.error());
+    const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
     const std::vector<fs::path> places = disc_places(kit, image);
     if (const auto cached = cached_disc(places, from, nonempty_folder); cached && unchanged(*info)) return *cached;
@@ -311,8 +381,9 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
         return std::unexpected("Couldn't extract " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!unchanged(*info)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
-    return publish_disc(staging, *stage, *discs, key, from, nonempty_folder);
+    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
+    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
+    return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
 }
 
 }  // namespace
@@ -429,18 +500,27 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
     return {};
 }
 
-std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const DolphinTool& dolphin, const fs::path& image) {
+std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
+                                                       const fs::path& image) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const std::string from = info->signature();
+    const auto input_identity = extraction_input(*info);
+    if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
 
+    const std::string from = "dolphin-extract\n" + *input_identity + "\n";
     const auto is_whole = [](const fs::path& folder) {
         const auto id = disc_id(folder);
         return id && show(folder.filename()).starts_with(*id + "-") && check_unpacked(folder).has_value();
     };
     if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+
+    const auto dolphin = configured ? configured : find_dolphin_tool(kit);
+    if (!dolphin)
+        return std::unexpected("To read " + image_words(kit) + " the launcher uses Dolphin's DolphinTool, and it can't find Dolphin on this computer. "
+                               "Drag Dolphin (Dolphin.exe, or the folder it's in) onto this window, or choose it with the button, then choose the "
+                               "image again. Or extract the disc in Dolphin and choose that folder.");
 
     // Where there is room: DolphinTool says nothing when a write fails (a
     // full drive leaves files empty and it still "finishes successfully").
@@ -454,13 +534,13 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
     if (!stage) return std::unexpected(stage.error());
     const RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
-    std::vector<std::string> args = dolphin.prefix;
+    std::vector<std::string> args = dolphin->prefix;
     for (const char* a : {"extract", "-i"}) args.emplace_back(a);
     args.push_back(show(info->path));
     args.emplace_back("-o");
     args.push_back(show(staging));
     for (const char* a : {"-p", "DATA", "-q"}) args.emplace_back(a);
-    const Command command = tool(dolphin.exe, std::move(args), discs, *stage / "unpack.log");
+    const Command command = tool(dolphin->exe, std::move(args), discs, *stage / "unpack.log");
     const auto said = [&] {
         const std::string last = std::string(trim(tail(command.out, 3)));
         return last.empty() ? std::string() : " Dolphin said: " + last;
@@ -471,7 +551,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
         remove_quietly(staging);
         const auto code = run(command);
         if (const auto content = read_file(command.out, 4 * 1024 * 1024)) (void)write_file(discs / command.out.filename(), *content);
-        if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin.exe) + "): " + code.error() + ".");
+        if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin->exe) + "): " + code.error() + ".");
         if (*code != 0) return std::unexpected("Dolphin couldn't unpack " + name + "." + said());
         if (!is_folder(data)) return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
         const auto whole = check_unpacked(data);
@@ -487,17 +567,12 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const Dol
                                    "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
                                    "\"Choose an extracted disc's folder\".");
     }
-    if (!unchanged(*info)) return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
+    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
     const auto id = disc_id(data);
     if (!id) return std::unexpected(name + "'s unpacked sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
-    return publish_disc(data, *stage, discs, key, from, is_whole);
-}
-
-void forget_unpacked(const fs::path& folder) {
-    remove_quietly(folder);
-    std::error_code ec;
-    fs::remove(folder.parent_path() / (show(folder.filename()) + ".source.txt"), ec);
+    const std::string image_record = "dolphin-extract\n" + show(info->path) + "\n";
+    return publish_disc(data, *stage, discs, key, from, image_record, places, is_whole);
 }
 
 std::string image_words(const Kit& kit) {
@@ -535,15 +610,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen) {
         return p;
     }
     p.input.clear();
-    const auto found = find_dolphin_tool(kit);
-    if (!found) {
-        p.ok = false;
-        p.message = "To read " + image_words(kit) + " the launcher uses Dolphin's DolphinTool, and it can't find Dolphin on this computer. "
-                    "Drag Dolphin (Dolphin.exe, or the folder it's in) onto this window, or choose it with the button, then choose the "
-                    "image again. Or extract the disc in Dolphin and choose that folder.";
-        return p;
-    }
-    const auto folder = unpack_disc_image(kit, *found, chosen);
+    const auto folder = unpack_disc_image(kit, std::nullopt, chosen);
     if (!folder) {
         p.ok = false;
         p.message = folder.error();

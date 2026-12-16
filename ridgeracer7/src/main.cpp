@@ -11,6 +11,8 @@
 // that the program it is given is the one it was lifted from. The program's
 // data is read from your copy each time; nothing of the game is in this
 // repository.
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -67,12 +69,30 @@ std::set<uint64_t> flips_asked(const char* variable) {
     return s;
 }
 
+// A whole number from the environment variable `variable` (RR7_SECONDS, RR7_CAPTURE), or `otherwise` if it isn't set. A
+// value that isn't one stops the run, naming it: read as 0, RR7_SECONDS's run ended at once and RR7_CAPTURE's never came.
+uint64_t number_asked(const char* variable, uint64_t otherwise) {
+    const char* text = std::getenv(variable);
+    if (!text) return otherwise;
+    char* end = nullptr;
+    errno = 0;
+    const uint64_t n = std::strtoull(text, &end, 10);
+    // (Digits only: strtoull would also take leading spaces and a sign, and a number too big for it as its largest.)
+    if (!std::isdigit(static_cast<unsigned char>(*text)) || *end || errno == ERANGE)
+        qilin::rt::fatal("%s is a whole number, not \"%s\"", variable, text);
+    return n;
+}
+
 // A picture as a 32-bit BMP (bottom row first, B, G, R, A), as <what>-<n>.bmp.
 void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height, const char* what = "frame") {
     char name[64];
     std::snprintf(name, sizeof name, "%s-%llu.bmp", what, static_cast<unsigned long long>(n));
     std::FILE* f = std::fopen(name, "wb");
-    if (!f) return;
+    if (!f) {
+        // (Said, as a run asked for the picture: the current folder may be read-only.)
+        qilin::rt::log("flip %llu can't be written to %s: %s", static_cast<unsigned long long>(n), name, std::strerror(errno));
+        return;
+    }
     const uint32_t image = width * height * 4, file = 54 + image;
     uint8_t header[54] = {'B', 'M'};
     const auto put = [&](size_t at, uint32_t v) { for (unsigned i = 0; i < 4; ++i) header[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
@@ -86,7 +106,11 @@ void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height,
         for (uint32_t x = 0; x < width; ++x) row[4 * x] = p[4 * x + 2], row[4 * x + 1] = p[4 * x + 1], row[4 * x + 2] = p[4 * x], row[4 * x + 3] = p[4 * x + 3];
         std::fwrite(row.data(), 1, row.size(), f);
     }
-    std::fclose(f);
+    const bool written = !std::ferror(f);
+    if (std::fclose(f) != 0 || !written) {
+        qilin::rt::log("flip %llu: %s was written short (a full disk?)", static_cast<unsigned long long>(n), name);
+        return;
+    }
     qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name);
 }
 
@@ -104,14 +128,24 @@ rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTa
     return pad;
 }
 
-// The bindings' table for the window's keys. A key the window system doesn't know by the name the settings give stops the
-// game, naming it, rather than leaving the control silently dead.
-rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::Settings& settings, const std::filesystem::path& folder) {
+// The bindings' table for the window's keys. A key the window system doesn't know by the name the settings give (a typo in
+// the file) is left out, its control keeping its other inputs, and named in the log and in `problems` (shown over the
+// game with the settings file's other problems), rather than leaving the control silently dead. (It stopped the game
+// before, where every other line of the file that doesn't read only goes back to its default.)
+rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::Settings& settings, const std::filesystem::path& folder,
+                                std::vector<std::string>* problems = nullptr) {
     std::vector<std::string> unknown;
     rr7::ControlTable t = rr7::control_table(settings, [&](const std::string& name) { return display.key_code(name.c_str()); }, unknown);
-    if (!unknown.empty())
-        qilin::rt::fatal("%s: [controls] names a key the window system doesn't know: \"%s\" (SDL's key names: A, 1, Return, Left Shift, Keypad 8...)",
-                         qilin::utf8_path(rr7::settings_file(folder)).c_str(), unknown.front().c_str());
+    if (!unknown.empty()) {
+        std::string names;
+        for (const std::string& key : unknown) names += (names.empty() ? "\"" : ", \"") + key + "\"";
+        qilin::rt::log("%s: [controls] names keys the window system doesn't know, left out: %s (SDL's key names: A, 1, Return, Left Shift, Keypad 8...)",
+                       qilin::utf8_path(rr7::settings_file(folder)).c_str(), names.c_str());
+        if (problems) {
+            problems->push_back("ridgeracer7.ini: [controls] names keys the window system doesn't know, left out: " + names + ".");
+            problems->push_back("  Set those controls again in the settings menu (F1, Controls).");
+        }
+    }
     return t;
 }
 
@@ -156,9 +190,15 @@ std::vector<Press> presses_asked() {
         bool found = false;
         for (const Name& n : kNames)
             if (mark != std::string::npos && item.substr(0, mark) == n.name) {
+                const char* const from = item.c_str() + mark + 1;
                 char* end_of_first = nullptr;
-                const uint64_t first = std::strtoull(item.c_str() + mark + 1, &end_of_first, 10);
-                const uint64_t last = *end_of_first == '-' ? std::strtoull(end_of_first + 1, nullptr, 10) : first + 5;
+                const uint64_t first = std::strtoull(from, &end_of_first, 10);
+                char* end_of_last = end_of_first;
+                const uint64_t last = *end_of_first == '-' ? std::strtoull(end_of_first + 1, &end_of_last, 10) : first + 5;
+                // (A flip that isn't a number, "cross@" or "cross@go", was read as flip 0: pressed at once, or never.)
+                if (end_of_first == from || !std::isdigit(static_cast<unsigned char>(*from)) || *end_of_last ||
+                    (*end_of_first == '-' && !std::isdigit(static_cast<unsigned char>(end_of_first[1]))))
+                    break;
                 if (last < first) qilin::rt::fatal("RR7_PRESS: \"%s\" ends before it starts", item.c_str());
                 out.push_back({first, last, n.second, n.bit});
                 found = true;
@@ -196,6 +236,9 @@ static int run_game(int argc, char** argv) {
 int main(int argc, char** argv) {
 #endif
     using qilin::rt::fatal;
+#if !defined(QILIN_IOS)  // (on the iPad, main below has said it)
+    qilin::rt::set_build("Ridge Racer 7", RIDGERACER7_VERSION);  // the log's first line: which build this is
+#endif
     rr7::report_uncaught();  // (an exception nothing catches: said, in the log too)
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
     // Japanese, or one with accents the code page lacks).
@@ -330,12 +373,12 @@ int main(int argc, char** argv) {
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
+    rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder, &settings_problems);
     if (!settings_problems.empty()) {
         std::string text;
         for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
         menu.notify(text);
     }
-    rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder);
     // Each flip's picture, kept for the window until it is shown.
     static std::mutex frame_mutex;
     static std::vector<uint8_t> frame;
@@ -418,7 +461,7 @@ int main(int argc, char** argv) {
     // A development aid: RR7_SECONDS=<n> ends the run after n seconds, writing the last flip's picture (frame-0.bmp) and
     // where the renderer's time went.
     const char* seconds = std::getenv("RR7_SECONDS");
-    const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(seconds ? std::strtoull(seconds, nullptr, 10) : 0);
+    const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(number_asked("RR7_SECONDS", 0));
     // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
     std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
     // A thread that only watches, as the other recomps have: it says in the log when the game shows no new frame for
@@ -534,7 +577,7 @@ int main(int argc, char** argv) {
             }
         }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
-        static const uint64_t capture_at = [] { const char* v = std::getenv("RR7_CAPTURE"); return v ? std::strtoull(v, nullptr, 10) : 0; }();
+        static const uint64_t capture_at = number_asked("RR7_CAPTURE", 0);
         static bool captured = false;
         if (capture_at && !captured && flips >= capture_at) captured = true, menu.request_capture();
         if (quiet && save_shown.empty()) {
@@ -672,6 +715,7 @@ char* g_args[3];
 }  // namespace
 
 int main(int argc, char** argv) {
+    qilin::rt::set_build("Ridge Racer 7", RIDGERACER7_VERSION);  // the log's first line: which build this is
     ios::start();
     qilin::rt::set_fatal_hook(ios::show_fatal);
     const bool space = address_space_granted(ios::self_test());

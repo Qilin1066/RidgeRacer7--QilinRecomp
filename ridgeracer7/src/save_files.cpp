@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -14,6 +15,16 @@
 namespace rr7 {
 
 namespace stdfs = std::filesystem;
+
+namespace {
+
+// Why a save or its history failed, for the log (savedata.cpp): false, with `what` and the system's reason, if asked.
+bool refuse(std::string* why, const std::string& what, const std::error_code& error = {}) {
+    if (why) *why = error ? what + ": " + error.message() : what;
+    return false;
+}
+
+}  // namespace
 
 std::optional<std::string> read_whole_file(const stdfs::path& path) {
     std::error_code error;
@@ -30,15 +41,20 @@ std::optional<std::string> read_whole_file(const stdfs::path& path) {
 
 bool SaveChanges::temporary(const stdfs::path& name) {
     const auto text = qilin::utf8_path(name.filename());
-    const auto marker = text.rfind(".tmp.");
-    if (marker == std::string::npos) return false;
-    const std::string_view suffix = std::string_view(text).substr(marker + 5);
-    const auto dot = suffix.find('.');
-    if (dot == suffix.npos) return false;
     const auto digits = [](std::string_view value) {
         return !value.empty() && value.find_first_not_of("0123456789") == value.npos;
     };
-    return digits(suffix.substr(0, dot)) && digits(suffix.substr(dot + 1));
+    // "<process>.<serial>"
+    const auto numbered = [&](std::string_view suffix) {
+        const auto dot = suffix.find('.');
+        return dot != suffix.npos && digits(suffix.substr(0, dot)) && digits(suffix.substr(dot + 1));
+    };
+    // cache_file::write's own staging name, ".qilin.tmp.cache.<process>.<serial>" (what a save is written through now).
+    constexpr std::string_view kStaging = ".qilin.tmp.cache.";
+    if (text.starts_with(kStaging)) return numbered(std::string_view(text).substr(kStaging.size()));
+    // The name earlier versions staged under, "<name>.tmp.<process>.<serial>": one a crash left may still be there.
+    const auto marker = text.rfind(".tmp.");
+    return marker != std::string::npos && numbered(std::string_view(text).substr(marker + 5));
 }
 
 std::optional<std::string> SaveChanges::read(const std::string& file) const {
@@ -71,16 +87,16 @@ bool SaveChanges::write(const std::string& file, uint64_t offset, const uint8_t*
     return true;
 }
 
-bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, int copies) {
-    if (copies <= 0) return false;
+bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, int copies, std::string* why) {
+    if (copies <= 0) return refuse(why, "no copies of the save to keep");
     std::error_code error;
     std::vector<stdfs::path> files;
     for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
         if (stdfs::is_regular_file(it->symlink_status(error)) && !SaveChanges::temporary(it->path().filename())) files.push_back(it->path());
-    if (error) return false;
+    if (error) return refuse(why, "can't list " + qilin::utf8_path(folder), error);
     if (files.empty()) return true;  // (nothing to keep)
     stdfs::create_directories(history, error);
-    if (error) return false;
+    if (error) return refuse(why, "can't create " + qilin::utf8_path(history), error);
     const auto count = static_cast<size_t>(copies);
     std::vector<stdfs::path> slots(count);
     std::vector<bool> present(count), moved(count);
@@ -88,24 +104,26 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
         auto& slot = slots[i];
         slot = history / std::to_string(i + 1);
         const auto entry = stdfs::symlink_status(slot, error);
-        if (error && error != std::errc::no_such_file_or_directory) return false;
+        if (error && error != std::errc::no_such_file_or_directory) return refuse(why, "can't look at " + qilin::utf8_path(slot), error);
         present[i] = stdfs::exists(entry);
-        if (present[i] && !stdfs::is_directory(entry)) return false;
+        if (present[i] && !stdfs::is_directory(entry)) return refuse(why, qilin::utf8_path(slot) + " is not a folder (move it away)");
     }
     static std::atomic<uint64_t> sequence{0};
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto stage = history / (".history-" + std::to_string(ticks) + "-" + std::to_string(sequence++));
     const auto made = stage / "incoming", oldest = stage / "oldest";
-    if (!stdfs::create_directory(stage, error)) return false;
+    if (!stdfs::create_directory(stage, error)) return refuse(why, "can't create " + qilin::utf8_path(stage), error);
     if (!stdfs::create_directory(made, error)) {
+        const std::error_code made_error = error;
         stdfs::remove(stage, error);
-        return false;
+        return refuse(why, "can't create " + qilin::utf8_path(made), made_error);
     }
     for (const stdfs::path& file : files) {
         const auto bytes = read_whole_file(file);
         if (!bytes || !qilin::host::cache_file::write(made / file.filename(), *bytes)) {
             stdfs::remove_all(stage, error);
-            return false;
+            return refuse(why, bytes ? "can't copy " + qilin::utf8_path(file) + " into the history (a full disk?)"
+                                     : "can't read " + qilin::utf8_path(file));
         }
     }
     if (present.back()) stdfs::rename(slots.back(), oldest, error);
@@ -120,19 +138,22 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
         stdfs::remove_all(stage, error);
         return true;
     }
+    const std::error_code rotate = error;
     std::error_code restore;
     for (size_t i = 0; i + 1 < count && !restore; ++i)
         if (moved[i]) stdfs::rename(slots[i + 1], slots[i], restore);
     if (!restore && moved_oldest) stdfs::rename(oldest, slots.back(), restore);
     if (restore) {
-        std::fprintf(stderr, "save history: kept %s for recovery (%s)\n", qilin::utf8_path(stage).c_str(), restore.message().c_str());
-    } else {
-        stdfs::remove_all(stage, error);
+        // (Said where it is seen: the log, through the caller, or here.)
+        const std::string kept = "the copies couldn't be put back in order either: " + qilin::utf8_path(stage) + " holds them (" + restore.message() + ")";
+        if (!why) std::fprintf(stderr, "save history: %s\n", kept.c_str());
+        return refuse(why, "can't move the older copies in " + qilin::utf8_path(history) + " down (" + rotate.message() + "); " + kept);
     }
-    return false;
+    stdfs::remove_all(stage, error);
+    return refuse(why, "can't move the older copies in " + qilin::utf8_path(history) + " down (another program may have one open)", rotate);
 }
 
-bool SaveChanges::commit(const stdfs::path& history) const {
+bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
     if (empty()) return true;
     using Snapshot = std::pair<stdfs::path, std::optional<std::string>>;
     std::vector<Snapshot> originals;
@@ -141,16 +162,16 @@ bool SaveChanges::commit(const stdfs::path& history) const {
         const auto path = folder_ / file;
         std::error_code error;
         const auto status = stdfs::symlink_status(path, error);
-        if (error && error != std::errc::no_such_file_or_directory) return false;
+        if (error && error != std::errc::no_such_file_or_directory) return refuse(why, "can't look at " + qilin::utf8_path(path), error);
         std::optional<std::string> previous;
         if (stdfs::exists(status)) {
-            if (!stdfs::is_regular_file(status)) return false;
+            if (!stdfs::is_regular_file(status)) return refuse(why, qilin::utf8_path(path) + " is not a file");
             previous = read_whole_file(path);
-            if (!previous) return false;
+            if (!previous) return refuse(why, "can't read " + qilin::utf8_path(path));
         }
         originals.emplace_back(path, std::move(previous));
     }
-    if (!keep_save_history(folder_, history, kHistory)) return false;
+    if (!keep_save_history(folder_, history, kHistory, why)) return false;
     const auto apply = [](const stdfs::path& path, const std::optional<std::string>& bytes) {
         if (bytes) return qilin::host::cache_file::write(path, *bytes);
         std::error_code error;
@@ -163,12 +184,17 @@ bool SaveChanges::commit(const stdfs::path& history) const {
         ++written;
     }
     if (written == originals.size() && (!description_ || apply(folder_ / "PARAM.SFO", description_))) return true;
+    std::string reason = "can't write " + qilin::utf8_path(written < originals.size() ? originals[written].first : folder_ / "PARAM.SFO") +
+                         " (a full disk, or another program has it open?)";
     while (written) {
         const auto& [path, contents] = originals[--written];
-        if (!apply(path, contents))
-            std::fprintf(stderr, "save data: could not restore %s; previous version is in the history\n", qilin::utf8_path(path).c_str());
+        if (!apply(path, contents)) {
+            const std::string lost = "couldn't put " + qilin::utf8_path(path) + " back as it was: the save before is in " + qilin::utf8_path(history / "1");
+            if (!why) std::fprintf(stderr, "save data: %s\n", lost.c_str());
+            reason += "; " + lost;
+        }
     }
-    return false;
+    return refuse(why, reason);
 }
 
 }  // namespace rr7

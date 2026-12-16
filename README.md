@@ -145,6 +145,22 @@ F1 or Esc (a controller: Back and Start together) opens the settings menu over t
 
 Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`.
 
+### Where your files are
+
+The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into Explorer's address bar), `~/Library/Application Support/qilin/ridgeracer7` on a Mac, and `$XDG_DATA_HOME/qilin/ridgeracer7` on Linux (`~/.local/share/qilin/ridgeracer7` without it); the environment variable `RIDGERACER7_SAVE_DIR` names another. It holds:
+
+| What | Where in the data folder |
+|---|---|
+| Settings | `ridgeracer7.ini` (a file that doesn't read is kept as `ridgeracer7.ini.bad`, the lines that read kept) |
+| The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there) |
+| Your saves | `dev_hdd0/home/00000001/savedata/` |
+| The last five saves of each, newest first | `save-history/<save>/1` to `5`: to go back, close the game and copy one's files over the save's folder |
+| Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form |
+| F9's bug-report captures | `captures/` |
+| The graphics pipelines made ahead | `pipelines.keys` and `pipelines.cache` (safe to delete: they are made again) |
+
+Only one copy of the game runs on a data folder at a time.
+
 ## Building
 
 The whole project is **C++23**. You need CMake 3.25 or newer and one of:

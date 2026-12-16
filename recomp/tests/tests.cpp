@@ -1325,11 +1325,13 @@ void test_title() {
     write(root / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "A Test Game"}}));
 
     // Every way of pointing at the copy finds the same files.
-    for (const fs::path& given : {root, root / "PS3_GAME", usrdir, usrdir / "EBOOT.BIN"}) {
+    // (A folder with a separator at its end, as a shell completes it, too: USRDIR/'s parent is PS3_GAME, not USRDIR.)
+    for (const fs::path& given : {root, root / "PS3_GAME", usrdir, usrdir / "EBOOT.BIN", root / "", root / "PS3_GAME" / "", usrdir / ""}) {
         auto files = find_game(given);
         CHECK(files.has_value());
         if (!files) continue;
         CHECK(files->self == usrdir / "EBOOT.BIN" && files->sfo == root / "PS3_GAME" / "PARAM.SFO" && files->elf.empty());
+        CHECK(files->usrdir == usrdir);
         // Only the encrypted program: the error says how to make the other.
         auto program = load_game_elf(*files);
         CHECK(!program && has(program.error(), "RPCS3") && has(program.error(), "EBOOT.elf"));

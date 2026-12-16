@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <thread>
 
 namespace rr7::trace {
 
@@ -83,11 +84,9 @@ inline bool on() { return g_buffer.state.load(std::memory_order_relaxed) == Stat
 
 inline void stop_recording() {
     g_buffer.state.store(State::stopped);
-    uint64_t active = g_buffer.writers.load();
-    while (active) {
-        g_buffer.writers.wait(active);
-        active = g_buffer.writers.load();
-    }
+    // (A writer holds the count for one store: yielding is enough, and std::atomic::wait isn't there before macOS 11,
+    // the oldest the runtime runs on being 10.15.)
+    while (g_buffer.writers.load()) std::this_thread::yield();
 }
 
 inline uint64_t now_ns() {
@@ -103,8 +102,7 @@ inline void note_at(uint64_t t, Kind kind, uint32_t key = 0, uint32_t arg = 0, u
         const uint64_t i = g_buffer.next.fetch_add(1, std::memory_order_relaxed);
         if (i < g_buffer.capacity) g_buffer.events[i] = {t, t_thread, key, arg, kind, flags};
     }
-    if (g_buffer.writers.fetch_sub(1) == 1 && g_buffer.state.load() == State::stopped)
-        g_buffer.writers.notify_all();
+    --g_buffer.writers;
 }
 inline void note(Kind kind, uint32_t key = 0, uint32_t arg = 0, uint16_t flags = 0) {
     if (on()) note_at(now_ns(), kind, key, arg, flags);

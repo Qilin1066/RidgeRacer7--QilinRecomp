@@ -430,6 +430,28 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     return text;
 }
 
+std::optional<fs::path> read_remembered_disc(const Kit& kit) {
+    const auto contents = read_file(kit.disc_file(), 64 * 1024);
+    if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
+    std::string_view text(*contents);
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    if (trim(text).empty()) return std::nullopt;
+
+    const auto last = text.find_last_not_of("\r\n");
+    if (last + 1 != text.size()) {
+#if !defined(_WIN32)
+        // A native filename may itself end in a line break.
+        const auto exact = from_utf8(text);
+        std::error_code ec;
+        if (fs::exists(exact, ec)) return exact;
+#endif
+        text = text.substr(0, last + 1);
+    }
+    auto path = from_utf8(text);
+    if (path.empty()) return std::nullopt;
+    return path;
+}
+
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
     // Match the runtime file store's exclusive temporary-file creation.
     static std::atomic<unsigned> serial{0};
@@ -438,11 +460,10 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
 #else
     const auto pid = getpid();
 #endif
-    const auto native = long_path(path);
     fs::path temporary;
     std::FILE* file = nullptr;
     for (int attempt = 0; attempt < 32; ++attempt) {
-        temporary = native;
+        temporary = path;
         temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
         temporary = long_path(temporary);
 #if defined(_WIN32)
@@ -463,7 +484,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     // writer owns a distinct temporary. Serialize publication in this process.
     static std::mutex publish;
     const std::lock_guard guard(publish);
-    if (const auto moved = rename_over(temporary, native); !moved) {
+    if (const auto moved = rename_over(temporary, long_path(path)); !moved) {
         std::error_code ec;
         fs::remove(temporary, ec);
         return std::unexpected("can't write " + show(path) + ": " + moved.error());
@@ -471,7 +492,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     return {};
 }
 
-std::expected<std::string, std::string> sha256_file(const fs::path& path) {
+std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
     const auto native = long_path(path);
     std::error_code ec;
@@ -481,6 +502,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path) {
     Sha256 h;
     std::vector<char> buffer(1 << 20);
     while (f) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) return std::unexpected(std::string("The build was stopped."));
         f.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));

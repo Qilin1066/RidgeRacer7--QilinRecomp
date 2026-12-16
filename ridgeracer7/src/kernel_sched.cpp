@@ -66,6 +66,7 @@ std::atomic<bool> g_free{false};
 std::atomic<bool> g_configured{false};
 bool g_lend = true;  // (under g_mutex)
 std::atomic<uint64_t> g_lent{0}, g_waits{0}, g_wakeups{0};
+std::atomic<int64_t> g_lend_patience_us{-1};  // (last_lend_patience)
 thread_local SchedThread* t_self = nullptr;
 
 void configure_locked(int tokens, bool free_threads, bool lend) {
@@ -150,7 +151,8 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
         // (Asked before waiting at all, so that a thread outranking a holder runs at once, and again after each wait: it
         // wakes when given a token, when it may borrow one, and when hurry_waiters says that time has come sooner.)
         const auto now = std::chrono::steady_clock::now();
-        if (const auto when = borrow_time(t); when > now) {
+        const auto when = borrow_time(t);
+        if (when > now) {
             t->wake_at = when;
             lock.unlock();
             t->parker.park_until_precisely(when);  // (on time: the sound thread borrows at kPatience every 5.33 ms block)
@@ -159,6 +161,7 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
             continue;
         }
         const auto waited = now - t->since;
+        g_lend_patience_us.store(std::chrono::duration_cast<std::chrono::microseconds>(when - t->since).count(), std::memory_order_relaxed);
         // Lent: one waiting fewer, one token fewer free (below zero). Nothing else changes the word while some wait.
         uint64_t s = g_state.load();
         while (!g_state.compare_exchange_weak(s, pack(free_of(s) - 1, waiting_of(s) - 1))) {
@@ -336,6 +339,7 @@ int32_t current_priority() {
 
 uint64_t lent_tokens() { return g_lent.load(); }
 uint64_t core_wakeups() { return g_wakeups.load(); }
+std::chrono::microseconds last_lend_patience() { return std::chrono::microseconds(g_lend_patience_us.load(std::memory_order_relaxed)); }
 int32_t free_core_tokens() { return free_of(g_state.load()); }
 uint32_t threads_waiting_for_core() { return waiting_of(g_state.load()); }
 uint64_t waits_begun() { return g_waits.load(); }
@@ -432,23 +436,86 @@ void timer_sleep_until(std::chrono::steady_clock::time_point when) {
 
 std::atomic<uint64_t> g_host_yields{0};
 
+// The shortest timed wait whose lateness is a measure of the timer's. (Not 1 us: on some hosts a request that short
+// comes back at once, though a real sleep then wakes on the timer's grid, half a millisecond on Windows, so the floor
+// came out tiny and every short sleep overslept.)
+constexpr std::chrono::microseconds kTimerProbe{50};
+
+// The most a working timer of the host's is late (TimerFloorEstimate's ceiling): a high-resolution waitable timer on
+// Windows wakes on a half-millisecond grid, Linux's and macOS's within tens of microseconds; Windows before 10 1803 has
+// only the system timer's resolution, 15.6 ms unless raised.
+std::chrono::nanoseconds timer_floor_ceiling() {
+#if defined(_WIN32)
+    static const bool high_resolution = [] {
+        const HANDLE probe = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (probe) CloseHandle(probe);
+        return probe != nullptr;
+    }();
+    if (!high_resolution) return std::chrono::milliseconds(20);
+#endif
+    return std::chrono::milliseconds(4);
+}
+
+// timer_floor()'s measures, and the floor they give (read without the lock).
+struct TimerFloorState {
+    std::mutex mutex;
+    TimerFloorEstimate estimate{timer_floor_ceiling()};
+    std::atomic<int64_t> floor_ns{0};
+};
+
+TimerFloorState& timer_floor_state() {
+    // (Made at the first use, by nine timed sleeps of kTimerProbe; never destroyed, as detached threads may still wait.)
+    static TimerFloorState* const state = [] {
+        auto* s = new TimerFloorState;
+        std::chrono::nanoseconds worst{0};
+        for (int i = 0; i < 9; ++i) {
+            const auto from = std::chrono::steady_clock::now();
+            timer_sleep_until(from + kTimerProbe);
+            const auto late = std::chrono::steady_clock::now() - from - kTimerProbe;
+            s->estimate.add(late);
+            worst = std::max(worst, std::chrono::duration_cast<std::chrono::nanoseconds>(late));
+        }
+        const auto floor = s->estimate.floor();
+        s->floor_ns.store(floor.count(), std::memory_order_relaxed);
+        if (floor >= s->estimate.ceiling())
+            qilin::rt::log("(scheduler) the host's timer woke up to %lld us late at start-up (a busy machine?): its floor is held to %lld us "
+                           "until the waits show better",
+                           static_cast<long long>(worst.count() / 1000), static_cast<long long>(floor.count() / 1000));
+        return s;
+    }();
+    return *state;
+}
+
+// A timed wait asked at `from` to end at `due` woke at `woke`: a measure for the floor, if it was long enough to be one.
+// (Skipped when another thread is adding one: a measure lost costs nothing.)
+void note_timer_wake(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point due, std::chrono::steady_clock::time_point woke) {
+    if (due - from < kTimerProbe) return;
+    TimerFloorState& s = timer_floor_state();
+    const std::unique_lock lock(s.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    s.estimate.add(woke - due);
+    s.floor_ns.store(s.estimate.floor().count(), std::memory_order_relaxed);
+}
+
 }  // namespace
 
+void TimerFloorEstimate::add(std::chrono::nanoseconds late) {
+    late_[next_] = std::max(late, std::chrono::nanoseconds(0));
+    next_ = (next_ + 1) % kWindow;
+    count_ = std::min(count_ + 1, kWindow);
+}
+
+std::chrono::nanoseconds TimerFloorEstimate::floor() const {
+    if (count_ == 0) return ceiling_;
+    std::array<std::chrono::nanoseconds, kWindow> sorted = late_;
+    const auto end = sorted.begin() + static_cast<std::ptrdiff_t>(count_);
+    std::sort(sorted.begin(), end);
+    const auto quartile = sorted[(count_ - 1) * 3 / 4];
+    return std::clamp(quartile + quartile / 8, kLeast, std::max(ceiling_, kLeast));
+}
+
 std::chrono::nanoseconds timer_floor() {
-    // (The median of nine timed sleeps of 50 us, and a tenth more for the timer's jitter. Not 1 us: on some hosts a
-    // request that short comes back at once, though a real sleep then wakes on the timer's grid, half a millisecond on
-    // Windows, so the floor came out tiny and every short sleep overslept.)
-    static const std::chrono::nanoseconds floor = [] {
-        std::array<std::chrono::nanoseconds, 9> took{};
-        for (auto& t : took) {
-            const auto from = std::chrono::steady_clock::now();
-            timer_sleep_until(from + std::chrono::microseconds(50));
-            t = std::chrono::steady_clock::now() - from;
-        }
-        std::ranges::sort(took);
-        return took[4] + took[4] / 10;
-    }();
-    return floor;
+    return std::chrono::nanoseconds(timer_floor_state().floor_ns.load(std::memory_order_relaxed));
 }
 
 void yield_host() {
@@ -497,8 +564,15 @@ void sleep_until_precisely(std::chrono::steady_clock::time_point when) {
     using Clock = std::chrono::steady_clock;
     if (when <= Clock::now()) return;
     // The timer for what lies above its floor (it then wakes at about `when - floor` or, for a part shorter than the
-    // floor, after the floor: never past `when`); the rest by a short spin, then yields.
-    for (const auto floor = timer_floor(); when - Clock::now() > floor;) timer_sleep_until(when - floor);
+    // floor, after the floor: never past `when`); the rest by a short spin, then yields. Each timed wait's lateness keeps
+    // the floor up to date.
+    for (;;) {
+        const auto floor = timer_floor();
+        const auto now = Clock::now();
+        if (when - now <= floor) break;
+        timer_sleep_until(when - floor);
+        note_timer_wake(now, when - floor, Clock::now());
+    }
     const auto spin_until = Clock::now() + std::chrono::microseconds(5);
     for (auto t = Clock::now(); t < when; t = Clock::now()) {
         if (t < spin_until) cpu_relax();
@@ -543,8 +617,13 @@ bool Parker::park_until(std::chrono::steady_clock::time_point when) {
 bool Parker::park_until_precisely(std::chrono::steady_clock::time_point when) {
     using Clock = std::chrono::steady_clock;
     if (when == Clock::time_point::max()) return park_until(when);
-    for (const auto floor = timer_floor(); when - Clock::now() > floor;)
+    for (;;) {
+        const auto floor = timer_floor();
+        const auto now = Clock::now();
+        if (when - now <= floor) break;
         if (park_until(when - floor)) return true;
+        note_timer_wake(now, when - floor, Clock::now());  // (only a wait that ran its time is a measure)
+    }
     const auto spin_until = Clock::now() + std::chrono::microseconds(5);
     for (auto t = Clock::now(); t < when; t = Clock::now()) {
         if (park_until(Clock::time_point::min())) return true;  // (only a look: the time is past)

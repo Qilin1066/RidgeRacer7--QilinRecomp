@@ -32,7 +32,9 @@ public:
 
     void add(double ms) {
         if (!std::isfinite(ms) || ms <= 0 || ms > std::numeric_limits<float>::max()) return;
-        const auto sample = static_cast<float>(ms);
+        // (The min changes nothing after the check above, but MSVC folds the cast for a constant argument even where the
+        // check returns first, and calls that an overflow, C4756.)
+        const auto sample = static_cast<float>(std::min(ms, static_cast<double>(std::numeric_limits<float>::max())));
         if (sample == 0) return;  // a positive double can still underflow the stored float
         ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;

@@ -42,7 +42,7 @@ function Save-Output([string]$what, [string]$exe, [string[]]$arguments, [string]
     Write-Host "== $what" -ForegroundColor Cyan
     $lines = & $exe @arguments
     $code = $LASTEXITCODE
-    if ($lines) { Set-Content -Path $file -Value $lines -Encoding UTF8 }
+    if ($lines) { Set-Content -LiteralPath $file -Value $lines -Encoding UTF8 }
     if ($Show -and $lines) { $lines | ForEach-Object { Write-Host $_ } }
     if ($code -ne 0) { throw "$what stopped (exit code $code): the message above says why" }
 }
@@ -78,9 +78,11 @@ if ($Pull) {
     if ($LASTEXITCODE -ne 0) { throw "git pull failed (exit code $LASTEXITCODE). If you changed files in the project folder, that's why." }
 }
 
-# Your copy of the game: the one used last, else ask.
-if (-not $Game -and -not $ChooseGame -and (Test-Path $gameFile)) { $Game = (Get-Content $gameFile -Raw).Trim() }
-if (-not $Game -or -not (Test-Path $Game)) {
+# Your copy of the game: the one used last, else ask. (Paths are taken literally, -LiteralPath: a disc's folder is often
+# named with its product code in brackets, "Ridge Racer 7 [BLUS30001]", which -Path reads as a wildcard that matches
+# nothing, so the copy was asked for again on every run.)
+if (-not $Game -and -not $ChooseGame -and (Test-Path -LiteralPath $gameFile -PathType Leaf)) { $Game = ([string](Get-Content -LiteralPath $gameFile -Raw)).Trim() }
+if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     if ($Game) { Write-Host "$Game isn't there any more: choose your copy again." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give your copy of the game with -Game <path>" }
     Add-Type -AssemblyName System.Windows.Forms
@@ -92,13 +94,13 @@ if (-not $Game -or -not (Test-Path $Game)) {
 }
 
 $configure = @("-S", $root, "-B", $build)
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
-Set-Content -Path $gameFile -Value $Game -Encoding UTF8
+Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Invoke-Step "Building the qilin tool" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $exe = if ($onWindows) { ".exe" } else { "" }
-$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 
 New-Item -ItemType Directory -Force -Path $out | Out-Null

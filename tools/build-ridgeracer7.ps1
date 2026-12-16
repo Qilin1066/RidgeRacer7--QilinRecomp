@@ -130,9 +130,9 @@ function Find-ClangCl {
 $cache = Join-Path $build "CMakeCache.txt"
 $madeWith = ""   # the compiler an existing build folder was set up for
 $madeClang = ""
-if (Test-Path $cache) {
-    $generator = Select-String -Path $cache -Pattern "^CMAKE_GENERATOR:\w+=(.*)$" | Select-Object -First 1
-    $made = Select-String -Path $cache -Pattern "^CMAKE_CXX_COMPILER:\w+=(.*)$" | Select-Object -First 1
+if (Test-Path -LiteralPath $cache) {
+    $generator = Select-String -LiteralPath $cache -Pattern "^CMAKE_GENERATOR:\w+=(.*)$" | Select-Object -First 1
+    $made = Select-String -LiteralPath $cache -Pattern "^CMAKE_CXX_COMPILER:\w+=(.*)$" | Select-Object -First 1
     if ($generator -and $generator.Matches[0].Groups[1].Value -match "^Visual Studio") {
         $madeWith = "msvc"   # (this script sets up Visual Studio's builds with its own compiler)
     } elseif ($made -and $made.Matches[0].Groups[1].Value -match "clang") {
@@ -194,7 +194,7 @@ if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
 
 # The tools first: the lifted code doesn't exist yet, so the game isn't part of this configuration.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=")
-if ($onWindows -and -not (Test-Path $cache)) {
+if ($onWindows -and -not (Test-Path -LiteralPath $cache)) {
     if ($clangCl) {
         $configure += @("-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=$clangCl", "-DCMAKE_CXX_COMPILER=$clangCl")
         $lld = Join-Path (Split-Path -Parent $clangCl) "lld-link.exe"

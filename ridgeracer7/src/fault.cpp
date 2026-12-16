@@ -167,7 +167,10 @@ void print_guest_stack(const uintptr_t* frames, size_t count) {
     }
 }
 
+// The report's first lines: the build (report.hpp's build_line: a report pasted on its own says what produced it), then
+// what stopped the game.
 void describe(const char* what, uintptr_t address, bool has_address) {
+    if (const char* build = qilin::rt::build_line(); *build) qilin::rt::crash_line("%s", build);
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
         qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
                      current_thread());
@@ -199,9 +202,12 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     case EXCEPTION_STACK_OVERFLOW: describe("the host's stack is used up (the game's calls are too deep for it)", 0, false); break;
     case EXCEPTION_ILLEGAL_INSTRUCTION: describe("the host met an instruction it can't run", 0, false); break;
     case EXCEPTION_INT_DIVIDE_BY_ZERO: describe("a division by zero in host code", 0, false); break;
-    default:
-        qilin::rt::crash_line("stopped: the host raised exception %08lx (thread %08x)", static_cast<unsigned long>(record.ExceptionCode), current_thread());
+    default: {
+        char what[48];
+        std::snprintf(what, sizeof what, "the host raised exception %08lx", static_cast<unsigned long>(record.ExceptionCode));
+        describe(what, 0, false);
         break;
+    }
     }
     // Walk the stack from where it happened.
     CONTEXT context = *info->ContextRecord;

@@ -73,8 +73,8 @@ uint64_t call(std::string_view name, std::initializer_list<uint64_t> args = {}, 
 namespace rr7 {
 uint8_t* guest_memory() { return memory.data(); }
 const GameInfo& game() {
-    static const GameInfo info{};
-    return info;
+    static const GameInfo game_info{};
+    return game_info;
 }
 uint32_t try_allocate(uint32_t bytes, uint32_t alignment) {
     if (refuse) return 0;

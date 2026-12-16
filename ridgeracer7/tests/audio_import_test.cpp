@@ -91,7 +91,7 @@ void store64(uint32_t at, uint64_t value) {
 bool pause_requested() { return paused.load(); }
 bool hold_while_paused(HoldPoint) {
     parked = true;
-    while (paused) paused.wait(true);
+    while (paused) std::this_thread::yield();  // (std::atomic::wait isn't there before macOS 11)
     parked = false;
     return true;
 }
@@ -112,7 +112,6 @@ int main(int argc, char** argv) {
         live_queue = 5;
         check(call("cellAudioSetNotifyEventQueue", key) == 0, "register clock notifications after host failure");
         paused = false;
-        paused.notify_all();
         check(wait_for([] { return deliveries.load() > 0; }), "a failed output still delivers the guest clock");
         std::_Exit(0);
     }
@@ -156,7 +155,6 @@ int main(int argc, char** argv) {
     check(call("cellAudioSetNotifyEventQueue", key) == 0x80310709, "duplicate subscription is rejected");
     live_queue = 6;
     paused = false;
-    paused.notify_all();
     check(wait_for([] { return !parked.load(); }), "run the mixer");
     std::this_thread::sleep_for(30ms);
     check(deliveries == 0, "reusing a key does not redirect a subscription");

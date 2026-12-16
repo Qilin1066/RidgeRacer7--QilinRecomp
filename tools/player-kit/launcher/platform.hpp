@@ -6,9 +6,11 @@
 
 #include <cstddef>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,12 +25,42 @@ std::filesystem::path from_utf8(std::string_view utf8);
 // Unchanged on Linux and macOS. Only for the launcher's own file operations,
 // never for paths handed to other programs.
 std::filesystem::path long_path(const std::filesystem::path& path);
+// `path` without Windows' \\?\ prefix (\\?\C:\x as C:\x, \\?\UNC\server\share
+// as \\server\share); unchanged otherwise, and on Linux and macOS. A program
+// started by such a path (a frontend may start the launcher that way) gets
+// its own path in that form, and paths built on it go into the commands the
+// launcher runs, where '/' is no separator in a \\?\ path (RidgeRacer7 #13).
+std::filesystem::path plain_path(const std::filesystem::path& path);
+
+// libc++ can represent file-clock ticks with a 128-bit integer. Preserve
+// the full seconds and fractional ticks for the fingerprint on those builds.
+template<class Duration>
+std::string file_timestamp(Duration elapsed) {
+    if constexpr (sizeof(typename Duration::rep) > sizeof(long long)) {
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+        return std::to_string(seconds.count()) + ":" +
+               std::to_string(static_cast<long long>((elapsed - seconds).count()));
+    } else {
+        return std::to_string(static_cast<long long>(elapsed.count()));
+    }
+}
+
+// What changes whenever a regular file's contents do: its identity (device
+// and file number), size, write time and change time (POSIX's ctime, NTFS's
+// ChangeTime). A program can set the write time back, never the change time.
+// `newest` is the later of the two times, in seconds since 1970. Empty for
+// anything else, or where the system keeps no change time (FAT on Windows).
+struct FileStamp {
+    std::string key;
+    std::int64_t newest = 0;
+};
+std::optional<FileStamp> file_stamp(const std::filesystem::path& path);
 
 // An environment variable ("" if unset).
 std::string environment(const char* name);
 
 // Where per-user data lives, before "qilin\<game>": %LOCALAPPDATA% on
-// Windows, ~/Library/Application Support on macOS, $XDG_DATA_HOME or
+// Windows, ~/Library/Application Support on macOS, an absolute $XDG_DATA_HOME or
 // ~/.local/share on Linux (as host/src/paths.cpp has it). Empty if unknown.
 std::filesystem::path user_data_base();
 

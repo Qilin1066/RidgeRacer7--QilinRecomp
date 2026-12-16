@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <set>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -77,6 +78,7 @@ struct Handle {
 // A development aid: with RR7_FILES in the environment, every file opened and every read is logged.
 const bool g_trace = std::getenv("RR7_FILES") != nullptr;
 std::mutex g_mutex;
+std::set<std::string> g_unreadable;  // the read-only mounts' paths the game failed to open, each logged once (g_mutex)
 std::vector<Handle> g_handles(256);  // by descriptor; 0 to 2 are never given (the console's own)
 
 struct Resolved {
@@ -257,7 +259,11 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         return;
     }
     std::FILE* file = open_host(content.plain, "rb");
-    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), qilin::utf8_path(content.plain).c_str());
+    if (!file) {
+        const int failed = errno;  // (before anything else can change it)
+        fatal("cellFsOpen(%s): the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
+              path.c_str(), qilin::utf8_path(content.plain).c_str(), std::strerror(failed));
+    }
     Handle& h = g_handles[fd];
     h = Handle{};
     h.file = file;
@@ -311,7 +317,16 @@ void cellFsOpen(Cpu& c) {
         return;
     }
     std::FILE* file = open_regular(where.host, flags);
-    if (!file) { c.r[3] = file_error(errno); return; }
+    if (!file) {
+        const int failed = errno;
+        // The disc's files are always there on a console: one missing or unreadable here (an incomplete copy, a file a
+        // cloud drive hasn't downloaded) leaves the game asking for it again and again behind a black window, with nothing
+        // else in the log (GitHub issue 2). Said once a file.
+        if (where.read_only && g_unreadable.insert(path).second)
+            qilin::rt::log("the game can't open %s (%s): %s", path.c_str(), qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        c.r[3] = file_error(failed);
+        return;
+    }
     Handle& h = g_handles[fd];
     h = Handle{};
     h.file = file;
@@ -382,6 +397,13 @@ void cellFsWrite(Cpu& c) {
         return;
     }
     renderer_guest_access(buffer, bytes);
+    // A descriptor open for reading too may have read last: C's streams need a seek between a read and a write (each
+    // write is flushed, which covers the other way). Without one, Windows' C library writes nothing (a read of two bytes
+    // of a read-write file and a write of two after it left the file as it was) and the game was told of an I/O error.
+    if (h->readable && !seek_host(h->file, 0, SEEK_CUR)) {
+        c.r[3] = file_error(errno);
+        return;
+    }
     const size_t put = std::fwrite(guest_memory() + buffer, 1, static_cast<size_t>(bytes), h->file);
     const bool complete = put == bytes && std::fflush(h->file) == 0;
     const auto result = complete ? kOk : file_error(errno);
@@ -467,10 +489,15 @@ void cellFsOpendir(Cpu& c) {
     if (error) { c.r[3] = error == std::errc::permission_denied ? kEacces : kEio; return; }
     // In the names' order: a host's own order is no console's, and this one is at least the same everywhere. A
     // decrypted copy of downloadable content is listed by its EDAT's name.
+    std::string content;  // the downloadable content listed (title.hpp), for the log: what the game's DLC menus can offer
+    size_t contents = 0;
     for (const qilin::ListedName& listed : qilin::content_listing(names)) {
         h.entries.push_back(found[listed.index]);
         h.names.push_back(listed.shown);
+        if (qilin::is_edat_name(listed.shown) && ++contents <= 8) content += (contents > 1 ? ", " : "") + listed.shown;
     }
+    if (contents)
+        qilin::rt::log("the game lists %s: %zu downloadable content file(s): %s%s", path.c_str(), contents, content.c_str(), contents > 8 ? ", ..." : "");
     g_handles[fd] = std::move(h);
     store32(out, fd);
     c.r[3] = kOk;
@@ -576,7 +603,11 @@ ContentFile find_content(const std::string& path) {
     // Only the file itself: decrypted already under its own name (no EDAT header), or not yet.
     uint8_t head[4] = {};
     std::FILE* file = open_host(where.host, "rb");
-    if (!file) fatal("the host won't open %s", qilin::utf8_path(where.host).c_str());
+    if (!file) {
+        const int failed = errno;  // (before anything else can change it)
+        fatal("the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
+              qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+    }
     const size_t got = std::fread(head, 1, sizeof head, file);
     std::fclose(file);
     if (got == sizeof head && qilin::is_encrypted_edat(head)) fatal("%s", qilin::how_to_decrypt_content(where.host).c_str());

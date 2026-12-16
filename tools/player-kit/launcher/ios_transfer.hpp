@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -96,18 +97,33 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
         fingerprint.add(sha256_hex(descriptor));
         const auto names = disc_files(top, descriptor);
         if (!names) return std::unexpected("Can't list " + show(source) + ": " + names.error() + ".");
-        for (const auto& name : *names)
-            if (auto saved = add(source.parent_path() / from_utf8(name), name); !saved)
-                return std::unexpected(saved.error());
+        for (const auto& name : *names) {
+            const auto file = resolve_disc_track(long_path(source.parent_path() / from_utf8(name)));
+            if (!file) return std::unexpected(file.error());
+            if (auto saved = add(*file, name); !saved) return std::unexpected(saved.error());
+        }
     }
     for (const auto& file : plan.files) {
         fingerprint.add(sha256_hex(file.destination));
         fingerprint.add(sha256_hex(show(file.source)));
-        const auto ticks = static_cast<long long>(file.modified.time_since_epoch().count());
-        fingerprint.add(std::to_string(file.size) + ":" + std::to_string(ticks) + "\n");
+        fingerprint.add(std::to_string(file.size) + ":" + file_timestamp(file.modified.time_since_epoch()) + "\n");
     }
     plan.fingerprint = fingerprint.hex();
     return plan;
+}
+
+// Layout and timestamps alone cannot tell whether an existing device copy
+// is current. Stream the contents through the same hash used by desktop builds.
+inline std::expected<std::string, std::string> transfer_contents(
+    const TransferPlan& plan, const std::atomic<bool>* cancel = nullptr) {
+    Sha256 fingerprint;
+    fingerprint.add(plan.fingerprint);
+    for (const auto& file : plan.files) {
+        const auto contents = sha256_file(file.source, cancel);
+        if (!contents) return std::unexpected(contents.error());
+        fingerprint.add(*contents);
+    }
+    return fingerprint.hex();
 }
 
 }  // namespace qilin::launcher::ios

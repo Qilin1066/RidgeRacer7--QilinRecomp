@@ -177,7 +177,11 @@ int extract(const fs::path& image, const fs::path& out) {
     std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
     std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
     if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
-    if (text == "wiiimage mutate") std::ofstream(image, std::ios::binary | std::ios::app) << " changed by fixture";
+    if (text == "wiiimage mutate") {
+        const auto time = fs::last_write_time(image);
+        std::ofstream(image, std::ios::binary | std::ios::trunc) << "wiiimage change";
+        fs::last_write_time(image, time);
+    }
     return 0;
 }
 

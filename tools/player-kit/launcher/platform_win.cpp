@@ -12,6 +12,7 @@
 #include <shellapi.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
@@ -43,6 +44,37 @@ fs::path long_path(const fs::path& path) {
     return fs::path(L"\\\\?\\" + text);
 }
 
+fs::path plain_path(const fs::path& path) {
+    const std::wstring& text = path.native();
+    if (text.starts_with(L"\\\\?\\UNC\\")) return fs::path(L"\\\\" + text.substr(8));
+    // Only a drive's path: \\?\Volume{...}\ and the like have no plain form.
+    if (text.starts_with(L"\\\\?\\") && text.size() >= 7 && text[5] == L':' && text[6] == L'\\' &&
+        ((text[4] >= L'A' && text[4] <= L'Z') || (text[4] >= L'a' && text[4] <= L'z')))
+        return fs::path(text.substr(4));
+    return path;
+}
+
+std::optional<FileStamp> file_stamp(const fs::path& path) {
+    const HANDLE file = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    FILE_BASIC_INFO basic{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool read = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic) && GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (!read || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || basic.ChangeTime.QuadPart == 0)
+        return std::nullopt;
+    const auto number = [](DWORD high, DWORD low) { return std::to_string((static_cast<unsigned long long>(high) << 32) | low); };
+    FileStamp out;
+    out.key = std::to_string(info.dwVolumeSerialNumber) + ":" + number(info.nFileIndexHigh, info.nFileIndexLow) + ":" +
+              number(info.nFileSizeHigh, info.nFileSizeLow) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+              std::to_string(basic.ChangeTime.QuadPart);
+    // FILETIME counts 100 ns from 1601.
+    const long long newest = std::max(basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart);
+    out.newest = (newest - 116444736000000000LL) / 10000000LL;
+    return out;
+}
+
 std::string environment(const char* name) {
     const std::wstring wide_name = widen(name);
     const DWORD n = GetEnvironmentVariableW(wide_name.c_str(), nullptr, 0);
@@ -64,7 +96,7 @@ fs::path own_path() {
         const DWORD n = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
         if (n < buffer.size()) {
             buffer.resize(n);
-            return buffer;
+            return plain_path(buffer);
         }
         buffer.resize(buffer.size() * 2);
     }

@@ -17,6 +17,7 @@
 #include <deque>
 
 #include "kernel.hpp"
+#include "qilin/rt/report.hpp"
 
 namespace rr7 {
 
@@ -106,12 +107,12 @@ void sys_event_queue_create(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
-    if (size <= 0 || size > 127) {
-        c.r[3] = kEinval;
-        return;
-    }
+    // The console's own answers: a size of 1 to 127, a protocol of FIFO or priority, a type of 1 (a queue for PPU
+    // threads) or 2 (for SPU threads). Anything else is EINVAL there, and so here; but a shipped game never asks for it,
+    // so each is logged by name too (it is the runtime that has misread the call, more likely than the game).
     const uint32_t protocol = load32(attr), type = load32(attr + 4);
-    if ((protocol != kSyncFifo && protocol != kSyncPriority) || (type != 1 && type != 2)) {
+    if (size <= 0 || size > 127 || (protocol != kSyncFifo && protocol != kSyncPriority) || (type != 1 && type != 2)) {
+        qilin::rt::log("sys_event_queue_create: size %d, protocol %u, type %u, which the console refuses (EINVAL)", size, protocol, type);
         c.r[3] = kEinval;
         return;
     }
@@ -164,7 +165,16 @@ void sys_event_port_create(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
-    if (static_cast<uint32_t>(c.r[4]) != 1) { c.r[3] = kEinval; return; }
+    // Type 1, a local port, is the one this runtime models. Type 3 (an IPC port, sending to another process's queue by
+    // its key) is valid on the console but not modelled: it stops the game, naming it. Anything else the console
+    // refuses (EINVAL), as here, logged.
+    const auto type = static_cast<uint32_t>(c.r[4]);
+    if (type == 3) qilin::rt::fatal("sys_event_port_create with type 3 (an IPC port), which this runtime doesn't model");
+    if (type != 1) {
+        qilin::rt::log("sys_event_port_create: type %u, which the console refuses (EINVAL)", type);
+        c.r[3] = kEinval;
+        return;
+    }
     auto port = std::make_shared<Port>();
     port->name = c.r[5];
     store32(out, g_ports.add(std::move(port)));

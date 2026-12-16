@@ -9,8 +9,10 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iterator>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -163,6 +165,21 @@ void file_semantics() {
     const std::string bytes((std::istreambuf_iterator<char>(input)), {});
     input.close();
     check(bytes == "hello++", "access and append leave the original bytes intact");
+    // A read-write descriptor read from and then written to with no seek between (C's streams need one: Windows' wrote
+    // nothing): the write lands where the read ended.
+    check(open_file("probe.bin", 2, fd) == rr7::kOk, "open a read-write descriptor");
+    check(call("cellFsRead", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "read the first two bytes");
+    std::memcpy(memory.data() + kBuffer, "XY", 2);
+    check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "a write straight after a read");
+    check(call("cellFsRead", {fd, kBuffer, 3, kResult}) == rr7::kOk && rr7::load64(kResult) == 3 &&
+              std::memcmp(memory.data() + kBuffer, "o++", 3) == 0,
+          "a read straight after that write goes on after it");
+    close_file(fd);
+    {
+        std::ifstream reread(info.hdd / "probe.bin", std::ios::binary);
+        const std::string now((std::istreambuf_iterator<char>(reread)), {});
+        check(now == "heXYo++", "the write after a read reaches the file at the read's end");
+    }
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
 #ifdef _WIN32
     const HANDLE locked = CreateFileW((info.hdd / "probe.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -184,6 +201,77 @@ void file_semantics() {
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
     check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
+}
+// Downloadable content as the game meets it (GitHub issue 9; docs/runtime.md, "Downloadable content"). Read off the game
+// (0x1b3f8 to 0x1ba80): at start-up it lists /dev_hdd0/game/BLJS10001/USRDIR/ once and marks music track NN of DISC 2:
+// Net DISC as there for each file (type 2) named BGM00000000000 and two digits; DISC 2's track list is built from those
+// marks alone (0x1b1130), so the listing is what makes it selectable. sceNpDrmIsAvailable (0 to go on) and cellFsOpen
+// with an EDAT's argument come only when a track is played. `qilin dlc` leaves RPCS3's decrypted X.edat.unedat (and an
+// X.edat when it was already decrypted): each must be listed once, as X.edat, and read as the plain copy.
+void content() {
+    const auto call = [](std::span<const rr7::NativeImport> table, const char* name, std::initializer_list<uint64_t> args) {
+        Cpu cpu{};
+        std::copy(args.begin(), args.end(), cpu.r + 3);
+        for (const auto& entry : table)
+            if (std::strcmp(entry.name, name) == 0) {
+                entry.handler(cpu);
+                return cpu.r[3];
+            }
+        check(false, "missing content import");
+        return uint64_t{0};
+    };
+    const auto put = [](uint32_t at, const std::string& text) { std::memcpy(memory.data() + at, text.c_str(), text.size() + 1); };
+    const auto usrdir = info.hdd / "game" / "BLJS10001" / "USRDIR";
+    std::filesystem::create_directories(usrdir);
+    const auto write = [&](const char* name, const std::string& bytes) {
+        std::ofstream output(usrdir / name, std::ios::binary);
+        output << bytes;
+        check(bool(output), "write a content fixture");
+    };
+    write("BGM0000000000000.nub.edat.unedat", "track 0");             // decrypted by `qilin dlc`, the EDAT removed
+    write("BGM0000000000019.nub.edat", std::string("NPD\0", 4) + "x");  // the encrypted EDAT left beside its copy
+    write("BGM0000000000019.nub.edat.unedat", "track 19");
+    write("STICKER000000007.edat.unedat", "sticker 7");
+    write("readme.txt", "not content");
+    constexpr uint32_t kPath = 0x1000, kFd = 0x2000, kEntry = 0x3000, kRead = 0x4000, kArgument = 0x4100, kKey = 0x4200, kBuffer = 0x4400;
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/");  // as the game's lister names it, with the slash
+    check(call(rr7::fs_imports(), "cellFsOpendir", {kPath, kFd}) == rr7::kOk, "open the content folder");
+    const uint32_t dir = rr7::load32(kFd);
+    std::vector<std::string> listed;
+    std::vector<int> tracks;
+    for (;;) {
+        check(call(rr7::fs_imports(), "cellFsReaddir", {dir, kEntry, kRead}) == rr7::kOk, "read the content folder");
+        if (rr7::load64(kRead) == 0) break;
+        const std::string name(reinterpret_cast<const char*>(memory.data() + kEntry + 2), memory[kEntry + 1]);
+        check(memory[kEntry] == 2, "content is listed as files (the game takes only type 2)");
+        listed.push_back(name);
+        // The game's own test: the prefix, then two digits giving the track (0 to 19).
+        if (name.size() >= 16 && name.starts_with("BGM00000000000"))
+            tracks.push_back((name[14] - '0') * 10 + (name[15] - '0'));
+    }
+    check(call(rr7::fs_imports(), "cellFsClosedir", {dir}) == rr7::kOk, "close the content folder");
+    check(listed == std::vector<std::string>{"BGM0000000000000.nub.edat", "BGM0000000000019.nub.edat", "STICKER000000007.edat", "readme.txt"},
+          "each piece of content is listed once, by its EDAT's name");
+    check(tracks == std::vector<int>{0, 19}, "the music the listing marks for DISC 2");
+
+    std::memset(memory.data() + kKey, 0x5a, 16);  // the music's key: the game passes one, which RPCS3's licence stands for here
+    for (const char* name : {"BGM0000000000000.nub.edat", "BGM0000000000019.nub.edat"}) {
+        put(kPath, std::string("/dev_hdd0/game/BLJS10001/USRDIR/") + name);
+        check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) == rr7::kOk, "a decrypted track is available");
+    }
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
+    check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) != rr7::kOk, "a track that isn't installed is not available");
+
+    rr7::store64(kArgument, 2);  // cellFsOpen's argument for an EDAT: 8 bytes holding 2
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000019.nub.edat");
+    check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kOk, "open a track as an EDAT");
+    const uint32_t fd = rr7::load32(kFd);
+    check(call(rr7::fs_imports(), "cellFsRead", {fd, kBuffer, 64, kRead}) == rr7::kOk && rr7::load64(kRead) == 8 &&
+              std::memcmp(memory.data() + kBuffer, "track 19", 8) == 0,
+          "an EDAT's open reads RPCS3's decrypted copy, not the encrypted file");
+    close_file(fd);
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
+    check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kEnoent, "a missing track can't be opened");
 }
 uint32_t create_thread(bool joinable) {
     reset_gate();
@@ -287,7 +375,7 @@ void log(const char*, ...) {}
 }  // namespace qilin::rt
 
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close, files, threads or stack");
+    check(argc == 2, "select open, read-close, files, content, threads or stack");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -296,6 +384,7 @@ int main(int argc, char** argv) {
     if (mode == "open") full_table();
     else if (mode == "read-close") read_close();
     else if (mode == "files") file_semantics();
+    else if (mode == "content") content();
     else if (mode == "threads") threads();
     else if (mode == "stack") stack();
     else check(false, "unknown test case");

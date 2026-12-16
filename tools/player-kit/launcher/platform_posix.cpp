@@ -5,6 +5,7 @@
 #include "platform.hpp"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/utsname.h>
 #include <unistd.h>
@@ -42,6 +43,26 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(std::string(utf8)); 
 std::string show(const fs::path& path) { return path.string(); }
 
 fs::path long_path(const fs::path& path) { return path; }  // no such limit here
+fs::path plain_path(const fs::path& path) { return path; }
+
+std::optional<FileStamp> file_stamp(const fs::path& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return std::nullopt;
+#if defined(__APPLE__)
+    const struct timespec& written = st.st_mtimespec;
+    const struct timespec& changed = st.st_ctimespec;
+#else
+    const struct timespec& written = st.st_mtim;
+    const struct timespec& changed = st.st_ctim;
+#endif
+    FileStamp out;
+    out.key = std::to_string(static_cast<unsigned long long>(st.st_dev)) + ":" + std::to_string(static_cast<unsigned long long>(st.st_ino)) +
+              ":" + std::to_string(static_cast<long long>(st.st_size)) + ":" + std::to_string(static_cast<long long>(written.tv_sec)) + "." +
+              std::to_string(static_cast<long>(written.tv_nsec)) + ":" + std::to_string(static_cast<long long>(changed.tv_sec)) + "." +
+              std::to_string(static_cast<long>(changed.tv_nsec));
+    out.newest = std::max<std::int64_t>(written.tv_sec, changed.tv_sec);
+    return out;
+}
 
 std::string environment(const char* name) {
     const char* v = std::getenv(name);
@@ -53,7 +74,9 @@ fs::path user_data_base() {
 #if defined(__APPLE__)
     return home.empty() ? fs::path() : fs::path(home) / "Library" / "Application Support";
 #else
-    if (const std::string xdg = environment("XDG_DATA_HOME"); !xdg.empty()) return xdg;
+    // A relative XDG_DATA_HOME is invalid and ignored (XDG Base Directory spec), as the game's
+    // own data folder (host/src/paths.cpp, settings.cpp) does: the saves stay put.
+    if (const std::string xdg = environment("XDG_DATA_HOME"); !xdg.empty() && xdg.front() == '/') return xdg;
     return home.empty() ? fs::path() : fs::path(home) / ".local" / "share";
 #endif
 }

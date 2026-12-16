@@ -22,7 +22,7 @@
 // **Two modes** (QILIN_FP_EXACT, a build-time switch, the same for the lifted
 // code and the runtime): exact (1), all of the above, which the differential
 // test runs; and relaxed (0, the default: the game's build), the host's own
-// float and double arithmetic and std::fma with none of the corrections. Both
+// float and double arithmetic and fma (multiply_add) with none of the corrections. Both
 // are always defined, in fp::exact and fp::relaxed; the mode picks which one
 // fp::fadds and the rest name. What relaxed gives up, and its bounds
 // (docs/recompiler-core.md, "Relaxed floating point"):
@@ -94,6 +94,110 @@ QILIN_FP_INLINE double fneg(double x) { return from_bits(bits(x) ^ kSign); }
 QILIN_FP_INLINE double fabs(double x) { return from_bits(bits(x) & ~kSign); }
 QILIN_FP_INLINE double fnabs(double x) { return from_bits(bits(x) | kSign); }
 
+// ---- a * c + b, rounded once: multiply_add ----
+// The double fused forms (fmadd and its kin) and the slow paths' error terms. Where the host has the instruction
+// (x86-64 built with FMA, ARM64) std::fma is that instruction; elsewhere it is a call into the C library, and not
+// every library's rounds once. zig 0.17's compiler_rt fma (the libm of its MinGW and musl targets, Dekker's
+// algorithm after FreeBSD's) returns b when the product's exponent is more than 53 below b's, but the gap below a
+// power of two is half the gap above: 2 - 0.91 * 2^-52 came out 2, not 2 - 2^-52 (the differential test's fmadd
+// and fmsub on a power-of-two frB, one unit off). glibc's, Apple's and the UCRT's round once. On the other
+// libraries, without the instruction, soft_multiply_add: the exact sum in 128-bit integers, rounded once to nearest.
+#if defined(__SIZEOF_INT128__)
+#define QILIN_FP_HAS_SOFT_FMA 1
+__extension__ typedef unsigned __int128 Wide;
+inline double soft_multiply_add(double x, double y, double z) {
+    if (!finite(x) || !finite(y)) return x * y + z;  // an infinite or NaN factor: no rounding to get wrong
+    if (!finite(z)) return z;                        // a finite product: the addend's infinity or NaN
+    if (x == 0 || y == 0) return x * y + z;          // an exact zero product, with its sign
+    if (z == 0) return x * y;                        // the product rounded once, keeping its sign if it rounds to 0
+    // |v| = m 2^e, with m in [2^52, 2^53) (a denormal's normalised).
+    const auto unpack = [](double v, uint64_t& m, int& e) {
+        const uint64_t b = bits(v);
+        const int field = static_cast<int>((b >> 52) & 0x7FF);
+        m = b & 0x000FFFFFFFFFFFFFull;
+        if (field != 0) {
+            m |= 0x0010000000000000ull;
+            e = field - 1075;
+        } else {
+            const int up = std::countl_zero(m) - 11;
+            m <<= up;
+            e = -1074 - up;
+        }
+    };
+    uint64_t mx, my, mz;
+    int ex, ey, ez;
+    unpack(x, mx, ex);
+    unpack(y, my, ey);
+    unpack(z, mz, ez);
+    // The product (106 bits) and the addend both brought to [2^124, 2^126): a sum doesn't carry out of 128 bits,
+    // and each has 20 or more zero bits at the bottom, so a shift by 20 or fewer (all that a cancellation of the
+    // leading bits allows) is exact.
+    Wide p = (static_cast<Wide>(mx) * my) << 20, q = static_cast<Wide>(mz) << 72;
+    const int ep = ex + ey - 20, eq = ez - 72;
+    const int e = ep > eq ? ep : eq;
+    // The smaller shifted to the larger's exponent; what it loses kept as one sticky bit. It loses bits only on a
+    // shift of more than 20, which leaves the result over 2^122 and its rounding place 70 bits or more above the
+    // sticky bit; and the other operand is even, so the sum's position between two halfway points is kept.
+    const auto shift_right = [](Wide v, int n) -> Wide {
+        if (n <= 0) return v;
+        if (n >= 128) return static_cast<Wide>(v != 0);
+        return (v >> n) | static_cast<Wide>((v << (128 - n)) != 0);
+    };
+    p = shift_right(p, e - ep);
+    q = shift_right(q, e - eq);
+    const bool p_negative = ((bits(x) ^ bits(y)) & kSign) != 0, q_negative = (bits(z) & kSign) != 0;
+    Wide s;
+    bool negative;
+    if (p_negative == q_negative) {
+        s = p + q;
+        negative = p_negative;
+    } else if (p >= q) {
+        s = p - q;
+        negative = p_negative;
+    } else {
+        s = q - p;
+        negative = q_negative;
+    }
+    if (s == 0) return 0.0;  // an exact cancellation: +0, rounding to nearest
+    const uint64_t s_high = static_cast<uint64_t>(s >> 64);
+    const int high = s_high != 0 ? 127 - std::countl_zero(s_high) : 63 - std::countl_zero(static_cast<uint64_t>(s));
+    const int top = high + e;  // the exact result is in [2^top, 2^(top + 1))
+    if (top > 1023) return negative ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+    const int exponent = top > -1022 ? top : -1022;  // a denormal's exponent is the smallest normal's
+    const int shift = exponent - 52 - e;          // s's bits below the result's last place
+    uint64_t m;
+    if (shift <= 0) {
+        m = static_cast<uint64_t>(s << -shift);  // exact
+    } else if (shift > 128) {
+        m = 0;  // below half the smallest denormal
+    } else {
+        const Wide kept = shift == 128 ? 0 : s >> shift;
+        const Wide rest = shift == 128 ? s : s & ((static_cast<Wide>(1) << shift) - 1), half = static_cast<Wide>(1) << (shift - 1);
+        m = static_cast<uint64_t>(kept) + static_cast<uint64_t>(rest > half || (rest == half && (kept & 1) != 0));  // to nearest, ties to even
+    }
+    // The exponent's field, with m's leading 1 (or a carry out of rounding up, or a denormal's into the smallest
+    // normal) adding into it; a carry out of the largest finite gives the infinity's bits.
+    return from_bits(((static_cast<uint64_t>(exponent + 1022) << 52) + m) | (negative ? kSign : 0));
+}
+#else
+#define QILIN_FP_HAS_SOFT_FMA 0
+#endif
+
+#ifndef QILIN_FP_SOFT_FMA
+#if QILIN_FP_HAS_SOFT_FMA && !defined(__FMA__) && !defined(__aarch64__) && (defined(__MINGW32__) || (defined(__linux__) && !defined(__GLIBC__)))
+#define QILIN_FP_SOFT_FMA 1  // a library call into MinGW's or a non-glibc Linux's fma: not trusted to round once
+#else
+#define QILIN_FP_SOFT_FMA 0
+#endif
+#endif
+QILIN_FP_INLINE double multiply_add(double a, double c, double b) {
+#if QILIN_FP_SOFT_FMA
+    return soft_multiply_add(a, c, b);
+#else
+    return std::fma(a, c, b);
+#endif
+}
+
 // ---- the exact mode (see the top): what the differential test checks ----
 namespace exact {
 
@@ -120,19 +224,19 @@ QILIN_FP_INLINE double fsqrt(double b) {
 }
 // a * c + b and its kin, fused: one rounding. (The operands' order in a NaN's choice is frA, frB, frC.)
 QILIN_FP_INLINE double fmadd(double a, double c, double b) {
-    const double r = std::fma(a, c, b);
+    const double r = multiply_add(a, c, b);
     return r == r ? r : nan_of(a, b, c);
 }
 QILIN_FP_INLINE double fmsub(double a, double c, double b) {
-    const double r = std::fma(a, c, -b);
+    const double r = multiply_add(a, c, -b);
     return r == r ? r : nan_of(a, b, c);
 }
 QILIN_FP_INLINE double fnmadd(double a, double c, double b) {  // the negative, except of a NaN
-    const double r = std::fma(a, c, b);
+    const double r = multiply_add(a, c, b);
     return r == r ? -r : nan_of(a, b, c);
 }
 QILIN_FP_INLINE double fnmsub(double a, double c, double b) {
-    const double r = std::fma(a, c, -b);
+    const double r = multiply_add(a, c, -b);
     return r == r ? -r : nan_of(a, b, c);
 }
 
@@ -190,7 +294,7 @@ QILIN_FP_SLOW double fmuls_slow(double a, double c) {
     const double r = a * c;
     if (r != r) return nan_of(a, c);
     if (!finite(r)) return r;
-    const double error = std::fma(a, c, -r);  // exact, where r is far from underflow (single_from ignores the rest)
+    const double error = multiply_add(a, c, -r);  // exact, where r is far from underflow (single_from ignores the rest)
     return single_from(r, error > 0 ? 1 : error < 0 ? -1 : 0);
 }
 QILIN_FP_SLOW double fdivs_slow(double a, double b) {
@@ -204,7 +308,7 @@ QILIN_FP_SLOW double fdivs_slow(double a, double b) {
         a *= scale;
         b *= scale;
     }
-    const double remainder = std::fma(-r, b, a);  // a - r*b, exact; the quotient is off by remainder / b
+    const double remainder = multiply_add(-r, b, a);  // a - r*b, exact; the quotient is off by remainder / b
     const int sign = remainder > 0 ? 1 : remainder < 0 ? -1 : 0;
     return single_from(r, b < 0 ? -sign : sign);
 }
@@ -212,12 +316,12 @@ QILIN_FP_SLOW double fsqrts_slow(double b) {
     const double r = std::sqrt(b);
     if (r != r) return nan_of(b);
     if (!finite(r)) return r;
-    const double remainder = std::fma(-r, r, b);
+    const double remainder = multiply_add(-r, r, b);
     return single_from(r, remainder > 0 ? 1 : remainder < 0 ? -1 : 0);
 }
 // a * c + b rounded once to single (`b` already negated for the subtracting forms; the NaN's operands are the originals).
 QILIN_FP_SLOW double fmadds_slow(double a, double c, double b, double nan_a, double nan_b, double nan_c) {
-    const double r = std::fma(a, c, b);
+    const double r = multiply_add(a, c, b);
     if (r != r) return nan_of(nan_a, nan_b, nan_c);
     const double p = a * c;
     if (!finite(r) || !finite(p)) return static_cast<double>(static_cast<float>(r));
@@ -230,7 +334,7 @@ QILIN_FP_SLOW double fmadds_slow(double a, double c, double b, double nan_a, dou
         const int product_side = ((bits(a) ^ bits(c)) & kSign) ? -1 : 1;
         return single_from(r, r == b ? product_side : 0);
     }
-    const double terms[] = {p, std::fma(a, c, -p), b, -r};  // the product exactly, as two terms; then b; less r
+    const double terms[] = {p, multiply_add(a, c, -p), b, -r};  // the product exactly, as two terms; then b; less r
     return single_from(r, sum_sign(terms, 4));
 }
 
@@ -412,10 +516,10 @@ QILIN_FP_INLINE double fsub(double a, double b) { return a - b; }
 QILIN_FP_INLINE double fmul(double a, double c) { return a * c; }
 QILIN_FP_INLINE double fdiv(double a, double b) { return a / b; }
 QILIN_FP_INLINE double fsqrt(double b) { return std::sqrt(b); }
-QILIN_FP_INLINE double fmadd(double a, double c, double b) { return std::fma(a, c, b); }
-QILIN_FP_INLINE double fmsub(double a, double c, double b) { return std::fma(a, c, -b); }
-QILIN_FP_INLINE double fnmadd(double a, double c, double b) { return -std::fma(a, c, b); }
-QILIN_FP_INLINE double fnmsub(double a, double c, double b) { return -std::fma(a, c, -b); }
+QILIN_FP_INLINE double fmadd(double a, double c, double b) { return multiply_add(a, c, b); }
+QILIN_FP_INLINE double fmsub(double a, double c, double b) { return multiply_add(a, c, -b); }
+QILIN_FP_INLINE double fnmadd(double a, double c, double b) { return -multiply_add(a, c, b); }
+QILIN_FP_INLINE double fnmsub(double a, double c, double b) { return -multiply_add(a, c, -b); }
 // In double, then to single: on singles that is one rounding (see the top), else two.
 QILIN_FP_INLINE double fadds(double a, double b) { return to_single(a + b); }
 QILIN_FP_INLINE double fsubs(double a, double b) { return to_single(a - b); }

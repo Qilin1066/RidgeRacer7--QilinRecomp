@@ -101,12 +101,24 @@ int main() {
         { std::ofstream genuine(folder / "DATA.tmp.notes"); genuine << "notes"; }
         check(SaveChanges::temporary("DATA.tmp.123.0") && !SaveChanges::temporary("DATA.tmp.notes"),
               "only the temporary writer's exact suffix is reserved");
+        check(SaveChanges::temporary(".qilin.tmp.cache.123.0") && !SaveChanges::temporary(".qilin.tmp.cache.notes"),
+              "cache_file's own staging name is a temporary too");
         SaveChanges changes(folder);
         check(changes.write("DATA", 0, u8("z"), 1, true), "a save beside a temporary");
         check(changes.commit(history), "a commit beside a temporary");
         check(!stdfs::exists(history / "1" / "DATA.tmp.123.0"), "the temporary isn't kept in the history");
         check(text(rr7::read_whole_file(history / "1" / "DATA.tmp.notes")) == "notes",
               "a genuine save name that contains .tmp. stays in history");
+    }
+    {
+        // A history slot that isn't a folder stops the save, saying which (every host).
+        const stdfs::path other = root / "save-history" / "OTHER";
+        stdfs::create_directories(other);
+        { std::ofstream slot(other / "2"); slot << "not a folder"; }
+        std::string why;
+        check(!rr7::keep_save_history(folder, other, 5, &why) && why.find("is not a folder") != std::string::npos &&
+                  why.find("OTHER") != std::string::npos, "a history slot that is a file is named as the reason");
+        check(!rr7::keep_save_history(folder, other, 0, &why) && !why.empty(), "no copies to keep is a reason too");
     }
 #ifdef _WIN32
     {
@@ -116,7 +128,9 @@ int main() {
                                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         check(held != INVALID_HANDLE_VALUE, "lock one middle history directory");
         if (held != INVALID_HANDLE_VALUE) {
-            check(!rr7::keep_save_history(folder, history, 5), "a locked history slot stops rotation");
+            std::string why;
+            check(!rr7::keep_save_history(folder, history, 5, &why), "a locked history slot stops rotation");
+            check(why.find("save-history") != std::string::npos, "a stopped rotation says which history it was");
             CloseHandle(held);
             for (int i = 1; i <= 5; ++i)
                 check(rr7::read_whole_file(history / std::to_string(i) / "DATA") == prior[static_cast<size_t>(i - 1)],
@@ -131,7 +145,9 @@ int main() {
                                               OPEN_EXISTING, 0, nullptr);
         check(locked_file != INVALID_HANDLE_VALUE, "lock the second destination");
         if (locked_file != INVALID_HANDLE_VALUE) {
-            check(!changes.commit(history), "a failed later file makes the save fail");
+            std::string why;
+            check(!changes.commit(history, &why), "a failed later file makes the save fail");
+            check(why.find("Z_LOCK") != std::string::npos, "a failed save names the file that refused");
             CloseHandle(locked_file);
             check(text(rr7::read_whole_file(folder / "DATA")) == "z" &&
                   text(rr7::read_whole_file(folder / "Z_LOCK")) == "old locked", "commit failure restores already published files");

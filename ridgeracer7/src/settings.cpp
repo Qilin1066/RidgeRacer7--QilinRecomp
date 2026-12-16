@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -726,8 +729,17 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     // There, but it can't be read (another program has it, or the disk failed): stopping keeps it,
     // where going on would write the defaults over it.
     std::error_code read_ec;
-    if (std::filesystem::exists(file, read_ec) || read_ec)
-        qilin::rt::fatal("cannot read %s (the existing settings have been kept)", name.c_str());
+    if (std::filesystem::exists(file, read_ec) || read_ec) {
+        // (The system's reason, from opening it once more, so the message says what to do about it.)
+        std::string reason = read_ec ? read_ec.message() : "a read error part way through";
+        if (!read_ec) {
+            if (std::FILE* f = qilin::open_file(file, "rb")) std::fclose(f);
+            else reason = std::strerror(errno);
+        }
+        qilin::rt::fatal("cannot read %s (%s). The existing settings have been kept: close any program that has the file open, "
+                         "check that your user may read it, or move it away to start again with the defaults",
+                         name.c_str(), reason.c_str());
+    }
     const Settings s = default_settings();
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))

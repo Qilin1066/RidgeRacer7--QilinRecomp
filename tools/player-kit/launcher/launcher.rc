@@ -22,7 +22,7 @@ BEGIN
             VALUE "FileDescription", "QilinRecomp launcher: builds the game from your own copy and starts it"
             VALUE "FileVersion", "1.0.0.0"
             VALUE "InternalName", "qilin_launcher"
-            VALUE "LegalCopyright", "GPL-3.0-or-later. No game data is included."
+            VALUE "LegalCopyright", "All rights reserved. No game data is included."
             VALUE "OriginalFilename", "qilin_launcher.exe"
             VALUE "ProductName", "QilinRecomp"
             VALUE "ProductVersion", "1.0.0.0"

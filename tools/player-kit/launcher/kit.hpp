@@ -36,6 +36,7 @@
 // built and removed on its own.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -168,9 +169,11 @@ std::filesystem::path own_path();
 std::string show(const std::filesystem::path& path);
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path);
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path, std::size_t limit);
+// A remembered input path, if the saved record can be read.
+std::optional<std::filesystem::path> read_remembered_disc(const Kit& kit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
-std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path);
+std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
 // The last `lines` lines of a text file ("" if it's missing).
 std::string tail(const std::filesystem::path& path, int lines);
 

@@ -48,6 +48,14 @@ struct DoneFace {
     void operator()(FT_Face face) const { FT_Done_Face(face); }
 };
 using Face = std::unique_ptr<FT_FaceRec, DoneFace>;
+// (A function object, not decltype(&std::fclose): GCC warns that the pointer type drops fclose's attributes.)
+struct CloseFile {
+    void operator()(std::FILE* file) const { std::fclose(file); }
+};
+
+// Whether a count fits FreeType's FT_Long (32 bits on Windows, 64 elsewhere). Taking the value as uint64_t keeps Clang
+// from calling the check always false where FT_Long is 64 bits.
+bool fits_ft_long(uint64_t value) { return value <= static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()); }
 
 struct Font {
     std::vector<std::vector<uint8_t>> files;  // a set's fonts, as read (FreeType reads from these)
@@ -307,12 +315,12 @@ void cellFontOpenFontset(Cpu& c) {
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
-        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(qilin::open_file(path, "rb"), std::fclose);
+        const std::unique_ptr<std::FILE, CloseFile> file(qilin::open_file(path, "rb"));
         if (!file) fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
         std::vector<uint8_t> bytes;
         uint8_t block[65536];
         for (size_t n; (n = std::fread(block, 1, sizeof block, file.get())) > 0;) {
-            if (n > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()) - bytes.size()) {
+            if (!fits_ft_long(static_cast<uint64_t>(bytes.size()) + n)) {
                 c.r[3] = kReadFailed;
                 return;
             }
@@ -341,8 +349,7 @@ void cellFontOpenFontset(Cpu& c) {
 void cellFontOpenFontMemory(Cpu& c) {
     const uint32_t address = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]), sub = static_cast<uint32_t>(c.r[6]), out = static_cast<uint32_t>(c.r[8]);
     if (!size || !font_span(address, size) || !font_span(out, 8) ||
-        size > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()) ||
-        sub > static_cast<uint64_t>(std::numeric_limits<FT_Long>::max())) {
+        !fits_ft_long(size) || !fits_ft_long(sub)) {
         c.r[3] = kInvalidParameter;
         return;
     }

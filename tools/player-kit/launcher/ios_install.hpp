@@ -84,7 +84,7 @@ public:
 
 private:
     enum class Task { None, Checking, Devices, Building, Reinstalling };
-    enum class Step { Idle, Compiling, Archiving, Signing, Installing, Copying, Done };
+    enum class Step { Idle, Compiling, Archiving, Signing, Installing, CheckingFiles, Copying, VerifyingFiles, Done };
 
     bool open_ = false;
     std::filesystem::path disc_;

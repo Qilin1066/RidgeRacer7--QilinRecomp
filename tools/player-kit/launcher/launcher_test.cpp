@@ -584,7 +584,19 @@ void test_ios() {
     CHECK(gdi_files && gdi_files->size() == 4 && (*gdi_files)[2] == "track 02.raw" && (*gdi_files)[3] == "track 03.bin");
     CHECK(!disc_files("disc.gdi", "3\n1 0 4 2352 track01.bin 0\n").has_value());  // says 3, lists 1
     CHECK(!disc_files("disc.gdi", "1\n1 0 4\n").has_value());
+    std::string oversized_gdi = "100\n";
+    for (int i = 1; i <= 100; ++i)
+        oversized_gdi += std::to_string(i) + " 0 4 2352 track.bin 0\n";
+    CHECK(!disc_files("disc.gdi", oversized_gdi));
+    CHECK(!disc_files("disc.gdi", "1\n1 0 0 2048 track.bin 0\n"));
+    CHECK(!disc_files("disc.gdi", "1\n1 4294967296 4 2352 track.bin 0\n"));
+    CHECK(!disc_files("disc.gdi", "1\n\"1\" 0 4 2352 track.bin 0\n"));
+    CHECK(!disc_files("disc.cue", "FILE track.bin BINARY\nREM malformed" + std::string(1, '\0')));
+    CHECK(disc_files("disc.gdi", "1\n1\t0 4 2048 \"track one.bin\" 4294967296\n").has_value());
     CHECK(!disc_files("disc.cue", "REM nothing\n").has_value());
+    CHECK(!disc_files("disc.cue", "FILE \"track.bin\"BINARY\n").has_value());
+    const auto windows_path = disc_files("disc.cue", "FILE Tracks\\Track One.bin BINARY\n");
+    CHECK(windows_path && *windows_path == (std::vector<std::string>{"disc.cue", "Tracks/Track One.bin"}));
     CHECK(!disc_files("disc.cue", "FILE \"../elsewhere.bin\" BINARY\n").has_value());
     CHECK(!disc_files("disc.cue", "FILE \"/etc/passwd\" BINARY\n").has_value());
     CHECK(!disc_files("disc.cue", "FILE \"C:\\\\x.bin\" BINARY\n").has_value());

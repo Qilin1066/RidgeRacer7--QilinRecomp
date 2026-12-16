@@ -18,6 +18,7 @@
 
 #include "render_formats.hpp"
 #include "render_state.hpp"
+#include "rsx_state.hpp"
 #include "render_pool.hpp"
 #include "textures.hpp"
 
@@ -695,6 +696,59 @@ void test_read_indices() {
     CHECK(none.lowest > none.highest);
 }
 
+// SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all
+// (a strip drawn a range at a time lost the two triangles across each join: holes in the scenery); ranges that don't follow
+// on, or that switch between indices and arrays, stay draws of their own.
+void test_draw_ranges() {
+    struct Drawn {
+        uint32_t first, count;
+        bool indexed;
+        bool operator==(const Drawn&) const = default;
+    };
+    struct Acts {
+        bool trace = false;
+        std::vector<Drawn> drawn;
+        void draw(uint32_t first, uint32_t count, bool indexed, uint32_t) { drawn.push_back({first, count, indexed}); }
+        void inline_word(uint32_t, uint32_t, uint32_t) {}
+        void method(uint32_t, uint32_t, uint32_t) {}
+    };
+    const auto range = [](uint32_t first, uint32_t count) { return ((count - 1) << 24) | first; };
+    // A command's arguments, as the RSX reads them (big-endian), all to one method.
+    const auto command = [](rr7::RsxState& s, Acts& acts, uint32_t method, std::initializer_list<uint32_t> args) {
+        std::vector<uint8_t> bytes;
+        for (const uint32_t a : args) bytes.insert(bytes.end(), {static_cast<uint8_t>(a >> 24), static_cast<uint8_t>(a >> 16), static_cast<uint8_t>(a >> 8), static_cast<uint8_t>(a)});
+        rr7::run_command(s, method, static_cast<uint32_t>(args.size()), true, bytes.data(), 0, acts);
+    };
+    {  // a strip of 600 indices from 10: 256, 256 and 88, in one command as libgcm writes them
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 6, 0, acts);
+        command(s, acts, 0x1824, {range(10, 256), range(266, 256), range(522, 88)});
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{10, 600, true}}));
+    }
+    {  // the same of arrays, one method at a time; then the next primitive begins afresh
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 5, 0, acts);
+        for (const uint32_t r : {range(0, 256), range(256, 256), range(512, 1)}) rr7::run_method(s, 0x1814, r, 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        rr7::run_method(s, 0x1808, 5, 0, acts);
+        rr7::run_method(s, 0x1814, range(513, 3), 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{0, 513, false}, {513, 3, false}}));
+    }
+    {  // ranges apart, or arrays after indices: draws of their own
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 6, 0, acts);
+        command(s, acts, 0x1824, {range(0, 4), range(8, 4), range(12, 4)});
+        rr7::run_method(s, 0x1814, range(16, 4), 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{0, 4, true}, {8, 8, true}, {16, 4, false}}));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -718,6 +772,7 @@ int main() {
     test_window();
     test_logic_op();
     test_provoking();
+    test_draw_ranges();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

@@ -160,6 +160,24 @@ struct RsxState {
     float as_float(uint32_t method) const { return std::bit_cast<float>(state[method / 4]); }
 };
 
+// A range of DRAW_INDEX_ARRAY or DRAW_ARRAYS within SET_BEGIN_END. A method's range holds at most 256 (its count is a
+// byte), so a longer primitive comes as several ranges in a row, each beginning where the one before ended, and the RSX
+// goes on with the one primitive across them: a strip's or a fan's triangles span the joins. Such a range is the one
+// before made longer, so that the draw is the whole primitive (#14: drawn a range at a time, every 256 indices of a strip
+// lost the two triangles across the join, holes through walls, cliffs and tunnels to the sky behind; a fan's second
+// range was fanned about the wrong vertex). Ranges that don't follow on are drawn as they are, each a primitive of its
+// own, as RPCS3 has them (the game's, counted over a race, all follow on: millions joined, none apart).
+inline void add_range(RsxState& s, uint32_t first, uint32_t count, bool indexed) {
+    if (!s.ranges.empty()) {
+        RsxState::Range& last = s.ranges.back();
+        if (last.indexed == indexed && uint64_t{last.first} + last.count == first) {
+            last.count += count;
+            return;
+        }
+    }
+    s.ranges.push_back({first, count, indexed});
+}
+
 // One method with one argument. `Acts` has what the RSX's thread does itself: draw(first, count, indexed, at) for each
 // range at SET_BEGIN_END's end, inline_word(index, word, at) for NV308A's COLOR words, method(method, argument, at) for
 // every other method.
@@ -207,11 +225,11 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
         return;
     case 0x1824:  // DRAW_INDEX_ARRAY: indices [first, first + count) of the index array, count - 1 in the top byte
         if (!s.primitive) fatal("DRAW_INDEX_ARRAY outside SET_BEGIN_END (at offset %08x)", at);
-        s.ranges.push_back({argument & 0xffffffu, (argument >> 24) + 1, true});
+        add_range(s, argument & 0xffffffu, (argument >> 24) + 1, true);
         return;
     case 0x1814:  // DRAW_ARRAYS: vertices [first, first + count) of the arrays, count - 1 in the top byte
         if (!s.primitive) fatal("DRAW_ARRAYS outside SET_BEGIN_END (at offset %08x)", at);
-        s.ranges.push_back({argument & 0xffffffu, (argument >> 24) + 1, false});
+        add_range(s, argument & 0xffffffu, (argument >> 24) + 1, false);
         return;
     default:
         acts.method(method, argument, at);

@@ -261,12 +261,12 @@ foreach(case blocks restart jittery old coarse drift big-request stall)
     add_test(NAME ridgeracer7_audio_${case} COMMAND ridgeracer7_audio_test ${case})
     set_tests_properties(ridgeracer7_audio_${case} PROPERTIES TIMEOUT 60)
 endforeach()
-# The renderer's pure parts (textures' channel orders, surfaces' pixels, vertex attributes, primitives, rasterisation): no
+# The renderer's pure parts (textures' channel orders, surfaces' pixels, vertex attributes, primitives, SET_BEGIN_END's ranges, rasterisation): no
 # GPU, no game.
 add_executable(ridgeracer7_render_test ridgeracer7/tests/render_test.cpp ridgeracer7/src/textures.cpp ridgeracer7/src/render_formats.cpp
     ridgeracer7/src/render_state.cpp)
 target_include_directories(ridgeracer7_render_test PRIVATE ridgeracer7/src)
-target_link_libraries(ridgeracer7_render_test PRIVATE qilin_warnings)
+target_link_libraries(ridgeracer7_render_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_render_test COMMAND ridgeracer7_render_test)
 add_executable(ridgeracer7_texture_safety_test ridgeracer7/tests/texture_safety_test.cpp ridgeracer7/src/textures.cpp)
 target_include_directories(ridgeracer7_texture_safety_test PRIVATE ridgeracer7/src)

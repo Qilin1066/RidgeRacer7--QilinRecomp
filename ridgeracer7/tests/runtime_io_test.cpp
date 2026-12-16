@@ -143,7 +143,6 @@ void file_semantics() {
         file_call(name)(cpu);
         return cpu.r[3];
     };
-    const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
     constexpr uint32_t kResult = 0x4000, kBuffer = 0x3000;
     uint32_t fd = 0;
     check(open_file("created.bin", 0100, fd) == rr7::kOk, "create a file with a read-only descriptor");
@@ -181,14 +180,16 @@ void file_semantics() {
         check(now == "heXYo++", "the write after a read reaches the file at the read's end");
     }
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
-#ifdef _WIN32
+#ifdef _WIN32  // (Windows alone: a host sharing failure, and a name too long for cellFs)
+    const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
     const HANDLE locked = CreateFileW((info.hdd / "probe.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     check(locked != INVALID_HANDLE_VALUE, "lock the fixture");
     check(open_file("probe.bin", 0, fd) == 0x80010029u, "a host sharing failure returns an access error");
     load_path("/dev_hdd0/probe.bin");
     check(call("cellFsUnlink", {0x1000}) == 0x80010029u, "an unlink refused by the host returns immediately");
     CloseHandle(locked);
-#endif
+    // A name past cellFs's 255 bytes: only Windows holds one (90 UTF-16 units, 270 UTF-8 bytes); Linux and macOS
+    // refuse a name over 255 bytes, so a game there never meets one.
     const auto directory = info.hdd / "large-name";
     std::filesystem::create_directory(directory);
     std::u8string name;
@@ -201,6 +202,7 @@ void file_semantics() {
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
     check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
+#endif
 }
 // Downloadable content as the game meets it (GitHub issue 9; docs/runtime.md, "Downloadable content"). Read off the game
 // (0x1b3f8 to 0x1ba80): at start-up it lists /dev_hdd0/game/BLJS10001/USRDIR/ once and marks music track NN of DISC 2:

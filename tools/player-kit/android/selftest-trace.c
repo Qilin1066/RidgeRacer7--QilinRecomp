@@ -77,7 +77,7 @@ int main(int argc, char** argv) {
                     if (ptrace(PTRACE_SETREGS, who, 0, &regs) == 0) {
                         if (call < 512 && !(seen[call / 64] & 1ull << call % 64)) {
                             seen[call / 64] |= 1ull << call % 64;
-                            fprintf(stderr, "qilin_trace: system call %lu made as %lu\n", call, regs.rax);
+                            fprintf(stderr, "qilin_trace: system call %lu made as %lu\n", call, (unsigned long)regs.rax);
                         }
                         signal = 0;
                     }

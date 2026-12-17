@@ -14,7 +14,9 @@
 
 #include <expected>
 #include <filesystem>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kit.hpp"
@@ -25,13 +27,15 @@ struct InputCheck {
     bool ok = false;
     std::string message;  // plain words for the player, either way
     std::string title, id, version;  // what the recompiler says it is (may be empty)
+    int code = -1;                   // identify's exit code (0, 3 or 2), -1 when it didn't answer
 };
 
 // Whether `path` has one of game.txt's extensions (any, if it names none).
 bool input_name_ok(const Kit& kit, const std::filesystem::path& path);
 
 // Runs game.txt's `identify` on `input` (in work/, its answer kept in
-// work/logs/identify.json).
+// work/logs/identify.json). A disc image of a kit with dolphin_images is
+// given to identify too (it may read the image's header: refused_image).
 InputCheck check_input(const Kit& kit, const std::filesystem::path& input);
 
 // Which of a download's games `input` is (several games, or one): each
@@ -47,9 +51,19 @@ struct Routed {
     InputCheck check;
 };
 Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path& input, int preferred = -1);
+// A disc image (dolphin_images) before Dolphin unpacks it, which takes
+// minutes and needs Dolphin: identify reads its header where it can (disc ID,
+// region, revision, format), and an image that every game of `kits` says is
+// readable but not its own (exit 3) is refused at once with what it is.
+// Nothing when any game takes it, or when its header can't be read (a
+// compressed image, or a recompiler that reads only folders): then it is
+// unpacked and the folder identified as before.
+std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const std::filesystem::path& image, int preferred = -1);
+
 // The message for a dropped disc that none of `kits` builds from, given
-// what one game's identify said it is (title, id, version).
-std::string not_any_of(const std::vector<Kit>& kits, const InputCheck& what);
+// what one game's identify said it is (title, id, version); `kind` what
+// sort of copy it is ("a .wbfs image"), if known.
+std::string not_any_of(const std::vector<Kit>& kits, const InputCheck& what, std::string_view kind = {});
 
 // game.txt's library_scan: the discs in a folder (and its subfolders), found
 // by the recompiler in one run, `{qilin} library <folder> --json`, which

@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <tuple>
 #include <atomic>
@@ -114,9 +115,24 @@ void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height,
     qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name);
 }
 
+// Whether a file can be made in `folder` (written, then deleted): empty if so, else why not.
+std::string writable(const std::filesystem::path& folder) {
+    const std::filesystem::path probe = folder / "write-check.tmp";
+    std::FILE* f = qilin::open_file(probe, "wb");
+    if (!f) return std::strerror(errno);
+    const bool written = std::fputc('1', f) != EOF;
+    const bool closed = std::fclose(f) == 0;
+    std::error_code ec;
+    std::filesystem::remove(probe, ec);
+    return written && closed ? std::string() : std::string("a write to it failed: a full disk?");
+}
+
+// The file a start leaves in the data folder until the game's first picture (main, below).
+std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
+
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
 // buttons a test asks for (RR7_PRESS).
-rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, uint16_t pressed1, uint16_t pressed2) {
+rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed) {
     rr7::HostInput in;
     in.buttons = display.buttons();
     in.key_down = [&](int code) { return display.key_down(code); };
@@ -124,7 +140,8 @@ rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTa
     display.right_stick(in.right_x, in.right_y);
     display.triggers(in.left_trigger, in.right_trigger);
     rr7::PadState pad = rr7::compose(controls, in);
-    pad.digital1 |= pressed1, pad.digital2 |= pressed2;
+    pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
+    for (size_t i = 0; i < std::size(pad.pressure); ++i) pad.pressure[i] = std::max(pad.pressure[i], pressed.pressure[i]);
     return pad;
 }
 
@@ -155,31 +172,35 @@ struct Press {
     uint64_t flip, last;  // held from flip to last, both counted (<button>@<flip>: six flips)
     bool second;
     uint16_t bit;
+    int pressure;  // its place among the pressures (machine.hpp's PadState), or -1
 };
 std::vector<Press> presses_asked() {
     std::vector<Press> out;
     const char* list = std::getenv("RR7_PRESS");
     if (!list) return out;
+    // (Each with its pressure, as a controller pressing it all the way gives: a DualShock 3 reports one for each of its
+    // pressure-sensitive buttons, the game's accelerator among them.)
     struct Name {
         const char* name;
         bool second;
         uint16_t bit;
+        int pressure;
     };
     static constexpr Name kNames[] = {
-        {"select", false, 0x01},
-        {"start", false, 0x08},
-        {"up", false, 0x10},
-        {"right", false, 0x20},
-        {"down", false, 0x40},
-        {"left", false, 0x80},
-        {"l2", true, 0x01},
-        {"r2", true, 0x02},
-        {"l1", true, 0x04},
-        {"r1", true, 0x08},
-        {"triangle", true, 0x10},
-        {"circle", true, 0x20},
-        {"cross", true, 0x40},
-        {"square", true, 0x80},
+        {"select", false, 0x01, -1},
+        {"start", false, 0x08, -1},
+        {"up", false, 0x10, 2},
+        {"right", false, 0x20, 0},
+        {"down", false, 0x40, 3},
+        {"left", false, 0x80, 1},
+        {"l2", true, 0x01, 10},
+        {"r2", true, 0x02, 11},
+        {"l1", true, 0x04, 8},
+        {"r1", true, 0x08, 9},
+        {"triangle", true, 0x10, 4},
+        {"circle", true, 0x20, 5},
+        {"cross", true, 0x40, 6},
+        {"square", true, 0x80, 7},
     };
     std::string text = list;
     for (size_t at = 0; at < text.size();) {
@@ -200,7 +221,7 @@ std::vector<Press> presses_asked() {
                     (*end_of_first == '-' && !std::isdigit(static_cast<unsigned char>(end_of_first[1]))))
                     break;
                 if (last < first) qilin::rt::fatal("RR7_PRESS: \"%s\" ends before it starts", item.c_str());
-                out.push_back({first, last, n.second, n.bit});
+                out.push_back({first, last, n.second, n.bit, n.pressure});
                 found = true;
             }
         if (!found) qilin::rt::fatal("RR7_PRESS: \"%s\" is not <button>@<flip> or <button>@<first>-<last>", item.c_str());
@@ -309,8 +330,42 @@ int main(int argc, char** argv) {
         if (std::FILE* f = qilin::open_file(log, "w")) qilin::rt::set_log_file(f);  // open until the process ends
         else std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
     }
+    // The host layer's notes (a wait for the GPU that goes on and on) into the log too.
+    qilin::host::set_log_handler([](const char* line) { qilin::rt::log("%s", line); });
     rr7::run_above_background();  // (Windows: above the machine's other programs; RR7_PRIORITY=normal leaves it)
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
+    // A data folder that can't be written (full, read-only, or kept from the game by a virus scanner's folder guard) keeps
+    // nothing past this run: saves, settings, the log, the pipelines made (so each start makes them again). It was only
+    // logged where each file failed: said on screen too.
+    if (const std::string why = writable(data_folder); !why.empty()) {
+        qilin::rt::log("the data folder %s can't be written (%s): this run's saves, settings, log and pipelines won't be kept",
+                       qilin::utf8_path(data_folder).c_str(), why.c_str());
+        settings_problems.push_back("The data folder " + qilin::utf8_path(data_folder) + " can't be written (" + why + "):");
+        settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made). Free some space, or make sure the");
+        settings_problems.push_back("  folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
+    }
+    // A start that never shows the game's first picture leaves ridgeracer7.starting in the data folder (it goes at the
+    // first flip). The start after one leaves other programs' Vulkan overlays out of the game, as QILIN_VULKAN_LAYERS=off
+    // always does (=on: never): an implicit layer that misbehaves (an overlay, a recorder, a shader cache; GitHub issue
+    // 2's log had Steam's in it) can keep a window black with nothing said.
+    std::string layers_note;
+    {
+        const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
+        if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0) fatal("QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
+        std::error_code ec;
+        if (asked && std::strcmp(asked, "off") == 0) {
+            qilin::host::Gpu::leave_out_overlays();
+            layers_note = "QILIN_VULKAN_LAYERS=off";
+        } else if (!asked && std::filesystem::exists(starting_file(data_folder), ec)) {
+            qilin::host::Gpu::leave_out_overlays();
+            layers_note = "the last start didn't get as far as the game's first picture";
+        }
+        if (std::FILE* f = qilin::open_file(starting_file(data_folder), "w")) {
+            std::fputs("Ridge Racer 7 started and hasn't shown its first picture yet (or it never did: then the next start leaves other "
+                       "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n", f);
+            std::fclose(f);
+        }
+    }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
@@ -354,15 +409,36 @@ int main(int argc, char** argv) {
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     {
+        // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
+        const host::Gpu& gpu = display.gpu();
+        qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
+        std::string offered;
+        for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
+        qilin::rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
+        for (const char* variable : {"VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_DISABLE"})
+            if (const char* value = std::getenv(variable); value && *value) qilin::rt::log("Vulkan: %s=%s", variable, value);
+        if (host::Gpu::overlays_left_out()) {
+            qilin::rt::log("Vulkan: other programs' overlay layers (Steam's, OBS's, RivaTuner's...) are left out of this run: %s", layers_note.c_str());
+            if (layers_note != "QILIN_VULKAN_LAYERS=off")
+                settings_problems.push_back("The last start didn't get as far as the game's first picture, so this one leaves other programs' overlays "
+                                            "(Steam's, OBS's, RivaTuner's...) out of the game. If this start works, one of those was the cause.");
+        }
+    }
+    {
         // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
         // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
         float screen = static_cast<float>(o.width) / static_cast<float>(o.height);
         if (SDL_Window* window = static_cast<SDL_Window*>(display.sdl_window()))
             if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window)); mode && mode->w > 0 && mode->h > 0)
                 screen = static_cast<float>(mode->w) / static_cast<float>(mode->h);
-        const float wide = rr7::widescreen_factor(settings, screen);
+        float wide = rr7::widescreen_factor(settings, screen);
+        if (wide > 1.0f && !rr7::camera_aspect_known(*elf)) {
+            // (Another build than those whose cameras are known: played at 16:9 rather than stopped, as it was.)
+            qilin::rt::log("widescreen: this copy's program keeps its cameras' shape where this port doesn't know: the picture stays 16:9 (aspect_ratio %s)",
+                           settings.aspect_ratio.c_str());
+            wide = 1.0f;
+        }
         rr7::renderer_set_widescreen(wide);
-        rr7::set_aspect_patch(wide);
         if (wide > 1.0f) qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", wide, settings.aspect_ratio.c_str());
     }
     static std::mutex queue;  // the GPU's queue: the renderer's draws and the window's presentation take turns on it
@@ -371,6 +447,9 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    // The cameras as wide as the renderer draws: as asked, or 16:9 where the GPU's images can't be that wide (the cameras
+    // were widened regardless: the 3D squeezed into a 16:9 picture).
+    rr7::set_aspect_patch(rr7::renderer_widescreen());
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
     rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder, &settings_problems);
@@ -436,6 +515,10 @@ int main(int argc, char** argv) {
             }
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
+            if (n == 1) {
+                std::error_code ec;  // (this start got as far as a picture)
+                std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+            }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
                 if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
@@ -469,11 +552,27 @@ int main(int argc, char** argv) {
     // when each goes again. It changes nothing: the log is for working out what happened.
     static std::atomic<uint64_t> main_passes{0};
     static std::atomic<bool> in_dialog{false};  // (a dialog of the system's holds this loop and the game: not stuck)
+    // No picture yet 20 s after the start (not paused, no dialog open): said in the log with where each of the game's
+    // threads is, and on screen, which stayed black with nothing said (GitHub issue 2). A dialog of the system's left
+    // unanswered for 20 s is said in the log too: it is a window of its own, which another may hide.
+    static std::atomic<bool> no_picture{false};
     std::thread([] {
         uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
-        unsigned game_still = 0, main_still = 0;
+        unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (in_dialog.load()) {
+                if (++dialog_open == 20)
+                    qilin::rt::log("watchdog: the system's dialog has waited 20 s for an answer (a message box of its own: if it can't be seen, "
+                                   "another window may be over it; Alt+Tab finds it)");
+            } else {
+                dialog_open = 0;
+            }
+            if (flips.load() == 0 && !rr7::pause_requested() && !in_dialog.load() && ++waiting == 20) {
+                qilin::rt::log("watchdog: no picture from the game 20 s after its start; where its threads are:");
+                rr7::log_guest_threads();
+                no_picture = true;
+            }
             const bool held = rr7::pause_requested() || in_dialog.load();
             if (const uint64_t f = flips.load(); f != seen_flips || held) {
                 if (game_still >= 10) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", game_still);
@@ -497,6 +596,21 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
+        {
+            // (The watchdog's word, above: shown until the first picture comes.)
+            static bool told = false;
+            if (no_picture && !told) {
+                told = true;
+                menu.notify("Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" +
+                                qilin::utf8_path(data_folder) +
+                                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
+                                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.",
+                            600000);
+            } else if (told && flips > 0) {
+                told = false, no_picture = false;
+                menu.notify("", 0);
+            }
+        }
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
@@ -537,16 +651,17 @@ int main(int argc, char** argv) {
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
         }
         {
-            uint16_t pressed1 = 0, pressed2 = 0;
+            rr7::PadState pressed;
             const uint64_t now = flips;
             for (const Press& p : presses)
-                if (now >= p.flip && now <= p.last) (p.second ? pressed2 : pressed1) |= p.bit;
+                if (now >= p.flip && now <= p.last) {
+                    (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
+                    if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
+                }
             if (quiet || menu.is_open()) {  // (the menu's input isn't the game's)
-                rr7::PadState pad;
-                pad.digital1 = pressed1, pad.digital2 = pressed2;
-                rr7::set_pad_state(pad);
+                rr7::set_pad_state(pressed);
             } else {
-                rr7::set_pad_state(read_pad(display, controls, pressed1, pressed2));
+                rr7::set_pad_state(read_pad(display, controls, pressed));
             }
         }
         // A dialog of the system's that asks the player something: a message box of the host's, over the window.
@@ -569,6 +684,13 @@ int main(int argc, char** argv) {
                 box.numbuttons = buttons == 1 ? 2 : 1;
                 box.buttons = buttons == 1 ? yes_no : ok;
                 int chosen = -1;
+                // (Over the game's window, which comes forward for it; and flashed in the taskbar while another program
+                // has the focus, so that a box behind it is found.)
+                if (box.window) {
+                    SDL_RaiseWindow(box.window);
+                    if (!display.focused()) SDL_FlashWindow(box.window, SDL_FLASH_UNTIL_FOCUSED);
+                }
+                qilin::rt::log("the system's dialog is shown in a message box of its own over the window");
                 in_dialog = true;
                 const bool shown_box = SDL_ShowMessageBox(&box, &chosen);
                 in_dialog = false;
@@ -623,6 +745,7 @@ int main(int argc, char** argv) {
         }
     }
     qilin::rt::log("the window was closed");
+    menu.save_if_open();
     rr7::exit_process(0);
 }
 

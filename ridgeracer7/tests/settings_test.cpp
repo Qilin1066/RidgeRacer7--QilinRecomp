@@ -376,6 +376,42 @@ int main() {
         check(through && waited && !frames_held(), "let go when it ends, saying it waited");
     }
 
+    // How to drive (the Controls page and the start hint): the game's own controller configuration (its Options,
+    // Controller: A to E), the keys bound now to the buttons it drives with, a rebinding followed. A new save is A:
+    // cross accelerates, square brakes, R2 is nitrous (read off the game's screen; R2 held only revved on the grid).
+    {
+        Settings s = default_settings();
+        const std::string help = driving_help(s, 0), hint = start_hint(s, 0);
+        check(hint.find("Accelerate: Cross (key Z), brake: Square (key A)") != std::string::npos && hint.find("F1 or Esc") != std::string::npos &&
+                  hint.find("new save's configuration A") != std::string::npos && hint.find("Options, Controller") != std::string::npos,
+              "not known yet: the start hint names a new save's A, and the game's options");
+        check(help.find("configuration A (a new save's") != std::string::npos && help.find("Accelerate: Cross (Z; Pad A)") != std::string::npos &&
+                  help.find("Brake: Square (A; Pad X)") != std::string::npos && help.find("D and E accelerate with R2") != std::string::npos &&
+                  help.find("Nitrous: R2 (2; Pad RT)") != std::string::npos && help.find("keys J and L") != std::string::npos,
+              "not known yet: the driving help names A's buttons, their keys and pad buttons, and D and E");
+        check(start_hint(s, 1).find("Accelerate: Cross (key Z), brake: Square (key A) (the game's controller configuration A)") != std::string::npos &&
+                  driving_help(s, 1).find("(this save's;") != std::string::npos,
+              "A from the save: said as the save's");
+        check(start_hint(s, 2).find("Accelerate: Cross (key Z), brake: Circle (key X)") != std::string::npos &&
+                  start_hint(s, 3).find("Accelerate: Circle (key X), brake: Cross (key Z)") != std::string::npos &&
+                  start_hint(s, 5).find("Accelerate: R2 (key 2), brake: L2 (key 1) (the game's controller configuration E)") != std::string::npos,
+              "B, C and E");
+        const std::string help_d = driving_help(s, 4);
+        check(start_hint(s, 4).find("Accelerate: R2 (key 2), brake: L2 (key 1) (the game's controller configuration D)") != std::string::npos &&
+                  help_d.find("Accelerate: R2 (2; Pad RT)") != std::string::npos && help_d.find("Brake: L2 (1; Pad LT) (a controller's triggers part way") != std::string::npos &&
+                  help_d.find("Shift up: Square (A; Pad X), down: Cross (Z; Pad A)") != std::string::npos,
+              "D: R2 and L2 with their pressure, the shifts on square and cross");
+        check(start_hint(s, 9) == start_hint(s, 0), "a configuration out of range is taken as not known");
+        s.controls[kCtlCross] = {Binding{Binding::kKey, 0, "Space"}, Binding{Binding::kKey, 0, "Up"}};
+        s.controls[kCtlSquare].clear();
+        check(driving_help(s, 1).find("Accelerate: Cross (Space or Up).") != std::string::npos &&
+                  start_hint(s, 1).find("brake: Square (no key)") != std::string::npos,
+              "a rebinding is followed, and a button with no key says so");
+        s.enter_button = "circle";
+        check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space or Up) to go back.") != std::string::npos,
+              "the menus' confirming button follows the console's setting");
+    }
+
     if (failures) return 1;
     std::puts("settings_test: all passed");
     return 0;

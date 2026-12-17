@@ -217,6 +217,26 @@ int main(int argc, char** argv) {
         const Identity i = identify(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLUS30001");
         CHECK(has(i.message, "EBOOT.elf") && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "PS3_GAME/USRDIR"));
+        CHECK(!has(i.message, "fonts weren't found"));
+    }
+    // Neither: both said at once (with RPCS3 beside the game, which does both), not the fonts only after EBOOT.elf is made.
+    make_game(game, elf, "BLUS30001", "01.02", false, false);
+    {
+        const Identity i = identify(game, options);
+        CHECK(i.code == 3 && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "The PS3's fonts weren't found either") &&
+              has(i.message, "Install Firmware") && has(i.message, "named RPCS3"));
+    }
+    // The folder above the game's: the one game folder in it is used; with two, it says to choose one.
+    {
+        const fs::path above = game.parent_path() / "games";
+        make_game(above / "Ridge Racer 7 (USA)", elf, "BLUS30001", "01.02", true, true);
+        const Identity one = identify(above, options);
+        CHECK(one.code == 0 && one.ok && one.id == "BLUS30001");
+        make_game(above / "Another copy", elf, "BLUS30001", "01.02", true, true);
+        const Identity two = identify(above, options);
+        CHECK(two.code == 2 && has(two.message, "more than one game folder (Another copy, Ridge Racer 7 (USA))"));
+        std::error_code ec;
+        fs::remove_all(above, ec);
     }
     // No fonts: how to install the system software.
     make_game(game, elf, "BLUS30001", "01.02", true, false);
@@ -230,7 +250,7 @@ int main(int argc, char** argv) {
     {
         const Identity i = identify(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLES00001" && i.version == "01.00");
-        CHECK(has(i.message, "BLES00001") && has(i.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02."));
+        CHECK(has(i.message, "BLES00001, Europe, version 01.00") && has(i.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02."));
     }
     make_game(game, elf, "BLUS30001", "01.00", true, true);
     CHECK(identify(game, options).code == 3);
@@ -253,6 +273,11 @@ int main(int argc, char** argv) {
         CHECK(identify(root / "nothing", options).code == 2);
         write(root / "two bytes.bin", Bytes{9, 0});
         CHECK(identify(root / "two bytes.bin", options).code == 2);
+        CHECK(has(identify(root / "two bytes.bin", options).message, "That's a file, not a game folder."));
+        write(root / "Ridge Racer 7.ISO", Bytes{9, 0});
+        const Identity image = identify(root / "Ridge Racer 7.ISO", options);
+        CHECK(image.code == 2 && has(image.message, "disc image (.iso)") && has(image.message, "PS3_GAME"));
+        CHECK(has(identify(root / "nothing", options).message, "That isn't a game folder."));
         fs::create_directories(root / "empty");
         const Identity i = identify(root / "empty", options);
         CHECK(i.code == 2 && !i.ok && has(i.message, "PS3_GAME"));

@@ -40,7 +40,6 @@ namespace {
 
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
-constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 constexpr uint64_t kBannerMs = 6000;   // how long the capture's banner shows
 constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
 // The menu waits this long for the game's frames to stop (pause.hpp) before it opens over a game that hasn't (one
@@ -170,7 +169,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ok_ = true;
     hint_ = true;
     hint_until_ = SDL_GetTicks() + kHintMs;
-    qilin::rt::log("%s", kHint);
+    qilin::rt::log("%s", start_hint(s_, game_controller_config()).c_str());
 }
 
 Menu::~Menu() {
@@ -200,7 +199,13 @@ bool Menu::take_controls_changed() {
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) qilin::rt::log("the settings can't be saved to %s", qilin::utf8_path(settings_file(folder_)).c_str());
+    if (!save_settings(folder_, s_)) {
+        const std::string where = qilin::utf8_path(settings_file(folder_));
+        qilin::rt::log("the settings can't be saved to %s", where.c_str());
+        // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
+        // changes kept (as Toy Commander's).
+        notify("The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.");
+    }
 }
 
 bool Menu::handle(const void* event) {
@@ -233,6 +238,10 @@ bool Menu::handle(const void* event) {
     const bool shown = open_ || opening_;
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
+            // Escape with a drop-down list, the quit question or a text field open is theirs (ImGui's), to close
+            // that: it closed the whole menu (and let the game run on).
+            if (e.key.key == SDLK_ESCAPE && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
                 toggle();
                 return true;
@@ -488,7 +497,7 @@ void Menu::draw_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(kHint);
+    ImGui::TextUnformatted(start_hint(s_, game_controller_config()).c_str());
     ImGui::End();
 }
 
@@ -506,7 +515,24 @@ void Menu::draw_menu() {
     ImGui::SameLine(ImGui::GetContentRegionAvail().x - buttons + ImGui::GetCursorPosX());
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, once the frame is built
     ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    // Asked first: the button sits beside Close, where a controller's press or a slip of the mouse lands, and
+    // quitting at once lost what the game hadn't saved (as Captain Toad's).
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Quit Ridge Racer 7? Progress since the game last saved is lost.");
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            ImGui::CloseCurrentPopup();
+            close();  // what was changed in the menu is saved, as Close saves it (it was lost)
+            quit_ = true;
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {
         if (ImGui::BeginTabItem("Controls")) {
@@ -541,15 +567,26 @@ void Menu::controls_page() {
     ImGui::Checkbox("Rumble", &rumble);
     ImGui::EndDisabled();
     ImGui::SameLine();
+    // Wrapped at the window's edge: at 1280 by 720 these lines ran past it (a player's report).
+    ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("(the game never asks for it: it came out before the DualShock 3, and sets no controller's motors)");
+    ImGui::PopTextWrapPos();
 
     {
         int zone = int(s_.stick_deadzone);
+        // (ImGui's default item width is 65% of the window: with the tip beside it, past the edge at 1280 wide.)
+        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x * 0.35f, ImGui::GetFontSize() * 18.0f));
         if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = unsigned(zone);
         ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("(how far a stick moves before it steers)");
+        ImGui::PopTextWrapPos();
     }
     ImGui::SeparatorText("The DualShock 3's controls (a controller's sticks are its sticks)");
+    // How to drive, before the list: nothing in the game or the menu said which key accelerates (a player's report).
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(driving_help(s_, game_controller_config()).c_str());
+    ImGui::PopTextWrapPos();
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
         ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthStretch, 0.28f);
@@ -611,9 +648,11 @@ void Menu::controls_page() {
         controls_changed_ = true;
         note_.clear();
     }
-    ImGui::TextDisabled("The face buttons are where they sit on the DualShock (cross is an Xbox pad's A). LT and RT give L2 and R2");
-    ImGui::TextDisabled("their pressure (throttle and brake held part way). An input added to one control moves there from another.");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("The face buttons are where they sit on the DualShock (cross is an Xbox pad's A). LT and RT give L2 and R2 "
+                        "their pressure (throttle and brake held part way in the game's configurations D and E). An input added to one control moves there from another.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+    ImGui::PopTextWrapPos();
 }
 
 void Menu::display_page() {

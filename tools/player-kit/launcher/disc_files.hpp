@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -110,9 +111,16 @@ inline std::expected<std::filesystem::path, std::string> resolve_disc_track_refe
     const auto native = [&](std::string_view utf8) {
         return (folder / std::filesystem::path(std::u8string(utf8.begin(), utf8.end()))).make_preferred();
     };
-    auto original = resolve_disc_track(native(name));
-    if (original || name.find('\\') == std::string_view::npos) return original;
-    return resolve_disc_track(native(portable_disc_track_name(name)));
+    // A name that isn't UTF-8 (a sheet saved by an older tool in the system's code page) can't
+    // become a Windows path: the conversion throws, which ended the launcher without a word.
+    try {
+        auto original = resolve_disc_track(native(name));
+        if (original || name.find('\\') == std::string_view::npos) return original;
+        return resolve_disc_track(native(portable_disc_track_name(name)));
+    } catch (const std::exception&) {
+        return std::unexpected("the disc's sheet names a track file in a text that isn't UTF-8: open the .cue or .gdi in a "
+                               "text editor and save it as UTF-8 (or rename the track files and the names in it to plain letters)");
+    }
 }
 
 enum class DiscFileMode { portable_names, local_paths };

@@ -22,6 +22,19 @@ bool said(const std::vector<std::string>& notes, const char* text) {
         if (note.find(text) != std::string::npos) return true;
     return false;
 }
+// The paced stats since the last read, once the device has asked for samples: SDL's dummy driver asks from its own
+// thread, which a computer busy with builds can keep from a core for far longer than a fixed wait. Waits at least
+// `at_least_ms`, then until a pull, for up to 30 s (a bound on a hang, not a measure).
+qilin::host::AudioOut::PacedStats paced_stats_after(qilin::host::AudioOut& out, Uint32 at_least_ms) {
+    SDL_Delay(at_least_ms);
+    qilin::host::AudioOut::PacedStats sum = out.take_paced_stats();
+    for (const Uint64 until = SDL_GetTicks() + 30'000; sum.pulls == 0 && SDL_GetTicks() < until;) {
+        SDL_Delay(5);
+        const auto more = out.take_paced_stats();
+        sum.pulls += more.pulls, sum.underruns += more.underruns, sum.short_frames += more.short_frames;
+    }
+    return sum;
+}
 }  // namespace
 
 int main() {
@@ -51,7 +64,7 @@ int main() {
             out.put(block.data(), kBlock);
             SDL_Delay(5);
         }
-        check(out.take_paced_stats().pulls > 0, "the card takes what is put");
+        check(paced_stats_after(out, 0).pulls > 0, "the card takes what is put");
     }
     {
         AudioOut out(48000);
@@ -60,7 +73,7 @@ int main() {
             out.put(nullptr, 0);
             SDL_Delay(10);
         }
-        const auto idle = out.take_paced_stats();
+        const auto idle = paced_stats_after(out, 0);
         check(idle.pulls > 0 && idle.underruns == 0 && idle.short_frames == 0, "idle probes and a silence-only prime do not count underruns");
         const volatile double zero_target = 0;
         check(qilin::host::audio_rate_ratio(0, zero_target) == 1.0, "an invalid queue target leaves the nominal rate alone");
@@ -117,12 +130,42 @@ int main() {
         check(said(notes, "stopped taking sound"), "a device that goes silent is noticed within a few seconds");
         check(said(notes, "playing again") && out.playing(), "and another is opened in its place");
         out.take_paced_stats();
-        SDL_Delay(300);
-        check(out.take_paced_stats().pulls > 0, "the new device asks for samples");
+        check(paced_stats_after(out, 300).pulls > 0, "the new device asks for samples");
         out.stop_device_for_test();
         const auto restored = out.queued_frames();
         out.fade_out();
         check(out.queued_frames() == restored, "a replacement device does not fade samples from the old stream");
+    }
+    {
+        // A device that goes on asking for sound once it is gone (SDL's zombie device, which a device chosen by name and
+        // unplugged becomes): only SDL's removal event says so, and it is left for the default all the same.
+        AudioOut out(48000);
+        out.take_notes();
+        for (int i = 0; i < 40; ++i) {
+            out.put(block.data(), kBlock, i == 0 ? kPrime : 0);
+            SDL_Delay(5);
+        }
+        const uint32_t device = out.stream_device_for_test();
+        check(device != 0, "the stream's device is known");
+        SDL_Event other{};
+        other.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        other.adevice.which = device + 1000;
+        SDL_PushEvent(&other);
+        out.put(block.data(), kBlock);
+        check(out.playing() && out.take_notes().empty(), "another device removed changes nothing");
+        SDL_Event removed{};
+        removed.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        removed.adevice.which = device;
+        SDL_PushEvent(&removed);
+        out.put(block.data(), kBlock);
+        std::vector<std::string> notes = out.take_notes();
+        for (int i = 0; i < 100 && !said(notes, "playing again"); ++i) {
+            SDL_Delay(5);
+            out.put(nullptr, 0);
+            for (std::string& note : out.take_notes()) notes.push_back(std::move(note));
+        }
+        check(said(notes, "was disconnected"), "a device SDL says was removed is noticed at once, though it still asks");
+        check(said(notes, "playing again") && out.playing(), "and another is opened in its place");
     }
     std::printf("audio_out_test: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

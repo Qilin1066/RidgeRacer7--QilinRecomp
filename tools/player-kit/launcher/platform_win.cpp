@@ -90,6 +90,14 @@ fs::path user_data_base() {
     return base.empty() ? fs::path() : from_utf8(base);
 }
 
+fs::path system_fonts_folder() {
+    std::wstring buffer(MAX_PATH, L'\0');
+    const UINT n = GetWindowsDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
+    if (n == 0 || n >= buffer.size()) return {};
+    buffer.resize(n);
+    return fs::path(buffer) / L"Fonts";
+}
+
 fs::path own_path() {
     std::wstring buffer(MAX_PATH, L'\0');
     for (;;) {

@@ -81,6 +81,8 @@ fs::path user_data_base() {
 #endif
 }
 
+fs::path system_fonts_folder() { return {}; }
+
 fs::path own_path() {
 #if defined(__APPLE__)
     uint32_t size = 0;
@@ -342,7 +344,13 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
         }
         return {};
     }
-    if (said.find("403") != std::string::npos || said.find("429") != std::string::npos)
+    // The HTTP status as curl (--fail: "returned error: 403") and wget ("ERROR 403: Forbidden")
+    // say it: any other number in the text (a port, milliseconds, bytes left) said "too many
+    // requests" for a dropped connection.
+    const auto status = [&](std::string_view code) {
+        return said.find("error: " + std::string(code)) != std::string::npos || said.find("ERROR " + std::string(code)) != std::string::npos;
+    };
+    if (status("403") || status("429"))
         return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
     std::string lower_said = said;
     for (char& ch : lower_said)

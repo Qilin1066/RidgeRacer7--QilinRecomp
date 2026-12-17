@@ -7,10 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <utility>
 
 #include "kernel.hpp"
@@ -167,6 +169,18 @@ uint32_t dialog_buttons(uint32_t type) {
     return buttons == 0 ? 2 : buttons;
 }
 
+// Opens the dialog, if none is open (else busy).
+void open_dialog(Cpu& c, uint32_t type, std::string text, uint32_t function, uint32_t user) {
+    const std::lock_guard lock(g_callbacks_mutex);
+    if (g_dialog.open) {
+        c.r[3] = kErrorBusy;
+        return;
+    }
+    g_dialog = {true, true, false, type, function, user, 0, std::move(text), ++g_dialog_id, {}};
+    qilin::rt::log("the game opens a dialog (type %#x): \"%s\"", type, g_dialog.text.c_str());
+    c.r[3] = kOk;
+}
+
 // cellMsgDialogOpen(type, const char* message, function, user data, extra parameter)
 void cellMsgDialogOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), message = static_cast<uint32_t>(c.r[4]);
@@ -182,13 +196,33 @@ void cellMsgDialogOpen(Cpu& c) {
         c.r[3] = kDialogParam;
         return;
     }
-    const std::lock_guard lock(g_callbacks_mutex);
-    if (g_dialog.open) {
-        c.r[3] = kErrorBusy;
+    open_dialog(c, type, std::string(p, terminator), function, static_cast<uint32_t>(c.r[6]));
+}
+
+// cellMsgDialogOpenErrorCode(error, function, user data, extra parameter): the system's own message for an error, with OK.
+// The game opens one when a save or the network fails (its dialog at 002338e0); it stopped the game. The console's text
+// for each code is the system's; the code is shown as the console shows it beside that text.
+void cellMsgDialogOpenErrorCode(Cpu& c) {
+    const uint32_t error = static_cast<uint32_t>(c.r[3]), function = static_cast<uint32_t>(c.r[4]);
+    if (function && !guest_range(function, 8)) {
+        c.r[3] = kDialogParam;
         return;
     }
-    g_dialog = {true, true, false, type, function, static_cast<uint32_t>(c.r[6]), 0, std::string(p, terminator), ++g_dialog_id, {}};
-    qilin::rt::log("the game opens a dialog (type %#x): \"%s\"", type, g_dialog.text.c_str());
+    char text[96];
+    std::snprintf(text, sizeof text, "An error occurred. (%08X)", error);
+    open_dialog(c, 2u << 4, text, function, static_cast<uint32_t>(c.r[5]));  // (OK)
+}
+
+// cellMsgDialogAbort(): the dialog goes at once, its function not called (the game clears its own dialog's state after
+// this: 00233a0c). A window the host already shows for it is left to the player; its answer is then ignored.
+void cellMsgDialogAbort(Cpu& c) {
+    const std::lock_guard lock(g_callbacks_mutex);
+    if (!g_dialog.open) {
+        c.r[3] = kDialogNotOpen;
+        return;
+    }
+    qilin::rt::log("the game takes its dialog away");
+    g_dialog = {};
     c.r[3] = kOk;
 }
 
@@ -264,6 +298,8 @@ void cellSysutilCheckCallback(Cpu& c) {
 constexpr NativeImport kImports[] = {
     {"cellSysutil", "cellMsgDialogOpen", cellMsgDialogOpen},
     {"cellSysutil", "cellMsgDialogClose", cellMsgDialogClose},
+    {"cellSysutil", "cellMsgDialogOpenErrorCode", cellMsgDialogOpenErrorCode},
+    {"cellSysutil", "cellMsgDialogAbort", cellMsgDialogAbort},
     {"cellSysutil", "cellSysutilRegisterCallback", cellSysutilRegisterCallback},
     {"cellSysutil", "cellSysutilUnregisterCallback", cellSysutilUnregisterCallback},
     {"cellSysutil", "cellSysutilCheckCallback", cellSysutilCheckCallback},

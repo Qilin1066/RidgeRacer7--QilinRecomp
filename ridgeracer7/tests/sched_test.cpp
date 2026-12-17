@@ -843,13 +843,15 @@ void cond_timeout() {
     const uint64_t waits = rr7::waits_begun();
     threads.push_back(guest(40, 40, [mutex, cond] {
         check(sc(102, {mutex, 0}) == rr7::kOk, "the waiter locks");
-        check(sc(107, {cond, 20000}) == rr7::kEtimedout, "a wait that times out");
+        check(sc(107, {cond, 200000}) == rr7::kEtimedout, "a wait that times out");
         record(40);
         check(sc(104, {mutex}) == rr7::kOk, "the waiter owns the mutex after its timeout");
     }));
     until([waits] { return rr7::waits_begun() == waits + 1; }, "the waiter waits");
     check(sc(102, {mutex, 0}) == rr7::kOk, "taken while it waits");
-    std::this_thread::sleep_for(60ms);  // (its time runs out: it waits for the mutex now)
+    // (The wait is long enough that a busy machine still takes the mutex before it runs out: at 20 ms, one in ten runs
+    // under a full test suite let the waiter time out and take it first.)
+    std::this_thread::sleep_for(300ms);  // (its time runs out: it waits for the mutex now)
     check(recorded() == 0, "no return without the mutex");
     check(sc(104, {mutex}) == rr7::kOk, "let go");
     join(threads);

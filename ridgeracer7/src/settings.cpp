@@ -170,6 +170,76 @@ std::string binding_label(const Binding& b) {
 // the top, which on an Xbox-style pad are A, B, X and Y. The keyboard's layout is a stated choice (the one main.cpp had
 // before the settings): arrows the D-pad, Z cross, X circle, A square, S triangle, Q L1, W R1, 1 L2, 2 R2, Return START,
 // Backspace SELECT; C and V the sticks pressed, J L I K the left stick, the keypad's 4 6 8 2 the right.
+namespace {
+// The keyboard's keys bound to a control ("2", "Left or J"), or "no key"; with `pads`, the pad's buttons after them.
+std::string inputs_for(const Settings& s, Control c, bool pads) {
+    std::string keys, buttons;
+    for (const Binding& b : s.controls[c]) {
+        std::string& into = b.kind == Binding::kPad ? buttons : keys;
+        if (b.kind == Binding::kPad && !pads) continue;
+        if (!into.empty()) into += " or ";
+        into += binding_label(b);
+    }
+    if (keys.empty()) keys = "no key";
+    return buttons.empty() ? keys : keys + "; " + buttons;
+}
+}  // namespace
+
+// The game's own controller configurations (its Options, Controller: A to E), as its screen draws them: which of the
+// DualShock 3's buttons accelerates, brakes, shifts and fires the nitrous in each (L2/R2 are the diagram's top row,
+// L1/R1 its second). A new save has A: cross accelerates and R2 is a nitrous button (in headless races R2 held all the
+// way only revved the engine on the grid, where cross drove the car). D and E put the throttle and brake on R2 and L2.
+namespace {
+struct GameLayout {
+    Control accelerate, brake, upshift, downshift, nitrous1, nitrous2;
+};
+constexpr GameLayout kGameLayouts[5] = {
+    {kCtlCross, kCtlSquare, kCtlR1, kCtlL1, kCtlR2, kCtlL2},      // A
+    {kCtlCross, kCtlCircle, kCtlR1, kCtlL1, kCtlR2, kCtlL2},      // B
+    {kCtlCircle, kCtlCross, kCtlR1, kCtlL1, kCtlR2, kCtlL2},      // C
+    {kCtlR2, kCtlL2, kCtlSquare, kCtlCross, kCtlR1, kCtlL1},      // D
+    {kCtlR2, kCtlL2, kCtlR1, kCtlL1, kCtlCircle, kCtlTriangle},  // E
+};
+const GameLayout& layout_of(int game_config) { return kGameLayouts[game_config >= 1 && game_config <= 5 ? game_config - 1 : 0]; }
+char letter_of(int game_config) { return "ABCDE"[game_config >= 1 && game_config <= 5 ? game_config - 1 : 0]; }
+// A button as the game's screens name it ("Cross", "R2").
+std::string button_name(Control c) {
+    std::string label = control_label(c);
+    return label.substr(0, label.find(' '));
+}
+// "Cross (Z; Pad A)": the button, then the keys and pad buttons bound to it now.
+std::string button_and_inputs(const Settings& s, Control c) { return button_name(c) + " (" + inputs_for(s, c, true) + ")"; }
+}  // namespace
+
+std::string driving_help(const Settings& s, int game_config) {
+    const GameLayout& g = layout_of(game_config);
+    const bool triggers = g.accelerate == kCtlR2;
+    const Control confirm = s.enter_button == "circle" ? kCtlCircle : kCtlCross, back = confirm == kCtlCross ? kCtlCircle : kCtlCross;
+    std::string text = std::string("Driving, by the game's own controller configuration ") + letter_of(game_config) +
+                       (game_config >= 1 && game_config <= 5 ? " (this save's; the game's Options, Controller chooses A to E)"
+                                                             : " (a new save's, until the game has read yours; the game's Options, Controller chooses A to E: "
+                                                               "D and E accelerate with R2 and brake with L2)") +
+                       ". Accelerate: " + button_and_inputs(s, g.accelerate) + ". Brake: " + button_and_inputs(s, g.brake) +
+                       (triggers ? " (a controller's triggers part way give part throttle and brake)" : "") + ". Shift up: " +
+                       button_and_inputs(s, g.upshift) + ", down: " + button_and_inputs(s, g.downshift) + ". Nitrous: " +
+                       button_and_inputs(s, g.nitrous1) + ", two at once: " + button_and_inputs(s, g.nitrous2) +
+                       ". Steer: the left stick (keys " + inputs_for(s, kCtlLeftLeft, false) + " and " + inputs_for(s, kCtlLeftRight, false) +
+                       "). Menus: " + button_name(confirm) + " (" + inputs_for(s, confirm, false) + ") to confirm, " + button_name(back) + " (" +
+                       inputs_for(s, back, false) + ") to go back.";
+    return text;
+}
+
+std::string start_hint(const Settings& s, int game_config) {
+    const GameLayout& g = layout_of(game_config);
+    const auto key = [&](Control c) {
+        const std::string keys = inputs_for(s, c, false);
+        return button_name(c) + " (" + (keys == "no key" ? keys : "key " + keys) + ")";
+    };
+    return "F1 or Esc (controller: Back + Start): settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
+           (game_config >= 1 && game_config <= 5 ? std::string(" (the game's controller configuration ") + letter_of(game_config) + ")"
+                                                 : std::string(" (a new save's configuration A; the game's Options, Controller changes it)"));
+}
+
 Settings default_settings() {
     Settings s;
     s.controls[kCtlCross] = {pad(host::kPadA), key("Z")};
@@ -622,7 +692,7 @@ std::string settings_text(const Settings& s) {
         "# The DualShock 3. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
-        "#                 Guide LB RB LT RT L3 R3 (LT and RT give L2 and R2 their pressure: throttle and brake)\n"
+        "#                 Guide LB RB LT RT L3 R3 (LT and RT give L2 and R2 their pressure: the brake and throttle in the game's controller configurations D and E)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3 or F11: they're the program's)\n"
         "#   mouse         the mouse's left button\n"

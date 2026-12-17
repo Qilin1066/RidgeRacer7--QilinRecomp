@@ -3,6 +3,7 @@
 
 #include "build.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -70,6 +71,27 @@ std::optional<DolphinTool> flatpak_dolphin() {
     return std::nullopt;
 }
 
+// The folders in `base` whose names start with "dolphin" (any case), and the
+// Dolphin-x64 inside each, newest-named first: where Windows' "Extract All"
+// puts Dolphin's download ("Downloads/dolphin-2509-x64/Dolphin-x64"), and
+// winget's package folder. One level only, and at most a few hundred entries
+// looked at, so a full Downloads folder costs nothing noticeable.
+[[maybe_unused]] void add_dolphin_folders(std::vector<fs::path>& out, const fs::path& base) {  // used on Windows
+    std::error_code ec;
+    std::vector<fs::path> found;
+    int looked = 0;
+    for (auto it = fs::directory_iterator(long_path(base), fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator() && looked < 512; it.increment(ec), ++looked) {
+        const fs::path name = it->path().filename();
+        if (lower(show(name)).starts_with("dolphin") && it->is_directory(ec)) found.push_back(base / name);
+    }
+    std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) { return show(a.filename()) > show(b.filename()); });
+    for (const fs::path& folder : found) {
+        out.push_back(folder);
+        out.push_back(folder / "Dolphin-x64");
+    }
+}
+
 // Where Dolphin installs (or is commonly unpacked to: Windows' download is a
 // folder that goes anywhere).
 std::vector<fs::path> install_places() {
@@ -87,6 +109,16 @@ std::vector<fs::path> install_places() {
                              "Desktop/Dolphin-x64", "Documents/Dolphin-x64", "Dolphin"});
     out.emplace_back("C:/Dolphin-x64");
     out.emplace_back("C:/Dolphin");
+    // A folder named dolphin-something directly in one of these folders.
+    const auto search_env = [&](const char* name, std::initializer_list<const char*> subs) {
+        const std::string base = environment(name);
+        if (base.empty()) return;
+        for (const char* sub : subs) add_dolphin_folders(out, *sub ? from_utf8(base) / from_utf8(sub) : from_utf8(base));
+    };
+    search_env("USERPROFILE", {"Downloads", "Desktop", "Documents", ""});
+    search_env("ProgramFiles", {""});
+    search_env("LOCALAPPDATA", {"Programs", "Microsoft/WinGet/Packages"});
+    add_dolphin_folders(out, "C:/");
 #elif defined(__APPLE__)
     out.emplace_back("/Applications/Dolphin.app/Contents/MacOS");
     from_env("HOME", {"Applications/Dolphin.app/Contents/MacOS"});
@@ -252,6 +284,13 @@ bool has_extension(const std::vector<std::string>& extensions, const fs::path& p
     return false;
 }
 
+// "wbfs": a path's extension, lower case, without its dot.
+std::string ext_of(const fs::path& path) {
+    std::string ext = lower(show(path.extension()));
+    if (ext.starts_with('.')) ext.erase(0, 1);
+    return ext;
+}
+
 template <typename IsWhole>
 std::optional<fs::path> cached_disc(const std::vector<fs::path>& places, std::string_view source, IsWhole is_whole) {
     for (const fs::path& place : places) {
@@ -386,6 +425,53 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
 }
 
+// native_images: the kit's own recompiler unpacks the image, as above, into
+// discs/<disc ID>-<key> (checked against its own fst.bin, as Dolphin's
+// are). `declined`: set when it exits 4, an image it can't read itself (an
+// encrypted Wii disc), for DolphinTool to unpack instead.
+std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::path& image, bool& declined) {
+    declined = false;
+    const auto info = image_info(image);
+    if (!info) return std::unexpected(info.error());
+    const auto input_identity = extraction_input(*info);
+    if (!input_identity) return std::unexpected(input_identity.error());
+    const std::string name = show(info->path.filename());
+    const auto extractor = sha256_file(kit.qilin());
+    if (!extractor) return std::unexpected(extractor.error());
+    const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
+    const std::vector<fs::path> places = disc_places(kit, image);
+    const auto is_whole = [](const fs::path& folder) { return disc_id(folder).has_value() && check_unpacked(folder).has_value(); };
+    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+    const auto discs = place_with_room(places, space_needed(info->size, true), "Unpacking " + name);
+    if (!discs) return std::unexpected(discs.error());
+    const auto stage = extraction_stage(*discs);
+    if (!stage) return std::unexpected(stage.error());
+    const RemoveStage cleanup{*stage};
+    const fs::path staging = *stage / "output";
+    Command command = tool(kit.qilin(), {"extract", show(info->path), "--out", show(staging)}, *discs, *stage / "extract.log");
+    command.err = *stage / "extract-errors.log";
+    const auto code = run(command);
+    if (!code) return std::unexpected("The disc reader couldn't start: " + code.error() + ".");
+    for (const auto& log : {command.out, command.err})
+        if (const auto content = read_file(log, 4 * 1024 * 1024)) (void)write_file(*discs / log.filename(), *content);
+    if (*code == 4) {
+        declined = true;
+        return std::unexpected(std::string("declined"));
+    }
+    const std::string said = std::string(trim(tail(command.err, 3)));
+    if (*code != 0)
+        return std::unexpected("Couldn't read " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) +
+                               " If Dolphin can't start it either, the image is damaged: make it again from your disc.");
+    if (const auto whole = check_unpacked(staging); !whole)
+        return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
+    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being read. Choose it again.");
+    const auto id = disc_id(staging);
+    if (!id) return std::unexpected(name + "'s sys/boot.bin doesn't name a disc.");
+    const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
+    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
+    return publish_disc(staging, *stage, *discs, key, from, image_record, places, is_whole);
+}
+
 }  // namespace
 
 bool is_disc_image(const Kit& kit, const fs::path& path) {
@@ -393,6 +479,8 @@ bool is_disc_image(const Kit& kit, const fs::path& path) {
     if (kit.extract_disc_images) return kit.input_extensions.empty() || has_extension(kit.input_extensions, path);
     return !kit.disc_images.empty() && has_extension(kit.disc_images, path);
 }
+
+bool is_native_image(const Kit& kit, const fs::path& path) { return is_file(path) && has_extension(kit.native_images, path); }
 
 std::optional<DolphinTool> dolphin_at(const fs::path& path) {
     if (is_file(path)) {
@@ -409,12 +497,17 @@ std::optional<DolphinTool> dolphin_at(const fs::path& path) {
     return tool_in(path);
 }
 
-std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
+std::optional<DolphinTool> named_dolphin_tool(const Kit& kit) {
     if (const std::string set = environment("QILIN_DOLPHIN_TOOL"); !set.empty())
         if (auto t = dolphin_at(from_utf8(set))) return t;
     if (const auto text = read_file(remembered_file(kit)))
         if (const std::string_view line = trim(*text); !line.empty())
             if (auto t = dolphin_at(from_utf8(line))) return t;
+    return std::nullopt;
+}
+
+std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
+    if (auto t = named_dolphin_tool(kit)) return t;
 #if defined(_WIN32)
     constexpr char kSeparator = ';';
 #else
@@ -501,7 +594,7 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
 }
 
 std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
-                                                       const fs::path& image) {
+                                                       const fs::path& image, bool frontend) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
     const auto input_identity = extraction_input(*info);
@@ -516,11 +609,15 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     };
     if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
 
-    const auto dolphin = configured ? configured : find_dolphin_tool(kit);
-    if (!dolphin)
-        return std::unexpected("To read " + image_words(kit) + " the launcher uses Dolphin's DolphinTool, and it can't find Dolphin on this computer. "
-                               "Drag Dolphin (Dolphin.exe, or the folder it's in) onto this window, or choose it with the button, then choose the "
-                               "image again. Or extract the disc in Dolphin and choose that folder.");
+    // The player's choice, else Dolphin's own release (fetched once), else an installed Dolphin.
+    std::optional<DolphinTool> dolphin = configured ? configured : named_dolphin_tool(kit);
+    std::string fetch_failed;
+    if (!dolphin) {
+        if (auto fetched = fetch_dolphin_tool()) dolphin = *fetched;
+        else fetch_failed = fetched.error();
+    }
+    if (!dolphin) dolphin = find_dolphin_tool(kit);
+    if (!dolphin) return std::unexpected(dolphin_missing(kit, frontend, ext_of(image), fetch_failed));
 
     // Where there is room: DolphinTool says nothing when a write fails (a
     // full drive leaves files empty and it still "finishes successfully").
@@ -540,7 +637,8 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     args.emplace_back("-o");
     args.push_back(show(staging));
     for (const char* a : {"-p", "DATA", "-q"}) args.emplace_back(a);
-    const Command command = tool(dolphin->exe, std::move(args), discs, *stage / "unpack.log");
+    Command command = tool(dolphin->exe, std::move(args), discs, *stage / "unpack.log");
+    command.build_tool = false;
     const auto said = [&] {
         const std::string last = std::string(trim(tail(command.out, 3)));
         return last.empty() ? std::string() : " Dolphin said: " + last;
@@ -550,9 +648,13 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     for (int attempt = 1;; ++attempt) {
         remove_quietly(staging);
         const auto code = run(command);
-        if (const auto content = read_file(command.out, 4 * 1024 * 1024)) (void)write_file(discs / command.out.filename(), *content);
+        if (const auto content = read_file(command.out, 4 * 1024 * 1024))
+            (void)write_file(discs / command.out.filename(), std::string(kDolphinNote) + ": " + show(dolphin->exe) + "\n" + *content);
         if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin->exe) + "): " + code.error() + ".");
-        if (*code != 0) return std::unexpected("Dolphin couldn't unpack " + name + "." + said());
+        if (*code != 0)
+            return std::unexpected("Dolphin couldn't unpack " + name + "." + said() +
+                                   " If Dolphin itself can't start it either, the image is damaged: in Dolphin, right-click the game, "
+                                   "Properties, Verify tab, Verify Integrity, and dump the disc again if it fails.");
         if (!is_folder(data)) return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
         const auto whole = check_unpacked(data);
         if (whole) break;
@@ -575,12 +677,37 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     return publish_disc(data, *stage, discs, key, from, image_record, places, is_whole);
 }
 
+std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view extension, std::string_view why) {
+#if defined(_WIN32)
+    const std::string program = "Dolphin.exe";
+#elif defined(__APPLE__)
+    const std::string program = "Dolphin.app";
+#else
+    const std::string program = "dolphin-emu";
+#endif
+    const std::string image = extension.empty() ? image_words(kit) : "a ." + std::string(extension) + " file";
+    std::string out = "To read " + image + " this download uses Dolphin's disc tool, on this computer (nothing is uploaded). ";
+    if (fetched_dolphin_folder().empty())
+        out += "Dolphin has no portable build for this system to download, and no Dolphin is installed here: install it (" +
+               std::string(kDolphinDownload) + ", or Flatpak: flatpak install flathub org.DolphinEmu.dolphin-emu) and choose the image again.";
+    else
+        out += "It is downloaded once from dolphin-emu.org, and that didn't work" + (why.empty() ? std::string() : " (" + std::string(why) + ")") +
+               ". Check the internet connection and choose the image again.";
+    if (!kit.native_images.empty())
+        out += " A " + list_extensions(kit.native_images) + " image needs no Dolphin: this download reads it itself (Dolphin on any computer "
+               "makes one: right-click the game, Convert File, RVZ).";
+    out += " An installed Dolphin works too: ";
+    if (frontend) out += "pick it (" + program + ", or the folder it's in) in the Dolphin row and run the setup again.";
+    else out += "drag " + program + ", or the folder it's in, onto this window, and choose the image again.";
+    return out;
+}
+
 std::string image_words(const Kit& kit) {
     const auto& extensions = kit.extract_disc_images ? kit.input_extensions : kit.disc_images;
     return extensions.empty() ? "a file" : "a " + list_extensions(extensions) + " file";
 }
 
-Prepared prepare_input(const Kit& kit, const fs::path& chosen) {
+Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend) {
     Prepared p;
     p.input = chosen;
     if (kit.extract_disc_images) {
@@ -598,6 +725,12 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen) {
     }
     if (kit.disc_images.empty()) return p;
     if (!is_disc_image(kit, chosen)) {
+        // The folder Dolphin's Extract Entire Disc was given holds the partitions
+        // (DATA, and UPDATE or CHANNEL): the game is in DATA, so that is used.
+        if (std::error_code ec; !fs::is_directory(chosen / "sys", ec) && fs::is_regular_file(chosen / "DATA" / "sys" / "main.dol", ec)) {
+            p.input = chosen / "DATA";
+            return p;
+        }
         if (const auto shown = dolphin_at(chosen)) {
             p.input.clear();
             if (const auto saved = remember_dolphin_tool(kit, *shown); !saved) {
@@ -610,7 +743,21 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen) {
         return p;
     }
     p.input.clear();
-    const auto folder = unpack_disc_image(kit, std::nullopt, chosen);
+    if (has_extension(kit.native_images, chosen)) {
+        bool declined = false;
+        const auto read = extract_natively(kit, chosen, declined);
+        if (read) {
+            p.input = *read;
+            p.unpacked = true;
+            return p;
+        }
+        if (!declined) {
+            p.ok = false;
+            p.message = read.error();
+            return p;
+        }
+    }
+    const auto folder = unpack_disc_image(kit, dolphin, chosen, frontend);
     if (!folder) {
         p.ok = false;
         p.message = folder.error();

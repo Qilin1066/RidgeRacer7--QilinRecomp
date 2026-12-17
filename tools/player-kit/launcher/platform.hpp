@@ -64,6 +64,11 @@ std::string environment(const char* name);
 // ~/.local/share on Linux (as host/src/paths.cpp has it). Empty if unknown.
 std::filesystem::path user_data_base();
 
+// Windows: the system's own font folder (GetWindowsDirectoryW's Fonts, which
+// needs no environment: a launcher started from Git Bash or MSYS has
+// SYSTEMROOT and WINDIR in capitals). Empty elsewhere.
+std::filesystem::path system_fonts_folder();
+
 // Replaces `to` with `from` in one step (a rename over it).
 std::expected<void, std::string> rename_over(const std::filesystem::path& from, const std::filesystem::path& to);
 // Publishes a complete staged file only if the destination is free.

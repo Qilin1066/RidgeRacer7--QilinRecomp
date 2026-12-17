@@ -6,22 +6,33 @@
 // discs/<key> (<key> from the image's path, size and time); that folder is
 // then the input. The same image chosen again is not unpacked again.
 //
-// game.txt's `dolphin_images` (with input = folder): a .wbfs, .iso or .rvz is unpacked
-// by the player's own Dolphin, its DolphinTool (`extract`, the game's DATA
-// partition), into the data folder's discs/<disc ID>-<image key>, and that folder is then
-// the input, as one extracted by hand in Dolphin would be. The launcher
-// carries no disc reader and no Nintendo key: reading the disc is Dolphin's.
+// game.txt's `dolphin_images` (with input = folder): a disc image with one
+// of these extensions (wbfs;iso;rvz;wia;gcz;ciso) is unpacked into the data
+// folder's discs/<disc ID>-<image key>, and that folder is then the input, as
+// one extracted by hand in Dolphin would be. Those also in `native_images`
+// (rvz;wia: images that hold the game's data unencrypted) the kit's own
+// recompiler unpacks, `{qilin} extract <image> --out <folder>`; it exits 4
+// for an image it can't read itself, which then goes to Dolphin's disc tool
+// like the rest. The launcher carries no disc reader and no Nintendo key:
+// reading an encrypted disc is DolphinTool's.
 //
-// Dolphin is found where it installs, on PATH, through $QILIN_DOLPHIN_TOOL,
-// or where the player showed it once (Dolphin.exe, DolphinTool.exe, the
-// folder they are in, or Dolphin.app, dropped onto the window or chosen),
-// which is remembered in the data folder's dolphin-tool.txt.
+// DolphinTool, in this order: the one the player named (RecompLauncher's
+// --dolphin=<path>, $QILIN_DOLPHIN_TOOL, or Dolphin.exe, DolphinTool.exe,
+// their folder or Dolphin.app dropped onto the window once, remembered in
+// the data folder's dolphin-tool.txt); then Dolphin's own release, fetched
+// once from dl.dolphin-emu.org (dolphin_fetch.cpp: pinned to kDolphinVersion
+// and its SHA-256, into <LOCALAPPDATA>/qilin/tools, shared by every game;
+// Windows and macOS); then a Dolphin installed here (on PATH, where Dolphin
+// installs, a dolphin-something folder one level inside Downloads, the
+// Desktop, Documents, Program Files, C:\ or winget's packages, or Flatpak).
+// The player installs nothing and opens nothing.
 #pragma once
 
 #include <expected>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kit.hpp"
@@ -36,15 +47,20 @@ struct DolphinTool {
 // Whether `path` is a file with one of the kit's dolphin_images extensions
 // (with extract_disc_images: one of its input_extensions).
 bool is_disc_image(const Kit& kit, const std::filesystem::path& path);
+// Whether it is one of those the kit's own recompiler reads (native_images).
+bool is_native_image(const Kit& kit, const std::filesystem::path& path);
 
 // The DolphinTool that `path` shows: DolphinTool.exe or dolphin-tool itself,
 // Dolphin.exe (or dolphin-emu) with it beside it, the folder holding it, or
 // Dolphin.app. Nothing for anything else (an extracted disc's folder too).
 std::optional<DolphinTool> dolphin_at(const std::filesystem::path& path);
 
-// The DolphinTool to use: $QILIN_DOLPHIN_TOOL, the one the player showed,
-// on PATH, or where Dolphin installs. Nothing if Dolphin can't be found.
+// The DolphinTool the player named ($QILIN_DOLPHIN_TOOL, or the one shown
+// once), else one installed here (on PATH, where Dolphin installs). Nothing
+// if there is none: the fetched one is apart (below).
 std::optional<DolphinTool> find_dolphin_tool(const Kit& kit);
+// The one the player named only.
+std::optional<DolphinTool> named_dolphin_tool(const Kit& kit);
 std::expected<void, std::string> remember_dolphin_tool(const Kit& kit, const DolphinTool& tool);
 
 // Checks an unpacked disc's folder (sys, files) against its own
@@ -53,8 +69,35 @@ std::expected<void, std::string> check_unpacked(const std::filesystem::path& fol
 
 // Reuses an extraction of this image when its content identity and files still match.
 // If there is no cache entry, uses the configured DolphinTool or finds one.
+// `frontend`: started by RecompLauncher, which has no window to drag Dolphin
+// onto (its Dolphin row, recomplauncher.json's `dolphin` input, instead).
 std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
-                                                                  const std::filesystem::path& image);
+                                                                  const std::filesystem::path& image, bool frontend = false);
+
+// Where a player gets Dolphin.
+inline constexpr std::string_view kDolphinDownload = "https://dolphin-emu.org/download/";
+
+// The Dolphin release fetched for its disc tool (dolphin_fetch.cpp).
+inline constexpr std::string_view kDolphinVersion = "2609";
+// What the launcher says (the log, the progress line) when it reads a disc
+// with it: the player is told, not asked.
+inline constexpr std::string_view kDolphinNote =
+    "Reading the disc with Dolphin's disc tool (downloaded once from dolphin-emu.org, GPL)";
+// <LOCALAPPDATA>/qilin/tools/dolphin-<version> (macOS: under ~/Library/
+// Application Support); empty where Dolphin has no portable build (Linux).
+std::filesystem::path fetched_dolphin_folder();
+// DolphinTool from there, if it has been fetched.
+std::optional<DolphinTool> fetched_dolphin_tool();
+// The same, downloading, checking and unpacking it first if it isn't there
+// ($QILIN_DOLPHIN_ARCHIVE: a copy of the download to use instead;
+// $QILIN_DOLPHIN_FETCH=0: never download). Why not, when it can't.
+std::expected<DolphinTool, std::string> fetch_dolphin_tool();
+
+// What to say when no DolphinTool could be had: why the fetch failed
+// (`why`), what still works (the kit's native_images, an extracted folder)
+// and, last, how to show an installed Dolphin (`frontend`: RecompLauncher's
+// Dolphin row). `extension`: the image's ("wbfs"), or empty for the kit's list.
+std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view extension = {}, std::string_view why = {});
 
 // What the launcher makes of a chosen or dropped path before identify. For
 // a kit without dolphin_images or extract_disc_images, the path as it is. Dolphin shown: it is
@@ -67,9 +110,12 @@ struct Prepared {
     bool ok = true;
     std::string message;
 };
-Prepared prepare_input(const Kit& kit, const std::filesystem::path& chosen);
+// `dolphin`: the DolphinTool to use (RecompLauncher's --dolphin), else it is found.
+Prepared prepare_input(const Kit& kit, const std::filesystem::path& chosen, const std::optional<DolphinTool>& dolphin = std::nullopt,
+                       bool frontend = false);
 
 // "a .wbfs, .iso or .rvz file": the kit's dolphin_images, for messages.
+// (native_images are among them.)
 std::string image_words(const Kit& kit);
 
 }  // namespace qilin::launcher

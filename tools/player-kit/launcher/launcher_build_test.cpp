@@ -311,6 +311,19 @@ void test_crash_report(Kit kit) {
         CHECK(!fs::exists(packed_capture / latest.filename()));
         CHECK(fs::is_regular_file(*report));
     }
+    // The host's own names (host/src/capture.cpp): the time, then the process, a tick and a serial.
+    const fs::path hosted = captures / "capture-20261224-050607-4242-123456789-0.tar";
+    put(hosted, "host capture bytes");
+    put(captures / "capture-20261225-050607x.tar", "not a capture name\n");
+    const auto hosted_report = save_crash_report(kit, 6);
+    CHECK(hosted_report && fs::is_regular_file(*hosted_report));
+    if (hosted_report) {
+        const fs::path packed_capture = kit.work / "extracted-hosted";
+        fs::create_directory(packed_capture);
+        CHECK(unpack(*hosted_report, packed_capture, kit.work / "unpack-hosted.log").has_value());
+        CHECK(read_file(packed_capture / hosted.filename()) == "host capture bytes");
+        CHECK(!fs::exists(packed_capture / prefixed.filename()));
+    }
 
     // Older launches can leave names reserved by their temporary folders.
     // Exhaust those names in the current seconds without creating any archives.
@@ -532,6 +545,10 @@ int main(int argc, char** argv) {
         };
         CHECK(error("prepare_shaders=yes\n") == "kit/game.txt says prepare_shaders = yes (0 or 1). Unpack the download again.");
         CHECK(error("extract_disc_images=1\n") == "kit/game.txt has extract_disc_images = 1, which needs input = either. Unpack the download again.");
+        CHECK(error("input=folder\ndolphin_images=wbfs;iso\nnative_images=rvz\n") ==
+              "kit/game.txt has native_images = rvz, each of which must be in dolphin_images too. Unpack the download again.");
+        const auto native = with("input=folder\ndolphin_images=wbfs;rvz;wia\nnative_images=rvz;wia\n");
+        CHECK(native && (native->native_images == std::vector<std::string>{"rvz", "wia"}));
         CHECK(error("input=both\n") == "kit/game.txt says input = both (file, folder or either). Unpack the download again.");
         CHECK(error("data_folder=elsewhere\n").starts_with("kit/game.txt says data_folder = elsewhere (user or beside)"));
         CHECK(error("crash_captures=../outside\n").starts_with("kit/game.txt says crash_captures = ../outside"));
@@ -890,7 +907,9 @@ int main(int argc, char** argv) {
     CHECK(!check_input(kit, top / "missing.cue").ok);
     CHECK(check_input(kit, top / "missing.cue").message.starts_with("Can't find"));
     put(top / "notes.txt", "right");
-    CHECK(check_input(kit, top / "notes.txt").message.starts_with("That's not your disc. Choose your disc's .cue file"));
+    CHECK(check_input(kit, top / "notes.txt").message.starts_with("That's a .txt file, and this download reads .cue, .gdi or .chd files. Choose your disc's .cue file"));
+    put(top / "no extension", "right");
+    CHECK(check_input(kit, top / "no extension").message.starts_with("That's not your disc. Choose your disc's .cue file"));
     CHECK(check_input(kit, top / "kit").message.starts_with("That's a folder"));
     CHECK(input_name_ok(kit, "a.CUE") && input_name_ok(kit, "a.gdi") && input_name_ok(kit, "a.chd") && !input_name_ok(kit, "a.bin"));
     {
@@ -910,6 +929,26 @@ int main(int argc, char** argv) {
         put(other, "wrong");
         const auto r = build_game(kit, other, progress, cancel, options);
         CHECK(!r && r.error().starts_with("This is Other Game (Europe)."));
+    }
+    // identify's definite answer is kept for an input (and recompiler) unchanged for over two
+    // seconds, and asked again once the input changes.
+    {
+        const fs::path kept = top / "kept answer.cue";
+        put(kept, "right");
+        std::this_thread::sleep_for(std::chrono::milliseconds(3100));
+        CHECK(check_input(kit, kept).ok);
+        const fs::path cache = kit.work / "logs" / "identify-cache.txt";
+        auto text = read_file(cache).value_or("");
+        const auto said = text.rfind("This is Fixture");
+        CHECK(said != std::string::npos);
+        if (said != std::string::npos) {
+            CHECK(write_file(cache, text.substr(0, said) + "Kept from before.").has_value());
+            const InputCheck again = check_input(kit, kept);
+            CHECK(again.ok && again.code == 0 && again.message == "Kept from before.");
+        }
+        put(kept, "wrong");
+        const InputCheck changed = check_input(kit, kept);
+        CHECK(!changed.ok && changed.code == 3 && changed.message.starts_with("This is Other Game (Europe)."));
     }
 
     // A second kit: everything game.txt can say beyond the defaults.
@@ -1150,9 +1189,10 @@ int main(int argc, char** argv) {
             // Chosen with Alpha's button, it is still Beta's disc.
             CHECK(identify_input(kits, disc_b, 0).game == 1);
             CHECK(identify_input(kits, disc_a, 1).game == 0);
-            // Another region of one of them: that game is named, and what is needed.
+            // Another region of one of them: that game's own identify says it (its words name what the
+            // copy needs, a plan or the hashes to report), not the general "This download is for ...".
             const Routed eu = identify_input(kits, disc_eu);
-            CHECK(eu.game < 0 && eu.check.message == "This is Alpha (Europe), X-2 version 2. This download is for Alpha (USA), A-1 version 1.");
+            CHECK(eu.game < 0 && eu.check.code == 3 && eu.check.message == "This is Alpha (Europe), not Alpha (USA).");
             const Routed other = identify_input(kits, disc_other);
             CHECK(other.game < 0 && other.check.message == "This is Gamma (Japan), X-2 version 2. This download is for Alpha (USA), A-1 version 1 or Beta (USA), B-1.");
             // Chosen with a game's own button: that game's identify says it.
@@ -1484,6 +1524,13 @@ int main(int argc, char** argv) {
         const auto empty_link = build_game(kit, disc, counters, cancel, opts);
         set_env("QILIN_STUB_EMPTY_LINK", nullptr);
         CHECK(!empty_link && empty_link.error().find("the linker produced no executable") != std::string::npos);
+        // A compile that fails because the drive filled up says so, not only "failed (exit code 1)".
+        fs::remove_all(kit.cache(), ec);
+        set_env("QILIN_STUB_DISK_FULL", "1");
+        const auto disk_full = build_game(kit, disc, counters, cancel, opts);
+        set_env("QILIN_STUB_DISK_FULL", nullptr);
+        CHECK(!disk_full && disk_full.error().find("failed (exit code 1). The disk is full: ") != std::string::npos &&
+              disk_full.error().find("Free some space there") != std::string::npos);
         CHECK(fs::file_size(output) == fs::file_size(saved));
         fs::remove(saved, ec);
     }
@@ -1568,6 +1615,8 @@ int main(int argc, char** argv) {
         put(image, "wiiimage first");
         CHECK(is_disc_image(ik, image) && !is_disc_image(kit, image) && !is_disc_image(ik, disc));
         // Dolphin shown by its tool, its program beside it, or their folder.
+        // Never downloaded here: the fetch is tested apart, below.
+        set_env("QILIN_DOLPHIN_FETCH", "0");
         CHECK(dolphin_at(tool_path) && dolphin_at(tool_path)->exe == tool_path);
         CHECK(dolphin_at(program) && dolphin_at(program)->exe == tool_path);
         CHECK(dolphin_at(dolphin) && dolphin_at(dolphin)->exe == tool_path);
@@ -1576,6 +1625,19 @@ int main(int argc, char** argv) {
         // Shown once: remembered.
         const Prepared shown = prepare_input(ik, dolphin);
         CHECK(shown.ok && shown.input.empty() && shown.message.starts_with("Found Dolphin"));
+        // The folder Dolphin extracted the whole disc into (its partitions): DATA is the game.
+        {
+            const fs::path parts = top / "partitions";
+            fs::create_directories(parts / "DATA" / "sys");
+            fs::create_directories(parts / "UPDATE" / "sys");
+            put(parts / "DATA" / "sys" / "main.dol", "dol");
+            const Prepared data = prepare_input(ik, parts);
+            CHECK(data.ok && data.input == parts / "DATA" && !data.unpacked);
+            fs::create_directories(parts / "sys");
+            put(parts / "sys" / "main.dol", "dol");  // a sys of its own: taken as it is
+            CHECK(prepare_input(ik, parts).input == parts);
+            fs::remove_all(parts, ec);
+        }
         const auto found = find_dolphin_tool(ik);
         CHECK(found && found->exe == tool_path);
         // Unpacked into discs/<disc ID>, whole, nothing left half-done.
@@ -1650,6 +1712,82 @@ int main(int argc, char** argv) {
         // A folder, or a kit without images: the path as it is.
         CHECK(prepare_input(ik, top).input == top && prepare_input(kit, image).input == image);
         CHECK(fs::exists(changed.input, ec));
+
+        // An image identify can read and that isn't the game's: refused before
+        // Dolphin runs, with what it is; one it can't read, or the game's, isn't.
+        const fs::path other_image = top / "other game.wbfs";
+        put(other_image, "wrong image");
+        const auto refused = refused_image({ik}, other_image);
+        CHECK(refused && refused->code == 3 && refused->message.starts_with("This is Other Game (Europe)."));
+        CHECK(!refused_image({ik}, image) && !refused_image({ik}, top) && !refused_image({kit}, other_image));
+        put(other_image, "right image");
+        CHECK(!refused_image({ik}, other_image));
+        // Dropped onto a list of games: what it is, which game, and the image's kind.
+        put(other_image, "wrong image");
+        Kit ik2 = ik;
+        ik2.game = "second-fixture";
+        const auto listed = refused_image({ik, ik2}, other_image);
+        CHECK(listed && listed->message.find("T-1 version 1.050, a .wbfs image. This download is for ") != std::string::npos);
+
+        // native_images: the kit's own recompiler reads them (the stub's
+        // `extract`), into discs/<disc ID>-<key>; one it declines (exit 4, an
+        // encrypted image) goes to DolphinTool.
+        Kit nk = ik;
+        nk.disc_images = {"wbfs", "iso", "rvz"};
+        nk.native_images = {"rvz"};
+        const fs::path native = top / "native.rvz";
+        put(native, "nativeimage");
+        CHECK(is_native_image(nk, native) && !is_native_image(nk, image) && !is_native_image(ik, native));
+        const Prepared read = prepare_input(nk, native);
+        if (!read.ok) std::printf("%s\n", read.message.c_str());
+        CHECK(read.ok && read.unpacked && show(read.input.filename()).starts_with("FXTE01-") && check_unpacked(read.input).has_value());
+        const Prepared read_again = prepare_input(nk, native);
+        CHECK(read_again.ok && read_again.input == read.input);
+        const fs::path encrypted = top / "encrypted.rvz";
+        put(encrypted, "wiiimage encrypted");
+        const Prepared handed_on = prepare_input(nk, encrypted);
+        CHECK(handed_on.ok && handed_on.unpacked && handed_on.input != read.input && check_unpacked(handed_on.input).has_value());
+        const fs::path broken = top / "broken.rvz";
+        put(broken, "not a disc");
+        const Prepared refused_native = prepare_input(nk, broken);
+        CHECK(!refused_native.ok && refused_native.message.starts_with("Couldn't read broken.rvz"));
+
+        // No Dolphin at all: why the fetch failed, what needs none, how to show one.
+        const std::string window = dolphin_missing(nk, false, "wbfs", "no connection"), frontend = dolphin_missing(ik, true);
+        CHECK(window.starts_with("To read a .wbfs file this download uses Dolphin's disc tool") &&
+              window.find("onto this window") != std::string::npos && window.find("nothing is uploaded") != std::string::npos &&
+              window.find("A .rvz image needs no Dolphin") != std::string::npos);
+        if (!fetched_dolphin_folder().empty()) CHECK(window.find("(no connection)") != std::string::npos);
+        CHECK(frontend.starts_with("To read a .wbfs or .iso file") && frontend.find("in the Dolphin row") != std::string::npos &&
+              frontend.find("onto this window") == std::string::npos && frontend.find("needs no Dolphin") == std::string::npos);
+
+        // The fetch: a download that isn't the pinned release is refused, and
+        // nothing is left behind (a copy stands in for the download).
+        {
+            const std::string old_appdata = environment("LOCALAPPDATA"), old_home = environment("HOME");
+            const fs::path appdata = top / "fetch appdata";
+            set_env("LOCALAPPDATA", show(appdata).c_str());
+            set_env("HOME", show(appdata).c_str());
+            const fs::path fake = top / "fake dolphin.7z";
+            put(fake, "not Dolphin");
+            set_env("QILIN_DOLPHIN_ARCHIVE", show(fake).c_str());
+            const auto off = fetch_dolphin_tool();
+            CHECK(!off && off.error().find("QILIN_DOLPHIN_FETCH=0") != std::string::npos);
+            set_env("QILIN_DOLPHIN_FETCH", nullptr);
+            const auto fetched = fetch_dolphin_tool();
+            CHECK(!fetched);
+            if (!fetched_dolphin_folder().empty()) {
+                CHECK(fetched.error().find("isn't the file this launcher expects") != std::string::npos);
+                CHECK(fs::is_empty(fetched_dolphin_folder().parent_path(), ec) && !fs::exists(fetched_dolphin_folder(), ec));
+            } else {
+                CHECK(fetched.error().find("no portable build") != std::string::npos);
+            }
+            set_env("QILIN_DOLPHIN_ARCHIVE", nullptr);
+            set_env("QILIN_DOLPHIN_FETCH", "0");
+            set_env("LOCALAPPDATA", old_appdata.empty() ? nullptr : old_appdata.c_str());
+            set_env("HOME", old_home.empty() ? nullptr : old_home.c_str());
+        }
+        set_env("QILIN_DOLPHIN_FETCH", nullptr);
     }
 
     // extract_disc_images (input = either): the kit's own extractor unpacks
@@ -1713,7 +1851,7 @@ int main(int argc, char** argv) {
         CHECK(!failed.ok && failed.input.empty() && failed.message.starts_with("Couldn't extract bad.xiso (exit code 1). stub: not a disc image"));
         // A folder is taken as it is; input = either takes both kinds.
         CHECK(prepare_input(ek, first.input).input == first.input);
-        CHECK(check_input(ek, disc).message.starts_with("That's not your disc."));
+        CHECK(check_input(ek, disc).message.starts_with("That's a .cue file, and this download reads .iso or .xiso files."));
         CHECK(fs::exists(modified.input, ec) && fs::exists(separate.input, ec));
     }
 

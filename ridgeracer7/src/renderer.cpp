@@ -1217,6 +1217,7 @@ void renderer_set_original_display(bool original) { g_original_display.store(ori
 std::atomic<float> g_widescreen{1.0f};
 std::atomic<uint32_t> g_display_width{0}, g_display_height{0};
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
+float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
 void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
 }
@@ -1612,7 +1613,7 @@ void write_back_pages(uint64_t from, uint64_t to) {
         const std::lock_guard lock(*r.queue);
         host::check(vkQueueSubmit(gpu.queue, 1, &submit, r.demand_fence), "vkQueueSubmit");
     }
-    host::check(vkWaitForFences(gpu.device, 1, &r.demand_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    host::wait_fence(gpu.device, r.demand_fence, "the renderer's work a read of a surface waits for");
     host::check(vkResetFences(gpu.device, 1, &r.demand_fence), "vkResetFences");
     for (SurfaceEntry* s : due) {
         if (!s->coherent) {
@@ -1999,7 +2000,7 @@ void finish_batch(Renderer& r, Renderer::Batch& b) {
     if (!b.submitted) return;
     const host::Gpu& gpu = *r.gpu;
     const Clock::time_point wait_start = Clock::now();
-    host::check(vkWaitForFences(gpu.device, 1, &b.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    host::wait_fence(gpu.device, b.fence, "a batch of the game's drawing");
     host::check(vkResetFences(gpu.device, 1, &b.fence), "vkResetFences");
     g_stats.wait_ns += since(wait_start);
     b.submitted = false;
@@ -3784,7 +3785,7 @@ void renderer_clear(const Clear& c) {
 void begin_flip_commands(Renderer& r) {
     const host::Gpu& gpu = *r.gpu;
     if (r.flip_submitted) {
-        host::check(vkWaitForFences(gpu.device, 1, &r.flip_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        host::wait_fence(gpu.device, r.flip_fence, "the game's last frame");
         host::check(vkResetFences(gpu.device, 1, &r.flip_fence), "vkResetFences");
         r.flip_submitted = false;
     }
@@ -3935,7 +3936,7 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     dependency.memoryBarrierCount = 1, dependency.pMemoryBarriers = &to_host_barrier;
     vkCmdPipelineBarrier2(r.flip_cmd, &dependency);
     submit_flip_commands(r);
-    host::check(vkWaitForFences(gpu.device, 1, &r.flip_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    host::wait_fence(gpu.device, r.flip_fence, "the game's last frame");
     if (!r.frame_readback_coherent) {
         const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, r.frame_readback.memory, 0, VK_WHOLE_SIZE};
         host::check(vkInvalidateMappedMemoryRanges(gpu.device, 1, &range), "vkInvalidateMappedMemoryRanges");

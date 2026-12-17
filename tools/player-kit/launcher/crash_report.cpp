@@ -71,7 +71,10 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
         if (stamp.starts_with("capture-")) stamp.erase(0, 8);
         // A directory beside a TAR means the runtime did not finish packing it.
-        if (!capture_timestamp(stamp) || stamp < latest_time || (stamp == latest_time && archive)) continue;
+        // The host's names go on after the time (capture-<date>-<time>-<process>-<tick>-<serial>,
+        // host/src/capture.cpp): only the time is checked, so those count too (none did).
+        const bool timed = capture_timestamp(std::string_view(stamp).substr(0, 15)) && (stamp.size() == 15 || stamp[15] == '-');
+        if (!timed || stamp < latest_time || (stamp == latest_time && archive)) continue;
         std::error_code item_error;
         if (archive) {
             const auto size = entry.file_size(item_error);

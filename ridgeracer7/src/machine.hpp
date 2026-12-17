@@ -51,6 +51,13 @@ std::span<const NativeImport> usbd_imports();     // usbd.cpp
 std::span<const NativeImport> mempool_imports();  // mempool.cpp
 std::span<const NativeImport> gcm_imports();      // gcm.cpp
 std::span<const NativeImport> savedata_imports();  // savedata.cpp
+// The game's own controller configuration (its Options, Controller, Controller 1: A to E, as 1 to 5), as its save
+// (BLJS10001GAME's GAME, the USA's and Japan's program both) held it when the game last read or wrote it; 0 while that
+// isn't known (before the save is read, or another release's save). savedata.cpp. Changed in the game's options, it is
+// known here once the game saves.
+int game_controller_config();
+// The configuration in a GAME file's first `size` bytes (its byte at 0x109, read off saves made with each), or 0.
+int controller_config_in_save(const uint8_t* game, size_t size);
 std::span<const NativeImport> film_imports();  // film.cpp
 std::span<const NativeImport> atrac_imports();  // atrac.cpp
 std::span<const NativeImport> rtc_imports();  // rtc.cpp
@@ -125,6 +132,9 @@ void report_uncaught();
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();
 void profile_report();
+// Where each guest thread is (inside which system call, or out of which last), one log line a thread, as RR7_WATCH
+// says it: for a start that has shown no picture for a while (main.cpp's watchdog).
+void log_guest_threads();
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
@@ -177,6 +187,9 @@ void set_audio_volume(unsigned percent, bool muted);
 // Widescreen (renderer_set_widescreen): the game's cameras given an aspect `wide` times its 16:9, so that its projection
 // (and what it culls) sees that much wider, the height kept. Before run.
 void set_aspect_patch(float wide);
+// Whether this program's cameras' 16:9 is where widescreen looks for it (each known build's place: the USA's and Japan's
+// 01.02, Asia's being Japan's program). Another build is played at 16:9 rather than stopped.
+bool camera_aspect_known(const qilin::Elf& elf);
 void audio_report();
 // The console's time zone and summer time, in minutes (sysutil.cpp's settings).
 int32_t console_time_zone_minutes();

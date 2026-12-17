@@ -33,9 +33,12 @@ void check(bool condition, const char* message) {
     std::_Exit(1);
 }
 
+// Every use waits for something the mixer thread does: up to 30 s, a bound on a hang. 200 tries of 1 ms (about
+// 200 ms) ran out when other builds kept the mixer thread from a core.
 template <typename Predicate>
 bool wait_for(Predicate predicate) {
-    for (int tries = 0; tries < 200 && !predicate(); ++tries) std::this_thread::sleep_for(1ms);
+    const auto until = std::chrono::steady_clock::now() + 30s;
+    while (!predicate() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(1ms);
     return predicate();
 }
 

@@ -594,6 +594,17 @@ void test_ios() {
     CHECK(!disc_files("disc.cue", "FILE track.bin BINARY\nREM malformed" + std::string(1, '\0')));
     CHECK(disc_files("disc.gdi", "1\n1\t0 4 2048 \"track one.bin\" 4294967296\n").has_value());
     CHECK(!disc_files("disc.cue", "REM nothing\n").has_value());
+    // A track name that isn't UTF-8 (a legacy code page's byte): an error, not an exception.
+    {
+        bool threw = false;
+        std::expected<std::filesystem::path, std::string> legacy;
+        try {
+            legacy = resolve_disc_track_reference(std::filesystem::temp_directory_path(), "Piste \xE9.bin");
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw && !legacy.has_value());
+    }
     CHECK(!disc_files("disc.cue", "FILE \"track.bin\"BINARY\n").has_value());
     const auto windows_path = disc_files("disc.cue", "FILE Tracks\\Track One.bin BINARY\n");
     CHECK(windows_path && *windows_path == (std::vector<std::string>{"disc.cue", "Tracks/Track One.bin"}));

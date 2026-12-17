@@ -1,6 +1,7 @@
 #include "title.hpp"
 
 #include <algorithm>
+#include <vector>
 #include <cstdlib>
 #include <cstring>
 
@@ -89,6 +90,21 @@ std::expected<GameFiles, std::string> find_game(const fs::path& given) {
         // The disc's folder, PS3_GAME, or USRDIR.
         fs::path ps3_game = folder_in(game, "PS3_GAME");
         fs::path usrdir = folder_in(ps3_game.empty() ? game : ps3_game, "USRDIR");
+        // The folder above the disc's (where the copy was put, Downloads or Games, say): the one game folder in it.
+        // (A choice one level too high said there was no PS3 game there.)
+        if (ps3_game.empty() && usrdir.empty() && file_in(game, "EBOOT.BIN").empty() && program_in(game).empty()) {
+            std::vector<fs::path> discs;
+            for (fs::directory_iterator it(game, ec), end; !ec && it != end; it.increment(ec))
+                if (std::error_code dir_ec; it->is_directory(dir_ec) && !folder_in(it->path(), "PS3_GAME").empty()) discs.push_back(it->path());
+            if (discs.size() == 1) return find_game(discs.front());
+            if (discs.size() > 1) {
+                std::ranges::sort(discs);
+                std::string names;
+                for (const fs::path& d : discs) names += (names.empty() ? "" : ", ") + utf8_path(d.filename());
+                return std::unexpected("no EBOOT.BIN in " + utf8_path(game) + " itself, and more than one game folder in it (" + names +
+                                       "): give the one to use");
+            }
+        }
         if (ps3_game.empty() && !usrdir.empty()) ps3_game = game;
         if (usrdir.empty()) {
             usrdir = game;
@@ -140,6 +156,7 @@ fs::path disc_folder(const GameFiles& files) {
 // This port's data folder, as qilin::host::user_folder (host/src/paths.cpp) finds it, without making it.
 fs::path user_data_folder() {
     if (fs::path p = env_path("RIDGERACER7_SAVE_DIR"); !p.empty()) return p;
+    if (fs::path p = env_path("QILIN_SAVE_DIR"); !p.empty()) return p;  // (the launcher's)
 #if defined(_WIN32)
     const fs::path base = env_path("LOCALAPPDATA");
 #elif defined(QILIN_IOS)

@@ -149,6 +149,23 @@ extern "C" void __gcov_dump(void);
 
 void set_aspect_patch(float wide) { g_aspect_patch = wide; }
 
+namespace {
+// The 16:9 the game's cameras are made with (a float), and where each known build keeps it: the race's views' and a view's
+// defaults' (the USA's 01.02 below; Japan's 01.02 has the same functions 0xa4 bytes on, reading it from 004b17b0 and
+// 004b18dc: 000cbe4c, 000cc1b8, 000cff9c).
+constexpr uint32_t kAspect16By9 = 0x3FE38E39u;
+constexpr std::array<std::array<uint32_t, 2>, 2> kCameraAspects{{{0x004B17A8u, 0x004B18D4u}, {0x004B17B0u, 0x004B18DCu}}};
+}  // namespace
+
+bool camera_aspect_known(const qilin::Elf& elf) {
+    return std::ranges::any_of(kCameraAspects, [&](const std::array<uint32_t, 2>& places) {
+        return std::ranges::all_of(places, [&](uint32_t at) {
+            const auto bytes = elf.bytes_at(at, 4);
+            return bytes.size() == 4 && (uint32_t{bytes[0]} << 24 | uint32_t{bytes[1]} << 16 | uint32_t{bytes[2]} << 8 | bytes[3]) == kAspect16By9;
+        });
+    });
+}
+
 void exit_process(int code) {
     trace::write();
     audio_report();
@@ -259,14 +276,17 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     // Widescreen: the 16:9 the game's cameras are made with: the race's views (fn_000CBD08, fn_000CC078) and a view's
     // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,
     // x as cot(fov / 2) / aspect: a wider aspect sees wider, the height kept. Checked to be the game's own first.
+    // (Each build's place, Japan's too: the USA's alone stopped the Japanese disc with widescreen on. main.cpp keeps a build
+    // whose place isn't known at 16:9: camera_aspect_known.)
     if (g_aspect_patch > 1.0f) {
         const float aspect = 16.0f / 9.0f * g_aspect_patch;
         uint32_t bits = 0;
         std::memcpy(&bits, &aspect, 4);
-        for (const uint32_t at : {0x004B17A8u, 0x004B18D4u}) {
-            if (load32(at) != 0x3FE38E39u) fatal("the game's camera aspect isn't at %08x: widescreen can't be had", at);
-            store32(at, bits);
-        }
+        const auto places = std::ranges::find_if(kCameraAspects, [](const std::array<uint32_t, 2>& at) {
+            return std::ranges::all_of(at, [](uint32_t a) { return load32(a) == kAspect16By9; });
+        });
+        if (places == kCameraAspects.end()) fatal("the game's camera aspect isn't where widescreen looks for it: widescreen can't be had");
+        for (const uint32_t at : *places) store32(at, bits);
         qilin::rt::log("widescreen: the game's cameras made with an aspect of %.4f", static_cast<double>(aspect));
     }
 

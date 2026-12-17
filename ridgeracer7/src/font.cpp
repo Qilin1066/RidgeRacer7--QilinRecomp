@@ -559,7 +559,7 @@ bool copy_coverage(uint8_t* out, const FT_Bitmap& bitmap) {
 
 // cellFontRenderCharGlyphImage(font, character, surface, float x, float y, CellFontGlyphMetrics* metrics, CellFontImageTransInfo* info)
 //
-// Draws the glyph with its origin at (x, y) and leaves it with the renderer, one byte of coverage to
+// Draws the glyph on the line whose top left is (x, y) and leaves it with the renderer, one byte of coverage to
 // a pixel. It does not write to the surface: `info` tells the game what to copy where, already cut to
 // the surface's scissor: the image's address, bytes to a row, width and height, then the address in
 // the surface of its first pixel and the surface's bytes to a row. (Read off the game's own copying loop.)
@@ -605,8 +605,11 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
     }
     const FT_Bitmap& bitmap = glyph->bitmap;
     const uint32_t width = bitmap.width, height = bitmap.rows;
-    // Where it goes, and what the scissor leaves of it.
-    const int64_t left = static_cast<int64_t>(x) + glyph->bitmap_left, top = static_cast<int64_t>(y) - glyph->bitmap_top;
+    // Where it goes, and what the scissor leaves of it. (x, y) is the top left of the glyph's line: its baseline is the
+    // font's ascender below (cellFontGetHorizontalLayout's baseline). Taken as the baseline itself, the glyphs sat a line
+    // too high and the scissor cut them away: the player's name on "Welcome to Ridge State, ...!" showed as specks.
+    const int64_t baseline = static_cast<int64_t>(y) + (font->faces[0]->size->metrics.ascender + 63) / 64;
+    const int64_t left = static_cast<int64_t>(x) + glyph->bitmap_left, top = baseline - glyph->bitmap_top;
     const int64_t x0 = std::min(load32(surface + 20), surface_w), y0 = std::min(load32(surface + 24), surface_h);
     const int64_t x1 = std::min(load32(surface + 28), surface_w), y1 = std::min(load32(surface + 32), surface_h);
     const int64_t cut_left = std::max(left, x0), cut_top = std::max(top, y0);

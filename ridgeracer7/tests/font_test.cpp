@@ -144,7 +144,8 @@ int main() {
     refuse = true;
     check(call(draw, {font, 65, surface, 0, 0, metrics, info}, 0, 8) == 0x80540023u, "glyph allocation failure returns to the guest");
     refuse = false;
-    check(call(draw, {font, 65, surface, 0, 0, metrics, info}, 0, 8) == 0, "draw bitmap glyph");
+    // (x, y) is the top left of the glyph's line: its baseline is the font's ascent (8) below, so the 8-pixel A is at row 0.
+    check(call(draw, {font, 65, surface, 0, 0, metrics, info}, 0, 0) == 0, "draw bitmap glyph");
     const auto image = rr7::load32(info);
     check(rr7::load32(info + 4) == 8 && rr7::load32(info + 8) == 8 && rr7::load32(info + 12) == 8 &&
           rr7::load32(info + 16) == pixels && memory.at(image) == 0 && memory.at(image + 3) == 255,

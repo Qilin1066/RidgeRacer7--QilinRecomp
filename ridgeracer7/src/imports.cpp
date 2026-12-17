@@ -41,6 +41,12 @@ void sys_ppu_thread_get_id(Cpu& c) {
 // sys_process_exit(status): the process ends.
 void sys_process_exit(Cpu& c) { exit_process(static_cast<int>(c.r[3])); }
 
+// sys_prx_exitspawn_with_level(level): the libraries' (PRX modules') end before the process's, which the game's exit() calls
+// first (000103c8, from its exit at 000103f0) and then goes on to end the process. The system's libraries are the
+// runtime's own here and there are no modules of the game's to end: nothing to do. (It stopped the game as it ended,
+// with "doesn't provide yet" in place of the game's own exit.)
+void sys_prx_exitspawn_with_level(Cpu& c) { c.r[3] = kOk; }
+
 // cellSysmoduleLoadModule(id), cellSysmoduleUnloadModule(id)
 // On a console these load one of the system's libraries into the process. Here every system
 // library is part of the runtime already, so there is nothing to load: the call succeeds, and
@@ -61,6 +67,7 @@ constexpr NativeImport kImports[] = {
     {"sysPrxForUser", "sys_time_get_system_time", sys_time_get_system_time},
     {"sysPrxForUser", "sys_ppu_thread_get_id", sys_ppu_thread_get_id},
     {"sysPrxForUser", "sys_process_exit", sys_process_exit},
+    {"sysPrxForUser", "sys_prx_exitspawn_with_level", sys_prx_exitspawn_with_level},
 };
 
 }  // namespace

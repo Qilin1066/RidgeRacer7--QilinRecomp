@@ -5,6 +5,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "kernel.hpp"
@@ -199,4 +200,19 @@ int main() {
               rr7::load32(state) == UINT32_MAX, "NP offline queries preserve guest output");
     check(call(np_term) == 0 && call(offline_queries.front(), {state}) == 0x8002aa01,
           "NP offline queries honor teardown");
+
+    // The system's error dialog (OK) and taking a dialog away (both stopped the game).
+    constexpr auto open_error = "cellMsgDialogOpenErrorCode", abort_dialog = "cellMsgDialogAbort";
+    check(call(abort_dialog) == 0x8002b302, "abort with no dialog");
+    check(call(open_error, {0x8002b402u, UINT32_MAX, 55}) == 0x8002b301, "error dialog with a bad function");
+    check(call(open_error, {0x8002b402u, 200, 55}) == 0 && call(open_error, {1, 200, 55}) == 0x8002b105, "error dialog, busy");
+    const size_t before = callbacks.size();
+    const uint64_t third = rr7::take_dialog(text, buttons);
+    check(third && buttons == 2 && text.find("8002B402") != std::string::npos, "error dialog shown with its code and OK");
+    rr7::answer_dialog(third, 1);
+    check(call(poll) == 0 && callbacks.size() == before + 1 && callbacks.back()[0] == 1000 && callbacks.back()[2] == 1 && callbacks.back()[3] == 55,
+          "error dialog answered");
+    check(call(open_error, {1, 200, 0}) == 0 && call(abort_dialog) == 0 && call(poll) == 0 && callbacks.size() == before + 1,
+          "abort closes without calling the dialog's function");
+    check(call(open, {0, 300, 200, 12}) == 0 && call(abort_dialog) == 0, "a dialog opens after an abort");
 }

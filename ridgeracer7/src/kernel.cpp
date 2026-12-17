@@ -129,17 +129,21 @@ void thread_leaves() {
     if (--t_native_depth == 0) switch_point();
 }
 
+void log_guest_threads() {
+    const std::lock_guard lock(g_where_mutex);
+    for (const Where& w : g_where) {
+        const char* const what = w.what.load();
+        qilin::rt::log("watch: thread %08x, %llu calls to the system; %s%s (%u), called from %08x", w.thread, static_cast<unsigned long long>(w.calls.load()),
+                       what ? "inside " : "in the game's own code, last out of ", what ? what : "its last call", w.number.load(), w.from.load());
+    }
+}
+
 void start_watch() {
     const char* const seconds = std::getenv("RR7_WATCH");
     if (!seconds) return;
     std::thread([wait = std::atoi(seconds)] {
         std::this_thread::sleep_for(std::chrono::seconds(wait));
-        const std::lock_guard lock(g_where_mutex);
-        for (const Where& w : g_where) {
-            const char* const what = w.what.load();
-            qilin::rt::log("watch: thread %08x, %llu calls to the system; %s%s (%u), called from %08x", w.thread, static_cast<unsigned long long>(w.calls.load()),
-                           what ? "inside " : "in the game's own code, last out of ", what ? what : "its last call", w.number.load(), w.from.load());
-        }
+        log_guest_threads();
         qilin::rt::fatal("the watch's %d seconds are over", wait);
     }).detach();
 }

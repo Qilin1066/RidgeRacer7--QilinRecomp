@@ -442,6 +442,8 @@ if(QILIN_HOST)
     add_executable(qilin_paths_test host/tests/paths_test.cpp)
     target_link_libraries(qilin_paths_test PRIVATE qilin_host qilin_warnings)
     add_test(NAME qilin_paths_test COMMAND qilin_paths_test)
+    # QILIN_SAVE_DIR, as the player kit's launcher passes the data folder (RIDGERACER7_SAVE_DIR unset).
+    add_test(NAME qilin_paths_launcher_test COMMAND qilin_paths_test launcher)
     # One copy of the game to a data folder (paths.hpp's lock; Billy Hatcher's test).
     add_executable(qilin_folder_lock_test host/tests/folder_lock_test.cpp)
     target_link_libraries(qilin_folder_lock_test PRIVATE qilin_host qilin_warnings)
@@ -581,7 +583,9 @@ target_include_directories(ridgeracer7_audio_import_test PRIVATE recomp/src ridg
 target_link_libraries(ridgeracer7_audio_import_test PRIVATE qilin_rt qilin_host qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_audio_imports COMMAND ridgeracer7_audio_import_test)
 add_test(NAME ridgeracer7_audio_without_output COMMAND ridgeracer7_audio_import_test failed-output)
-set_tests_properties(ridgeracer7_audio_imports PROPERTIES TIMEOUT 10)
+# Up to 3.7 s measured (2026-12-17) while a parallel build loaded every core; it waits up to 30 s for the mixer thread
+# (a bound on a hang), so the limit covers that.
+set_tests_properties(ridgeracer7_audio_imports ridgeracer7_audio_without_output PROPERTIES TIMEOUT 60)
 if(WIN32)
     target_link_libraries(ridgeracer7_machine PRIVATE dbghelp)  # (RR7_PROFILE's host threads' names: host_profile.cpp)
 endif()
@@ -663,6 +667,12 @@ target_include_directories(ridgeracer7_save_files_test PRIVATE runtime/include r
 target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)
 set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 20)
+add_executable(ridgeracer7_savedata_test ridgeracer7/tests/savedata_test.cpp ridgeracer7/src/savedata.cpp ridgeracer7/src/save_files.cpp
+    host/src/cache_file.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_savedata_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_savedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_savedata_test COMMAND ridgeracer7_savedata_test)
+set_tests_properties(ridgeracer7_savedata_test PROPERTIES TIMEOUT 20)
 # The game's own program (main.cpp: its window, the settings menu, the game's thread), all but the lifted code. Linked
 # with stand-ins for that code (tools/player-kit/link_check.cpp) it shows that everything the game needs is built and
 # links, on every system CI builds (and the player kit is this library and what it links).

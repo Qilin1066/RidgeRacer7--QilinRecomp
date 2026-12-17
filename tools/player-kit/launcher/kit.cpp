@@ -221,6 +221,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     if (k.extract_disc_images && k.input != InputKind::Either) return bad("has extract_disc_images = 1, which needs input = either");
     if (k.input != InputKind::Folder) k.input_extensions = split_extensions(get("input_extensions", kDefaultExtensions));
     k.input_noun = get("input_noun", k.input == InputKind::Folder ? "game folder" : "disc");
+    k.build_time = get("build_time", "a few minutes, up to 15 on a slower computer");
     if (k.input_noun.empty()) return bad("has an empty input_noun");
     std::string hint;
     if (k.input == InputKind::Folder) hint = "Choose the folder that holds your " + k.input_noun + ".";
@@ -233,6 +234,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.input_hint = get("input_hint", hint);
     k.disc_images = split_extensions(get("dolphin_images"));
     if (!k.disc_images.empty() && k.input != InputKind::Folder) return bad("has dolphin_images, which needs input = folder");
+    k.native_images = split_extensions(get("native_images"));
+    for (const std::string& extension : k.native_images)
+        if (std::find(k.disc_images.begin(), k.disc_images.end(), extension) == k.disc_images.end())
+            return bad("has native_images = " + get("native_images") + ", each of which must be in dolphin_images too");
 
     // The commands: identify, the recompiler's steps, the game's arguments.
     k.identify = get("identify", kDefaultIdentify);

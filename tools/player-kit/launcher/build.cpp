@@ -2,6 +2,7 @@
 #include "build.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -408,6 +409,38 @@ std::string show_bytes(std::uintmax_t bytes) {
     return text;
 }
 
+// "drive C:" or "the disk holding <folder>", and what to do there, for messages about room.
+std::string disk_of(const fs::path& work) {
+#if defined(_WIN32)
+    return "drive " + show(work.root_name().empty() ? work.root_path() : work.root_name());
+#else
+    return "the disk holding " + show(work);
+#endif
+}
+const char* make_room_advice() {
+#if defined(_WIN32)
+    return "Free some space there (or move this folder to another drive), then try again.";
+#else
+    return "Free some space there, then try again.";
+#endif
+}
+
+// When a step failed because the disk filled up (its log says so, or almost nothing is left
+// where it writes): " The disk is full: ..." to add to the failure, else "". The space is
+// checked once at the start, but other programs, or a bigger build than expected, can use it up.
+std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
+    std::string said = tail(tool_log, 40);
+    for (char& c : said) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const bool log_says = said.find("no space left on device") != std::string::npos || said.find("not enough space on the disk") != std::string::npos ||
+                          said.find("disk quota exceeded") != std::string::npos || said.find("enospc") != std::string::npos;
+    std::error_code ec;
+    const fs::space_info space = fs::space(work, ec);
+    const bool nearly_none = !ec && space.available < (std::uintmax_t{64} << 20);
+    if (!log_says && !nearly_none) return {};
+    return " The disk is full: " + disk_of(work) + " has " + (ec ? std::string("almost nothing") : show_bytes(space.available)) + " free. " +
+           make_room_advice();
+}
+
 std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // What the link reads (the library, the flags), what decides the lifted
     // code (qilin.exe), the compiler and headers, game.txt and this launcher.
@@ -699,6 +732,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 const Source& s = *misses[i];
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
+                std::string disk_full;  // read from the compiler's output before the log takes it
                 settled([&] {
                     rm.clear();
                     fs::remove(long_path(object), rm);
@@ -710,6 +744,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
                     const auto result = run(cc);
+                    if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
                 }();
@@ -718,7 +753,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     const std::lock_guard lock(error_mutex);
                     if (!broken.exchange(true)) {
                         const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
-                        error = "Compiling " + s.name + " failed (" + reason + ")." + job.see_log;
+                        error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full + job.see_log;
                     }
                     return;
                 }
@@ -913,18 +948,9 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const std::uintmax_t have = size_under(work / "gen") + size_under(work / "obj");
         const std::uintmax_t want = options.need_bytes.value_or(kit.build_space_mb << 20);
         const std::uintmax_t need = want > have ? want - have : 0;
-        if (space.available < need) {
-#if defined(_WIN32)
-            std::string where = "drive " + show(work.root_name());
-            if (work.root_name().empty()) where = "drive " + show(work.root_path());
-            const char* advice = "Free some space there (or move this folder to another drive), then try again.";
-#else
-            const std::string where = "the disk holding " + show(work);
-            const char* advice = "Free some space there, then try again.";
-#endif
-            return failed("Building the game needs about " + show_bytes(need) + " free on " + where + ", and it has " +
-                          show_bytes(space.available) + " free. " + advice);
-        }
+        if (space.available < need)
+            return failed("Building the game needs about " + show_bytes(need) + " free on " + disk_of(work) + ", and it has " +
+                          show_bytes(space.available) + " free. " + make_room_advice());
     }
     if (cancel) return stopped();
 
@@ -938,6 +964,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (!command)
             return failed(definition_name(kit) + "'s step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
         const auto code = run(*command);
+        const std::string disk_full = code && *code != 0 ? disk_full_note(work, command->out) : std::string();
         log.tool(*command, command->out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         const std::string which = kit.steps.size() == 1 ? std::string()
@@ -947,7 +974,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (*code != 0) {
             const std::string what = kit.steps.size() == 1 && !kit.boot.empty() ? "Recompiling " + kit.the_input() + "'s " + kit.boot
                                                                                 : "Recompiling " + kit.the_input();
-            return failed(what + " failed" + which + " (" + describe_exit(*code) + ")." + kSeeLog);
+            return failed(what + " failed" + which + " (" + describe_exit(*code) + ")." + disk_full + kSeeLog);
         }
         progress.done = static_cast<int>(i + 1);
     }
@@ -1030,11 +1057,12 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         if (!kit.runner_lib.empty()) link.args.push_back(kit_dir + "/" + kit.runner_lib);
         link.args.insert(link.args.end(), libs.begin(), libs.end());
         const auto code = run(link);
+        const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         if (!code || *code != 0 || !nonempty_file(linked)) {
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
-            return failed("Linking the game failed (" + reason + ")." + kSeeLog);
+            return failed("Linking the game failed (" + reason + ")." + disk_full + kSeeLog);
         }
     }
 

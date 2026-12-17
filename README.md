@@ -8,6 +8,25 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 >
 > This is an independent project, not affiliated with or endorsed by Bandai Namco or Sony. *Ridge Racer* is Bandai Namco's trademark and *PlayStation* is Sony's.
 
+## Your disc
+
+**Supported releases**, each pinned by its hashes (`recomp/src/identify.cpp`):
+
+| Disc | Title ID | Version |
+|---|---|---|
+| USA | `BLUS30001` | 01.02 |
+| Japan | `BLJS10001` | 01.02 |
+| Asia | `BCAS20001` | 01.00 |
+| Europe | `BCES00009` | 01.01 |
+
+Another version of these, or another release whose `PARAM.SFO` names the game, is taken unchecked ([below](#your-copy-of-the-game)).
+
+**What to choose:** the disc's folder (the one holding `PS3_GAME`), copied as it is, with `EBOOT.elf`, which RPCS3 decrypts from its `EBOOT.BIN`, in `PS3_GAME/USRDIR`, and the PS3's fonts (`dev_flash`) where the game finds them. A disc image (`.iso`), a PlayStation Store `.pkg` or any single file isn't read. Nothing is uploaded, and the project has no PS3 keys.
+
+**Make one from your own console:** copy your disc's folder and decrypt `EBOOT.BIN` with RPCS3, as [Your copy of the game](#your-copy-of-the-game) says.
+
+**Check your dump:** `PARAM.SFO`'s title ID and version, `EBOOT.BIN`'s SHA-256 (the USA disc's `095ed6cb…d4c0db`), the SHA-256 of `EBOOT.elf`'s loaded segments, the data files (`RR7.DAT` whole) and the fonts. `qilin identify <disc folder> --json` checks them all (the launcher runs it when you choose the folder) and prints, for the USA disc, `This is Ridge Racer 7 (USA), BLUS30001 version 01.02: the right game folder, with its decrypted EBOOT.elf and the PS3's fonts.` Another game is named with its title ID, region and version ("This is <title> (<title ID>, <region>, version <v>). This download is for …").
+
 ## Features
 
 ### Picture
@@ -36,7 +55,7 @@ In F1, tick **Original** to compare with a native-resolution output preview. Unt
 
 ## Status
 
-Runs from start-up through its logos, title film and menus to its first race, with the 3D world drawn, music, films, a controller and saves. Some drawing is still wrong, and it has only been built and run on Windows.
+Runs from start-up through its logos, title film and menus to its races, with the 3D world drawn, music, films, a controller and saves. Some drawing is still wrong. It is developed on Windows; the Linux and macOS downloads are built by CI, and players have raced on an Apple M2 Mac (#12).
 
 | Part | State |
 |---|---|
@@ -46,11 +65,11 @@ Runs from start-up through its logos, title film and menus to its first race, wi
 | SPU decoder and control flow | ✅ 199 instructions, matching objdump; 42 programs, 2,332 functions, 0 unknown words |
 | SPU lifter | ✅ all 2,332 functions lift, 0 differences in 374,784 test runs |
 | RSX shaders | ✅ all 242 translated to SPIR-V at build time and passed by `spirv-val` |
-| Renderer (RSX on Vulkan 1.3) | 🔨 menus and race drawn; a grey patch over the near road (`docs/runtime.md`) |
+| Renderer (RSX on Vulkan 1.3) | 🔨 menus and races drawn; some drawing still wrong (`docs/runtime.md`) |
 | System libraries | 🔨 enough to reach a race; anything missing stops the game by name |
 | Films and sound | ✅ MPEG-2 and ATRAC3plus through FFmpeg's decoders |
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
-| Thread scheduling | 🔨 priorities not honoured yet |
+| Thread scheduling | ✅ two core tokens handed out by the threads' priorities, waiters woken in the order their objects ask (`ridgeracer7/src/kernel_sched.hpp`) |
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, a frame rate of 60 or 120 by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
 | CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
@@ -79,7 +98,7 @@ You need three things, all from your own disc and console software; the project 
 
 Each disc's program is its own, so a game built from one plays only that one (it says so, naming both). Nothing in the tools or the runtime is tied to either program's addresses: the code, the archive's directory, the shaders and the SPU programs are all found by their shape. The language is the console's, `language` in the settings file's `[console]` (or the settings menu): `english` and `japanese` on every disc; `french`, `german`, `spanish` and `italian` on Europe's (another disc shows its English). In Japanese, the Japanese and Asian discs confirm with Circle whatever the console says, as on a Japanese console; Europe's follows the console's `enter_button` (Cross unless set to `circle`). Both programs keep their play data under one name, `BLJS10001GAME`, in the port's one data folder, so a save carries over from one release to the other (tried: the USA disc's save, read by the Japanese disc, its distance driven and its profile kept).
 
-**Other releases** are taken unchecked: another version of any disc, and any other release whose `PARAM.SFO` names the game (Europe's, Asia's, a reprint's), with its `EBOOT.elf` checked against its `EBOOT.BIN` and every step stopping with a clear message on anything it doesn't know. `qilin identify` prints their hashes. If building or playing one stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned too.
+**Other releases** are taken unchecked: another version of any disc, and any other release whose `PARAM.SFO` names the game (a reprint's, or another region's), with its `EBOOT.elf` checked against its `EBOOT.BIN` and every step stopping with a clear message on anything it doesn't know. `qilin identify` prints their hashes. If building or playing one stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned too.
 
 ### Downloadable content (the music packs, stickers and events)
 
@@ -95,6 +114,8 @@ The game then finds the content by itself. A file still encrypted stops the game
 The [Releases](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/releases) page has a download for each system: `RidgeRacer7--QilinRecomp-X.Y.Z-windows-x64.zip`, `-linux-x86_64.tar.gz` (and `-linux-arm64.tar.gz`), and `-macos.dmg` (Apple silicon and Intel). Unpack it, double-click **Play Ridge Racer 7**, and choose your disc's folder: the launcher checks it (`qilin identify`), and the first start builds the game from your copy (it lifts the code of your `EBOOT.elf` and translates its shaders, then compiles that code with the compiler in the download: LLVM-MinGW on Windows, zig's Clang on Linux, Apple's Clang on macOS, which the app offers to install). Then Play. Each download's `README.txt` says the rest.
 
 What a build needs: about 2 GB free on the drive, and memory for each compiler the launcher runs at once (it runs as many as fit, at 900 MB each: the largest of the about 117 files peaks at about 550 MB with Clang). On a desktop PC the first build takes a few minutes; later ones recompile only what changed. The downloads are made by `.github/workflows/player-kit*.yml` (`tools/player-kit/`, the launcher shared with the other QilinRecomp projects in `tools/player-kit/launcher/`); nothing in them is made from the game.
+
+With RecompLauncher, `recomplauncher.json` takes the same four discs: the USA's (`BLUS30001` 01.02), Japan's (`BLJS10001` 01.02), Europe's (`BCES00009` 01.01) and Asia's (`BCAS20001` 01.00).
 
 ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the game's frame rate yet.
 
@@ -143,11 +164,13 @@ A gamepad works as the DualShock 3 in the first port. On the keyboard:
 
 F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its render resolution, its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times, and F9 captures the next frames, the log and the settings into `captures/` for a bug report. The settings are kept in `ridgeracer7.ini`.
 
-Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`.
+In the game, the F1 menu's Controls page shows every control, and the start shows a hint, both for the controller configuration in your save (the game's Options, Controller). A new save uses configuration A: accelerate with Cross (key Z), brake with Square (key A); configurations D and E accelerate with R2 and brake with L2.
+
+Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`, or else `QILIN_SAVE_DIR` (the launcher's).
 
 ### Where your files are
 
-The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into Explorer's address bar), `~/Library/Application Support/qilin/ridgeracer7` on a Mac, and `$XDG_DATA_HOME/qilin/ridgeracer7` on Linux (`~/.local/share/qilin/ridgeracer7` without it); the environment variable `RIDGERACER7_SAVE_DIR` names another. It holds:
+The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into Explorer's address bar), `~/Library/Application Support/qilin/ridgeracer7` on a Mac, and `$XDG_DATA_HOME/qilin/ridgeracer7` on Linux (`~/.local/share/qilin/ridgeracer7` without it); the environment variable `RIDGERACER7_SAVE_DIR` (or else `QILIN_SAVE_DIR`, which the launcher sets) names another. It holds:
 
 | What | Where in the data folder |
 |---|---|

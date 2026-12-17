@@ -62,6 +62,21 @@ bool names_the_game(std::string_view title, std::string_view name) {
     return !title.empty() && squeeze(title) == squeeze(name);
 }
 
+// The region a PS3 title id names: a disc's (BLUS, BCES, ...) or the PlayStation Store's (NPUB, NPEB, ...); empty when
+// it names none it knows.
+std::string_view region_of(std::string_view title_id) {
+    if (title_id.size() < 4) return {};
+    const char r = title_id[0] == 'B' ? title_id[2] : title_id.starts_with("NP") ? title_id[2] : '\0';
+    switch (r) {
+    case 'U': return "USA";
+    case 'E': return "Europe";
+    case 'J': return "Japan";
+    case 'A': case 'H': return "Asia";
+    case 'K': return "Korea";
+    default: return {};
+    }
+}
+
 Identity answer(int code, std::string message) {
     Identity i;
     i.code = code;
@@ -135,9 +150,21 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     needed += ".";
 
     std::error_code ec;
-    if (!fs::is_directory(input, ec))
-        return answer(2, "That isn't a game folder. Choose the folder holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
+    if (!fs::is_directory(input, ec)) {
+        const std::u8string u8 = input.extension().u8string();
+        std::string ext(u8.begin(), u8.end());
+        for (char& c : ext) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+        const std::string what = !fs::exists(input, ec)  ? "That isn't a game folder."
+                                 : ext == ".iso"         ? "That's a disc image (.iso), not a game folder: this download reads the disc's files, not an image."
+                                 : ext == ".pkg"         ? "That's a PlayStation Store package (.pkg), not a game folder: this download reads a disc's files."
+                                                         : "That's a file, not a game folder.";
+        return answer(2, what + " Choose the folder holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
+    }
     const auto files = find_game(input);
+    if (!files && files.error().find("more than one game folder") != std::string::npos)
+        return answer(2, "That folder holds more than one game folder (" +
+                             files.error().substr(files.error().find('(') + 1, files.error().rfind(')') - files.error().find('(') - 1) +
+                             "): choose the one holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
     if (!files || files->usrdir.empty())
         return answer(2, "There's no PS3 game in that folder. Choose the folder holding PS3_GAME (with PS3_GAME/USRDIR/EBOOT.BIN in it), the copy of "
                          "your Ridge Racer 7 disc. " + needed);
@@ -164,7 +191,9 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         if ((b->title_id.empty() ? names_the_game(id.title, b->name) : b->title_id == id.id) && (b->version.empty() || b->version == id.version))
             build = b;
     if (!build) {
-        const std::string what = std::format("{} ({}{})", id.title.empty() ? std::string("a PS3 game") : id.title, id.id.empty() ? "no title id" : id.id,
+        const std::string_view region = region_of(id.id);
+        const std::string what = std::format("{} ({}{}{})", id.title.empty() ? std::string("a PS3 game") : id.title, id.id.empty() ? "no title id" : id.id,
+                                             region.empty() ? std::string() : ", " + std::string(region),
                                              id.version.empty() ? "" : ", version " + id.version);
         return with(3, "This is " + what + ". " + needed);
     }
@@ -199,11 +228,18 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
             }
         }
     }
-    if (elf_path.empty())
-        return with(3, "This is " + what + ", the right game, but the decrypted program, EBOOT.elf, isn't in the folder yet. This project has "
-                       "no PS3 keys and can't decrypt the game, so make EBOOT.elf once with RPCS3: in RPCS3 choose Utilities > Decrypt PS3 Binaries "
-                       "and pick EBOOT.BIN in your game folder's PS3_GAME/USRDIR. RPCS3 writes EBOOT.elf beside it (if it ends up anywhere else, "
-                       "move it into PS3_GAME/USRDIR, beside EBOOT.BIN). Then choose the game folder again.");
+    if (elf_path.empty()) {
+        std::string message = "This is " + what + ", the right game, but the decrypted program, EBOOT.elf, isn't in the folder yet. This project has "
+                              "no PS3 keys and can't decrypt the game, so make EBOOT.elf once with RPCS3: in RPCS3 choose Utilities > Decrypt PS3 "
+                              "Binaries and pick EBOOT.BIN in your game folder's PS3_GAME/USRDIR. RPCS3 writes EBOOT.elf beside it (if it ends up "
+                              "anywhere else, move it into PS3_GAME/USRDIR, beside EBOOT.BIN). Then choose the game folder again.";
+        // The fonts too, said now rather than after EBOOT.elf is made: both come from RPCS3.
+        if (!options.flash || options.flash(*files).empty())
+            message += "\n\nThe PS3's fonts weren't found either. " + how_to_get_fonts() +
+                       "\n\nOr do both at once: put your RPCS3 folder, with the system software installed in it, beside your game folder, "
+                       "named RPCS3. This download then makes EBOOT.elf with it and uses its fonts.";
+        return with(3, std::move(message));
+    }
     const auto elf = Elf::load(elf_path);
     const std::string again = " Make it again with RPCS3 (Utilities > Decrypt PS3 Binaries, then pick EBOOT.BIN in PS3_GAME/USRDIR), then choose the "
                               "game folder again.";

@@ -40,6 +40,8 @@ public:
     bool ok() const { return ok_; }
     // Open and showing: the game is paused under it, and is given no input.
     bool is_open() const { return open_; }
+    // The window closed with the menu open: its changes saved, as its own Close saves them.
+    void save_if_open() { if (open_) save(); }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game's frames have stopped, builds the menu's (or the hint's, or
     // the frame times') drawing.

@@ -6,6 +6,7 @@
 #include <ctime>
 #include <random>
 #include <system_error>
+#include <thread>
 
 #include "imgui.h"
 #include "ios_archive.hpp"
@@ -105,12 +106,18 @@ bool says(std::string_view text, std::string_view what) {
     return std::search(text.begin(), text.end(), what.begin(), what.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
 }
 
+// Starts `open`, waited for on a thread of its own (as open_with_system does), so each click of
+// a button that opens something doesn't leave a zombie until the launcher ends.
+void reap_when_done(const Command& c) {
+    if (auto started = Process::start(c)) std::thread([process = std::move(*started)]() mutable { (void)process.wait(); }).detach();
+}
+
 void open_url(const std::string& url) {
     Command c;
     c.exe = "/usr/bin/open";
     c.args = {url};
     c.build_tool = false;
-    (void)Process::start(c);  // it hands the address over and ends
+    reap_when_done(c);  // it hands the address over and ends
 }
 
 void open_xcode(const std::string& developer_dir) {
@@ -120,7 +127,7 @@ void open_xcode(const std::string& developer_dir) {
     // The Xcode found, or the one the system knows by its identifier.
     if (!developer_dir.empty()) c.args = {fs::path(developer_dir).parent_path().parent_path().string()};
     else c.args = {"-b", "com.apple.dt.Xcode"};
-    (void)Process::start(c);
+    reap_when_done(c);
 }
 
 // The Xcode apps in /Applications (Xcode.app first).

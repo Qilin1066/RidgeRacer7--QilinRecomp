@@ -139,6 +139,8 @@ void renderer_set_original_display(bool original);
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
 // over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
 void renderer_set_widescreen(float wide);
+// How much wider than 16:9 the renderer draws, once started: as asked, or 1 where the GPU's images can't be that wide.
+float renderer_widescreen();
 // Where the 2D goes on the display-sized surfaces (any thread, from the next draw). `mode` 0: a group of 2D draws wholly
 // to one side of the picture (outside its middle fifth: the race's HUD, in its corners) is moved out to that edge of a
 // wider picture; 1: all of it in the middle, the game's 16:9; 2: stretched over the whole width, as the game draws it.

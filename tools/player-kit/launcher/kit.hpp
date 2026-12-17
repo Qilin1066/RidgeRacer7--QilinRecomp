@@ -81,10 +81,17 @@ struct Kit {
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
+    // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
+    // 8-core PC, half an hour or more on a slower one"), shown while it builds.
+    std::string build_time;
     // dolphin_images (input = folder only): disc images, "wbfs;iso;rvz", that
     // the player's Dolphin unpacks into discs/<disc ID>-<image key> to stand for the
     // folder (disc_image.hpp). Empty: folders only.
     std::vector<std::string> disc_images;
+    // native_images (with dolphin_images): those of them the kit's own
+    // recompiler unpacks (`{qilin} extract`), "rvz;wia"; its exit 4 hands one
+    // it can't read to DolphinTool after all.
+    std::vector<std::string> native_images;
     // extract_disc_images (input = either only): a file the player chooses is
     // a disc image the kit's own recompiler unpacks (`{qilin} extract`) into
     // discs/<key>/disc, which is then the input (disc_image.hpp).

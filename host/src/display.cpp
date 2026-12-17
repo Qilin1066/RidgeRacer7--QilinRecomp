@@ -530,7 +530,16 @@ struct Display::Impl {
         sci.imageExtent = next_extent;
         sci.imageArrayLayers = 1;
         sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        sci.preTransform = caps.currentTransform;
+        // Android's compositor turns the picture to the screen (an identity
+        // pre-transform): the game doesn't draw it rotated, and with the
+        // surface's own currentTransform (a phone's 90 degrees in landscape)
+        // it was shown sideways and stretched. The desktops' is identity.
+        sci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                               : caps.currentTransform;
+        // A pre-transform other than the surface's own makes Android answer every acquire and
+        // present with VK_SUBOPTIMAL_KHR: it is what is wanted, so that answer asks for no
+        // rebuild (each one waits for the GPU: three hitches after every rotation or resume).
+        if (sci.preTransform != caps.currentTransform) suboptimal_rebuilds = 3;
         sci.compositeAlpha = detail::swapchain_alpha(caps.supportedCompositeAlpha);
         if (!sci.compositeAlpha) die("the window's surface offers no alpha composition mode");
         sci.presentMode = mode;
@@ -1171,7 +1180,7 @@ void Display::Impl::show(Src main, const Src* second) {
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     if (!rgba || !d.valid_frame_size(width, height)) return;
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     d.upload(d.staging, d.frame, width, height, rgba);
     d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
     d.count_new();
@@ -1180,7 +1189,7 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
     Impl& d = *impl_;
     if (!image || !view || !d.valid_frame_size(width, height)) return;
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     d.show({image, view, width, height, aspect, lines}, nullptr);
     d.count_new();
 }
@@ -1188,7 +1197,7 @@ void Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
 void Display::present_pair(const Frame& main, const Frame& second) {
     Impl& d = *impl_;
     if (!main.rgba || !d.valid_frame_size(main.width, main.height)) return;
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     d.upload(d.staging, d.frame, main.width, main.height, main.rgba);
     const bool second_ok = second.rgba && d.valid_frame_size(second.width, second.height);
     if (second_ok) d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
@@ -1200,7 +1209,7 @@ void Display::present_pair(const Frame& main, const Frame& second) {
 void Display::present_images(const Drawn& main, const Drawn& second) {
     Impl& d = *impl_;
     if (!main.image || !main.view || !d.valid_frame_size(main.width, main.height)) return;
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     const Impl::Src b{second.image, second.view, second.width, second.height, second.aspect, second.lines};
     const bool second_ok = second.image && second.view && d.valid_frame_size(second.width, second.height);
     d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, second_ok ? &b : nullptr);
@@ -1234,7 +1243,7 @@ void Display::set_queue_lock(std::mutex* lock) { impl_->queue_lock = lock; }
 
 void Display::present_again() {
     Impl& d = *impl_;
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
         present(1, 1, black, 16.0f / 9.0f, 0);
@@ -1250,7 +1259,7 @@ Gpu& Display::gpu() { return impl_->gpu; }
 std::vector<uint8_t> Display::read_back() {
     Impl& d = *impl_;
     if (d.window) die("read_back is for headless displays");
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     Buffer out = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
@@ -1270,7 +1279,7 @@ std::vector<uint8_t> Display::read_back() {
         const auto q = d.lock_queue();
         check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
     }
-    check(vkWaitForFences(d.gpu.device, 1, &d.done, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(d.gpu.device, d.done, "the window's last picture");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
     std::vector<uint8_t> pixels(p, p + out.size);
     out.destroy(d.gpu);

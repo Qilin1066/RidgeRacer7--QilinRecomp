@@ -50,7 +50,19 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
         p.short_frames.fetch_add(static_cast<uint64_t>(short_bytes / kFrameBytes), std::memory_order_relaxed);
     }
 }
+// SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and drops
+// it), so the card's requests never stop for ready() to see; SDL says so only with this event, which may come on any
+// thread: it only sets a flag here.
+bool SDLCALL removal_watch(void* self, SDL_Event* event) {
+    if (event->type == SDL_EVENT_AUDIO_DEVICE_REMOVED && !event->adevice.recording)
+        static_cast<AudioOut*>(self)->device_removed(event->adevice.which);
+    return true;
+}
 }  // namespace
+
+void AudioOut::device_removed(uint32_t which) {
+    if (which != 0 && which == stream_device_.load(std::memory_order_acquire)) removed_.store(true, std::memory_order_release);
+}
 
 std::vector<std::string> AudioOut::playback_devices() {
     std::vector<std::string> names;
@@ -67,6 +79,7 @@ std::vector<std::string> AudioOut::playback_devices() {
 
 AudioOut::AudioOut(unsigned rate, const std::string& device) : wanted_(device), pulls_(std::make_unique<Pulls>()) {
     rate_ = rate;
+    (void)SDL_AddEventWatch(removal_watch, this);
     open();
 }
 
@@ -112,6 +125,8 @@ bool AudioOut::open() {
         stream_ = nullptr;
         return false;
     }
+    removed_.store(false, std::memory_order_relaxed);
+    stream_device_.store(SDL_GetAudioStreamDevice(stream_), std::memory_order_release);
     fresh_ = true;
     silent_ = 0;
     checked_ = steady_clock::now();
@@ -135,6 +150,7 @@ bool AudioOut::unavailable(const char* why) {
 void AudioOut::lost(const char* why) {
     notes_.push_back("sound: " + (device_.empty() ? std::string("the output") : "\"" + device_ + "\"") + " " + why + " (" + SDL_GetError() +
                      "): opening the system's default device");
+    stream_device_.store(0, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     started_ = false;
@@ -154,6 +170,7 @@ void AudioOut::lost(const char* why) {
 bool AudioOut::ready() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
+    if (stream_ && removed_.exchange(false, std::memory_order_acq_rel)) lost("was disconnected");
     if (stream_ && now - checked_ >= milliseconds(500)) {
         const auto since = now - checked_;
         checked_ = now;
@@ -180,6 +197,7 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
 }
 
 AudioOut::~AudioOut() {
+    SDL_RemoveEventWatch(removal_watch, this);
     if (stream_) SDL_DestroyAudioStream(stream_);
     if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }

@@ -1,0 +1,138 @@
+name: Android APK
+
+# The Android download: an APK that recompiles the player's own disc on the
+# phone (tools/player-kit/build-android-apk.sh). Each release tag builds it,
+# checks the on-device toolchain in an emulator, and attaches it to the
+# release; a manual run, or a push to an android/ branch, builds and checks it only.
+on:
+  push:
+    tags: ['v*']
+    branches: ['android/**']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # the release's download
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: 29.0.14206865
+  ZIG_VERSION: "0.17.1"
+  ZIG_AARCH64_SHA256: a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795
+  ZIG_X86_64_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a   # the self-test APK's, for the x86_64 emulator
+
+jobs:
+  apk:
+    timeout-minutes: 90
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Cache Gradle downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-apk-${{ hashFiles('tools/player-kit/android/**/*.gradle', 'tools/player-kit/android/gradle.properties') }}
+          restore-keys: gradle-apk-
+      - name: Tools
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          mkdir -p ../device-zig
+          for arch in aarch64 x86_64; do
+            name="zig-$arch-linux-$ZIG_VERSION"
+            curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+            if [ $arch = aarch64 ]; then sum=$ZIG_AARCH64_SHA256; else sum=$ZIG_X86_64_SHA256; fi
+            echo "$sum  zig.tar.xz" | sha256sum -c
+            tar xJf zig.tar.xz -C ../device-zig && rm zig.tar.xz
+          done
+          echo "DEVICE_ZIG=$(cd ../device-zig/zig-aarch64-linux-$ZIG_VERSION && pwd)/zig" >> "$GITHUB_ENV"
+          echo "DEVICE_ZIG_X86_64=$(cd ../device-zig/zig-x86_64-linux-$ZIG_VERSION && pwd)/zig" >> "$GITHUB_ENV"
+          # The two Android builds need more room than the system disk has.
+          sudo mkdir -p /mnt/build-android && sudo chown "$USER" /mnt/build-android
+          echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Release key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.QILIN_ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.QILIN_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.QILIN_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.QILIN_ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            [[ "$GITHUB_REF" != refs/tags/v* ]] || { echo "::error::The release key's secrets aren't set"; exit 1; }
+            echo "No release key: the release APK is unsigned"; exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          { echo "QILIN_KEYSTORE=$RUNNER_TEMP/release.jks"; echo "QILIN_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "QILIN_KEY_ALIAS=$KEY_ALIAS"; echo "QILIN_KEY_PASSWORD=$KEY_PASSWORD"; } >> "$GITHUB_ENV"
+      - name: Build the APK
+        run: tools/player-kit/build-android-apk.sh "$VERSION" apk
+      - name: Forget the release key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: apk/*.apk
+          retention-days: 14
+
+  # The toolchain the APK carries, run as the phone runs it, on a program that
+  # isn't the game (DeviceBuild.selfTest): no game data goes to GitHub. The
+  # emulator is x86_64 and runs the ARM64 app and its tools translated.
+  emulator:
+    needs: apk
+    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Self-test in the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          ram-size: 4096M
+          disk-size: 8G
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash tools/player-kit/android-selftest.sh apk/*-android-selftest.apk
+
+  release:
+    needs: [apk, emulator]
+    if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: apk
+      - name: Attach the APK to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The Windows download's workflow makes the release: wait for it.
+          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk

@@ -12,10 +12,28 @@ android {
         resValue 'string', 'qilin_game', 'ridgeracer7'
         minSdk 33
         targetSdk 35
-        versionCode 2
+        // From the release's version, x.y.z as x*1000000 + y*1000 + z: each release
+        // installs over the one before it.
+        versionCode providers.gradleProperty('qilinVersionCode').getOrElse('2').toInteger()
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
-        ndk { abiFilters 'arm64-v8a' }
+        // arm64-v8a for phones; x86_64 only for CI's self-test APK, which the emulator runs natively
+        ndk { abiFilters providers.gradleProperty('qilinAbi').getOrElse('arm64-v8a') }
     }
+    // The release key, the same for every release (and every game), from the
+    // environment CI sets from its secrets; without it the release APK is unsigned.
+    def keystore = System.getenv('QILIN_KEYSTORE')
+    if (keystore) {
+        signingConfigs {
+            release {
+                storeFile file(keystore)
+                storePassword System.getenv('QILIN_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('QILIN_KEY_ALIAS')
+                keyPassword System.getenv('QILIN_KEY_PASSWORD')
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.release
+    }
+    buildFeatures { buildConfig true }
     sourceSets.main.assets.srcDir rootProject.file("${deviceBuilder}/assets")
     sourceSets.main.jniLibs.srcDir rootProject.file("${deviceBuilder}/jniLibs")
     packaging {

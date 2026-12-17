@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- **Android**: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc folder (with your decrypted `EBOOT.elf` and the console's fonts), with no PC step: the recompiler and zig's Clang run on the phone, and the game is linked there. It's signed with the same key every release, so updates install over it; the earlier preview APK must be uninstalled first. The game is now linked without OpenGL ES on Android (it draws with Vulkan), which the phone's link was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`). See the README's "Android".
+
 ## [0.16.5] - 2026-12-16
 
 ### Added

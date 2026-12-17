@@ -329,6 +329,10 @@ if(QILIN_HOST)
         set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
         set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    elseif(ANDROID)
+        # The game draws with Vulkan. SDL's OpenGL ES renderer would need libGLESv2 and libEGL in the link the phone
+        # makes of the game (DeviceBuild.java), which the APK's kit doesn't carry.
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
     endif()
     FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL GIT_TAG release-3.4.20 GIT_SHALLOW ON)
     FetchContent_Declare(VulkanHeaders GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers

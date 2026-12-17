@@ -100,6 +100,12 @@ ARM64 (Raspberry Pi 4 and 5 included) is built, but isn't expected to hold the g
 
 On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**; it copies your game folder across, about 6.7 GB), as the other QilinRecomp projects' do. For this game it is likely to need a **paid Apple Developer Program membership**: for the PS3's 4 GB of address space the app asks iPadOS for a capability (Extended Virtual Addressing) that a free Apple ID may not be able to sign. With a free Apple ID the app is built again without it, and the app says so; the game then says when it starts whether the iPad gave it the address space all the same. `docs/platforms.md` has what is built and what CI checks in the iPad Simulator.
 
+### Android
+
+Each release also has `RidgeRacer7--QilinRecomp-X.Y.Z-android.apk`, which builds the game on the phone itself from your own copy, with no PC step: Android 13 or later, ARM64, with a Vulkan 1.3 driver. Install the APK (allow installs from your browser or file manager when Android asks), open **Ridge Racer 7**, and choose your disc's folder: the one holding `PS3_GAME`, with your decrypted `EBOOT.elf` in `PS3_GAME/USRDIR` and the console's fonts in `dev_flash/data/font` beside it (as above; prepare them on a PC). The app copies it (about 6.7 GB, so the phone needs room for it and the build), checks it, and **Build game** lifts and compiles it on the phone with the compilers in the APK (the recompiler, and zig's Clang); then **Play**, with a game controller. The first build takes a long time on a phone. It is experimental.
+
+The APK is signed with the project's own key, the same for every release, so a newer release installs over an older one and keeps your copied game. An earlier preview APK (before the release ones) was signed differently: uninstall it first. CI builds the APK (`.github/workflows/android-apk.yml`, `tools/player-kit/build-android-apk.sh`) and runs its on-device toolchain in an Android emulator before each release.
+
 ### From the source on Windows
 
 You need Visual Studio 2022 17.10 or newer with **Desktop development with C++** and **C++ CMake tools for Windows**. Add **C++ Clang Compiler for Windows** too and the game is built with Clang, whose code runs the game's SPU programs about 1.6 times as fast (`docs/toolchain.md`).

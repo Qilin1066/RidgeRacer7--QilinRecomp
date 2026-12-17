@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-17
+
 ### Changed
 
 - The log says, at start-up, the graphics driver (its maker's version, the Vulkan it gives and the loader's) and every Vulkan layer the loader offers, marking other programs' overlays and recorders (Steam's overlay and Fossilize, OBS, RivaTuner, Overwolf, Bandicam, ReShade, Epic's overlay, MangoHud), which load into the game unasked; `VK_INSTANCE_LAYERS` and the loader's layer switches too when they are set (#2's log had Steam's Fossilize in it and stopped with nothing said).

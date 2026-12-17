@@ -34,6 +34,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - `qilin identify` (the launcher's check) says everything missing at once: with neither EBOOT.elf nor the PS3's fonts, both are named, with how an RPCS3 folder holding the system software, beside the game folder, does both. The fonts were named only once EBOOT.elf had been made.
 - Choosing the folder above the game's (Downloads, or a folder of games) works: the game folder in it is used, by the launcher's check, the build and the game. It said "There's no PS3 game in that folder"; with more than one game folder there, it names them and asks for one.
 - The README says that `recomplauncher.json` takes all four discs, where the controls are shown in the game (the F1 menu's Controls page, and the hint at the start, for the save's controller configuration: A, a new save's, accelerates with Cross / key Z and brakes with Square / key A), and that `QILIN_SAVE_DIR` names the data folder too.
+### Added
+
+- **Android**: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc folder (with your decrypted `EBOOT.elf` and the console's fonts), with no PC step: the recompiler and zig's Clang run on the phone, and the game is linked there. It's signed with the same key every release, so updates install over it; the earlier preview APK must be uninstalled first. The game is now linked without OpenGL ES on Android (it draws with Vulkan), which the phone's link was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`). See the README's "Android".
 
 ## [0.16.5] - 2026-12-16
 

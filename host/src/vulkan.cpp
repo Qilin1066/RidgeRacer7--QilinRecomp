@@ -334,11 +334,14 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &dp};
         vkGetPhysicalDeviceProperties2(g.physical, &p2);
         const uint32_t api = g.properties.apiVersion, loader = volkGetInstanceVersion(), v = g.properties.driverVersion;
-        char text[512];
-        std::snprintf(text, sizeof text, "%s%s%s (driver version %#x), Vulkan %u.%u.%u, loader %u.%u.%u", dp.driverName[0] ? dp.driverName : "a driver",
-                      dp.driverInfo[0] ? " " : "", dp.driverInfo, v, VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api), VK_API_VERSION_PATCH(api),
-                      VK_API_VERSION_MAJOR(loader), VK_API_VERSION_MINOR(loader), VK_API_VERSION_PATCH(loader));
-        g.driver = text;
+        // The names are the driver's own (up to 256 bytes each): no fixed buffer to cut them short.
+        std::string text = dp.driverName[0] ? std::string(dp.driverName) : std::string("a driver");
+        if (dp.driverInfo[0]) text += std::string(" ") + dp.driverInfo;
+        char numbers[128];
+        std::snprintf(numbers, sizeof numbers, " (driver version %#x), Vulkan %u.%u.%u, loader %u.%u.%u", v, VK_API_VERSION_MAJOR(api),
+                      VK_API_VERSION_MINOR(api), VK_API_VERSION_PATCH(api), VK_API_VERSION_MAJOR(loader), VK_API_VERSION_MINOR(loader),
+                      VK_API_VERSION_PATCH(loader));
+        g.driver = text + numbers;
     }
     if (!g_preferred.empty() && g.name != g_preferred)
         std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());

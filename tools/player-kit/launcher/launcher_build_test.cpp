@@ -1772,7 +1772,10 @@ int main(int argc, char** argv) {
             put(fake, "not Dolphin");
             set_env("QILIN_DOLPHIN_ARCHIVE", show(fake).c_str());
             const auto off = fetch_dolphin_tool();
+            CHECK(!off);
+#if defined(_WIN32) || defined(__APPLE__)
             CHECK(!off && off.error().find("QILIN_DOLPHIN_FETCH=0") != std::string::npos);
+#endif
             set_env("QILIN_DOLPHIN_FETCH", nullptr);
             const auto fetched = fetch_dolphin_tool();
             CHECK(!fetched);

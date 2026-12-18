@@ -277,8 +277,15 @@ void cellSpursJoinTaskset(Cpu& c) {
     std::unique_lock lock(g_mutex);
     if (!g_tasksets.contains(taskset)) qilin::rt::fatal("cellSpursJoinTaskset on %08x, which is no taskset", taskset);
     if (g_tasksets.at(taskset).running != 0) blocking.release();
-    g_changed.wait(lock, [&] { return g_tasksets.at(taskset).running == 0; });
-    g_tasksets.erase(taskset);
+    // (Gone is ended too: another thread joining it erased it, and .at() here threw, ending the program.)
+    g_changed.wait(lock, [&] {
+        const auto it = g_tasksets.find(taskset);
+        return it == g_tasksets.end() || it->second.running == 0;
+    });
+    if (!g_tasksets.erase(taskset)) {
+        c.r[3] = kStat;  // joined by another thread first
+        return;
+    }
     c.r[3] = kOk;
 }
 

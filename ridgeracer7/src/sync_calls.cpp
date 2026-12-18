@@ -424,6 +424,10 @@ void sys_timer_sleep(Cpu& c) {
 
 // sys_time_get_current_time(seconds*, nanoseconds*): the calendar's time, as two 64-bit numbers.
 void sys_time_get_current_time(Cpu& c) {
+    if (!static_cast<uint32_t>(c.r[3]) || !static_cast<uint32_t>(c.r[4])) {  // (written at guest address 0: a fault)
+        c.r[3] = kEfault;
+        return;
+    }
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);
     store64(static_cast<uint32_t>(c.r[3]), static_cast<uint64_t>(seconds.count()));

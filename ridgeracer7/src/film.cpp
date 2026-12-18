@@ -471,9 +471,18 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
     return true;
 }
 
+// Gives a film thread's guest stack back as it returns (leave_guest_thread), after its lock on g_mutex is let go.
+struct LeaveOnReturn {
+    LeaveOnReturn() = default;
+    LeaveOnReturn(const LeaveOnReturn&) = delete;
+    LeaveOnReturn& operator=(const LeaveOnReturn&) = delete;
+    ~LeaveOnReturn() { leave_guest_thread(); }
+};
+
 void demuxer_thread(std::shared_ptr<Demuxer> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     for (;;) {
@@ -718,6 +727,7 @@ constexpr size_t kMostPictures = 4;
 void decoder_thread(std::shared_ptr<Decoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film picture decoder's buffers");
@@ -774,8 +784,13 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
 }
 
 std::shared_ptr<Decoder> decoder_of(uint32_t handle) {
+    // (None: the library's argument error, as the demultiplexer's calls answer. A handle closed already, or never opened,
+    // stopped the game, and two closes at once joined its thread twice.)
     const auto it = g_decoders.find(handle);
-    if (it == g_decoders.end()) fatal("a picture decoder %08x that was never opened", handle);
+    if (it == g_decoders.end()) {
+        qilin::rt::log("(film) a picture decoder %08x that isn't open: the game is told so", handle);
+        return nullptr;
+    }
     return it->second;
 }
 
@@ -810,14 +825,14 @@ void cellVdecOpen(Cpu& c) {
 // cellVdecStartSeq(handle)
 void cellVdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    decoder_of(static_cast<uint32_t>(c.r[3]));
-    c.r[3] = kOk;
+    c.r[3] = decoder_of(static_cast<uint32_t>(c.r[3])) ? kOk : kVdecArgument;
 }
 // cellVdecEndSeq(handle): the sequence ends once what was given is decoded; the callback then gets "sequence done" (2).
 // (The European disc's film player calls it; the others close the decoder straight away.)
 void cellVdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -828,6 +843,7 @@ void cellVdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = decoder_of(static_cast<uint32_t>(c.r[3]));
+        if (!d || d->closing) { c.r[3] = kVdecArgument; return; }  // (closed by another thread already: its thread joined there)
         d->closing = true;
         d->changed.notify_all();
     }
@@ -848,6 +864,7 @@ void cellVdecDecodeAu(Cpu& c) {
     if (!size || size > INT32_MAX || !guest_field(address, size)) { c.r[3] = kVdecAu; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
     d->units.emplace_back(guest_memory() + address, size);
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -858,6 +875,7 @@ void cellVdecGetPicItem(Cpu& c) {
     const auto out = static_cast<uint32_t>(c.r[4]);
     if (!guest_field(out, 4)) { c.r[3] = kVdecArgument; return; }
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
     if (d->pictures.empty()) {
         c.r[3] = kVdecEmpty;
         return;
@@ -907,6 +925,7 @@ void cellVdecGetPicture(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+        if (!d) { c.r[3] = kVdecArgument; return; }
         if (d->pictures.empty()) {
             c.r[3] = kVdecEmpty;
             return;
@@ -1005,6 +1024,7 @@ void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film sound decoder's buffers");
@@ -1069,8 +1089,12 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
 }
 
 std::shared_ptr<SoundDecoder> sound_of(uint32_t handle) {
+    // (As decoder_of: none is the library's argument error.)
     const auto it = g_sound.find(handle);
-    if (it == g_sound.end()) fatal("a sound decoder %08x that was never opened", handle);
+    if (it == g_sound.end()) {
+        qilin::rt::log("(film) a sound decoder %08x that isn't open: the game is told so", handle);
+        return nullptr;
+    }
     return it->second;
 }
 void check_sound_codec(uint32_t type) {
@@ -1105,13 +1129,16 @@ void cellAdecStartSeq(Cpu& c) {
     if (word != 0x84 || downmix != 0 || ats != 1)
         fatal("cellAdecStartSeq for ATRAC3plus with sample format %#x, downmix %u, ATS headers %u (only floats, none, present are taken)", word, downmix, ats);
     const std::lock_guard lock(g_mutex);
-    sound_of(static_cast<uint32_t>(c.r[3]))->channels_out = channels;
+    const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
+    d->channels_out = channels;
     c.r[3] = kOk;
 }
 // cellAdecEndSeq(handle): as cellVdecEndSeq.
 void cellAdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1122,6 +1149,7 @@ void cellAdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = sound_of(static_cast<uint32_t>(c.r[3]));
+        if (!d || d->closing) { c.r[3] = kAdecArgument; return; }  // (closed by another thread already: its thread joined there)
         d->closing = true;
         d->changed.notify_all();
     }
@@ -1145,6 +1173,7 @@ void cellAdecDecodeAu(Cpu& c) {
     if (frame[0] != 0x0f || frame[1] != 0xd0 || size != framed) { c.r[3] = kAdecArgument; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
     d->units.emplace_back(frame, size);
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1155,6 +1184,7 @@ void cellAdecGetPcmItem(Cpu& c) {
     const auto out = static_cast<uint32_t>(c.r[4]);
     if (!guest_field(out, 4)) { c.r[3] = kAdecArgument; return; }
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
     if (d->pcm.empty()) {
         c.r[3] = kAdecEmpty;
         return;
@@ -1171,6 +1201,7 @@ void cellAdecGetPcm(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+        if (!d) { c.r[3] = kAdecArgument; return; }
         if (d->pcm.empty()) {
             c.r[3] = kAdecEmpty;
             return;

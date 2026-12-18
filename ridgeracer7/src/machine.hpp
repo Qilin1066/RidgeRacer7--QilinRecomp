@@ -173,6 +173,10 @@ uint32_t native_function(void (*handler)(Cpu&));
 // For a host thread of the runtime's that must call the game's functions (a handler the game has
 // registered): makes it a guest thread, with an id, a stack and thread-local storage of its own (threads.cpp).
 void become_guest_thread(Cpu& c, uint32_t stack_size, int32_t priority);
+// Its end, before the host thread's (no more calls of the game's functions): its stack is given back for another thread,
+// and the scheduler and the threads' table forget it. (Without it, each film's three threads kept theirs: some 660 films
+// filled the stacks' room, and the game stopped with "no room for another thread's stack".)
+void leave_guest_thread();
 // Calls the game's function behind a descriptor, with the arguments already in the registers.
 void call_descriptor(Cpu& c, uint32_t descriptor);
 // Tells the game of a system event at its next cellSysutilCheckCallback (sysutil.cpp): 0x0101 is "the player asks to quit".

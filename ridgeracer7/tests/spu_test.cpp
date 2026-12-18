@@ -294,6 +294,7 @@ void set_current_thread(uint32_t) {}
 std::span<const qilin::rt::LiftedSpuProgram> spu_programs() { return programs; }
 uint64_t send_event(uint32_t, const Event&) { return kOk; }
 uint64_t receive_event(uint32_t, Event&) { return kEinval; }
+bool event_queue_exists(uint32_t) { return true; }
 uint32_t spurs_port_queue(uint32_t, uint32_t) { return 0; }
 void spurs_task_exited(const SpuTaskSetup&, uint32_t status) {
     check(status == 0, "a task ends with status 0");

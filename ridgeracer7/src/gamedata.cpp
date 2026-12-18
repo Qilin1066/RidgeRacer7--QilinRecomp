@@ -68,12 +68,15 @@ void put_string(uint32_t address, const std::string& text, size_t room) {
 uint32_t folder_kb(const std::filesystem::path& folder) {
     uint64_t kb = 0;
     std::error_code error;
+    // (A file that can't be looked at, one a sync client holds, is left out of the count: it ended the count, and the game
+    // was told -1 kilobytes.)
     for (std::filesystem::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
-        if (!std::filesystem::is_regular_file(it->symlink_status(error))) continue;
-        const auto bytes = it->file_size(error);
-        if (!error) kb = std::min<uint64_t>(0x7fffffffu, kb + bytes / 1024 + (bytes % 1024 != 0));
+        std::error_code entry_error;
+        if (!std::filesystem::is_regular_file(it->symlink_status(entry_error))) continue;
+        const auto bytes = it->file_size(entry_error);
+        if (!entry_error) kb = std::min<uint64_t>(0x7fffffffu, kb + bytes / 1024 + (bytes % 1024 != 0));
     }
-    return error ? UINT32_MAX : static_cast<uint32_t>(kb);
+    return static_cast<uint32_t>(kb);
 }
 
 // Whether the folder's USRDIR holds downloadable content (title.hpp: EDAT files, or RPCS3's decrypted copies of them).

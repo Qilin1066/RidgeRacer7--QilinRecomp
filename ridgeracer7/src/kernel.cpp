@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -141,7 +142,12 @@ void log_guest_threads() {
 void start_watch() {
     const char* const seconds = std::getenv("RR7_WATCH");
     if (!seconds) return;
-    std::thread([wait = std::atoi(seconds)] {
+    // (Digits only: read by atoi, a value that isn't a number was 0 seconds, and the run stopped at once.)
+    char* end = nullptr;
+    const long asked = std::strtol(seconds, &end, 10);
+    if (!std::isdigit(static_cast<unsigned char>(*seconds)) || *end || asked <= 0 || asked > 86400)
+        qilin::rt::fatal("RR7_WATCH is a number of seconds from 1 to 86400, not \"%s\"", seconds);
+    std::thread([wait = static_cast<int>(asked)] {
         std::this_thread::sleep_for(std::chrono::seconds(wait));
         log_guest_threads();
         qilin::rt::fatal("the watch's %d seconds are over", wait);

@@ -58,6 +58,7 @@ namespace stdfs = std::filesystem;
 constexpr uint64_t kEisdir = 0x80010012u, kEnospc = 0x80010023u, kErofs = 0x80010026u, kEacces = 0x80010029u,
                    kEbadf = 0x8001002Au, kEio = 0x8001002Bu, kEmfile = 0x8001002Cu, kEnotdir = 0x8001002Eu,
                    kEnametoolong = 0x80010034u, kEnotmounted = 0x8001003Au;
+constexpr size_t kPathLimit = 1056;  // the most of a path read from the game (a longer one is too long)
 // cellFsOpen's flags.
 constexpr uint32_t kAccessMode = 3, kWriteOnly = 1, kReadWrite = 2, kCreate = 0100, kExclusive = 0200, kTruncate = 01000, kAppend = 02000;
 constexpr uint32_t kKnownFlags = kAccessMode | kCreate | kExclusive | kTruncate | kAppend;
@@ -88,6 +89,12 @@ struct Resolved {
 };
 
 Resolved resolve(const std::string& path) {
+    // A path guest_path cut at its limit (no end found): the system's "name too long", not the file the cut name happens to be.
+    if (path.size() >= kPathLimit) {
+        Resolved too_long;
+        too_long.error = kEnametoolong;
+        return too_long;
+    }
     struct Mount {
         const char* name;
         stdfs::path host;
@@ -143,7 +150,7 @@ Resolved resolve(const std::string& path) {
 
 std::string guest_path(uint32_t address) {
     const char* const p = reinterpret_cast<const char*>(guest_memory() + address);
-    return std::string(p, strnlen(p, 1056));
+    return std::string(p, strnlen(p, kPathLimit));
 }
 
 std::FILE* open_host(const stdfs::path& path, const char* mode) {
@@ -507,7 +514,8 @@ void cellFsOpendir(Cpu& c) {
 // name's length; its name), and 258, the entry's size; or 0 read at the end.
 void cellFsReaddir(Cpu& c) {
     const uint32_t entry = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
-    if (!entry || !out) { c.r[3] = kEfault; return; }
+    // (The entry's 258 bytes inside the guest's 4 GiB, as every other call's pointers are checked.)
+    if (!entry || !out || uint64_t{entry} + 258 > (uint64_t{1} << 32)) { c.r[3] = kEfault; return; }
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], true);
     if (!h) {

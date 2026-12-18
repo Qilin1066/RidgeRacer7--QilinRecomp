@@ -967,7 +967,7 @@ bool Display::poll() {
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};
             if (SDL_GetGamepadSensorData(p, SDL_SENSOR_GYRO, sample, 3) &&
-                std::all_of(std::begin(sample), std::end(sample), [](float axis) { return std::isfinite(axis); })) {
+                std::all_of(std::begin(sample), std::end(sample), [](float component) { return std::isfinite(component); })) {
                 std::copy_n(sample, 3, d.gyro);
                 d.gyro_ready = true;
             }

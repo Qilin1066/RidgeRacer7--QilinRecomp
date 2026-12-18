@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.4] - 2026-12-18
+
+### Fixed
+
+- Fix a GCC build error in the controller gyro sample check.
+
 ## [0.17.3] - 2026-12-18
 
 ### Fixed

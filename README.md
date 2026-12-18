@@ -107,7 +107,7 @@ What the PlayStation Store sold for the game is read from the game's folder on t
 1. Install the content in RPCS3 as for playing it there: **File > Install Packages/Raps/Edats**, with the content's `.pkg` and, if it came with one, its `.rap` licence.
 2. Run `qilin dlc <your RPCS3 folder>` (the folder holding RPCS3's `dev_hdd0`: on Windows the one holding `rpcs3.exe`; Linux `~/.config/rpcs3`; macOS `~/Library/Application Support/rpcs3`; `--rpcs3 <program>` names RPCS3's program when it isn't there). It copies each file into this port's hard disk (`qilin/ridgeracer7/dev_hdd0`, or `--to <dev_hdd0>`), has RPCS3 decrypt the copy (`rpcs3 --decrypt`, which writes `<name>.edat.unedat`), and checks the result: a sound bank must read as one, so a missing licence is reported rather than played as noise. RPCS3's own folder is only read.
 
-The game then finds the content by itself. A file still encrypted stops the game with a message saying what to do, and copying `.edat` files by hand without decrypting them does nothing more. The `qilin` program is in the downloads' `kit` folder, and `build\Release` (or `build-game\Release`) in a build from the source.
+Restart the game after importing the content. It scans for tracks at startup, and **DISC 2: Net DISC** becomes selectable when it finds at least one imported music track. If it stays greyed out, check that the import used the same data folder as the game and that the DLC folder has its original `PARAM.SFO`. A track that is still encrypted gives an error when the game tries to play it. The `qilin` program is in the downloads' `kit` folder, and `build\Release` (or `build-game\Release`) in a build from the source.
 
 ### The downloads (Windows, Linux, macOS)
 

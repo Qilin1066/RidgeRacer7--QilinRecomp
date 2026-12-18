@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-18
+
+### Fixed
+
+- Film decoders now reject invalid open and query arguments. Closing a decoder from its own callback returns a sequence error instead of waiting on itself.
+
 ## [0.17.0] - 2026-12-17
 
 ### Changed

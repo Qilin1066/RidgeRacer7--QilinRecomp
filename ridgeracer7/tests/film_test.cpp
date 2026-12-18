@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <future>
+#include <tuple>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -251,6 +252,31 @@ void real_pamf(const std::filesystem::path& path) {
 
 void decoder_guards() {
     using namespace rr7;
+    Cpu c;
+    constexpr uint32_t type = 0x1a00, out = 0x1a80;
+    for (auto [query, open, argument, supported] : {
+             std::tuple{cellDmuxQueryAttr, cellDmuxOpen, kDmuxArgument, 1u},
+             std::tuple{cellVdecQueryAttr, cellVdecOpen, kVdecArgument, 0u},
+             std::tuple{cellAdecQueryAttr, cellAdecOpen, kAdecArgument, kAtracX}}) {
+        store32(type, 0xffffffff);
+        store32(out, 0x12345678);
+        c.r[3] = type; c.r[4] = out;
+        query(c);
+        check(c.r[3] == argument && load32(out) == 0x12345678, "unsupported film format is refused without writing attributes");
+        store32(type, supported);
+        c.r[3] = type; c.r[4] = 0xfffffffc;
+        query(c);
+        check(c.r[3] == argument, "film attributes must fit in guest address space");
+        c.r[3] = type; c.r[4] = out;
+        query(c);
+        check(c.r[3] == kOk && load32(out) == 0x10000, "supported film format still reports its attribute size");
+        c.r[3] = type; c.r[4] = out; c.r[5] = 0; c.r[6] = out;
+        open(c);
+        check(c.r[3] == argument, "film open refuses a missing callback record");
+    }
+    c.r[3] = 1; c.r[4] = 0;
+    cellAdecStartSeq(c);
+    check(c.r[3] == kAdecArgument, "sound sequence refuses a missing parameter record");
     uint8_t pixels[]{1,2,3,0,4,5,6,0};
     AVFrame frame{};
     frame.data[0] = pixels + 4;
@@ -265,7 +291,6 @@ void decoder_guards() {
     vdec->item = 0x1c00;
     vdec->pictures.push_back(Picture{3, 5, std::vector<uint8_t>(15), std::vector<uint8_t>(6), std::vector<uint8_t>(6)});
     g_decoders[1] = vdec;
-    Cpu c;
     c.r[3] = 1; c.r[4] = 0x1a00;
     cellVdecGetPicItem(c);
     check(c.r[3] == kOk && load32(0x1a00) == vdec->item && load32(vdec->item + 8) == 27,
@@ -306,6 +331,35 @@ void decoder_guards() {
     cellAdecDecodeAu(c);
     check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
     g_sound.clear();
+}
+template <typename DecoderMap>
+void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
+    using namespace rr7;
+    using DecoderType = typename DecoderMap::mapped_type::element_type;
+    auto decoder = std::make_shared<DecoderType>();
+    decoder->handle = 1;
+    decoders[decoder->handle] = decoder;
+    std::promise<uint64_t> callback_result;
+    auto result = callback_result.get_future();
+    {
+        const std::lock_guard lock(g_mutex);
+        decoder->thread = GuestThread([&] {
+            // Enter through the decoder's close export from its own worker, as a guest callback can.
+            {
+                const std::lock_guard started(g_mutex);
+                decoder->worker = std::this_thread::get_id();
+            }
+            Cpu cpu;
+            cpu.r[3] = decoder->handle;
+            close(cpu);
+            callback_result.set_value(cpu.r[3]);
+        });
+    }
+    check(result.get() == sequence_error, "a decoder callback cannot join its own worker");
+    Cpu cpu;
+    cpu.r[3] = decoder->handle;
+    close(cpu);
+    check(cpu.r[3] == kOk && decoders.empty(), "the owner can still close the decoder after its callback");
 }
 }  // namespace
 
@@ -359,6 +413,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480
     decoder_guards();
+    decoder_callback_close(rr7::g_decoders, rr7::cellVdecClose, rr7::kVdecSequence);
+    decoder_callback_close(rr7::g_sound, rr7::cellAdecClose, rr7::kAdecSequence);
     picture(3);  // all three YUV planes, across page boundaries
     picture(0);  // ARGB conversion
     picture(3, 1000);  // the existing short-buffer path

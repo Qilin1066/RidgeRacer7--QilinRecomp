@@ -2032,9 +2032,11 @@ void write_constants_set(Renderer& r) {
 
 // The batch's command buffer, begun if this is its first command, with this batch's own arena, descriptor pool and
 // timestamps (waited for, if the batch that last had them is still in flight).
-void begin_batch(Renderer& r) {
+// (A draw updates the packs itself, before it takes its replacements: update() frees them on a reload or a change of the
+// packs, and a draw that began its batch after taking one copied freed memory.)
+void begin_batch(Renderer& r, bool update_packs = true) {
     if (r.recording) return;
-    r.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
+    if (update_packs) r.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     Renderer::Batch& b = r.batches[r.flushes % kBatchesInFlight];
     finish_batch(r, b);
     host::check(vkResetDescriptorPool(r.gpu->device, b.descriptors, 0), "vkResetDescriptorPool");
@@ -2581,16 +2583,19 @@ bool fsr3_ready(Renderer& r) {
     if (f.ready >= 0) return f.ready == 1;
     const host::Gpu& gpu = *r.gpu;
     std::string why;
-    if (!gpu.storage_without_format) why = "no storage images without a format (shaderStorageImageReadWithoutFormat and ...WriteWithoutFormat)";
-    else if (!r.depth_sampled) why = "no sampling of its depth format";
+    if (!gpu.storage_without_format) why = "this GPU has no storage images without a format (shaderStorageImageReadWithoutFormat and ...WriteWithoutFormat)";
+    else if (!r.depth_sampled) why = "this GPU has no sampling of its depth format";
     if (why.empty()) {
         fsr3_upscale_init({gpu.physical, gpu.device, VK_NULL_HANDLE, gpu.storage_without_format});
-        if (!fsr3_upscale_available()) why = "no FSR 3 upscaler (its formats or features)";
+        if (!fsr3_upscale_available()) why = "this GPU has no FSR 3 upscaler (its formats or features)";
     }
-    if (why.empty() && !f.inputs.init(gpu.physical, gpu.device, VK_NULL_HANDLE, kBatchesInFlight, &why)) f.inputs.destroy();
+    if (why.empty() && !f.inputs.init(gpu.physical, gpu.device, VK_NULL_HANDLE, kBatchesInFlight, &why)) {
+        f.inputs.destroy();
+        why = "its inputs couldn't be made (" + why + " failed)";  // (it said "this GPU has vkCreateSampler")
+    }
     f.ready = why.empty() ? 1 : 0;
     if (f.ready) qilin::rt::log("FSR 3 is on: the race's scene %s", f.ratio > 1.0f ? "upscaled" : "anti-aliased at the render resolution");
-    else qilin::rt::log("FSR 3 is off: this GPU has %s", why.c_str());
+    else qilin::rt::log("FSR 3 is off: %s", why.c_str());
     return f.ready == 1;
 }
 
@@ -2681,6 +2686,10 @@ bool fsr3_motion_layout(Renderer& r) {
         qilin::rt::log("FSR 3: no per-object motion (its pipeline layout couldn't be made)");
         f.motion_off = true;
         if (f.motion_layout) vkDestroyPipelineLayout(device, f.motion_layout, nullptr), f.motion_layout = VK_NULL_HANDLE;
+        // (The rest made before the failure as well: they were left.)
+        if (f.motion_fs) vkDestroyShaderModule(device, f.motion_fs, nullptr), f.motion_fs = VK_NULL_HANDLE;
+        if (f.motion_pool) vkDestroyDescriptorPool(device, f.motion_pool, nullptr), f.motion_pool = VK_NULL_HANDLE;
+        if (f.motion_set_layout) vkDestroyDescriptorSetLayout(device, f.motion_set_layout, nullptr), f.motion_set_layout = VK_NULL_HANDLE;
     }
     return ok;
 }
@@ -3038,6 +3047,9 @@ void renderer_draw(const Draw& d) {
     const Clock::time_point draw_start = Clock::now();
     Renderer& r = *g_renderer;
     const host::Gpu& gpu = *r.gpu;
+    // (A surface of no width or height draws nothing, as a clear of one does: it made a Vulkan image of 0 texels and
+    // divided by its size for the window's mapping.)
+    if (!d.color.width || !d.color.height) return;
     const qilin::rt::TranslatedShader& vs = find_shader(d.vertex_program, true);
     const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
     if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
@@ -3174,6 +3186,7 @@ void renderer_draw(const Draw& d) {
     };
     static std::vector<Upload> uploads;  // (kept between draws, emptied below: only the RSX's thread draws)
     lap(DrawStep::surfaces);
+    if (!r.recording) r.packs.update();  // (as begin_batch would: before any replacement is taken)
     const Clock::time_point texture_start = Clock::now();
     for (int pass = 0; pass < 2; ++pass) {
         uploads.clear();
@@ -3318,12 +3331,12 @@ void renderer_draw(const Draw& d) {
     VkDeviceSize needed = r.align * 8 + vertex_bytes + index_list.size() * 4 + kVertexConstants * 16 + r.fragment_range;
     if (scene && three_d) needed += kVertexConstants * 16 + r.align;  // (FSR 3: the last frame's constants, if it moved)
     for (const Upload& up : uploads) needed += up.decode ? up.texels.bytes + r.align : 0;
-    begin_batch(r);
+    begin_batch(r, false);  // (the packs updated above, before the replacements were taken)
     if (needed > r.arena.size) {
         // A draw larger than the arena: the batch is flushed and the next one's arena made big enough (a power of two;
         // begin_batch waited for its last use).
         renderer_flush("a draw larger than the arena");
-        begin_batch(r);
+        begin_batch(r, false);  // (the packs updated above, before the replacements were taken)
         VkDeviceSize size = r.arena.size;
         while (size < needed) size *= 2;
         if (size > UINT32_MAX) fatal("a draw of %llu MB, past what set 0's dynamic offsets reach", static_cast<unsigned long long>(needed >> 20));
@@ -3332,6 +3345,8 @@ void renderer_draw(const Draw& d) {
         arena = arena_buffer(gpu, size);
         r.arena = arena;
         write_constants_set(r);  // (on the new arena: nothing in the batch has used it yet)
+        // (The motion set too: a driver can give the new buffer the old one's handle, and the set then kept the freed one.)
+        r.fsr3.motion_set_arena[r.flushes % kBatchesInFlight] = VK_NULL_HANDLE;
         size_t texels = 0;
         for (const Upload& up : uploads) texels += up.decode ? up.texels.bytes : 0;
         qilin::rt::log("the renderer's arena grows to %llu MB for a draw of %llu MB: %u vertices from %u (%s, %zu indices), %u attributes, %zu MB of texels",
@@ -3340,7 +3355,7 @@ void renderer_draw(const Draw& d) {
     }
     if (r.arena_used + needed > r.arena.size || r.sets_used + 1 > kMostSets) {
         renderer_flush("a full batch");
-        begin_batch(r);
+        begin_batch(r, false);  // (the packs updated above, before the replacements were taken)
     }
     // (Used in the batch this draw is in, if one of those flushes began another: so that a later draw in it decoding one
     // again doesn't upload it ahead of this one.)
@@ -3373,6 +3388,9 @@ void renderer_draw(const Draw& d) {
             std::memcpy(out, kStart, sizeof kStart);
             continue;
         }
+        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
+        if (d.count && uint64_t{d.attribute_address[a]} + (uint64_t{d.first} + d.count) * stride > (uint64_t{1} << 32))
+            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
         const uint32_t address = d.attribute_address[a] + d.first * stride;
         const uint8_t* from = guest_memory() + address;
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);

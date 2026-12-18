@@ -91,7 +91,8 @@ bool decode_attributes(uint32_t format, const uint8_t* p, size_t stride, uint32_
 // Whether decode_attributes takes an attribute of this format word (any, of size 0).
 inline bool decodable_attribute(uint32_t format) {
     const uint32_t type = format & 0xf, size = (format >> 4) & 0xf;
-    return size == 0 || (type >= 1 && type <= 7 && type != 6);
+    // (Sizes 1 to 4 only: the RSX has no others, and a 5 to 15 wrote past the 16 bytes each vertex has in its run.)
+    return size == 0 || (size <= 4 && type >= 1 && type <= 7 && type != 6);
 }
 
 // How a vertex attribute is given to the GPU, as a byte (the renderer's pipeline keys hold one for each attribute): its own

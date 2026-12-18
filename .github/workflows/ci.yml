@@ -66,6 +66,8 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         shell: bash
+        env:
+          QILIN_WINDOW_TESTS: 1  # the pads' test in a real window (a desktop's tests stay offscreen); CI has no desktop to disturb
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # The Vulkan layer's and the pads' tests too: required here, not skipped (Toy Commander's way).

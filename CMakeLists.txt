@@ -301,6 +301,16 @@ add_test(NAME qilin_missing_file COMMAND qilin info no-such-folder)
 set_tests_properties(qilin_missing_file PROPERTIES WILL_FAIL TRUE)
 add_test(NAME qilin_usage COMMAND qilin)
 set_tests_properties(qilin_usage PROPERTIES WILL_FAIL TRUE)
+# Asked for, the usage is no error; an option the command doesn't take, or one missing its value, is said as such; and
+# identify --json answers the launcher in JSON even when it is run wrongly.
+add_test(NAME qilin_help COMMAND qilin --help)
+set_tests_properties(qilin_help PROPERTIES PASS_REGULAR_EXPRESSION "qilin identify")
+add_test(NAME qilin_option_not_taken COMMAND qilin imports no-such-folder --json x.json)
+set_tests_properties(qilin_option_not_taken PROPERTIES PASS_REGULAR_EXPRESSION "doesn't take it")
+add_test(NAME qilin_option_without_value COMMAND qilin info no-such-folder --json)
+set_tests_properties(qilin_option_without_value PROPERTIES PASS_REGULAR_EXPRESSION "--json needs a value")
+add_test(NAME qilin_identify_bad_argument COMMAND qilin identify no-such-folder --json --nonsense)
+set_tests_properties(qilin_identify_bad_argument PROPERTIES PASS_REGULAR_EXPRESSION "ok.: false.*run wrongly: unknown argument --nonsense")
 
 # ---- The game ----
 # Its machine (memory, the first thread, the boundary with the system) is

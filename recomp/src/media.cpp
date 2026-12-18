@@ -99,7 +99,7 @@ std::expected<NubBank, std::string> NubBank::parse(std::span<const uint8_t> head
             sound.block_align = read_be16(f + 12);
             sound.bits = read_be16(f + 14);
             if (sound.bits != 16) return fail("sound bank: " + where + ": PCM of " + std::to_string(sound.bits) + " bits, expected 16");
-            if (sound.block_align != sound.channels * 2 || sound.bytes_per_second != sound.sample_rate * sound.block_align)
+            if (sound.block_align != sound.channels * 2 || uint64_t{sound.bytes_per_second} != uint64_t{sound.sample_rate} * sound.block_align)
                 return fail("sound bank: " + where + ": its PCM format doesn't add up");
         } else if (std::memcmp(s, "at3\0", 4) == 0) {
             if (format_size < 40 || read_le16(f) != kWaveFormatExtensible || std::memcmp(f + 24, kAtrac3plusGuid, 16) != 0)
@@ -113,8 +113,9 @@ std::expected<NubBank, std::string> NubBank::parse(std::span<const uint8_t> head
         } else {
             return fail("sound bank: " + where + ": a sound of an unknown kind (tag " + hex(read_be32(s)) + ")");
         }
-        if (sound.channels == 0 || sound.sample_rate == 0 || sound.block_align == 0)
-            return fail("sound bank: " + where + ": no channels, rate or block size");
+        // (A byte rate of 0 too: `qilin data` divides by it for a sound's length, and printed "inf seconds".)
+        if (sound.channels == 0 || sound.sample_rate == 0 || sound.block_align == 0 || sound.bytes_per_second == 0)
+            return fail("sound bank: " + where + ": no channels, rate, byte rate or block size");
         bank.sounds.push_back(sound);
     }
     return bank;

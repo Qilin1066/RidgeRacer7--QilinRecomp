@@ -122,7 +122,8 @@ std::vector<uint8_t> head_of(const fs::path& path) {
 std::string check_plain(const fs::path& plain, const fs::path& edat) {
     std::error_code ec;
     if (!fs::is_regular_file(plain, ec)) return "RPCS3 wrote no decrypted copy";
-    if (fs::file_size(plain, ec) == 0) return "RPCS3's decrypted copy is empty";
+    if (const uintmax_t size = fs::file_size(plain, ec); ec) return "RPCS3's decrypted copy can't be read (" + ec.message() + ")";
+    else if (size == 0) return "RPCS3's decrypted copy is empty";
     if (is_encrypted_edat(head_of(plain))) return "RPCS3's copy is still encrypted";
     if (ends_with_nocase(edat, ".nub.edat")) {
         if (auto bank = NubBank::load(plain); !bank) return "RPCS3's copy isn't a sound bank (" + bank.error() + ")";
@@ -201,9 +202,10 @@ std::string install_content(const ContentOptions& o) {
 
     // The folder's own files (PARAM.SFO, its pictures): the game's game data check reads PARAM.SFO (gamedata.cpp).
     for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) continue;
+        // (An entry's own error no longer ends the listing: it shared `ec`, and the files after it went uncopied.)
+        if (std::error_code entry_ec; !it->is_regular_file(entry_ec)) continue;
         const fs::path to = target / it->path().filename();
-        if (fs::exists(to, ec)) continue;
+        if (std::error_code exists_ec; fs::exists(to, exists_ec)) continue;
         copy_to(it->path(), to);
         report += std::format("copied   {}\n", utf8_path(it->path().filename()));
     }
@@ -212,7 +214,7 @@ std::string install_content(const ContentOptions& o) {
     const fs::path usrdir = source / "USRDIR";
     std::vector<fs::path> files;
     for (fs::recursive_directory_iterator it(usrdir, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec)) files.push_back(it->path());
+        if (std::error_code entry_ec; it->is_regular_file(entry_ec)) files.push_back(it->path());
     if (ec) fail(std::format("{} can't be read: {}", utf8_path(usrdir), ec.message()));
     std::ranges::sort(files);
     fs::path program;
@@ -239,7 +241,14 @@ std::string install_content(const ContentOptions& o) {
             if (program.empty()) program = find_program(o);
             fs::remove(plain, ec);
             copy_to(file, to);
-            run_decrypt(program, to);
+            // (The encrypted copy goes whatever happens: left in the port's folder when RPCS3 couldn't be started, the game
+            // found it and stopped on an encrypted file, where without it the content is only absent.)
+            try {
+                run_decrypt(program, to);
+            } catch (...) {
+                fs::remove(to, ec);
+                throw;
+            }
             fs::remove(to, ec);
         }
         if (const std::string problem = check_plain(plain, file); !problem.empty()) {

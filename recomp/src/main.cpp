@@ -13,14 +13,15 @@
 //   qilin id      <name>                     the id a system function of that name has
 //   qilin archive <game> [--files]           RR7.DAT's directory, read from the program: its packs, and every file
 //   qilin data    <game>                     the game's own files, and the headers of its sound banks and films
-//   qilin shaders <game>                     the compiled shader programs the program carries
+//   qilin shaders <game> [--disasm] [--out folder]
+//                                            the compiled shader programs the program carries; their SPIR-V translation
 //   qilin spu     <game>                     the SPU programs the program carries
 //   qilin cfg     <game>                     the control-flow pass: functions, switches, system calls, coverage
 //   qilin spu-cfg     <game>                 the SPU programs' control flow: functions, coverage, channels
 //   qilin spu-insns   <game>                 every word of the SPU programs' code
 //   qilin spu-profile <game>                 how often the SPU programs use each instruction
 //   qilin spu-disasm  <file> [--base address] [--ignore-reserved]   a file of raw SPU words
-//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K]
+//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]
 //                                            lift the PPU code to C++: how many functions the lifter covers, and why not the
 //                                            rest; with --out, at most N functions to a file (256 if not given), and a new
 //                                            file once one holds K KiB of code (a larger function has a file to itself):
@@ -93,8 +94,8 @@ struct Failure {
     std::string message;
 };
 
-int usage() {
-    std::print(stderr,
+int usage(std::FILE* to = stderr) {
+    std::print(to,
                "qilin " QILIN_VERSION "\n"
                "usage (<game>: the disc's folder, EBOOT.BIN, or the decrypted EBOOT.elf):\n"
                "  qilin info    <game> [--json out.json]\n"
@@ -104,14 +105,14 @@ int usage() {
                "  qilin id      <function name>\n"
                "  qilin archive <game> [--files]\n"
                "  qilin data    <game>\n"
-               "  qilin shaders <game>\n"
+               "  qilin shaders <game> [--disasm] [--out folder]\n"
                "  qilin spu     <game>\n"
                "  qilin cfg     <game>\n"
                "  qilin spu-cfg     <game>\n"
                "  qilin spu-insns   <game>\n"
                "  qilin spu-profile <game>\n"
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
-               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K]\n"
+               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
                "  qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]\n"
@@ -119,7 +120,7 @@ int usage() {
                "  qilin profile <game>\n"
                "  qilin disasm  <file of big-endian words> [--base address]\n"
                "  qilin --version\n");
-    return 2;
+    return to == stderr ? 2 : 0;
 }
 
 struct Args {
@@ -141,12 +142,29 @@ uint32_t parse_address(std::string_view text) {
     return value;
 }
 
+// The options each command reads (any other is refused: taken and ignored, `imports --json x.json` wrote nothing and
+// said nothing).
+bool takes(std::string_view command, std::string_view option) {
+    if (option == "--json") return command == "info";
+    if (option == "--out") return command == "lift" || command == "shaders";
+    if (option == "--base") return command == "disasm" || command == "spu-disasm";
+    if (option == "--files") return command == "archive";
+    if (option == "--per-file" || option == "--file-kb" || option == "--pc" || option == "--registers") return command == "lift";
+    if (option == "--disasm") return command == "shaders";
+    if (option == "--ignore-reserved") return command == "spu-disasm";
+    return true;  // (not an option: said below)
+}
+
 Args parse_args(std::span<char*> argv) {
     Args a;
     a.command = argv[1];
     a.input = argv[2];
     for (size_t i = 3; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
+        if (!takes(a.command, arg)) throw Failure{std::format("{} {}: `qilin {}` doesn't take it", a.command, arg, a.command)};
+        // (A value missing at the end was "unknown argument --json".)
+        if ((arg == "--json" || arg == "--out" || arg == "--base" || arg == "--per-file" || arg == "--file-kb") && i + 1 == argv.size())
+            throw Failure{std::format("{} needs a value after it", arg)};
         if (arg == "--json" && i + 1 < argv.size()) a.json = argv[++i];
         else if (arg == "--out" && i + 1 < argv.size()) a.out = argv[++i];
         else if (arg == "--base" && i + 1 < argv.size()) a.base = parse_address(argv[++i]);
@@ -645,13 +663,16 @@ int cmd_archive(const Args& a) {
                  archive.packs.size() - compressed, plain);
     std::println("{} files are in no pack", loose);
     std::println("the archive is {} bytes by its directory", archive.size());
+    // RR7.DAT beside the program, if it is there: a program given on its own (an EBOOT.elf in Downloads) has none, which
+    // stopped the command before --files listed anything. A size that differs still fails it, after the listing.
+    std::string wrong_size;
     if (!files.usrdir.empty()) {
         std::error_code ec;
         const fs::path dat = files.usrdir / "RR7.DAT";
         const uint64_t size = fs::file_size(dat, ec);
-        if (ec) throw Failure{std::format("{} isn't there", utf8_path(dat))};
-        if (size != archive.size()) throw Failure{std::format("{} is {} bytes, and the program's directory describes {}", utf8_path(dat), size, archive.size())};
-        std::println("{} is that size", utf8_path(dat));
+        if (ec) std::println("{} can't be checked: {}", utf8_path(dat), ec.message());
+        else if (size != archive.size()) wrong_size = std::format("{} is {} bytes, and the program's directory describes {}", utf8_path(dat), size, archive.size());
+        else std::println("{} is that size", utf8_path(dat));
     }
     if (a.list_files) {
         for (const ArchivePack& p : archive.packs) {
@@ -660,8 +681,10 @@ int cmd_archive(const Args& a) {
             for (uint32_t i = p.first_file; i < p.first_file + p.files; ++i)
                 std::println("  {:#10x} {:9}  {}", archive.files[i].offset, archive.files[i].size, archive.files[i].name);
         }
+        if (!wrong_size.empty()) throw Failure{wrong_size};
         return 0;
     }
+    if (!wrong_size.empty()) throw Failure{wrong_size};
     // The files by name: how many of each, and their bytes.
     struct Kind {
         std::string name;
@@ -772,8 +795,11 @@ int cmd_shaders(const Args& a) {
         const auto t = rsx::translate(*p);
         if (!t) {
             std::string why = t.error();
-            why = why.substr(why.find(": ") + 2);
-            if (const size_t n = why.find("instruction "); n == 0) why = why.substr(why.find(": ") + 2);
+            // (A reason with no ": " is kept whole: npos + 2 cut its first letter.)
+            if (const size_t n = why.find(": "); n != std::string::npos) why = why.substr(n + 2);
+            if (why.starts_with("instruction ")) {
+                if (const size_t n = why.find(": "); n != std::string::npos) why = why.substr(n + 2);
+            }
             ++refusals[why];
             if (a.disasm) std::println("REFUSED {}", t.error());
             continue;
@@ -819,12 +845,14 @@ int cmd_shaders(const Args& a) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
+        if (ec) throw Failure{std::format("cannot make {}: {}", utf8_path(folder), ec.message())};
         std::string text = "// Translated from the game's shaders by qilin: do not share.\n#include <iterator>\n#include \"qilin/rt/shaders.hpp\"\n\nnamespace {\n";
         for (const std::string& m : modules) text += m;
         text += "}  // namespace\n\nnamespace qilin::rt {\nconst TranslatedShader kTranslatedShaders[] = {\n" + table + "};\nconst size_t kTranslatedShaderCount = std::size(kTranslatedShaders);\n}  // namespace qilin::rt\n";
         std::ofstream f(folder / "shaders.cpp", std::ios::binary);
         f << text;
-        if (!f) throw Failure{"cannot write shaders.cpp"};
+        f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
+        if (!f) throw Failure{std::format("cannot write {}: the disk may be full", utf8_path(folder / "shaders.cpp"))};
         std::println("written to {}", utf8_path(folder / "shaders.cpp"));
     }
     if (translated != programs->size()) return 1;
@@ -1093,6 +1121,8 @@ int cmd_lift(const Args& a) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
+        // (Said: it failed later with "cannot write .../functions.hpp", the reason lost.)
+        if (ec) throw Failure{std::format("cannot make {}: {}", utf8_path(folder), ec.message())};
         // A file that already says the same is left alone, so that a build compiles only what changed.
         size_t rewritten = 0;
         const auto write = [&](const fs::path& path, const std::string& text) {
@@ -1124,11 +1154,15 @@ int cmd_lift(const Args& a) {
         std::error_code listing;
         for (fs::directory_iterator it(folder, listing), end; !listing && it != end; it.increment(listing)) {
             const std::string name = utf8_path(it->path().filename());
-            if (!name.starts_with("lifted_") || !name.ends_with(".cpp")) continue;
-            const std::string_view digits = std::string_view(name).substr(7, name.size() - 11);
+            // (An SPU program's file past this lift's last too: spu_pNN.cpp, left by a lift that found more of them.)
+            const bool ppu = name.starts_with("lifted_"), spu = name.starts_with("spu_p");
+            if ((!ppu && !spu) || !name.ends_with(".cpp")) continue;
+            const size_t prefix = ppu ? 7 : 5;
+            const std::string_view digits = std::string_view(name).substr(prefix, name.size() - prefix - 4);
             size_t n = 0;
             const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
-            if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= files) stale.push_back(it->path());
+            if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= (ppu ? files : images->size()))
+                stale.push_back(it->path());
         }
         if (listing) throw Failure{std::format("cannot list {}: {}", utf8_path(folder), listing.message())};
         for (const fs::path& old : stale) {
@@ -1158,17 +1192,23 @@ int cmd_lift(const Args& a) {
 // answer: a failure of the tool itself is an unreadable folder (exit 2), its reason on standard error.
 int cmd_identify(std::span<char*> argv) {
     bool json = false;
-    std::string build;
-    for (size_t i = 3; i < argv.size(); ++i) {
+    std::string build, wrong;
+    for (size_t i = 3; i < argv.size(); ++i) json |= std::string_view(argv[i]) == "--json";
+    for (size_t i = 3; i < argv.size() && wrong.empty(); ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--json") json = true;
+        if (arg == "--json") continue;
         else if (arg == "--build" && i + 1 < argv.size()) build = argv[++i];
-        else {
-            std::println(stderr, "qilin identify: unknown argument {}", arg);
-            return usage();
-        }
+        else if (arg == "--build") wrong = "--build needs a name after it";
+        else wrong = std::format("unknown argument {}", arg);
     }
     Identity id;
+    if (!wrong.empty()) {
+        // (The launcher's answer even so: with --json it had nothing on standard output to read.)
+        std::println(stderr, "qilin identify: {}", wrong);
+        if (!json) return usage();
+        std::println("{}", to_json(Identity{2, false, "", "", "", "qilin identify was run wrongly: " + wrong + "."}));
+        return 2;
+    }
     try {
         id = identify(native_path(argv[2]), {.want = build});
     } catch (const std::exception& e) {
@@ -1234,6 +1274,8 @@ int main(int argc, char** argv) {
         std::println("qilin " QILIN_VERSION);
         return 0;
     }
+    // (Asked for, the usage is no error: it went to standard error with exit 2.)
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) return usage(stdout);
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));

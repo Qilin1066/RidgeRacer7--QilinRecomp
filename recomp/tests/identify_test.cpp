@@ -238,6 +238,45 @@ int main(int argc, char** argv) {
         std::error_code ec;
         fs::remove_all(above, ec);
     }
+    // The same in a folder whose own name has a parenthesis: the names, not part of the path (it read "(PS3) itself, ...").
+    {
+        const fs::path above = game.parent_path() / "Games (PS3)";
+        make_game(above / "A", elf, "BLUS30001", "01.02", true, true);
+        make_game(above / "B", elf, "BLUS30001", "01.02", true, true);
+        const Identity two = identify(above, options);
+        CHECK(two.code == 2 && has(two.message, "more than one game folder (A, B): choose"));
+        std::error_code ec;
+        fs::remove_all(above, ec);
+    }
+    // PS3_GAME without USRDIR (a copy cut short): said so, not "give the folder holding PS3_GAME".
+    {
+        const fs::path cut = game.parent_path() / "cut short";
+        write(cut / "PS3_GAME" / "PARAM.SFO", Bytes{1});
+        const Identity i = identify(cut, options);
+        CHECK(i.code == 2 && has(i.message, "no USRDIR folder") && has(i.message, "incomplete"));
+        const auto found = find_game(cut);
+        CHECK(!found && has(found.error(), "has no USRDIR folder"));
+        std::error_code ec;
+        fs::remove_all(cut, ec);
+    }
+    // A name with no folder in it, from the current folder: EBOOT.BIN, and USRDIR as "." (EBOOT.elf and PARAM.SFO were not
+    // found beside them: their folder was taken to be "").
+    make_game(game, elf, "BLUS30001", "01.02", true, true);
+    {
+        std::error_code ec;
+        const fs::path was = fs::current_path(ec);
+        fs::current_path(game / "PS3_GAME" / "USRDIR", ec);
+        if (!ec) {
+            const auto by_name = find_game("EBOOT.BIN");
+            CHECK(by_name && !by_name->elf.empty() && !by_name->sfo.empty());
+            const auto here = find_game(".");
+            CHECK(here && !here->self.empty() && !here->sfo.empty());
+            const Identity dot = identify(".", options);
+            if (dot.code != 0) std::println(stderr, "identify(.): {}", dot.message);
+            CHECK(dot.code == 0);
+            fs::current_path(was, ec);
+        }
+    }
     // No fonts: how to install the system software.
     make_game(game, elf, "BLUS30001", "01.02", true, false);
     {

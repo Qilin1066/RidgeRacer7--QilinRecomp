@@ -161,10 +161,14 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         return answer(2, what + " Choose the folder holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
     }
     const auto files = find_game(input);
-    if (!files && files.error().find("more than one game folder") != std::string::npos)
+    // (The names after " in it (": the folder's own path, before them, may hold a parenthesis too, "D:/Games (PS3)".)
+    if (const size_t list = files ? std::string::npos : files.error().find(" in it ("); list != std::string::npos)
         return answer(2, "That folder holds more than one game folder (" +
-                             files.error().substr(files.error().find('(') + 1, files.error().rfind(')') - files.error().find('(') - 1) +
+                             files.error().substr(list + 8, files.error().rfind(')') - list - 8) +
                              "): choose the one holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
+    if (!files && files.error().find(" has no USRDIR folder") != std::string::npos)
+        return answer(2, "That game folder's PS3_GAME has no USRDIR folder in it, so the copy is incomplete. Copy PS3_GAME from your Ridge "
+                         "Racer 7 disc again, whole. " + needed);
     if (!files || files->usrdir.empty())
         return answer(2, "There's no PS3 game in that folder. Choose the folder holding PS3_GAME (with PS3_GAME/USRDIR/EBOOT.BIN in it), the copy of "
                          "your Ridge Racer 7 disc. " + needed);

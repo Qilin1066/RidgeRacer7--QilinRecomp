@@ -1,6 +1,7 @@
 // The settings file (settings.hpp): what's written reads back the same, a line that can't be read is refused with its
 // number (and, loading the file, left at its default with the rest kept), the controller is built from the bindings as
 // the console reports it, and the pause (pause.hpp) holds a thread and lets it go. No game and no window.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -231,6 +232,26 @@ int main() {
         check(save_settings(folder, changed), "saved");
         check(settings_text(load_settings(folder)) == settings_text(changed), "loaded as saved");
         check(!std::filesystem::exists(settings_file(folder).string() + ".tmp"), "no temporary file left");
+        // Saved by an editor as UTF-16 (either order, with its mark) or with CR alone at line ends: read as written, not
+        // every line refused and the defaults written over it.
+        const std::string saved = settings_text(changed);
+        const auto utf16 = [&](bool big) {
+            std::string out = big ? "\xFE\xFF" : "\xFF\xFE";
+            for (const char ch : saved) out += big ? std::string{'\0', ch} : std::string{ch, '\0'};
+            return out;
+        };
+        for (const bool big : {false, true}) {
+            { std::ofstream(settings_file(folder), std::ios::binary) << utf16(big); }
+            std::vector<std::string> problems;
+            check(settings_text(load_settings(folder, &problems)) == saved && problems.empty(), big ? "a UTF-16 BE file reads" : "a UTF-16 LE file reads");
+        }
+        std::string cr = saved;
+        std::replace(cr.begin(), cr.end(), '\n', '\r');
+        { std::ofstream(settings_file(folder), std::ios::binary) << cr; }
+        check(settings_text(load_settings(folder)) == saved, "a file with CR line ends reads");
+        check(settings_text_from_file("a\r\nb\rc\n") == "a\nb\nc\n", "CR LF and CR alone are line ends");
+        check(settings_text_from_file(std::string("\xFF\xFE\x3D\xD8\x00\xDE\xE9\x00", 8)) == "\xF0\x9F\x98\x80\xC3\xA9",
+              "UTF-16 pairs and accents become UTF-8");
         std::filesystem::remove_all(folder, ec);
     }
 

@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
         std::error_code ec;  // (where texture packs go, made for the player to find)
         std::filesystem::create_directories(data_folder / "textures" / "load", ec);
     }
-    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", argv[1]);
+    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", game_arg);
     const auto sfo = qilin::Sfo::load(files->sfo);
     if (!sfo) fatal("%s", sfo.error().c_str());
     info.title_id = sfo->text("TITLE_ID").value_or("");
@@ -784,7 +784,8 @@ int main(int argc, char** argv) {
             }
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
-            if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
+            // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
+            if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();
                 write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
                 save_shown.erase(save_shown.begin());

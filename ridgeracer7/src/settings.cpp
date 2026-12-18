@@ -712,6 +712,7 @@ std::string settings_text(const Settings& s) {
         "low_latency = " + b(s.low_latency) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
+        "# Only with vsync = true and variable_refresh = false.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"
         "# A G-Sync, FreeSync or VRR display with it on in its driver: no switch and no locking to the refresh.\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
@@ -788,17 +789,54 @@ void hud_insets(const Settings& s, float& across, float& down) {
     down = custom ? static_cast<float>(std::min(s.hud_inset_y, 25u)) / 100.0f : 0.0f;
 }
 
+std::string settings_text_from_file(const std::string& bytes) {
+    std::string text;
+    const bool le = bytes.starts_with("\xFF\xFE"), be = bytes.starts_with("\xFE\xFF");
+    if (le || be) {
+        // (Every line of such a file held NUL bytes: each was refused, and the file rewritten with the defaults.)
+        const auto unit = [&](size_t at) -> uint32_t {
+            const auto lo = static_cast<unsigned char>(bytes[at + (be ? 1 : 0)]), hi = static_cast<unsigned char>(bytes[at + (be ? 0 : 1)]);
+            return uint32_t{lo} | uint32_t{hi} << 8;
+        };
+        for (size_t at = 2; at + 1 < bytes.size(); at += 2) {
+            uint32_t c = unit(at);
+            if (c >= 0xD800 && c < 0xDC00 && at + 3 < bytes.size() && unit(at + 2) >= 0xDC00 && unit(at + 2) < 0xE000)
+                c = 0x10000 + ((c - 0xD800) << 10) + (unit(at + 2) - 0xDC00), at += 2;
+            else if (c >= 0xD800 && c < 0xE000)
+                c = 0xFFFD;  // (half a pair)
+            if (c < 0x80) text += static_cast<char>(c);
+            else if (c < 0x800) text += static_cast<char>(0xC0 | c >> 6), text += static_cast<char>(0x80 | (c & 0x3F));
+            else if (c < 0x10000)
+                text += static_cast<char>(0xE0 | c >> 12), text += static_cast<char>(0x80 | ((c >> 6) & 0x3F)), text += static_cast<char>(0x80 | (c & 0x3F));
+            else
+                text += static_cast<char>(0xF0 | c >> 18), text += static_cast<char>(0x80 | ((c >> 12) & 0x3F)),
+                    text += static_cast<char>(0x80 | ((c >> 6) & 0x3F)), text += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    } else {
+        text = bytes;
+    }
+    // (A file of CR alone was one line: its first section and nothing else read.)
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\r') out += text[i];
+        else if (i + 1 >= text.size() || text[i + 1] != '\n') out += '\n';
+    }
+    return out;
+}
+
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     const std::string name = qilin::utf8_path(file);
-    std::string text;
+    std::string raw, text;  // (the file's bytes, and as text)
     bool read = false;
     {
         std::ifstream in(file, std::ios::binary);
         if (in) {
             std::stringstream buf;
             buf << in.rdbuf();
-            text = buf.str();
+            raw = buf.str();
+            text = settings_text_from_file(raw);
             read = !in.bad() && !buf.bad();
         }
     }
@@ -816,7 +854,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        const bool backed_up = host::cache_file::write(bad, text);
+        const bool backed_up = host::cache_file::write(bad, raw);  // (as it was, in its own encoding)
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", name.c_str(), e.c_str());
         const bool kept = backed_up && save_settings(folder, s);
         if (!kept) qilin::rt::log("settings: could not repair %s on disk", name.c_str());

@@ -835,7 +835,8 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
             if (g_flip_shown_at) before_wait();
             if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
             const uint64_t shown_at = next_vertical_blank();
-            if (g_times.every && g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
+            // (The same vertical blank read twice, in one tick of the clock: a gap of 0 counted at index -1.)
+            if (g_times.every && g_flip_shown_at && shown_at > g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
             g_flip_shown_at = shown_at;
         }
         timed(g_times.flip_ns, trace::kRsxFlip, [&] { flip(argument, at); });
@@ -1011,6 +1012,9 @@ void serve() {
             transferred = false;
             const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
             const bool same = (header & 0x40000000u) != 0;  // every argument to the one method
+            // (Its arguments inside the mapping, as its header is: a command at the mapping's end was read on past it.)
+            if (count && rsx_io_address(r.get + 4 * count) != address + 4 * count)
+                fatal("the RSX is given a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
             run_command(r.s, method, count, same, guest_memory() + address + 4, r.get, acts);
             next = r.get + 4 + 4 * count;
             ++r.commands;

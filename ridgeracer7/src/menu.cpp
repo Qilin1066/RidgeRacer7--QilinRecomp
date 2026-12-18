@@ -463,7 +463,9 @@ void Menu::finish_capture() {
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string name = std::string("capture-") + stamp;
+    // (A second F9 in the same second found the name taken, and said the capture couldn't be written: -2, -3... then.)
+    std::string name = std::string("capture-") + stamp;
+    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = std::string("capture-") + stamp + "-" + std::to_string(n);
     const std::filesystem::path file = dir / (name + ".tar");
     qilin::host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
@@ -493,9 +495,11 @@ void Menu::finish_capture() {
 
 // Where F9's capture went, bottom left, for a few seconds.
 void Menu::draw_banner() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    // (Inside the safe area, as the hint is: on an iPad it sat under the home indicator.)
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
     const float pad = 12.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::SetNextWindowPos(ImVec2(at.x + pad, at.y + size.y - pad), ImGuiCond_Always, ImVec2(0, 1));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##banner", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -678,7 +682,8 @@ void Menu::display_page() {
     if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
     if (original) {
         ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The render resolution and the "
-                           "widescreen shape change at the next start: they are as they were until then.)");
+                           "widescreen shape stay as the game started with them; Original isn't kept: the next start is "
+                           "with your settings.)");
         return;
     }
 #if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
@@ -800,7 +805,10 @@ void Menu::display_page() {
 #if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
+    // (It does something only with vsync on and variable refresh off: display.cpp's even_mode. Greyed out otherwise.)
+    ImGui::BeginDisabled(!s_.vsync || s_.variable_refresh);
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
+    ImGui::EndDisabled();
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
     // (Vsync too: the full screen's mode is chosen by it, and turning it on or off kept the mode of the other.)
     if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
@@ -861,9 +869,11 @@ void Menu::game_page() {
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
     {
         // (The devices listed when the menu first shows them: asking the system each frame is slow.)
+        // (Asked again each time the list opens: a headset plugged in after the first look never showed.)
         static std::vector<std::string> devices = qilin::host::AudioOut::playback_devices();
         const std::string shown = s_.sound_device.empty() ? "The system's default" : s_.sound_device;
         if (ImGui::BeginCombo("Sound device (from the next start)", shown.c_str())) {
+            if (ImGui::IsWindowAppearing()) devices = qilin::host::AudioOut::playback_devices();
             if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
             for (const std::string& name : devices)
                 if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;

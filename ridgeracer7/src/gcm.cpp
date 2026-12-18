@@ -106,7 +106,7 @@ void command_buffer_callback(Cpu& c) {
     uint32_t next = ((current - io) / kPiece + 1) * kPiece;
     if (next + kPiece > g.command_size) next = 0;
     const uint32_t begin = next ? next : kKeptBack, end = next + kPiece - 4;
-    if (static_cast<uint32_t>(c.r[4]) * 4 > end - begin) {
+    if (uint64_t{static_cast<uint32_t>(c.r[4])} * 4 > end - begin) {  // (in 64 bits: a count of 2^30 or more wrapped to room)
         c.r[3] = kInvalidValue;
         return;
     }
@@ -250,8 +250,18 @@ void cellGcmSetTile(Cpu& c) {
     const uint32_t index = static_cast<uint32_t>(c.r[3]);
     const Tile tile{static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]),
                     static_cast<uint32_t>(c.r[8]),  static_cast<uint32_t>(c.r[9]), static_cast<uint32_t>(c.r[10]), true};
-    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly.
-    if (index >= kTiles || tile.base >= 800 || tile.bank >= 4 || (tile.offset & 0xffff) || (tile.size & 0xffff) || (tile.pitch & 0xff) || tile.location > 1 || tile.compression > 12)
+    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly;
+    // but an index past the tiles is its value error (as cellGcmSetInvalidateTile answers), and an offset, size or pitch off its
+    // alignment its alignment error.
+    if (index >= kTiles) {
+        c.r[3] = kInvalidValue;
+        return;
+    }
+    if ((tile.offset & 0xffff) || (tile.size & 0xffff) || (tile.pitch & 0xff)) {
+        c.r[3] = kInvalidAlignment;
+        return;
+    }
+    if (tile.base >= 800 || tile.bank >= 4 || tile.location > 1 || tile.compression > 12)
         qilin::rt::fatal("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters this runtime doesn't know the library's answer to",
                          index, tile.location, tile.offset, tile.size, tile.pitch, tile.compression, tile.base, tile.bank);
     const std::lock_guard lock(g.mutex);

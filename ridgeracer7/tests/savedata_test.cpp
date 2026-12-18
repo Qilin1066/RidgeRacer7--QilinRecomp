@@ -277,6 +277,16 @@ int main() {
         status_answer = 0;
     }
 
+    // A save cut short: its PARAM.SFO there, the file the game reads not. The game is told it can't be read (it stopped
+    // the game, at every start).
+    {
+        std::error_code gone;
+        stdfs::remove(saves() / "BLUS30001REPLAY09" / "DATA.BIN", gone);
+        put_text(kFixedName, "BLUS30001REPLAY09");
+        check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
+              "a save missing the file the game reads is an access error, not the end of the game");
+    }
+
     std::error_code ignored;
     stdfs::remove_all(hdd.parent_path(), ignored);
     if (failures) return 1;

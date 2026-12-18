@@ -188,6 +188,9 @@ void hud_insets(const Settings& s, float& across, float& down);
 // added to `problems` (for the screen) and the log. A file that is there but
 // can't be read at all stops the program, so that it isn't overwritten.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
+// The file's bytes as the text parse_settings reads: UTF-16 (with its byte-order mark, either order, as Notepad's
+// "Unicode" saves it) made UTF-8, and line ends of CR alone (an old Mac editor's) or CR LF made LF. Others as they are.
+std::string settings_text_from_file(const std::string& bytes);
 // Write it back (through a temporary file, flushed to the disk before it
 // takes the old one's place, so a failure leaves the old one); false if it
 // can't be written.

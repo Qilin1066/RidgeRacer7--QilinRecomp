@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -316,7 +317,14 @@ void cellFontOpenFontset(Cpu& c) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
         const std::unique_ptr<std::FILE, CloseFile> file(qilin::open_file(path, "rb"));
-        if (!file) fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
+        if (!file) {
+            // (There but not readable, another program holding it or no permission, was said to be missing.)
+            const int why = errno;
+            std::error_code ec;
+            if (std::filesystem::exists(path, ec))
+                fatal("%s can't be read (%s): the console's fonts are needed whole", qilin::utf8_path(path).c_str(), std::strerror(why));
+            fatal("%s is not there: the console's fonts are needed whole", qilin::utf8_path(path).c_str());
+        }
         std::vector<uint8_t> bytes;
         uint8_t block[65536];
         for (size_t n; (n = std::fread(block, 1, sizeof block, file.get())) > 0;) {

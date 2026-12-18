@@ -92,7 +92,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         ok = !ec;
         if (ok) {
             const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
+            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);  // (not inherited by a program started meanwhile)
             if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif

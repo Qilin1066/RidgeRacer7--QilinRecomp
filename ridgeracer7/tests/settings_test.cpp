@@ -209,6 +209,9 @@ int main() {
     check(refused("[console]\nuser_name = " + std::string(64, 'a') + "\n", "line 2:"), "a user's name over 63 characters");
     check(refused("[controls]\n\ncross = key:Escape\n", "line 3:"), "a key the program keeps");
     check(refused("[controls]\ncross = key:F11\n", "line 2:"), "full screen's key");
+    check(refused("[controls]\ncross = key:F9\n", "line 2:"), "the capture's key (the menu takes it first)");
+    check(!key_writable(",") && !key_writable("Keypad ,") && !key_writable("#") && key_writable("Keypad 8"),
+          "a key name with a comma or # can't be written to the file (it reads back as another)");
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the DualShock 3 doesn't have");
     check(refused("[controls]\ncross = pad:Z\n", "line 2:"), "a pad button there isn't");
     check(refused("[controls]\ncross = joystick:1\n", "line 2:"), "a kind of input there isn't");
@@ -354,6 +357,13 @@ int main() {
         std::vector<std::string> errors;
         const Settings going = parse_settings_keeping_going(broken, errors);
         check(errors.size() == 5 && settings_text(going) == settings_text(kept), "reading on past mistakes gives the same, with each mistake said");
+        // A value that doesn't read, put right on the line below it: the second is taken (it was "set twice").
+        const Settings fixed = parse_settings_keeping_going("[sound]\nvolume = loud\nvolume = 50\n[controls]\ncross = pad:Nope\ncross = pad:A\n", errors);
+        check(errors.size() == 2 && fixed.volume == 50 && fixed.controls[kCtlCross].size() == 1, "a line put right after one that didn't read is taken");
+        check(refused("[controls]\nstick_deadzone = 10\nstick_deadzone = 20\n", "line 3:"), "the dead zone set twice, as every other setting");
+        // A misspelt section: its error counts the settings under it that went back to the default.
+        parse_settings_keeping_going("[dispaly]\nfullscreen = true\nsmooth = false\n[sound]\nvolume = 40\n", errors);
+        check(errors.size() == 1 && errors[0].find("the 2 settings under it") != std::string::npos, "a section that isn't one says how many settings it lost");
         std::filesystem::remove_all(dir);
     }
 

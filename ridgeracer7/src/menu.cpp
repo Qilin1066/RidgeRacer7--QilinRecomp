@@ -229,7 +229,11 @@ bool Menu::handle(const void* event) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 capture_ = -1, wait_release_ = true, note_.clear();
-            } else if (name && *name && !key_reserved(name)) {
+            } else if (name && *name && !key_writable(name)) {
+                note_ = std::string("The ") + name + " key can't be kept in the settings file: choose another.";
+            } else if (name && *name && key_reserved(name)) {
+                note_ = std::string(name) + " is the program's (Escape and F1 the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
+            } else if (name && *name) {
                 bind({Binding::kKey, 0, name});
             }
         }
@@ -270,7 +274,9 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_) ImGui_ImplSDL3_ProcessEvent(&e);
+    // (A pad plugged in or out while the menu is closed too: ImGui's backend makes its list of pads again only on those
+    // events, so a pad turned on after the start couldn't move around the menu.)
+    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -559,8 +565,10 @@ void Menu::controls_page() {
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s%s", name ? name : "A controller", i == 0 ? " (plays the DualShock 3)" : "");
+        ImGui::BulletText("%s", name ? name : "A controller");
     }
+    // (Every one plays, together: it said only the first did.)
+    if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
     ImGui::BeginDisabled();
     bool rumble = false;
@@ -659,7 +667,8 @@ void Menu::display_page() {
     bool original = bool(s_.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
     if (original) {
-        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The render resolution and the "
+                           "widescreen shape change at the next start: they are as they were until then.)");
         return;
     }
 #if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
@@ -768,6 +777,7 @@ void Menu::display_page() {
         ImGui::Checkbox("Smooth", &s_.smooth);
         ImGui::SameLine();
     }
+    [[maybe_unused]] const bool was_vsync = s_.vsync;  // (iPadOS has no full-screen modes)
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     ImGui::BeginDisabled(!s_.vsync);
     ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);
@@ -782,7 +792,8 @@ void Menu::display_page() {
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
+    // (Vsync too: the full screen's mode is chosen by it, and turning it on or off kept the mode of the other.)
+    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
         display_.set_picture(picture_of(s_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }
@@ -877,7 +888,8 @@ void Menu::game_page() {
     ImGui::TextWrapped("Ridge Racer 7 QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        RIDGERACER7_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
-                       "AMD FidelityFX FSR 1 (MIT).");
+                       "AMD FidelityFX FSR 1 and FSR 3 (MIT). Films and music: FFmpeg's libavcodec (LGPL-2.1-or-later). The "
+                       "console's fonts drawn with FreeType (the FreeType Licence). Their licences are in the download's LICENSES folder.");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves: %s", qilin::utf8_path(folder_ / "dev_hdd0").c_str());
 }

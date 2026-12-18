@@ -342,6 +342,13 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         c.r[3] = kErrorCallbackResult;  // the game knows why from its own answer
         return;
     }
+    // The game's "that's all" (OK_LAST): its file function isn't called. Loading, there is nothing to read, there or not (a
+    // save not there with this answer stopped the game below); saving, only the description is written.
+    const bool last = answer == kResultLast || answer == kResultLastNoConfirm;
+    if (!saving && last) {
+        c.r[3] = kOk;  // nothing to read
+        return;
+    }
     if (!saving && !exists) fatal("the game goes on to load save data %s, which isn't there: the utility's answer to that isn't known here", name.c_str());
     const uint32_t description = load32(set);  // CellSaveDataStatSet: setParam at 0, reCreateMode at 4, indicator at 8
     const uint32_t recreate = load32(set + 4);
@@ -352,14 +359,11 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             c.r[3] = kErrorAccess;
             return;
         }
-    } else if (answer == kResultLast || answer == kResultLastNoConfirm) {
-        c.r[3] = kOk;  // nothing to read
-        return;
     }
 
     // The files, one call at a time, until the game says it is done.
     SaveChanges changes(folder);
-    for (unsigned calls = 0; answer >= 0; ++calls) {
+    for (unsigned calls = 0; !last; ++calls) {
         if (calls > 1000) fatal("save data %s: the game's file function never says it is done", name.c_str());
         std::memset(guest_memory() + file_set, 0, 64);
         const int32_t r = call_game(c, file_function, result, file_get, file_set);

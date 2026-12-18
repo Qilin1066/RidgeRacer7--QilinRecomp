@@ -54,6 +54,10 @@ std::string binding_label(const Binding& b);
 const char* pad_button_name(uint32_t bit);
 // Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F11 (full screen).
 bool key_reserved(const std::string& name);
+// Whether a key's name can be kept in the settings file: not one with a comma (which parts a control's inputs) or a #
+// (a comment), as SDL names the comma key, Keypad , and the # keys. Bound from the menu, such a name made a line that didn't
+// read at the next start, and the control went back to its default.
+bool key_writable(const std::string& name);
 
 // The console languages the game's releases have between them, by the settings file's names, with the SDK's numbers
 // (CELL_SYSUTIL_LANG_). Every disc has English and Japanese; the European one (BCES00009) French, Spanish, German and

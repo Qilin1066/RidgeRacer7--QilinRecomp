@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <future>
+#include <tuple>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -251,6 +252,31 @@ void real_pamf(const std::filesystem::path& path) {
 
 void decoder_guards() {
     using namespace rr7;
+    Cpu c;
+    constexpr uint32_t type = 0x1a00, out = 0x1a80;
+    for (auto [query, open, argument, supported] : {
+             std::tuple{cellDmuxQueryAttr, cellDmuxOpen, kDmuxArgument, 1u},
+             std::tuple{cellVdecQueryAttr, cellVdecOpen, kVdecArgument, 0u},
+             std::tuple{cellAdecQueryAttr, cellAdecOpen, kAdecArgument, kAtracX}}) {
+        store32(type, 0xffffffff);
+        store32(out, 0x12345678);
+        c.r[3] = type; c.r[4] = out;
+        query(c);
+        check(c.r[3] == argument && load32(out) == 0x12345678, "unsupported film format is refused without writing attributes");
+        store32(type, supported);
+        c.r[3] = type; c.r[4] = 0xfffffffc;
+        query(c);
+        check(c.r[3] == argument, "film attributes must fit in guest address space");
+        c.r[3] = type; c.r[4] = out;
+        query(c);
+        check(c.r[3] == kOk && load32(out) == 0x10000, "supported film format still reports its attribute size");
+        c.r[3] = type; c.r[4] = out; c.r[5] = 0; c.r[6] = out;
+        open(c);
+        check(c.r[3] == argument, "film open refuses a missing callback record");
+    }
+    c.r[3] = 1; c.r[4] = 0;
+    cellAdecStartSeq(c);
+    check(c.r[3] == kAdecArgument, "sound sequence refuses a missing parameter record");
     uint8_t pixels[]{1,2,3,0,4,5,6,0};
     AVFrame frame{};
     frame.data[0] = pixels + 4;
@@ -265,7 +291,6 @@ void decoder_guards() {
     vdec->item = 0x1c00;
     vdec->pictures.push_back(Picture{3, 5, std::vector<uint8_t>(15), std::vector<uint8_t>(6), std::vector<uint8_t>(6)});
     g_decoders[1] = vdec;
-    Cpu c;
     c.r[3] = 1; c.r[4] = 0x1a00;
     cellVdecGetPicItem(c);
     check(c.r[3] == kOk && load32(0x1a00) == vdec->item && load32(vdec->item + 8) == 27,

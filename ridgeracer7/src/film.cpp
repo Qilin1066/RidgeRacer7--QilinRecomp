@@ -93,6 +93,10 @@ bool guest_field(uint32_t address, uint64_t bytes) {
     return address && bytes <= (uint64_t{1} << 32) - address;
 }
 
+bool film_type(uint32_t address, uint32_t supported) {
+    return guest_field(address, 4) && load32(address) == supported;
+}
+
 uint8_t type_of_coding(uint8_t coding) {
     switch (coding) {
     case 0x1b: return 0;
@@ -516,22 +520,28 @@ std::shared_ptr<Es> es_of(uint32_t handle) {
 // in the game's memory but a few messages.
 void cellDmuxQueryAttr(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
-    if (load32(type) != 1) fatal("cellDmuxQueryAttr for stream type %u (only PAMF, 1, is taken)", load32(type));
+    if (!film_type(type, 1) || !guest_field(attr, 12)) { c.r[3] = kDmuxArgument; return; }
     store32(attr, 0x10000), store32(attr + 4, 0), store32(attr + 8, 0);
     c.r[3] = kOk;
 }
 // cellDmuxOpen(CellDmuxType*, CellDmuxResource* {memory, size, ...}, CellDmuxCb* {function, argument}, uint32_t* handle)
 void cellDmuxOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), resource = static_cast<uint32_t>(c.r[4]), cb = static_cast<uint32_t>(c.r[5]);
-    if (load32(type) != 1) fatal("cellDmuxOpen for stream type %u (only PAMF, 1, is taken)", load32(type));
+    const uint32_t result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, 1) || !guest_field(resource, 4) || !guest_field(cb, 8) || !guest_field(result, 4)) {
+        c.r[3] = kDmuxArgument;
+        return;
+    }
+    const uint32_t message = load32(resource);
+    if (!guest_field(message, 16)) { c.r[3] = kDmuxArgument; return; }
     auto d = std::make_shared<Demuxer>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
-    d->message = load32(resource);  // (16 bytes of the memory the game gave)
+    d->message = message;
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_demuxers[d->handle] = d;
     d->thread = GuestThread([d] { demuxer_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellDmuxClose(handle)
@@ -796,21 +806,17 @@ std::shared_ptr<Decoder> decoder_of(uint32_t handle) {
     return it->second;
 }
 
-// The codec types (the SDK's, *as recalled*: 0 MPEG-2): only MPEG-2 is taken, and anything else stops the game by number.
-void check_codec(uint32_t type) {
-    if (load32(type) != 0) fatal("the game opens a picture decoder for codec type %u (only MPEG-2, taken to be 0, is provided)", load32(type));
-}
 // cellVdecQueryAttr(CellVdecType* {codec, profile and level}, CellVdecAttr* {memory size, command depth, version upper, lower})
 void cellVdecQueryAttr(Cpu& c) {
-    check_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t attr = static_cast<uint32_t>(c.r[4]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
+    if (!film_type(type, 0) || !guest_field(attr, 16)) { c.r[3] = kVdecArgument; return; }
     store32(attr, 0x10000), store32(attr + 4, 4), store32(attr + 8, 0), store32(attr + 12, 0);
     c.r[3] = kOk;
 }
 // cellVdecOpen(type, CellVdecResource*, CellVdecCb* {function, argument}, uint32_t* handle)
 void cellVdecOpen(Cpu& c) {
-    check_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t cb = static_cast<uint32_t>(c.r[5]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, 0) || !guest_field(cb, 8) || !guest_field(result, 4)) { c.r[3] = kVdecArgument; return; }
     auto d = std::make_shared<Decoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(256, 16);
@@ -821,7 +827,7 @@ void cellVdecOpen(Cpu& c) {
     d->handle = g_next_handle++;
     g_decoders[d->handle] = d;
     d->thread = GuestThread([d] { decoder_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellVdecStartSeq(handle)
@@ -1104,20 +1110,17 @@ std::shared_ptr<SoundDecoder> sound_of(uint32_t handle) {
     }
     return it->second;
 }
-void check_sound_codec(uint32_t type) {
-    if (load32(type) != kAtracX) fatal("the game opens a sound decoder for codec type %u (only ATRAC3plus, %u, is provided)", load32(type), kAtracX);
-}
 // cellAdecQueryAttr(CellAdecType* {codec}, CellAdecAttr* {memory size, version upper, lower})
 void cellAdecQueryAttr(Cpu& c) {
-    check_sound_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t attr = static_cast<uint32_t>(c.r[4]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
+    if (!film_type(type, kAtracX) || !guest_field(attr, 12)) { c.r[3] = kAdecArgument; return; }
     store32(attr, 0x10000), store32(attr + 4, 0), store32(attr + 8, 0);
     c.r[3] = kOk;
 }
 // cellAdecOpen(type, CellAdecResource*, CellAdecCb* {function, argument}, uint32_t* handle)
 void cellAdecOpen(Cpu& c) {
-    check_sound_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t cb = static_cast<uint32_t>(c.r[5]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, kAtracX) || !guest_field(cb, 8) || !guest_field(result, 4)) { c.r[3] = kAdecArgument; return; }
     auto d = std::make_shared<SoundDecoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(128, 16);
@@ -1125,16 +1128,16 @@ void cellAdecOpen(Cpu& c) {
     d->handle = g_next_handle++;
     g_sound[d->handle] = d;
     d->thread = GuestThread([d] { sound_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellAdecStartSeq(handle, CellAdecParamAtracX*)
 void cellAdecStartSeq(Cpu& c) {
     const uint32_t param = static_cast<uint32_t>(c.r[4]);
+    if (!guest_field(param, 26)) { c.r[3] = kAdecArgument; return; }
     const uint32_t channels = load32(param + 8), word = load32(param + 20);
     const uint8_t downmix = guest_memory()[param + 24], ats = guest_memory()[param + 25];
-    if (word != 0x84 || downmix != 0 || ats != 1)
-        fatal("cellAdecStartSeq for ATRAC3plus with sample format %#x, downmix %u, ATS headers %u (only floats, none, present are taken)", word, downmix, ats);
+    if (word != 0x84 || downmix != 0 || ats != 1) { c.r[3] = kAdecArgument; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }

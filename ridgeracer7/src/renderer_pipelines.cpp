@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -102,13 +103,29 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s, uint32_t
     info.maxLod = max_lod;
     info.anisotropyEnable = anisotropy > 1.0f;
     info.maxAnisotropy = anisotropy;
-    if (s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4) {
+    // (Every mode drawn with the border, not only BORDER (4): CLAMP and the mirror-once ones are made CLAMP_TO_BORDER too
+    // (address_mode), and were drawn with transparent black whatever the game's border colour.)
+    if (info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || info.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+        info.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
         // The border colour (A, R, G, B): Vulkan's three standard ones are taken.
         switch (s.border) {
         case 0x00000000u: info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK; break;
         case 0xff000000u: info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK; break;
         case 0xffffffffu: info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE; break;
-        default: fatal("texture %u's border colour %08x, which the renderer doesn't take yet", unit, s.border);
+        default: {
+            // Another: the nearest of the three (by its alpha, then its brightness), said once for each colour, where
+            // the game ended here.
+            const uint32_t a = s.border >> 24, r = (s.border >> 16) & 0xff, g = (s.border >> 8) & 0xff, b = s.border & 0xff;
+            info.borderColor = a < 0x80 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                             : r * 299 + g * 587 + b * 114 >= 0x80 * 1000 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+                                                                           : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+            static std::set<uint32_t> said;
+            if (said.insert(s.border).second)
+                qilin::rt::log("renderer: texture %u's border colour %08x isn't one Vulkan has: drawn with %s", unit, s.border,
+                               info.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK ? "transparent black"
+                               : info.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE   ? "white" : "black");
+            break;
+        }
         }
     }
     host::check(vkCreateSampler(gpu_->device, &info, nullptr, &made), "vkCreateSampler");
@@ -350,7 +367,9 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     uint32_t logic = 0;
     const bool floating_colour = format == VK_FORMAT_R32_SFLOAT;
     const bool hardware_logic = d.logic && !floating_colour && gpu_->logic_op;
-    const bool blend = d.blend && (!d.logic || hardware_logic);
+    // (Blending into a float surface only where the GPU blends that format: R32_SFLOAT's isn't required of a Vulkan device,
+    // and a pipeline that asked for it there was invalid. The RSX itself doesn't blend 32-bit float surfaces.)
+    const bool blend = d.blend && (!d.logic || hardware_logic) && (!floating_colour || float_blend_);
     bool suppress_writes = false;
     if (d.logic) {
         // Logic operations replace blending. A zero write mask implements NO_OP
@@ -396,7 +415,8 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
         // (A key written by an earlier run, perhaps on another device: made only if this one can.)
         if (!vs || !fs || vertex_form > 3 || fragment_form > 3 || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
             (fragment_form && !fs->variant_spirv[fragment_form]) || (logic_on && !gpu_->logic_op) || (mode != PolygonMode::fill && !gpu_->fill_non_solid) ||
-            (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT))
+            (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT) ||
+            (blend_on && k[6] == VK_FORMAT_R32_SFLOAT && !float_blend_))
             return VK_NULL_HANDLE;
         for (uint32_t a = 0; a < 16; ++a)
             if (const uint8_t f = static_cast<uint8_t>(k[12 + a / 4] >> (8 * (a % 4))); f && !vertex_format_usable(f)) return VK_NULL_HANDLE;
@@ -542,6 +562,12 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
         vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &p);
         return (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
     };
+    {
+        VkFormatProperties p{};
+        vkGetPhysicalDeviceFormatProperties(gpu.physical, VK_FORMAT_R32_SFLOAT, &p);
+        float_blend_ = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+        float_linear_ = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    }
     if (!readable(VK_FORMAT_R32G32B32A32_SFLOAT)) fatal("the GPU reads no vertices of four floats (VK_FORMAT_R32G32B32A32_SFLOAT)");
     static constexpr const char* kTypes[8] = {"", "S1", "F", "SF", "UB", "S32K", "", "UB256"};
     for (uint32_t type = 1; type < 8; ++type)

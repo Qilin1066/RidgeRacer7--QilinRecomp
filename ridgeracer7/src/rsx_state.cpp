@@ -179,6 +179,9 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         // (Its length found first, then copied at once.)
         uint32_t offset = 0;
         for (;;) {
+            // (Each instruction, and the constants after it, inside the 4 GiB: one running off the end was read past it.)
+            if (uint64_t{address} + offset + 16 > (uint64_t{1} << 32))
+                fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
             const uint8_t* p = g.memory + address + offset;
             const auto word = [&](unsigned i) {
                 const uint32_t w = load_be32(p + 4 * i);
@@ -190,6 +193,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             if (end) break;
             if (offset > 0x10000) fatal("the fragment program at %08x has no end in 64 KiB", address);
         }
+        if (uint64_t{address} + offset > (uint64_t{1} << 32))
+            fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
         d.fragment_program.assign(g.memory + address, g.memory + address + offset);
     }
     // The viewport and the window.

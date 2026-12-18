@@ -34,6 +34,11 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         error = "fixture is corrupt";
         return false;
     }
+    if (file.filename().string().starts_with("16x16_")) {  // (a replacement larger than the GPU's images, below)
+        width = height = 16;
+        pixels.assign(256, 0xffffffffu);
+        return true;
+    }
     width = height = 1;
     pixels = {file.parent_path().filename() == "load" ? 0xffffffffu : 0xff000000u};
     return true;
@@ -134,6 +139,54 @@ int main(int argc, char** argv) {
         if (!changed.wait_for(lock, 5s, [&] { return wrote("good.png"); })) return 2;
         check(!wrote("outside.png") && !wrote("short.png"), "invalid texture dump reached the image encoder");
     }
+    // A replacement larger than the GPU's images is refused when read (its image couldn't be made).
+    const std::string huge = rr7::pack_name(16, 16, 7), small = rr7::pack_name(1, 1, 8);
+    std::ofstream(root / "load" / huge) << "mock huge image";
+    std::ofstream(root / "load" / small) << "mock small image";
+    packs.set_most_side(8);
+    packs.reload(); (void)packs.update();
+    (void)packs.replacement(huge, false);
+    (void)packs.replacement(small, false);
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(small) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    check(packs.ready(small) && !packs.ready(huge), "a replacement larger than the GPU's images was kept to draw");
+    packs.set_most_side(0);
+
+    // Past the budget, the replacements drawn longest ago are let go, and read again when next drawn.
+    std::vector<std::string> kept;
+    for (unsigned i = 0; i < 3; ++i) {
+        kept.push_back(rr7::pack_name(1, 1, 20 + i));
+        std::ofstream(root / "load" / kept.back()) << "mock image";
+    }
+    packs.set_budget(8);  // (two 1x1 replacements)
+    packs.reload(); (void)packs.update();
+    for (const std::string& name : kept) {
+        (void)packs.replacement(name, false);
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(name) && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            (void)packs.update();
+        }
+        (void)packs.replacement(name, false);  // (drawn)
+    }
+    check(packs.held_bytes() <= 8 && !packs.ready(kept[0]) && packs.ready(kept[1]) && packs.ready(kept[2]),
+          "the replacements kept went past their budget, or not the one drawn longest ago was let go");
+    unsigned reads_before = 0;
+    {
+        std::lock_guard lock(mutex);
+        reads_before = reads;
+    }
+    check(!packs.replacement(kept[0], false), "a replacement let go was still drawn");
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(kept[0]) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    {
+        std::lock_guard lock(mutex);
+        check(packs.ready(kept[0]) && reads == reads_before + 1, "a replacement let go wasn't read again when drawn again");
+    }
+
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();
     check(!packs.dumping() && !packs.want_dump("retry.png"), "an unusable dump directory stayed active");

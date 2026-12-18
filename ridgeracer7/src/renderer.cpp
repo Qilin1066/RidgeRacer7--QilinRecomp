@@ -227,7 +227,13 @@ struct CachedTexture : Watch {
     // Texture packs: the packs' generation it was last looked at in, and whether its replacement is being read.
     uint64_t pack_generation = 0;
     bool pack_waiting = false;
+    // Dumping: how many of its dumps in a row came soon after the one before (a texture the game rewrites as it plays, a
+    // film's frames or a reflection, was a new PNG at every change: thousands), and when the last was.
+    uint32_t quick_dumps = 0;
+    std::chrono::steady_clock::time_point last_dump{};
 };
+// Past this many dumps of one texture each within a second of the last, it is dumped no more (said once).
+inline constexpr uint32_t kMostQuickDumps = 8;
 
 // ---- textures' pages kept read-only ----
 // Hashing every texture a frame draws with, once a batch, read 30-37 MB a race frame (2.7 ms of the RSX's thread at
@@ -419,6 +425,7 @@ host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     return b;
 }
 constexpr VkDeviceSize kArenaBytes = 64u << 20;        // vertices, indices, constants and texels of a batch
+constexpr uint32_t kSmallBatchesToShrink = 3000;       // (a minute or so of a race's batches)
 
 // ---- vertices kept between draws ----
 // A race frame's draws read about 38 MB of vertices, and nearly all of it (99%, surveyed on Lakeshore Drive) is a run of
@@ -474,7 +481,10 @@ host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsag
 // Lakeshore Drive, read from many places where the arena had each draw's together.)
 class VertexKeep {
 public:
-    bool in_place() const { return g_arenas_shared; }
+    // A block made while the arenas were in shared memory is written in place (mapped), the others copied into, each by
+    // how it was made: the flag was the arenas' last, which a later arena (grown, or in another heap) changed for blocks
+    // made before it (a run then written through a block's null mapping, or copied into one that can't be copied to).
+    bool in_place(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.mapped != nullptr; }
     static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{32} << 20;
     static constexpr size_t kMostBlocks = 8;
     struct Place {
@@ -486,7 +496,7 @@ public:
         for (size_t i = 0; i <= blocks_.size(); ++i) {
             if (i == blocks_.size()) {
                 if (blocks_.size() >= kMostBlocks) return std::nullopt;
-                blocks_.push_back(Block{in_place() ? arena_buffer(gpu, kBlockBytes)
+                blocks_.push_back(Block{g_arenas_shared ? arena_buffer(gpu, kBlockBytes)
                                                    : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                         BlockSpace(kBlockBytes)});
             }
@@ -658,6 +668,9 @@ struct Renderer {
         VkQueryPool timestamps = VK_NULL_HANDLE;
         bool submitted = false;  // its fence will be signalled
         uint64_t number = 0;     // the batch last submitted with these
+        // An arena grown past kArenaBytes for a large draw: the batches since that used no more than kArenaBytes of it (at
+        // kSmallBatchesToShrink it is made that size again: it had kept the memory of the largest draw ever all session).
+        uint32_t small_batches = 0;
     };
     std::array<Batch, kBatchesInFlight> batches;
     // The batch being recorded (renderer.hpp), and the current batch's own (copied from batches[] by begin_batch).
@@ -1416,6 +1429,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     for (Renderer::Batch& b : r->batches) host::check(vkCreateQueryPool(gpu.device, &query, nullptr, &b.timestamps), "vkCreateQueryPool");
     r->align = std::max<VkDeviceSize>({256, gpu.properties.limits.minUniformBufferOffsetAlignment, gpu.properties.limits.optimalBufferCopyOffsetAlignment});
     r->cache.start(gpu, r->layout, r->depth_format, pipeline_folder);
+    r->packs.set_most_side(gpu.properties.limits.maxImageDimension2D);
     g_renderer = r;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
 }
@@ -1981,11 +1995,12 @@ KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uin
     }
     k.block = place->block, k.at = place->at, k.size = size;
     VertexJobs::Job into = job;
-    if (r.vertex_keep.in_place()) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
+    const bool in_place = r.vertex_keep.in_place(k.block);
+    if (in_place) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
     else g_stats.arena_bytes += size, arena_wrote(kArenaVertices, size);
     if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes));
     else VertexJobs::run(into);
-    if (!r.vertex_keep.in_place()) {
+    if (!in_place) {
         begin_uploads(r);
         const VkBufferCopy copy{arena_offset, k.at, size};
         vkCmdCopyBuffer(r.uploads, r.arena.buffer, r.vertex_keep.buffer(k.block), 1, &copy);
@@ -2039,6 +2054,16 @@ void begin_batch(Renderer& r, bool update_packs = true) {
     if (update_packs) r.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     Renderer::Batch& b = r.batches[r.flushes % kBatchesInFlight];
     finish_batch(r, b);
+    if (b.arena.size > kArenaBytes && b.small_batches >= kSmallBatchesToShrink) {
+        // (Its last use waited for above; the constants set is written on it below. The motion set as at growth.)
+        const auto had = static_cast<unsigned long long>(b.arena.size >> 20);
+        b.arena.destroy(*r.gpu);
+        b.arena = arena_buffer(*r.gpu, kArenaBytes);
+        b.small_batches = 0;
+        r.fsr3.motion_set_arena[r.flushes % kBatchesInFlight] = VK_NULL_HANDLE;
+        qilin::rt::log("the renderer's arena shrinks from %llu MB to %llu MB (no draw has needed more for a while)", had,
+                       static_cast<unsigned long long>(kArenaBytes >> 20));
+    }
     host::check(vkResetDescriptorPool(r.gpu->device, b.descriptors, 0), "vkResetDescriptorPool");
     r.cmd = b.cmd, r.fence = b.fence, r.descriptors = b.descriptors, r.arena = b.arena, r.timestamps = b.timestamps;
     r.uploads = b.uploads, r.uploads_begun = false, r.kept_copied = false;
@@ -2136,6 +2161,7 @@ void renderer_flush(const char* why) {
         host::check(vkQueueSubmit(gpu.queue, 1, &submit, r.fence), "vkQueueSubmit");
     }
     batch.submitted = true, batch.number = r.flushes;
+    if (batch.arena.size > kArenaBytes) batch.small_batches = r.arena_used <= kArenaBytes ? batch.small_batches + 1 : 0;
     if (!lazy) finish_batch(r, batch);
     const Clock::time_point writeback_start = Clock::now();
     // The surfaces drawn: back to guest memory, as the game expects to find them; or pending, their pages unreadable until
@@ -3132,9 +3158,17 @@ void renderer_draw(const Draw& d) {
             if (forms.clip[n] && !(vs.clip_planes & (1u << n)))
                 fatal("a draw with user clip plane %u, whose distance the vertex program at %08x doesn't write", n, vs.address);
         }
-        if (!gpu.clip_distance) fatal("a draw with user clip planes, which this GPU can't (shaderClipDistance)");
-        forms.vertex = 1;
-        if (!vs.variant_spirv[1]) fatal("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
+        if (!gpu.clip_distance) {
+            // (A GPU without shaderClipDistance draws the whole primitive, unclipped, said once: the game went on drawing
+            // where it ended here.)
+            static bool said = false;
+            if (!said) qilin::rt::log("renderer: a draw with user clip planes, which this GPU can't (shaderClipDistance): drawn unclipped");
+            said = true;
+            forms.clip = {};
+        } else {
+            forms.vertex = 1;
+            if (!vs.variant_spirv[1]) fatal("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
+        }
     }
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)
     const auto assembly = assemble(d.primitive, order, d.indexed, provoking, made, d.restarts);
@@ -3144,9 +3178,19 @@ void renderer_draw(const Draw& d) {
     const std::span<const uint32_t> index_list = assembly->made ? std::span<const uint32_t>(made) : indexed ? order : std::span<const uint32_t>();
     const auto raster = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
     if (!raster) fatal("a draw of %s, which the renderer doesn't take yet", raster.error().c_str());
-    if (raster->mode != PolygonMode::fill && !gpu.fill_non_solid) fatal("a draw of polygons as lines or points, which this GPU can't (fillModeNonSolid)");
-    if (d.line_stipple && (assembly->topology == Topology::lines || assembly->topology == Topology::line_strip || raster->mode == PolygonMode::line))
-        fatal("a draw of lines with line stipple, which Vulkan 1.3 doesn't have");
+    if (raster->mode != PolygonMode::fill && !gpu.fill_non_solid) {
+        // (Filled, they would cover what the outline shows through: left out, said once, where the game ended.)
+        static bool said = false;
+        if (!said) qilin::rt::log("renderer: a draw of polygons as lines or points, which this GPU can't (fillModeNonSolid): left out");
+        said = true;
+        return;
+    }
+    if (d.line_stipple && (assembly->topology == Topology::lines || assembly->topology == Topology::line_strip || raster->mode == PolygonMode::line)) {
+        // (Drawn solid, said once: Vulkan 1.3 has no stipple, and the game ended here.)
+        static bool said = false;
+        if (!said) qilin::rt::log("renderer: a draw of lines with line stipple, which Vulkan 1.3 doesn't have: drawn solid");
+        said = true;
+    }
     uint32_t pixel_bytes = 0;
     const VkFormat format = surface_format(d.color.format, pixel_bytes);
 
@@ -3276,6 +3320,12 @@ void renderer_draw(const Draw& d) {
             // the HUD's and other unmipped pictures are drawn as the game has them.)
             SamplerFields sampled = *fields;
             const uint32_t levels = (t.format >> 16) & 0xffff;
+            if (((t.format >> 8) & 0x1f) == kTextureX32Float && !r.cache.float_linear()) {
+                // (A float texture where the GPU can't filter R32_SFLOAT: sampled nearest, which a linear sampler on it was
+                // invalid for.)
+                sampled.mag = sampled.min = 0, sampled.anisotropy = 1;
+                if (sampled.mip == 2) sampled.mip = 1;
+            }
             if (const uint32_t at_least = g_anisotropy.load(std::memory_order_relaxed);
                 at_least > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip)
                 sampled.anisotropy = at_least;
@@ -3304,8 +3354,14 @@ void renderer_draw(const Draw& d) {
                     l.level_offset[level] = offset, offset += size_t{std::max(1u, l.width >> level)} * std::max(1u, l.height >> level) * 4;
                 l.bytes = offset, l.guest_bytes = up.texels.guest_bytes;
                 up.texels = l;
-            } else if (r.packs.want_dump(name)) {
+            } else if (up.cached->quick_dumps < kMostQuickDumps && r.packs.want_dump(name)) {
                 up.dump_name = name;
+                const auto now = std::chrono::steady_clock::now();
+                const bool quick = up.cached->last_dump != std::chrono::steady_clock::time_point{} && now - up.cached->last_dump < std::chrono::seconds(1);
+                up.cached->quick_dumps = quick ? up.cached->quick_dumps + 1 : 0, up.cached->last_dump = now;
+                if (up.cached->quick_dumps == kMostQuickDumps)
+                    qilin::rt::log("texture packs: the texture at %08x (%ux%u) changes as the game plays: no more of it is dumped", t.address,
+                                   up.texels.width, up.texels.height);
             }
         }
         ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
@@ -3343,6 +3399,7 @@ void renderer_draw(const Draw& d) {
         host::Buffer& arena = r.batches[r.flushes % kBatchesInFlight].arena;
         arena.destroy(gpu);
         arena = arena_buffer(gpu, size);
+        r.batches[r.flushes % kBatchesInFlight].small_batches = 0;
         r.arena = arena;
         write_constants_set(r);  // (on the new arena: nothing in the batch has used it yet)
         // (The motion set too: a driver can give the new buffer the old one's handle, and the set then kept the freed one.)
@@ -3462,7 +3519,7 @@ void renderer_draw(const Draw& d) {
         for (size_t i = 0; i < uploads.size(); ++i) {
             Upload& up = uploads[i];
             host::Image& image = up.cached->image;
-            if (image.image && up.decode && !up.faces && (image.width != up.texels.width || image.height != up.texels.height || image.levels != up.texels.levels)) {
+            if (image.image && (up.decode || up.copy) && (image.width != up.texels.width || image.height != up.texels.height || image.levels != up.texels.levels)) {
                 // (A replacement of another size, or the original again: the image let go once no batch in flight uses it,
                 // with the kept descriptor sets that hold it.)
                 Renderer::RetiredTexture gone{image, up.cached->slot, {}, r.flushes};

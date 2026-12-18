@@ -147,7 +147,7 @@ bool TexturePacks::update() {
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
             }
 
-            index_.clear(), ready_.clear(), requested_.clear();
+            index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
             // Index replacements in the load folder and its subdirectories.
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
@@ -216,12 +216,30 @@ bool TexturePacks::update() {
         done.swap(done_), generations.swap(done_generation_);
     }
     for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
+        if (generations[i] == generation_ && done[i].second) {
+            Ready& r = ready_[done[i].first];
+            if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
+            held_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
+            r.image = std::move(done[i].second), r.used = ++use_;
+        }
+    keep_within_budget();
     return false;
 }
 
+void TexturePacks::keep_within_budget() {
+    // (Rarely past it, and then a few at a time: a look through them all for the one drawn longest ago is cheap enough.)
+    while (held_bytes_ > budget_ && ready_.size() > 1) {
+        auto oldest = ready_.begin();
+        for (auto it = ready_.begin(); it != ready_.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        held_bytes_ -= oldest->second.image->pixels.size() * sizeof(uint32_t);
+        requested_.erase(oldest->first);  // (asked for again when next drawn)
+        ready_.erase(oldest);
+    }
+}
+
 const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
-    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.get();
+    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.used = ++use_, it->second.image.get();
     const auto file = index_.find(name);
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {
@@ -280,6 +298,12 @@ void TexturePacks::run() {
             auto image = std::make_unique<PackImage>();
             if (!qilin::host::load_png(job.file, image->width, image->height, image->pixels, error)) {
                 qilin::rt::log("texture packs: %s cannot be read: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+                continue;
+            }
+            if (const uint32_t most = most_side_.load(std::memory_order_relaxed); most && (image->width > most || image->height > most)) {
+                // (Its image couldn't be made: vkCreateImage refused it, and the game ended.)
+                qilin::rt::log("texture packs: %s is %ux%u, larger than this GPU's images (%u a side): not used",
+                               qilin::utf8_path(job.file).c_str(), image->width, image->height, most);
                 continue;
             }
             const bool halves = std::has_single_bit(image->width) && std::has_single_bit(image->height);

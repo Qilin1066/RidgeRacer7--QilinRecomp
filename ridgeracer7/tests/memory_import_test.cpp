@@ -9,6 +9,11 @@
 #include "gcm.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/memory.hpp"
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 namespace {
 qilin::rt::AddressSpace memory;
@@ -62,6 +67,17 @@ int main() {
     using namespace std::chrono_literals;
     constexpr uint32_t out = 0x10000, heap = 0x20000000, page = 65536, mib = 1u << 20;
     check(memory.base() && memory.commit(out, 4096), "guest test output page");
+    // The last page of the 4 GiB can be committed; past it, the space's own guard (reserved, never memory): an access off
+    // the end faults rather than reaching the host's memory beyond.
+    check(memory.commit(0xFFFFF000u, 4096) && !memory.commit(0xFFFFF000u, 8192), "the last guest page, and no further");
+#if defined(_WIN32)
+    {
+        MEMORY_BASIC_INFORMATION past{};
+        check(VirtualQuery(memory.base() + (uint64_t{1} << 32), &past, sizeof past) == sizeof past && past.State == MEM_RESERVE &&
+                  past.AllocationBase == memory.base(),
+              "the page past the guest's 4 GiB is the space's own guard");
+    }
+#endif
     check(call(352, {out}) == 0, "memory info");
     const uint32_t total = rr7::load32(out);
     check(total && rr7::load32(out + 4) == total, "initial budget");

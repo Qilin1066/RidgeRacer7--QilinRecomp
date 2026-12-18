@@ -19,6 +19,9 @@ public:
     // storage images.
     bool init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, uint32_t slots, std::string* why);
     void destroy();
+    // Frees the motion and output images, keeping the pipeline (needs_images is then true). The GPU must be done with
+    // every frame that used them.
+    void release_images() { drop(motion_), drop(output_); }
     // The motion image at the render size and the output at the display
     // size: true when they must be made (again), which the caller does with
     // the device idle (make_images, recorded into cmd).

@@ -7,6 +7,7 @@
 // a PNG coder; a texture is drawn as the game has it until its replacement is ready.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -62,7 +63,19 @@ public:
     // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
     bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
     void dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
+    // A dump dropped because 64 MB of them already waited to be written (a scene's loading): its texture stayed cached,
+    // so it was never decoded again and never dumped. True, once, for such a name when the writer has caught up (under
+    // half that waiting): the caller decodes the texture again, which dumps it.
+    bool retry_dump(const std::string& name);
+    bool dumps_dropped() const { return dropped_count_.load(std::memory_order_relaxed) != 0; }
     uint32_t replaced() const { return replaced_; }
+    // Any thread: the largest side the GPU's images take (maxImageDimension2D): a replacement larger is refused when read,
+    // said in the log (its image couldn't be made). 0: no limit.
+    void set_most_side(uint32_t side) { most_side_.store(side, std::memory_order_relaxed); }
+    // The RSX's thread: the bytes of replacements kept read in memory. Past it, those drawn longest ago are let go (read
+    // again if drawn again: their textures' images on the GPU keep them meanwhile). A large pack was all held all session.
+    void set_budget(size_t bytes) { budget_ = bytes; }
+    size_t held_bytes() const { return held_bytes_; }
 
 private:
     void run();
@@ -74,8 +87,18 @@ private:
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
     std::unordered_map<std::string, std::filesystem::path> index_;
-    std::unordered_map<std::string, std::unique_ptr<PackImage>> ready_;
-    std::unordered_set<std::string> requested_, dumped_;
+    struct Ready {
+        std::unique_ptr<PackImage> image;
+        uint64_t used = 0;  // use_ when it was last taken
+    };
+    std::unordered_map<std::string, Ready> ready_;
+    uint64_t use_ = 0;
+    size_t held_bytes_ = 0, budget_ = size_t{1} << 30;
+    void keep_within_budget();
+    std::atomic<uint32_t> most_side_{0};
+    std::unordered_set<std::string> requested_, dumped_, dropped_;  // (dropped_: under asked_m_, as dump() is)
+    std::atomic<size_t> dropped_count_{0};
+    static constexpr size_t kDumpBacklog = size_t{64} << 20;
     uint64_t generation_ = 0;
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.

@@ -25,7 +25,10 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
             raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
     if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
         raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
-    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
+    # (The Linux host's, by name: a second host's folder or a .DS_Store stopped it with "too many values to unpack".)
+    prebuilt = ndk / "toolchains/llvm/prebuilt/linux-x86_64"
+    if not prebuilt.is_dir():
+        raise ValueError(f"The NDK at {ndk} has no toolchains/llvm/prebuilt/linux-x86_64: the device builder is made on Linux.")
     sysroot = prebuilt / "sysroot"
     clang = prebuilt / "lib/clang/21"
     triple = spec["triple"]

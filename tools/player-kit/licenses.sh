@@ -1,7 +1,7 @@
 # The licences every download carries (sourced by package.sh, package-linux.sh and package-macos.sh, which add their
 # compiler's or MoltenVK's), as Rhythm Heaven Fever's: project_licenses <LICENSES folder>, with $root (the source),
 # $build (the build folder) and $PACKAGE set; crlf=1 gives the texts Windows line ends.
-#   <PACKAGE>/LICENSE.txt     this project (GPL-3.0)
+#   <PACKAGE>/LICENSE.txt     this project (all rights reserved: LICENSE)
 #   SDL3/, Dear ImGui/, Vulkan-Headers/, volk/
 #                             what the launcher and the game's runtime are built with
 #   FreeType/                 the console's font library is built on it (the FreeType Licence, the one of its two
@@ -25,7 +25,7 @@ project_licenses() {
     to_text "$build/_deps/qilin_post/smaa/LICENSE.txt" > "$lic/SMAA/LICENSE.txt"
     to_text "$build/_deps/qilin_post/fsr1/license.txt" > "$lic/FidelityFX-FSR/license.txt"
     to_text "$build/_deps/fsr3/license.md" > "$lic/FidelityFX-FSR3/license.md"
-    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
+    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # (all rights reserved)
     to_text "$(source_of SDL3 sdl3-src)/LICENSE.txt" > "$lic/SDL3/LICENSE.txt"
     to_text "$(source_of IMGUI imgui-src)/LICENSE.txt" > "$lic/Dear ImGui/LICENSE.txt"
     to_text "$(source_of VULKANHEADERS vulkanheaders-src)/LICENSE.md" > "$lic/Vulkan-Headers/LICENSE.md"

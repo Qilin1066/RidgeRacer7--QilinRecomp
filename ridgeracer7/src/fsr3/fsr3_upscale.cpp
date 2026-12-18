@@ -453,28 +453,40 @@ VkSampler make_sampler(VkFilter filter) {
     return s;
 }
 
-// The samplers, the host buffer (constants and the Lanczos table), made once.
+// The samplers, the host buffer (constants and the Lanczos table), made once. A failure part way frees what was made: the
+// buffer left behind was taken as made by the next frame, which wrote the constants through a null mapping; and the
+// samplers were made again (the first ones leaked) at every try.
 bool make_shared() {
-    if (g.host) return true;
+    if (g.host_data) return true;
+    const auto fail = [](const char* call, VkResult r) {
+        if (call) say(call, r);
+        if (g.host) vkDestroyBuffer(g.dev.device, g.host, nullptr);
+        if (g.host_memory) vkFreeMemory(g.dev.device, g.host_memory, nullptr);
+        if (g.point) vkDestroySampler(g.dev.device, g.point, nullptr);
+        if (g.linear) vkDestroySampler(g.dev.device, g.linear, nullptr);
+        g.host = VK_NULL_HANDLE, g.host_memory = VK_NULL_HANDLE, g.point = VK_NULL_HANDLE, g.linear = VK_NULL_HANDLE;
+        return false;
+    };
     g.point = make_sampler(VK_FILTER_NEAREST);
     g.linear = make_sampler(VK_FILTER_LINEAR);
-    if (!g.point || !g.linear) return false;
+    if (!g.point || !g.linear) return fail(nullptr, VK_SUCCESS);
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = kLutOffset + kLutWidth * sizeof(int16_t);
     bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     VkResult r = vkCreateBuffer(g.dev.device, &bi, nullptr, &g.host);
-    if (r != VK_SUCCESS) return say("vkCreateBuffer", r), false;
+    if (r != VK_SUCCESS) return g.host = VK_NULL_HANDLE, fail("vkCreateBuffer", r);
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(g.dev.device, g.host, &req);
     VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     alloc.allocationSize = req.size;
     alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     r = vkAllocateMemory(g.dev.device, &alloc, nullptr, &g.host_memory);
-    if (r != VK_SUCCESS) return say("vkAllocateMemory", r), false;
-    vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+    if (r != VK_SUCCESS) return g.host_memory = VK_NULL_HANDLE, fail("vkAllocateMemory", r);
+    r = vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+    if (r != VK_SUCCESS) return fail("vkBindBufferMemory", r);
     void* p = nullptr;
     r = vkMapMemory(g.dev.device, g.host_memory, 0, VK_WHOLE_SIZE, 0, &p);
-    if (r != VK_SUCCESS) return say("vkMapMemory", r), false;
+    if (r != VK_SUCCESS || !p) return fail("vkMapMemory", r);
     g.host_data = static_cast<uint8_t*>(p);
     std::memset(g.host_data, 0, size_t(bi.size));
     int16_t lut[kLutWidth];

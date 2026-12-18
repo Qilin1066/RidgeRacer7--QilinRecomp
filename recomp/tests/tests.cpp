@@ -1208,6 +1208,14 @@ void test_media() {
     put_be32(bad, 0x30 + 0x14, 0x41);  // the first sound's data runs past the bank's
     CHECK(has(nub_error(bad), "runs past"));
     bad = nub;
+    put_le32(bad, 0x30 + 0xd0 + 0xbc + 8, 0);  // an at3 with no byte rate (qilin data's length divides by it)
+    CHECK(has(nub_error(bad), "byte rate"));
+    bad = nub;
+    // PCM whose rate times block size wraps 32 bits to the byte rate it gives, 0 (16384 channels, 131072 a second).
+    put_be16(bad, 0x30 + 0xbe, 0x4000), put_be16(bad, 0x30 + 0xc8, 0x8000);
+    put_be32(bad, 0x30 + 0xc0, 0x20000), put_be32(bad, 0x30 + 0xc4, 0);
+    CHECK(has(nub_error(bad), "doesn't add up"));
+    bad = nub;
     bad[0x30 + 0xd0 + 0xbc + 24] ^= 1;  // not ATRAC3plus's sub-format
     CHECK(has(nub_error(bad), "isn't ATRAC3plus"));
     bad = nub;

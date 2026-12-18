@@ -122,6 +122,9 @@ public:
     bool vertex_format_usable(uint8_t f) const { return f == kVertexFloats || f == kVertexConstant || (vertex_format_native(f) && native_[f]); }
     // Whether the pipeline state's depth bounds are dynamic (only where the GPU has the test).
     bool bounds_dynamic() const { return gpu_ && gpu_->depth_bounds; }
+    // Whether a 32-bit float texture (R32_SFLOAT) can be sampled with linear filtering here (not required of a Vulkan device:
+    // where it can't, such a texture is sampled nearest).
+    bool float_linear() const { return float_linear_; }
     // The pipeline cache and the keys to disk, if pipelines were made since they were last written (on the worker thread:
     // `now` false; or before returning). Called by the renderer when the game has made none for a while.
     void save(bool now);
@@ -148,6 +151,7 @@ private:
     const qilin::host::Gpu* gpu_ = nullptr;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
+    bool float_blend_ = false, float_linear_ = false;  // R32_SFLOAT: blended as a colour attachment, filtered when sampled
     VkPipelineCache vk_cache_ = VK_NULL_HANDLE;
     std::filesystem::path folder_;
     std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders_;  // by key

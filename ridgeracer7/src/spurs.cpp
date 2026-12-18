@@ -135,10 +135,20 @@ void cellSpursAttachLv2EventQueue(Cpu& c) {
     }
     Instance& instance = it->second;
     uint32_t port = guest_memory()[port_at];
+    // (A queue that isn't one: the SPU threads' connection to it fails, as the kernel's would, rather than the port being
+    // taken for events sent to nothing. A port past the 64: the library's argument error, not the end of the game.)
+    if (!event_queue_exists(queue)) {
+        c.r[3] = kEsrch;
+        return;
+    }
+    if (!dynamic && port > 63) {
+        c.r[3] = kInval;
+        return;
+    }
     if (dynamic) {
         for (port = 16; port < 64 && instance.ports.contains(port); ++port) {}
         if (port == 64) qilin::rt::fatal("cellSpursAttachLv2EventQueue: every dynamic port of the SPURS instance at %08x is taken", spurs);
-    } else if (port > 63 || instance.ports.contains(port)) {
+    } else if (instance.ports.contains(port)) {
         qilin::rt::fatal("cellSpursAttachLv2EventQueue: port %u of the SPURS instance at %08x can't be had (the library's answer to that isn't known here)", port, spurs);
     }
     instance.ports[port] = queue;
@@ -277,8 +287,15 @@ void cellSpursJoinTaskset(Cpu& c) {
     std::unique_lock lock(g_mutex);
     if (!g_tasksets.contains(taskset)) qilin::rt::fatal("cellSpursJoinTaskset on %08x, which is no taskset", taskset);
     if (g_tasksets.at(taskset).running != 0) blocking.release();
-    g_changed.wait(lock, [&] { return g_tasksets.at(taskset).running == 0; });
-    g_tasksets.erase(taskset);
+    // (Gone is ended too: another thread joining it erased it, and .at() here threw, ending the program.)
+    g_changed.wait(lock, [&] {
+        const auto it = g_tasksets.find(taskset);
+        return it == g_tasksets.end() || it->second.running == 0;
+    });
+    if (!g_tasksets.erase(taskset)) {
+        c.r[3] = kStat;  // joined by another thread first
+        return;
+    }
     c.r[3] = kOk;
 }
 

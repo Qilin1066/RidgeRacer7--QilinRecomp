@@ -35,6 +35,7 @@
 #   BUILD_DIR         where to build (default build-player-kit-macos)
 #   CMAKE_EXTRA       more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -63,7 +64,8 @@ cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
-    "$here/package-ios-kit.sh" "$version" "$ios_kit" device
+    # (Its own build folder: with BUILD_DIR exported it configured the Mac's for iOS, and the Mac launcher was copied from it.)
+    BUILD_DIR="$build-ios" "$here/package-ios-kit.sh" "$version" "$ios_kit" device
 fi
 [ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
 cp -R "$ios_kit" "$contents/Resources/ios-kit"

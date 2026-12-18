@@ -159,6 +159,8 @@ void file_semantics() {
     check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "append writes at the end");
     check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 7, "descriptor gives the updated size");
     check(call("cellFsFstat", {fd, 0}) == rr7::kEfault, "fstat checks its output pointer");
+    check(call("cellFsFstat", {fd, 0xFFFFFFF0u}) == rr7::kEfault && call("cellFsLseek", {fd, 0, 0, 0xFFFFFFFCu}) == rr7::kEfault,
+          "fstat and lseek refuse an output running off the end of memory");
     close_file(fd);
     std::ifstream input(info.hdd / "probe.bin", std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(input)), {});
@@ -180,6 +182,7 @@ void file_semantics() {
         check(now == "heXYo++", "the write after a read reaches the file at the read's end");
     }
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
+    check(call("cellFsOpen", {0x1000, 0, 0xFFFFFFFEu, 0, 0}) == rr7::kEfault, "open refuses a descriptor output running off the end of memory");
 #ifdef _WIN32  // (Windows alone: a host sharing failure, and a name too long for cellFs)
     const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
     const HANDLE locked = CreateFileW((info.hdd / "probe.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);

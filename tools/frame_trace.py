@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reads the trace.bin RR7_TRACE writes (ridgeracer7/src/trace.hpp) and says, flip by flip, where each thread's time went.
 
-    python tools/frame_trace.py trace.bin [--slow MS] [--csv out.csv] [--threads N]
+    python tools/frame_trace.py trace.bin [--slow MS] [--csv out.csv] [--top N]
 
 For every interval between two flips (the RSX's thread handing a flip on): each guest thread's time running the game's
 code (holding a core token, in no call), waiting for a token (and who held the tokens meanwhile), and in each call into

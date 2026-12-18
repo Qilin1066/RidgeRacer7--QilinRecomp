@@ -98,7 +98,9 @@ std::expected<SpuImage, std::string> parse_spu_image(std::span<const uint8_t> fi
         image.sections.push_back(std::move(s));
     }
     // The name: a note of type 1 whose owner is "SPUNAME"; its text is the file the program was built as.
-    if (const SpuSection* note = image.section(".note.spu_name")) {
+    // (Its bytes are in the file only if it has any: a NOBITS or NULL section's offset isn't checked above, and was read.)
+    if (const SpuSection* note = image.section(".note.spu_name");
+        note && note->type != kShtNobits && note->type != kShtNull && uint64_t{note->offset} + note->size <= image.size) {
         const uint8_t* n = h + note->offset;
         if (note->size >= 12) {
             const uint32_t owner = read_be32(n), text = read_be32(n + 4);

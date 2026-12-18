@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -98,7 +99,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             return false;
         }
         if (key_reserved(name)) {
-            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F11 is full screen)";
+            why = "key:" + name + " is kept for the program (Escape, F1 and Back open the settings menu, F3 the frame times, F9 captures, F11 is full screen)";
             return false;
         }
         b = {Binding::kKey, 0, name};
@@ -142,8 +143,12 @@ const char* pad_button_name(uint32_t bit) {
 
 bool key_reserved(const std::string& name) {
     const std::string l = lower(trim(name));
-    return l == "escape" || l == "f1" || l == "f3" || l == "f11";
+    // (F9 too: the menu takes it for a capture first, so a control on it never worked and each press made an archive.
+    // And AC Back, Android's Back, which opens the menu as Escape does.)
+    return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11" || l == "ac back";
 }
+
+bool key_writable(const std::string& name) { return name.find_first_of(",#") == std::string::npos; }
 
 std::string binding_text(const Binding& b) {
     switch (b.kind) {
@@ -155,10 +160,15 @@ std::string binding_text(const Binding& b) {
     return "?";
 }
 
-std::string binding_label(const Binding& b) {
+std::string binding_label(const Binding& b, const KeyLabel& key_label) {
     switch (b.kind) {
         case Binding::kMouse: return "Mouse";
-        case Binding::kKey: return b.key;
+        case Binding::kKey:
+            if (key_label) {
+                std::string label = key_label(b.key);
+                if (!label.empty()) return label;
+            }
+            return b.key;
         case Binding::kPad:
             for (const PadName& p : kPadNames)
                 if (p.bit == b.pad) return p.label;
@@ -172,13 +182,13 @@ std::string binding_label(const Binding& b) {
 // Backspace SELECT; C and V the sticks pressed, J L I K the left stick, the keypad's 4 6 8 2 the right.
 namespace {
 // The keyboard's keys bound to a control ("2", "Left or J"), or "no key"; with `pads`, the pad's buttons after them.
-std::string inputs_for(const Settings& s, Control c, bool pads) {
+std::string inputs_for(const Settings& s, Control c, bool pads, const KeyLabel& key_label) {
     std::string keys, buttons;
     for (const Binding& b : s.controls[c]) {
         std::string& into = b.kind == Binding::kPad ? buttons : keys;
         if (b.kind == Binding::kPad && !pads) continue;
         if (!into.empty()) into += " or ";
-        into += binding_label(b);
+        into += binding_label(b, key_label);
     }
     if (keys.empty()) keys = "no key";
     return buttons.empty() ? keys : keys + "; " + buttons;
@@ -208,10 +218,12 @@ std::string button_name(Control c) {
     return label.substr(0, label.find(' '));
 }
 // "Cross (Z; Pad A)": the button, then the keys and pad buttons bound to it now.
-std::string button_and_inputs(const Settings& s, Control c) { return button_name(c) + " (" + inputs_for(s, c, true) + ")"; }
+std::string button_and_inputs(const Settings& s, Control c, const KeyLabel& key_label) {
+    return button_name(c) + " (" + inputs_for(s, c, true, key_label) + ")";
+}
 }  // namespace
 
-std::string driving_help(const Settings& s, int game_config) {
+std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label) {
     const GameLayout& g = layout_of(game_config);
     const bool triggers = g.accelerate == kCtlR2;
     const Control confirm = s.enter_button == "circle" ? kCtlCircle : kCtlCross, back = confirm == kCtlCross ? kCtlCircle : kCtlCross;
@@ -219,20 +231,20 @@ std::string driving_help(const Settings& s, int game_config) {
                        (game_config >= 1 && game_config <= 5 ? " (this save's; the game's Options, Controller chooses A to E)"
                                                              : " (a new save's, until the game has read yours; the game's Options, Controller chooses A to E: "
                                                                "D and E accelerate with R2 and brake with L2)") +
-                       ". Accelerate: " + button_and_inputs(s, g.accelerate) + ". Brake: " + button_and_inputs(s, g.brake) +
+                       ". Accelerate: " + button_and_inputs(s, g.accelerate, key_label) + ". Brake: " + button_and_inputs(s, g.brake, key_label) +
                        (triggers ? " (a controller's triggers part way give part throttle and brake)" : "") + ". Shift up: " +
-                       button_and_inputs(s, g.upshift) + ", down: " + button_and_inputs(s, g.downshift) + ". Nitrous: " +
-                       button_and_inputs(s, g.nitrous1) + ", two at once: " + button_and_inputs(s, g.nitrous2) +
-                       ". Steer: the left stick (keys " + inputs_for(s, kCtlLeftLeft, false) + " and " + inputs_for(s, kCtlLeftRight, false) +
-                       "). Menus: " + button_name(confirm) + " (" + inputs_for(s, confirm, false) + ") to confirm, " + button_name(back) + " (" +
-                       inputs_for(s, back, false) + ") to go back.";
+                       button_and_inputs(s, g.upshift, key_label) + ", down: " + button_and_inputs(s, g.downshift, key_label) + ". Nitrous: " +
+                       button_and_inputs(s, g.nitrous1, key_label) + ", two at once: " + button_and_inputs(s, g.nitrous2, key_label) +
+                       ". Steer: the left stick (keys " + inputs_for(s, kCtlLeftLeft, false, key_label) + " and " + inputs_for(s, kCtlLeftRight, false, key_label) +
+                       "). Menus: " + button_name(confirm) + " (" + inputs_for(s, confirm, false, key_label) + ") to confirm, " + button_name(back) + " (" +
+                       inputs_for(s, back, false, key_label) + ") to go back.";
     return text;
 }
 
-std::string start_hint(const Settings& s, int game_config) {
+std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label) {
     const GameLayout& g = layout_of(game_config);
     const auto key = [&](Control c) {
-        const std::string keys = inputs_for(s, c, false);
+        const std::string keys = inputs_for(s, c, false, key_label);
         return button_name(c) + " (" + (keys == "no key" ? keys : "key " + keys) + ")";
     };
     return "F1 or Esc (controller: Back + Start): settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
@@ -360,7 +372,21 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     std::string line, section;
     bool seen[kControlCount] = {};
     std::set<std::string> scalar_seen;
+    // The settings under a section that isn't one, added to its error when it ends: "1 line didn't read" was said of a
+    // misspelt [dispaly], and every display setting under it went back to its default.
+    size_t bad_section = SIZE_MAX;
+    unsigned under_bad_section = 0;
+    const auto end_bad_section = [&] {
+        if (bad_section < errors.size() && under_bad_section)
+            errors[bad_section] += " (so the " + std::to_string(under_bad_section) + (under_bad_section == 1 ? " setting" : " settings") +
+                                   " under it went back to the default)";
+        bad_section = SIZE_MAX, under_bad_section = 0;
+    };
     for (int n = 1; std::getline(in, line); ++n) {
+      // The setting a line sets, marked as set only once its value reads: a value that doesn't read, then the line put
+      // right below it, was "set twice", and the setting stayed at its default.
+      std::string setting;
+      int control = -1;
       const auto one = [&]() -> bool {
         const auto fail = [&](const std::string& why) {
             errors.push_back("line " + std::to_string(n) + ": " + why);
@@ -393,6 +419,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         line = trim(line);
         if (line.empty()) return true;
         if (line.front() == '[') {
+            end_bad_section();
             if (line.back() != ']') return fail("a section is written [name]");
             section = lower(trim(line.substr(1, line.size() - 2)));
             if (section != "display" && section != "sound" && section != "controls" && section != "console")
@@ -402,10 +429,13 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
-        if (!section.empty() && section != "controls" && section != "?" && !scalar_seen.insert(section + "." + name).second)
-            return fail("'" + name + "' is set twice");
+        // (stick_deadzone too, the one setting of [controls] that isn't a control: set twice, the last one was taken unsaid.)
+        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone")) {
+            setting = section + "." + name;
+            if (scalar_seen.contains(setting)) return fail("'" + name + "' is set twice");
+        }
         if (section.empty()) return fail("'" + name + "' comes before any [section]");
-        if (section == "?") return true;  // under a section that isn't one (said once, at its line)
+        if (section == "?") return ++under_bad_section, true;  // under a section that isn't one (said once, at its line)
         const std::string v = lower(value);
         const auto boolean = [&](bool& to) {
             if (v == "true") to = true;
@@ -552,7 +582,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return fail("'" + name + "' isn't one of the DualShock 3's controls (cross circle square triangle l1 r1 l2 r2 l3 r3 "
                         "start select up down left right, left_stick_up/down/left/right, right_stick_up/down/left/right)");
         if (seen[c]) return fail("'" + name + "' is set twice");
-        seen[c] = true;
+        control = static_cast<int>(c);
         std::vector<Binding> bindings;  // (the control's own are kept if the line doesn't read)
         std::istringstream items(value);
         for (std::string item; std::getline(items, item, ',');) {
@@ -567,12 +597,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         s.controls[c] = std::move(bindings);
         return true;
       };
-        if (!one()) {
+        if (one()) {
+            if (!setting.empty()) scalar_seen.insert(setting);
+            if (control >= 0) seen[control] = true;
+        } else {
             if (!keep_going) return false;
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (!line.empty() && line.front() == '[') section = "?";
+            if (!line.empty() && line.front() == '[') section = "?", bad_section = errors.size() - 1;
         }
     }
+    end_bad_section();
     out = std::move(s);
     return errors.empty();
 }
@@ -623,7 +657,9 @@ std::string settings_text(const Settings& s) {
         "# quotes (device = \"Speakers #2\"), and a quote inside those twice.\n"
         "\n"
         "[display]\n"
-        "# Borderless full screen (F11 or Alt+Enter switch it), and on which display (its name; empty: the main one).\n"
+        "# Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or, with match_refresh on a\n"
+        "# display whose refresh isn't a multiple of 60 Hz, a real full-screen mode switch to one that is; and on which\n"
+        "# display (its name; empty: the main one).\n"
         "fullscreen = " + std::string(b(s.fullscreen)) + "\n"
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's size: integer (whole multiples of the game's, the sharpest), fit (the largest that\n"
@@ -633,6 +669,7 @@ std::string settings_text(const Settings& s) {
         "# render_resolution: the game drawn 1 to 4 times its own resolution each way (2: 3840 by 2160), from the next\n"
         "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
+        "anisotropy = " + std::to_string(s.anisotropy) + "\n"  // (under its comment: it was four settings and two comments on)
         "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
         "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched. From the next start.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"
@@ -645,7 +682,6 @@ std::string settings_text(const Settings& s) {
         "hud_placement = " + s.hud_placement + "\n"
         "hud_inset_x = " + std::to_string(s.hud_inset_x) + "\n"
         "hud_inset_y = " + std::to_string(s.hud_inset_y) + "\n"
-        "anisotropy = " + std::to_string(s.anisotropy) + "\n"
         "# texture_packs: PNG files named <width>x<height>_<hash>.png in textures/load in the data folder (or in folders in\n"
         "# it) are drawn in their textures' place, at any size. dump_textures: every texture drawn is saved there, so named,\n"
         "# to textures/dump, once.\n"
@@ -656,12 +692,12 @@ std::string settings_text(const Settings& s) {
         "# frame's more latency.\n"
         "interpolate = " + b(s.interpolate) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
-        "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
+        "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
         "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"
         "# quality, balanced or performance (the scene drawn 1.5, 1.7 or 2 times smaller and upscaled), with the sharpness\n"
-        "# above; in place of smaa. fsr3_frame_generation: with fsr3, FSR 3's frame between each two of the game's (120\n"
+        "# below; in place of smaa. fsr3_frame_generation: with fsr3, FSR 3's frame between each two of the game's (120\n"
         "# frames a second on a fast display, in place of interpolate).\n"
         "fsr3 = " + s.fsr3 + "\n"
         "fsr3_frame_generation = " + b(s.fsr3_frame_generation) + "\n"
@@ -677,6 +713,7 @@ std::string settings_text(const Settings& s) {
         "low_latency = " + b(s.low_latency) + "\n"
         "# Fullscreen on a display whose refresh isn't a multiple of 60 Hz (75, 144, 165 Hz): switch to the\n"
         "# highest refresh at the same resolution that is (120 Hz on a 144 Hz monitor), so frames are even.\n"
+        "# Only with vsync = true and variable_refresh = false.\n"
         "match_refresh = " + b(s.match_refresh) + "\n"
         "# A G-Sync, FreeSync or VRR display with it on in its driver: no switch and no locking to the refresh.\n"
         "variable_refresh = " + b(s.variable_refresh) + "\n"
@@ -694,7 +731,7 @@ std::string settings_text(const Settings& s) {
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
         "#                 Guide LB RB LT RT L3 R3 (LT and RT give L2 and R2 their pressure: the brake and throttle in the game's controller configurations D and E)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
-        "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3 or F11: they're the program's)\n"
+        "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
         "#   mouse         the mouse's left button\n"
         "# The face buttons are where they sit on the DualShock: cross at the bottom (an Xbox pad's A), circle on\n"
         "# the right (B). A controller's sticks are the DualShock's sticks; the left_stick_ and right_stick_ lines\n"
@@ -753,17 +790,54 @@ void hud_insets(const Settings& s, float& across, float& down) {
     down = custom ? static_cast<float>(std::min(s.hud_inset_y, 25u)) / 100.0f : 0.0f;
 }
 
+std::string settings_text_from_file(const std::string& bytes) {
+    std::string text;
+    const bool le = bytes.starts_with("\xFF\xFE"), be = bytes.starts_with("\xFE\xFF");
+    if (le || be) {
+        // (Every line of such a file held NUL bytes: each was refused, and the file rewritten with the defaults.)
+        const auto unit = [&](size_t at) -> uint32_t {
+            const auto lo = static_cast<unsigned char>(bytes[at + (be ? 1 : 0)]), hi = static_cast<unsigned char>(bytes[at + (be ? 0 : 1)]);
+            return uint32_t{lo} | uint32_t{hi} << 8;
+        };
+        for (size_t at = 2; at + 1 < bytes.size(); at += 2) {
+            uint32_t c = unit(at);
+            if (c >= 0xD800 && c < 0xDC00 && at + 3 < bytes.size() && unit(at + 2) >= 0xDC00 && unit(at + 2) < 0xE000)
+                c = 0x10000 + ((c - 0xD800) << 10) + (unit(at + 2) - 0xDC00), at += 2;
+            else if (c >= 0xD800 && c < 0xE000)
+                c = 0xFFFD;  // (half a pair)
+            if (c < 0x80) text += static_cast<char>(c);
+            else if (c < 0x800) text += static_cast<char>(0xC0 | c >> 6), text += static_cast<char>(0x80 | (c & 0x3F));
+            else if (c < 0x10000)
+                text += static_cast<char>(0xE0 | c >> 12), text += static_cast<char>(0x80 | ((c >> 6) & 0x3F)), text += static_cast<char>(0x80 | (c & 0x3F));
+            else
+                text += static_cast<char>(0xF0 | c >> 18), text += static_cast<char>(0x80 | ((c >> 12) & 0x3F)),
+                    text += static_cast<char>(0x80 | ((c >> 6) & 0x3F)), text += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    } else {
+        text = bytes;
+    }
+    // (A file of CR alone was one line: its first section and nothing else read.)
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\r') out += text[i];
+        else if (i + 1 >= text.size() || text[i + 1] != '\n') out += '\n';
+    }
+    return out;
+}
+
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     const std::string name = qilin::utf8_path(file);
-    std::string text;
+    std::string raw, text;  // (the file's bytes, and as text)
     bool read = false;
     {
         std::ifstream in(file, std::ios::binary);
         if (in) {
             std::stringstream buf;
             buf << in.rdbuf();
-            text = buf.str();
+            raw = buf.str();
+            text = settings_text_from_file(raw);
             read = !in.bad() && !buf.bad();
         }
     }
@@ -781,7 +855,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         s = parse_settings_keeping_going(text, errors);
         std::filesystem::path bad = file;
         bad += ".bad";
-        const bool backed_up = host::cache_file::write(bad, text);
+        const bool backed_up = host::cache_file::write(bad, raw);  // (as it was, in its own encoding)
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", name.c_str(), e.c_str());
         const bool kept = backed_up && save_settings(folder, s);
         if (!kept) qilin::rt::log("settings: could not repair %s on disk", name.c_str());

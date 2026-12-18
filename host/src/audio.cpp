@@ -147,9 +147,11 @@ bool AudioOut::unavailable(const char* why) {
 
 // The stream is no use any more (a call of SDL's failed on it, or its card stopped asking): closed, and another is
 // opened at the next put or push, on the system's default if this one's device was chosen by name.
-void AudioOut::lost(const char* why) {
-    notes_.push_back("sound: " + (device_.empty() ? std::string("the output") : "\"" + device_ + "\"") + " " + why + " (" + SDL_GetError() +
-                     "): opening the system's default device");
+// `sdl_failed`: a call of SDL's said why (SDL's error is then that); otherwise SDL's last error is another thing's, not said.
+void AudioOut::lost(const char* why, bool sdl_failed) {
+    notes_.push_back("sound: " + (device_.empty() ? std::string("the output") : "\"" + device_ + "\"") + " " + why +
+                     (sdl_failed ? std::string(" (") + SDL_GetError() + ")" : std::string()) +
+                     (device_.empty() ? ": opening it again" : ": opening the system's default device"));
     stream_device_.store(0, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
@@ -170,7 +172,7 @@ void AudioOut::lost(const char* why) {
 bool AudioOut::ready() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
-    if (stream_ && removed_.exchange(false, std::memory_order_acq_rel)) lost("was disconnected");
+    if (stream_ && removed_.exchange(false, std::memory_order_acq_rel)) lost("was disconnected", false);
     if (stream_ && now - checked_ >= milliseconds(500)) {
         const auto since = now - checked_;
         checked_ = now;
@@ -179,7 +181,7 @@ bool AudioOut::ready() {
         alive_seen_ = alive;
         // (A long time since the last look: this thread didn't run either, the game paused or the PC asleep: not the card's fault.)
         if (moved || since > seconds(2)) silent_ = 0;
-        else if (++silent_ >= 2) lost("stopped taking sound (unplugged?)");
+        else if (++silent_ >= 2) lost("stopped taking sound (unplugged?)", false);
     }
     if (!stream_ && now >= retry_at_) open();
     return stream_ != nullptr;
@@ -347,7 +349,8 @@ bool set_audio_thread_priority(AudioThread role) {
     if (mixer) {
         using SetCharacteristics = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
         static const SetCharacteristics set_characteristics = [] {
-            const HMODULE avrt = LoadLibraryW(L"avrt.dll");
+            // (From System32 only: by name alone, an avrt.dll in the game's or the current folder was loaded first.)
+            const HMODULE avrt = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             return avrt ? reinterpret_cast<SetCharacteristics>(reinterpret_cast<void*>(GetProcAddress(avrt, "AvSetMmThreadCharacteristicsW"))) : nullptr;
         }();
         DWORD task = 0;

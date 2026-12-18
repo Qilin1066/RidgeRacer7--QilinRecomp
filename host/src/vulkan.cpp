@@ -270,7 +270,9 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
     std::vector<VkPhysicalDevice> devices(n);
-    vkEnumeratePhysicalDevices(g.instance, &n, devices.data());
+    // (Fewer the second time, a GPU unplugged between the calls: the rest of the list was null handles, given to the driver.)
+    if (vkEnumeratePhysicalDevices(g.instance, &n, devices.data()) < 0) n = 0;
+    devices.resize(n);
     std::string rejected;
     int best_score = -1;
     for (VkPhysicalDevice pd : devices) {
@@ -304,8 +306,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         int family = -1;
         for (uint32_t i = 0; i < qn && family < 0; ++i) {
             if (!(qs[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+            // (A query that fails is "can't present": its output was left at true, and a GPU that couldn't show the window
+            // was chosen, to stop later when the swapchain was made.)
             VkBool32 present = VK_TRUE;
-            if (surface) vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present);
+            if (surface && vkGetPhysicalDeviceSurfaceSupportKHR(pd, i, surface, &present) != VK_SUCCESS) present = VK_FALSE;
             if (present) family = static_cast<int>(i);
         }
         if (family < 0) {
@@ -343,8 +347,17 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                       VK_API_VERSION_PATCH(loader));
         g.driver = text + numbers;
     }
-    if (!g_preferred.empty() && g.name != g_preferred)
-        std::fprintf(stderr, "the settings' graphics device \"%s\" isn't here: using %s\n", g_preferred.c_str(), g.name.c_str());
+    // (Said in the log, and why when it is here but can't be used: it was told to standard error only, as not here.)
+    if (!g_preferred.empty() && g.name != g_preferred) {
+        const std::string prefix = "\n  " + g_preferred + ": ";
+        if (const size_t at = rejected.find(prefix); at != std::string::npos) {
+            const size_t end = rejected.find('\n', at + 1);
+            const std::string why = rejected.substr(at + prefix.size(), end == std::string::npos ? std::string::npos : end - at - prefix.size());
+            note("the settings' graphics device \"%s\" is here but can't be used (%s): using %s", g_preferred.c_str(), why.c_str(), g.name.c_str());
+        } else {
+            note("the settings' graphics device \"%s\" isn't here: using %s", g_preferred.c_str(), g.name.c_str());
+        }
+    }
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
 
     const float priority = 1.0f;

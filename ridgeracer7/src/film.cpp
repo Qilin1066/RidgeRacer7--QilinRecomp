@@ -475,9 +475,18 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
     return true;
 }
 
+// Gives a film thread's guest stack back as it returns (leave_guest_thread), after its lock on g_mutex is let go.
+struct LeaveOnReturn {
+    LeaveOnReturn() = default;
+    LeaveOnReturn(const LeaveOnReturn&) = delete;
+    LeaveOnReturn& operator=(const LeaveOnReturn&) = delete;
+    ~LeaveOnReturn() { leave_guest_thread(); }
+};
+
 void demuxer_thread(std::shared_ptr<Demuxer> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     for (;;) {
@@ -729,6 +738,7 @@ constexpr size_t kMostPictures = 4;
 void decoder_thread(std::shared_ptr<Decoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film picture decoder's buffers");
@@ -1026,6 +1036,7 @@ void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film sound decoder's buffers");

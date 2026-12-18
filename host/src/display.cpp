@@ -97,14 +97,15 @@ VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
 }
 
 // What the console says about controllers, so a player can see what SDL found.
+// (Into the log too, through note: on standard error only, it never reached ridgeracer7.log, which F9's capture and bug
+// reports carry, and a game started from the launcher has no console to see it in.)
 void say(const char* format, ...) {
+    char text[1024];
     va_list a;
     va_start(a, format);
-    std::fputs("ridgeracer7: ", stderr);
-    std::vfprintf(stderr, format, a);
-    std::fputc('\n', stderr);
+    std::vsnprintf(text, sizeof text, format, a);
     va_end(a);
-    std::fflush(stderr);
+    note("ridgeracer7: %s", text);
 }
 
 // Every joystick SDL sees, and whether it knows its layout (a gamepad).
@@ -131,7 +132,7 @@ SDL_DisplayID display_named(const std::string& name) {
         SDL_free(ids);
     }
     if (!found) {
-        SDL_Log("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
+        note("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
         return SDL_GetPrimaryDisplay();
     }
     return found;
@@ -214,6 +215,7 @@ struct Display::Impl {
         bool gyro = false;     // it has a gyroscope, and it is on
         bool pressed = false;  // a button seen since it was opened (said once)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
+        uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
     };
     std::vector<Pad> pads;  // every controller, as opened
     bool rumbling = false;
@@ -916,6 +918,7 @@ bool Display::poll() {
     d.gyro_ready = false;
     if (!focused()) {  // nothing is held while another window has the focus
         d.buttons = 0;
+        for (Impl::Pad& pad : d.pads) pad.axis_held = 0;
         d.mouse_right = false;
         d.moved = false;
         d.mouse_dx = d.mouse_dy = 0;
@@ -932,15 +935,23 @@ bool Display::poll() {
         pad.consumed_buttons &= physical_buttons;
         d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
         held |= physical_buttons & ~pad.consumed_buttons;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16384) held |= kPadLT;
-        if (SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16384) held |= kPadRT;
+        // The triggers and the stick as a D-pad press at half travel and let go a little below it (analog.hpp), so an
+        // axis resting near half travel doesn't chatter and skip a menu cursor along.
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
+        uint32_t axis = 0;
+        const auto axis_bit = [&](int value, uint32_t bit) {
+            if (axis_pressed(value, 50, (pad.axis_held & bit) != 0)) axis |= bit;
+        };
+        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), kPadLT);
+        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), kPadRT);
         if (d.stick_as_dpad) {
-            if (x < -16384) held |= kPadLeft;
-            if (x > 16384) held |= kPadRight;
-            if (y < -16384) held |= kPadUp;
-            if (y > 16384) held |= kPadDown;
+            axis_bit(-x, kPadLeft);
+            axis_bit(x, kPadRight);
+            axis_bit(-y, kPadUp);
+            axis_bit(y, kPadDown);
         }
+        pad.axis_held = axis;
+        held |= axis;
         // Each stick through its dead zone (the settings', round: analog.hpp), y up; of the controllers', the one
         // pushed furthest.
         const auto stick = [&](int sx, int sy, float& out_x, float& out_y) {

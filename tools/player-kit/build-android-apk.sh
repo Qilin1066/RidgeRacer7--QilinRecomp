@@ -20,6 +20,7 @@
 #   QILIN_KEYSTORE, QILIN_KEYSTORE_PASSWORD, QILIN_KEY_ALIAS, QILIN_KEY_PASSWORD
 #                  the release key (app/build.gradle); unset, the release APK is unsigned
 set -euo pipefail
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# = 2 ] || { echo "usage: $0 <version> <output folder>" >&2; exit 2; }
 version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -33,8 +34,13 @@ kit_targets="ridgeracer7_kit qilin"
 . "$here/licenses.sh"
 case $version in
     *[!0-9.]*|"") code=1 ;;  # a development build
-    *) IFS=. read -r major minor patch <<< "$version"
-       code=$(( major * 1000000 + minor * 1000 + ${patch:-0} )) ;;
+    *) IFS=. read -r major minor patch extra <<< "$version"
+       # (Base 10: a part with a leading zero, 1.08.0, was read as octal and stopped the build; a part over 999 would
+       # make the same code as another version's.)
+       if [ -n "${extra:-}" ] || [ "${#minor}" -gt 3 ] || [ "${#patch}" -gt 3 ]; then
+           echo "build-android-apk: version $version isn't major.minor.patch with minor and patch under 1000" >&2; exit 1
+       fi
+       code=$(( 10#$major * 1000000 + 10#${minor:-0} * 1000 + 10#${patch:-0} )) ;;
 esac
 
 stage=$(mktemp -d)
@@ -56,8 +62,13 @@ build_apk() {
     python3 "$here/package-android.py" "$build" --sdl "$build/_deps/sdl3-src" --licenses "$stage/licences-$abi" \
         --ndk "$ANDROID_NDK" --device-zig "$zig" --abi "$abi" --output "$project"
     if [ "$abi" = x86_64 ]; then  # the self-test APK: its tracer, for a program the system call filter stops
+        # (One folder: none wrote the tracer to /libqilin_trace.so, more than one to a path with a line end in it.)
+        trace_dir=$(find "$project" -type d -path "*jniLibs/x86_64")
+        if [ -z "$trace_dir" ] || [ "$(printf '%s\n' "$trace_dir" | wc -l)" -ne 1 ]; then
+            echo "build-android-apk: expected one jniLibs/x86_64 folder in $project, found: ${trace_dir:-none}" >&2; exit 1
+        fi
         "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android33-clang" -O2 -Wall -Werror \
-            "$here/android/selftest-trace.c" -o "$(find "$project" -type d -path "*jniLibs/x86_64")/libqilin_trace.so"
+            "$here/android/selftest-trace.c" -o "$trace_dir/libqilin_trace.so"
     fi
     cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
     chmod +x "$project/gradlew"

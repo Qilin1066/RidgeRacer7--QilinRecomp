@@ -18,6 +18,7 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -40,7 +41,9 @@ cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 # What the launcher needs to know about the game (games.sh), and the compiler: the bundled llvm-mingw.
 GAME_TXT_CRLF=1 write_game_txt "$pkg/kit/game.txt" "$EXE" "toolchain/bin/x86_64-w64-mingw32-clang++.exe"
-fill "$here/README.txt.in" | sed 's/$/\r/' > "$pkg/README.txt"
+# (Filled to a file first: sh has no pipefail, and a template that couldn't be read shipped an empty README.)
+fill "$here/README.txt.in" > "$pkg/README.filled"
+sed 's/$/\r/' "$pkg/README.filled" > "$pkg/README.txt" && rm "$pkg/README.filled"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 
 # Every licence of what's included, by component: the project's and its libraries' (licenses.sh), and llvm-mingw's.

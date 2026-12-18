@@ -68,6 +68,15 @@ class PipelineSeedTest(unittest.TestCase):
                 self.assertEqual(seed.main(gx_shape=shape), 1)
             self.assertEqual(seed.read_seed(target), header + two + one)
 
+    def test_no_journals_leaves_the_seed(self):
+        target = self.root / "seed.inc"
+        target.write_text("kept", encoding="utf-8")
+        with patch.object(sys, "argv", ["make_pipeline_seed.py", str(target)]), redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit) as stopped:
+                seed.main(gx_shape=(13, 70))
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
 
 if __name__ == "__main__":
     unittest.main()

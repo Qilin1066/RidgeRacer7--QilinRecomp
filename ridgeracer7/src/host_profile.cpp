@@ -50,9 +50,13 @@ uint64_t g_first = 0, g_last = UINT64_MAX;  // the flips sampled between (RR7_PR
 bool asked() {
     static const bool on = [] {
         const char* const v = std::getenv("RR7_PROFILE");
-        if (!v) return false;
+        // (Unset, empty or 0: off; 0 turned it on.)
+        if (!v || !*v || std::strcmp(v, "0") == 0) return false;
         unsigned long long a = 0, b = 0;
-        if (std::sscanf(v, "%llu-%llu", &a, &b) == 2 && b > a) g_first = a, g_last = b;
+        const int read = std::sscanf(v, "%llu-%llu", &a, &b);
+        if (read == 2 && b >= a) g_first = a, g_last = b;  // (a single flip, a-a, too)
+        else if (read == 2 || std::strcmp(v, "1") != 0)
+            std::fprintf(stderr, "RR7_PROFILE=%s: not <first>-<last> flips (the first no more than the last): the whole run is sampled\n", v);
         return true;
     }();
     return on;

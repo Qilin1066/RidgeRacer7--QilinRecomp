@@ -277,6 +277,13 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     };
     k.old_files = list("old_files");
     k.old_input_files = list("old_input_file");
+    // input_inside (input = folder or either): what the game folder holds, so a choice of something
+    // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
+    k.input_inside = list("input_inside");
+    if (!trim(get("input_inside")).empty()) {
+        if (k.input == InputKind::File) return bad("has input_inside, which needs input = folder or either");
+        if (k.input_inside.empty()) return bad("says input_inside = " + get("input_inside") + " (paths inside the game folder, such as sys/main.dol)");
+    }
     const auto number = [&](std::string_view key, std::uint64_t& into) -> bool {
         if (!has(key)) return true;
         const std::string text = get(key);
@@ -483,7 +490,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     if (std::fclose(file) != 0 || !written) {
         std::error_code ec;
         fs::remove(temporary, ec);
-        return std::unexpected("can't write " + show(temporary));
+        return std::unexpected("can't write " + show(path));  // (not the temporary's \\?\ name)
     }
     // On Windows two simultaneous replacements can contend even when each
     // writer owns a distinct temporary. Serialize publication in this process.

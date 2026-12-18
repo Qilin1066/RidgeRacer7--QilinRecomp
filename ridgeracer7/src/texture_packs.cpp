@@ -131,6 +131,7 @@ bool TexturePacks::update() {
             asked_ = false;
             if (dump_config_changed_) {
                 dumped_.clear();
+                dropped_.clear(), dropped_count_.store(0, std::memory_order_relaxed);
                 dump_config_changed_ = false;
             }
             load_ = asked_load_, dump_ = asked_dump_;
@@ -147,7 +148,7 @@ bool TexturePacks::update() {
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
             }
 
-            index_.clear(), ready_.clear(), requested_.clear();
+            index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
             // Index replacements in the load folder and its subdirectories.
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
@@ -216,12 +217,30 @@ bool TexturePacks::update() {
         done.swap(done_), generations.swap(done_generation_);
     }
     for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
+        if (generations[i] == generation_ && done[i].second) {
+            Ready& r = ready_[done[i].first];
+            if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
+            held_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
+            r.image = std::move(done[i].second), r.used = ++use_;
+        }
+    keep_within_budget();
     return false;
 }
 
+void TexturePacks::keep_within_budget() {
+    // (Rarely past it, and then a few at a time: a look through them all for the one drawn longest ago is cheap enough.)
+    while (held_bytes_ > budget_ && ready_.size() > 1) {
+        auto oldest = ready_.begin();
+        for (auto it = ready_.begin(); it != ready_.end(); ++it)
+            if (it->second.used < oldest->second.used) oldest = it;
+        held_bytes_ -= oldest->second.image->pixels.size() * sizeof(uint32_t);
+        requested_.erase(oldest->first);  // (asked for again when next drawn)
+        ready_.erase(oldest);
+    }
+}
+
 const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
-    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.get();
+    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.used = ++use_, it->second.image.get();
     const auto file = index_.find(name);
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {
@@ -239,17 +258,32 @@ void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height
         name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos ||
         name.find('\0') != std::string::npos) return;
 
-    static constexpr size_t kDumpBacklog = size_t{64} << 20;
     const size_t bytes = rgba.capacity() * sizeof(uint32_t);
     {
         const std::lock_guard lock(m_);
-        // A single large snapshot can still be written when the queue is empty.
-        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
+        // A single large snapshot can still be written when the queue is empty. Dropped, it is tried again once the
+        // writer has caught up (retry_dump).
+        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) {
+            if (dropped_.insert(name).second) dropped_count_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         dumped_.insert(name);
         queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
         dump_bytes_ += bytes;
     }
     work_.notify_one();
+}
+
+bool TexturePacks::retry_dump(const std::string& name) {
+    if (dropped_count_.load(std::memory_order_relaxed) == 0) return false;  // (the common case: one relaxed load a draw)
+    const std::lock_guard asked(asked_m_);
+    if (!dropped_.contains(name)) return false;
+    {
+        const std::lock_guard lock(m_);
+        if (dump_bytes_ >= kDumpBacklog / 2) return false;
+    }
+    dropped_.erase(name), dropped_count_.fetch_sub(1, std::memory_order_relaxed);
+    return want_dump(name);
 }
 
 void TexturePacks::run() {
@@ -280,6 +314,12 @@ void TexturePacks::run() {
             auto image = std::make_unique<PackImage>();
             if (!qilin::host::load_png(job.file, image->width, image->height, image->pixels, error)) {
                 qilin::rt::log("texture packs: %s cannot be read: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+                continue;
+            }
+            if (const uint32_t most = most_side_.load(std::memory_order_relaxed); most && (image->width > most || image->height > most)) {
+                // (Its image couldn't be made: vkCreateImage refused it, and the game ended.)
+                qilin::rt::log("texture packs: %s is %ux%u, larger than this GPU's images (%u a side): not used",
+                               qilin::utf8_path(job.file).c_str(), image->width, image->height, most);
                 continue;
             }
             const bool halves = std::has_single_bit(image->width) && std::has_single_bit(image->height);

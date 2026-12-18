@@ -1,6 +1,7 @@
 // The settings file (settings.hpp): what's written reads back the same, a line that can't be read is refused with its
 // number (and, loading the file, left at its default with the rest kept), the controller is built from the bindings as
 // the console reports it, and the pause (pause.hpp) holds a thread and lets it go. No game and no window.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -209,6 +210,11 @@ int main() {
     check(refused("[console]\nuser_name = " + std::string(64, 'a') + "\n", "line 2:"), "a user's name over 63 characters");
     check(refused("[controls]\n\ncross = key:Escape\n", "line 3:"), "a key the program keeps");
     check(refused("[controls]\ncross = key:F11\n", "line 2:"), "full screen's key");
+    check(refused("[controls]\ncross = key:F9\n", "line 2:"), "the capture's key (the menu takes it first)");
+    check(refused("[controls]\ncross = key:AC Back\n", "line 2:") && key_reserved("AC Back"),
+          "Android's Back (AC Back: the menu takes it first)");
+    check(!key_writable(",") && !key_writable("Keypad ,") && !key_writable("#") && key_writable("Keypad 8"),
+          "a key name with a comma or # can't be written to the file (it reads back as another)");
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the DualShock 3 doesn't have");
     check(refused("[controls]\ncross = pad:Z\n", "line 2:"), "a pad button there isn't");
     check(refused("[controls]\ncross = joystick:1\n", "line 2:"), "a kind of input there isn't");
@@ -228,6 +234,26 @@ int main() {
         check(save_settings(folder, changed), "saved");
         check(settings_text(load_settings(folder)) == settings_text(changed), "loaded as saved");
         check(!std::filesystem::exists(settings_file(folder).string() + ".tmp"), "no temporary file left");
+        // Saved by an editor as UTF-16 (either order, with its mark) or with CR alone at line ends: read as written, not
+        // every line refused and the defaults written over it.
+        const std::string saved = settings_text(changed);
+        const auto utf16 = [&](bool big) {
+            std::string out = big ? "\xFE\xFF" : "\xFF\xFE";
+            for (const char ch : saved) out += big ? std::string{'\0', ch} : std::string{ch, '\0'};
+            return out;
+        };
+        for (const bool big : {false, true}) {
+            { std::ofstream(settings_file(folder), std::ios::binary) << utf16(big); }
+            std::vector<std::string> problems;
+            check(settings_text(load_settings(folder, &problems)) == saved && problems.empty(), big ? "a UTF-16 BE file reads" : "a UTF-16 LE file reads");
+        }
+        std::string cr = saved;
+        std::replace(cr.begin(), cr.end(), '\n', '\r');
+        { std::ofstream(settings_file(folder), std::ios::binary) << cr; }
+        check(settings_text(load_settings(folder)) == saved, "a file with CR line ends reads");
+        check(settings_text_from_file("a\r\nb\rc\n") == "a\nb\nc\n", "CR LF and CR alone are line ends");
+        check(settings_text_from_file(std::string("\xFF\xFE\x3D\xD8\x00\xDE\xE9\x00", 8)) == "\xF0\x9F\x98\x80\xC3\xA9",
+              "UTF-16 pairs and accents become UTF-8");
         std::filesystem::remove_all(folder, ec);
     }
 
@@ -354,6 +380,13 @@ int main() {
         std::vector<std::string> errors;
         const Settings going = parse_settings_keeping_going(broken, errors);
         check(errors.size() == 5 && settings_text(going) == settings_text(kept), "reading on past mistakes gives the same, with each mistake said");
+        // A value that doesn't read, put right on the line below it: the second is taken (it was "set twice").
+        const Settings fixed = parse_settings_keeping_going("[sound]\nvolume = loud\nvolume = 50\n[controls]\ncross = pad:Nope\ncross = pad:A\n", errors);
+        check(errors.size() == 2 && fixed.volume == 50 && fixed.controls[kCtlCross].size() == 1, "a line put right after one that didn't read is taken");
+        check(refused("[controls]\nstick_deadzone = 10\nstick_deadzone = 20\n", "line 3:"), "the dead zone set twice, as every other setting");
+        // A misspelt section: its error counts the settings under it that went back to the default.
+        parse_settings_keeping_going("[dispaly]\nfullscreen = true\nsmooth = false\n[sound]\nvolume = 40\n", errors);
+        check(errors.size() == 1 && errors[0].find("the 2 settings under it") != std::string::npos, "a section that isn't one says how many settings it lost");
         std::filesystem::remove_all(dir);
     }
 
@@ -410,6 +443,26 @@ int main() {
         s.enter_button = "circle";
         check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space or Up) to go back.") != std::string::npos,
               "the menus' confirming button follows the console's setting");
+    }
+    // Keys shown by the player's layout (the menu asks SDL): an AZERTY keyboard's key at Z's place is W. The file keeps
+    // the place's name; a key the layout has no name for shows that.
+    {
+        const Settings s = default_settings();
+        const KeyLabel azerty = [](const std::string& name) -> std::string {
+            if (name == "Z") return "W";
+            if (name == "A") return "Q";
+            if (name == "Q") return "A";
+            if (name == "1") return "";
+            return name;
+        };
+        check(binding_label(Binding{Binding::kKey, 0, "Z"}, azerty) == "W" && binding_label(Binding{Binding::kKey, 0, "Z"}) == "Z" &&
+                  binding_label(Binding{Binding::kKey, 0, "1"}, azerty) == "1" && binding_text(Binding{Binding::kKey, 0, "Z"}) == "key:Z",
+              "a key's label is the layout's name, the file's name without one; the file keeps the place's");
+        check(start_hint(s, 1, azerty).find("Accelerate: Cross (key W), brake: Square (key Q)") != std::string::npos &&
+                  driving_help(s, 1, azerty).find("Accelerate: Cross (W; Pad A)") != std::string::npos &&
+                  driving_help(s, 4, azerty).find("Brake: L2 (1; Pad LT)") != std::string::npos,
+              "the start hint and driving help name the layout's keys");
+        check(settings_text(s).find("key:Z") != std::string::npos, "the file still writes the place's name");
     }
 
     if (failures) return 1;

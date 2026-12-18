@@ -31,14 +31,18 @@ inline VkCompositeAlphaFlagBitsKHR swapchain_alpha(VkCompositeAlphaFlagsKHR supp
 
 inline VkSurfaceFormatKHR swapchain_format(std::span<const VkSurfaceFormatKHR> formats, VkFormat current) {
     // Keep the current attachment format if the new surface still supports it.
-    for (const auto& format : formats)
-        if (format.format == current && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return format;
+    // (Not UNDEFINED, the first time: a driver that lists UNDEFINED, the old "any format you like", matched it, and the
+    // window stopped with "the GPU can't use format 0".)
+    if (current != VK_FORMAT_UNDEFINED)
+        for (const auto& format : formats)
+            if (format.format == current && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return format;
     VkSurfaceFormatKHR chosen = formats.front();
     for (const auto& format : formats) {
         if (format.format == current && current != VK_FORMAT_UNDEFINED) return format;
         if ((format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM) &&
             format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = format;
     }
+    if (chosen.format == VK_FORMAT_UNDEFINED) chosen = {VK_FORMAT_B8G8R8A8_UNORM, chosen.colorSpace};  // (any: the usual one)
     return chosen;
 }
 

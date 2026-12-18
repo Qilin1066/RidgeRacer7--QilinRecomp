@@ -81,6 +81,9 @@ struct Kit {
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
+    // input_inside (input = folder or either): paths the game folder holds, "sys/main.dol": a file
+    // or folder chosen inside it (sys, sys/main.dol) stands for the folder (input_folder_for).
+    std::vector<std::string> input_inside;
     // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
     // 8-core PC, half an hour or more on a slower one"), shown while it builds.
     std::string build_time;

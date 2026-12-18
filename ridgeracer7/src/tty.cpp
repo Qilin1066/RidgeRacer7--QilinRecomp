@@ -26,6 +26,11 @@ void sys_tty_write(Cpu& c) {
                 g_line.clear();
             } else if (ch != '\r') {
                 g_line += ch;
+                // (Output with no line ends grew without bound, for the whole run, and was logged as one line.)
+                if (g_line.size() >= 4096) {
+                    qilin::rt::log("[the game] %s", g_line.c_str());
+                    g_line.clear();
+                }
             }
         }
     }

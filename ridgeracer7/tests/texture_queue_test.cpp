@@ -1,4 +1,5 @@
 // Exercise the real worker with deterministic blocking image I/O.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -14,10 +15,11 @@
 namespace {
 std::mutex mutex;
 std::condition_variable changed;
-bool first_entered = false, release_first = false, barrier_entered = false;
+bool first_entered = false, release_first = false, barrier_entered = false, slow_entered = false, release_slow = false;
 unsigned reads = 0;
 std::string first_name, barrier_name;
 std::string corrupt_name;
+const std::string slow_name = "slow.png";  // (its write waits for release_slow)
 std::vector<std::filesystem::path> writes;
 }
 
@@ -34,12 +36,21 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         error = "fixture is corrupt";
         return false;
     }
+    if (file.filename().string().starts_with("16x16_")) {  // (a replacement larger than the GPU's images, below)
+        width = height = 16;
+        pixels.assign(256, 0xffffffffu);
+        return true;
+    }
     width = height = 1;
     pixels = {file.parent_path().filename() == "load" ? 0xffffffffu : 0xff000000u};
     return true;
 }
 NewPng save_new_png(const std::filesystem::path& path, uint32_t, uint32_t, const uint32_t*, std::string&) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
+    if (path.filename() == slow_name) {
+        slow_entered = true, changed.notify_all();
+        changed.wait(lock, [] { return release_slow; });
+    }
     writes.push_back(path.filename());
     changed.notify_all();
     return NewPng::written;
@@ -61,7 +72,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     rr7::TexturePacks packs;
     // This guard unblocks I/O even if an assertion fails, before joining the worker.
-    struct Release { ~Release() { std::lock_guard lock(mutex); release_first = true; changed.notify_all(); } } release;
+    struct Release { ~Release() { std::lock_guard lock(mutex); release_first = release_slow = true; changed.notify_all(); } } release;
     packs.configure(root / "load", root / "dump-a"); (void)packs.update();
     (void)packs.replacement(first_name, false);
     {
@@ -134,6 +145,81 @@ int main(int argc, char** argv) {
         if (!changed.wait_for(lock, 5s, [&] { return wrote("good.png"); })) return 2;
         check(!wrote("outside.png") && !wrote("short.png"), "invalid texture dump reached the image encoder");
     }
+    // A dump dropped while 64 MB waited to be written is tried again once the writer has caught up, once: its texture
+    // stays cached, so it was never decoded again and never dumped.
+    constexpr uint32_t dump_width = 4096;
+    constexpr uint32_t half_backlog_height = 2048;  // 32 MiB of RGBA pixels
+    constexpr uint32_t slow_height = 2112;  // 33 MiB keeps retries above the low-water mark
+    packs.dump(slow_name, dump_width, slow_height, std::vector<uint32_t>(size_t{dump_width} * slow_height));
+    {
+        std::unique_lock lock(mutex);
+        if (!changed.wait_for(lock, 5s, [] { return slow_entered; })) return 2;
+    }
+    packs.dump("dropped.png", dump_width, half_backlog_height,
+               std::vector<uint32_t>(size_t{dump_width} * half_backlog_height));  // 65 MiB in total exceeds the backlog
+    check(packs.dumps_dropped() && !packs.retry_dump("dropped.png") && packs.want_dump("dropped.png"),
+          "a dump dropped while the writer was behind was taken as written, or tried again before it caught up");
+    {
+        std::unique_lock lock(mutex);
+        release_slow = true, changed.notify_all();
+        if (!changed.wait_for(lock, 5s, [&] { return std::find(writes.begin(), writes.end(), slow_name) != writes.end(); })) return 2;
+    }
+    bool retried = false;  // (the worker takes the written job's bytes off just after the write returns)
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !retried && std::chrono::steady_clock::now() < until;) {
+        retried = packs.retry_dump("dropped.png");
+        if (!retried) std::this_thread::sleep_for(1ms);
+    }
+    check(retried && !packs.retry_dump("dropped.png") && !packs.dumps_dropped(),
+          "a dump dropped while the writer was behind wasn't tried again once it caught up, or was more than once");
+
+    // A replacement larger than the GPU's images is refused when read (its image couldn't be made).
+    const std::string huge = rr7::pack_name(16, 16, 7), small = rr7::pack_name(1, 1, 8);
+    std::ofstream(root / "load" / huge) << "mock huge image";
+    std::ofstream(root / "load" / small) << "mock small image";
+    packs.set_most_side(8);
+    packs.reload(); (void)packs.update();
+    (void)packs.replacement(huge, false);
+    (void)packs.replacement(small, false);
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(small) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    check(packs.ready(small) && !packs.ready(huge), "a replacement larger than the GPU's images was kept to draw");
+    packs.set_most_side(0);
+
+    // Past the budget, the replacements drawn longest ago are let go, and read again when next drawn.
+    std::vector<std::string> kept;
+    for (unsigned i = 0; i < 3; ++i) {
+        kept.push_back(rr7::pack_name(1, 1, 20 + i));
+        std::ofstream(root / "load" / kept.back()) << "mock image";
+    }
+    packs.set_budget(8);  // (two 1x1 replacements)
+    packs.reload(); (void)packs.update();
+    for (const std::string& name : kept) {
+        (void)packs.replacement(name, false);
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(name) && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            (void)packs.update();
+        }
+        (void)packs.replacement(name, false);  // (drawn)
+    }
+    check(packs.held_bytes() <= 8 && !packs.ready(kept[0]) && packs.ready(kept[1]) && packs.ready(kept[2]),
+          "the replacements kept went past their budget, or not the one drawn longest ago was let go");
+    unsigned reads_before = 0;
+    {
+        std::lock_guard lock(mutex);
+        reads_before = reads;
+    }
+    check(!packs.replacement(kept[0], false), "a replacement let go was still drawn");
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(kept[0]) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    {
+        std::lock_guard lock(mutex);
+        check(packs.ready(kept[0]) && reads == reads_before + 1, "a replacement let go wasn't read again when drawn again");
+    }
+
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();
     check(!packs.dumping() && !packs.want_dump("retry.png"), "an unusable dump directory stayed active");

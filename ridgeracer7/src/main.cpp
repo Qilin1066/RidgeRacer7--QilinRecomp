@@ -270,13 +270,46 @@ int main(int argc, char** argv) {
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
-    if (argc != 2 && !(argc == 4 && std::strcmp(argv[2], "--flash") == 0)) {
-        std::fprintf(stderr, "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n");
+    // <game> and --flash <dev_flash>, in either order. (--help was taken for the game's folder, and an option it doesn't
+    // know or --flash at the end got the usage with nothing said of what was wrong.)
+    static constexpr const char* kUsage =
+        "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n";
+    const char* game_arg = nullptr;
+    const char* flash_arg = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::fputs(kUsage, stdout);
+            return 0;
+        }
+        if (arg == "--version") {
+            std::printf("Ridge Racer 7 QilinRecomp %s\n", RIDGERACER7_VERSION);
+            return 0;
+        }
+        const char* problem = nullptr;
+        if (arg == "--flash") {
+            if (i + 1 == argc) problem = "--flash needs the dev_flash folder after it";
+            else if (flash_arg) problem = "--flash is given twice";
+            else flash_arg = argv[++i];
+        } else if (arg.starts_with("--")) {
+            problem = "an option it doesn't know";
+        } else if (game_arg) {
+            problem = "a second game";
+        } else {
+            game_arg = argv[i];
+        }
+        if (problem) {
+            std::fprintf(stderr, "ridgeracer7: %s (%s)\n%s", problem, argv[i], kUsage);
+            return 2;
+        }
+    }
+    if (!game_arg) {
+        std::fputs(kUsage, stderr);
         return 2;
     }
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
-    const auto files = qilin::find_game(qilin::native_path(argv[1]));
+    const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
     if (!elf) fatal("%s", elf.error().c_str());
@@ -298,12 +331,19 @@ int main(int argc, char** argv) {
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
-    if (argc == 4) {
-        info.flash = qilin::native_path(argv[3]);
-        if (!std::filesystem::is_directory(info.flash / "data" / "font")) fatal("%s holds no data/font folder: it is not a PS3's system software", argv[3]);
+    if (flash_arg) {
+        info.flash = qilin::native_path(flash_arg);
+        // (The fonts the game opens, as the launcher's check looks for them: a data/font folder without them passed, and the
+        // game stopped later, once its window was up.)
+        if (!qilin::holds_game_fonts(info.flash))
+            fatal("%s doesn't hold the PS3's fonts (data/font/SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF). %s", flash_arg, qilin::how_to_get_fonts().c_str());
     } else {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
         info.flash = qilin::find_flash(*files);
+#if !defined(QILIN_IOS)  // (the iPad waits for them: wait_for_fonts)
+        // (Said now, how to get them: the game stopped at its first text, pointing to docs/runtime.md, which a download hasn't.)
+        if (info.flash.empty()) fatal("%s", qilin::how_to_get_fonts().c_str());
+#endif
     }
 #if !defined(QILIN_IOS)  // (an iPad runs one copy of an app, in a folder of its own)
     // One copy of the game to a data folder (paths.hpp; Billy Hatcher's), taken before the log is turned over. (Test runs
@@ -378,7 +418,7 @@ int main(int argc, char** argv) {
         std::error_code ec;  // (where texture packs go, made for the player to find)
         std::filesystem::create_directories(data_folder / "textures" / "load", ec);
     }
-    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", argv[1]);
+    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", game_arg);
     const auto sfo = qilin::Sfo::load(files->sfo);
     if (!sfo) fatal("%s", sfo.error().c_str());
     info.title_id = sfo->text("TITLE_ID").value_or("");
@@ -673,10 +713,15 @@ int main(int argc, char** argv) {
             std::string text;
             uint32_t buttons = 0;
             // A development aid: RR7_ANSWER=<1 yes or OK, 2 no, 3 back> answers the system's dialogs without showing them.
-            static const char* const answer = std::getenv("RR7_ANSWER");
+            static const char* const answer = [] {
+                const char* const a = std::getenv("RR7_ANSWER");
+                // (Read by atoi, anything else answered with button 0, which none of its dialogs offers.)
+                if (a && !(a[0] >= '1' && a[0] <= '3' && !a[1])) qilin::rt::fatal("RR7_ANSWER is 1 (yes or OK), 2 (no) or 3 (back), not \"%s\"", a);
+                return a;
+            }();
             const uint64_t dialog = rr7::take_dialog(text, buttons);
             if (dialog && answer) {
-                rr7::answer_dialog(dialog, std::atoi(answer));
+                rr7::answer_dialog(dialog, answer[0] - '0');
             } else if (dialog) {
                 const SDL_MessageBoxButtonData yes_no[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes"}, {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 2, "No"}};
                 const SDL_MessageBoxButtonData ok[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 1, "OK"}};
@@ -739,12 +784,16 @@ int main(int argc, char** argv) {
             }
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
-            if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
+            // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
+            if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();
                 write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
                 save_shown.erase(save_shown.begin());
             }
         } else {
+            // (Under the renderer's lock, as present_image is: the picture shown again may be one of the renderer's, which a
+            // flip at a new size destroys and makes again.)
+            const std::lock_guard frames(rr7::renderer_frames_mutex());
             display.present_again();
         }
     }

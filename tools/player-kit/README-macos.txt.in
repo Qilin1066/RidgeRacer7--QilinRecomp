@@ -144,8 +144,9 @@ A controller works as the PS3's. On the keyboard:
 F1 or Esc (a controller: Back and Start together): the settings menu (the
 game pauses), with the controls (set by pressing them), the picture and
 the console's own settings. Option+Return, F11 or the window's green
-button: full screen. F3: frame times. On a Mac keyboard F1, F3 and F11 may
-need the fn key.
+button: full screen. F3: frame times. F9: a capture of the next frames,
+the log and the settings for a bug report (in captures, in the folder
+below). On a Mac keyboard F1, F3, F9 and F11 may need the fn key.
 
 Settings (ridgeracer7.ini), saves (dev_hdd0) and the shader cache are kept
 in ~/Library/Application Support/qilin/@GAME@, with the folder you chose,

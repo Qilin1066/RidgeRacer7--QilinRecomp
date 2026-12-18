@@ -174,6 +174,10 @@ void describe(const char* what, uintptr_t address, bool has_address) {
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
         qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
                      current_thread());
+    else if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32) + 0x10000)
+        // (The guard reserved past the 4 GiB, runtime/src/memory.cpp: an access that ran off the end of guest memory.)
+        qilin::rt::crash_line("stopped: %s at %llu bytes past the end of the guest's 4 GiB of memory (thread %08x)", what,
+                              static_cast<unsigned long long>(address - g_guest_base - (uint64_t{1} << 32)), current_thread());
     else if (has_address)
         qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
     else

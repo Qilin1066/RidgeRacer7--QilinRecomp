@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
@@ -42,6 +43,47 @@ std::condition_variable g_finished;
 std::map<uint32_t, Thread> g_threads;
 uint32_t g_next_id = kFirstThreadId + 1;
 uint32_t g_next_stack = kStacks;
+// Stacks of threads that have ended, for the next thread of the same size (their pages are committed already).
+struct StackSlot {
+    uint32_t base = 0, size = 0;
+};
+std::vector<StackSlot> g_free_stacks;  // (under g_mutex)
+thread_local StackSlot t_callback_stack;  // a callback thread's (become_guest_thread), for leave_guest_thread
+thread_local uint32_t t_callback_id = 0, t_callback_tls = 0;
+// Thread-local blocks of threads that have ended, for the next thread (all the image's size). Each thread's was new guest
+// memory, never given back: a film's decoder threads and the callbacks' took more at every film.
+std::vector<uint32_t> g_free_tls;  // (under g_mutex)
+
+// A thread's thread-local block: the image, then zeroes; one given back, else new. Under g_mutex.
+uint32_t take_tls() {
+    const TlsImage image = tls_image();
+    const uint32_t size = image.memory_size ? image.memory_size : 16;
+    uint32_t tls = 0;
+    if (!g_free_tls.empty()) {
+        tls = g_free_tls.back();
+        g_free_tls.pop_back();
+        std::memset(guest_memory() + tls, 0, size);
+    } else {
+        tls = allocate(size, 16);
+    }
+    std::memcpy(guest_memory() + tls, guest_memory() + image.address, image.file_size);
+    return tls;
+}
+
+// A stack of `size` bytes (whole pages): one given back, else a new one. 0 if there is no room. Under g_mutex.
+uint32_t take_stack(uint32_t size) {
+    for (auto it = g_free_stacks.begin(); it != g_free_stacks.end(); ++it)
+        if (it->size == size) {
+            const uint32_t base = it->base;
+            g_free_stacks.erase(it);
+            return base;
+        }
+    if (size > kStacksEnd - g_next_stack) return 0;
+    const uint32_t base = g_next_stack;
+    commit(base, size);
+    g_next_stack += size + 0x10000;
+    return base;
+}
 
 struct ThreadExit {
     uint64_t value;
@@ -49,7 +91,7 @@ struct ThreadExit {
 
 // What a new thread starts with, worked out by its creator.
 struct Start {
-    uint32_t id, code, toc, stack_top, tls;
+    uint32_t id, code, toc, stack_top, stack_size, tls;
     uint64_t argument;
     SchedThread* sched;
 };
@@ -81,6 +123,8 @@ void run_thread(Start start) {
         Thread& self = g_threads[start.id];
         self.finished = true;
         self.exit_value = value;
+        g_free_stacks.push_back({start.stack_top - start.stack_size, start.stack_size});  // (nothing runs on it any more)
+        g_free_tls.push_back(start.tls);
         if (!self.joinable) {
             // A detach syscall may already have detached the running host.
             if (self.host.joinable()) self.host.detach();
@@ -107,20 +151,16 @@ void sys_ppu_thread_create(Cpu& c) {
     start.code = load32(entry);
     start.toc = load32(entry + 4);
     start.argument = c.r[5];
-    // Its thread-local storage: the image, then zeroes.
-    const TlsImage image = tls_image();
-    start.tls = allocate(image.memory_size ? image.memory_size : 16, 16);
-    std::memcpy(guest_memory() + start.tls, guest_memory() + image.address, image.file_size);
     const std::lock_guard lock(g_mutex);
     // Its stack: whole pages, at least one.
     const uint32_t size = static_cast<uint32_t>(std::max<uint64_t>((stack_size + kStackPage - 1) & ~uint64_t{kStackPage - 1}, kStackPage));
-    if (size > kStacksEnd - g_next_stack) {
+    const uint32_t base = size >= kStackPage ? take_stack(size) : 0;  // (0 too: a size of 4 GiB or more, cut to 32 bits)
+    if (!base) {
         c.r[3] = kEnomem;
         return;
     }
-    commit(g_next_stack, size);
-    start.stack_top = g_next_stack + size;
-    g_next_stack += size + 0x10000;
+    start.stack_top = base + size, start.stack_size = size;
+    start.tls = take_tls();  // (after the stack: one taken for a thread refused for want of a stack was lost)
     start.id = g_next_id++;
     // (A development aid, as cheap as the threads are few: where each thread's stack is, for reading a fault in one.)
     qilin::rt::log("(thread) %08x starts at %08x: a stack of %llu bytes asked, %08x to %08x", start.id, start.code, static_cast<unsigned long long>(stack_size),
@@ -193,6 +233,10 @@ void sys_ppu_thread_detach(Cpu& c) {
 
 // sys_ppu_thread_get_priority(thread, int* priority)
 void sys_ppu_thread_get_priority(Cpu& c) {
+    if (!static_cast<uint32_t>(c.r[4])) {  // (written at guest address 0: a fault)
+        c.r[3] = kEfault;
+        return;
+    }
     const std::lock_guard lock(g_mutex);
     const auto it = g_threads.find(static_cast<uint32_t>(c.r[3]));
     if (it == g_threads.end()) {
@@ -240,19 +284,17 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 void become_guest_thread(Cpu& c, uint32_t stack_size, int32_t priority) {
-    const TlsImage image = tls_image();
-    const uint32_t tls = allocate(image.memory_size ? image.memory_size : 16, 16);
-    std::memcpy(guest_memory() + tls, guest_memory() + image.address, image.file_size);
-    uint32_t id, stack_top;
+    uint32_t id, stack_top, tls;
     {
         const std::lock_guard lock(g_mutex);
+        tls = take_tls();
         const uint32_t size = std::max((stack_size + kStackPage - 1) & ~(kStackPage - 1), kStackPage);
-        if (size > kStacksEnd - g_next_stack) qilin::rt::fatal("no room for another thread's stack (%u bytes)", size);
-        commit(g_next_stack, size);
-        stack_top = g_next_stack + size;
-        g_next_stack += size + 0x10000;
+        const uint32_t base = take_stack(size);
+        if (!base) qilin::rt::fatal("no room for another thread's stack (%u bytes)", size);
+        stack_top = base + size;
         id = g_next_id++;
         g_threads[id].priority = priority;
+        t_callback_stack = {base, size}, t_callback_id = id, t_callback_tls = tls;
     }
     set_current_thread(id);
     bind_sched_thread(new_sched_thread(id, priority));  // (it holds a token only while it runs the game's code: call_descriptor)
@@ -261,6 +303,16 @@ void become_guest_thread(Cpu& c, uint32_t stack_size, int32_t priority) {
     c.r[1] = stack_top - 0x80;
     c.r[13] = tls + 0x7000u;
     set_current_cpu(&c);
+}
+
+void leave_guest_thread() {
+    if (!t_callback_id) return;
+    end_sched_thread();
+    const std::lock_guard lock(g_mutex);
+    g_free_stacks.push_back(t_callback_stack);
+    g_free_tls.push_back(t_callback_tls);
+    g_threads.erase(t_callback_id);
+    t_callback_stack = {}, t_callback_id = 0, t_callback_tls = 0;
 }
 
 void call_descriptor(Cpu& c, uint32_t descriptor) {

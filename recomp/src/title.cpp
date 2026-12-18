@@ -1,6 +1,7 @@
 #include "title.hpp"
 
 #include <algorithm>
+#include <fstream>
 #include <vector>
 #include <cstdlib>
 #include <cstring>
@@ -25,14 +26,14 @@ bool same_nocase(std::string_view a, std::string_view b) {
 fs::path file_in(const fs::path& folder, std::string_view name) {
     std::error_code ec;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
+        if (std::error_code entry_ec; it->is_regular_file(entry_ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
     return {};
 }
 
 fs::path folder_in(const fs::path& folder, std::string_view name) {
     std::error_code ec;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_directory(ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
+        if (std::error_code entry_ec; it->is_directory(entry_ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
     return {};
 }
 
@@ -79,11 +80,26 @@ static fs::path program_in(const fs::path& folder) {
     return file_in(folder, "EBOOT.BIN.elf");
 }
 
+// The folder holding `p`, also for a name with no folder in it ("EBOOT.BIN", ".": their lexical parent is empty, which
+// can't be opened, so nothing beside them was found).
+static fs::path parent_of(const fs::path& p) {
+    const fs::path lexical = p.parent_path();
+    if (!lexical.empty() && p.filename() != "." && p.filename() != "..") return lexical;
+    std::error_code ec;
+    const fs::path whole = fs::weakly_canonical(fs::absolute(p, ec), ec);
+    return ec ? lexical : whole.parent_path();
+}
+
 std::expected<GameFiles, std::string> find_game(const fs::path& given) {
     // A folder named with a separator at its end (as a shell's completion gives it: .../PS3_GAME/USRDIR/) is that folder:
     // its parent is the one above it. (Left as it was, USRDIR/'s parent was USRDIR itself: no PARAM.SFO was found, and
     // the disc's folder, /dev_bdvd, was taken to be PS3_GAME.)
-    const fs::path game = given.has_relative_path() && !given.has_filename() ? given.parent_path() : given;
+    fs::path game = given.has_relative_path() && !given.has_filename() ? given.parent_path() : given;
+    // (The current folder, "." or "..", by its own name: what is beside and above it is then found from it.)
+    if (game.filename() == "." || game.filename() == "..") {
+        std::error_code whole_ec;
+        if (fs::path whole = fs::weakly_canonical(fs::absolute(game, whole_ec), whole_ec); !whole_ec) game = std::move(whole);
+    }
     std::error_code ec;
     GameFiles files;
     if (fs::is_directory(game, ec)) {
@@ -106,9 +122,14 @@ std::expected<GameFiles, std::string> find_game(const fs::path& given) {
             }
         }
         if (ps3_game.empty() && !usrdir.empty()) ps3_game = game;
+        // (PS3_GAME without its USRDIR: a copy cut short. It said there was no EBOOT.BIN in the folder given, and to give the
+        // one holding PS3_GAME, which it was.)
+        if (usrdir.empty() && !ps3_game.empty() && file_in(game, "EBOOT.BIN").empty() && program_in(game).empty())
+            return std::unexpected(utf8_path(ps3_game) + " has no USRDIR folder, which holds the game's program and data: the copy is "
+                                   "incomplete. Copy PS3_GAME from your disc again, whole.");
         if (usrdir.empty()) {
             usrdir = game;
-            ps3_game = game.parent_path();
+            ps3_game = parent_of(game);
         }
         files.usrdir = usrdir;
         files.self = file_in(usrdir, "EBOOT.BIN");
@@ -120,14 +141,20 @@ std::expected<GameFiles, std::string> find_game(const fs::path& given) {
         return files;
     }
     if (!fs::is_regular_file(game, ec)) return std::unexpected("cannot open " + utf8_path(game));
-    const fs::path folder = game.parent_path();
+    const fs::path folder = parent_of(game);
     if (same_nocase(utf8_path(game.filename()), "PARAM.SFO")) {
         files.sfo = game;
         return files;
     }
-    auto head = read_file(game);
-    if (!head) return std::unexpected(head.error());
-    if (Self::is_self(*head)) {
+    // (Its first bytes only: a whole RR7.DAT given by mistake was read into memory, 5 GB, to say it isn't a program.)
+    std::vector<uint8_t> head(4);
+    {
+        std::ifstream in(game, std::ios::binary);
+        if (!in) return std::unexpected("cannot open " + utf8_path(game));
+        in.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<size_t>(in.gcount()));
+    }
+    if (Self::is_self(head)) {
         files.self = game;
         files.elf = program_in(folder);
     } else {
@@ -135,7 +162,7 @@ std::expected<GameFiles, std::string> find_game(const fs::path& given) {
         files.self = file_in(folder, "EBOOT.BIN");
     }
     files.usrdir = folder;
-    files.sfo = file_in(folder.parent_path(), "PARAM.SFO");
+    files.sfo = file_in(parent_of(folder), "PARAM.SFO");
     return files;
 }
 
@@ -158,7 +185,9 @@ fs::path user_data_folder() {
     if (fs::path p = env_path("RIDGERACER7_SAVE_DIR"); !p.empty()) return p;
     if (fs::path p = env_path("QILIN_SAVE_DIR"); !p.empty()) return p;  // (the launcher's)
 #if defined(_WIN32)
-    const fs::path base = env_path("LOCALAPPDATA");
+    // (As the game finds it: the profile's AppData\Local when a launcher's environment leaves LOCALAPPDATA out.)
+    fs::path base = env_path("LOCALAPPDATA");
+    if (const fs::path profile = env_path("USERPROFILE"); base.empty() && !profile.empty()) base = profile / "AppData" / "Local";
 #elif defined(QILIN_IOS)
     const fs::path home = env_path("HOME"), base = home.empty() ? fs::path() : home / "Documents";
 #elif defined(__APPLE__)
@@ -266,7 +295,12 @@ std::string check_disc_files(const fs::path& usrdir, uint64_t archive_size) {
             continue;
         }
         const uint64_t size = fs::file_size(file, ec);
-        if (ec || size == 0) {
+        if (ec) {
+            add(std::string(name) + " can't be read (" + ec.message() + "): another program may hold it, or the folder's permissions "
+                "keep it out. Close that program, or copy PS3_GAME again to a folder of your own.");
+            continue;
+        }
+        if (size == 0) {
             add(std::string(name) + " is empty: the copy is incomplete. Copy PS3_GAME from your disc again, whole.");
             continue;
         }

@@ -311,7 +311,8 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 int32_t console_time_zone_minutes() { return console_settings().time_zone; }
-int32_t console_summer_time_minutes() { return g_settings.summer_time; }
+// (SUMMERTIME is 0 or 1, as cellSysutilGetSystemParamInt gives it: on, the clock is an hour ahead, not a minute.)
+int32_t console_summer_time_minutes() { return g_settings.summer_time ? 60 : 0; }
 
 uint64_t take_dialog(std::string& text, uint32_t& buttons) {
     const std::lock_guard lock(g_callbacks_mutex);

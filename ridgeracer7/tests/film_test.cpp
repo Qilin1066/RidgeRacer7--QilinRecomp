@@ -384,6 +384,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
 void become_guest_thread(Cpu&, uint32_t, int32_t) { std::abort(); }
+void leave_guest_thread() {}
 void call_descriptor(Cpu&, uint32_t) { std::abort(); }
 bool holds_core() { return false; }
 void give_up_core() {}

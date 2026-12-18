@@ -295,12 +295,23 @@ qilin_tool(qilin_identify_test)
 add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
 # The real qilin on a game folder named in Japanese and accents (no ANSI code page holds both).
 add_test(NAME qilin_command_line_test COMMAND qilin_identify_test --qilin $<TARGET_FILE:qilin>)
-# qilin's exit codes: a usage error is 2, a missing file 1, the version 0.
-add_test(NAME qilin_version COMMAND qilin --version)
-add_test(NAME qilin_missing_file COMMAND qilin info no-such-folder)
-set_tests_properties(qilin_missing_file PROPERTIES WILL_FAIL TRUE)
-add_test(NAME qilin_usage COMMAND qilin)
-set_tests_properties(qilin_usage PROPERTIES WILL_FAIL TRUE)
+# qilin's exit codes: a usage error is 2, a missing file 1, the version 0. Each test below checks the exit status as
+# well as the output (tools/tests/expect_output.cmake): PASS_REGULAR_EXPRESSION alone ignores the exit code, so a
+# command that printed the right words and then failed, or failed with the wrong code, passed.
+function(qilin_cli_test name status expect)
+    add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} "-DEXPECT=${expect}" "-DSTATUS=${status}"
+             -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/expect_output.cmake -- $<TARGET_FILE:qilin> ${ARGN})
+endfunction()
+qilin_cli_test(qilin_version 0 "qilin [0-9]" --version)
+qilin_cli_test(qilin_missing_file 1 "no-such-folder" info no-such-folder)
+qilin_cli_test(qilin_usage 2 "qilin identify" )
+# Asked for, the usage is no error; an option the command doesn't take, or one missing its value, is said as such
+# (a usage error); and identify --json answers the launcher in JSON even when it is run wrongly.
+qilin_cli_test(qilin_help 0 "qilin identify" --help)
+qilin_cli_test(qilin_option_not_taken 2 "doesn't take it" imports no-such-folder --json x.json)
+qilin_cli_test(qilin_option_without_value 2 "--json needs a value" info no-such-folder --json)
+qilin_cli_test(qilin_dlc_option_without_value 2 "--to needs a folder after it" dlc no-such-folder --to)
+qilin_cli_test(qilin_identify_bad_argument 2 "ok.: false.*run wrongly: unknown argument --nonsense" identify no-such-folder --json --nonsense)
 
 # ---- The game ----
 # Its machine (memory, the first thread, the boundary with the system) is
@@ -471,11 +482,19 @@ add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.c
 target_include_directories(qilin_capture_test PRIVATE host/include)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
-# The PowerShell scripts players start parse (no game files): on every machine that has PowerShell.
-find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+# The PowerShell scripts players start parse (no game files): on every machine that has PowerShell. Windows
+# PowerShell 5.1 first, as the .bat files run them (pwsh 7 takes syntax 5.1 refuses, ?? and && among it).
+find_program(QILIN_POWERSHELL NAMES powershell pwsh NAMES_PER_DIR)
 if(QILIN_POWERSHELL)
     add_test(NAME ridgeracer7_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
+# The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
+# failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
+    set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # FreeType (the FreeType Licence), for the system's font library, which is built on it on the console

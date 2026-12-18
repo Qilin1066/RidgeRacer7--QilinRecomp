@@ -680,7 +680,12 @@ void prepare(Thread& t) {
         put(kTaskContext + 212, t.setup.id);
     }
     t.spu.r[1] = SpuReg{{0x3fff0u, 0, 0, 0}};  // the stack starts at the top
-    t.in_mailbox.clear();
+    {
+        // (Under the thread's lock, as sys_spu_thread_write_spu_mb pushes to it: a PPU thread writing the mailbox while
+        // another starts the group changed the queue from two threads at once.)
+        const std::lock_guard mailbox(t.mutex);
+        t.in_mailbox.clear();
+    }
     t.out_mailbox = 0;
     t.reserved = false;
     t.lsa = t.eah = t.eal = t.size = t.tag = t.tag_mask = t.atomic_status = 0;
@@ -865,6 +870,11 @@ void sys_spu_thread_group_join(Cpu& c) {
         return;
     }
     const std::shared_ptr<Group> group = it->second;
+    // (A group never started has nothing to end: the wait below never ended, and the thread joining hung for ever.)
+    if (!group->running && !group->ended) {
+        c.r[3] = kEstat;
+        return;
+    }
     if (!group->ended) blocking.release();
     group->changed.wait(lock, [&] { return group->ended; });
     if (cause) store32(cause, group->cause);
@@ -929,6 +939,11 @@ void sys_spu_thread_connect_event(Cpu& c) {
     }
     if (type != 1 || port > 63) {
         c.r[3] = kEinval;
+        return;
+    }
+    // (A queue that isn't there is refused here, not found only when the SPU first sends, as an error in its mailbox.)
+    if (!event_queue_exists(queue)) {
+        c.r[3] = kEsrch;
         return;
     }
     const std::lock_guard lock(thread->mutex);

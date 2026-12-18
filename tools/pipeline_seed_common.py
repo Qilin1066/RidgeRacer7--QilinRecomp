@@ -84,6 +84,9 @@ def main(*, gx_shape=None, version_header=None):
     recover = getattr(args, "recover_prefix", False)
     if args.check and (args.journals or recover):
         parser.error("--check takes one seed")
+    # (With none, the seed in the repository was written over with one of no pipelines, and it said so as a success.)
+    if not args.check and not args.journals:
+        parser.error("give the journals to make the seed from (the renderer's pipelines.keys files)")
     try:
         version = version_from(version_header) if version_header is not None else None
         if gx_shape is not None:

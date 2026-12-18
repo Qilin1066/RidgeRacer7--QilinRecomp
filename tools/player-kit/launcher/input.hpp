@@ -33,6 +33,12 @@ struct InputCheck {
 // Whether `path` has one of game.txt's extensions (any, if it names none).
 bool input_name_ok(const Kit& kit, const std::filesystem::path& path);
 
+// game.txt's input_inside: the game folder that `chosen` is inside of, when it is one of the
+// paths it names or a folder on the way to one (with input_inside = sys/main.dol: the disc's
+// sys folder, or its sys/main.dol, for the folder holding sys), and that folder holds it.
+// Nothing when `chosen` is the folder itself, isn't one of them, or the key is unset.
+std::optional<std::filesystem::path> input_folder_for(const Kit& kit, const std::filesystem::path& chosen);
+
 // Runs game.txt's `identify` on `input` (in work/, its answer kept in
 // work/logs/identify.json). A disc image of a kit with dolphin_images is
 // given to identify too (it may read the image's header: refused_image).

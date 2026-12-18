@@ -20,6 +20,8 @@ param(
     [switch]$Pull
 )
 $ErrorActionPreference = "Stop"
+# qilin writes UTF-8: read as the OEM code page, the Japanese disc's title and any path with accents came out garbled.
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 trap {   # any failure: say what in one red line, and end with an error code
     Write-Host ""
     Write-Host "Stopped: $_" -ForegroundColor Red
@@ -38,12 +40,15 @@ function Invoke-Step([string]$what, [string]$exe, [string[]]$arguments) {
 }
 
 # qilin's output to a file and to the screen. Its messages (stderr) stay on the screen.
-function Save-Output([string]$what, [string]$exe, [string[]]$arguments, [string]$file, [switch]$Show) {
+# -Warn: an exit code of 1 is said, not stopped at (shaders: 1 when a program is refused, and the steps after it still run).
+function Save-Output([string]$what, [string]$exe, [string[]]$arguments, [string]$file, [switch]$Show, [switch]$Warn) {
     Write-Host "== $what" -ForegroundColor Cyan
     $lines = & $exe @arguments
     $code = $LASTEXITCODE
-    if ($lines) { Set-Content -LiteralPath $file -Value $lines -Encoding UTF8 }
+    # (Written even when empty: a step that printed nothing left the last run's file there, looking current.)
+    if ($lines) { Set-Content -LiteralPath $file -Value $lines -Encoding UTF8 } else { Set-Content -LiteralPath $file -Value @() -Encoding UTF8 }
     if ($Show -and $lines) { $lines | ForEach-Object { Write-Host $_ } }
+    if ($Warn -and $code -eq 1) { Write-Host "$what said some of it can't be done yet (exit code 1): $file has the details" -ForegroundColor Yellow; return }
     if ($code -ne 0) { throw "$what stopped (exit code $code): the message above says why" }
 }
 
@@ -112,7 +117,7 @@ Save-Output "The program" $qilin @("info", $Game, "--json", (Join-Path $out "inf
 Save-Output "Its imports" $qilin @("imports", $Game) (Join-Path $out "imports.txt")
 Save-Output "Its exports" $qilin @("exports", $Game) (Join-Path $out "exports.txt")
 Save-Output "Its SPU programs" $qilin @("spu", $Game) (Join-Path $out "spu.txt") -Show
-Save-Output "Its shaders" $qilin @("shaders", $Game) (Join-Path $out "shaders.txt")
+Save-Output "Its shaders" $qilin @("shaders", $Game) (Join-Path $out "shaders.txt") -Warn
 Save-Output "The archive's directory" $qilin @("archive", $Game, "--files") (Join-Path $out "archive.txt")
 Save-Output "Its control flow" $qilin @("cfg", $Game) (Join-Path $out "cfg.txt")
 Save-Output "Its SPU programs' control flow" $qilin @("spu-cfg", $Game) (Join-Path $out "spu-cfg.txt")

@@ -37,6 +37,9 @@ bool swapchain_capabilities() {
                                           {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     if (swapchain_format(formats, VK_FORMAT_UNDEFINED).format != VK_FORMAT_R8G8B8A8_UNORM ||
         swapchain_format(formats, VK_FORMAT_B8G8R8A8_UNORM).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    // A driver that lists UNDEFINED (any format): a real one is chosen, also the first time (current UNDEFINED).
+    const VkSurfaceFormatKHR any[] = {{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (swapchain_format(any, VK_FORMAT_UNDEFINED).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
     unsigned attempts = 0;
     if (!swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUCCESS, attempts) ||
         swapchain_needs_refresh(VK_SUCCESS, VK_SUCCESS, attempts) ||

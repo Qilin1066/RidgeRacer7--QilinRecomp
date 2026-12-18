@@ -274,7 +274,10 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     if (const fs::path curl = find_program("curl"); !curl.empty()) {
         c.exe = curl;
         c.args = {"--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
-                  "--connect-timeout", "15", "--retry", "2", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
+                  "--connect-timeout", "15", "--retry", "2",
+                  // A connection that stalls (Wi-Fi gone, a half-open proxy) ends after a minute with no
+                  // data, as wget's --timeout and WinHTTP's receive timeout do: curl itself waits forever.
+                  "--speed-limit", "1", "--speed-time", "60", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
         for (const std::string& h : headers) c.args.insert(c.args.end(), {"--header", h});
     } else if (const fs::path wget = find_program("wget"); !wget.empty()) {
         // wget's --https-only holds only for recursive downloads: it follows a redirect to
@@ -350,14 +353,23 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     const auto status = [&](std::string_view number) {
         return said.find("error: " + std::string(number)) != std::string::npos || said.find("ERROR " + std::string(number)) != std::string::npos;
     };
-    if (status("403") || status("429"))
-        return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+    if (status("403") || status("429")) {
+        // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
+        const std::string_view host = std::string_view(url).substr(8, std::string_view(url).find_first_of("/:?#", 8) - 8);
+        if (host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com"))
+            return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+        return std::unexpected(std::string("the server turned the request away (") + (status("403") ? "403" : "429") + "): try again later");
+    }
     std::string lower_said = said;
     for (char& ch : lower_said)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve".
-    if (lower_said.find("resolve") != std::string::npos || lower_said.find("connect") != std::string::npos)
-        return std::unexpected(std::string("can't reach the server (is this computer online?)"));
+    // curl's "Could not resolve host", "Failed to connect", "Connection timed out"; wget's "unable to resolve",
+    // "failed: Connection refused". Not every word "connect": curl's "SSL_connect" and "Connection reset by
+    // peer" are a secure connection or a server failing, not this computer being offline.
+    for (const char* offline : {"could not resolve", "couldn't resolve", "unable to resolve", "failed to connect", "connection timed out",
+                                "connection refused", "network is unreachable", "temporary failure in name resolution"})
+        if (lower_said.find(offline) != std::string::npos)
+            return std::unexpected(std::string("can't reach the server (is this computer online?)"));
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
 
@@ -385,9 +397,13 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     fs::create_directories(into, ec);
     if (name.ends_with(".dmg")) {
 #if defined(__APPLE__)
-        // Mounted read-only and out of sight, its contents copied, unmounted.
-        const fs::path mount = into.parent_path() / "mounted";
-        fs::create_directories(mount, ec);
+        // Mounted read-only and out of sight, its contents copied, unmounted. Its
+        // mount point is made for it alone (mkdtemp), mounted-XXXXXX beside
+        // `into`: never a folder already there, or a volume an earlier try left
+        // mounted (update.cpp keeps a staging folder holding one).
+        std::string pattern = (into.parent_path() / "mounted-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) return std::unexpected("can't make a mount point for the disk image (" + std::string(std::strerror(errno)) + ")");
+        const fs::path mount = pattern;
         auto attached = run(tool("/usr/bin/hdiutil", {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.string(), archive.string()},
                                  into, log));
         if (!attached || *attached != 0) {
@@ -411,8 +427,10 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
         }
         if (ec) result = std::unexpected("the disk image can't be read (" + ec.message() + ")");
         else if (result && apps == 0) result = std::unexpected(std::string("the disk image holds no app"));
+        // Not a build tool: a Stop (stop_build_tools) must not cut the detach short.
         Command detach = tool("/usr/bin/hdiutil", {"detach", mount.string(), "-force"}, into, log);
         detach.append = true;
+        detach.build_tool = false;
         const auto detached = run(detach);
         if (!detached || *detached != 0)
             return std::unexpected("the disk image can't be detached (" + (detached ? describe_exit(*detached) : detached.error()) + ")");

@@ -171,6 +171,14 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
     return {"", 0.0f};
 }
 
+// A message on one line of RecompLauncher's protocol: identify's message may hold line breaks,
+// and a second line would reach the frontend as a line of the protocol it doesn't know.
+std::string one_protocol_line(std::string text) {
+    for (char& c : text)
+        if (c == '\n' || c == '\r') c = ' ';
+    return text;
+}
+
 // RecompLauncher invokes these modes with a managed data folder and no GUI.
 int recomplauncher_main(bool prepare, int argc, char** argv) {
     const auto fail = [](const std::string& message) {
@@ -303,7 +311,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         std::fflush(stdout);
         // A disc image of another game, region or revision: said at once, before Dolphin unpacks it.
         if (const auto refused = refused_image({kit}, input)) {
-            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), refused->message.c_str());
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(refused->message).c_str());
             return 1;
         }
         if (is_disc_image(kit, input) && !kit.extract_disc_images) {
@@ -316,13 +324,13 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         }
         const Prepared prepared = prepare_input(kit, input, dolphin, true);
         if (!prepared.ok || prepared.input.empty()) {
-            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), prepared.message.c_str());
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(prepared.message).c_str());
             return 1;
         }
         input = prepared.input;
         const auto check = check_input(kit, input);
         if (!check.ok) {
-            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), check.message.c_str());
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(check.message).c_str());
             return 1;
         }
 
@@ -347,7 +355,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
                 const auto status = build_progress(kit, progress);
                 if (status == last || status.second >= 1.0f) continue;
                 last = status;
-                std::printf("progress %.3f %s\n", static_cast<double>(status.second), status.first.c_str());
+                std::printf("progress %.3f %s\n", static_cast<double>(status.second), one_protocol_line(status.first).c_str());
                 std::fflush(stdout);
             }
             if (const auto result = build.get(); !result) return fail(result.error());
@@ -415,8 +423,21 @@ public:
         for (const Game& g : games_) kits.push_back(g.kit);
         // The remembered discs, and whether each game is built from this kit.
         run_task([this, kits] {
-            // What older downloads unpacked over this one left behind.
-            (void)tidy_folder(kits);
+            // What older downloads unpacked over this one left behind. What
+            // couldn't go (a file in use) is tried again next start, and said in
+            // the data folder's tidy.log meanwhile; gone, so is that.
+            {
+                const Tidied tidied = tidy_folder(kits);
+                const fs::path log = kits.front().shared_user() / "tidy.log";
+                if (tidied.problems.empty()) {
+                    std::error_code ec;
+                    fs::remove(log, ec);
+                } else {
+                    std::string text = "What the launcher couldn't tidy away at its start (it tries again at the next):\n";
+                    for (const std::string& problem : tidied.problems) text += problem + "\n";
+                    (void)write_file(log, text);
+                }
+            }
             struct Found {
                 bool shortcut = false, ready = false;
                 std::optional<fs::path> disc;
@@ -493,9 +514,10 @@ public:
             next = std::exchange(posted_, nullptr);
             if (scan_chosen_ && !chosen_ && can_take_disc()) scan = std::exchange(scan_chosen_, std::nullopt);
             if (chosen_ && can_take_disc()) chosen = std::exchange(chosen_, std::nullopt);
-            // A download of one game takes a disc only when it can, as it
-            // always did; a list keeps it until the build running ends.
-            else if (chosen_ && (!several() || broken_)) chosen_.reset();
+            // A disc is taken only when it can be; until then it waits.
+            // (One game too: a disc dropped while the download is checked, a build runs or
+            // updates are asked for was dropped without a word; it is taken once it can be.)
+            else if (chosen_ && broken_) chosen_.reset();
             disc_waits_ = chosen_.has_value();
         }
         if (next) {
@@ -540,6 +562,9 @@ public:
         // A folder as some dialogs and drops give it, "C:\Games\X\": without the separator.
         if (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
         const std::lock_guard lock(mutex_);
+        // Several files dropped at once (a .cue with its .bin tracks) arrive one by one, before
+        // the next frame takes any: the one this download reads is kept, whichever came last.
+        if (game < 0 && chosen_ && chosen_->second < 0 && readable_input(chosen_->first) && !readable_input(path)) return;
         chosen_ = {std::move(path), game};
     }
 
@@ -608,6 +633,7 @@ private:
     std::optional<std::pair<fs::path, int>> chosen_;
     std::atomic<bool> busy_{false};
     std::atomic<bool> cancel_{false};
+    std::atomic<bool> preparing_{false};  // a chosen disc being hashed or unpacked: Stop (cancel_) is offered
     std::thread worker_;
 #if defined(__APPLE__)
     AppleTools apple_tools_;
@@ -616,6 +642,16 @@ private:
 #endif
 
     bool several() const { return games_.size() > 1; }
+
+    // A path some game of the download reads as its input (by its name, or a folder where one is taken).
+    bool readable_input(const fs::path& path) const {
+        std::error_code ec;
+        const bool folder = fs::is_directory(long_path(path), ec);
+        return std::any_of(games_.begin(), games_.end(), [&](const Game& g) {
+            if (folder) return g.kit.input != InputKind::File;
+            return (g.kit.input != InputKind::Folder && input_name_ok(g.kit, path)) || is_disc_image(g.kit, path);
+        });
+    }
     bool task_running() const { return busy_ && !in_post_; }
 
     int find_game(const std::string& name) const {
@@ -677,6 +713,7 @@ private:
                                                                                    : std::string(kDolphinNote) + ": " + name + ", a minute or two...";
         if (!several()) {
             games_.front().notice = checking;
+            games_.front().notice_good = true;  // (not a warning: the check is under way)
         } else if (preferred >= 0) {
             games_[static_cast<std::size_t>(preferred)].notice = checking;
             games_[static_cast<std::size_t>(preferred)].notice_good = true;
@@ -684,11 +721,16 @@ private:
             list_notice_ = checking;
             list_notice_good_ = true;
         }
+        cancel_ = false;
+        preparing_ = true;
         run_task([this, disc, preferred, kits, before] {
             // A disc image of none of the games is said at once, before Dolphin
             // unpacks it; else it is unpacked by Dolphin first, and its folder is the input.
+            // Stop (cancel_) ends the hashing, Dolphin's download or its unpacking; closing the window too.
             const std::optional<InputCheck> refused = refused_image(kits, disc, preferred);
-            const Prepared prepared = refused ? Prepared{{}, false, false, refused->message} : prepare_input(kits.front(), disc);
+            const Prepared prepared =
+                refused ? Prepared{{}, false, false, refused->message} : prepare_input(kits.front(), disc, std::nullopt, false, &cancel_);
+            preparing_ = false;
             const fs::path input = prepared.input;
             Routed routed;
             if (input.empty()) {
@@ -715,7 +757,10 @@ private:
                         Game& g = games_.front();
                         g.notice = check.message;
                         g.notice_good = check.ok;
-                        if (before.front() != Screen::Ready) g.screen = Screen::NeedDisc;
+                        // The game already built (or failed to build or run) from its own disc keeps
+                        // its screen and buttons: the refused disc changes nothing there.
+                        if (before.front() != Screen::Ready && before.front() != Screen::BuildFailed && before.front() != Screen::GameFailed)
+                            g.screen = Screen::NeedDisc;
                     } else if (preferred >= 0) {
                         Game& g = games_[static_cast<std::size_t>(preferred)];
                         g.notice = check.message;
@@ -742,8 +787,13 @@ private:
                     focus_game_ = routed.game;
                 }
                 g.disc = input;
-                if (ready) g.screen = Screen::Ready;
-                else request_build(index, true);
+                if (ready) {
+                    // (Waiting in turn for a build it no longer needs: it would be built again.)
+                    std::erase_if(queue_, [&](const auto& waiting) { return waiting.first == index; });
+                    g.screen = Screen::Ready;
+                } else {
+                    request_build(index, true);
+                }
             });
         });
     }
@@ -1062,7 +1112,16 @@ private:
     void draw_one(bool focus_primary);
     void draw_list();
     void draw_row(std::size_t index);
+    void draw_stop_preparing();
 };
+
+// A disc being prepared (hashed, Dolphin fetched, a Wii disc unpacked: minutes) can be stopped.
+void App::draw_stop_preparing() {
+    if (!preparing_) return;
+    ImGui::BeginDisabled(cancel_);
+    if (ImGui::Button(cancel_ ? "Stopping..." : "Stop")) cancel_ = true;
+    ImGui::EndDisabled();
+}
 
 // No file dialog on this desktop: the path, typed or pasted.
 void App::draw_path_box(const Kit& kit) {
@@ -1214,6 +1273,7 @@ void App::draw() {
         Game& g = games_.front();
         const bool focus_primary = !busy_ && std::exchange(g.drawn, g.screen) != g.screen;
         draw_one(focus_primary);
+        draw_stop_preparing();
     }
 
     if (!open_failure_.empty()) coloured(kWarning, open_failure_);
@@ -1235,7 +1295,7 @@ void App::draw_one(bool focus_primary) {
         case Screen::Starting: wrapped("Checking the download and your " + kit.input_noun + "..."); break;
         case Screen::NeedDisc:
             if (!g.notice.empty()) {
-                coloured(kWarning, g.notice);
+                coloured(g.notice_good ? kGood : kWarning, g.notice);
                 ImGui::Spacing();
             }
             ImGui::BeginDisabled(busy_);
@@ -1256,6 +1316,7 @@ void App::draw_one(bool focus_primary) {
         }
         case Screen::BuildFailed:
             coloured(kWarning, g.failure);
+            if (!g.notice.empty() && !g.notice_good) coloured(kWarning, g.notice);  // a disc dropped here and refused
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
             if (focus_primary) ImGui::SetKeyboardFocusHere();
@@ -1269,7 +1330,8 @@ void App::draw_one(bool focus_primary) {
             ImGui::EndDisabled();
             break;
         case Screen::Ready: {
-            if (!g.notice.empty()) coloured(kGood, g.notice);
+            // (A disc dropped here and refused is a warning; the game stays ready.)
+            if (!g.notice.empty()) coloured(g.notice_good ? kGood : kWarning, g.notice);
             if (const ShaderPreparation shaders = build_.shaders; kit.prepare_shaders && shaders != ShaderPreparation::NotRequested) {
                 ImGui::TextColored(kQuiet, "%s", shaders == ShaderPreparation::Ready ? "Shader preparation finished." : "Shader preparation was skipped.");
                 ImGui::SameLine();
@@ -1311,6 +1373,7 @@ void App::draw_one(bool focus_primary) {
         case Screen::Playing: break;
         case Screen::GameFailed:
             coloured(kWarning, g.failure);
+            if (!g.notice.empty() && !g.notice_good) coloured(kWarning, g.notice);  // a disc dropped here and refused
             if (!g.errors.empty()) {
                 ImGui::TextColored(kQuiet, "The end of run-errors.log (send it with run.log when reporting a problem):");
                 const float room = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4;
@@ -1339,6 +1402,7 @@ void App::draw_list() {
     if (disc_waits_ && building_ >= 0) coloured(kGood, "The " + first.input_noun + " you chose is checked once the current build finishes.");
     else if (!list_notice_.empty()) coloured(list_notice_good_ ? kGood : kWarning, list_notice_);
     else quiet("Choose each game's " + first.input_noun + ", or drag one onto this window: the game it is gets set up.");
+    draw_stop_preparing();
     if (no_dialog_) draw_path_box(first);
     if (first.library_scan) {
         ImGui::BeginDisabled(busy_ || building_ >= 0 || playing_ >= 0);

@@ -35,10 +35,24 @@ fs::path with_suffix(fs::path p, std::string_view suffix) {
 constexpr std::string_view kStagingInfix = ".qilin-update-";
 constexpr std::string_view kKeptFile = "KEPT.txt";
 
-// Startup cleanup and a new install may coincide within the launcher.
-std::mutex update_files;
+// Startup cleanup and a new install may coincide within the launcher. Never destroyed: the
+// cleanup's detached thread may still be retrying (for up to ten seconds) when the launcher
+// closes, and must not lock a mutex or read a set the program's exit has destroyed.
+std::mutex& update_files = *new std::mutex;
 // This launcher's own downloads in progress, which the cleanup leaves alone.
-std::set<fs::path> active_staging;
+std::set<fs::path>& active_staging = *new std::set<fs::path>;
+
+#if defined(__APPLE__)
+// Whether a staging folder holds a disk image's mount point (unpack's
+// mounted-XXXXXX, or an older launcher's "mounted"): the image may still be
+// attached there, so the folder isn't removed through it. Unreadable: taken as yes.
+bool may_hold_mount(const fs::path& staging) {
+    std::error_code ec;
+    for (fs::directory_iterator it(long_path(staging), ec), end; !ec && it != end; it.increment(ec))
+        if (show(it->path().filename()).starts_with("mounted")) return true;
+    return ec && ec != std::errc::no_such_file_or_directory;
+}
+#endif
 
 std::expected<fs::path, std::string> staging_folder(const Kit& kit) {
     static std::atomic<unsigned> serial{0};
@@ -114,7 +128,7 @@ void note_update(const Kit& kit, const Release& release, std::string_view what) 
 std::expected<void, std::string> check_download_version(const fs::path& folder, const Release& release) {
     const auto text = read_file(folder / "VERSION", 1024);
     if (!text) return std::unexpected("The download has no readable kit/VERSION: " + text.error() + ".");
-    const auto version = parse_version(*text);
+    const auto version = parse_version(trim(*text));  // as load_kits reads it (a tab or a space before it too)
     if (!version || *version != release.version)
         return std::unexpected("The download's kit version doesn't match release " + release.tag + ".");
     return {};
@@ -183,8 +197,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const StagingRelease release_staging{staging};
     const auto give_up = [&](std::string message) {
 #if defined(__APPLE__)
-        std::error_code mount_error;
-        if (fs::symlink_status(staging / "mounted", mount_error).type() != fs::file_type::not_found) {
+        if (may_hold_mount(staging)) {
             keep_staging(staging, "The update's disk image may still be mounted here. Eject it, then remove this folder.");
             return std::unexpected(std::move(message) + " The update files were kept at " + show(staging) +
                                    " because the disk image may still be mounted. The installed app was kept.");
@@ -400,9 +413,11 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 }
 
 void clean_after_update(const Kit& kit) {
-    std::thread([top = kit.top, live_kit = kit.kit, live_launcher = kit.launcher] {
+    std::thread([top = kit.top, live_kit = kit.kit, live_launcher = kit.launcher, log = kit.user / "update-cleanup.log"] {
+        std::vector<std::string> failed;  // the last try's: said in update-cleanup.log if they stay
         for (int attempt = 0; attempt < 20; ++attempt) {
             bool left = false;
+            failed.clear();
             {
                 const std::lock_guard lock(update_files);
                 if (!plain_directory(live_kit) || !plain_file(live_launcher)) return;
@@ -411,7 +426,10 @@ void clean_after_update(const Kit& kit) {
                     if (!plain_directory(p)) return;
                     std::error_code rm;
                     fs::remove_all(long_path(p), rm);
-                    if (rm) left = true;
+                    if (rm) {
+                        left = true;
+                        failed.push_back(show(p) + ": " + rm.message());
+                    }
                 };
                 // What updates by earlier launchers left when they couldn't remove it
                 // themselves (the previous kit and licences beside the live ones, their
@@ -433,7 +451,7 @@ void clean_after_update(const Kit& kit) {
                             (kept_error && kept_error != std::errc::no_such_file_or_directory))
                             continue;
 #if defined(__APPLE__)
-                        if (fs::symlink_status(long_path(sibling / "mounted"), kept_error).type() != fs::file_type::not_found) continue;
+                        if (may_hold_mount(sibling)) continue;
 #endif
                         stale.push_back(sibling);
                     }
@@ -444,7 +462,10 @@ void clean_after_update(const Kit& kit) {
                 const fs::path previous_app = with_suffix(top, ".old");
                 if (fs::exists(long_path(previous_app), ec)) {
                     fs::remove_all(long_path(previous_app), ec);
-                    if (ec) left = true;
+                    if (ec) {
+                        left = true;
+                        failed.push_back(show(previous_app) + ": " + ec.message());
+                    }
                 }
 #endif
                 for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
@@ -453,13 +474,24 @@ void clean_after_update(const Kit& kit) {
                     if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
                         std::error_code rm;
                         fs::remove(it->path(), rm);
-                        if (rm) left = true;
+                        if (rm) {
+                            left = true;
+                            failed.push_back(show(it->path()) + ": " + rm.message());
+                        }
                     }
                 }
             }
-            if (!left) return;
+            if (!left) {
+                std::error_code rm;
+                fs::remove(long_path(log), rm);  // an earlier start's, now done
+                return;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(500));  // the old launcher is still closing
         }
+        // Still there after ten seconds (a file in use): tried again next start, and said meanwhile.
+        std::string text = "What an earlier update left that the launcher couldn't remove (it tries again at the next start):\n";
+        for (const std::string& line : failed) text += line + "\n";
+        (void)write_file(log, text);
     }).detach();
 }
 

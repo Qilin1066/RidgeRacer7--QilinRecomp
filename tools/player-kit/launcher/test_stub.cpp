@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -105,7 +107,12 @@ fs::path kit_folder() {
 // the one wanted), or anything else (unreadable).
 int identify(const fs::path& input, const std::string& build) {
     std::error_code ec;
-    const std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    // A sheet, `FILE "<track>" BINARY`: answered from its track's text, as a disc is read from its tracks.
+    if (text.starts_with("FILE \"")) {
+        const std::size_t end = text.find('"', 6);
+        if (end != std::string::npos) text = read_all(input.parent_path() / text.substr(6, end - 6));
+    }
     if (text.starts_with("for:")) {
         std::string is = text.substr(4);
         while (!is.empty() && (is.back() == '\n' || is.back() == '\r')) is.pop_back();
@@ -167,6 +174,7 @@ int extract(const fs::path& image, const fs::path& out) {
         std::fprintf(stderr, "Error: Unable to open disc image\n");
         return 1;
     }
+    if (text == "wiiimage slow") std::this_thread::sleep_for(std::chrono::seconds(60));  // (the launcher's Stop ends it)
     write_synthetic_disc(out / "DATA", text.starts_with("wiiimage"));
     if (text == "wiiimage mutate") {
         const auto time = fs::last_write_time(image);

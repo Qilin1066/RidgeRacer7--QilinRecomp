@@ -56,6 +56,7 @@ int file_calls = 0;
 uint32_t listed_seen = 0, list_count_seen = 0;
 std::string payload = "replay one", read_back;
 std::string written_name = "DATA.BIN";  // the file the game's file function writes
+uint32_t status_answer = 0;             // the status function's answer: 0 go on, 1 that's all (OK_LAST)
 
 void game_function(rr7::Cpu& c, uint32_t target) {
     const uint32_t result = static_cast<uint32_t>(c.r[3]), get = static_cast<uint32_t>(c.r[4]), set = static_cast<uint32_t>(c.r[5]);
@@ -92,6 +93,7 @@ void game_function(rr7::Cpu& c, uint32_t target) {
     case kStatus:  // the description; no recreating
         put32(set + 0, kParam);
         put32(set + 4, 0);
+        put32(result, status_answer);
         file_calls = 0;
         break;
     case kFile:  // one file written, then done
@@ -258,6 +260,32 @@ int main() {
     // The console's screen for deleting saves: there is none; the game is told the player backed out.
     check(call("cellSaveDataDelete", {0}) == 1, "deleting saves backs out");
     check(stdfs::exists(saves() / names[1]), "nothing is deleted");
+
+    // The status function's "that's all" (OK_LAST): its file function isn't called. Loading a save that isn't there with
+    // it is no error (it stopped the game), and saving writes the description only.
+    {
+        status_answer = 1;
+        file_calls = 0;
+        put_text(kFixedName, "BLUS30001REPLAY77");
+        check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0 && file_calls == 0,
+              "a save answered OK_LAST calls no file function");
+        check(stdfs::exists(saves() / "BLUS30001REPLAY77" / "PARAM.SFO") && !stdfs::exists(saves() / "BLUS30001REPLAY77" / "DATA.BIN"),
+              "a save answered OK_LAST is described, with no files");
+        put_text(kFixedName, "BLUS30001NOTHERE");
+        check(call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0 && file_calls == 0,
+              "loading a save that isn't there, answered OK_LAST, reads nothing and goes on");
+        status_answer = 0;
+    }
+
+    // A save cut short: its PARAM.SFO there, the file the game reads not. The game is told it can't be read (it stopped
+    // the game, at every start).
+    {
+        std::error_code gone;
+        stdfs::remove(saves() / "BLUS30001REPLAY09" / "DATA.BIN", gone);
+        put_text(kFixedName, "BLUS30001REPLAY09");
+        check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
+              "a save missing the file the game reads is an access error, not the end of the game");
+    }
 
     std::error_code ignored;
     stdfs::remove_all(hdd.parent_path(), ignored);

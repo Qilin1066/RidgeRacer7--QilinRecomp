@@ -1,8 +1,13 @@
 // "Save crash report" (crash_report.hpp).
 #include "crash_report.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <compare>
+#include <cstdint>
+#include <optional>
+#include <vector>
 #include <ctime>
 #include <fstream>
 
@@ -50,13 +55,39 @@ bool capture_timestamp(std::string_view stem) {
            number(9, 2) < 24 && number(11, 2) < 60 && number(13, 2) < 60;
 }
 
+// A capture's place in time: its second, then the host's tick and serial after it
+// (capture-<date>-<time>-<process>-<tick>-<serial>), as numbers: as text, a tick of
+// "999" came after one of "1000" in the same second. The process doesn't order them.
+struct CaptureOrder {
+    std::string second;
+    std::uint64_t tick = 0, serial = 0;
+    auto operator<=>(const CaptureOrder&) const = default;
+};
+
+CaptureOrder capture_order(std::string_view stamp) {
+    CaptureOrder order{std::string(stamp.substr(0, 15))};
+    std::vector<std::uint64_t> fields;
+    for (std::string_view rest = stamp.size() > 16 ? stamp.substr(16) : std::string_view(); !rest.empty();) {
+        const std::size_t dash = std::min(rest.find('-'), rest.size());
+        std::uint64_t value = 0;
+        for (const char c : rest.substr(0, dash)) value = c >= '0' && c <= '9' && value < UINT64_MAX / 10 ? value * 10 + std::uint64_t(c - '0') : value;
+        fields.push_back(value);
+        rest.remove_prefix(std::min(dash + 1, rest.size()));
+    }
+    if (fields.size() == 3) {
+        order.tick = fields[1];
+        order.serial = fields[2];
+    }
+    return order;
+}
+
 bool capture_piece(const fs::path& name) {
     return name == "trace.txt" || name.extension() == ".png" || name.extension() == ".pam";
 }
 
 std::expected<void, std::string> stage_capture(const fs::path& captures, const fs::path& stage) {
     fs::path latest;
-    std::string latest_time;
+    std::optional<CaptureOrder> latest_time;
     std::error_code ec;
     const auto root = fs::symlink_status(long_path(captures), ec);
     if (ec == std::errc::no_such_file_or_directory || (!ec && !fs::is_directory(root))) return {};
@@ -74,7 +105,9 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         // The host's names go on after the time (capture-<date>-<time>-<process>-<tick>-<serial>,
         // host/src/capture.cpp): only the time is checked, so those count too (none did).
         const bool timed = capture_timestamp(std::string_view(stamp).substr(0, 15)) && (stamp.size() == 15 || stamp[15] == '-');
-        if (!timed || stamp < latest_time || (stamp == latest_time && archive)) continue;
+        if (!timed) continue;
+        const CaptureOrder order = capture_order(stamp);
+        if (latest_time && (order < *latest_time || (order == *latest_time && archive))) continue;
         std::error_code item_error;
         if (archive) {
             const auto size = entry.file_size(item_error);
@@ -90,7 +123,7 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
             if (!has_capture) continue;
         }
         latest = entry.path();
-        latest_time = stamp;
+        latest_time = order;
     }
     if (ec) return std::unexpected("Can't read F9 captures: " + ec.message());
     if (latest.empty()) return {};

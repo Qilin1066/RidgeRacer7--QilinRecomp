@@ -1,6 +1,8 @@
 // The Vulkan check before a build (vulkan_check.hpp).
 #include "vulkan_check.hpp"
 
+#include <atomic>
+
 #include <volk.h>
 
 #include <fstream>
@@ -46,7 +48,11 @@ std::expected<void, std::string> check_vulkan() {
     return {};  // the Mac download carries MoltenVK in the app, where the game (not this check) finds it
 #else
     const std::string needs = "The game needs a graphics driver with Vulkan 1.3. ";
-    if (volkInitialize() != VK_SUCCESS) return std::unexpected(needs + "This computer has no Vulkan driver at all. " + advice());
+    // Once it has worked: volkInitialize loads the Vulkan loader again at each call (each build), and
+    // never lets it go. (Asked again until then: a driver installed while the launcher is open.)
+    static std::atomic<bool> loaded{false};
+    if (!loaded) loaded = volkInitialize() == VK_SUCCESS;
+    if (!loaded) return std::unexpected(needs + "This computer has no Vulkan driver at all. " + advice());
     const uint32_t loader = volkGetInstanceVersion();
     if (loader < VK_API_VERSION_1_3)
         return std::unexpected(needs + "This computer's Vulkan is version " + version_text(loader) + ". " + advice());

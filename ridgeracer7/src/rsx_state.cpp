@@ -10,7 +10,13 @@ namespace rr7 {
 using qilin::rt::fatal;
 
 uint32_t guest_address(const GuestView& g, uint32_t location, uint32_t offset, const char* what) {
-    if (location == 0) return kRsxLocal + offset;
+    // (Local memory's offsets were taken unchecked: past its 249 MB the RSX read uncommitted pages, and past 1 GiB the
+    // address wrapped to low guest memory, read and written as the surface without a word.)
+    if (location == 0) {
+        if (offset >= kRsxLocalSize)
+            fatal("the RSX is to find %s at offset %08x of local memory, past its %08x bytes", what, offset, kRsxLocalSize);
+        return kRsxLocal + offset;
+    }
     const uint32_t address = g.io_address(offset);
     if (!address) fatal("the RSX is to find %s at offset %08x of main memory, where nothing is mapped", what, offset);
     return address;
@@ -122,7 +128,11 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         const bool restart = state(0x1dac) != 0;
         const uint32_t restart_index = state(0x1db0);
         const uint32_t size = type ? 2 : 4;
-        const uint32_t base = guest_address(g, dma & 1, state(0x181c), "an index array") + first * size;
+        const uint32_t array = guest_address(g, dma & 1, state(0x181c), "an index array");
+        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
+        if (uint64_t{array} + (uint64_t{first} + count) * size > (uint64_t{1} << 32))
+            fatal("an index array of %u indices from %u at %08x, past the end of memory (at offset %08x)", count, first, array, at);
+        const uint32_t base = array + first * size;
         d.indices.resize(count);
         uint32_t* out = d.indices.data();
         // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
@@ -135,6 +145,9 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
         else
             for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
+        // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
+        if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
+            fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
         d.first = lowest, d.count = highest - lowest + 1;
         d.indexed = true;
     }
@@ -172,6 +185,9 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         // (Its length found first, then copied at once.)
         uint32_t offset = 0;
         for (;;) {
+            // (Each instruction, and the constants after it, inside the 4 GiB: one running off the end was read past it.)
+            if (uint64_t{address} + offset + 16 > (uint64_t{1} << 32))
+                fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
             const uint8_t* p = g.memory + address + offset;
             const auto word = [&](unsigned i) {
                 const uint32_t w = load_be32(p + 4 * i);
@@ -183,6 +199,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             if (end) break;
             if (offset > 0x10000) fatal("the fragment program at %08x has no end in 64 KiB", address);
         }
+        if (uint64_t{address} + offset > (uint64_t{1} << 32))
+            fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
         d.fragment_program.assign(g.memory + address, g.memory + address + offset);
     }
     // The viewport and the window.

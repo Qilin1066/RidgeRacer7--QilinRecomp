@@ -49,6 +49,16 @@ constexpr uint64_t kPauseWaitMs = 1000;
 // ImGui's Vulkan backend loads its functions through volk's loader.
 VkInstance g_instance = VK_NULL_HANDLE;
 PFN_vkVoidFunction load(const char* name, void*) { return vkGetInstanceProcAddr(g_instance, name); }
+
+// A key as the keyboard's layout names it: the settings keep SDL's scancode names (where the key sits, named as on a US
+// keyboard), so an AZERTY player's Z key showed as "W" and their W key as "Z". Empty if SDL has no name for it.
+std::string layout_key_name(const std::string& scancode_name) {
+    const SDL_Scancode sc = SDL_GetScancodeFromName(scancode_name.c_str());
+    if (sc == SDL_SCANCODE_UNKNOWN) return {};
+    const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false));
+    return name && *name ? std::string(name) : std::string();
+}
+const KeyLabel kLayoutKeys = layout_key_name;
 void check(VkResult r) {
     if (r < 0) qilin::rt::log("settings menu: Vulkan error %d", int(r));
 }
@@ -169,7 +179,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ok_ = true;
     hint_ = true;
     hint_until_ = SDL_GetTicks() + kHintMs;
-    qilin::rt::log("%s", start_hint(s_, game_controller_config()).c_str());
+    qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
 }
 
 Menu::~Menu() {
@@ -227,9 +237,13 @@ bool Menu::handle(const void* event) {
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
-            if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_AC_BACK) {  // (Android's Back)
                 capture_ = -1, wait_release_ = true, note_.clear();
-            } else if (name && *name && !key_reserved(name)) {
+            } else if (name && *name && !key_writable(name)) {
+                note_ = "The " + binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " key can't be kept in the settings file: choose another.";
+            } else if (name && *name && key_reserved(name)) {
+                note_ = binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " is the program's (Escape, F1 and Back the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
+            } else if (name && *name) {
                 bind({Binding::kKey, 0, name});
             }
         }
@@ -242,7 +256,10 @@ bool Menu::handle(const void* event) {
             // that: it closed the whole menu (and let the game run on).
             if (e.key.key == SDLK_ESCAPE && open_ &&
                 (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
-            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
+            // Android's Back (the edge swipe, the back button) comes as AC Back: SDL's surface takes it as a key, so
+            // the activity's own Back never comes. It did nothing: the game ran on with no way to its menu, and Quit,
+            // but a controller's Back and Start. It opens and closes the menu as Escape does.
+            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK)) {
                 toggle();
                 return true;
             }
@@ -270,7 +287,9 @@ bool Menu::handle(const void* event) {
         }
         default: break;
     }
-    if (open_) ImGui_ImplSDL3_ProcessEvent(&e);
+    // (A pad plugged in or out while the menu is closed too: ImGui's backend makes its list of pads again only on those
+    // events, so a pad turned on after the start couldn't move around the menu.)
+    if (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED) ImGui_ImplSDL3_ProcessEvent(&e);
     if (!shown) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
         case SDL_EVENT_KEY_DOWN:
@@ -314,7 +333,7 @@ void Menu::bind(const Binding& b) {
         auto& list = s_.controls[c];
         const auto it = std::find(list.begin(), list.end(), b);
         if (it == list.end()) continue;
-        if (int(c) != capture_) note_ = binding_label(b) + " moved here from " + control_label(Control(c)) + ".";
+        if (int(c) != capture_) note_ = binding_label(b, kLayoutKeys) + " moved here from " + control_label(Control(c)) + ".";
         list.erase(it);
     }
     s_.controls[static_cast<size_t>(capture_)].push_back(b);
@@ -447,7 +466,9 @@ void Menu::finish_capture() {
     const std::filesystem::path dir = folder_ / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string name = std::string("capture-") + stamp;
+    // (A second F9 in the same second found the name taken, and said the capture couldn't be written: -2, -3... then.)
+    std::string name = std::string("capture-") + stamp;
+    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = std::string("capture-") + stamp + "-" + std::to_string(n);
     const std::filesystem::path file = dir / (name + ".tar");
     qilin::host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
@@ -477,9 +498,11 @@ void Menu::finish_capture() {
 
 // Where F9's capture went, bottom left, for a few seconds.
 void Menu::draw_banner() {
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    // (Inside the safe area, as the hint is: on an iPad it sat under the home indicator.)
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
     const float pad = 12.0f;
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + pad, vp->WorkPos.y + vp->WorkSize.y - pad), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::SetNextWindowPos(ImVec2(at.x + pad, at.y + size.y - pad), ImGuiCond_Always, ImVec2(0, 1));
     ImGui::SetNextWindowBgAlpha(0.6f);
     ImGui::Begin("##banner", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
@@ -497,7 +520,7 @@ void Menu::draw_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(start_hint(s_, game_controller_config()).c_str());
+    ImGui::TextUnformatted(start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
     ImGui::End();
 }
 
@@ -559,8 +582,10 @@ void Menu::controls_page() {
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s%s", name ? name : "A controller", i == 0 ? " (plays the DualShock 3)" : "");
+        ImGui::BulletText("%s", name ? name : "A controller");
     }
+    // (Every one plays, together: it said only the first did.)
+    if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
     ImGui::BeginDisabled();
     bool rumble = false;
@@ -585,7 +610,7 @@ void Menu::controls_page() {
     ImGui::SeparatorText("The DualShock 3's controls (a controller's sticks are its sticks)");
     // How to drive, before the list: nothing in the game or the menu said which key accelerates (a player's report).
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(driving_help(s_, game_controller_config()).c_str());
+    ImGui::TextUnformatted(driving_help(s_, game_controller_config(), kLayoutKeys).c_str());
     ImGui::PopTextWrapPos();
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -617,7 +642,7 @@ void Menu::controls_page() {
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
                     if (i) ImGui::SameLine();
-                    if (ImGui::SmallButton(binding_label(list[i]).c_str())) {
+                    if (ImGui::SmallButton(binding_label(list[i], kLayoutKeys).c_str())) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
                         note_.clear();
@@ -659,7 +684,9 @@ void Menu::display_page() {
     bool original = bool(s_.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
     if (original) {
-        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The render resolution and the "
+                           "widescreen shape stay as the game started with them; Original isn't kept: the next start is "
+                           "with your settings.)");
         return;
     }
 #if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
@@ -768,6 +795,7 @@ void Menu::display_page() {
         ImGui::Checkbox("Smooth", &s_.smooth);
         ImGui::SameLine();
     }
+    [[maybe_unused]] const bool was_vsync = s_.vsync;  // (iPadOS has no full-screen modes)
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
     ImGui::BeginDisabled(!s_.vsync);
     ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);
@@ -780,9 +808,13 @@ void Menu::display_page() {
 #if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_match = s_.match_refresh, was_vrr = s_.variable_refresh;
+    // (It does something only with vsync on and variable refresh off: display.cpp's even_mode. Greyed out otherwise.)
+    ImGui::BeginDisabled(!s_.vsync || s_.variable_refresh);
     ImGui::Checkbox("Fullscreen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s_.match_refresh);
+    ImGui::EndDisabled();
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync: on in the driver too)", &s_.variable_refresh);
-    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh) && display_.fullscreen()) {
+    // (Vsync too: the full screen's mode is chosen by it, and turning it on or off kept the mode of the other.)
+    if ((was_match != s_.match_refresh || was_vrr != s_.variable_refresh || was_vsync != s_.vsync) && display_.fullscreen()) {
         display_.set_picture(picture_of(s_));
         display_.set_fullscreen(true);  // the mode for the new choice
     }
@@ -840,9 +872,11 @@ void Menu::game_page() {
     ImGui::Checkbox("Mute when unfocused", &s_.mute_unfocused);
     {
         // (The devices listed when the menu first shows them: asking the system each frame is slow.)
+        // (Asked again each time the list opens: a headset plugged in after the first look never showed.)
         static std::vector<std::string> devices = qilin::host::AudioOut::playback_devices();
         const std::string shown = s_.sound_device.empty() ? "The system's default" : s_.sound_device;
         if (ImGui::BeginCombo("Sound device (from the next start)", shown.c_str())) {
+            if (ImGui::IsWindowAppearing()) devices = qilin::host::AudioOut::playback_devices();
             if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear();
             for (const std::string& name : devices)
                 if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;
@@ -877,7 +911,8 @@ void Menu::game_page() {
     ImGui::TextWrapped("Ridge Racer 7 QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        RIDGERACER7_VERSION);
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT). SMAA (MIT, Jimenez et al.). "
-                       "AMD FidelityFX FSR 1 (MIT).");
+                       "AMD FidelityFX FSR 1 and FSR 3 (MIT). Films and music: FFmpeg's libavcodec (LGPL-2.1-or-later). The "
+                       "console's fonts drawn with FreeType (the FreeType Licence). Their licences are in the download's LICENSES folder.");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves: %s", qilin::utf8_path(folder_ / "dev_hdd0").c_str());
 }

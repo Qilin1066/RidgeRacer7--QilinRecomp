@@ -212,6 +212,9 @@ if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 # Your copy, checked as the players' launcher checks it: the release, EBOOT.elf (made with RPCS3 when RPCS3 is found
 # with the PS3's fonts), the disc's data files whole, and the fonts. What is wrong is said on the line above.
 Invoke-Step "Checking your copy" $qilin @("identify", $Game)
+# Remembered once it checks out, not only after a whole build: a build that then failed asked for the folder again at
+# every start of Play Ridge Racer 7.bat.
+Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 
 # Your copy's program, to C++.
 Invoke-Step "Lifting your copy's program" $qilin @("lift", $Game, "--out", $gen)
@@ -226,7 +229,7 @@ Invoke-Step "Translating your copy's shaders" $qilin @("shaders", $Game, "--out"
 # count is given through _CL_ (which comes after the project's own /MP) at build
 # time, so a different count never rebuilds anything; Ninja's is its own.
 $jobs = 1
-$perJobGB = if ($clangCl) { 3 } else { 8 }
+$perJobGB = if ($clangCl -or -not $onWindows) { 3 } else { 8 }
 if ($onWindows) {
     $cores = [Environment]::ProcessorCount
     $os = Get-CimInstance Win32_OperatingSystem
@@ -235,21 +238,38 @@ if ($onWindows) {
     $jobs = [int][math]::Max(1, [math]::Min([int]$cores, [int][math]::Floor(($freeGB - 2) / $perJobGB)))
     Write-Host "Compiling $jobs file(s) at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
     if (-not $clangCl) { $env:_CL_ = "/MP$jobs" }
+} else {
+    # Linux and macOS (GCC or Clang, 3 GB counted a file as for Clang above): it compiled one file at a time.
+    $cores = [Environment]::ProcessorCount
+    $freeGB = 0
+    if (Test-Path -LiteralPath "/proc/meminfo") {
+        $available = Select-String -LiteralPath "/proc/meminfo" -Pattern '^MemAvailable:\s+(\d+)' | Select-Object -First 1
+        if ($available) { $freeGB = [int][math]::Floor([double]$available.Matches[0].Groups[1].Value / 1MB) }
+    } elseif (Get-Command sysctl -ErrorAction SilentlyContinue) {
+        # (macOS: half the memory, as what is free isn't said as simply.)
+        $total = & sysctl -n hw.memsize 2>$null
+        if ($total) { $freeGB = [int][math]::Floor([double]$total / 1GB / 2) }
+    }
+    if ($freeGB -gt 0) { $jobs = [int][math]::Max(1, [math]::Min([int]$cores, [int][math]::Floor(($freeGB - 2) / $perJobGB))) }
+    Write-Host "Compiling $jobs file(s) at once ($cores cores; about $freeGB GB of memory free)"
 }
 
 # The game, from that.
 Invoke-Step "Configuring the game" "cmake" @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-$parallel = if ($clangCl) { "$jobs" } else { "1" }
+$parallel = if ($clangCl -or -not $onWindows) { "$jobs" } else { "1" }
 Invoke-Step "Building the game (the first time takes a long while)" "cmake" @("--build", $build, "--config", "Release", "--target", "ridgeracer7", "--parallel", $parallel)
 $ridgeracer7 = Find-Built "ridgeracer7"
 if (-not $ridgeracer7) { throw "built, but ridgeracer7$exe isn't where it should be" }
 
 Write-Host ""
-Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Write-Host "Built: $ridgeracer7" -ForegroundColor Green
 Write-Host "It is made from your copy of the game: keep it on this PC."
 if ($Run) {
     Write-Host "== Starting the game" -ForegroundColor Cyan
     & $ridgeracer7 $Game
-    exit $LASTEXITCODE
+    # (The game's own exit code isn't the build's: a game that stopped made the .bat say "The build stopped".)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "The build is done; the game ended with exit code $LASTEXITCODE (ridgeracer7.log in its data folder says why)." -ForegroundColor Yellow
+    }
+    exit 0
 }

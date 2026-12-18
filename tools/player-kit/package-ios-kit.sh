@@ -21,6 +21,7 @@
 #   BUILD_DIR               where to build (default build-ios-kit-<device|simulator>)
 #   CMAKE_EXTRA             more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 version=$1
 destination_arg=$2
 destination_parent=$(dirname "$destination_arg")

@@ -20,6 +20,7 @@
 #   QILIN_KEYSTORE, QILIN_KEYSTORE_PASSWORD, QILIN_KEY_ALIAS, QILIN_KEY_PASSWORD
 #                  the release key (app/build.gradle); unset, the release APK is unsigned
 set -euo pipefail
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# = 2 ] || { echo "usage: $0 <version> <output folder>" >&2; exit 2; }
 version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
 root=$(cd "$(dirname "$0")/../.." && pwd)

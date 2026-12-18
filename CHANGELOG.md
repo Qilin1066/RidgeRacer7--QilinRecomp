@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-18
+
+### Fixed
+
+- The Linux film decoder tests build with libstdc++ by storing function pointers in the test table.
+
 ## [0.17.1] - 2026-12-18
 
 ### Fixed

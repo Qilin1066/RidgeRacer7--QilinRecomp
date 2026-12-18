@@ -199,7 +199,8 @@ def roots():
 
 def fetch_sdk(src, pinning):
     """Fetches the pinned files into src (or, pinning, the include closure of the passes)."""
-    todo = list(FILES) if not pinning else roots()
+    # (Pinning keeps the licence too: it isn't in the shaders' includes, and a table pasted from --pin fetched without it.)
+    todo = list(FILES) if not pinning else roots() + [K + "docs/license.md"]
     seen = {}
     while todo:
         rel = todo.pop()

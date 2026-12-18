@@ -2,7 +2,7 @@
 
 **Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
 
-A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 2006) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 2006) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (the Mac download needs macOS 14.5 or later).
 
 > **No game data is included, and none ever will be; nor is any PS3 key.** You need your own copy of the game: any of the four discs: the USA's (`BLUS30001` 01.02), Japan's (`BLJS10001` 01.02), Asia's (`BCAS20001` 01.00) or Europe's (`BCES00009` 01.01) (see below). The tools read it from a path you give them.
 >
@@ -71,7 +71,7 @@ Runs from start-up through its logos, title film and menus to its races, with th
 | Controller | ✅ gamepad or keyboard, triggers with pressure |
 | Thread scheduling | ✅ two core tokens handed out by the threads' priorities, waiters woken in the order their objects ask (`ridgeracer7/src/kernel_sched.hpp`) |
 | Settings menu (F1) | ✅ controls (with the sticks' dead zone), display (render resolution up to 4x, Auto, 21:9 and 32:9 widescreen, the HUD at the edges with custom insets, a frame rate of 60 or 120 by interpolated frames, texture packs, scaling, anisotropic filtering, SMAA, AMD FSR 1, a CRT look, vsync, low latency), game (sound: volume, device, mute when unfocused; the console's settings); pauses the game |
-| CI | ✅ six configurations, warnings as errors; the game itself needs your copy, so isn't built there |
+| CI | ✅ seven configurations, warnings as errors; the game itself needs your copy, so isn't built there |
 | Downloads | 🔨 Windows, Linux and macOS players' kits with a launcher that builds the game from your copy |
 | iPad | 🔨 built by the Mac download ("Play on iPad"; a paid Apple developer membership is likely needed, a free Apple ID's build goes without the capability that asks for the PS3's address space; `docs/platforms.md`) |
 
@@ -107,7 +107,7 @@ What the PlayStation Store sold for the game is read from the game's folder on t
 1. Install the content in RPCS3 as for playing it there: **File > Install Packages/Raps/Edats**, with the content's `.pkg` and, if it came with one, its `.rap` licence.
 2. Run `qilin dlc <your RPCS3 folder>` (the folder holding RPCS3's `dev_hdd0`: on Windows the one holding `rpcs3.exe`; Linux `~/.config/rpcs3`; macOS `~/Library/Application Support/rpcs3`; `--rpcs3 <program>` names RPCS3's program when it isn't there). It copies each file into this port's hard disk (`qilin/ridgeracer7/dev_hdd0`, or `--to <dev_hdd0>`), has RPCS3 decrypt the copy (`rpcs3 --decrypt`, which writes `<name>.edat.unedat`), and checks the result: a sound bank must read as one, so a missing licence is reported rather than played as noise. RPCS3's own folder is only read.
 
-The game then finds the content by itself. A file still encrypted stops the game with a message saying what to do, and copying `.edat` files by hand without decrypting them does nothing more. The `qilin` program is in the downloads' `kit` folder, and `build\Release` (or `build-game\Release`) in a build from the source.
+The game then finds the content by itself. A file still encrypted stops the game with a message saying what to do, and copying `.edat` files by hand without decrypting them does nothing more. The `qilin` program is in the downloads' `kit` folder, and `build\Release` (or `build-game`, `build-game\Release` with Visual Studio's own compiler) in a build from the source.
 
 ### The downloads (Windows, Linux, macOS)
 
@@ -141,7 +141,7 @@ Each asks for your disc's folder the first time. Play and Update run:
 powershell -ExecutionPolicy Bypass -File tools\build-ridgeracer7.ps1 [-Game <path>] [-Run] [-Pull] [-Play] [-ChooseGame]
 ```
 
-It lifts your copy into `build-game\gen` and builds `build-game\Release\ridgeracer7.exe`, compiling as many files at once as free memory allows (8 GB each).
+It lifts your copy into `build-game\gen` and builds `build-game\ridgeracer7.exe` with Clang (`build-game\Release\ridgeracer7.exe` with Visual Studio's own compiler), compiling as many files at once as free memory allows (3 GB counted for each with Clang, 8 GB with Visual Studio's compiler).
 
 ### Linux and macOS from the source
 
@@ -183,7 +183,7 @@ The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into 
 | Settings | `ridgeracer7.ini` (a file that doesn't read is kept as `ridgeracer7.ini.bad`, the lines that read kept) |
 | The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there) |
 | Your saves | `dev_hdd0/home/00000001/savedata/` |
-| The last five saves of each, newest first | `save-history/<save>/1` to `5`: to go back, close the game and copy one's files over the save's folder |
+| The five versions of each save before its latest, the most recent first | `save-history/<save>/1` to `5`: to go back, close the game and copy one's files over the save's folder |
 | Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form |
 | F9's bug-report captures | `captures/` |
 | The graphics pipelines made ahead | `pipelines.keys` and `pipelines.cache` (safe to delete: they are made again) |
@@ -235,6 +235,8 @@ build/qilin spu-profile <game>                  # how often the SPU programs use
 build/qilin spu-disasm  <file> [--base address] [--ignore-reserved]   # a file of raw SPU words
 build/qilin lift    <game> [--out folder] [--pc] [--registers] [--per-file N] [--file-kb K]   # lift the PPU and SPU code to C++
 build/qilin identify <disc folder> [--json] [--build <name>]   # the launcher's check: the right disc, EBOOT.elf, the fonts
+build/qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]   # downloadable content, decrypted by RPCS3 (above)
+build/qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]      # EBOOT.elf, made by RPCS3 from EBOOT.BIN
 build/qilin insns   <game>                      # every word of the program's code: address, word, instruction
 build/qilin profile <game>                      # how often the code uses each instruction
 build/qilin disasm  <file> [--base address]     # a file of raw big-endian PPU words

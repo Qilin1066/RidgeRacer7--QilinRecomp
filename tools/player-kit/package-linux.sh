@@ -86,7 +86,9 @@ case $(uname -m) in
 aarch64|arm64) arm_note=$(cat "$here/README-linux-arm64.txt") ;;
 *) arm_note=$(cat "$here/README-linux-x86_64.txt") ;;
 esac
-fill "$here/README-linux.txt.in" | sed "s|@EXE_LINUX@|$exe|g" | awk -v note="$arm_note" '{ if ($0 == "@ARM_NOTE@") print note; else print }' > "$pkg/README.txt"
+# (Filled to a file first: sh has no pipefail, and a template that couldn't be read shipped an empty README.)
+fill "$here/README-linux.txt.in" > "$pkg/README.filled"
+sed "s|@EXE_LINUX@|$exe|g" "$pkg/README.filled" | awk -v note="$arm_note" '{ if ($0 == "@ARM_NOTE@") print note; else print }' > "$pkg/README.txt" && rm "$pkg/README.filled"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 python3 "$here/launcher/make_icon.py" --png "$pkg/kit/icon.png"   # the menu entry's
 

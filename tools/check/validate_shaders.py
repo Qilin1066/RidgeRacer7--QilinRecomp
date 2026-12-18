@@ -26,7 +26,12 @@ def main() -> int:
     ap.add_argument("folder", type=pathlib.Path)
     ap.add_argument("--spirv-val", required=True)
     args = ap.parse_args()
-    text = (args.folder / "shaders.cpp").read_text()
+    # (A wrong folder or spirv-val is said, with exit 1, not a traceback.)
+    try:
+        text = (args.folder / "shaders.cpp").read_text(encoding="utf-8")
+    except OSError as e:
+        print(f"{args.folder / 'shaders.cpp'} can't be read ({e.strerror or e}): give the folder `qilin shaders <game> --out` wrote", file=sys.stderr)
+        return 1
     modules = dict(re.findall(r"const uint32_t kSpirv(\d+(?:v\d)?)\[\] = \{([^}]*)\};", text))
     rows = re.findall(r"\{0x([0-9a-f]{16})ull, (true|false), 0x([0-9a-f]{8})u, kSpirv(\d+),", text)
     plain = [k for k in modules if "v" not in k]
@@ -44,7 +49,11 @@ def main() -> int:
             forms += form != ""
             path = out / f"{'vs' if vertex == 'true' else 'fs'}_{address}{'_' + form if form else ''}.spv"
             path.write_bytes(struct.pack(f"<{len(words)}I", *words))
-            r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.3", str(path)], capture_output=True, text=True)
+            try:
+                r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.3", str(path)], capture_output=True, text=True)
+            except OSError as e:
+                print(f"{args.spirv_val} can't be run ({e.strerror or e}): give spirv-val's path with --spirv-val", file=sys.stderr)
+                return 1
             if r.returncode != 0 or r.stdout.strip() or r.stderr.strip():
                 failed += 1
                 print(f"{path.name}:\n{(r.stdout + r.stderr).strip()}")

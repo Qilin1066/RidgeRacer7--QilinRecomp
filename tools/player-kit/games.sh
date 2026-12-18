@@ -7,7 +7,7 @@
 game=ridgeracer7
 REPO="Qilin1066/RidgeRacer7--QilinRecomp"
 TITLE="Ridge Racer 7"; PACKAGE="RidgeRacer7--QilinRecomp"; EXE="ridgeracer7.exe"; BOOT="EBOOT.elf"
-# `build` is identify.cpp's downloads' name, which takes both releases (each SupportedBuild's `download`).
+# `build` is identify.cpp's downloads' name, which takes every supported release (each SupportedBuild's `download`).
 BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001, BLJS10001, BCAS20001 or BCES00009"; DISC_VERSION=""
 RELEASE="any region's disc: the USA's (BLUS30001), Japan's (BLJS10001), Asia's (BCAS20001) or Europe's (BCES00009)"
 STUDIO="Namco Bandai Games, PlayStation 3, 2006"
@@ -66,7 +66,7 @@ fill() (
 #
 # compile_memory_mb: measured, not guessed (2026-11-28, zig 0.17.1's Clang 22 on Windows x86-64, the kit's cxxflags and
 # -march=native, zig and its Clang together). qilin lift's own files of 256 functions are up to 11.2 MB of C++, and the
-# largest peaked at 1,115 MB (tools/build-ridgeracer7.ps1 allows MSVC and clang-cl 8 GB a compile). With --file-kb 2048 a file is
+# largest peaked at 1,115 MB (tools/build-ridgeracer7.ps1 allows MSVC 8 GB a compile, clang-cl 3 GB). With --file-kb 2048 a file is
 # closed once it holds 2 MiB (70 PPU files instead of 56): the largest then peak at 447-461 MB, and the largest compile
 # of all is an SPU program's (spu_p41.cpp, 1.4 MB, which no split changes) at 544 MB. 900 leaves about 65% for the other
 # compilers (llvm-mingw's, Apple's), ARM64 and a larger file after a lifter change. The split costs the game almost no

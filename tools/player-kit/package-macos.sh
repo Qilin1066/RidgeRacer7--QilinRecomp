@@ -63,7 +63,8 @@ cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
-    "$here/package-ios-kit.sh" "$version" "$ios_kit" device
+    # (Its own build folder: with BUILD_DIR exported it configured the Mac's for iOS, and the Mac launcher was copied from it.)
+    BUILD_DIR="$build-ios" "$here/package-ios-kit.sh" "$version" "$ios_kit" device
 fi
 [ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
 cp -R "$ios_kit" "$contents/Resources/ios-kit"

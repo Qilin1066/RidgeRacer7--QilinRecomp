@@ -5,10 +5,13 @@
 #   android-selftest.sh <the -android-selftest.apk>
 set -euo pipefail
 adb install -r "$1"
-pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | grep '\.device$' | head -1)
+pkg=$(adb shell pm list packages | tr -d '\r' | sed -n 's/^package://p' | grep '\.device$' | head -1 || true)
+[ -n "$pkg" ] || { echo "android-selftest: no *.device package is installed after installing $1" >&2; exit 1; }
 activity=$(adb shell cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" | tr -d '\r' | tail -1)
 echo "Self-test of $pkg ($activity)"
 adb logcat -c || true
+# (install -r keeps the app's files: an earlier run's log, SELFTEST OK in it, passed this run before it had finished.)
+adb shell run-as "$pkg" rm -f files/device-build.log || true
 adb shell am start -n "$activity" --ez qilin.selftest true
 log=
 for _ in $(seq 1 360); do
@@ -21,7 +24,7 @@ grep -q 'SELFTEST OK' <<< "$log" && exit 0
 
 echo "::group::Diagnostics"
 apk_dir=$(dirname "$(adb shell pm path "$pkg" | tr -d '\r' | sed -n 's/^package://p' | head -1)")
-lib=$(adb shell ls -d "$apk_dir"/lib/* | tr -d '\r' | head -1)
+lib=$(adb shell ls -d "$apk_dir"/lib/* | tr -d '\r' | head -1 || true)  # (the rest of the diagnostics even so)
 adb shell getprop ro.product.cpu.abilist
 adb shell getprop ro.dalvik.vm.native.bridge
 adb shell run-as "$pkg" ls -l "$lib" || true

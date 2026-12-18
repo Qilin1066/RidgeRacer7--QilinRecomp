@@ -226,7 +226,7 @@ Invoke-Step "Translating your copy's shaders" $qilin @("shaders", $Game, "--out"
 # count is given through _CL_ (which comes after the project's own /MP) at build
 # time, so a different count never rebuilds anything; Ninja's is its own.
 $jobs = 1
-$perJobGB = if ($clangCl) { 3 } else { 8 }
+$perJobGB = if ($clangCl -or -not $onWindows) { 3 } else { 8 }
 if ($onWindows) {
     $cores = [Environment]::ProcessorCount
     $os = Get-CimInstance Win32_OperatingSystem
@@ -235,11 +235,25 @@ if ($onWindows) {
     $jobs = [int][math]::Max(1, [math]::Min([int]$cores, [int][math]::Floor(($freeGB - 2) / $perJobGB)))
     Write-Host "Compiling $jobs file(s) at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
     if (-not $clangCl) { $env:_CL_ = "/MP$jobs" }
+} else {
+    # Linux and macOS (GCC or Clang, 3 GB counted a file as for Clang above): it compiled one file at a time.
+    $cores = [Environment]::ProcessorCount
+    $freeGB = 0
+    if (Test-Path -LiteralPath "/proc/meminfo") {
+        $available = Select-String -LiteralPath "/proc/meminfo" -Pattern '^MemAvailable:\s+(\d+)' | Select-Object -First 1
+        if ($available) { $freeGB = [int][math]::Floor([double]$available.Matches[0].Groups[1].Value / 1MB) }
+    } elseif (Get-Command sysctl -ErrorAction SilentlyContinue) {
+        # (macOS: half the memory, as what is free isn't said as simply.)
+        $total = & sysctl -n hw.memsize 2>$null
+        if ($total) { $freeGB = [int][math]::Floor([double]$total / 1GB / 2) }
+    }
+    if ($freeGB -gt 0) { $jobs = [int][math]::Max(1, [math]::Min([int]$cores, [int][math]::Floor(($freeGB - 2) / $perJobGB))) }
+    Write-Host "Compiling $jobs file(s) at once ($cores cores; about $freeGB GB of memory free)"
 }
 
 # The game, from that.
 Invoke-Step "Configuring the game" "cmake" @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-$parallel = if ($clangCl) { "$jobs" } else { "1" }
+$parallel = if ($clangCl -or -not $onWindows) { "$jobs" } else { "1" }
 Invoke-Step "Building the game (the first time takes a long while)" "cmake" @("--build", $build, "--config", "Release", "--target", "ridgeracer7", "--parallel", $parallel)
 $ridgeracer7 = Find-Built "ridgeracer7"
 if (-not $ridgeracer7) { throw "built, but ridgeracer7$exe isn't where it should be" }

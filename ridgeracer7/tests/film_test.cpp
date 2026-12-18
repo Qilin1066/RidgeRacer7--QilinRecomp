@@ -255,9 +255,9 @@ void decoder_guards() {
     Cpu c;
     constexpr uint32_t type = 0x1a00, out = 0x1a80;
     for (auto [query, open, argument, supported] : {
-             std::tuple{cellDmuxQueryAttr, cellDmuxOpen, kDmuxArgument, 1u},
-             std::tuple{cellVdecQueryAttr, cellVdecOpen, kVdecArgument, 0u},
-             std::tuple{cellAdecQueryAttr, cellAdecOpen, kAdecArgument, kAtracX}}) {
+             std::tuple{&cellDmuxQueryAttr, &cellDmuxOpen, kDmuxArgument, 1u},
+             std::tuple{&cellVdecQueryAttr, &cellVdecOpen, kVdecArgument, 0u},
+             std::tuple{&cellAdecQueryAttr, &cellAdecOpen, kAdecArgument, kAtracX}}) {
         store32(type, 0xffffffff);
         store32(out, 0x12345678);
         c.r[3] = type; c.r[4] = out;

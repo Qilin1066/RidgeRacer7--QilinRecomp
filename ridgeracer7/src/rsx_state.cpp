@@ -10,7 +10,13 @@ namespace rr7 {
 using qilin::rt::fatal;
 
 uint32_t guest_address(const GuestView& g, uint32_t location, uint32_t offset, const char* what) {
-    if (location == 0) return kRsxLocal + offset;
+    // (Local memory's offsets were taken unchecked: past its 249 MB the RSX read uncommitted pages, and past 1 GiB the
+    // address wrapped to low guest memory, read and written as the surface without a word.)
+    if (location == 0) {
+        if (offset >= kRsxLocalSize)
+            fatal("the RSX is to find %s at offset %08x of local memory, past its %08x bytes", what, offset, kRsxLocalSize);
+        return kRsxLocal + offset;
+    }
     const uint32_t address = g.io_address(offset);
     if (!address) fatal("the RSX is to find %s at offset %08x of main memory, where nothing is mapped", what, offset);
     return address;

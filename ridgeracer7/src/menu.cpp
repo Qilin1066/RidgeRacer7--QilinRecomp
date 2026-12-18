@@ -237,12 +237,12 @@ bool Menu::handle(const void* event) {
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
-            if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_AC_BACK) {  // (Android's Back)
                 capture_ = -1, wait_release_ = true, note_.clear();
             } else if (name && *name && !key_writable(name)) {
                 note_ = "The " + binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " key can't be kept in the settings file: choose another.";
             } else if (name && *name && key_reserved(name)) {
-                note_ = binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " is the program's (Escape and F1 the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
+                note_ = binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " is the program's (Escape, F1 and Back the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
             } else if (name && *name) {
                 bind({Binding::kKey, 0, name});
             }
@@ -256,7 +256,10 @@ bool Menu::handle(const void* event) {
             // that: it closed the whole menu (and let the game run on).
             if (e.key.key == SDLK_ESCAPE && open_ &&
                 (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
-            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
+            // Android's Back (the edge swipe, the back button) comes as AC Back: SDL's surface takes it as a key, so
+            // the activity's own Back never comes. It did nothing: the game ran on with no way to its menu, and Quit,
+            // but a controller's Back and Start. It opens and closes the menu as Escape does.
+            if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE || e.key.key == SDLK_AC_BACK)) {
                 toggle();
                 return true;
             }

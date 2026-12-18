@@ -1,4 +1,5 @@
 // Exercise the real worker with deterministic blocking image I/O.
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -14,10 +15,11 @@
 namespace {
 std::mutex mutex;
 std::condition_variable changed;
-bool first_entered = false, release_first = false, barrier_entered = false;
+bool first_entered = false, release_first = false, barrier_entered = false, slow_entered = false, release_slow = false;
 unsigned reads = 0;
 std::string first_name, barrier_name;
 std::string corrupt_name;
+const std::string slow_name = "slow.png";  // (its write waits for release_slow)
 std::vector<std::filesystem::path> writes;
 }
 
@@ -44,7 +46,11 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     return true;
 }
 NewPng save_new_png(const std::filesystem::path& path, uint32_t, uint32_t, const uint32_t*, std::string&) {
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex);
+    if (path.filename() == slow_name) {
+        slow_entered = true, changed.notify_all();
+        changed.wait(lock, [] { return release_slow; });
+    }
     writes.push_back(path.filename());
     changed.notify_all();
     return NewPng::written;
@@ -66,7 +72,7 @@ int main(int argc, char** argv) {
     int failures = 0;
     rr7::TexturePacks packs;
     // This guard unblocks I/O even if an assertion fails, before joining the worker.
-    struct Release { ~Release() { std::lock_guard lock(mutex); release_first = true; changed.notify_all(); } } release;
+    struct Release { ~Release() { std::lock_guard lock(mutex); release_first = release_slow = true; changed.notify_all(); } } release;
     packs.configure(root / "load", root / "dump-a"); (void)packs.update();
     (void)packs.replacement(first_name, false);
     {
@@ -139,6 +145,29 @@ int main(int argc, char** argv) {
         if (!changed.wait_for(lock, 5s, [&] { return wrote("good.png"); })) return 2;
         check(!wrote("outside.png") && !wrote("short.png"), "invalid texture dump reached the image encoder");
     }
+    // A dump dropped while 64 MB waited to be written is tried again once the writer has caught up, once: its texture
+    // stays cached, so it was never decoded again and never dumped.
+    packs.dump(slow_name, 1, 1, {0xffffffffu});
+    {
+        std::unique_lock lock(mutex);
+        if (!changed.wait_for(lock, 5s, [] { return slow_entered; })) return 2;
+    }
+    packs.dump("dropped.png", 4096, 4096, std::vector<uint32_t>(size_t{4096} * 4096));  // (64 MB: past the backlog)
+    check(packs.dumps_dropped() && !packs.retry_dump("dropped.png") && packs.want_dump("dropped.png"),
+          "a dump dropped while the writer was behind was taken as written, or tried again before it caught up");
+    {
+        std::unique_lock lock(mutex);
+        release_slow = true, changed.notify_all();
+        if (!changed.wait_for(lock, 5s, [&] { return std::find(writes.begin(), writes.end(), slow_name) != writes.end(); })) return 2;
+    }
+    bool retried = false;  // (the worker takes the written job's bytes off just after the write returns)
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !retried && std::chrono::steady_clock::now() < until;) {
+        retried = packs.retry_dump("dropped.png");
+        if (!retried) std::this_thread::sleep_for(1ms);
+    }
+    check(retried && !packs.retry_dump("dropped.png") && !packs.dumps_dropped(),
+          "a dump dropped while the writer was behind wasn't tried again once it caught up, or was more than once");
+
     // A replacement larger than the GPU's images is refused when read (its image couldn't be made).
     const std::string huge = rr7::pack_name(16, 16, 7), small = rr7::pack_name(1, 1, 8);
     std::ofstream(root / "load" / huge) << "mock huge image";

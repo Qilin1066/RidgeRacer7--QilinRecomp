@@ -856,11 +856,18 @@ int cmd_shaders(const Args& a) {
         std::string text = "// Translated from the game's shaders by qilin: do not share.\n#include <iterator>\n#include \"qilin/rt/shaders.hpp\"\n\nnamespace {\n";
         for (const std::string& m : modules) text += m;
         text += "}  // namespace\n\nnamespace qilin::rt {\nconst TranslatedShader kTranslatedShaders[] = {\n" + table + "};\nconst size_t kTranslatedShaderCount = std::size(kTranslatedShaders);\n}  // namespace qilin::rt\n";
-        std::ofstream f(folder / "shaders.cpp", std::ios::binary);
-        f << text;
-        f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
-        if (!f) throw Failure{std::format("cannot write {}: the disk may be full", utf8_path(folder / "shaders.cpp"))};
-        std::println("written to {}", utf8_path(folder / "shaders.cpp"));
+        // A file that already says the same is left alone, as lift's are: rewritten every time, the build compiled it (a
+        // large file) and linked the game again at every update, with nothing changed.
+        if (const auto old = read_file(folder / "shaders.cpp");
+            old && std::string_view(reinterpret_cast<const char*>(old->data()), old->size()) == text) {
+            std::println("{} is up to date", utf8_path(folder / "shaders.cpp"));
+        } else {
+            std::ofstream f(folder / "shaders.cpp", std::ios::binary);
+            f << text;
+            f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
+            if (!f) throw Failure{std::format("cannot write {}: the disk may be full", utf8_path(folder / "shaders.cpp"))};
+            std::println("written to {}", utf8_path(folder / "shaders.cpp"));
+        }
     }
     if (translated != programs->size()) return 1;
     std::println("what the programs use, in how many:");
@@ -1296,8 +1303,16 @@ int main(int argc, char** argv) {
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "decrypt") return cmd_decrypt(std::span(argv, static_cast<size_t>(argc)));
+    // A command run wrongly (an option it doesn't take, one missing its value or with a value that doesn't read) is a
+    // usage error, 2, as for identify, dlc and decrypt and as with no command; it was 1, a missing file's.
+    Args a;
     try {
-        const Args a = parse_args(std::span(argv, static_cast<size_t>(argc)));
+        a = parse_args(std::span(argv, static_cast<size_t>(argc)));
+    } catch (const Failure& f) {
+        std::println(stderr, "qilin: {}", f.message);
+        return 2;
+    }
+    try {
         if (a.command == "info") return cmd_info(a);
         if (a.command == "imports") return cmd_imports(a);
         if (a.command == "exports") return cmd_exports(a);

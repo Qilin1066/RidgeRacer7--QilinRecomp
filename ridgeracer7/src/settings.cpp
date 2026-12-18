@@ -99,7 +99,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             return false;
         }
         if (key_reserved(name)) {
-            why = "key:" + name + " is kept for the program (Escape and F1 open the settings menu, F3 the frame times, F9 captures, F11 is full screen)";
+            why = "key:" + name + " is kept for the program (Escape, F1 and Back open the settings menu, F3 the frame times, F9 captures, F11 is full screen)";
             return false;
         }
         b = {Binding::kKey, 0, name};
@@ -143,8 +143,9 @@ const char* pad_button_name(uint32_t bit) {
 
 bool key_reserved(const std::string& name) {
     const std::string l = lower(trim(name));
-    // (F9 too: the menu takes it for a capture first, so a control on it never worked and each press made an archive.)
-    return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11";
+    // (F9 too: the menu takes it for a capture first, so a control on it never worked and each press made an archive.
+    // And AC Back, Android's Back, which opens the menu as Escape does.)
+    return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11" || l == "ac back";
 }
 
 bool key_writable(const std::string& name) { return name.find_first_of(",#") == std::string::npos; }

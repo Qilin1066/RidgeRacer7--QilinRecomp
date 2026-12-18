@@ -56,7 +56,8 @@ std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b, const KeyLabel& key_label = {});
 // The pad buttons that can be bound, by the file's names (null if it isn't one).
 const char* pad_button_name(uint32_t bit);
-// Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F11 (full screen).
+// Keys kept for the program: Escape, F1 and AC Back (Android's Back: the menu), F3 (frame times), F9 (capture), F11
+// (full screen).
 bool key_reserved(const std::string& name);
 // Whether a key's name can be kept in the settings file: not one with a comma (which parts a control's inputs) or a #
 // (a comment), as SDL names the comma key, Keypad , and the # keys. Bound from the menu, such a name made a line that didn't

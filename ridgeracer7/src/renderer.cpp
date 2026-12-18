@@ -612,6 +612,8 @@ struct Fsr3State {
     float fg_jitter_x = 0.0f, fg_jitter_y = 0.0f, fg_dt = 16.7f;
     bool fg_reset = true;
     uint64_t fg_frame = 0;
+    // Flips in a row with FSR 3 (or its frame generation) turned off, up to kFsr3OffFlips: then its images are given back.
+    uint32_t off_flips = 0, fg_off_flips = 0;
     // Counted for the report.
     uint64_t scenes = 0, resets = 0, moved_draws = 0, dropped = 0, frames_made = 0;
 };
@@ -2625,6 +2627,30 @@ bool fsr3_ready(Renderer& r) {
     return f.ready == 1;
 }
 
+// FSR 3 turned off in the menu kept its images for the rest of the run: the upscaler's history and work images, its
+// inputs' motion and output, and frame generation's (three display-sized pictures and its own), hundreds of MB of GPU
+// memory at 4K. Given back once it has stayed off this many flips (not at once: a player trying it on and off doesn't wait
+// for them made again each time); made again when it is turned on, as the first time.
+inline constexpr uint32_t kFsr3OffFlips = 300;
+
+void fsr3_release(Renderer& r, bool upscaler) {
+    Fsr3State& f = r.fsr3;
+    const host::Gpu& gpu = *r.gpu;
+    {
+        const std::lock_guard lock(*r.queue);
+        host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");  // (the last frames to use them)
+    }
+    if (f.fg_ready == 1) fsr3_fg_release();
+    f.hudless.destroy(gpu), f.with_hud.destroy(gpu), f.made.destroy(gpu);
+    f.fg_reset = true;
+    if (upscaler) {
+        fsr3_upscale_release();
+        f.inputs.release_images();
+        f.reset = true;
+    }
+    qilin::rt::log("FSR 3%s is off: its GPU memory is given back", upscaler ? "" : "'s frame generation");
+}
+
 // At a flip: the next frame's scene. FSR 3 on, the scene's surface is the one the most of this frame's 3D draws went to;
 // the next frame draws it jittered (and smaller, upscaling) until it ends. The constants kept for per-object motion turn.
 void fsr3_turn(Renderer& r) {
@@ -2644,6 +2670,13 @@ void fsr3_turn(Renderer& r) {
         if (n > most) most = n, f.colour = pair.first, f.depth = pair.second;
     f.known = most > 0;
     f.counts.clear();
+    if (f.ready == 1) {  // (turned off long enough: its images given back, once)
+        const bool off = f.ratio <= 0.0f;
+        f.off_flips = off ? std::min(f.off_flips + 1, kFsr3OffFlips + 1) : 0;
+        f.fg_off_flips = off || !f.fg ? std::min(f.fg_off_flips + 1, kFsr3OffFlips + 1) : 0;
+        if (f.off_flips == kFsr3OffFlips) fsr3_release(r, true);
+        else if (f.fg_off_flips == kFsr3OffFlips) fsr3_release(r, false);
+    }
     if (f.ratio <= 0.0f || !f.known || r.replaying || !fsr3_ready(r)) {
         f.reset = true;
         return;
@@ -3311,6 +3344,9 @@ void renderer_draw(const Draw& d) {
                 else if (up.cached->pack_waiting &&
                          r.packs.ready(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
                     up.decode = true;
+                else if (r.packs.dumps_dropped() &&
+                         r.packs.retry_dump(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
+                    up.decode = true;  // (its dump was dropped while the writer was behind: decoded again, it is dumped)
             }
             up.ahead = up.cached->used != r.flushes;
             up.cached->used = r.flushes;

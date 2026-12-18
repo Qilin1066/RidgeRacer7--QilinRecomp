@@ -131,6 +131,7 @@ bool TexturePacks::update() {
             asked_ = false;
             if (dump_config_changed_) {
                 dumped_.clear();
+                dropped_.clear(), dropped_count_.store(0, std::memory_order_relaxed);
                 dump_config_changed_ = false;
             }
             load_ = asked_load_, dump_ = asked_dump_;
@@ -257,17 +258,32 @@ void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height
         name.empty() || name == "." || name == ".." || name.find_first_of("/\\:") != std::string::npos ||
         name.find('\0') != std::string::npos) return;
 
-    static constexpr size_t kDumpBacklog = size_t{64} << 20;
     const size_t bytes = rgba.capacity() * sizeof(uint32_t);
     {
         const std::lock_guard lock(m_);
-        // A single large snapshot can still be written when the queue is empty.
-        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
+        // A single large snapshot can still be written when the queue is empty. Dropped, it is tried again once the
+        // writer has caught up (retry_dump).
+        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) {
+            if (dropped_.insert(name).second) dropped_count_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         dumped_.insert(name);
         queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
         dump_bytes_ += bytes;
     }
     work_.notify_one();
+}
+
+bool TexturePacks::retry_dump(const std::string& name) {
+    if (dropped_count_.load(std::memory_order_relaxed) == 0) return false;  // (the common case: one relaxed load a draw)
+    const std::lock_guard asked(asked_m_);
+    if (!dropped_.contains(name)) return false;
+    {
+        const std::lock_guard lock(m_);
+        if (dump_bytes_ >= kDumpBacklog / 2) return false;
+    }
+    dropped_.erase(name), dropped_count_.fetch_sub(1, std::memory_order_relaxed);
+    return want_dump(name);
 }
 
 void TexturePacks::run() {

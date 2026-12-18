@@ -63,6 +63,11 @@ public:
     // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
     bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
     void dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
+    // A dump dropped because 64 MB of them already waited to be written (a scene's loading): its texture stayed cached,
+    // so it was never decoded again and never dumped. True, once, for such a name when the writer has caught up (under
+    // half that waiting): the caller decodes the texture again, which dumps it.
+    bool retry_dump(const std::string& name);
+    bool dumps_dropped() const { return dropped_count_.load(std::memory_order_relaxed) != 0; }
     uint32_t replaced() const { return replaced_; }
     // Any thread: the largest side the GPU's images take (maxImageDimension2D): a replacement larger is refused when read,
     // said in the log (its image couldn't be made). 0: no limit.
@@ -91,7 +96,9 @@ private:
     size_t held_bytes_ = 0, budget_ = size_t{1} << 30;
     void keep_within_budget();
     std::atomic<uint32_t> most_side_{0};
-    std::unordered_set<std::string> requested_, dumped_;
+    std::unordered_set<std::string> requested_, dumped_, dropped_;  // (dropped_: under asked_m_, as dump() is)
+    std::atomic<size_t> dropped_count_{0};
+    static constexpr size_t kDumpBacklog = size_t{64} << 20;
     uint64_t generation_ = 0;
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.

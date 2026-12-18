@@ -211,6 +211,8 @@ int main() {
     check(refused("[controls]\n\ncross = key:Escape\n", "line 3:"), "a key the program keeps");
     check(refused("[controls]\ncross = key:F11\n", "line 2:"), "full screen's key");
     check(refused("[controls]\ncross = key:F9\n", "line 2:"), "the capture's key (the menu takes it first)");
+    check(refused("[controls]\ncross = key:AC Back\n", "line 2:") && key_reserved("AC Back"),
+          "Android's Back (AC Back: the menu takes it first)");
     check(!key_writable(",") && !key_writable("Keypad ,") && !key_writable("#") && key_writable("Keypad 8"),
           "a key name with a comma or # can't be written to the file (it reads back as another)");
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the DualShock 3 doesn't have");

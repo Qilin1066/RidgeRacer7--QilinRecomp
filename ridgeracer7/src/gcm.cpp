@@ -228,6 +228,15 @@ void cellGcmSetDisplayBuffer(Cpu& c) {
         c.r[3] = kFailure;
         return;
     }
+    // A picture that isn't in local memory, or whose rows don't hold its width, is refused: the flip read it from there
+    // unchecked (past local memory's end into uncommitted pages), and a 0 by 0 one set a 0 by 0 display.
+    const uint32_t offset = static_cast<uint32_t>(c.r[4]), pitch = static_cast<uint32_t>(c.r[5]);
+    const uint32_t width = static_cast<uint32_t>(c.r[6]), height = static_cast<uint32_t>(c.r[7]);
+    if (!width || !height || uint64_t{pitch} < uint64_t{width} * 4 ||
+        uint64_t{offset} + uint64_t{pitch} * (height - 1) + uint64_t{width} * 4 > kRsxLocalSize) {
+        c.r[3] = kInvalidValue;
+        return;
+    }
     const std::lock_guard lock(g.mutex);
     g.displays[id] = {static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]), true};
     renderer_set_display_size(static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]));

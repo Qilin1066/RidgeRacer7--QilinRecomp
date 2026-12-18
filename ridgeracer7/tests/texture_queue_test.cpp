@@ -147,12 +147,16 @@ int main(int argc, char** argv) {
     }
     // A dump dropped while 64 MB waited to be written is tried again once the writer has caught up, once: its texture
     // stays cached, so it was never decoded again and never dumped.
-    packs.dump(slow_name, 1, 1, {0xffffffffu});
+    constexpr uint32_t dump_width = 4096;
+    constexpr uint32_t half_backlog_height = 2048;  // 32 MiB of RGBA pixels
+    constexpr uint32_t slow_height = 2112;  // 33 MiB keeps retries above the low-water mark
+    packs.dump(slow_name, dump_width, slow_height, std::vector<uint32_t>(size_t{dump_width} * slow_height));
     {
         std::unique_lock lock(mutex);
         if (!changed.wait_for(lock, 5s, [] { return slow_entered; })) return 2;
     }
-    packs.dump("dropped.png", 4096, 4096, std::vector<uint32_t>(size_t{4096} * 4096));  // (64 MB: past the backlog)
+    packs.dump("dropped.png", dump_width, half_backlog_height,
+               std::vector<uint32_t>(size_t{dump_width} * half_backlog_height));  // 65 MiB in total exceeds the backlog
     check(packs.dumps_dropped() && !packs.retry_dump("dropped.png") && packs.want_dump("dropped.png"),
           "a dump dropped while the writer was behind was taken as written, or tried again before it caught up");
     {

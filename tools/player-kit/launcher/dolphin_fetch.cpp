@@ -15,6 +15,12 @@
 #include <fstream>
 #include <random>
 #include <system_error>
+#if defined(__APPLE__)
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+#endif
 
 #include "kit.hpp"
 #include "kit_text.hpp"
@@ -92,7 +98,7 @@ std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::v
     SzArEx_Init(&db);
     SRes res = SzArEx_Open(&db, &look.vt, &alloc, &alloc);
     std::string error;
-    std::size_t found = 0;
+    std::vector<std::string> found;  // each wanted file once: an archive naming one twice doesn't stand in for another
     UInt32 block = 0xFFFFFFFFu;  // the solid block decoded last, kept for the next file
     Byte* out = nullptr;
     std::size_t out_size = 0;
@@ -105,15 +111,17 @@ std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::v
             if (c == 0) break;
             path += c == '\\' ? '/' : c < 0x80 ? static_cast<char>(c) : '?';
         }
-        if (std::find(wanted.begin(), wanted.end(), path) == wanted.end()) continue;
+        if (std::find(wanted.begin(), wanted.end(), path) == wanted.end() || std::find(found.begin(), found.end(), path) != found.end())
+            continue;
         std::size_t offset = 0, size = 0;
         res = SzArEx_Extract(&db, &look.vt, i, &block, &out, &out_size, &offset, &size, &alloc, &alloc);
         if (res != SZ_OK) break;
         const fs::path to = into / from_utf8(path.substr(path.rfind('/') + 1));
         std::ofstream file(long_path(to), std::ios::binary | std::ios::trunc);
         file.write(reinterpret_cast<const char*>(out + offset), static_cast<std::streamsize>(size));
+        file.close();  // (a full drive may show only when the last of it is written out)
         if (!file) error = "can't write " + show(to) + " (is the drive full?)";
-        ++found;
+        found.push_back(path);
     }
     ISzAlloc_Free(&alloc, out);
     SzArEx_Free(&db, &alloc);
@@ -121,32 +129,50 @@ std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::v
     File_Close(&stream.file);
     if (!error.empty()) return std::unexpected(error);
     if (res != SZ_OK) return std::unexpected("its archive can't be read (7z error " + std::to_string(res) + ")");
-    if (found != wanted.size()) return std::unexpected(std::string("its archive doesn't hold DolphinTool and its licences"));
+    if (found.size() != wanted.size()) return std::unexpected(std::string("its archive doesn't hold DolphinTool and its licences"));
     return {};
 }
 #endif
 
 #if defined(__APPLE__)
 // Dolphin.app copied whole out of the disk image (its dolphin-tool may load
-// what the app carries beside it), the image mounted read-only and hidden.
-std::expected<void, std::string> unpack_dmg(const fs::path& dmg, const fs::path& into, const fs::path& stage) {
-    const fs::path mount = stage / "mount", log = stage / "unpack.log";
-    std::error_code ec;
-    fs::create_directories(mount, ec);
+// what the app carries beside it), the image mounted read-only and hidden,
+// on a mount point made for it alone (mkdtemp: never one already there, or
+// a volume left mounted by an earlier try). `mounted`: set while the image
+// may still be attached, so the stage isn't removed through it.
+std::expected<void, std::string> unpack_dmg(const fs::path& dmg, const fs::path& into, const fs::path& stage, bool& mounted) {
+    const fs::path log = stage / "unpack.log";
+    std::string pattern = (stage / "mount-XXXXXX").string();
+    if (!mkdtemp(pattern.data())) return std::unexpected("can't make a mount point in " + show(stage) + ": " + std::strerror(errno));
+    const fs::path mount = pattern;
+    mounted = true;
     Command attach = tool("/usr/bin/hdiutil", {"attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", show(mount), show(dmg)},
                           stage, log);
     attach.build_tool = false;
     const auto attached = run(attach);
-    if (!attached || *attached != 0)
+    if (!attached || *attached != 0) {
+        // Nothing is mounted on an empty mount point that can be removed.
+        std::error_code ec;
+        if (fs::remove(mount, ec)) mounted = false;
         return std::unexpected("macOS couldn't open the disk image (hdiutil " + (attached ? describe_exit(*attached) : attached.error()) + ")");
+    }
     Command copy = tool("/usr/bin/ditto", {show(mount / "Dolphin.app"), show(into / "Dolphin.app")}, stage, log);
     copy.append = true;
     copy.build_tool = false;
     const auto copied = run(copy);
-    Command detach = tool("/usr/bin/hdiutil", {"detach", show(mount), "-quiet"}, stage, log);
-    detach.append = true;
-    detach.build_tool = false;
-    (void)run(detach);
+    // Detached, forced if the first try fails (Spotlight or a virus scanner
+    // still reading it); only then is the mount point (and the stage) removed.
+    for (const bool force : {false, true}) {
+        Command detach = tool("/usr/bin/hdiutil", {"detach", show(mount), force ? "-force" : "-quiet"}, stage, log);
+        detach.append = true;
+        detach.build_tool = false;
+        if (const auto detached = run(detach); detached && *detached == 0) {
+            std::error_code ec;
+            if (fs::remove(mount, ec)) mounted = false;
+            break;
+        }
+    }
+    if (mounted) return std::unexpected("macOS couldn't eject Dolphin's disk image, mounted at " + show(mount) + ": eject it in Finder");
     if (!copied || *copied != 0)
         return std::unexpected("Dolphin.app couldn't be copied out of it (" + (copied ? describe_exit(*copied) : copied.error()) + ")");
     return {};
@@ -175,7 +201,7 @@ std::optional<DolphinTool> fetched_dolphin_tool() {
 #endif
 }
 
-std::expected<DolphinTool, std::string> fetch_dolphin_tool() {
+std::expected<DolphinTool, std::string> fetch_dolphin_tool(const std::atomic<bool>* cancel) {
     if (auto there = fetched_dolphin_tool()) return *there;
 #if defined(_WIN32) || defined(__APPLE__)
     if (environment("QILIN_DOLPHIN_FETCH") == "0") return std::unexpected(std::string("fetching it is turned off (QILIN_DOLPHIN_FETCH=0)"));
@@ -190,8 +216,13 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool() {
     if (ec) return std::unexpected("can't make " + show(stage) + ": " + ec.message());
     struct Cleanup {
         fs::path path;
-        ~Cleanup() { remove_quietly(path); }
+        bool keep = false;  // (macOS: Dolphin's disk image may still be mounted in it)
+        ~Cleanup() {
+            if (!keep) remove_quietly(path);
+        }
     } cleanup{stage};
+    const auto stopped = [&] { return cancel && cancel->load(); };
+    const auto stopped_message = [] { return std::unexpected(std::string("stopped")); };
 
     // The download, or (tests, a computer offline) a copy of it already here.
     const fs::path archive = stage / from_utf8(std::string(kRelease.url.substr(kRelease.url.rfind('/') + 1)));
@@ -201,11 +232,13 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool() {
     } else {
         std::atomic<std::uint64_t> received{0};
         const std::atomic<bool> never{false};
-        if (const auto got = download(std::string(kRelease.url), archive, received, never); !got)
-            return std::unexpected("downloading it from " + std::string(kRelease.url) + " failed: " + got.error());
+        const auto got = download(std::string(kRelease.url), archive, received, cancel ? *cancel : never);
+        if (stopped()) return stopped_message();
+        if (!got) return std::unexpected("downloading it from " + std::string(kRelease.url) + " failed: " + got.error());
     }
     const auto size = fs::file_size(long_path(archive), ec);
-    const auto digest = sha256_file(archive);
+    const auto digest = sha256_file(archive, cancel);
+    if (stopped()) return stopped_message();
     if (ec || size != kRelease.size || !digest || *digest != kRelease.sha256)
         return std::unexpected("the download from " + std::string(kRelease.url) + " isn't the file this launcher expects (" +
                                (ec ? ec.message() : std::to_string(size) + " bytes" + (digest ? ", SHA-256 " + *digest : std::string())) +
@@ -220,7 +253,7 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool() {
                                     unpacked); !done)
         return std::unexpected("unpacking it failed: " + done.error());
 #else
-    if (const auto done = unpack_dmg(archive, unpacked, stage); !done) return std::unexpected("unpacking it failed: " + done.error());
+    if (const auto done = unpack_dmg(archive, unpacked, stage, cleanup.keep); !done) return std::unexpected("unpacking it failed: " + done.error());
 #endif
     (void)write_file(unpacked / "SOURCE.txt",
                      "Dolphin's disc tool, downloaded by the QilinRecomp launcher to read disc images on this computer.\n"
@@ -230,8 +263,19 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool() {
     // Into place in one rename; another launcher's copy that got there first is as good.
     fs::rename(long_path(unpacked), long_path(folder), ec);
     if (auto there = fetched_dolphin_tool()) return *there;
+    // One there without its tool (a virus scanner took DolphinTool, or an
+    // older launcher was stopped while putting it there) would otherwise
+    // block every fetch: moved aside in one rename (to go with the stage), then this one in its place.
+    if (std::error_code aside; ec && fs::exists(long_path(folder), aside)) {
+        fs::rename(long_path(folder), long_path(stage / "broken"), aside);
+        if (!aside) {
+            fs::rename(long_path(unpacked), long_path(folder), ec);
+            if (auto there = fetched_dolphin_tool()) return *there;
+        }
+    }
     return std::unexpected("it couldn't be put in " + show(folder) + (ec ? ": " + ec.message() : std::string()));
 #else
+    (void)cancel;
     return std::unexpected(std::string("Dolphin has no portable build for this system to download"));
 #endif
 }

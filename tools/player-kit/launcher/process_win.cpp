@@ -252,6 +252,11 @@ std::expected<Process, std::string> Process::start(const Command& command) {
                 short_cwd.erase(0, 4);
             if (short_cwd.size() < MAX_PATH) cwd = std::move(short_cwd);
         }
+        // No short spelling (8.3 names are off on many drives): Windows would say only
+        // "The directory name is invalid".
+        if (cwd.size() >= MAX_PATH)
+            return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": its folder's path is longer than Windows allows (" +
+                                   std::to_string(cwd.size()) + " characters): move the download to a folder with a shorter path, such as C:\\Games");
     }
     if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
                         cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi)) {

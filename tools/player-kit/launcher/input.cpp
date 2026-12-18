@@ -6,6 +6,7 @@
 #include <optional>
 #include <system_error>
 
+#include "disc_files.hpp"
 #include "disc_image.hpp"
 #include "hash.hpp"
 #include "json.hpp"
@@ -46,7 +47,28 @@ std::optional<std::string> identify_fingerprint(const std::vector<std::string>& 
     };
     if (!add(qilin, "qilin")) return std::nullopt;
     std::error_code ec;
-    if (!fs::is_directory(long_path(input), ec)) return add(input, ".") ? std::optional(out) : std::nullopt;
+    if (!fs::is_directory(long_path(input), ec)) {
+        if (!add(input, ".")) return std::nullopt;
+        // A .cue or .gdi is only the sheet: identify reads the tracks it names, so a track
+        // replaced beside an unchanged sheet (a bad dump made again) must be asked again.
+        std::string extension = show(input.extension());
+        for (char& c : extension)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (extension == ".cue" || extension == ".gdi") {
+            const auto sheet = read_file(input, 1 << 20);
+            if (!sheet) return std::nullopt;
+            // A text that isn't a sheet at all: identify answers it from the sheet alone.
+            if (const auto files = disc_files(show(input.filename()), *sheet, DiscFileMode::local_paths)) {
+                const fs::path folder = fs::absolute(input, ec).parent_path();
+                if (ec) return std::nullopt;
+                for (std::size_t i = 1; i < files->size(); ++i) {
+                    const auto track = resolve_disc_track_reference(long_path(folder), (*files)[i]);
+                    if (!track || !add(*track, (*files)[i])) return std::nullopt;
+                }
+            }
+        }
+        return out;
+    }
     std::vector<std::pair<std::string, fs::path>> files;
     for (auto it = fs::recursive_directory_iterator(long_path(input), ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         if (files.size() > 200000) return std::nullopt;
@@ -141,8 +163,10 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
     if (!text) return fail(checking + ": " + text.error() + ".");
     const auto doc = json::parse(*text);
     const auto first_error = [&] {
-        const std::string errors = tail(c.err, 3);
-        return errors.empty() ? std::string() : ": " + std::string(trim(errors.substr(0, errors.find('\n'))));
+        // The last line it wrote: where a tool says what stopped it (the first of the last three
+        // was what it was doing before).
+        const std::string errors = tail(c.err, 1);
+        return errors.empty() ? std::string() : ": " + std::string(trim(errors));
     };
     if (!doc || !doc->is_object() || !doc->find("ok") || !doc->find("ok")->is_bool())
         return fail(checking + " (the recompiler gave no answer, " + describe_exit(*code) + ")" + first_error() + ".");

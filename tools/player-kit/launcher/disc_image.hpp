@@ -28,6 +28,7 @@
 // The player installs nothing and opens nothing.
 #pragma once
 
+#include <atomic>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -71,8 +72,14 @@ std::expected<void, std::string> check_unpacked(const std::filesystem::path& fol
 // If there is no cache entry, uses the configured DolphinTool or finds one.
 // `frontend`: started by RecompLauncher, which has no window to drag Dolphin
 // onto (its Dolphin row, recomplauncher.json's `dolphin` input, instead).
+// `cancel`: set, the image's hashing, Dolphin's download or DolphinTool
+// itself stops, its half-made folder goes, and the answer is kPreparationStopped.
 std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
-                                                                  const std::filesystem::path& image, bool frontend = false);
+                                                                  const std::filesystem::path& image, bool frontend = false,
+                                                                  const std::atomic<bool>* cancel = nullptr);
+
+// What a disc's preparation stopped by the player says.
+inline constexpr std::string_view kPreparationStopped = "Stopped: nothing was kept. Choose it again to start over.";
 
 // Where a player gets Dolphin.
 inline constexpr std::string_view kDolphinDownload = "https://dolphin-emu.org/download/";
@@ -90,8 +97,9 @@ std::filesystem::path fetched_dolphin_folder();
 std::optional<DolphinTool> fetched_dolphin_tool();
 // The same, downloading, checking and unpacking it first if it isn't there
 // ($QILIN_DOLPHIN_ARCHIVE: a copy of the download to use instead;
-// $QILIN_DOLPHIN_FETCH=0: never download). Why not, when it can't.
-std::expected<DolphinTool, std::string> fetch_dolphin_tool();
+// $QILIN_DOLPHIN_FETCH=0: never download). Why not, when it can't. `cancel`
+// stops the download (nothing is kept).
+std::expected<DolphinTool, std::string> fetch_dolphin_tool(const std::atomic<bool>* cancel = nullptr);
 
 // What to say when no DolphinTool could be had: why the fetch failed
 // (`why`), what still works (the kit's native_images, an extracted folder)
@@ -111,8 +119,9 @@ struct Prepared {
     std::string message;
 };
 // `dolphin`: the DolphinTool to use (RecompLauncher's --dolphin), else it is found.
+// `cancel`: the player's Stop (not ok, kPreparationStopped, nothing kept).
 Prepared prepare_input(const Kit& kit, const std::filesystem::path& chosen, const std::optional<DolphinTool>& dolphin = std::nullopt,
-                       bool frontend = false);
+                       bool frontend = false, const std::atomic<bool>* cancel = nullptr);
 
 // "a .wbfs, .iso or .rvz file": the kit's dolphin_images, for messages.
 // (native_images are among them.)

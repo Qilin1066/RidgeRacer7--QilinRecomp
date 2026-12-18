@@ -18,7 +18,31 @@ cp -r "$src/include" "$dst/"
 find "$dst/include" -name '*.idl' -delete      # interface sources: headers made from them are kept
 mkdir -p "$dst/x86_64-w64-mingw32"
 cp -r "$src/x86_64-w64-mingw32/lib" "$dst/x86_64-w64-mingw32/"
-version=$(ls "$src/lib/clang")
+# The driver's resource folder, lib/clang/<version>: a release may hold more
+# than one (`ls` would give them all, one path), so the newest that has the
+# x86_64 Windows builtins, compared number by number (20 above 9).
+newer() {  # is dotted version $1 above $2?
+    a=$1 b=$2
+    while [ -n "$a$b" ]; do
+        x=${a%%.*} y=${b%%.*}
+        [ "${x:-0}" -gt "${y:-0}" ] && return 0
+        [ "${x:-0}" -lt "${y:-0}" ] && return 1
+        case $a in *.*) a=${a#*.} ;; *) a= ;; esac
+        case $b in *.*) b=${b#*.} ;; *) b= ;; esac
+    done
+    return 1
+}
+version=
+for dir in "$src"/lib/clang/*; do
+    name=${dir##*/}
+    case $name in ''|*[!0-9.]*|.*|*.|*..*) continue ;; esac
+    [ -f "$dir/lib/windows/libclang_rt.builtins-x86_64.a" ] || continue
+    if [ -z "$version" ] || newer "$name" "$version"; then version=$name; fi
+done
+if [ -z "$version" ]; then
+    echo "trim-toolchain.sh: no $src/lib/clang/<version> with lib/windows/libclang_rt.builtins-x86_64.a" >&2
+    exit 1
+fi
 mkdir -p "$dst/lib/clang/$version/lib/windows"
 cp -r "$src/lib/clang/$version/include" "$dst/lib/clang/$version/"
 cp "$src/lib/clang/$version/lib/windows/libclang_rt.builtins-x86_64.a" "$dst/lib/clang/$version/lib/windows/"

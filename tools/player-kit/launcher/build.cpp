@@ -1083,15 +1083,15 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     staged += ".new";
     fs::path previous = game;
     previous += ".previous";
-    fs::remove(staged, ec);
-    fs::rename(linked, staged, ec);
+    fs::remove(long_path(staged), ec);
+    fs::rename(long_path(linked), long_path(staged), ec);
     if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + ".");
     if (cancel) {
         fs::remove(long_path(staged), ec);
         return stopped();
     }
     if (const auto replaced = swap_in(game, staged, previous); !replaced) {
-        fs::remove(staged, ec);
+        fs::remove(long_path(staged), ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
     const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";

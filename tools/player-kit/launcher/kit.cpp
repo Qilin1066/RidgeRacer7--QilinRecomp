@@ -483,7 +483,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     if (std::fclose(file) != 0 || !written) {
         std::error_code ec;
         fs::remove(temporary, ec);
-        return std::unexpected("can't write " + show(temporary));
+        return std::unexpected("can't write " + show(path));  // (not the temporary's \\?\ name)
     }
     // On Windows two simultaneous replacements can contend even when each
     // writer owns a distinct temporary. Serialize publication in this process.

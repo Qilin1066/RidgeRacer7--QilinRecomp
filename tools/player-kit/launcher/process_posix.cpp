@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include <atomic>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -42,6 +43,9 @@ std::string shell_quote(std::string_view s) {
 // The build tools still running (each its own process group).
 std::mutex g_mutex;
 std::set<int> g_tools;
+// Counts stop_build_tools() calls: a tool forked while one ran (before it was in g_tools) is
+// stopped as soon as it is added, as Windows' generation check does.
+std::atomic<unsigned> g_stops{0};
 #if !defined(__linux__)
 std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
 #endif
@@ -89,6 +93,16 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);
 
+    // A program that can't be started leaves its logs as they were (the last run's errors are
+    // what the player needs then), as on Windows, which empties them only once it has started.
+    {
+        std::filesystem::path program = command.exe;
+        if (program.is_relative() && !command.cwd.empty()) program = command.cwd / program;
+        if (access(program.c_str(), X_OK) != 0) {
+            const int e = errno;
+            return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
+        }
+    }
     const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_TRUNC);
     // Standard input is /dev/null, never the launcher's own (as on Windows).
     const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -140,6 +154,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
 #endif
 
     const pid_t parent = getpid();
+    const unsigned stops = g_stops.load();
     const pid_t pid = fork();
     if (pid == 0) {
         if (command.build_tool) {
@@ -153,6 +168,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         dup2(in, 0);
         dup2(out, 1);
         dup2(err, 2);
+        // dup2 onto itself (a launcher started with 0, 1 or 2 closed, so open() gave it out)
+        // keeps close-on-exec: the program would start without it.
+        for (int fd = 0; fd <= 2; ++fd) fcntl(fd, F_SETFD, 0);
         if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
             const int e = errno;
             (void)!write(report[1], &e, sizeof e);
@@ -178,6 +196,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         setpgid(pid, pid);  // as the child does: whichever runs first
         const std::lock_guard lock(g_mutex);
         g_tools.insert(pid);
+        if (g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
     }
     int child_errno = 0;
     ssize_t got;
@@ -266,6 +285,7 @@ std::expected<unsigned long, std::string> run(const Command& command) {
 
 void stop_build_tools() {
     const std::lock_guard lock(g_mutex);
+    ++g_stops;
     for (const int pid : g_tools) kill(-pid, SIGKILL);
 }
 

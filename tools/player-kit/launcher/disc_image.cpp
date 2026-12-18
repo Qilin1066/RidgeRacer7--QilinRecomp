@@ -169,15 +169,20 @@ bool unchanged(const ImageInfo& before) {
     return after && before.size == after->size && before.time == after->time;
 }
 
-std::expected<std::string, std::string> extraction_input(const ImageInfo& info) {
-    auto identity = build_input_identity(info.path);
+bool stopped(const std::atomic<bool>* cancel) { return cancel && cancel->load(); }
+
+std::unexpected<std::string> stopped_message() { return std::unexpected(std::string(kPreparationStopped)); }
+
+std::expected<std::string, std::string> extraction_input(const ImageInfo& info, const std::atomic<bool>* cancel) {
+    auto identity = build_input_identity(info.path, cancel);
+    if (stopped(cancel)) return stopped_message();
     if (!identity) return identity;
     if (!unchanged(info)) return std::unexpected(std::string("The disc image changed while it was being read. Choose it again."));
     return identity;
 }
 
-bool same_input(const ImageInfo& info, std::string_view expected) {
-    const auto current = extraction_input(info);
+bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel) {
+    const auto current = extraction_input(info, cancel);
     return current && *current == expected;
 }
 
@@ -186,12 +191,43 @@ void remove_quietly(const fs::path& p) {
     fs::remove_all(long_path(p), ec);
 }
 
+constexpr std::string_view kStagePrefix = ".extract-";
+
+// A stage that couldn't be removed (a file in it still open, a scanner
+// reading it) is said in cleanup.log beside it, as it can hold gigabytes; the
+// next unpacking a day on removes it (remove_stale_stages).
+void remove_stage(const fs::path& stage) {
+    std::error_code ec;
+    fs::remove_all(long_path(stage), ec);
+    if (!ec) return;
+    (void)write_file(stage.parent_path() / "cleanup.log",
+                     "Couldn't remove " + show(stage) + " (" + ec.message() + "): it goes at an unpacking after a day, or remove it yourself.\n");
+}
+
+// Stages a day old or more: a launcher closed, killed or stopped by a crash
+// while it unpacked, whose stage would otherwise stay (gigabytes for a Wii
+// disc). A stage in use is younger: an unpacking takes minutes.
+void remove_stale_stages(const fs::path& discs) {
+    const auto now = fs::file_time_type::clock::now();
+    std::error_code ec;
+    std::vector<fs::path> stale;
+    for (auto it = fs::directory_iterator(long_path(discs), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        const std::string name = show(it->path().filename());
+        std::error_code age;
+        if (!name.starts_with(kStagePrefix) || !it->is_directory(age) || it->is_symlink(age)) continue;
+        const auto written = fs::last_write_time(it->path(), age);
+        if (!age && now - written >= std::chrono::hours(24)) stale.push_back(discs / it->path().filename());
+    }
+    for (const fs::path& stage : stale) remove_stage(stage);
+}
+
 // Every extractor owns its output path, even across launcher instances.
 std::expected<fs::path, std::string> extraction_stage(const fs::path& discs) {
+    remove_stale_stages(discs);
     static std::atomic<unsigned> serial{0};
     for (int attempt = 0; attempt < 32; ++attempt) {
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
-        const auto stage = discs / (".extract-" + std::to_string(ticks) + "-" + std::to_string(serial.fetch_add(1)));
+        const auto stage = discs / (std::string(kStagePrefix) + std::to_string(ticks) + "-" + std::to_string(serial.fetch_add(1)));
         std::error_code ec;
         if (fs::create_directory(long_path(stage), ec)) return stage;
         if (ec && ec != std::errc::file_exists) return std::unexpected("Can't create " + show(stage) + ": " + ec.message() + ".");
@@ -201,12 +237,14 @@ std::expected<fs::path, std::string> extraction_stage(const fs::path& discs) {
 
 struct RemoveStage {
     const fs::path& path;
-    ~RemoveStage() { remove_quietly(path); }
+    ~RemoveStage() { remove_stage(path); }
 };
 
 constexpr std::uint64_t kMB = std::uint64_t{1} << 20;
 
-// Free space where `p` is, in bytes ($QILIN_FREE_SPACE_MB in its place: the tests).
+// Free space where `p` is, in bytes ($QILIN_FREE_SPACE_MB in its place: the tests). A drive
+// that can't say (some network and FUSE file systems) is taken as having room: the unpack
+// itself then says if it hasn't, where "needs about 9 GB free" would be no help.
 std::uint64_t free_space(const fs::path& p) {
     // (A value that isn't a number is ignored, never thrown: std::stoull would end the launcher.)
     if (const std::string set = environment("QILIN_FREE_SPACE_MB"); !set.empty()) {
@@ -216,7 +254,7 @@ std::uint64_t free_space(const fs::path& p) {
     }
     std::error_code ec;
     const fs::space_info s = fs::space(p, ec);
-    return ec ? 0 : s.available;
+    return ec || s.available == static_cast<std::uintmax_t>(-1) ? UINT64_MAX : s.available;
 }
 
 // What unpacking `image` needs free, with room to spare: a WBFS, CISO or
@@ -375,7 +413,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     }
     if (ec) {
         // Still there (a file in it open): kept, and this one beside it. The suffix belongs to this stage.
-        const std::string alternate = key + "-" + show(stage.filename()).substr(std::string_view(".extract-").size());
+        const std::string alternate = key + "-" + show(stage.filename()).substr(kStagePrefix.size());
         folder = discs / alternate;
         marker = discs / (alternate + ".source.txt");
         fs::rename(long_path(data), long_path(folder), ec);
@@ -390,13 +428,14 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
 // extract_disc_images: the kit's own recompiler unpacks the image
 // (`{qilin} extract <image> --out <folder>`, exit 0 when the folder is
 // whole) into discs/<key>, keyed by the source contents and the kit's extractor.
-std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image) {
+std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image, const std::atomic<bool>* cancel) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(*info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
-    const auto extractor = sha256_file(kit.qilin());
+    const auto extractor = sha256_file(kit.qilin(), cancel);
+    if (stopped(cancel)) return stopped_message();
     if (!extractor) return std::unexpected(extractor.error());
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
@@ -410,17 +449,22 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     const fs::path staging = *stage / "output";
     Command command = tool(kit.qilin(), {"extract", show(info->path), "--out", show(staging)}, *discs, *stage / "extract.log");
     command.err = *stage / "extract-errors.log";
-    const auto code = run(command);
+    const auto code = run(command, cancel);
+    if (stopped(cancel)) return stopped_message();
     if (!code) return std::unexpected("The disc extractor couldn't start: " + code.error() + ".");
     // Keep the conventional logs for the player, and read only this attempt's diagnostics.
     for (const auto& log : {command.out, command.err})
         if (const auto content = read_file(log, 4 * 1024 * 1024)) (void)write_file(*discs / log.filename(), *content);
     if (*code != 0 || !nonempty_folder(staging)) {
         const std::string said = std::string(trim(tail(command.err, 3)));
-        return std::unexpected("Couldn't extract " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) + " See " +
+        return std::unexpected("Couldn't extract " + name + " (" + (*code == 0 ? std::string("it gave no files") : describe_exit(*code)) + ")." +
+                               (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
+    if (!same_input(*info, *input_identity, cancel)) {
+        if (stopped(cancel)) return stopped_message();
+        return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
+    }
     const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
     return publish_disc(staging, *stage, *discs, key, from, image_record, places, nonempty_folder);
 }
@@ -429,14 +473,16 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
 // discs/<disc ID>-<key> (checked against its own fst.bin, as Dolphin's
 // are). `declined`: set when it exits 4, an image it can't read itself (an
 // encrypted Wii disc), for DolphinTool to unpack instead.
-std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::path& image, bool& declined) {
+std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::path& image, bool& declined,
+                                                     const std::atomic<bool>* cancel) {
     declined = false;
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(*info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
-    const auto extractor = sha256_file(kit.qilin());
+    const auto extractor = sha256_file(kit.qilin(), cancel);
+    if (stopped(cancel)) return stopped_message();
     if (!extractor) return std::unexpected(extractor.error());
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -450,7 +496,8 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     const fs::path staging = *stage / "output";
     Command command = tool(kit.qilin(), {"extract", show(info->path), "--out", show(staging)}, *discs, *stage / "extract.log");
     command.err = *stage / "extract-errors.log";
-    const auto code = run(command);
+    const auto code = run(command, cancel);
+    if (stopped(cancel)) return stopped_message();
     if (!code) return std::unexpected("The disc reader couldn't start: " + code.error() + ".");
     for (const auto& log : {command.out, command.err})
         if (const auto content = read_file(log, 4 * 1024 * 1024)) (void)write_file(*discs / log.filename(), *content);
@@ -464,7 +511,10 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
                                " If Dolphin can't start it either, the image is damaged: make it again from your disc.");
     if (const auto whole = check_unpacked(staging); !whole)
         return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being read. Choose it again.");
+    if (!same_input(*info, *input_identity, cancel)) {
+        if (stopped(cancel)) return stopped_message();
+        return std::unexpected("The disc image changed while it was being read. Choose it again.");
+    }
     const auto id = disc_id(staging);
     if (!id) return std::unexpected(name + "'s sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
@@ -594,10 +644,10 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
 }
 
 std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
-                                                       const fs::path& image, bool frontend) {
+                                                       const fs::path& image, bool frontend, const std::atomic<bool>* cancel) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info);
+    const auto input_identity = extraction_input(*info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -613,8 +663,9 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     std::optional<DolphinTool> dolphin = configured ? configured : named_dolphin_tool(kit);
     std::string fetch_failed;
     if (!dolphin) {
-        if (auto fetched = fetch_dolphin_tool()) dolphin = *fetched;
+        if (auto fetched = fetch_dolphin_tool(cancel)) dolphin = *fetched;
         else fetch_failed = fetched.error();
+        if (stopped(cancel)) return stopped_message();
     }
     if (!dolphin) dolphin = find_dolphin_tool(kit);
     if (!dolphin) return std::unexpected(dolphin_missing(kit, frontend, ext_of(image), fetch_failed));
@@ -647,7 +698,8 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     // Twice at most: a second go for whatever made the first come out incomplete.
     for (int attempt = 1;; ++attempt) {
         remove_quietly(staging);
-        const auto code = run(command);
+        const auto code = run(command, cancel);
+        if (stopped(cancel)) return stopped_message();
         if (const auto content = read_file(command.out, 4 * 1024 * 1024))
             (void)write_file(discs / command.out.filename(), std::string(kDolphinNote) + ": " + show(dolphin->exe) + "\n" + *content);
         if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin->exe) + "): " + code.error() + ".");
@@ -669,7 +721,10 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                    "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
                                    "\"Choose an extracted disc's folder\".");
     }
-    if (!same_input(*info, *input_identity)) return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
+    if (!same_input(*info, *input_identity, cancel)) {
+        if (stopped(cancel)) return stopped_message();
+        return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
+    }
     const auto id = disc_id(data);
     if (!id) return std::unexpected(name + "'s unpacked sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
@@ -707,13 +762,14 @@ std::string image_words(const Kit& kit) {
     return extensions.empty() ? "a file" : "a " + list_extensions(extensions) + " file";
 }
 
-Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend) {
+Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend,
+                       const std::atomic<bool>* cancel) {
     Prepared p;
     p.input = chosen;
     if (kit.extract_disc_images) {
         if (!is_disc_image(kit, chosen)) return p;
         p.input.clear();
-        const auto folder = extract_disc_image(kit, chosen);
+        const auto folder = extract_disc_image(kit, chosen, cancel);
         if (!folder) {
             p.ok = false;
             p.message = folder.error();
@@ -745,7 +801,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
     p.input.clear();
     if (has_extension(kit.native_images, chosen)) {
         bool declined = false;
-        const auto read = extract_natively(kit, chosen, declined);
+        const auto read = extract_natively(kit, chosen, declined, cancel);
         if (read) {
             p.input = *read;
             p.unpacked = true;
@@ -757,7 +813,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
             return p;
         }
     }
-    const auto folder = unpack_disc_image(kit, dolphin, chosen, frontend);
+    const auto folder = unpack_disc_image(kit, dolphin, chosen, frontend, cancel);
     if (!folder) {
         p.ok = false;
         p.message = folder.error();

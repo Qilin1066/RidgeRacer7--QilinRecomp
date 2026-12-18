@@ -97,7 +97,7 @@ public:
 private:
     bool open();
     bool unavailable(const char* why);
-    void lost(const char* why);
+    void lost(const char* why, bool sdl_failed = true);
     bool ready();
 
     std::string wanted_;  // the device asked for by name ("": the default)

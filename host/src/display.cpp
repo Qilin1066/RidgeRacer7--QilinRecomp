@@ -97,14 +97,15 @@ VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
 }
 
 // What the console says about controllers, so a player can see what SDL found.
+// (Into the log too, through note: on standard error only, it never reached ridgeracer7.log, which F9's capture and bug
+// reports carry, and a game started from the launcher has no console to see it in.)
 void say(const char* format, ...) {
+    char text[1024];
     va_list a;
     va_start(a, format);
-    std::fputs("ridgeracer7: ", stderr);
-    std::vfprintf(stderr, format, a);
-    std::fputc('\n', stderr);
+    std::vsnprintf(text, sizeof text, format, a);
     va_end(a);
-    std::fflush(stderr);
+    note("ridgeracer7: %s", text);
 }
 
 // Every joystick SDL sees, and whether it knows its layout (a gamepad).
@@ -131,7 +132,7 @@ SDL_DisplayID display_named(const std::string& name) {
         SDL_free(ids);
     }
     if (!found) {
-        SDL_Log("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
+        note("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
         return SDL_GetPrimaryDisplay();
     }
     return found;

@@ -34,7 +34,11 @@ namespace {
 // (The environment read as UTF-16 on Windows, qilin::env_path: a user name in any letters.)
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
-    return env_path("LOCALAPPDATA");
+    // (A launcher that starts the game with an environment of its own may leave LOCALAPPDATA out: the profile's own
+    // AppData\Local is the same folder.)
+    if (auto local = env_path("LOCALAPPDATA"); !local.empty()) return local;
+    if (const auto profile = env_path("USERPROFILE"); !profile.empty()) return profile / "AppData" / "Local";
+    return {};
 #elif defined(QILIN_IOS)
     // The app's Documents, which the Files app shows (UIFileSharingEnabled): the player can copy saves in and out.
     if (const auto home = env_path("HOME"); !home.empty()) return home / "Documents";
@@ -48,6 +52,14 @@ std::filesystem::path user_data_base() {
     return {};
 #endif
 }
+
+#if defined(_WIN32)
+constexpr const char* kNoBase = "can't find a folder for saves: no LOCALAPPDATA or USERPROFILE in the environment (or set RIDGERACER7_SAVE_DIR)";
+#elif defined(__APPLE__)
+constexpr const char* kNoBase = "can't find a folder for saves: no HOME in the environment (or set RIDGERACER7_SAVE_DIR)";
+#else
+constexpr const char* kNoBase = "can't find a folder for saves: no XDG_DATA_HOME or HOME in the environment (or set RIDGERACER7_SAVE_DIR)";
+#endif
 
 }  // namespace
 
@@ -64,7 +76,7 @@ std::filesystem::path user_folder() {
             p = env;
         } else {
             const std::filesystem::path base = user_data_base();
-            if (base.empty()) die("can't find a folder for saves: no LOCALAPPDATA, HOME or XDG_DATA_HOME");
+            if (base.empty()) die("%s", kNoBase);
             p = base / "qilin" / "ridgeracer7";
         }
         std::filesystem::create_directories(p, ec);
@@ -99,7 +111,10 @@ bool lock_user_folder(unsigned wait_ms) {
             return true;
         }
         const DWORD error = GetLastError();
-        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
+        // (Access denied is also the last copy's lock still being deleted, held a moment by a virus scanner or the indexer
+        // as the game closed: tried again in the wait, not taken at once for a folder that can't be locked.)
+        const bool retry = error == ERROR_ACCESS_DENIED && std::chrono::steady_clock::now() < until;
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && !retry) {
             std::fprintf(stderr, "ridgeracer7: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n",
                          utf8_path(path).c_str(), static_cast<unsigned long>(error));
             return true;

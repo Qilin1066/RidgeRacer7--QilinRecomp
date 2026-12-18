@@ -212,6 +212,9 @@ if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 # Your copy, checked as the players' launcher checks it: the release, EBOOT.elf (made with RPCS3 when RPCS3 is found
 # with the PS3's fonts), the disc's data files whole, and the fonts. What is wrong is said on the line above.
 Invoke-Step "Checking your copy" $qilin @("identify", $Game)
+# Remembered once it checks out, not only after a whole build: a build that then failed asked for the folder again at
+# every start of Play Ridge Racer 7.bat.
+Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 
 # Your copy's program, to C++.
 Invoke-Step "Lifting your copy's program" $qilin @("lift", $Game, "--out", $gen)
@@ -259,11 +262,14 @@ $ridgeracer7 = Find-Built "ridgeracer7"
 if (-not $ridgeracer7) { throw "built, but ridgeracer7$exe isn't where it should be" }
 
 Write-Host ""
-Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Write-Host "Built: $ridgeracer7" -ForegroundColor Green
 Write-Host "It is made from your copy of the game: keep it on this PC."
 if ($Run) {
     Write-Host "== Starting the game" -ForegroundColor Cyan
     & $ridgeracer7 $Game
-    exit $LASTEXITCODE
+    # (The game's own exit code isn't the build's: a game that stopped made the .bat say "The build stopped".)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "The build is done; the game ended with exit code $LASTEXITCODE (ridgeracer7.log in its data folder says why)." -ForegroundColor Yellow
+    }
+    exit 0
 }

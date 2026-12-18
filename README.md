@@ -83,7 +83,7 @@ You need three things, all from your own disc and console software; the project 
 
 1. **The disc's folder**, the one holding `PS3_GAME`, copied as it is (keep it outside this repository). `RR7.DAT` is 5.2 GB: keep the copy on an NTFS, exFAT or other drive that holds files over 4 GB, not FAT32. A copy split in parts there (`RR7.DAT.66600`, `.66601`, ...) is reported with the command that joins them.
 2. **The decrypted program.** `EBOOT.BIN` is encrypted, so decrypt it yourself, once: in [RPCS3](https://rpcs3.net), **Utilities > Decrypt PS3 Binaries**, and choose your `PS3_GAME/USRDIR/EBOOT.BIN`. It writes `EBOOT.elf` beside it; keep it there, in `USRDIR`. `qilin` refuses an ELF that isn't that `EBOOT.BIN`'s program. `qilin identify` (the players' launcher's check) does it for you when it finds RPCS3 where it finds the PS3's fonts (below): a folder holding `rpcs3.exe` and its `dev_flash`, or `RPCS3.app` in Applications on a Mac. Or, once `qilin` is built, `qilin decrypt <game folder> <RPCS3 folder>` does it all: RPCS3 (from its command line, `--decrypt`) decrypts a copy of `EBOOT.BIN` elsewhere, and the result is put in `USRDIR` only once it is checked against `EBOOT.BIN`'s plain headers (`--rpcs3 <program>` names RPCS3's program when it isn't in that folder).
-3. **The console's fonts**, from a PS3's system software: in RPCS3, **File > Install Firmware** with Sony's `PS3UPDAT.PUP` (or `rpcs3 --installfw PS3UPDAT.PUP`) makes its `dev_flash` folder. The game finds it by itself in the disc's folder (`dev_flash` beside `PS3_GAME`), in an `RPCS3` folder beside the disc's folder or a `dev_flash` there, in RPCS3's own folder where the system has a standard one (`RPCS3_CONFIG_DIR`; Linux `~/.config/rpcs3` or the Flatpak's; macOS `~/Library/Application Support/rpcs3`), and in the data folder (`qilin/ridgeracer7`). On Windows RPCS3 keeps `dev_flash` beside `rpcs3.exe`: copy it into the disc's folder. `--flash <dev_flash>` names one by hand.
+3. **The console's fonts**, from a PS3's system software: in RPCS3, **File > Install Firmware** with Sony's `PS3UPDAT.PUP` (or `rpcs3 --installfw PS3UPDAT.PUP`) makes its `dev_flash` folder. The game finds it by itself in the disc's folder (`dev_flash` beside `PS3_GAME`), in an `RPCS3` folder beside the disc's folder or a `dev_flash` there, in RPCS3's own folder where the system has a standard one (`RPCS3_CONFIG_DIR`; Linux `~/.config/rpcs3` or the Flatpak's; macOS `~/Library/Application Support/rpcs3`), and in the data folder (`qilin/ridgeracer7`). On Windows RPCS3 keeps `dev_flash` beside `rpcs3.exe`: copy it into the disc's folder. `--flash <dev_flash>` names one by hand when the game is started from a command line; the launcher and `Play Ridge Racer 7.bat` check your copy with `qilin identify`, which looks only in the places above.
 
 `qilin identify <disc folder>` checks all three and says what is missing.
 
@@ -157,7 +157,7 @@ build/ridgeracer7 <game> [--flash <dev_flash>]
 
 ### Controls and saves
 
-A gamepad works as the DualShock 3 in the first port. On the keyboard:
+Any gamepad works as the DualShock 3 (several at once all play it, together). On the keyboard:
 
 | Key | Button | Key | Button |
 |---|---|---|---|
@@ -184,7 +184,7 @@ The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into 
 | The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there) |
 | Your saves | `dev_hdd0/home/00000001/savedata/` |
 | The five versions of each save before its latest, the most recent first | `save-history/<save>/1` to `5`: to go back, close the game and copy one's files over the save's folder |
-| Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form |
+| Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form. A replacement larger than the GPU's images is left out (said in the log); up to 1 GB of replacements is kept read, those drawn longest ago read again when next drawn; a texture the game keeps changing (a film, a reflection) stops being dumped after a few |
 | F9's bug-report captures | `captures/` |
 | The graphics pipelines made ahead | `pipelines.keys` and `pipelines.cache` (safe to delete: they are made again) |
 

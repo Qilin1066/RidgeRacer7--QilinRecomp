@@ -309,6 +309,8 @@ add_test(NAME qilin_option_not_taken COMMAND qilin imports no-such-folder --json
 set_tests_properties(qilin_option_not_taken PROPERTIES PASS_REGULAR_EXPRESSION "doesn't take it")
 add_test(NAME qilin_option_without_value COMMAND qilin info no-such-folder --json)
 set_tests_properties(qilin_option_without_value PROPERTIES PASS_REGULAR_EXPRESSION "--json needs a value")
+add_test(NAME qilin_dlc_option_without_value COMMAND qilin dlc no-such-folder --to)
+set_tests_properties(qilin_dlc_option_without_value PROPERTIES PASS_REGULAR_EXPRESSION "--to needs a folder after it")
 add_test(NAME qilin_identify_bad_argument COMMAND qilin identify no-such-folder --json --nonsense)
 set_tests_properties(qilin_identify_bad_argument PROPERTIES PASS_REGULAR_EXPRESSION "ok.: false.*run wrongly: unknown argument --nonsense")
 

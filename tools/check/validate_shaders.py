@@ -39,7 +39,11 @@ def main() -> int:
         print(f"{args.folder / 'shaders.cpp'}: no shaders found, or a table that doesn't match them", file=sys.stderr)
         return 1
     out = args.folder / "spirv"
-    out.mkdir(exist_ok=True)
+    try:
+        out.mkdir(exist_ok=True)
+    except OSError as e:
+        print(f"{out} can't be made ({e.strerror or e})", file=sys.stderr)
+        return 1
     failed = forms = 0
     for _, vertex, address, index in rows:
         # The program's plain form, then its other forms for draw state, each a module of its own.
@@ -48,7 +52,11 @@ def main() -> int:
             form = key[len(index) + 1:]
             forms += form != ""
             path = out / f"{'vs' if vertex == 'true' else 'fs'}_{address}{'_' + form if form else ''}.spv"
-            path.write_bytes(struct.pack(f"<{len(words)}I", *words))
+            try:
+                path.write_bytes(struct.pack(f"<{len(words)}I", *words))
+            except OSError as e:
+                print(f"{path} can't be written ({e.strerror or e})", file=sys.stderr)
+                return 1
             try:
                 r = subprocess.run([args.spirv_val, "--target-env", "vulkan1.3", str(path)], capture_output=True, text=True)
             except OSError as e:

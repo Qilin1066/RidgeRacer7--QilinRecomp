@@ -553,9 +553,14 @@ int cmd_profile(const Args& a) {
 int cmd_data(const Args& a) {
     const GameFiles files = files_of(a);
     if (files.usrdir.empty()) throw Failure{std::format("{} is one file: give the disc's folder", a.input)};
+    // (An unreadable folder or entry said with its path, where it was an "internal error".)
     std::vector<fs::path> paths;
-    for (const fs::directory_entry& e : fs::directory_iterator(files.usrdir))
-        if (e.is_regular_file()) paths.push_back(e.path());
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(files.usrdir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code entry_error;
+        if (it->is_regular_file(entry_error)) paths.push_back(it->path());
+    }
+    if (ec) throw Failure{std::format("{} can't be listed: {}", utf8_path(files.usrdir), ec.message())};
     std::ranges::sort(paths);
     const auto lower = [](std::string s) {
         for (char& c : s) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
@@ -563,7 +568,9 @@ int cmd_data(const Args& a) {
     };
     for (const fs::path& path : paths) {
         const std::string name = utf8_path(path.filename()), kind = lower(utf8_path(path.extension()));
-        std::println("{:20} {:13} bytes", name, fs::file_size(path));
+        const std::uintmax_t size = fs::file_size(path, ec);
+        if (ec) throw Failure{std::format("{} can't be read: {}", utf8_path(path), ec.message())};
+        std::println("{:20} {:13} bytes", name, size);
         if (kind == ".nub") {
             const auto bank = NubBank::load(path);
             if (!bank) throw Failure{bank.error()};
@@ -1227,7 +1234,10 @@ int cmd_dlc(std::span<char*> argv) {
         const std::string_view arg = argv[i];
         if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
         else if (arg == "--to" && i + 1 < argv.size()) o.hdd = native_path(argv[++i]);
-        else {
+        else if (arg == "--rpcs3" || arg == "--to") {
+            std::println(stderr, "qilin dlc: {} needs a folder after it", arg);  // (it said "unknown argument")
+            return 2;
+        } else {
             std::println(stderr, "qilin dlc: unknown argument {}", arg);
             return usage();
         }
@@ -1242,13 +1252,19 @@ int cmd_dlc(std::span<char*> argv) {
 }
 
 int cmd_decrypt(std::span<char*> argv) {
-    if (argv.size() < 4) return usage();
+    if (argv.size() < 4) {
+        std::println(stderr, "qilin decrypt: needs <game folder> <RPCS3 folder>");  // (the usage alone said nothing of why)
+        return usage();
+    }
     ContentOptions o;
     o.rpcs3 = native_path(argv[3]);
     for (size_t i = 4; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
-        else {
+        else if (arg == "--rpcs3") {
+            std::println(stderr, "qilin decrypt: --rpcs3 needs a program after it");
+            return 2;
+        } else {
             std::println(stderr, "qilin decrypt: unknown argument {}", arg);
             return usage();
         }

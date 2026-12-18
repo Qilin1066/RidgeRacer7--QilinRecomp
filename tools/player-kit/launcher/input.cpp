@@ -29,6 +29,51 @@ bool input_name_ok(const Kit& kit, const fs::path& path) {
     return false;
 }
 
+std::optional<fs::path> input_folder_for(const Kit& kit, const fs::path& chosen) {
+    if (kit.input_inside.empty() || chosen.empty()) return std::nullopt;
+    std::error_code ec;
+    fs::path at = fs::absolute(chosen, ec);
+    if (ec) return std::nullopt;
+    at = at.lexically_normal();
+    if (!at.has_filename()) at = at.parent_path();  // (a folder named with its trailing separator)
+    const auto exists = [](const fs::path& p) {
+        std::error_code e;
+        return fs::exists(long_path(p), e);
+    };
+    // (ASCII case is ignored: SYS, Main.dol.)
+    const auto same = [](std::string a, std::string_view b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+            if (lower(a[i]) != lower(b[i])) return false;
+        }
+        return true;
+    };
+    // (Joined part by part: under long_path's \\?\ prefix a '/' is no separator.)
+    const auto relative = [](const std::string& inside) {
+        fs::path out;
+        for (const auto& part : fs::path(inside)) out /= part;
+        return out;
+    };
+    for (const std::string& inside : kit.input_inside)
+        if (exists(at / relative(inside))) return std::nullopt;  // the game folder itself
+    for (const std::string& inside_text : kit.input_inside) {
+        const fs::path inside = relative(inside_text);
+        std::vector<std::string> parts;
+        for (const auto& part : inside) parts.push_back(show(part));
+        for (std::size_t k = parts.size(); k >= 1; --k) {
+            fs::path folder = at;
+            bool match = true;
+            for (std::size_t i = k; i-- > 0 && match;) {
+                match = folder.has_filename() && same(show(folder.filename()), parts[i]);
+                folder = folder.parent_path();
+            }
+            if (match && !folder.empty() && exists(folder / inside)) return folder;
+        }
+    }
+    return std::nullopt;
+}
+
 namespace {
 
 // What identify's answer depends on: its command, the recompiler's own file and every file of the

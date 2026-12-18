@@ -563,6 +563,8 @@ int main(int argc, char** argv) {
         const auto native = with("input=folder\ndolphin_images=wbfs;rvz;wia\nnative_images=rvz;wia\n");
         CHECK(native && (native->native_images == std::vector<std::string>{"rvz", "wia"}));
         CHECK(error("input=both\n") == "kit/game.txt says input = both (file, folder or either). Unpack the download again.");
+        CHECK(error("input_inside=sys/main.dol\n") == "kit/game.txt has input_inside, which needs input = folder or either. Unpack the download again.");
+        CHECK(error("input=folder\ninput_inside=../x\n").starts_with("kit/game.txt says input_inside = ../x (paths inside the game folder"));
         CHECK(error("data_folder=elsewhere\n").starts_with("kit/game.txt says data_folder = elsewhere (user or beside)"));
         CHECK(error("crash_captures=../outside\n").starts_with("kit/game.txt says crash_captures = ../outside"));
         for (const char* bad : {"runner_lib=librunner.a\n", "runner_lib=lib/sub/librunner.a\n", "runner_lib=lib/librunner.so\n"})
@@ -997,7 +999,8 @@ int main(int argc, char** argv) {
             "step.1={qilin} lift {input} --out {gen} --files 64\n"
             "step.2=\"{tool:qilin helper}\" sub {input} --out \"{gen}/sub dir\" \"--note=two words\"\n"
             "compile_memory_mb=3000\nbuild_space_mb=1\ncache_mb=64\nrun_args=--data {input} --fullscreen\n"
-            "old_files=Play Folder.bat; work/old build.ninja ;../outside.txt\nold_input_file=work/disc-folder.txt\n";
+            "old_files=Play Folder.bat; work/old build.ninja ;../outside.txt\nold_input_file=work/disc-folder.txt\n"
+            "input_inside=identity.txt; ../not/inside\n";
         put(top2 / "kit" / "game.txt", game_txt);
         const fs::path data = top2 / fs::path(u8"game data \u4fdd & %PATH% $HOME");
         fs::create_directories(data / "sys");
@@ -1044,6 +1047,31 @@ int main(int argc, char** argv) {
         // The identify contract on a folder, and what isn't one.
         CHECK(check_input(kit2, data).ok);
         CHECK(check_input(kit2, data / "identity.txt").message.starts_with("That's a file, not a folder. Choose the folder you extracted"));
+        // input_inside (Punch-Out!!'s download refused the wii_disc's sys folder and its main.dol, which the
+        // game takes): a choice inside the game folder stands for the folder, and is checked as it.
+        CHECK(kit2.input_inside == std::vector<std::string>{"identity.txt"});  // ("..": never outside the folder)
+        CHECK(input_folder_for(kit2, data / "identity.txt") == data && prepare_input(kit2, data / "identity.txt").input == data &&
+              check_input(kit2, prepare_input(kit2, data / "identity.txt").input).ok);
+        CHECK(!input_folder_for(kit2, data) && prepare_input(kit2, data).input == data);  // the folder itself, as before
+        {
+            Kit wii = kit2;
+            wii.input_inside = {"sys/main.dol"};
+            const fs::path wii_disc = top2 / fs::path(u8"Punch-Out!! [R7PP01] \u4fdd");
+            fs::create_directories(wii_disc / "sys");
+            put(wii_disc / "sys" / "main.dol", "dol");
+            CHECK(fs::is_regular_file(wii_disc / "sys" / "main.dol"));
+            CHECK(input_folder_for(wii, wii_disc / "sys") == wii_disc);
+            CHECK(input_folder_for(wii, wii_disc / "SYS" / "Main.dol") == wii_disc || !fs::exists(wii_disc / "SYS"));  // (case: where the system ignores it)
+            CHECK(input_folder_for(wii, wii_disc / "sys" / "main.dol") == wii_disc);
+            CHECK(input_folder_for(wii, wii_disc / "sys" / "") == wii_disc);  // (with its trailing separator)
+            CHECK(!input_folder_for(wii, wii_disc) && !input_folder_for(wii, wii_disc / "files") && !input_folder_for(wii, top2));
+            fs::create_directories(top2 / "loose");
+            put(top2 / "loose" / "main.dol", "dol");  // a main.dol outside any sys folder: not taken for a folder
+            CHECK(!input_folder_for(wii, top2 / "loose" / "main.dol"));
+            std::error_code rm;
+            fs::remove_all(wii_disc, rm);
+            fs::remove_all(top2 / "loose", rm);
+        }
         put(data / "identity.txt", "wrong");
         CHECK(!check_input(kit2, data).ok && check_input(kit2, data).message.starts_with("This is Other Game"));
         fs::remove(data / "identity.txt");

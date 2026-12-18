@@ -14,6 +14,7 @@
 #include <system_error>
 
 #include "hash.hpp"
+#include "input.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -766,6 +767,12 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
                        const std::atomic<bool>* cancel) {
     Prepared p;
     p.input = chosen;
+    // Something inside the game folder (game.txt's input_inside: the disc's sys folder, its
+    // main.dol): the folder holding it is the input. ("That's a file, not a folder" before.)
+    if (const auto folder = input_folder_for(kit, chosen)) {
+        p.input = *folder;
+        return p;
+    }
     if (kit.extract_disc_images) {
         if (!is_disc_image(kit, chosen)) return p;
         p.input.clear();

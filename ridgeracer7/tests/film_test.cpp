@@ -307,6 +307,35 @@ void decoder_guards() {
     check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
     g_sound.clear();
 }
+template <typename DecoderMap>
+void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
+    using namespace rr7;
+    using DecoderType = typename DecoderMap::mapped_type::element_type;
+    auto decoder = std::make_shared<DecoderType>();
+    decoder->handle = 1;
+    decoders[decoder->handle] = decoder;
+    std::promise<uint64_t> callback_result;
+    auto result = callback_result.get_future();
+    {
+        const std::lock_guard lock(g_mutex);
+        decoder->thread = GuestThread([&] {
+            // Enter through the decoder's close export from its own worker, as a guest callback can.
+            {
+                const std::lock_guard started(g_mutex);
+                decoder->worker = std::this_thread::get_id();
+            }
+            Cpu cpu;
+            cpu.r[3] = decoder->handle;
+            close(cpu);
+            callback_result.set_value(cpu.r[3]);
+        });
+    }
+    check(result.get() == sequence_error, "a decoder callback cannot join its own worker");
+    Cpu cpu;
+    cpu.r[3] = decoder->handle;
+    close(cpu);
+    check(cpu.r[3] == kOk && decoders.empty(), "the owner can still close the decoder after its callback");
+}
 }  // namespace
 
 namespace rr7 {
@@ -360,6 +389,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480
     decoder_guards();
+    decoder_callback_close(rr7::g_decoders, rr7::cellVdecClose, rr7::kVdecSequence);
+    decoder_callback_close(rr7::g_sound, rr7::cellAdecClose, rr7::kAdecSequence);
     picture(3);  // all three YUV planes, across page boundaries
     picture(0);  // ARGB conversion
     picture(3, 1000);  // the existing short-buffer path

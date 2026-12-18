@@ -283,7 +283,7 @@ void cellPamfReaderGetStreamInfo(Cpu& c) {
 // ---------------------------------------------------------------- cellDmux
 
 constexpr uint64_t kVdecEmpty = 0x80610104u;
-constexpr uint64_t kVdecArgument = 0x80610101u, kVdecAu = 0x80610105u;
+constexpr uint64_t kVdecArgument = 0x80610101u, kVdecSequence = 0x80610102u, kVdecAu = 0x80610105u;
 // The demultiplexer's argument error (*as recalled*): what a stream call on a handle never given gets. The game's film
 // player resets and disables both its stream slots when a film ends, the sound one too when it was never enabled, and
 // doesn't look at the answer.
@@ -717,6 +717,7 @@ struct Decoder {
     bool closing = false;
     bool ending = false;  // cellVdecEndSeq: once the units queued are decoded, the rest drained and "sequence done" sent
     std::condition_variable changed;
+    std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
@@ -732,6 +733,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film picture decoder's buffers");
     std::unique_lock lock(g_mutex);
+    d->worker = std::this_thread::get_id();
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures) || (d->ending && d->units.empty());
@@ -843,7 +845,9 @@ void cellVdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = decoder_of(static_cast<uint32_t>(c.r[3]));
-        if (!d || d->closing) { c.r[3] = kVdecArgument; return; }  // (closed by another thread already: its thread joined there)
+        if (!d || d->closing) { c.r[3] = kVdecArgument; return; }
+        // A callback runs on this worker. Joining it here would wait for the callback itself.
+        if (d->worker == std::this_thread::get_id()) { c.r[3] = kVdecSequence; return; }
         d->closing = true;
         d->changed.notify_all();
     }
@@ -984,6 +988,7 @@ void cellVdecGetPicture(Cpu& c) {
 
 constexpr uint64_t kAdecEmpty = 0x80610005u;
 constexpr uint64_t kAdecArgument = 0x80610003u;
+constexpr uint64_t kAdecSequence = 0x80610002u;
 constexpr uint32_t kAtracX = 3;  // the codec type the game opens for its films' sound, with ATRACX's parameters
 constexpr size_t kMostPcm = 8;
 
@@ -1000,6 +1005,7 @@ struct SoundDecoder {
     bool closing = false;
     bool ending = false;  // cellAdecEndSeq, as the picture decoder's
     std::condition_variable changed;
+    std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<SoundDecoder>> g_sound;
@@ -1029,6 +1035,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
     AVFrame* frame = av_frame_alloc();
     if (!packet || !frame) fatal("FFmpeg could not allocate the film sound decoder's buffers");
     std::unique_lock lock(g_mutex);
+    d->worker = std::this_thread::get_id();
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pcm.size() < kMostPcm) || (d->ending && d->units.empty());
@@ -1149,7 +1156,8 @@ void cellAdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = sound_of(static_cast<uint32_t>(c.r[3]));
-        if (!d || d->closing) { c.r[3] = kAdecArgument; return; }  // (closed by another thread already: its thread joined there)
+        if (!d || d->closing) { c.r[3] = kAdecArgument; return; }
+        if (d->worker == std::this_thread::get_id()) { c.r[3] = kAdecSequence; return; }
         d->closing = true;
         d->changed.notify_all();
     }

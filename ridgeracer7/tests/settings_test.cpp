@@ -421,6 +421,26 @@ int main() {
         check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space or Up) to go back.") != std::string::npos,
               "the menus' confirming button follows the console's setting");
     }
+    // Keys shown by the player's layout (the menu asks SDL): an AZERTY keyboard's key at Z's place is W. The file keeps
+    // the place's name; a key the layout has no name for shows that.
+    {
+        const Settings s = default_settings();
+        const KeyLabel azerty = [](const std::string& name) -> std::string {
+            if (name == "Z") return "W";
+            if (name == "A") return "Q";
+            if (name == "Q") return "A";
+            if (name == "1") return "";
+            return name;
+        };
+        check(binding_label(Binding{Binding::kKey, 0, "Z"}, azerty) == "W" && binding_label(Binding{Binding::kKey, 0, "Z"}) == "Z" &&
+                  binding_label(Binding{Binding::kKey, 0, "1"}, azerty) == "1" && binding_text(Binding{Binding::kKey, 0, "Z"}) == "key:Z",
+              "a key's label is the layout's name, the file's name without one; the file keeps the place's");
+        check(start_hint(s, 1, azerty).find("Accelerate: Cross (key W), brake: Square (key Q)") != std::string::npos &&
+                  driving_help(s, 1, azerty).find("Accelerate: Cross (W; Pad A)") != std::string::npos &&
+                  driving_help(s, 4, azerty).find("Brake: L2 (1; Pad LT)") != std::string::npos,
+              "the start hint and driving help name the layout's keys");
+        check(settings_text(s).find("key:Z") != std::string::npos, "the file still writes the place's name");
+    }
 
     if (failures) return 1;
     std::puts("settings_test: all passed");

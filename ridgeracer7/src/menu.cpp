@@ -49,6 +49,16 @@ constexpr uint64_t kPauseWaitMs = 1000;
 // ImGui's Vulkan backend loads its functions through volk's loader.
 VkInstance g_instance = VK_NULL_HANDLE;
 PFN_vkVoidFunction load(const char* name, void*) { return vkGetInstanceProcAddr(g_instance, name); }
+
+// A key as the keyboard's layout names it: the settings keep SDL's scancode names (where the key sits, named as on a US
+// keyboard), so an AZERTY player's Z key showed as "W" and their W key as "Z". Empty if SDL has no name for it.
+std::string layout_key_name(const std::string& scancode_name) {
+    const SDL_Scancode sc = SDL_GetScancodeFromName(scancode_name.c_str());
+    if (sc == SDL_SCANCODE_UNKNOWN) return {};
+    const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false));
+    return name && *name ? std::string(name) : std::string();
+}
+const KeyLabel kLayoutKeys = layout_key_name;
 void check(VkResult r) {
     if (r < 0) qilin::rt::log("settings menu: Vulkan error %d", int(r));
 }
@@ -169,7 +179,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ok_ = true;
     hint_ = true;
     hint_until_ = SDL_GetTicks() + kHintMs;
-    qilin::rt::log("%s", start_hint(s_, game_controller_config()).c_str());
+    qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
 }
 
 Menu::~Menu() {
@@ -230,9 +240,9 @@ bool Menu::handle(const void* event) {
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 capture_ = -1, wait_release_ = true, note_.clear();
             } else if (name && *name && !key_writable(name)) {
-                note_ = std::string("The ") + name + " key can't be kept in the settings file: choose another.";
+                note_ = "The " + binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " key can't be kept in the settings file: choose another.";
             } else if (name && *name && key_reserved(name)) {
-                note_ = std::string(name) + " is the program's (Escape and F1 the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
+                note_ = binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " is the program's (Escape and F1 the menu, F3 the frame times, F9 captures, F11 full screen): choose another.";
             } else if (name && *name) {
                 bind({Binding::kKey, 0, name});
             }
@@ -320,7 +330,7 @@ void Menu::bind(const Binding& b) {
         auto& list = s_.controls[c];
         const auto it = std::find(list.begin(), list.end(), b);
         if (it == list.end()) continue;
-        if (int(c) != capture_) note_ = binding_label(b) + " moved here from " + control_label(Control(c)) + ".";
+        if (int(c) != capture_) note_ = binding_label(b, kLayoutKeys) + " moved here from " + control_label(Control(c)) + ".";
         list.erase(it);
     }
     s_.controls[static_cast<size_t>(capture_)].push_back(b);
@@ -503,7 +513,7 @@ void Menu::draw_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(start_hint(s_, game_controller_config()).c_str());
+    ImGui::TextUnformatted(start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
     ImGui::End();
 }
 
@@ -593,7 +603,7 @@ void Menu::controls_page() {
     ImGui::SeparatorText("The DualShock 3's controls (a controller's sticks are its sticks)");
     // How to drive, before the list: nothing in the game or the menu said which key accelerates (a player's report).
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextUnformatted(driving_help(s_, game_controller_config()).c_str());
+    ImGui::TextUnformatted(driving_help(s_, game_controller_config(), kLayoutKeys).c_str());
     ImGui::PopTextWrapPos();
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -625,7 +635,7 @@ void Menu::controls_page() {
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
                     if (i) ImGui::SameLine();
-                    if (ImGui::SmallButton(binding_label(list[i]).c_str())) {
+                    if (ImGui::SmallButton(binding_label(list[i], kLayoutKeys).c_str())) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
                         note_.clear();

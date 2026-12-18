@@ -51,6 +51,10 @@ SDL_JoystickID attach_pad(const char* name, Rumble* rumble = nullptr) {
     return SDL_AttachVirtualJoystick(&desc);
 }
 
+// A virtual pad's trigger is a whole axis that SDL maps onto the trigger's half: resting is SDL_JOYSTICK_AXIS_MIN, and
+// `travel` (0..32767, as SDL_GetGamepadAxis reads it) is this raw value.
+Sint16 trigger(int travel) { return Sint16(travel * 2 - 32768); }
+
 // Poll until the buttons are `want` (events take a pass or two to arrive).
 bool reaches(qilin::host::Display& d, uint32_t want) {
     for (int i = 0; i < 50; ++i) {
@@ -108,8 +112,31 @@ int main() {
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
     check(reaches(d, h::kPadLeft | h::kPadRT), "the left stick as the D-pad, the trigger as a button");
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, 0);
-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(0));
     check(reaches(d, 0), "let go");
+    // Near half travel the trigger presses and lets go a little lower (analog.hpp), not at one line: a trigger resting
+    // there doesn't chatter.
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(17500));
+    check(reaches(d, h::kPadRT), "a trigger past half travel presses");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(15500));
+    bool kept = true;
+    for (int i = 0; i < 10; ++i) {
+        d.poll();
+        kept = kept && (d.buttons() & h::kPadRT);
+        SDL_Delay(5);
+    }
+    check(kept, "a held trigger dipping just below half travel stays held");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(12000));
+    check(reaches(d, 0), "and lets go further down");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(15500));
+    bool idle = true;
+    for (int i = 0; i < 10; ++i) {
+        d.poll();
+        idle = idle && !(d.buttons() & h::kPadRT);
+        SDL_Delay(5);
+    }
+    check(idle, "a released trigger just below half travel doesn't press again");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(0));
 
     // A second controller beside the first, which is idle (a wheel's base, a virtual pad): it is read too.
     const SDL_JoystickID other = attach_pad("Other virtual controller");
@@ -138,10 +165,13 @@ int main() {
     SDL_DetachVirtualJoystick(other);
     d.poll();
 
-    // Unplugged, then another plugged in: it takes over.
+    // Unplugged with a button held: the button lets go (a held throttle must not stay on), then another plugged in
+    // takes over.
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    check(reaches(d, h::kPadA), "A held before the controller is unplugged");
     SDL_CloseJoystick(j);
     SDL_DetachVirtualJoystick(first);
-    d.poll();
+    check(reaches(d, 0), "a button held while its controller is unplugged lets go");
     Rumble rumble;
     const SDL_JoystickID second = attach_pad("Second virtual controller", &rumble);
     SDL_Joystick* j2 = SDL_OpenJoystick(second);

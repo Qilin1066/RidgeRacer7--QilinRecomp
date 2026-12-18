@@ -159,10 +159,15 @@ std::string binding_text(const Binding& b) {
     return "?";
 }
 
-std::string binding_label(const Binding& b) {
+std::string binding_label(const Binding& b, const KeyLabel& key_label) {
     switch (b.kind) {
         case Binding::kMouse: return "Mouse";
-        case Binding::kKey: return b.key;
+        case Binding::kKey:
+            if (key_label) {
+                std::string label = key_label(b.key);
+                if (!label.empty()) return label;
+            }
+            return b.key;
         case Binding::kPad:
             for (const PadName& p : kPadNames)
                 if (p.bit == b.pad) return p.label;
@@ -176,13 +181,13 @@ std::string binding_label(const Binding& b) {
 // Backspace SELECT; C and V the sticks pressed, J L I K the left stick, the keypad's 4 6 8 2 the right.
 namespace {
 // The keyboard's keys bound to a control ("2", "Left or J"), or "no key"; with `pads`, the pad's buttons after them.
-std::string inputs_for(const Settings& s, Control c, bool pads) {
+std::string inputs_for(const Settings& s, Control c, bool pads, const KeyLabel& key_label) {
     std::string keys, buttons;
     for (const Binding& b : s.controls[c]) {
         std::string& into = b.kind == Binding::kPad ? buttons : keys;
         if (b.kind == Binding::kPad && !pads) continue;
         if (!into.empty()) into += " or ";
-        into += binding_label(b);
+        into += binding_label(b, key_label);
     }
     if (keys.empty()) keys = "no key";
     return buttons.empty() ? keys : keys + "; " + buttons;
@@ -212,10 +217,12 @@ std::string button_name(Control c) {
     return label.substr(0, label.find(' '));
 }
 // "Cross (Z; Pad A)": the button, then the keys and pad buttons bound to it now.
-std::string button_and_inputs(const Settings& s, Control c) { return button_name(c) + " (" + inputs_for(s, c, true) + ")"; }
+std::string button_and_inputs(const Settings& s, Control c, const KeyLabel& key_label) {
+    return button_name(c) + " (" + inputs_for(s, c, true, key_label) + ")";
+}
 }  // namespace
 
-std::string driving_help(const Settings& s, int game_config) {
+std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label) {
     const GameLayout& g = layout_of(game_config);
     const bool triggers = g.accelerate == kCtlR2;
     const Control confirm = s.enter_button == "circle" ? kCtlCircle : kCtlCross, back = confirm == kCtlCross ? kCtlCircle : kCtlCross;
@@ -223,20 +230,20 @@ std::string driving_help(const Settings& s, int game_config) {
                        (game_config >= 1 && game_config <= 5 ? " (this save's; the game's Options, Controller chooses A to E)"
                                                              : " (a new save's, until the game has read yours; the game's Options, Controller chooses A to E: "
                                                                "D and E accelerate with R2 and brake with L2)") +
-                       ". Accelerate: " + button_and_inputs(s, g.accelerate) + ". Brake: " + button_and_inputs(s, g.brake) +
+                       ". Accelerate: " + button_and_inputs(s, g.accelerate, key_label) + ". Brake: " + button_and_inputs(s, g.brake, key_label) +
                        (triggers ? " (a controller's triggers part way give part throttle and brake)" : "") + ". Shift up: " +
-                       button_and_inputs(s, g.upshift) + ", down: " + button_and_inputs(s, g.downshift) + ". Nitrous: " +
-                       button_and_inputs(s, g.nitrous1) + ", two at once: " + button_and_inputs(s, g.nitrous2) +
-                       ". Steer: the left stick (keys " + inputs_for(s, kCtlLeftLeft, false) + " and " + inputs_for(s, kCtlLeftRight, false) +
-                       "). Menus: " + button_name(confirm) + " (" + inputs_for(s, confirm, false) + ") to confirm, " + button_name(back) + " (" +
-                       inputs_for(s, back, false) + ") to go back.";
+                       button_and_inputs(s, g.upshift, key_label) + ", down: " + button_and_inputs(s, g.downshift, key_label) + ". Nitrous: " +
+                       button_and_inputs(s, g.nitrous1, key_label) + ", two at once: " + button_and_inputs(s, g.nitrous2, key_label) +
+                       ". Steer: the left stick (keys " + inputs_for(s, kCtlLeftLeft, false, key_label) + " and " + inputs_for(s, kCtlLeftRight, false, key_label) +
+                       "). Menus: " + button_name(confirm) + " (" + inputs_for(s, confirm, false, key_label) + ") to confirm, " + button_name(back) + " (" +
+                       inputs_for(s, back, false, key_label) + ") to go back.";
     return text;
 }
 
-std::string start_hint(const Settings& s, int game_config) {
+std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label) {
     const GameLayout& g = layout_of(game_config);
     const auto key = [&](Control c) {
-        const std::string keys = inputs_for(s, c, false);
+        const std::string keys = inputs_for(s, c, false, key_label);
         return button_name(c) + " (" + (keys == "no key" ? keys : "key " + keys) + ")";
     };
     return "F1 or Esc (controller: Back + Start): settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
@@ -649,8 +656,9 @@ std::string settings_text(const Settings& s) {
         "# quotes (device = \"Speakers #2\"), and a quote inside those twice.\n"
         "\n"
         "[display]\n"
-        "# Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or at a multiple of 60 Hz with\n"
-        "# match_refresh; and on which display (its name; empty: the main one).\n"
+        "# Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or, with match_refresh on a\n"
+        "# display whose refresh isn't a multiple of 60 Hz, a real full-screen mode switch to one that is; and on which\n"
+        "# display (its name; empty: the main one).\n"
         "fullscreen = " + std::string(b(s.fullscreen)) + "\n"
         "monitor = " + q(s.monitor) + "\n"
         "# The picture's size: integer (whole multiples of the game's, the sharpest), fit (the largest that\n"
@@ -683,7 +691,7 @@ std::string settings_text(const Settings& s) {
         "# frame's more latency.\n"
         "interpolate = " + b(s.interpolate) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
-        "# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.\n"
+        "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
         "smaa = " + b(s.smaa) + "\n"
         "fsr = " + b(s.fsr) + "\n"
         "# fsr3: AMD FSR 3 on the race's 3D scene, before its HUD: off, native (anti-aliasing at the render resolution),\n"

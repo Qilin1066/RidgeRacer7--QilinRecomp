@@ -46,10 +46,14 @@ struct Binding {
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
     bool operator==(const Binding&) const = default;
 };
+// A key as the player's keyboard layout names it, from the name the file keeps (SDL's scancode name, the US
+// layout's: "Z" is the key at that place, which is "W" on an AZERTY keyboard and "Y" on a QWERTZ one). The menu
+// passes one that asks SDL; empty: the file's name as it is (this file doesn't use SDL).
+using KeyLabel = std::function<std::string(const std::string&)>;
 // As the file writes it ("pad:A", "key:Space", "mouse"), and as the menu
-// shows it ("Pad A", "Space", "Mouse").
+// shows it ("Pad A", "Space", "Mouse"; a key by `key_label`).
 std::string binding_text(const Binding& b);
-std::string binding_label(const Binding& b);
+std::string binding_label(const Binding& b, const KeyLabel& key_label = {});
 // The pad buttons that can be bound, by the file's names (null if it isn't one).
 const char* pad_button_name(uint32_t bit);
 // Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F11 (full screen).
@@ -90,7 +94,9 @@ const ConsoleSettings& console_settings();
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
-    bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
+    // Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or with match_refresh, where the
+    // desktop's refresh isn't a multiple of 60 Hz, a mode switch to one that is.
+    bool fullscreen = false;
     std::string monitor;              // the display's name (empty: the main one)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
@@ -149,9 +155,10 @@ Settings default_settings();
 // report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
 // `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a
 // new save's A (cross accelerates, square brakes; D and E put them on R2 and L2) and says the game's options change
-// it. The keys and pad buttons named are the ones `s` binds to those buttons now. The start hint's short form too.
-std::string driving_help(const Settings& s, int game_config);
-std::string start_hint(const Settings& s, int game_config);
+// it. The keys and pad buttons named are the ones `s` binds to those buttons now (keys by `key_label`). The start
+// hint's short form too.
+std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label = {});
+std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label = {});
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The console's settings in the SDK's numbers.

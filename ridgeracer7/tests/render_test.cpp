@@ -303,6 +303,16 @@ void test_dxt() {
                     CHECK(texel(t, x, y) == colors[(block[4 + y] >> (2 * x)) & 3]);
         }
     }
+    for (const bool red_first : {false, true}) {
+        std::vector<uint8_t> block{0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0};
+        if (!red_first) {
+            std::swap(block[0], block[2]);
+            std::swap(block[1], block[3]);
+        }
+        const auto t = decode(unit(kDxt1, 4, 4, 0, kIdentity), block);
+        const auto colour = red_first ? Rgba{255, 0, 0, 255} : Rgba{0, 0, 255, 255};
+        for (unsigned i = 0; i < 16; ++i) CHECK(texel(t, i % 4, i / 4) == colour);
+    }
     // With the first endpoint not above the second: three colours and transparent black.
     {
         const std::vector<uint8_t> memory{0x1f, 0x00, 0x00, 0xf8, 0xe4, 0x00, 0x00, 0x00};

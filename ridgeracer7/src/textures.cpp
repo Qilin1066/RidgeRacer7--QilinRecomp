@@ -123,6 +123,11 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bo
     uint8_t palette[4][4];
     const auto rgb = [](uint32_t c, uint8_t* out) { out[0] = 255, out[1] = expand(c >> 11, 5), out[2] = expand(c >> 5, 6), out[3] = expand(c, 5); };
     rgb(c0, palette[0]);
+    if (f == kDxt1 && indices == 0) {
+        // Every texel selects the first color, whatever the other endpoint.
+        for (unsigned i = 0; i < 16; ++i) std::memcpy(argb[i], palette[0], 4);
+        return;
+    }
     rgb(c1, palette[1]);
     const bool four = f != kDxt1 || c0 > c1;  // DXT3 and 5 always take four colours
     for (unsigned k = 1; k < 4; ++k) {

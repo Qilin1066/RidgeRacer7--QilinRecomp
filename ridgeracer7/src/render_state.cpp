@@ -103,6 +103,38 @@ static bool can_use_unsigned_index_minmax() {
 #endif
 }
 
+template <bool Restart>
+static IndexRange read_indices16_sse41(uint32_t* out, const uint8_t* from, uint32_t count, uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    const auto marker = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
+    const auto zero = _mm_setzero_si128(), ones = _mm_set1_epi16(-1);
+    __m128i low = ones, high = zero, found = zero;
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 2));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = Restart ? _mm_cmpeq_epi16(v, marker) : zero;
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
+        low = _mm_min_epu16(low, marked);
+        high = _mm_max_epu16(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    const uint32_t lowest = _mm_extract_epi16(_mm_minpos_epu16(low), 0);
+    const uint32_t highest = UINT16_MAX - _mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(high, ones)), 0);
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 2, count - i, true, Restart, restart_index);
+    if constexpr (Restart) {
+        // The all-marker minimum and a genuine 0xffff coincide, so consult the maximum too.
+        if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    } else {
+        range.lowest = std::min(range.lowest, lowest);
+    }
+    range.highest = std::max(range.highest, highest);
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+
 static IndexRange read_indices32_sse41(uint32_t* out, const uint8_t* from, uint32_t count, bool restart,
                                        uint32_t restart_index) {
     const auto swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
@@ -139,6 +171,12 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     IndexRange r;
 #if RR7_INDICES_SSE2
     if (sixteen) {
+#if defined(RR7_INDICES_SSE41)
+        if (count >= 64 && can_use_unsigned_index_minmax()) {
+            if (restart && restart_index <= UINT16_MAX) return read_indices16_sse41<true>(out, from, count, restart_index);
+            return read_indices16_sse41<false>(out, from, count, restart_index);
+        }
+#endif
         if (restart && restart_index <= UINT16_MAX) return read_indices16<true>(out, from, count, restart_index);
         return read_indices16<false>(out, from, count, restart_index);
     }

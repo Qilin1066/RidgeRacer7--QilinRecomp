@@ -961,7 +961,22 @@ void cellVdecGetPicItem(Cpu& c) {
 // A picture as A, R, G, B bytes, rows packed: YUV taken as limited range, in fixed point with 16 bits of fraction, BT.601
 // (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
 void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
-    const int32_t ry = 76309, rv = matrix ? 117489 : 104597, gu = matrix ? -13975 : -25675, gv = matrix ? -34925 : -53279, bu = matrix ? 138438 : 132201;
+    constexpr int32_t ry = 76309;
+    struct ChromaTerms { int32_t color, green; };
+    struct ChromaMatrix { std::array<ChromaTerms, 256> u, v; };
+    static constexpr auto matrices = [] {
+        std::array<ChromaMatrix, 2> tables{};
+        for (int32_t byte = 0; byte < 256; ++byte) {
+            const int32_t offset = byte - 128;
+            const auto i = static_cast<size_t>(byte);
+            tables[0].u[i] = {132201 * offset, -25675 * offset};
+            tables[0].v[i] = {104597 * offset, -53279 * offset};
+            tables[1].u[i] = {138438 * offset, -13975 * offset};
+            tables[1].v[i] = {117489 * offset, -34925 * offset};
+        }
+        return tables;
+    }();
+    const ChromaMatrix& terms = matrices[matrix != 0];
     const auto clamp = [](int32_t v) { return static_cast<uint32_t>(std::clamp(v, 0, 255)); };
     const uint32_t width = static_cast<uint32_t>(p.width);
     constexpr bool kLittle = std::endian::native == std::endian::little;
@@ -985,14 +1000,14 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
         for (; x + 3 < width; x += 4) {
-            const int32_t u0 = u[x / 2] - 128, u1 = u[x / 2 + 1] - 128;
-            const int32_t v0 = v[x / 2] - 128, v1 = v[x / 2 + 1] - 128;
+            const auto u0 = terms.u[u[x / 2]], u1 = terms.u[u[x / 2 + 1]];
+            const auto v0 = terms.v[v[x / 2]], v1 = terms.v[v[x / 2 + 1]];
             const auto coefficients = [](int32_t first, int32_t second) {
                 return _mm_set_epi32(second, second, first, first);
             };
-            const __m128i red_uv = coefficients(rv * v0, rv * v1);
-            const __m128i green_uv = coefficients(gu * u0 + gv * v0, gu * u1 + gv * v1);
-            const __m128i blue_uv = coefficients(bu * u0, bu * u1);
+            const __m128i red_uv = coefficients(v0.color, v1.color);
+            const __m128i green_uv = coefficients(u0.green + v0.green, u1.green + v1.green);
+            const __m128i blue_uv = coefficients(u0.color, u1.color);
             for (unsigned i = 0; i < Rows; ++i) {
                 int32_t packed_y;
                 std::memcpy(&packed_y, luma[i] + x, 4);
@@ -1013,8 +1028,8 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         }
 #endif
         for (; x < width; ++x) {
-            const int32_t U = u[x / 2] - 128, V = v[x / 2] - 128;
-            const int32_t red = rv * V + 32768, green = gu * U + gv * V + 32768, blue = bu * U + 32768;
+            const auto U = terms.u[u[x / 2]], V = terms.v[v[x / 2]];
+            const int32_t red = V.color + 32768, green = U.green + V.green + 32768, blue = U.color + 32768;
             for (unsigned i = 0; i < Rows; ++i) {
                 const int32_t Y = (luma[i][x] - 16) * ry;
                 const uint32_t q = word(alpha, clamp((Y + red) >> 16), clamp((Y + green) >> 16), clamp((Y + blue) >> 16));

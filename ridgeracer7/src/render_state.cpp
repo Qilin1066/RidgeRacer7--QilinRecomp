@@ -192,17 +192,40 @@ std::string what(const char* format, uint32_t value) {
 // takes a fan triangle's last, its first-vertex convention the triangle's second; a polygon's is always its first.)
 void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provoking, std::vector<uint32_t>& out) {
     const size_t m = s.size();
-    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
-    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { out.insert(out.end(), {a, b, c}); };
+    if (primitive == 1) {
+        out.insert(out.end(), s.begin(), s.end());
+        return;
+    }
+
+    size_t count;
     switch (primitive) {
-    case 1: out.insert(out.end(), s.begin(), s.end()); break;
+    case 2: count = m / 2 * 2; break;
+    case 3: count = m >= 2 ? m * 2 : 0; break;
+    case 4: count = m >= 2 ? (m - 1) * 2 : 0; break;
+    case 5: count = m / 3 * 3; break;
+    case 6:
+    case 7:
+    case 10: count = m >= 3 ? (m - 2) * 3 : 0; break;
+    case 8: count = m / 4 * 6; break;
+    case 9: count = m >= 4 ? (m / 2 - 1) * 6 : 0; break;
+    default: return;
+    }
+    if (!count) return;
+
+    const size_t begin = out.size();
+    out.resize(begin + count);
+    uint32_t* next = out.data() + begin;
+    const auto line = [&](uint32_t a, uint32_t b) { *next++ = a; *next++ = b; };
+    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
+    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { *next++ = a; *next++ = b; *next++ = c; };
+    switch (primitive) {
     case 2:
-        for (size_t v = 0; v + 2 <= m; v += 2) last ? out.insert(out.end(), {s[v + 1], s[v]}) : out.insert(out.end(), {s[v], s[v + 1]});
+        for (size_t v = 0; v + 2 <= m; v += 2) last ? line(s[v + 1], s[v]) : line(s[v], s[v + 1]);
         break;
     case 3:  // Line loop: the strip plus a segment from the last vertex back to the first.
     case 4:
-        for (size_t v = 1; v < m; ++v) last ? out.insert(out.end(), {s[v], s[v - 1]}) : out.insert(out.end(), {s[v - 1], s[v]});
-        if (primitive == 3 && m >= 2) last ? out.insert(out.end(), {s.front(), s.back()}) : out.insert(out.end(), {s.back(), s.front()});
+        for (size_t v = 1; v < m; ++v) last ? line(s[v], s[v - 1]) : line(s[v - 1], s[v]);
+        if (primitive == 3 && m >= 2) last ? line(s.front(), s.back()) : line(s.back(), s.front());
         break;
     case 5:
         for (size_t v = 0; v + 3 <= m; v += 3) last ? tri(s[v + 2], s[v], s[v + 1]) : tri(s[v], s[v + 1], s[v + 2]);

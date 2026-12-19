@@ -357,7 +357,8 @@ uint32_t ring_room(Es& e, uint32_t size) {
     return e.used_from - e.used_to > size ? e.memory + e.used_to : 0;
 }
 
-// One access unit cut from the stream: into the ring (waiting for room), announced to the game.
+// One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
+// if the stream resets while waiting, and copy it under the lock before running the guest callback.
 void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
     if (e.memory_size < 16 || size > e.memory_size - 16)
         fatal("a film's access unit of %u bytes, larger than its stream's memory (%u)", size, e.memory_size);
@@ -391,8 +392,7 @@ void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
             fatal("FFmpeg's MPEG video parser did not consume a film's stream");
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
-            const std::vector<uint8_t> unit(out, out + out_size);  // (the parser's buffer is its own)
-            found(cpu, d, e, unit.data(), static_cast<uint32_t>(unit.size()), lock);
+            found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock);
             if (d.closing || e.disabled || e.resets != reset) return;
         }
         if (end && size == 0 && out_size == 0) break;
@@ -409,8 +409,7 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         if (f[0] != 0x0f || f[1] != 0xd0) fatal("a film's sound stream has no frame header where one should be");
         const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
         if (e.pending.size() - at < bytes) break;
-        const std::vector<uint8_t> unit(f, f + bytes);  // (found lets go of the lock: the game may reset the stream meanwhile)
-        found(cpu, d, e, unit.data(), bytes, lock);
+        found(cpu, d, e, f, bytes, lock);
         // (Reset meanwhile: what was pending is gone, and `at` is past its end.)
         if (d.closing || e.disabled || e.resets != resets) return;
         at += bytes;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -14,13 +15,21 @@
 
 namespace rr7 {
 
+template <class Index>
+static Index load_guest_index(const uint8_t* from) {
+    Index value;
+    std::memcpy(&value, from, sizeof value);
+    if constexpr (std::endian::native == std::endian::little) return std::byteswap(value);
+    return value;
+}
+
 IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     static_assert(kRestart == UINT32_MAX);
     IndexRange r;
     uint32_t restarts = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t v = sixteen ? uint32_t{from[2 * i]} << 8 | from[2 * i + 1]
-                                   : uint32_t{from[4 * i]} << 24 | uint32_t{from[4 * i + 1]} << 16 | uint32_t{from[4 * i + 2]} << 8 | from[4 * i + 3];
+        const uint32_t v = sixteen ? load_guest_index<uint16_t>(from + 2 * size_t{i})
+                                   : load_guest_index<uint32_t>(from + 4 * size_t{i});
         const uint32_t is = restart && v == restart_index ? UINT32_MAX : 0;  // (all ones where it is a restart: kRestart)
         out[i] = v | is;
         r.lowest = std::min(r.lowest, v | is), r.highest = std::max(r.highest, v & ~is), restarts |= is;

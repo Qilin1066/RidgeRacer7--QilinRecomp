@@ -208,16 +208,12 @@ inline void add_range(RsxState& s, uint32_t first, uint32_t count, bool indexed)
     s.ranges.push_back({first, count, indexed});
 }
 
-// One method with one argument. `Acts` has what the RSX's thread does itself: draw(first, count, indexed, at) for each
+// One non-state method with one argument. `Acts` has what the RSX's thread does itself: draw(first, count, indexed, at) for each
 // range at SET_BEGIN_END's end, inline_word(index, word, at) for NV308A's COLOR words, method(method, argument, at) for
 // every other method.
 template <class Acts>
-void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
+void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
     using qilin::rt::fatal;
-    if (is_state(method)) {
-        s.state[method / 4] = argument;
-        return;
-    }
     if (method >= 0xa400 && method < 0xa600) {  // NV308A COLOR: an inline transfer's words
         acts.inline_word((method - 0xa400) / 4, argument, at);
         return;
@@ -267,6 +263,12 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
     }
 }
 
+template <class Acts>
+void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
+    if (is_state(method)) s.state[method / 4] = argument;
+    else run_non_state_method(s, method, argument, at, acts);
+}
+
 // A command's methods: `count` arguments (big-endian, at `args`) from `method` on, or all to `method` (`same`), as
 // run_method would run them one by one. Runs of state methods are stored in one pass (all to the one method: its last
 // argument), as are words of the vertex programs and their constants; the rest go one at a time.
@@ -312,7 +314,16 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             i += n;
             continue;
         }
-        run_method(s, m, load_be32(args + 4 * i), at, acts);
+        if (same && s.primitive && (m == 0x1814 || m == 0x1824)) {
+            // Repeated DRAW_ARRAYS or DRAW_INDEX_ARRAY in a single primitive.
+            const bool indexed = m == 0x1824;
+            for (; i < count; ++i) {
+                const uint32_t argument = load_be32(args + 4 * i);
+                add_range(s, argument & 0xffffffu, (argument >> 24) + 1, indexed);
+            }
+            return;
+        }
+        run_non_state_method(s, m, load_be32(args + 4 * i), at, acts);
         ++i;
     }
 }

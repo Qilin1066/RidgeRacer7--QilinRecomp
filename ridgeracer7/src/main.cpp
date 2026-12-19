@@ -139,13 +139,16 @@ std::filesystem::path starting_file(const std::filesystem::path& folder) { retur
 rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed) {
     rr7::HostInput in;
     in.buttons = display.buttons();
-    in.key_down = [&](int code) { return display.key_down(code); };
+    const auto keyboard = display.keyboard_state();
+    in.key_down = [&](int code) { return keyboard.down(code); };
     display.left_stick(in.left_x, in.left_y);
     display.right_stick(in.right_x, in.right_y);
     display.triggers(in.left_trigger, in.right_trigger);
     rr7::PadState pad = rr7::compose(controls, in);
-    pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
-    for (size_t i = 0; i < std::size(pad.pressure); ++i) pad.pressure[i] = std::max(pad.pressure[i], pressed.pressure[i]);
+    if (pressed.digital1 || pressed.digital2) {
+        pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
+        for (size_t i = 0; i < std::size(pad.pressure); ++i) pad.pressure[i] = std::max(pad.pressure[i], pressed.pressure[i]);
+    }
     return pad;
 }
 
@@ -432,7 +435,8 @@ int main(int argc, char** argv) {
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
-    rr7::set_audio_volume(settings.volume, false);
+    std::pair published_volume{settings.volume, false};
+    rr7::set_audio_volume(published_volume.first, published_volume.second);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
     host::Display::Options o;
@@ -657,6 +661,7 @@ int main(int argc, char** argv) {
             }
         }
     }).detach();
+    rr7::PadState published_pad;
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
@@ -693,7 +698,11 @@ int main(int argc, char** argv) {
             if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
-        rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
+        const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};
+        if (volume != published_volume) {
+            rr7::set_audio_volume(volume.first, volume.second);
+            published_volume = volume;
+        }
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
@@ -731,10 +740,11 @@ int main(int argc, char** argv) {
                     (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
-            if (quiet || menu.is_open()) {  // (the menu's input isn't the game's)
-                rr7::set_pad_state(pressed);
-            } else {
-                rr7::set_pad_state(read_pad(display, controls, pressed));
+            // The menu's input does not reach the game.
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed);
+            if (current != published_pad) {
+                rr7::set_pad_state(current);
+                published_pad = current;
             }
         }
         // A dialog of the system's that asks the player something: a message box of the host's, over the window.

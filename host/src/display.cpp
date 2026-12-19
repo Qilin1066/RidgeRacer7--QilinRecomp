@@ -951,12 +951,14 @@ bool Display::poll() {
         // The triggers and the stick as a D-pad press at half travel and let go a little below it (analog.hpp), so an
         // axis resting near half travel doesn't chatter and skip a menu cursor along.
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
+        const int left_trigger = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        const int right_trigger = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
         uint32_t axis = 0;
         const auto axis_bit = [&](int value, uint32_t bit) {
             if (axis_pressed(value, 50, (pad.axis_held & bit) != 0)) axis |= bit;
         };
-        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), kPadLT);
-        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), kPadRT);
+        axis_bit(left_trigger, kPadLT);
+        axis_bit(right_trigger, kPadRT);
         if (d.stick_as_dpad) {
             axis_bit(-x, kPadLeft);
             axis_bit(x, kPadRight);
@@ -974,8 +976,8 @@ bool Display::poll() {
         };
         stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
         stick(x, y, d.left_x, d.left_y);
-        d.left_trigger = std::max(d.left_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
-        d.right_trigger = std::max(d.right_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
+        d.left_trigger = std::max(d.left_trigger, std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f));
+        d.right_trigger = std::max(d.right_trigger, std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f));
         // Use the first controller with a readable, finite sample.
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};
@@ -992,13 +994,15 @@ bool Display::poll() {
         }
     }
     // (The mouse's buttons only while it is over this window: a click on another window isn't the game's.)
-    const SDL_MouseButtonFlags mouse = SDL_GetMouseFocus() == d.window ? ((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) : SDL_MouseButtonFlags{0};
+    const bool mouse_here = SDL_GetMouseFocus() == d.window;
+    const SDL_MouseButtonFlags physical_mouse = mouse_here ? SDL_GetMouseState(nullptr, nullptr) : 0;
+    const SDL_MouseButtonFlags mouse = mouse_here ? (physical_mouse & ~d.consumed_mouse) | mouse_pressed : 0;
     if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
     d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
-    if (SDL_GetMouseFocus() == d.window)
-        d.menu_mouse_buttons |= SDL_GetMouseState(nullptr, nullptr);
+    if (mouse_here)
+        d.menu_mouse_buttons |= physical_mouse;
     else
         d.menu_mouse_buttons = 0;
     d.buttons = b;
@@ -1016,10 +1020,19 @@ int Display::key_code(const char* name) const {
     return sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc);
 }
 bool Display::key_down(int code) const {
-    if (impl_->window == nullptr || code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT || !focused()) return false;
+    if (code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT) return false;
+    return keyboard_state().down(code);
+}
+Display::KeyboardState Display::keyboard_state() const {
+    static_assert(SDL_SCANCODE_UNKNOWN == 0);
+    KeyboardState state;
+    if (impl_->window == nullptr || !focused()) return state;
     int n = 0;
     const bool* k = SDL_GetKeyboardState(&n);
-    return impl_->tapped_keys[code] || (k && code < n && k[code] && !impl_->consumed_keys[code]);
+    state.tapped_ = impl_->tapped_keys;
+    state.consumed_ = impl_->consumed_keys;
+    if (k && n > 0) state.held_ = {k, static_cast<size_t>(n)};
+    return state;
 }
 void Display::right_stick(float& x, float& y) const {
     x = impl_->stick_x;

@@ -90,6 +90,19 @@ void encode_interleaved_float4(const uint8_t* p, size_t stride, uint32_t count, 
 
 #endif
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void encode_interleaved_float2(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
+    for (uint32_t v = 0; v < count; ++v, p += stride, out += 8) {
+        // Swap the pair's bytes in one word, then restore the two components' order.
+        uint64_t pair;
+        std::memcpy(&pair, p, sizeof pair);
+        pair = std::rotl(std::byteswap(pair), 32);
+        std::memcpy(out, &pair, sizeof pair);
+    }
+}
+
 template <uint32_t Bytes, uint32_t Size, uint32_t One>
 void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     using Word = std::conditional_t<Bytes == 4, uint32_t, std::conditional_t<Bytes == 2, uint16_t, uint8_t>>;
@@ -142,6 +155,7 @@ void encode_attributes(uint8_t f, const uint8_t* p, size_t stride, uint32_t coun
     switch (f & 0xf) {
     case 1: return encode_type<2, 0x7fff>(size, p, stride, count, out);  // S1: 1.0 is 32767
     case 2:  // F (three floats are a format of their own)
+        if (size == 2 && stride != 8) return encode_interleaved_float2(p, stride, count, out);
 #if defined(__SSE2__) || defined(_M_X64)
         if (size == 4) {
             if (stride == 16) return encode_packed<uint32_t>(p, size_t{count} * 4, out);

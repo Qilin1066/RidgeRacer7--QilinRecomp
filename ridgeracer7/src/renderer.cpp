@@ -524,14 +524,16 @@ class CheckedPages {
 public:
     void mark(uint64_t batch, uint32_t address, uint64_t bytes) {
         if (batch != batch_) {
-            if (any_) std::ranges::fill(bits_, 0);
+            if (any_) std::fill(bits_.data() + dirty_first_, bits_.data() + dirty_end_, 0);
             batch_ = batch, any_ = false;
         }
         if (bytes == 0) return;
-        any_ = true;
         const uint64_t first = address >> kShift;
         const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
         const size_t first_word = static_cast<size_t>(first >> 6), last_word = static_cast<size_t>(last >> 6);
+        dirty_first_ = any_ ? std::min(dirty_first_, first_word) : first_word;
+        dirty_end_ = any_ ? std::max(dirty_end_, last_word + 1) : last_word + 1;
+        any_ = true;
         if (first == last) {
             bits_[first_word] |= uint64_t{1} << (first & 63);
             return;
@@ -558,6 +560,7 @@ private:
     static constexpr unsigned kShift = 12;
     std::vector<uint64_t> bits_ = std::vector<uint64_t>((uint64_t{1} << (32 - kShift)) / 64);
     uint64_t batch_ = UINT64_MAX;
+    size_t dirty_first_ = 0, dirty_end_ = 0;
     bool any_ = false;
 };
 

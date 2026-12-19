@@ -306,16 +306,17 @@ constexpr uint64_t kDmuxEmpty = 0x80610204u;
 constexpr uint64_t kDmuxSequence = 0x80610202u, kDmuxFatal = 0x80610205u;
 constexpr size_t kInfoSlots = 64;
 
-struct Au {
-    uint32_t address = 0, size = 0;  // in the stream's memory
-    uint32_t info = 0;               // its CellDmuxAuInfo, in guest memory
-};
+static_assert(std::has_single_bit(kInfoSlots));
+
+struct Demuxer;
 struct Es {
-    uint32_t handle = 0, demuxer = 0;
+    uint32_t handle = 0;
+    Demuxer* demuxer = nullptr;  // valid while the stream is registered under g_mutex
     uint32_t id = 0, sub = 0;          // the filter: program stream id and sub-id
     uint32_t memory = 0, memory_size = 0, used_from = 0, used_to = 0;  // a ring of access units in the game's memory
     uint32_t callback = 0, argument = 0, message = 0;
-    std::deque<Au> ready, taken;       // found and not yet got; got and not yet released
+    std::array<uint32_t, kInfoSlots> unit_addresses{};
+    uint32_t ready = 0, taken = 0;     // awaiting delivery and awaiting release
     std::vector<uint8_t> pending;      // buffered audio, with a consumed prefix retained until compaction
     size_t pending_from = 0;
     AVCodecParserContext* parser = nullptr;
@@ -334,7 +335,7 @@ struct Es {
 };
 struct Demuxer {
     uint32_t handle = 0, callback = 0, argument = 0, message = 0;
-    std::map<uint32_t, std::shared_ptr<Es>> es;  // by handle
+    std::vector<std::shared_ptr<Es>> es;  // in handle order
     struct Chunk { uint32_t address, size; uint64_t user; };
     std::deque<Chunk> chunks;
     uint64_t user = 0;  // supplemental information for the chunk in progress
@@ -349,8 +350,9 @@ uint32_t g_next_handle = 0x0d000001u;
 
 // Room for an access unit of `size` bytes in the stream's ring, or 0.
 uint32_t ring_room(Es& e, uint32_t size) {
-    if (e.ready.size() + e.taken.size() >= kInfoSlots) return 0;
-    if (e.ready.empty() && e.taken.empty()) e.used_from = e.used_to = 0;
+    const uint32_t occupied = e.ready + e.taken;
+    if (occupied >= kInfoSlots) return 0;
+    if (!occupied) e.used_from = e.used_to = 0;
     if (e.used_to >= e.used_from) {
         if (e.memory_size - e.used_to >= size) return e.memory + e.used_to;
         if (e.used_from > size) return e.memory;  // wrap
@@ -370,10 +372,12 @@ void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
     if (d.closing || e.disabled || reset != e.resets) return;
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
-    Au au{at, size, e.info_slots + 32 * (e.next_slot++ % static_cast<uint32_t>(kInfoSlots))};
-    std::memset(guest_memory() + au.info, 0, 32);
-    store32(au.info, at), store32(au.info + 4, size);
-    e.ready.push_back(au);
+    const auto slot = e.next_slot++ % kInfoSlots;
+    const uint32_t info = e.info_slots + 32 * static_cast<uint32_t>(slot);
+    std::memset(guest_memory() + info, 0, 32);
+    store32(info, at), store32(info + 4, size);
+    e.unit_addresses[slot] = at;
+    ++e.ready;
     store32(e.message, 0);  // an access unit found
     put64(e.message + 8, d.user);
     lock.unlock();
@@ -477,7 +481,7 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
     for (const auto& [code, payload] : packets) {
         if (d.closing) break;
         // Hold the matching streams while guest callbacks can disable them or change the stream list.
-        for (const auto& [handle, e] : d.es) {
+        for (const auto& e : d.es) {
             const bool matches = code == 0xb9 ? e->parser != nullptr : e->id == code && (code != 0xbd || e->sub == payload[0]);
             if (matches) streams.push_back(e);
         }
@@ -526,17 +530,6 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     }
 }
 
-std::shared_ptr<Demuxer> demuxer_of(uint32_t handle) {
-    const auto it = g_demuxers.find(handle);
-    if (it == g_demuxers.end()) fatal("a demultiplexer %08x that was never opened", handle);
-    return it->second;
-}
-std::shared_ptr<Es> es_of(uint32_t handle) {
-    const auto it = g_es.find(handle);
-    if (it == g_es.end()) fatal("a demultiplexer's stream %08x that was never enabled", handle);
-    return it->second;
-}
-
 // cellDmuxQueryAttr(CellDmuxType*, CellDmuxAttr* {memory size, version upper, lower}): this demultiplexer keeps nothing
 // in the game's memory but a few messages.
 void cellDmuxQueryAttr(Cpu& c) {
@@ -582,9 +575,9 @@ void cellDmuxClose(Cpu& c) {
         d->thread.join();
     }
     const std::lock_guard lock(g_mutex);
-    for (auto& [handle, e] : d->es) {
+    for (const auto& e : d->es) {
         e->disabled = true;
-        g_es.erase(handle);
+        g_es.erase(e->handle);
     }
     g_demuxers.erase(d->handle);
     c.r[3] = kOk;
@@ -642,8 +635,10 @@ void cellDmuxEnableEs(Cpu& c) {
         if (!e->parser || !e->parser_context) fatal("FFmpeg's MPEG video parser can't be made");
     }
     e->handle = g_next_handle++;
-    e->demuxer = d->handle;
-    d->es[e->handle] = e;
+    e->demuxer = d.get();
+    const auto position = std::ranges::lower_bound(d->es, e->handle, {}, &Es::handle);
+    if (position != d->es.end() && (*position)->handle == e->handle) *position = e;
+    else d->es.insert(position, e);
     g_es[e->handle] = e;
     store32(result, e->handle);
     c.r[3] = kOk;
@@ -651,36 +646,39 @@ void cellDmuxEnableEs(Cpu& c) {
 // cellDmuxDisableEs(es), cellDmuxResetEs(es): its access units dropped (and with Disable, the stream).
 void cellDmuxResetEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
+    const auto& e = it->second;
     if (e->parser) {
         auto* parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
         if (!parser) { c.r[3] = kDmuxFatal; return; }
         av_parser_close(e->parser);
         e->parser = parser;
     }
-    e->dropped += static_cast<uint32_t>(e->taken.size());
-    e->ready.clear(), e->taken.clear(), e->pending.clear();
+    e->dropped += e->taken;
+    e->ready = e->taken = 0;
+    e->pending.clear();
     e->pending_from = 0;
     ++e->resets;
-    demuxer_of(e->demuxer)->changed.notify_all();
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 void cellDmuxDisableEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    const auto d = demuxer_of(e->demuxer);
+    const auto& e = it->second;
+    Demuxer& d = *e->demuxer;
     e->disabled = true;
-    d->es.erase(e->handle);
-    g_es.erase(e->handle);
-    d->changed.notify_all();
+    std::erase(d.es, e);
+    g_es.erase(it);
+    d.changed.notify_all();
     c.r[3] = kOk;
 }
 // cellDmuxGetAu(es, CellDmuxAuInfo** info, void** specific info): the next access unit found, now the game's.
@@ -692,14 +690,14 @@ void cellDmuxGetAu(Cpu& c) {
     const auto& e = it->second;
     // None found (yet, or no longer: the game resets the stream when a film is skipped, and may ask once more): empty, as
     // the library answers. (This stopped the game here once, in one run of four, as a film was skipped.)
-    if (e->ready.empty()) {
+    if (!e->ready) {
         c.r[3] = kDmuxEmpty;
         return;
     }
-    const Au au = e->ready.front();
-    e->ready.pop_front();
-    e->taken.push_back(au);
-    store32(info, au.info);
+    const uint32_t slot = (e->next_slot - e->ready) % kInfoSlots;
+    --e->ready;
+    ++e->taken;
+    store32(info, e->info_slots + 32 * slot);
     if (specific) store32(specific, 0);
     c.r[3] = kOk;
 }
@@ -709,7 +707,7 @@ void cellDmuxReleaseAu(Cpu& c) {
     const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
     if (it == g_es.end()) { c.r[3] = kDmuxArgument; return; }
     const auto& e = it->second;
-    if (e->taken.empty()) {
+    if (!e->taken) {
         // One the game got before it reset the stream, which dropped it: its room is free already. (The game's player can
         // reset as it skips a film while its decoding thread still holds a unit: seen once in a scripted run through the
         // menus, which stopped here.) Only when none got since is outstanding: taking the count first would, if the game
@@ -720,10 +718,10 @@ void cellDmuxReleaseAu(Cpu& c) {
         c.r[3] = kOk;
         return;
     }
-    e->taken.pop_front();
-    const Au* next = !e->taken.empty() ? &e->taken.front() : !e->ready.empty() ? &e->ready.front() : nullptr;
-    e->used_from = next ? next->address - e->memory : e->used_to;
-    demuxer_of(e->demuxer)->changed.notify_all();
+    --e->taken;
+    const uint32_t occupied = e->taken + e->ready;
+    e->used_from = occupied ? e->unit_addresses[(e->next_slot - occupied) % kInfoSlots] - e->memory : e->used_to;
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 
@@ -961,7 +959,22 @@ void cellVdecGetPicItem(Cpu& c) {
 // A picture as A, R, G, B bytes, rows packed: YUV taken as limited range, in fixed point with 16 bits of fraction, BT.601
 // (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
 void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
-    const int32_t ry = 76309, rv = matrix ? 117489 : 104597, gu = matrix ? -13975 : -25675, gv = matrix ? -34925 : -53279, bu = matrix ? 138438 : 132201;
+    constexpr int32_t ry = 76309;
+    struct ChromaTerms { int32_t color, green; };
+    struct ChromaMatrix { std::array<ChromaTerms, 256> u, v; };
+    static constexpr auto matrices = [] {
+        std::array<ChromaMatrix, 2> tables{};
+        for (int32_t byte = 0; byte < 256; ++byte) {
+            const int32_t offset = byte - 128;
+            const auto i = static_cast<size_t>(byte);
+            tables[0].u[i] = {132201 * offset, -25675 * offset};
+            tables[0].v[i] = {104597 * offset, -53279 * offset};
+            tables[1].u[i] = {138438 * offset, -13975 * offset};
+            tables[1].v[i] = {117489 * offset, -34925 * offset};
+        }
+        return tables;
+    }();
+    const ChromaMatrix& terms = matrices[matrix != 0];
     const auto clamp = [](int32_t v) { return static_cast<uint32_t>(std::clamp(v, 0, 255)); };
     const uint32_t width = static_cast<uint32_t>(p.width);
     constexpr bool kLittle = std::endian::native == std::endian::little;
@@ -985,14 +998,14 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
         for (; x + 3 < width; x += 4) {
-            const int32_t u0 = u[x / 2] - 128, u1 = u[x / 2 + 1] - 128;
-            const int32_t v0 = v[x / 2] - 128, v1 = v[x / 2 + 1] - 128;
+            const auto u0 = terms.u[u[x / 2]], u1 = terms.u[u[x / 2 + 1]];
+            const auto v0 = terms.v[v[x / 2]], v1 = terms.v[v[x / 2 + 1]];
             const auto coefficients = [](int32_t first, int32_t second) {
                 return _mm_set_epi32(second, second, first, first);
             };
-            const __m128i red_uv = coefficients(rv * v0, rv * v1);
-            const __m128i green_uv = coefficients(gu * u0 + gv * v0, gu * u1 + gv * v1);
-            const __m128i blue_uv = coefficients(bu * u0, bu * u1);
+            const __m128i red_uv = coefficients(v0.color, v1.color);
+            const __m128i green_uv = coefficients(u0.green + v0.green, u1.green + v1.green);
+            const __m128i blue_uv = coefficients(u0.color, u1.color);
             for (unsigned i = 0; i < Rows; ++i) {
                 int32_t packed_y;
                 std::memcpy(&packed_y, luma[i] + x, 4);
@@ -1013,8 +1026,8 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         }
 #endif
         for (; x < width; ++x) {
-            const int32_t U = u[x / 2] - 128, V = v[x / 2] - 128;
-            const int32_t red = rv * V + 32768, green = gu * U + gv * V + 32768, blue = bu * U + 32768;
+            const auto U = terms.u[u[x / 2]], V = terms.v[v[x / 2]];
+            const int32_t red = V.color + 32768, green = U.green + V.green + 32768, blue = U.color + 32768;
             for (unsigned i = 0; i < Rows; ++i) {
                 const int32_t Y = (luma[i][x] - 16) * ry;
                 const uint32_t q = word(alpha, clamp((Y + red) >> 16), clamp((Y + green) >> 16), clamp((Y + blue) >> 16));

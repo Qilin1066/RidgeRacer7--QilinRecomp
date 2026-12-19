@@ -142,8 +142,8 @@ public:
         }
         for (const TextureUnit& t : d.textures) {
             if (!t.enabled() || !t.address) continue;
-            const auto layout = texture_layout(t);
-            note_read(t.address, layout ? layout->guest_bytes : uint64_t{16} << 20);
+            const auto extent = texture_extent(t);
+            note_read(t.address, extent ? *extent : uint64_t{16} << 20);
         }
         note_surface(d.color);
         if (d.depth_surface) note_surface(d.depth);

@@ -336,17 +336,24 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     return at;
 }
 
-uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
+static bool texture_may_be_surface(const TextureUnit& t) {
     const uint32_t f = (t.format >> 8) & 0x1f, levels = (t.format >> 16) & 0xffff;
-    const bool linear = (t.format >> 13) & 1, cube = (t.format & 4) != 0;
-    if (f != kA8R8G8B8 || !linear || levels != 1) return 0;
+    const bool linear = (t.format >> 13) & 1;
     // The remap as stored: each output (A, R, G, B) its own input.
-    if (t.remap != 0xaae4u) return 0;
-    if (!texture_extent(t)) return 0;
+    return f == kA8R8G8B8 && linear && levels == 1 && t.remap == 0xaae4u;
+}
+
+uint32_t texture_surface_faces_validated(const TextureUnit& t, size_t* face_bytes) {
+    if (!texture_may_be_surface(t)) return 0;
     const uint32_t height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
     // (Each face begins on 128 bytes, as texture_extent lays them out.)
     if (face_bytes) *face_bytes = (size_t{pitch} * height + 127) & ~size_t{127};
-    return cube ? 6 : 1;
+    return (t.format & 4) != 0 ? 6 : 1;
+}
+
+uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
+    if (!texture_may_be_surface(t) || !texture_extent(t)) return 0;
+    return texture_surface_faces_validated(t, face_bytes);
 }
 
 bool texture_is_plain_argb(const TextureUnit& t) { return (t.format & 4) == 0 && texture_surface_faces(t) == 1; }
@@ -354,6 +361,10 @@ bool texture_is_plain_argb(const TextureUnit& t) { return (t.format & 4) == 0 &&
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     const auto extent = texture_extent(t);
     if (!extent) return std::unexpected(extent.error());
+    return texture_layout_validated(t, *extent);
+}
+
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes) {
     TextureLayout out;
     out.format = (t.format >> 8) & 0x1f;
     out.float32 = out.format == kX32Float;
@@ -361,7 +372,7 @@ std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     // (Checked by texture_extent.)
     out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
     out.faces = (t.format & 4) ? 6 : 1;
-    out.address = t.address, out.guest_bytes = *extent;
+    out.address = t.address, out.guest_bytes = guest_bytes;
     // The remap: each output (A, R, G, B) zero, one, or one of the inputs (A, R, G, B).
     uint32_t source[4], kind[4];
     for (unsigned c = 0; c < 4; ++c) source[c] = (t.remap >> (2 * c)) & 3, kind[c] = (t.remap >> (8 + 2 * c)) & 3;

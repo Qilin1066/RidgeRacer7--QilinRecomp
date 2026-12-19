@@ -189,7 +189,7 @@ struct CachedTexture : Watch {
     uint64_t hash = 0;
     uint64_t used = UINT64_MAX;  // the batch it was last used in (none yet)
     uint64_t checked = UINT64_MAX;  // the batch its hash was last taken in
-    uint32_t address = 0;           // and the guest bytes hashed then
+    uint32_t address = 0;           // the validated guest range for this cache key
     uint64_t bytes = 0;
     // The surfaces its image was last copied from on the GPU (a face each), and their versions then; none if its texels
     // were last decoded from guest memory.
@@ -685,6 +685,12 @@ struct Renderer {
     VkCommandBuffer uploads = VK_NULL_HANDLE;
     bool uploads_begun = false;  // (begun at the batch's first upload ahead of its draws)
     PipelineCache cache;  // the shader modules, pipelines and samplers drawn with (renderer_pipelines.hpp)
+    struct SamplerDecode {
+        std::array<uint32_t, 4> registers{};
+        SamplerFields fields;
+        bool valid = false;
+    };
+    std::array<SamplerDecode, 16> sampler_decodes;
     host::Buffer arena;
     VkDeviceSize arena_used = 0, align = 256;
     // The vertex constants' copy in the arena: valid in batch `constants_batch` (a count of flushes) while the game's
@@ -785,7 +791,7 @@ struct Renderer {
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
     uint64_t replays = 0;
-    uint64_t draws = 0, flushes = 0;
+    uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
     // written to disk once the game has made none for a while.
@@ -815,6 +821,11 @@ struct Stats {
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
 };
 Stats g_stats;
+
+// These counters are updated only by the thread recording draws. Other threads take snapshots.
+void add_draw_stat(std::atomic<uint64_t>& counter, uint64_t amount) {
+    counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
 
 // ---- vertices converted off the RSX's thread ----
 // A race frame's draws convert 20 to 60 MB of vertices from guest memory into the arena, 2 to 6 ms of the RSX's thread
@@ -1252,7 +1263,9 @@ constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generat
 }
 std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
-    g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
+    const uint64_t options = fsr3_options(ratio, sharpness, frame_generation);
+    if (g_fsr3_options.load(std::memory_order_relaxed) != options)
+        g_fsr3_options.store(options, std::memory_order_relaxed);
 }
 // Insets in [0, 0.25] leave the two top bits free for the placement mode.
 constexpr unsigned kHudModeShift = 62;
@@ -1261,7 +1274,8 @@ std::atomic<uint64_t> g_hud_options{0};
 void renderer_set_hud(unsigned mode, float inset_x, float inset_y) {
     const auto inset_bits = [](float value) { return std::bit_cast<uint32_t>(std::min(0.25f, std::max(0.0f, value))); };
     const uint64_t options = (uint64_t{std::min(mode, 2u)} << kHudModeShift) | (uint64_t{inset_bits(inset_x)} << 32) | inset_bits(inset_y);
-    g_hud_options.store(options, std::memory_order_relaxed);
+    if (g_hud_options.load(std::memory_order_relaxed) != options)
+        g_hud_options.store(options, std::memory_order_relaxed);
 }
 
 namespace {
@@ -3193,8 +3207,11 @@ void renderer_draw(const Draw& d) {
         if (three_d && d.depth_surface) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
         if (f.active && f.drawn && !f.ended) {
             bool ends = draw_colour != f.colour;
-            for (uint32_t u = 0; u < 16 && !ends; ++u)
-                if ((fs.textures & (1u << u)) && d.textures[u].address == std::get<0>(f.colour)) ends = true;
+            const uint32_t scene_address = std::get<0>(f.colour);
+            for (uint32_t units = fs.textures & 0xffffu; units && !ends; units &= units - 1) {
+                const auto unit = static_cast<size_t>(std::countr_zero(units));
+                if (d.textures[unit].address == scene_address) ends = true;
+            }
             if (ends) fsr3_end_scene(r);
         }
     }
@@ -3346,15 +3363,19 @@ void renderer_draw(const Draw& d) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
             if (!t.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", fs.address, u);
-            const auto extent = texture_extent(t);
-            if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
-            const size_t bytes = *extent;
+            CachedTexture& cached = r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
+            if (!cached.bytes) {
+                const auto extent = texture_extent(t);
+                if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
+                cached.address = t.address, cached.bytes = *extent;
+            }
+            const size_t bytes = static_cast<size_t>(cached.bytes);
             // A picture the renderer drew and holds (in this batch, or not yet written back): copied on the GPU. Likewise a
             // cube map whose six faces are such pictures (the game draws its reflections' six faces as surfaces, one after
             // another, and samples them as a cube): read from guest memory, it ended the batch and wrote all six back.
             std::array<SurfaceEntry*, 6> surfaces{};
             size_t face_bytes = 0;
-            const uint32_t faces = texture_surface_faces(t, &face_bytes);
+            const uint32_t faces = texture_surface_faces_validated(t, &face_bytes);
             uint32_t held = 0;
             while (held < faces && (surfaces[held] = held_surface(r, t, static_cast<uint32_t>(t.address + held * face_bytes)))) ++held;
             if (held != faces) surfaces = {}, held = 0;  // (all or none: a face guest memory holds is read with the rest from there)
@@ -3365,7 +3386,7 @@ void renderer_draw(const Draw& d) {
             Upload& up = uploads.emplace_back();
             up.unit = u;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
-            up.cached = &r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
+            up.cached = &cached;
             if (((fs.cube_textures >> u) & 1) != ((t.format >> 2) & 1))
                 fatal("the fragment program at %08x samples texture %u as %s, and it is %s", fs.address, u, (fs.cube_textures >> u) & 1 ? "a cube map" : "2D",
                       (t.format >> 2) & 1 ? "a cube map" : "2D");
@@ -3405,8 +3426,7 @@ void renderer_draw(const Draw& d) {
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (may_watch && up.decode) unwatch(*up.cached);
                 up.cached->hash = hash;
-                up.cached->address = t.address, up.cached->bytes = bytes;
-                mark_checked(r, *up.cached);  // (after: it marks the pages of those bytes)
+                mark_checked(r, *up.cached);
             } else {
                 up.decode = false;
             }
@@ -3425,11 +3445,16 @@ void renderer_draw(const Draw& d) {
             }
             up.ahead = up.cached->used != r.flushes;
             up.cached->used = r.flushes;
-            const auto fields = decode_sampler(t);
-            if (!fields) fatal("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
+            const std::array sampler_registers{t.wrap, t.filter, t.control0, t.border};
+            auto& decoded = r.sampler_decodes[u];
+            if (!decoded.valid || decoded.registers != sampler_registers) {
+                const auto fields = decode_sampler(t);
+                if (!fields) fatal("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
+                decoded = {sampler_registers, *fields, true};
+            }
             // (The settings' anisotropic filtering, at least, for a filtered texture with mipmaps, where the GPU has it:
             // the HUD's and other unmipped pictures are drawn as the game has them.)
-            SamplerFields sampled = *fields;
+            SamplerFields sampled = decoded.fields;
             const uint32_t levels = (t.format >> 16) & 0xffff;
             if (((t.format >> 8) & 0x1f) == kTextureX32Float && !r.cache.float_linear()) {
                 // (A float texture where the GPU can't filter R32_SFLOAT: sampled nearest, which a linear sampler on it was
@@ -3448,7 +3473,7 @@ void renderer_draw(const Draw& d) {
     for (Upload& up : uploads) {
         if (!up.decode) continue;
         const TextureUnit& t = d.textures[up.unit];
-        auto layout = texture_layout(t);
+        const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes));
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
         up.replacement = nullptr, up.dump_name.clear();
@@ -3478,7 +3503,7 @@ void renderer_draw(const Draw& d) {
         }
         ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
     }
-    g_stats.texture_ns += since(texture_start);
+    add_draw_stat(g_stats.texture_ns, since(texture_start));
     restart();
     bool any_decoded = false;  // (or copied from a surface: either is done outside a rendering instance, but uploads ahead)
     for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.copy;
@@ -3832,7 +3857,7 @@ void renderer_draw(const Draw& d) {
     if (!pipeline) {
         // The graphics driver refused to make this draw's pipeline (said in the log, once for each: renderer_pipelines.cpp).
         // The draw is left out and the game goes on: nothing is bound or drawn, and its surfaces aren't marked as written.
-        g_stats.draw_ns += since(draw_start);
+        add_draw_stat(g_stats.draw_ns, since(draw_start));
         return;
     }
     if (pipeline != bound.pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
@@ -3912,9 +3937,8 @@ void renderer_draw(const Draw& d) {
         depth->add_drawn(window.x0, window.y0, window.x1, window.y1);
     }
     lap(DrawStep::commands);
-    ++r.draws;
-    ++g_stats.draws;
-    g_stats.draw_ns += since(draw_start);
+    add_draw_stat(g_stats.draws, 1);
+    add_draw_stat(g_stats.draw_ns, since(draw_start));
 }
 
 void renderer_clear(const Clear& c) {

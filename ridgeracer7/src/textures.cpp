@@ -554,6 +554,26 @@ void decode_b8_tiles(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h
 }
 #endif
 
+template <uint32_t Format>
+void decode_16bit_texels(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
+                         const std::array<uint8_t, 4>& pick) {
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const size_t xmask = linear ? 0 : size_t{swizzled(w - 1, 0, lw, lh)} * 2;
+    const size_t ymask = linear ? 0 : size_t{swizzled(0, h - 1, lw, lh)} * 2;
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* row = level + row_offset;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint8_t channels[6]{0, 0, 0, 0, 0, 255};
+            texel(Format, row + column, channels);
+            for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
+            rgba += 4;
+            column = linear ? column + 2 : (column - xmask) & xmask;
+        }
+        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
+    }
+}
 void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
                const std::array<uint8_t, 4>& pick) {
     std::array<uint8_t, 4> keep{}, opaque{};
@@ -776,28 +796,12 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 decode_swizzled_float(level, rgba, w, h);
                 at += size_t{w} * h * 4;
             } else {
-                const uint32_t bytes = unit_bytes(f);
-                const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-                // A texel's place in guest memory, as a column's part and a row's: swizzled, x's bits and y's never share a
-                // place, so the offset of (x, y) is that of (x, 0) plus that of (0, y). (A linear texture's pitch is at
-                // least a row: texture_extent.)
-                std::vector<size_t> xs(w), ys(h);
-                const size_t xmask = linear ? 0 : size_t{swizzled(w - 1, 0, lw, lh)} * bytes;
-                size_t column = 0;
-                for (uint32_t x = 0; x < w; ++x) {
-                    xs[x] = column;
-                    column = linear ? column + bytes : (column - xmask) & xmask;
+                switch (f) {
+                case kA4R4G4B4: decode_16bit_texels<kA4R4G4B4>(level, rgba, w, h, pitch, linear, pick); break;
+                case kA1R5G5B5: decode_16bit_texels<kA1R5G5B5>(level, rgba, w, h, pitch, linear, pick); break;
+                case kR5G6B5: decode_16bit_texels<kR5G6B5>(level, rgba, w, h, pitch, linear, pick); break;
                 }
-                for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint8_t* row = level + ys[y];
-                    for (uint32_t x = 0; x < w; ++x) {
-                        uint8_t argb[4] = {};  // (every format texel() takes fills all four)
-                        texel(f, row + xs[x], argb);
-                        put(x, y, argb);
-                    }
-                }
-                at += linear ? size_t{pitch} * h : size_t{w} * h * bytes;
+                at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
             }
         }
     }

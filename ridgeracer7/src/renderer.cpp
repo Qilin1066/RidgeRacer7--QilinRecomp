@@ -1218,12 +1218,18 @@ void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
-std::atomic<float> g_fsr3_ratio{0.0f}, g_fsr3_sharpness{0.8f};  // renderer_set_fsr3
-std::atomic<bool> g_fsr3_fg{false};
+constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
+constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
+constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
+    // The clamped ratio is nonnegative. Its sign bit has room for frame generation, keeping all three settings atomic.
+    ratio = ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f;
+    sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    return (uint64_t{std::bit_cast<uint32_t>(ratio)} << 32) | std::bit_cast<uint32_t>(sharpness) |
+           (frame_generation ? kFsr3FrameGeneration : 0);
+}
+std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
-    g_fsr3_ratio.store(ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f, std::memory_order_relaxed);
-    g_fsr3_sharpness.store(std::clamp(sharpness, 0.0f, 1.0f), std::memory_order_relaxed);
-    g_fsr3_fg.store(frame_generation, std::memory_order_relaxed);
+    g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
 }
 std::atomic<unsigned> g_hud{0};                         // renderer_set_hud
 std::atomic<float> g_hud_inset_x{0.0f}, g_hud_inset_y{0.0f};
@@ -2638,9 +2644,10 @@ void fsr3_turn(Renderer& r) {
     Fsr3State& f = r.fsr3;
     const bool was = f.active && f.ran;
     if (!was) f.fg_reset = true;
-    f.ratio = g_fsr3_ratio.load(std::memory_order_relaxed);
-    f.sharpness = g_fsr3_sharpness.load(std::memory_order_relaxed);
-    f.fg = g_fsr3_fg.load(std::memory_order_relaxed);
+    const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
+    f.ratio = std::bit_cast<float>(static_cast<uint32_t>((options & kFsr3RatioMask) >> 32));
+    f.sharpness = std::bit_cast<float>(static_cast<uint32_t>(options));
+    f.fg = (options & kFsr3FrameGeneration) != 0;
     f.active = f.drawn = f.ended = f.ran = false;
     f.have_hudless = false;
     f.moved.clear();
@@ -3096,7 +3103,7 @@ void renderer_draw(const Draw& d) {
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
-    if (!r.replaying && g_fsr3_ratio.load(std::memory_order_relaxed) > 0.0f) {
+    if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
         const Fsr3State::Key colour_key{d.color.address, d.color.format, d.color.pitch, 0u};
         if (three_d && d.depth_surface) ++f.counts[{colour_key, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];

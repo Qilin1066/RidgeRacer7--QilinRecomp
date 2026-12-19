@@ -30,6 +30,7 @@
 
 #include "gcm.hpp"
 #include "rsx_state.hpp"
+#include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
 #include "kernel.hpp"
@@ -138,7 +139,9 @@ public:
             const uint32_t format = d.attribute_format[a];
             if (((format >> 4) & 0xf) == 0) continue;
             const uint32_t stride = (format >> 8) & 0xff;
-            note_read(d.attribute_address[a] + stride * d.first, uint64_t{stride} * d.count + 64);
+            const uint64_t first = uint64_t{d.attribute_address[a]} + uint64_t{stride} * d.first;
+            const uint64_t span = vertex_source_span(format, stride, d.count);
+            if (span && first <= UINT32_MAX) note_read(static_cast<uint32_t>(first), span);
         }
         for (const TextureUnit& t : d.textures) {
             if (!t.enabled() || !t.address) continue;
@@ -182,12 +185,12 @@ public:
     // not yet done reads them.
     bool may_write(uint32_t address, uint64_t bytes) {
         if (done_.load(std::memory_order_acquire) == pushed_) clear_reads();
-        const uint64_t end = uint64_t{address} + std::max<uint64_t>(bytes, 1);
+        const uint64_t length = std::max<uint64_t>(bytes, 1);
+        if (length > (uint64_t{1} << 32) - address) return false;
+        const uint64_t end = uint64_t{address} + length;
         for (const auto& [from, to] : surfaces_)
             if (address < to && from < end) return false;
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page)
-            if (read_[page >> 6] & (uint64_t{1} << (page & 63))) return false;
-        return true;
+        return !visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) { return (read_[block] & mask) != 0; });
     }
 
 private:
@@ -265,17 +268,29 @@ private:
             }
         }
     }
+    template <class Visit>
+    static bool visit_page_blocks(uint32_t address, uint64_t end, Visit visit) {
+        const uint32_t first = address >> kPageBits, last = static_cast<uint32_t>((end - 1) >> kPageBits);
+        const uint32_t first_block = first >> 6, last_block = last >> 6;
+        const uint64_t head = UINT64_MAX << (first & 63), tail = UINT64_MAX >> (63 - (last & 63));
+        if (first_block == last_block) return visit(first_block, head & tail);
+        if (visit(first_block, head)) return true;
+        for (uint32_t block = first_block + 1; block < last_block; ++block)
+            if (visit(block, UINT64_MAX)) return true;
+        return visit(last_block, tail);
+    }
     void note_read(uint32_t address, uint64_t bytes) {
         const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page) {
-            uint64_t& word = read_[page >> 6];
-            const uint64_t bit = uint64_t{1} << (page & 63);
-            if (!(word & bit)) word |= bit, read_pages_.push_back(static_cast<uint32_t>(page));
-        }
+        visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) {
+            uint64_t& word = read_[block];
+            if (!word) read_words_.push_back(block);
+            word |= mask;
+            return false;
+        });
     }
     void clear_reads() {
-        for (const uint32_t page : read_pages_) read_[page >> 6] = 0;
-        read_pages_.clear();
+        for (const uint32_t block : read_words_) read_[block] = 0;
+        read_words_.clear();
     }
     void note_surface(const Surface& sf) {
         const uint64_t from = sf.address, to = from + uint64_t{sf.pitch ? sf.pitch : sf.width * 4} * sf.height;
@@ -299,7 +314,7 @@ private:
     std::deque<Item> items_;
     bool sleeping_ = false;
     std::vector<uint64_t> read_ = std::vector<uint64_t>((uint64_t{1} << (32 - kPageBits)) / 64);  // pages a draw not yet done reads
-    std::vector<uint32_t> read_pages_;
+    std::vector<uint32_t> read_words_;
     std::vector<std::pair<uint64_t, uint64_t>> surfaces_;
 };
 RenderThread g_render;
@@ -883,7 +898,10 @@ struct Acts {
 void serve() {
     profile_host_thread("RSX");
     raise_frame_thread("RSX");
-    const uint32_t control = rsx_setup().control;
+    const RsxSetup setup = rsx_setup();
+    const uint32_t control = setup.control;
+    // GCM installs one contiguous mapping when it starts the RSX.
+    const auto io_bytes = static_cast<uint32_t>(std::min<uint64_t>(setup.io_size, (uint64_t{1} << 32) - setup.io_address));
     r.get = load32(control + 4);
     // The state the system's start-up leaves, which the game relies on without setting: the depth surface in the RSX's own
     // memory. *A stated choice: the game sets its other surfaces' context objects (colour B to D in the RSX's memory) but
@@ -950,8 +968,9 @@ void serve() {
             continue;
         }
         idle = 0;
-        const uint32_t address = rsx_io_address(r.get);
-        if (!address) fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
+        const uint32_t address = setup.io_address + r.get;
+        if (r.get > io_bytes - 4 || !address)
+            fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load32(address);
         if (!may_hold(header, r.get)) rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
         if (g_render.on) g_render.read_on();
@@ -1016,7 +1035,7 @@ void serve() {
             const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
             const bool same = (header & 0x40000000u) != 0;  // every argument to the one method
             // (Its arguments inside the mapping, as its header is: a command at the mapping's end was read on past it.)
-            if (count && rsx_io_address(r.get + 4 * count) != address + 4 * count)
+            if (count >= (io_bytes - r.get) / 4)
                 fatal("the RSX is given a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
             run_command(r.s, method, count, same, guest_memory() + address + 4, r.get, acts);
             next = r.get + 4 + 4 * count;

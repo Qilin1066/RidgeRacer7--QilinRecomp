@@ -343,8 +343,16 @@ void set_sched_priority(uint32_t id, int32_t priority) {
     const std::lock_guard lock(g_mutex);
     const auto at = thread_position(id);
     if (at == g_threads.end() || (*at)->id != id) return;  // (a thread the scheduler never runs)
-    (*at)->priority.store(priority, std::memory_order_relaxed);
-    if ((*at)->queued) refresh_best();
+    SchedThread* const thread = *at;
+    thread->priority.store(priority, std::memory_order_relaxed);
+    if (thread->queued) {
+        if (thread == g_best_ready) {
+            if (g_ready.size() > 1 && priority > g_best_waiting.load(std::memory_order_relaxed)) refresh_best();
+            else note_best(thread);
+        } else if (before(thread, g_best_ready)) {
+            note_best(thread);
+        }
+    }
     hurry_waiters();
 }
 

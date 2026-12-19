@@ -770,6 +770,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
     if (!packet || !frame) fatal("FFmpeg could not allocate the film picture decoder's buffers");
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
+    std::vector<Picture> out;
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures) || (d->ending && d->units.empty());
@@ -789,7 +790,6 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
             if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's access unit");
         }
-        std::vector<Picture> out;
         while (avcodec_receive_frame(d->context, frame) == 0) {
             if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
             if (frame->width <= 0 || frame->height <= 0) fatal("a film's picture has invalid dimensions");
@@ -807,6 +807,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             }
             callback(cpu, d->callback, d->handle, 1, 0, d->argument);  // a picture out
         }
+        out.clear();
         if (draining) {
             avcodec_flush_buffers(d->context);  // (ready for another sequence)
             {
@@ -1142,6 +1143,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
     if (!packet || !frame) fatal("FFmpeg could not allocate the film sound decoder's buffers");
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
+    std::vector<Pcm> out;
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pcm.size() < kMostPcm) || (d->ending && d->units.empty());
@@ -1166,7 +1168,6 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
         if (!d->context) open_atrac(*d, unit.data(), channels_out);
         packet->data = unit.data() + 8, packet->size = static_cast<int>(unit.size() - 8);
         if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's ATRAC3plus decoder refuses a film's frame");
-        std::vector<Pcm> out;
         while (avcodec_receive_frame(d->context, frame) == 0) {
             if (frame->format != AV_SAMPLE_FMT_FLTP) fatal("FFmpeg's ATRAC3plus decoder gives sample format %d", frame->format);
             const int channels = frame->ch_layout.nb_channels;
@@ -1192,6 +1193,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
             }
             callback(cpu, d->callback, d->handle, 1, 0, d->argument);  // PCM out
         }
+        out.clear();
         lock.lock();
     }
     av_frame_free(&frame);

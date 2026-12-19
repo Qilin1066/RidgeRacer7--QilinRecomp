@@ -318,14 +318,16 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             }
         }
         if (resized || fsr_source_ != r.view) {
-            const VkImageView in[2] = {r.view, fsr_images_[0].view};
             ImageWrites<4> descriptors;
-            for (uint32_t pass = 0; pass < 2; ++pass) {
-                descriptors.set(2 * pass, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-                descriptors.set(2 * pass + 1, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
-                                fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+            descriptors.set(0, fsr_sets_[0], 0, sampled, linear_, r.view, read);
+            if (resized) {
+                descriptors.set(1, fsr_sets_[0], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
+                                fsr_images_[0].view, VK_IMAGE_LAYOUT_GENERAL);
+                descriptors.set(2, fsr_sets_[1], 0, sampled, linear_, fsr_images_[0].view, read);
+                descriptors.set(3, fsr_sets_[1], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
+                                fsr_images_[1].view, VK_IMAGE_LAYOUT_GENERAL);
             }
-            descriptors.submit(gpu.device);
+            descriptors.submit(gpu.device, resized ? 4 : 1);
             fsr_source_ = r.view;
         }
         r = {fsr_images_[1].view, out_w, out_h};

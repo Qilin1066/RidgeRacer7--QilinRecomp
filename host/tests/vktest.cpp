@@ -330,7 +330,7 @@ int main() {
         }
         pic.smaa = true;
         d.set_picture(pic);
-        if (repeat_writes() != 7 || descriptor_calls != 3 || repeat_writes() != 1) {
+        if (repeat_writes() != 4 || descriptor_calls != 3 || repeat_writes() != 1) {
             std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
             ++failures;
         }

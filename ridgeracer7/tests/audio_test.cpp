@@ -385,6 +385,15 @@ void blocks() {
     check(mix[0] == -0.125 && mix[1] == 0.25 && mix[2] == 0.25 && mix[3] == 0.5 && mix[4] == 0.25,
           "stereo mixing preserves channel order, gain, and prior port audio");
 
+    put(0, 4, -0.0f);
+    for (uint32_t channels : {2u, 8u}) {
+        std::array<double, 512> zeroed{};
+        audio::mix_block(block.data(), channels, 0.5f, zeroed.data());
+        mix.fill(0.25);
+        audio::mix_block<false>(block.data(), channels, 0.5f, mix.data());
+        check(std::memcmp(mix.data(), zeroed.data(), sizeof mix) == 0, "the first port writes the same samples as a zeroed mix");
+    }
+
     mix.fill(0.0);
     std::memset(block.data(), 0, block.size());
     const float largest = std::numeric_limits<float>::max();

@@ -57,7 +57,7 @@ inline float guest_float(const uint8_t* p) {
 // Adds a block's samples, at `level`, to `mix` (256 left-right pairs). An 8-channel block (front left and right,
 // centre, bass, surround left and right, back left and right) is mixed down with the centre and surrounds at -3 dB and
 // no bass: *a stated choice (the usual coefficients), to be compared with the console's own down-mixer.*
-template <uint32_t channels>
+template <uint32_t channels, bool add = true>
 inline void mix_channels(const uint8_t* block, float level, double* mix) {
     const auto sample = [&](uint32_t frame, uint32_t channel) {
         const float value = guest_float(block + (size_t{frame} * channels + channel) * 4);
@@ -72,8 +72,8 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
             left = sample(i, 0) + centre + (sample(i, 4) + sample(i, 6)) * kMinus3dB;
             right = sample(i, 1) + centre + (sample(i, 5) + sample(i, 7)) * kMinus3dB;
         }
-        mix[2 * i] += left * level;
-        mix[2 * i + 1] += right * level;
+        mix[2 * i] = (add ? mix[2 * i] : 0.0) + left * level;
+        mix[2 * i + 1] = (add ? mix[2 * i + 1] : 0.0) + right * level;
     }
 }
 
@@ -86,7 +86,13 @@ inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
     return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
 }
 
-template <bool scale>
+template <bool add>
+inline void store_mix_pair(double* mix, __m128d samples) {
+    const auto previous = add ? _mm_loadu_pd(mix) : _mm_setzero_pd();
+    _mm_storeu_pd(mix, _mm_add_pd(previous, samples));
+}
+
+template <bool scale, bool add>
 inline void mix_stereo(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level);
@@ -94,12 +100,12 @@ inline void mix_stereo(const uint8_t* block, float level, double* mix) {
         const __m128 samples = read_audio_samples(block + size_t{i} * 4, exponent);
         __m128d low = _mm_cvtps_pd(samples), high = _mm_cvtps_pd(_mm_movehl_ps(samples, samples));
         if constexpr (scale) low = _mm_mul_pd(low, gain), high = _mm_mul_pd(high, gain);
-        _mm_storeu_pd(mix + i, _mm_add_pd(_mm_loadu_pd(mix + i), low));
-        _mm_storeu_pd(mix + i + 2, _mm_add_pd(_mm_loadu_pd(mix + i + 2), high));
+        store_mix_pair<add>(mix + i, low);
+        store_mix_pair<add>(mix + i + 2, high);
     }
 }
 
-template <bool scale>
+template <bool scale, bool add>
 inline void mix_surround(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
@@ -111,23 +117,25 @@ inline void mix_surround(const uint8_t* block, float level, double* mix) {
         const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
         const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
         const __m128d samples = scale ? _mm_mul_pd(stereo, gain) : stereo;
-        _mm_storeu_pd(mix + 2 * i, _mm_add_pd(_mm_loadu_pd(mix + 2 * i), samples));
+        store_mix_pair<add>(mix + 2 * i, samples);
     }
 }
 #endif
 
+// The first audible port can write every sample before later ports add to the mix.
+template <bool add = true>
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
 #if defined(__SSE2__) || defined(_M_X64)
     if (level == 1.0f) {
-        if (channels == 2) mix_stereo<false>(block, level, mix);
-        else if (channels == 8) mix_surround<false>(block, level, mix);
+        if (channels == 2) mix_stereo<false, add>(block, level, mix);
+        else if (channels == 8) mix_surround<false, add>(block, level, mix);
     } else {
-        if (channels == 2) mix_stereo<true>(block, level, mix);
-        else if (channels == 8) mix_surround<true>(block, level, mix);
+        if (channels == 2) mix_stereo<true, add>(block, level, mix);
+        else if (channels == 8) mix_surround<true, add>(block, level, mix);
     }
 #else
-    if (channels == 2) mix_channels<2>(block, level, mix);
-    else if (channels == 8) mix_channels<8>(block, level, mix);
+    if (channels == 2) mix_channels<2, add>(block, level, mix);
+    else if (channels == 8) mix_channels<8, add>(block, level, mix);
 #endif
 }
 

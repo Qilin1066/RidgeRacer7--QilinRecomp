@@ -141,21 +141,31 @@ void log_counts(const char* when, const Counts& c) {
 
 // One period: take the running ports' next blocks and notify the game. Under g_mutex.
 uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
-    mix.fill(0.0);
-    if (!g_initialised) return 0;
+    if (!g_initialised) {
+        mix.fill(0.0);
+        return 0;
+    }
     uint32_t missed = 0;
+    bool mixed = false;
     for (Port& port : g_ports) {
         if (port.status != kRunning) continue;
         const size_t bytes = port.block_size();
         const uint32_t index = port.wrap_block_index(load64(port.read_index));
         uint8_t* const block = block_of(port, index);
         const bool written = port.channels && audio::written(block, bytes);
-        if (written && port.routed && port.level != 0.0f) audio::mix_block(block, port.channels, port.level, mix.data());
+        if (written && port.routed && port.level != 0.0f) {
+            if (mixed) audio::mix_block(block, port.channels, port.level, mix.data());
+            else {
+                audio::mix_block<false>(block, port.channels, port.level, mix.data());
+                mixed = true;
+            }
+        }
         if (!written && port.answering) ++missed;
         port.answering = written;
         audio::mark_unwritten(block, bytes);
         store64(port.read_index, port.wrap_block_index(index + 1));
     }
+    if (!mixed) mix.fill(0.0);
     // Keep event delivery ordered with quit and unsubscribe. send_event only enqueues or wakes a receiver;
     // it does not wait on the guest.
     for (const Notification& entry : g_notify) send_event(entry.queue, {0, 0, 0, 0});

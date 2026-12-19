@@ -220,6 +220,7 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
             s.ranges.clear();
         } else {
             for (const RsxState::Range& range : s.ranges) acts.draw(range.first, range.count, range.indexed, at);
+            s.primitive = 0;
             s.ranges.clear();
         }
         return;

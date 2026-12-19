@@ -146,8 +146,8 @@ inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
 }
 #if defined(__SSE2__) || defined(_M_X64)
 inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t frames) {
-    const __m128d zero = _mm_setzero_pd(), one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
-    const __m128d minus_one = _mm_set1_pd(-1.0), half = _mm_set1_pd(0.5);
+    const __m128d one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
+    const __m128d minus_one = _mm_set1_pd(-1.0);
     const __m128 scale = _mm_set1_ps(32767.0f);
     uint32_t clipped = 0;
     const auto limited = [&](const double* in) {
@@ -159,18 +159,17 @@ inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t fram
         clipped += (clipped_mask & 1u) + (clipped_mask >> 1);
         return _mm_cvtpd_ps(_mm_min_pd(one, _mm_max_pd(minus_one, samples_or_zero)));
     };
-    const auto rounded = [&](const __m128 scaled) {
-        const __m128d wide = _mm_cvtps_pd(scaled);
-        // Keep the double rounding offset used by the scalar conversion.
-        const __m128d offset = _mm_or_pd(half, _mm_and_pd(sign, _mm_cmplt_pd(wide, zero)));
-        return _mm_cvttpd_epi32(_mm_add_pd(wide, offset));
-    };
     size_t frame = 0;
     for (; frame + 1 < frames; frame += 2) {
         const __m128 first = limited(mix + 2 * frame);
         const __m128 second = limited(mix + 2 * frame + 2);
         const __m128 scaled = _mm_mul_ps(_mm_movelh_ps(first, second), scale);
-        const __m128i pcm = _mm_unpacklo_epi64(rounded(scaled), rounded(_mm_movehl_ps(scaled, scaled)));
+        const __m128i truncated = _mm_cvttps_epi32(scaled);
+        // Truncation leaves an exactly representable fraction. Test it directly so values below half stay below it.
+        const __m128 fraction = _mm_sub_ps(scaled, _mm_cvtepi32_ps(truncated));
+        const __m128i round = _mm_castps_si128(_mm_cmpge_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), fraction), _mm_set1_ps(0.5f)));
+        const __m128i step = _mm_or_si128(_mm_srai_epi32(_mm_castps_si128(scaled), 31), _mm_set1_epi32(1));
+        const __m128i pcm = _mm_add_epi32(truncated, _mm_and_si128(round, step));
         _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * frame), _mm_packs_epi32(pcm, _mm_setzero_si128()));
     }
     if (frame < frames) clipped += convert_s16<0>(mix + 2 * frame, out + 2 * frame, 1);

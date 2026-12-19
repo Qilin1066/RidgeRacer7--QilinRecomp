@@ -258,8 +258,8 @@ void present_frame(const Frame& frame);
 // memory, which is then copied to a picture of the renderer's own on the GPU and given to the present sink without
 // passing through guest memory; false if guest memory holds it (the caller shows it from there).
 bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height);
-// Resolve a frame slot to its current sampled image, opaque view, dimensions and intended display aspect.
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height, float& aspect);
+// Resolve a frame slot to its current sampled image, opaque view, dimensions, display aspect and console raster height.
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height, float& aspect, uint32_t& lines);
 // Hold from renderer_frame_image until the picture is presented. A flip changing the slot's image waits for it.
 std::mutex& renderer_frames_mutex();
 // Its pixels, read back (RGBA8, rows packed): a development aid, for pictures saved to files.

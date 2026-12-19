@@ -606,11 +606,11 @@ int main(int argc, char** argv) {
     const auto present_gpu_frame = [&](bool new_picture) {
         VkImage image = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
-        uint32_t image_width = 0, image_height = 0;
+        uint32_t image_width = 0, image_height = 0, lines = 0;
         const std::lock_guard frames(rr7::renderer_frames_mutex());
         float aspect = 16.0f / 9.0f;
-        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height, aspect);
-        display.present_image(image, view, image_width, image_height, aspect, image_height,
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height, aspect, lines);
+        display.present_image(image, view, image_width, image_height, aspect, lines,
                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
     };
     std::vector<uint8_t> picture;

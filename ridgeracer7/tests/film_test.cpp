@@ -164,7 +164,7 @@ void demux_state() {
     e->memory_size = 4096;
     g_demuxers[d->handle] = d;
     g_es[e->handle] = e;
-    d->es[e->handle] = e;
+    d->es.push_back(e);
     e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
     check(ring_room(*e, 1) == 0, "full access-unit metadata ring blocks reuse");
 
@@ -235,7 +235,7 @@ void demux_audio_frames() {
     e->callback = 1;
     g_demuxers[d->handle] = d;
     g_es[e->handle] = e;
-    d->es[e->handle] = e;
+    d->es.push_back(e);
     descriptor_hook = [](Cpu& cpu, uint32_t function) {
         check(function == 1, "demux announces an audio frame");
         if (cpu.r[6]) {
@@ -266,9 +266,10 @@ void demux_audio_frames() {
     e->id = 0xbd;
     e->sub = 0x80;
     auto other = std::make_shared<Es>();
+    other->handle = 11;
     other->id = 0xbd;
     other->sub = 0x81;
-    d->es[11] = other;
+    d->es.push_back(other);
     std::vector<uint8_t> packet{0, 0, 1, 0xbd, 0, 39, 0x80, 0, 0, 0x80, 0, 0, 0};
     packet.insert(packet.end(), two_frames.begin(), two_frames.end());
     std::vector<ProgramPacket> packets;

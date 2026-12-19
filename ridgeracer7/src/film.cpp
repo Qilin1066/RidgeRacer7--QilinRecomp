@@ -334,7 +334,7 @@ struct Es {
 };
 struct Demuxer {
     uint32_t handle = 0, callback = 0, argument = 0, message = 0;
-    std::map<uint32_t, std::shared_ptr<Es>> es;  // by handle
+    std::vector<std::shared_ptr<Es>> es;  // in handle order
     struct Chunk { uint32_t address, size; uint64_t user; };
     std::deque<Chunk> chunks;
     uint64_t user = 0;  // supplemental information for the chunk in progress
@@ -477,7 +477,7 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
     for (const auto& [code, payload] : packets) {
         if (d.closing) break;
         // Hold the matching streams while guest callbacks can disable them or change the stream list.
-        for (const auto& [handle, e] : d.es) {
+        for (const auto& e : d.es) {
             const bool matches = code == 0xb9 ? e->parser != nullptr : e->id == code && (code != 0xbd || e->sub == payload[0]);
             if (matches) streams.push_back(e);
         }
@@ -582,9 +582,9 @@ void cellDmuxClose(Cpu& c) {
         d->thread.join();
     }
     const std::lock_guard lock(g_mutex);
-    for (auto& [handle, e] : d->es) {
+    for (const auto& e : d->es) {
         e->disabled = true;
-        g_es.erase(handle);
+        g_es.erase(e->handle);
     }
     g_demuxers.erase(d->handle);
     c.r[3] = kOk;
@@ -643,7 +643,9 @@ void cellDmuxEnableEs(Cpu& c) {
     }
     e->handle = g_next_handle++;
     e->demuxer = d->handle;
-    d->es[e->handle] = e;
+    const auto position = std::ranges::lower_bound(d->es, e->handle, {}, &Es::handle);
+    if (position != d->es.end() && (*position)->handle == e->handle) *position = e;
+    else d->es.insert(position, e);
     g_es[e->handle] = e;
     store32(result, e->handle);
     c.r[3] = kOk;
@@ -678,7 +680,7 @@ void cellDmuxDisableEs(Cpu& c) {
     const auto e = es_of(static_cast<uint32_t>(c.r[3]));
     const auto d = demuxer_of(e->demuxer);
     e->disabled = true;
-    d->es.erase(e->handle);
+    std::erase(d->es, e);
     g_es.erase(e->handle);
     d->changed.notify_all();
     c.r[3] = kOk;

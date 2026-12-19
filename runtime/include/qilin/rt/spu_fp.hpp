@@ -545,6 +545,11 @@ QILIN_SPU_INLINE __m128i vec_bits(__m128 r) { return _mm_castps_si128(r); }
 struct RunCheck {
     __m128i most = _mm_setzero_si128();
     QILIN_SPU_INLINE void note(__m128i result) { most = _mm_max_epu8(most, _mm_add_epi32(result, result)); }
+    QILIN_SPU_INLINE void note_pair(__m128i product, __m128i result) {
+        // Combine the two exponents before updating the running maximum, so the run has one dependent max per fused operation.
+        const __m128i pair = _mm_max_epu8(_mm_add_epi32(product, product), _mm_add_epi32(result, result));
+        most = _mm_max_epu8(most, pair);
+    }
     QILIN_SPU_INLINE bool any() const {
         const __m128i top = _mm_cmpeq_epi8(_mm_max_epu8(most, _mm_set1_epi8(static_cast<char>(0xfe))), most);  // (bytes of 254 or more)
         return (_mm_movemask_epi8(top) & 0x8888) != 0;
@@ -559,11 +564,12 @@ QILIN_SPU_INLINE SpuReg checked(__m128 result, __m128i check, RunCheck& run, Any
     return vec(_mm_castps_si128(result));
 }
 template <bool negate_product, bool negate_addend, typename... Zero>
-QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) {
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero...) {
     const __m128 product = _mm_mul_ps(f32(a), f32(b));
     const __m128 r = negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
-    run.note(_mm_castps_si128(product));  // (the product and the sum each: an or of the two can look 254 when neither is)
-    return checked(r, _mm_castps_si128(r), run, zero...);
+    run.note_pair(_mm_castps_si128(product), _mm_castps_si128(r));
+    if constexpr (sizeof...(Zero) == 0) return plus_zero(r);
+    else return vec(_mm_castps_si128(r));
 }
 #else
 QILIN_SPU_INLINE uint32x4_t vec_bits(float32x4_t r) { return vreinterpretq_u32_f32(r); }

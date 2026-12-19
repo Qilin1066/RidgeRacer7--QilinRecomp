@@ -575,6 +575,8 @@ void test_assembly() {
     {
         const Indices order{0, 1, 2, 3, kRestart, 4, 5, 6};
         const auto a = assemble(6, order, true, Provoking::any, made);
+        const auto with_known_restart = assemble(6, order, true, Provoking::any, made, true);
+        CHECK(with_known_restart && with_known_restart->restart && !with_known_restart->made);
         CHECK(a && a->topology == Topology::triangle_strip && !a->made && a->restart && made.empty());
         const auto flat = assemble(6, order, true, Provoking::first, made);
         CHECK(flat && flat->topology == Topology::triangles && flat->made && !flat->restart && made == (Indices{0, 1, 2, 1, 3, 2, 4, 5, 6}));

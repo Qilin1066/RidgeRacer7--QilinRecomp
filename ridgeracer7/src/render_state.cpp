@@ -189,10 +189,10 @@ Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::p
 }  // namespace
 
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices, bool may_restart) {
+                                              std::vector<uint32_t>& indices, std::optional<bool> has_restart) {
     indices.clear();
     if (primitive < 1 || primitive > 10 || primitive == 3) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
-    const bool restart = given_indexed && may_restart && std::ranges::find(order, kRestart) != order.end();  // (0, 1, 2... has none)
+    const bool restart = given_indexed && (has_restart ? *has_restart : std::ranges::find(order, kRestart) != order.end());
     if (!restart && provoking == Provoking::any) {
         switch (primitive) {
         case 1: return Assembly{Topology::points, given_indexed, false};

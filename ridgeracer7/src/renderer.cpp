@@ -642,7 +642,7 @@ struct Renderer {
     VkDescriptorSetLayout sets[2] = {};
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
-    std::map<uint64_t, const qilin::rt::TranslatedShader*> shaders;  // by key
+    std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders;  // by key
     // The programs last drawn with, newest first, by their microcode as the game gave it (find_shader).
     struct ShaderMemo {
         std::vector<uint8_t> microcode;
@@ -1412,6 +1412,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     lasting.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     lasting.maxSets = kLastingSets, lasting.poolSizeCount = 1, lasting.pPoolSizes = lasting_sizes;
     host::check(vkCreateDescriptorPool(gpu.device, &lasting, nullptr, &r->lasting_pool), "vkCreateDescriptorPool");
+    r->shaders.reserve(qilin::rt::kTranslatedShaderCount);
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i) r->shaders[qilin::rt::kTranslatedShaders[i].key] = &qilin::rt::kTranslatedShaders[i];
     // Set 0's binding 1 is as large as the most inline constants any program has (each draw's are taken that large).
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i)

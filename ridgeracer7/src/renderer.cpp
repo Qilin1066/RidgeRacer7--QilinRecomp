@@ -2375,9 +2375,12 @@ void renderer_guest_access(uint32_t address, uint64_t bytes) {
 RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes)
     : lock_(g_pending_mutex, std::defer_lock) {
     if (bytes == 0 || !renderer_started()) return;
+    if (t_holding_pending) fatal("a native guest write was requested while holding the renderer's pending lock");
+    // Finish reads queued by earlier draws before overwriting their guest bytes. A worker may need the pending lock
+    // to read from a deferred surface, so wait before taking it here.
+    vertex_jobs().finish_if_reads(guest_memory() + address, static_cast<size_t>(bytes));
     // watch_pages and both kinds of surface write-back take this same lock.
     // Take it before unwatching, and keep it until the native write is complete.
-    if (t_holding_pending) fatal("a native guest write was requested while holding the renderer's pending lock");
     lock_.lock();
     t_holding_pending = true;  // an unexpected guest fault must report, not try to take our lock again
     if (write_watch()) unwatch_bytes(address, uint64_t{address} + bytes);

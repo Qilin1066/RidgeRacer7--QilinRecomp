@@ -232,18 +232,17 @@ bool TexturePacks::update() {
         }
     }
     // Replacements read since: kept for their names (those read for an earlier generation dropped).
-    std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done;
-    std::vector<uint64_t> generations;
+    std::vector<Loaded> done;
     {
         const std::lock_guard lock(m_);
-        done.swap(done_), generations.swap(done_generation_);
+        done.swap(done_);
     }
-    for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_ && done[i].second) {
-            Ready& r = ready_[done[i].first];
+    for (Loaded& loaded : done)
+        if (loaded.generation == generation_) {
+            Ready& r = ready_[loaded.name];
             if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
-            held_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
-            r.image = std::move(done[i].second), r.used = ++use_;
+            held_bytes_ += loaded.image->pixels.size() * sizeof(uint32_t);
+            r.image = std::move(loaded.image), r.used = ++use_;
         }
     keep_within_budget();
     return false;
@@ -351,8 +350,7 @@ void TexturePacks::run() {
                 continue;
             }
             const std::lock_guard lock(m_);
-            done_.emplace_back(std::move(job.name), std::move(image));
-            done_generation_.push_back(job.generation);
+            done_.push_back({job.generation, std::move(job.name), std::move(image)});
         } catch (const std::filesystem::filesystem_error&) {
             qilin::rt::log("texture packs: a replacement was skipped after a filesystem error");
         } catch (const std::bad_alloc&) {

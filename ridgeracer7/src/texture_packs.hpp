@@ -116,8 +116,12 @@ private:
     uint64_t dump_generation_ = 0;  // shared with the worker under m_
     std::vector<std::string> failed_dumps_;
     size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
-    std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
-    std::vector<uint64_t> done_generation_;
+    struct Loaded {
+        uint64_t generation;
+        std::string name;
+        std::unique_ptr<PackImage> image;
+    };
+    std::vector<Loaded> done_;
     bool stop_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

@@ -44,6 +44,7 @@
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "render_formats.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -65,7 +66,9 @@ void put64(uint32_t at, uint64_t v) { store32(at, static_cast<uint32_t>(v >> 32)
 // end: its bytes, then that many zeroes.
 class Unit {
 public:
-    Unit(const uint8_t* bytes, size_t size) {
+    Unit(const uint8_t* bytes, size_t size) { assign(bytes, size); }
+    void assign(const uint8_t* bytes, size_t size) {
+        bytes_.clear();
         bytes_.reserve(size + AV_INPUT_BUFFER_PADDING_SIZE);
         if (size) bytes_.insert(bytes_.end(), bytes, bytes + size);
         bytes_.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);  // (zeroes)
@@ -376,8 +379,8 @@ void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
-void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock) {
-    Unit input(data, size);
+void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
+    input.assign(data, size);
     data = input.data();
     const uint32_t reset = e.resets;
     while (size > 0 || end) {
@@ -420,8 +423,9 @@ struct ProgramPacket {
     std::span<const uint8_t> payload;
 };
 
-std::expected<std::vector<ProgramPacket>, const char*> program_packets(std::span<const uint8_t> input) {
-    std::vector<ProgramPacket> packets;
+// A valid chunk is dispatched only after every packet has been checked.
+std::expected<void, const char*> program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
+    packets.clear();
     while (input.size() >= 4) {
         if (be32(input.data()) >> 8 != 1) return std::unexpected("missing start code");
         const uint8_t code = input[3];
@@ -451,17 +455,18 @@ std::expected<std::vector<ProgramPacket>, const char*> program_packets(std::span
     }
     if (std::ranges::any_of(input, [](uint8_t byte) { return byte != 0; }))
         return std::unexpected("incomplete start code");
-    return packets;
+    return {};
 }
 
-bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock) {
-    const auto packets = program_packets(input);
-    if (!packets) {
-        qilin::rt::log("film: %s", packets.error());
+bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
+                 std::vector<ProgramPacket>& packets, Unit& parser_input) {
+    const auto parsed = program_packets(input, packets);
+    if (!parsed) {
+        qilin::rt::log("film: %s", parsed.error());
         return false;
     }
     std::vector<std::shared_ptr<Es>> streams;
-    for (const auto& [code, payload] : *packets) {
+    for (const auto& [code, payload] : packets) {
         if (d.closing) break;
         // A stream may be disabled while its callback runs.
         streams.clear();
@@ -469,11 +474,11 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            if (code == 0xb9 && e->parser) cut(cpu, d, *e, nullptr, 0, true, lock);
+            if (code == 0xb9 && e->parser) cut(cpu, d, *e, nullptr, 0, true, lock, parser_input);
             else if (code == 0xbd && e->id == code && e->sub == payload[0])
                 cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock);
             else if (code >= 0xe0 && e->id == code)
-                cut(cpu, d, *e, payload.data(), payload.size(), false, lock);
+                cut(cpu, d, *e, payload.data(), payload.size(), false, lock, parser_input);
         }
     }
     return true;
@@ -493,12 +498,14 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
+    std::vector<ProgramPacket> packets;
+    Unit parser_input(nullptr, 0);
     for (;;) {
         d->changed.wait(lock, [&] { return d->closing || !d->chunks.empty(); });
         if (d->closing) return;
         const auto [address, size, user] = d->chunks.front();
         d->user = user;
-        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock);
+        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, parser_input);
         if (d->closing) return;
         d->chunks.pop_front();
         store32(d->message, decoded ? 0 : 1);  // done or fatal input error
@@ -587,7 +594,9 @@ void cellDmuxSetStream(Cpu& c) {
 }
 // cellDmuxQueryEsAttr(type, filter, specific info, CellDmuxEsAttr* {memory size}): room for a few pictures.
 void cellDmuxQueryEsAttr(Cpu& c) {
-    store32(static_cast<uint32_t>(c.r[6]), 4u << 20);
+    const uint32_t attr = static_cast<uint32_t>(c.r[6]);
+    if (!guest_field(attr, 4)) { c.r[3] = kDmuxArgument; return; }
+    store32(attr, 4u << 20);
     c.r[3] = kOk;
 }
 // cellDmuxEnableEs(handle, filter, CellDmuxEsResource* {memory, size}, CellDmuxEsCb* {function, argument}, specific info, uint32_t* es handle)
@@ -1067,6 +1076,40 @@ void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
         fatal("a film's sound of %d channels, which the game wants as %u (downmixing isn't provided yet)", channels, channels_out);
 }
 
+// From FFmpeg's planar float channels to the console's interleaved, big-endian words.
+template <size_t Channels>
+void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t* out) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    if constexpr (Channels == 1) {
+        for (; samples - i >= 4; i += 4) {
+            const auto words = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), swap_words(words));
+        }
+    } else if constexpr (Channels == 2) {
+        for (; samples - i >= 4; i += 4) {
+            const auto left = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            const auto right = _mm_castps_si128(_mm_loadu_ps(planes[1] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), swap_words(_mm_unpacklo_epi32(left, right)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), swap_words(_mm_unpackhi_epi32(left, right)));
+        }
+    }
+#endif
+    for (; i < samples; ++i)
+        for (size_t channel = 0; channel < Channels; ++channel) {
+            const uint32_t v = std::bit_cast<uint32_t>(planes[channel][i]);
+            uint8_t* q = out + (i * Channels + channel) * 4;
+            q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16);
+            q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
+        }
+}
+
+void pack_film_pcm(const float* const* planes, int channels, size_t samples, uint8_t* out) {
+    if (channels == 1) pack_film_pcm_channels<1>(planes, samples, out);
+    else if (channels == 2) pack_film_pcm_channels<2>(planes, samples, out);
+    else pack_film_pcm_channels<6>(planes, samples, out);
+}
+
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
@@ -1109,14 +1152,11 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
                 fatal("a film's sound of %d channels, whose order isn't known here", channels);
             int from[6] = {0,1,2,3,4,5};
             if (channels == 6) from[1] = 2, from[2] = 1;
+            const float* planes[6];
+            for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
             Pcm p;
             p.bytes.resize(size_t{4} * static_cast<size_t>(channels) * static_cast<size_t>(frame->nb_samples));
-            for (int i = 0; i < frame->nb_samples; ++i)
-                for (int k = 0; k < channels; ++k) {
-                    const uint32_t v = std::bit_cast<uint32_t>(reinterpret_cast<const float*>(frame->extended_data[from[k]])[i]);
-                    uint8_t* q = p.bytes.data() + (size_t{static_cast<uint32_t>(i)} * static_cast<size_t>(channels) + static_cast<size_t>(k)) * 4;
-                    q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16), q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
-                }
+            pack_film_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
             out.push_back(std::move(p));
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done

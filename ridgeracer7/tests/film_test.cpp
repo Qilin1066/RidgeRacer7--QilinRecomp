@@ -79,27 +79,35 @@ void program_stream() {
     stream.insert(stream.end(), video.begin(), video.end());
     stream.insert(stream.end(), audio.begin(), audio.end());
     stream.insert(stream.end(), {0,0,1,0xb9,0});
-    const auto packets = program_packets(stream);
-    check(packets && packets->size() == 3 && packets->at(0).payload.size() == 1 &&
-          packets->at(0).payload.front() == 0x42 && packets->at(1).payload.size() == 5 &&
-          packets->at(1).payload.back() == 0x24 && packets->at(2).code == 0xb9, "valid ordered film packets");
-    check(!program_packets(std::span(stream).first(4)), "pack header checked before reading stuffing length");
-    check(!program_packets(std::span(stream).first(14)), "pack stuffing must fit");
-    check(!program_packets(std::span(video).first(5)), "packet length must fit");
-    check(!program_packets(std::span(video).first(9)), "PES packet must fit");
+    std::vector<ProgramPacket> packets;
+    check(program_packets(stream, packets) && packets.size() == 3 && packets[0].payload.size() == 1 &&
+          packets[0].payload.front() == 0x42 && packets[1].payload.size() == 5 &&
+          packets[1].payload.back() == 0x24 && packets[2].code == 0xb9, "valid ordered film packets");
+    check(!program_packets(std::span(stream).first(4), packets), "pack header checked before reading stuffing length");
+    check(!program_packets(std::span(stream).first(14), packets), "pack stuffing must fit");
+    check(!program_packets(std::span(video).first(5), packets), "packet length must fit");
+    check(!program_packets(std::span(video).first(9), packets), "PES packet must fit");
     auto bad = video;
     bad[8] = 8;
-    check(!program_packets(bad), "PES optional header lies inside its envelope");
+    check(!program_packets(bad, packets), "PES optional header lies inside its envelope");
     auto bad_audio = audio;
     bad_audio[8] = 2;
-    check(!program_packets(bad_audio), "private audio prefix must lie inside its payload");
+    check(!program_packets(bad_audio, packets), "private audio prefix must lie inside its payload");
     stream.back() = 1;
-    check(!program_packets(stream), "non-padding bytes cannot end the chunk");
+    check(!program_packets(stream, packets), "non-padding bytes cannot end the chunk");
+    check(program_packets(video, packets) && packets.size() == 1 && packets[0].payload.front() == 0x42,
+          "a new chunk replaces the previous packet list after an error");
 
     const std::array<uint8_t, 1> input{0x42};
     Unit padded(input.data(), input.size());
     const auto suffix = std::span(padded.data() + padded.size(), AV_INPUT_BUFFER_PADDING_SIZE);
     check(std::ranges::all_of(suffix, [](uint8_t byte) { return byte == 0; }), "zeroed FFmpeg parser padding");
+    const std::array<uint8_t, 3> larger{0xff, 0xff, 0xff};
+    padded.assign(larger.data(), larger.size());
+    padded.assign(input.data(), input.size());
+    check(padded.size() == 1 && padded.data()[0] == 0x42 &&
+          std::ranges::all_of(std::span(padded.data() + 1, AV_INPUT_BUFFER_PADDING_SIZE), [](uint8_t v) { return v == 0; }),
+          "reused parser input resets its padding after a shorter packet");
     Unit flush(nullptr, 0);
     check(flush.size() == 0 && flush.data()[0] == 0, "zero-sized parser flush has valid padding");
 }
@@ -107,6 +115,16 @@ void program_stream() {
 void demux_state() {
     using namespace rr7;
     using namespace std::chrono_literals;
+    Cpu query;
+    store32(0, 0x11111111);
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kDmuxArgument && load32(0) == 0x11111111, "null stream attributes are rejected before writing");
+    query.r[6] = UINT32_MAX - 2;
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kDmuxArgument, "stream attributes may not cross guest memory bounds");
+    query.r[6] = 0x1200;
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kOk && load32(0x1200) == 4u * 1024 * 1024, "valid stream attributes still report the required buffer");
     auto d = std::make_shared<Demuxer>();
     auto e = std::make_shared<Es>();
     d->handle = 5;
@@ -245,8 +263,8 @@ void real_pamf(const std::filesystem::path& path) {
     std::vector<uint8_t> first_packs(2048 * 64);
     check(bool(file.read(reinterpret_cast<char*>(first_packs.data()), static_cast<std::streamsize>(first_packs.size()))),
           "read representative real PES packs");
-    const auto packets = program_packets(first_packs);
-    check(packets && !packets->empty(), "validate representative real PES structures");
+    std::vector<ProgramPacket> packets;
+    check(program_packets(first_packs, packets) && !packets.empty(), "validate representative real PES structures");
     g_readers.clear();
 }
 
@@ -352,6 +370,26 @@ void decoder_guards() {
     check(c.r[3] == kAdecSequence && adec->units.empty(), "draining audio decoders refuse new work");
     g_sound.clear();
 }
+
+void film_pcm() {
+    constexpr std::array<uint32_t, 7> input{0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0x7fc00005, 0x00112233};
+    std::array<std::array<float, input.size()>, 6> data{};
+    std::array<const float*, data.size()> planes{};
+    for (size_t channel = 0; channel < data.size(); ++channel) {
+        for (size_t i = 0; i < input.size(); ++i) data[channel][i] = std::bit_cast<float>(input[(i + channel) % input.size()]);
+        planes[channel] = data[channel].data();
+    }
+    for (const int channels : {1, 2, 6}) {
+        const size_t frame = static_cast<size_t>(channels) * 4;
+        std::vector<uint8_t> output(2 + input.size() * frame, 0xab);
+        rr7::pack_film_pcm(planes.data(), channels, input.size(), output.data() + 1);
+        check(output.front() == 0xab && output.back() == 0xab, "PCM packing preserves bytes outside the buffer");
+        for (size_t i = 0; i < input.size(); ++i)
+            for (int k = 0; k < channels; ++k)
+                check(rr7::be32(output.data() + 1 + i * frame + static_cast<size_t>(k) * 4) == input[(i + static_cast<size_t>(k)) % input.size()],
+                      "film PCM words match in channel order, including the scalar tail");
+    }
+}
 template <typename DecoderMap>
 void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
     using namespace rr7;
@@ -430,6 +468,7 @@ int main(int argc, char** argv) {
     check(memory != nullptr, "allocate guest memory");
     program_stream();
     demux_state();
+    film_pcm();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

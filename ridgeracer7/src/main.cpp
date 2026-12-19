@@ -491,6 +491,12 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    const auto configure_texture_packs = [&](bool load, bool dump) {
+        rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
+                                       dump ? data_folder / "textures" / "dump" : std::filesystem::path{});
+    };
+    auto texture_pack_settings = std::pair{settings.texture_packs, settings.dump_textures};
+    configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
     // The cameras as wide as the renderer draws: as asked, or 16:9 where the GPU's images can't be that wide (the cameras
     // were widened regardless: the 3D squeezed into a 16:9 picture).
     rr7::set_aspect_patch(rr7::renderer_widescreen());
@@ -679,8 +685,11 @@ int main(int argc, char** argv) {
             rr7::hud_insets(settings, across, down);
             rr7::renderer_set_hud(settings.hud == "middle" ? 1u : settings.hud == "stretched" ? 2u : 0u, across, down);
         }
-        rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
-                                        settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
+        const auto requested_packs = std::pair{settings.texture_packs, settings.dump_textures};
+        if (requested_packs != texture_pack_settings) {
+            configure_texture_packs(requested_packs.first, requested_packs.second);
+            texture_pack_settings = requested_packs;
+        }
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
             if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);

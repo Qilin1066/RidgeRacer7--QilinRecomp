@@ -1,6 +1,7 @@
 #include "renderer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -4057,8 +4058,21 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     }
     // (Copied out with the alpha the surface had: a display buffer's X byte. Shown opaque.)
     const uint8_t* from = static_cast<const uint8_t*>(r.frame_readback.mapped);
-    rgba.assign(from, from + bytes);
-    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+    rgba.resize(static_cast<size_t>(bytes));
+    constexpr uint64_t opaque = std::endian::native == std::endian::little ? 0xff000000ff000000ull : 0x000000ff000000ffull;
+    size_t at = 0;
+    // Copy four RGBA pixels at a time, forcing their alpha without another pass over the frame.
+    for (; rgba.size() - at >= 16; at += 16) {
+        std::array<uint64_t, 2> pixels;
+        std::memcpy(pixels.data(), from + at, sizeof pixels);
+        pixels[0] |= opaque;
+        pixels[1] |= opaque;
+        std::memcpy(rgba.data() + at, pixels.data(), sizeof pixels);
+    }
+    for (; at < rgba.size(); at += 4) {
+        std::memcpy(rgba.data() + at, from + at, 3);
+        rgba[at + 3] = 255;
+    }
 }
 
 void set_present_sink(std::function<void(const Frame&)> sink) {

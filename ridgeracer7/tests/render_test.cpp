@@ -807,6 +807,32 @@ void test_shader_program_key() {
     CHECK(rr7::shader_program_key(program, false) == reference(masked));
 }
 
+void test_vertex_constant_packets() {
+    struct Acts {
+        bool trace = false;
+        void draw(uint32_t, uint32_t, bool, uint32_t) {}
+        void inline_word(uint32_t, uint32_t, uint32_t) {}
+        void method(uint32_t, uint32_t, uint32_t) {}
+    } acts;
+    constexpr std::array<uint32_t, 7> words{
+        0x80000000u, 0x7f800000u, 0x7fc01234u, 0xffc04321u, 0x00000001u, 0x3f800000u, 0x80000001u,
+    };
+    std::array<uint8_t, 1 + words.size() * 4> packed{};
+    for (size_t i = 0; i < words.size(); ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            packed[1 + 4 * i + j] = static_cast<uint8_t>(words[i] >> (24 - 8 * j));
+    for (const bool same : {false, true}) {
+        rr7::RsxState s;
+        s.constants.fill(2.0f);
+        s.constant_at = 3;
+        rr7::run_command(s, 0x1f00, static_cast<uint32_t>(words.size()), same, packed.data() + 1, 0, acts);
+        CHECK(s.constant_at == 3 + words.size() && s.constants_version == words.size());
+        CHECK(s.constants[2] == 2.0f && s.constants[3 + words.size()] == 2.0f);
+        for (size_t i = 0; i < words.size(); ++i)
+            CHECK(std::bit_cast<uint32_t>(s.constants[3 + i]) == words[i]);
+    }
+}
+
 // SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all
 // (a strip drawn a range at a time lost the two triangles across each join: holes in the scenery); ranges that don't follow
 // on, or that switch between indices and arrays, stay draws of their own.
@@ -885,6 +911,7 @@ int main() {
     test_window();
     test_logic_op();
     test_provoking();
+    test_vertex_constant_packets();
     test_draw_ranges();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);

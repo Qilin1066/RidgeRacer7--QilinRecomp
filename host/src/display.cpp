@@ -476,6 +476,7 @@ struct Display::Impl {
         check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can), "vkGetPhysicalDeviceSurfaceSupportKHR");
         if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
         need_rebuild = true;
+        suboptimal_rebuilds = 0;  // the replacement surface gets its own retry budget
         waitable_id = 0;
         say("the window's surface was lost: made again");
     }

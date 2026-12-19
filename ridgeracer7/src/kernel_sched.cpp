@@ -61,6 +61,7 @@ std::mutex g_mutex;                          // guards what follows, and every t
 std::vector<SchedThread*> g_ready;           // waiting for a token
 std::map<uint32_t, SchedThread*> g_threads;  // every scheduled thread, by id
 int64_t g_back_seq = 0, g_front_seq = 0;     // places: a new waiter's (last among equals), a preempted one's (first)
+SchedThread* g_best_ready = nullptr;  // the first waiter by priority and order, under g_mutex
 std::atomic<int32_t> g_best_waiting{INT32_MAX};  // the best priority in g_ready (INT32_MAX: none), read without the lock
 std::atomic<bool> g_free{false};
 std::atomic<bool> g_configured{false};
@@ -92,26 +93,26 @@ bool before(const SchedThread* a, const SchedThread* b) {
     return pa != pb ? pa < pb : a->seq < b->seq;
 }
 
-// The best waiting thread (null if none). Under g_mutex.
-std::vector<SchedThread*>::iterator best_ready() { return std::ranges::min_element(g_ready, before); }
+void note_best(SchedThread* thread) {
+    g_best_ready = thread;
+    g_best_waiting.store(thread ? thread->priority.load(std::memory_order_relaxed) : INT32_MAX, std::memory_order_relaxed);
+}
 
-void note_best() {
-    int32_t best = INT32_MAX;
-    for (const SchedThread* thread : g_ready) best = std::min(best, thread->priority.load(std::memory_order_relaxed));
-    g_best_waiting.store(best, std::memory_order_relaxed);
+void refresh_best() {
+    const auto best = std::ranges::min_element(g_ready, before);
+    note_best(best == g_ready.end() ? nullptr : *best);
 }
 
 void enqueue(SchedThread* t) {
     t->queued = true;
     t->since = std::chrono::steady_clock::now();
     g_ready.push_back(t);
-    const int32_t priority = t->priority.load(std::memory_order_relaxed);
-    if (priority < g_best_waiting.load(std::memory_order_relaxed)) g_best_waiting.store(priority, std::memory_order_relaxed);
+    if (!g_best_ready || before(t, g_best_ready)) note_best(t);
 }
 void dequeue(SchedThread* t) {
     std::erase(g_ready, t);
     t->queued = false;
-    if (t->priority.load(std::memory_order_relaxed) == g_best_waiting.load(std::memory_order_relaxed)) note_best();
+    if (t == g_best_ready) refresh_best();
 }
 
 void grant(SchedThread* t) {
@@ -211,19 +212,18 @@ void give_back() {
         }
         if (g_state.compare_exchange_weak(s, pack(free_of(s), waiting_of(s) - 1))) break;
     }
-    grant(*best_ready());
+    grant(g_best_ready);
 }
 
 // `t` gives its token straight to the best waiting thread if that is better than it (or as good, with `equal`), and
 // waits for one again: first among equals when preempted, last when yielding.
 void give_way(SchedThread* t, bool equal) {
     std::unique_lock lock(g_mutex);
-    const auto it = best_ready();
-    if (it == g_ready.end()) return;
-    const int32_t theirs = (*it)->priority.load(std::memory_order_relaxed), mine = t->priority.load(std::memory_order_relaxed);
+    SchedThread* const next = g_best_ready;
+    if (!next) return;
+    const int32_t theirs = next->priority.load(std::memory_order_relaxed), mine = t->priority.load(std::memory_order_relaxed);
     if (theirs > mine || (theirs == mine && !equal)) return;
     // (One waiting fewer, one more: the word doesn't change.)
-    SchedThread* const next = *it;
     t->holding.store(false, std::memory_order_relaxed);
     trace::note(trace::Kind::TokenGive);
     t->seq = equal ? ++g_back_seq : --g_front_seq;
@@ -334,7 +334,7 @@ void set_sched_priority(uint32_t id, int32_t priority) {
     const auto it = g_threads.find(id);
     if (it == g_threads.end()) return;  // (a thread the scheduler never runs)
     it->second->priority.store(priority, std::memory_order_relaxed);
-    if (it->second->queued) note_best();
+    if (it->second->queued) refresh_best();
     hurry_waiters();
 }
 

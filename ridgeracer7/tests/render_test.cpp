@@ -408,7 +408,7 @@ void test_float_texture() {
         CHECK(actual == wide_words && output.front() == 0xcc && output.back() == 0xcc);
     }
 
-    for (const auto [w, h] : {std::pair{4u, 8u}, {8u, 4u}, {1u, 8u}, {8u, 1u}}) {
+    for (const auto& [w, h] : {std::pair{4u, 8u}, {8u, 4u}, {1u, 8u}, {8u, 1u}}) {
         const auto swizzled = rr7::texture_layout(unit(0x9c, w, h, 0, kIdentity));
         CHECK(swizzled && swizzled->bytes == w * h * 4);
         if (!swizzled) continue;

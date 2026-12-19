@@ -468,7 +468,7 @@ int main() {
         pic = {};
         pic.scaling = qilin::host::Scaling::stretch;
         pic.smooth = false;
-        for (const auto [w, h] : {std::pair{32u, 48u}, {96u, 24u}, {32u, 36u}}) {
+        for (const auto& [w, h] : {std::pair{32u, 48u}, {96u, 24u}, {32u, 36u}}) {
             std::vector<uint8_t> stripes(size_t{w} * h * 4);
             for (size_t i = 0; i < size_t{w} * h; ++i) {
                 stripes[4 * i] = (i / w) % 2 ? 255 : 0;

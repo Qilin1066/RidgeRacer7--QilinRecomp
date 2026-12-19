@@ -302,35 +302,41 @@ int main() {
     d.set_picture(pic);
     d.present(8, 4, frame.data(), 2.0f, 4);
     const auto antialiased = d.read_back();
-    if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != antialiased) {
+    if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != antialiased) {
         std::printf("vktest: repeating SMAA wrote %u descriptors or changed the output\n", writes);
         ++failures;
     }
     auto green_frame = frame;
     for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
-    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 3 || descriptor_calls != 2 || d.read_back() == antialiased) {
-        std::puts("vktest: a new SMAA source did not refresh its descriptors and pixels");
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 0 || descriptor_calls != 0 || d.read_back() == antialiased) {
+        std::puts("vktest: a same-size SMAA upload did not retain descriptors and refresh its pixels");
         ++failures;
     }
+    const std::vector<uint8_t> smaller_frame(4 * 4 * 4, 64);
+    if (count_writes([&] { d.present(4, 4, smaller_frame.data(), 1.0f, 4); }) != 10 || descriptor_calls != 2) {
+        std::puts("vktest: resizing an uploaded source did not update its SMAA descriptors");
+        ++failures;
+    }
+    d.present(8, 4, frame.data(), 2.0f, 4);
     pic.smaa = false;
     if (d.fsr_available()) {
         pic.fsr = true;
         d.set_picture(pic);
         d.present(8, 4, frame.data(), 2.0f, 4);
         const auto upscaled = d.read_back();
-        if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != upscaled) {
+        if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != upscaled) {
             std::printf("vktest: repeating FSR wrote %u descriptors or changed the output\n", writes);
             ++failures;
         }
         pic.scaling = qilin::host::Scaling::fit;
         d.set_picture(pic);
-        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 1) {
+        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 0) {
             std::puts("vktest: a resized FSR target did not refresh its bindings once");
             ++failures;
         }
         pic.smaa = true;
         d.set_picture(pic);
-        if (repeat_writes() != 4 || descriptor_calls != 3 || repeat_writes() != 1) {
+        if (repeat_writes() != 1 || descriptor_calls != 1 || repeat_writes() != 0) {
             std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
             ++failures;
         }

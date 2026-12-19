@@ -17,6 +17,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <memory>
 #include <vector>
 
 #include "textures.hpp"
@@ -50,7 +51,7 @@ struct Draw {
     std::array<uint32_t, 16> attribute_format{}, attribute_address{};
     const float* vertex_constants = nullptr;  // 468 vec4
     uint64_t constants_version = 0;           // changes whenever any of them does (rsx.cpp)
-    std::vector<uint8_t> vertex_program;      // its microcode, big-endian, from its first instruction to its last
+    std::shared_ptr<const std::vector<uint8_t>> vertex_program;  // immutable big-endian microcode, shared by queued draws
     std::vector<uint8_t> fragment_program;    // likewise, as the RSX reads it (halves exchanged), with its constants
     // The viewport: the RSX's scale and offset, its clip rectangle, the window's height and origin.
     std::array<float, 4> viewport_scale{}, viewport_offset{};

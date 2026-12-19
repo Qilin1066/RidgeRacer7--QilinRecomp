@@ -25,6 +25,7 @@ public:
     struct Result {
         VkImageView view;
         uint32_t width, height;
+        bool view_recreated = false;
     };
     // With nothing of ours in flight on the GPU: what the next record() will
     // do to `source` (a view of a `w` x `h` picture), and the view and size

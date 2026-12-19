@@ -1,6 +1,7 @@
 #include "rsx_state.hpp"
 
 #include <algorithm>
+#include <cstddef>
 
 #include "gcm.hpp"
 #include "render_state.hpp"
@@ -111,9 +112,13 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.two_sided = state(0x142c) != 0;
     // User clip planes (SET_USER_CLIP_PLANE_CONTROL: a plane's test in each of the low six nibbles, 0 off, 1 LT, 2 GE).
     d.clip_planes = state(0x1478);
-    for (unsigned n = 0; n < 8; ++n)
-        if (const uint32_t test = (d.clip_planes >> (4 * n)) & 0xf; test > 2 || (n >= 6 && test))
-            fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", n, test, at);
+    // The top two nibbles must be zero. In each other nibble, only one of bits 0 and 1 may be set.
+    const uint32_t invalid_planes = (d.clip_planes & 0xffccccccu) | (d.clip_planes & (d.clip_planes << 1) & 0x00222222u);
+    if (invalid_planes) {
+        const unsigned plane = static_cast<unsigned>(std::countr_zero(invalid_planes)) / 4;
+        const uint32_t test = (d.clip_planes >> (4 * plane)) & 0xf;
+        fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", plane, test, at);
+    }
     if (state(0x147c)) fatal("a draw with polygon stipple, which the renderer doesn't take yet (at offset %08x)", at);
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;
@@ -188,14 +193,16 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             uint32_t last = start;
             while (last < 512 && !(s.program[4 * last + 3] & 1)) ++last;
             if (last == 512) fatal("the vertex program from slot %u has no last instruction", start);
-            s.made_program.resize(size_t{last - start + 1} * 16);
-            for (size_t w = 0; w < s.made_program.size() / 4; ++w) {
+            auto program = std::make_shared<std::vector<uint8_t>>(size_t{last - start + 1} * 16);
+            for (size_t w = 0; w < program->size() / 4; ++w) {
                 const uint32_t big = std::byteswap(s.program[4 * start + w]);
-                std::memcpy(s.made_program.data() + 4 * w, &big, 4);
+                std::memcpy(program->data() + 4 * w, &big, 4);
             }
+            s.made_program = std::move(program);
             s.made_start = start, s.made_version = s.program_version;
+            s.made_end_word = 4 * (last + 1);
         }
-        d.vertex_program.assign(s.made_program.begin(), s.made_program.end());
+        if (d.vertex_program != s.made_program) d.vertex_program = s.made_program;
     }
     // The fragment program: from its address to the instruction marked as the end, with its inline constants.
     {
@@ -243,8 +250,9 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             t = {};
             continue;
         }
-        t.offset = state(base), t.format = state(base + 4), t.wrap = state(base + 8), t.control0 = control;
-        t.remap = state(base + 0x10), t.filter = state(base + 0x14), t.rect = state(base + 0x18), t.border = state(base + 0x1c);
+        // The eight consecutive hardware registers have the same order in TextureUnit.
+        static_assert(offsetof(TextureUnit, border) - offsetof(TextureUnit, offset) == 7 * sizeof(uint32_t));
+        std::memcpy(reinterpret_cast<std::byte*>(&t) + offsetof(TextureUnit, offset), &s.state[base / 4], 8 * sizeof(uint32_t));
         t.control3 = state(0x1840 + 4 * u);
         // (Units the program doesn't sample may be enabled with no texture at all: the renderer checks those it reads.)
         const uint32_t location = t.format & 3;

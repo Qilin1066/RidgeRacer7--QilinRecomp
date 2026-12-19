@@ -326,6 +326,7 @@ void lend() {
     rr7::configure_scheduler(1, false, true);
     become_guest(1000);
     std::vector<std::thread> threads;
+    const uint64_t wakeups_before = rr7::core_wakeups();
     // (The thread takes its token itself, timed: the scheduler's part alone, not the host's starting of the thread.)
     static std::atomic<int64_t> took_us{-1};
     threads.push_back(guest(10, 10, [] {
@@ -338,9 +339,10 @@ void lend() {
     while (recorded() == 0 && std::chrono::steady_clock::now() - from < 5s) {
     }
     check(recorded() == 1 && rr7::lent_tokens() == 1, "the better thread ran on a lent token");
-    // At once, not after a wait (kPatience, for equals, is 250 us; the first design waited 2 ms and more).
+    // The scheduler lends without parking. Host preemption can delay the measured return.
     std::printf("the better thread had its token %lld us after asking\n", static_cast<long long>(took_us.load()));
-    check(took_us.load() >= 0 && took_us.load() < 500, "the better thread lent a token at once");
+    check(rr7::last_lend_patience() == 0us && rr7::core_wakeups() == wakeups_before,
+          "the better thread borrows immediately without parking");
     join(threads);
     check(rr7::free_core_tokens() == 0, "the lent token repaid");
     // (Timed by the thread itself, as above: watched from here, a test thread the host is slow to run again on a busy

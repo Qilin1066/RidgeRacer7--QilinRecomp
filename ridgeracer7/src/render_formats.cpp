@@ -56,14 +56,19 @@ Word swapped(const uint8_t* p) {
 }
 #if defined(__SSE2__) || defined(_M_X64)
 template <class Word>
+__m128i swap_native_lanes(__m128i words) {
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+    if constexpr (sizeof(Word) == 4)
+        return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+    else return halves;
+}
+
+template <class Word>
 void encode_packed(const uint8_t* p, size_t components, uint8_t* out) {
     constexpr size_t step = 16 / sizeof(Word);
     while (components >= step) {
         const __m128i from = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-        __m128i swapped_bytes = _mm_or_si128(_mm_slli_epi16(from, 8), _mm_srli_epi16(from, 8));
-        if constexpr (sizeof(Word) == 4)
-            swapped_bytes = _mm_or_si128(_mm_slli_epi32(swapped_bytes, 16), _mm_srli_epi32(swapped_bytes, 16));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), swapped_bytes);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), swap_native_lanes<Word>(from));
         p += 16;
         out += 16;
         components -= step;
@@ -73,6 +78,16 @@ void encode_packed(const uint8_t* p, size_t components, uint8_t* out) {
         std::memcpy(out, &word, sizeof word);
     }
 }
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void encode_interleaved_float4(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
+    for (uint32_t v = 0; v < count; ++v, p += stride, out += 16) {
+        const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), swap_native_lanes<uint32_t>(words));
+    }
+}
+
 #endif
 
 template <uint32_t Bytes, uint32_t Size, uint32_t One>
@@ -126,7 +141,14 @@ void encode_attributes(uint8_t f, const uint8_t* p, size_t stride, uint32_t coun
     const uint32_t size = f >> 4;
     switch (f & 0xf) {
     case 1: return encode_type<2, 0x7fff>(size, p, stride, count, out);  // S1: 1.0 is 32767
-    case 2: return encode_type<4, 0>(size, p, stride, count, out);       // F (three floats are a format of their own)
+    case 2:  // F (three floats are a format of their own)
+#if defined(__SSE2__) || defined(_M_X64)
+        if (size == 4) {
+            if (stride == 16) return encode_packed<uint32_t>(p, size_t{count} * 4, out);
+            return encode_interleaved_float4(p, stride, count, out);
+        }
+#endif
+        return encode_type<4, 0>(size, p, stride, count, out);
     case 3: return encode_type<2, 0x3c00>(size, p, stride, count, out);  // SF: 1.0 as a half
     case 4: return encode_type<1, 0xff>(size, p, stride, count, out);    // UB: 1.0 is 255
     case 5: return encode_type<2, 1>(size, p, stride, count, out);       // S32K

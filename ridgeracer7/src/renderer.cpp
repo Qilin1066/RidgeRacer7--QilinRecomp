@@ -1503,7 +1503,9 @@ namespace {
 // Room in the batch's arena: an offset, aligned for any use (uniform buffers' alignment the strictest). `written`: how much of
 // it the CPU writes (counted: renderer_counters).
 VkDeviceSize arena_take(Renderer& r, VkDeviceSize size, VkDeviceSize written) {
-    const VkDeviceSize at = (r.arena_used + r.align - 1) / r.align * r.align;
+    // Both Vulkan alignment limits used for r.align are powers of two.
+    const VkDeviceSize alignment_mask = r.align - 1;
+    const VkDeviceSize at = (r.arena_used + alignment_mask) & ~alignment_mask;
     if (at + size > r.arena.size) fatal("the renderer's arena is full mid-draw (a draw's needs are checked before it starts)");
     r.arena_used = at + size;
     g_stats.arena_bytes += written;

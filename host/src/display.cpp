@@ -322,7 +322,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(Src main, const Src* second, bool repeating = false);
+    void show(Src main, const Src* second, bool preserve_views = false);
     void fullscreen_on(bool on, SDL_DisplayID display);
     bool valid_frame_size(uint32_t width, uint32_t height) const {
         const uint32_t limit = gpu.properties.limits.maxImageDimension2D;
@@ -1070,9 +1070,9 @@ void Display::rumble(bool on) {
     d.rumble_until = now + 100;
 }
 
-void Display::Impl::show(Src main, const Src* second, bool repeating) {
+void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     Impl& d = *this;
-    if (!repeating) {
+    if (!preserve_views) {
         d.repeat_bindings.reset();
         d.post.invalidate_source();
     }
@@ -1146,7 +1146,7 @@ void Display::Impl::show(Src main, const Src* second, bool repeating) {
         shown.view,
         second ? (second->image ? second->view : d.frame2.view) : VK_NULL_HANDLE,
         d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest};
-    // The previous plain frame retains its views for repeat. New frames and post-processing can replace views.
+    // A repeated or uploaded frame can share bindings while its sampled views remain alive.
     if (!can_reuse_bindings || d.repeat_bindings != bindings) {
         const VkDescriptorImageInfo ii[2]{
             {bindings.sampler, bindings.main, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1221,8 +1221,9 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
     Impl& d = *impl_;
     if (!rgba || !d.valid_frame_size(width, height)) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
+    const bool preserve_views = !d.last.image && d.frame.view && d.frame.width == width && d.frame.height == height;
     d.upload(d.staging, d.frame, width, height, rgba);
-    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr);
+    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr, preserve_views);
     d.count_new();
 }
 

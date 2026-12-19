@@ -308,10 +308,16 @@ int main() {
     }
     auto green_frame = frame;
     for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
-    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 3 || descriptor_calls != 2 || d.read_back() == antialiased) {
-        std::puts("vktest: a new SMAA source did not refresh its descriptors and pixels");
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 1 || descriptor_calls != 1 || d.read_back() == antialiased) {
+        std::puts("vktest: a same-size SMAA upload did not retain descriptors and refresh its pixels");
         ++failures;
     }
+    const std::vector<uint8_t> smaller_frame(4 * 4 * 4, 64);
+    if (count_writes([&] { d.present(4, 4, smaller_frame.data(), 1.0f, 4); }) != 10 || descriptor_calls != 2) {
+        std::puts("vktest: resizing an uploaded source did not update its SMAA descriptors");
+        ++failures;
+    }
+    d.present(8, 4, frame.data(), 2.0f, 4);
     pic.smaa = false;
     if (d.fsr_available()) {
         pic.fsr = true;
@@ -330,7 +336,7 @@ int main() {
         }
         pic.smaa = true;
         d.set_picture(pic);
-        if (repeat_writes() != 4 || descriptor_calls != 3 || repeat_writes() != 1) {
+        if (repeat_writes() != 2 || descriptor_calls != 2 || repeat_writes() != 1) {
             std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
             ++failures;
         }

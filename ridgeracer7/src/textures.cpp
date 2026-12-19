@@ -492,6 +492,37 @@ void decode_swizzled_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint
 #endif
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void decode_b8_tiles(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t mask, uint32_t fill) {
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const size_t xmask = swizzled(w - 2, 0, lw, lh), ymask = swizzled(0, h - 2, lw, lh);
+    const auto keep = _mm_set1_epi32(std::bit_cast<int32_t>(mask));
+    const auto opaque = _mm_set1_epi32(std::bit_cast<int32_t>(fill));
+    const size_t pitch = size_t{w} * 4;
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; y += 2) {
+        const uint8_t* src = level + row_offset;
+        uint8_t* top = rgba + size_t{y} * pitch;
+        uint8_t* bottom = top + pitch;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; x += 2) {
+            int32_t tile;
+            std::memcpy(&tile, src + column, sizeof tile);
+            const auto bytes = _mm_cvtsi32_si128(tile);
+            const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
+            const auto pixels = _mm_or_si128(_mm_and_si128(_mm_unpacklo_epi16(pairs, pairs), keep), opaque);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), pixels);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(pixels, 8));
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+}
+#endif
+
 void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
                const std::array<uint8_t, 4>& pick) {
     std::array<uint8_t, 4> keep{}, opaque{};
@@ -500,6 +531,12 @@ void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint
         opaque[c] = pick[c] == 5 ? 255 : 0;
     }
     const uint32_t mask = std::bit_cast<uint32_t>(keep), fill = std::bit_cast<uint32_t>(opaque);
+#if defined(__SSE2__) || defined(_M_X64)
+    if (!linear && w >= 2 && h >= 2) {
+        decode_b8_tiles(level, rgba, w, h, mask, fill);
+        return;
+    }
+#endif
     const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
     const uint32_t xmask = linear ? 0 : swizzled(w - 1, 0, lw, lh);
     const uint32_t ymask = linear ? 0 : swizzled(0, h - 1, lw, lh);

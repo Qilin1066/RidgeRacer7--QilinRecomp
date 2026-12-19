@@ -215,6 +215,11 @@ void test_b8() {
     CHECK(texel(all, 0, 0) == (Rgba{0x5a, 0x5a, 0x5a, 0x5a}));
     CHECK(texel(all, 1, 0) == (Rgba{0xc3, 0xc3, 0xc3, 0xc3}));
     CHECK(texel(decode(unit(kB8 | kLinear, 2, 1, 2, 0xa9ff), memory), 1, 0) == (Rgba{0xc3, 0xc3, 0xc3, 0xff}));
+    const std::vector<uint8_t> morton{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    const auto tiled = decode(unit(kB8, 4, 2, 0, 0xa5ff), morton);
+    constexpr std::array<uint8_t, 8> raster{0x10, 0x20, 0x50, 0x60, 0x30, 0x40, 0x70, 0x80};
+    for (unsigned i = 0; i < raster.size(); ++i)
+        CHECK(texel(tiled, i % 4, i / 4) == (Rgba{0xff, raster[i], raster[i], 0xff}));
     // A remap that reads another input of it is refused (Mesa's driver reads only B: what the others hold isn't known here).
     CHECK(!rr7::decode_texture(unit(kB8 | kLinear, 2, 1, 2, kIdentity), memory.data()));
 }

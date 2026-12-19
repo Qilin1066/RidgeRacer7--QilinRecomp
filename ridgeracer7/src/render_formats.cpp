@@ -81,6 +81,16 @@ void encode_packed(const uint8_t* p, size_t components, uint8_t* out) {
 #if defined(_MSC_VER)
 __declspec(noinline)
 #endif
+void encode_interleaved_short4(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
+    for (uint32_t v = 0; v < count; ++v, p += stride, out += 8) {
+        const __m128i words = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out), swap_native_lanes<uint16_t>(words));
+    }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
 void encode_interleaved_float4(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     for (uint32_t v = 0; v < count; ++v, p += stride, out += 16) {
         const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
@@ -120,6 +130,10 @@ void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out)
             encode_packed<Word>(p, size_t{count} * Size, out);
             return;
         }
+    }
+    if constexpr (Bytes == 2 && Size == 4) {
+        encode_interleaved_short4(p, stride, count, out);
+        return;
     }
 #endif
     for (uint32_t v = 0; v < count; ++v, p += stride, out += out_stride) {

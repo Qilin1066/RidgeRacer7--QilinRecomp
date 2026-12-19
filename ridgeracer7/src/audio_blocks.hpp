@@ -77,8 +77,30 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
     }
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+inline void mix_stereo(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level);
+    for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
+        const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + size_t{i} * 4));
+        const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+        const __m128i native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+        const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
+        const __m128 samples = _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
+        const __m128d low = _mm_mul_pd(_mm_cvtps_pd(samples), gain);
+        const __m128d high = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(samples, samples)), gain);
+        _mm_storeu_pd(mix + i, _mm_add_pd(_mm_loadu_pd(mix + i), low));
+        _mm_storeu_pd(mix + i + 2, _mm_add_pd(_mm_loadu_pd(mix + i + 2), high));
+    }
+}
+#endif
+
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (channels == 2) mix_stereo(block, level, mix);
+#else
     if (channels == 2) mix_channels<2>(block, level, mix);
+#endif
     else if (channels == 8) mix_channels<8>(block, level, mix);
 }
 

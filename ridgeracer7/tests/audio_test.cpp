@@ -376,6 +376,15 @@ void blocks() {
     audio::mix_block(nullptr, 0, 1.0f, mix.data());
     check(mix[1] == 0.25f, "a clock-only input does not affect the mix");
 
+    std::memset(block.data(), 0, block.size());
+    // The first four words are two stereo frames.
+    put(0, 0, -0.75f), put(0, 1, std::numeric_limits<float>::quiet_NaN());
+    put(0, 2, -std::numeric_limits<float>::infinity()), put(0, 3, 0.5f);
+    mix.fill(0.25);
+    audio::mix_block(block.data(), 2, 0.5f, mix.data());
+    check(mix[0] == -0.125 && mix[1] == 0.25 && mix[2] == 0.25 && mix[3] == 0.5 && mix[4] == 0.25,
+          "stereo mixing preserves channel order, gain, and prior port audio");
+
     mix.fill(0.0);
     std::memset(block.data(), 0, block.size());
     const float largest = std::numeric_limits<float>::max();

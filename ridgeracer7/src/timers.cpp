@@ -3,11 +3,12 @@
 // once or every period.
 //
 // One host thread serves every timer: it sleeps until the earliest is due, precisely (a condition variable's timeout on
-// Windows is whole milliseconds), and is woken early by any change to the timers.
+// Windows is whole milliseconds), and is woken early when that deadline changes.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <new>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -28,7 +29,8 @@ struct Timer {
 };
 
 std::mutex g_mutex;  // guards every timer, and the table
-Parker g_changed;    // the service thread's: woken when a timer changes
+Parker g_changed;    // the service thread's: woken when its earliest deadline changes
+std::optional<uint64_t> g_parked_due;  // deadline used by the worker's current park, under g_mutex
 std::vector<Timer> g_timers;  // IDs increase, so the service scans in the same order as lookups.
 uint32_t g_next_id = 0x11000001u;
 
@@ -78,9 +80,10 @@ void expire(Timer& timer, uint64_t now) {
 // A stopped timer has no event to settle and cannot change the worker's next deadline.
 void stop(Timer& timer) {
     if (!timer.running) return;
+    const bool affects_wake = g_parked_due && timer.due <= *g_parked_due;
     expire(timer, system_time());
     timer.running = false;
-    g_changed.unpark();
+    if (affects_wake) g_changed.unpark();
 }
 
 void serve() {
@@ -95,9 +98,11 @@ void serve() {
             constexpr uint64_t kYear = uint64_t{366} * 24 * 3600 * 1000000;  // (as good as for ever, and can't overflow)
             const auto when = next ? std::chrono::steady_clock::now() + std::chrono::microseconds(std::min(next->due - now, kYear))
                                    : std::chrono::steady_clock::time_point::max();
+            g_parked_due = next ? std::optional{next->due} : std::nullopt;
             lock.unlock();
             g_changed.park_until(when);
             lock.lock();
+            g_parked_due.reset();
             continue;  // (the table may have changed: look again)
         }
         expire(*next, now);
@@ -151,13 +156,14 @@ void sys_timer_destroy(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
+    const bool affects_wake = it->running && g_parked_due && it->due <= *g_parked_due;
     check_connection(*it);
     if (it->queue) {
         c.r[3] = kEisconn;
         return;
     }
     g_timers.erase(it);
-    g_changed.unpark();
+    if (affects_wake) g_changed.unpark();
     c.r[3] = kOk;
 }
 
@@ -225,7 +231,7 @@ void sys_timer_start(Cpu& c) {
     timer->due = first;
     timer->period = period;
     timer->running = true;
-    g_changed.unpark();
+    if (!g_parked_due || first < *g_parked_due) g_changed.unpark();
     c.r[3] = kOk;
 }
 

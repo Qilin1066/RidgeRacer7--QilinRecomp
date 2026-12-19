@@ -557,7 +557,14 @@ struct Fsr3State {
     // This frame's such draws are counted by their pair of surfaces, to choose the next frame's.
     bool known = false;
     Key colour{}, depth{};
-    std::map<std::pair<Key, Key>, uint32_t> counts;
+    using SceneCounts = std::map<std::pair<Key, Key>, uint32_t>;
+    SceneCounts counts;
+    SceneCounts::value_type* last_counted_scene = nullptr;
+    void count_scene_draw(const Key& colour_key, const Key& depth_key) {
+        if (!last_counted_scene || last_counted_scene->first.first != colour_key || last_counted_scene->first.second != depth_key)
+            last_counted_scene = &*counts.try_emplace({colour_key, depth_key}, 0).first;
+        ++last_counted_scene->second;
+    }
     // This frame's scene: drawn for FSR 3 (jittered, and smaller when upscaling) from the flip before (`active`), drawn on
     // (`drawn`), and FSR 3 run on it (`ended`: what is drawn on its surface after is drawn as it is).
     bool active = false, drawn = false, ended = false, ran = false;
@@ -2727,6 +2734,7 @@ void fsr3_turn(Renderer& r) {
     for (const auto& [pair, n] : f.counts)
         if (n > most) most = n, f.colour = pair.first, f.depth = pair.second;
     f.known = most > 0;
+    f.last_counted_scene = nullptr;
     f.counts.clear();
     if (f.ready == 1) {  // (turned off long enough: its images given back, once)
         const bool off = f.ratio <= 0.0f;
@@ -3182,7 +3190,7 @@ void renderer_draw(const Draw& d) {
     if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
         const Fsr3State::Key draw_colour = colour_key(d.color);
-        if (three_d && d.depth_surface) ++f.counts[{draw_colour, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];
+        if (three_d && d.depth_surface) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
         if (f.active && f.drawn && !f.ended) {
             bool ends = draw_colour != f.colour;
             for (uint32_t u = 0; u < 16 && !ends; ++u)

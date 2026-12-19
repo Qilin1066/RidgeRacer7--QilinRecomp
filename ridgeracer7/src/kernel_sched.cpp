@@ -96,20 +96,22 @@ bool before(const SchedThread* a, const SchedThread* b) {
 std::vector<SchedThread*>::iterator best_ready() { return std::ranges::min_element(g_ready, before); }
 
 void note_best() {
-    const auto it = best_ready();
-    g_best_waiting.store(it == g_ready.end() ? INT32_MAX : (*it)->priority.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    int32_t best = INT32_MAX;
+    for (const SchedThread* thread : g_ready) best = std::min(best, thread->priority.load(std::memory_order_relaxed));
+    g_best_waiting.store(best, std::memory_order_relaxed);
 }
 
 void enqueue(SchedThread* t) {
     t->queued = true;
     t->since = std::chrono::steady_clock::now();
     g_ready.push_back(t);
-    note_best();
+    const int32_t priority = t->priority.load(std::memory_order_relaxed);
+    if (priority < g_best_waiting.load(std::memory_order_relaxed)) g_best_waiting.store(priority, std::memory_order_relaxed);
 }
 void dequeue(SchedThread* t) {
     std::erase(g_ready, t);
     t->queued = false;
-    note_best();
+    if (t->priority.load(std::memory_order_relaxed) == g_best_waiting.load(std::memory_order_relaxed)) note_best();
 }
 
 void grant(SchedThread* t) {

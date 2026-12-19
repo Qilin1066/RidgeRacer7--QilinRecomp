@@ -11,7 +11,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <limits>
 #include <span>
 #include <vector>
@@ -66,13 +65,24 @@ public:
         s.frames = count_;
         if (count_ == 0) return s;
         const auto end = ring_.begin() + count_;
-        double sum = 0;
-        for (auto it = ring_.begin(); it != end; ++it) sum += *it;
-        s.average_ms = sum / double(count_);
-        s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         const size_t slowest = std::max<size_t>(1, count_ / 100);
         std::array<float, kWindow / 100> slow_times{};
-        std::partial_sort_copy(ring_.begin(), end, slow_times.begin(), slow_times.begin() + slowest, std::greater<float>());
+        // Valid samples are positive. Keep the slowest ones in descending order.
+        const size_t tail = slowest - 1;
+        double sum = 0;
+        for (auto it = ring_.begin(); it != end; ++it) {
+            const float sample = *it;
+            sum += sample;
+            if (sample <= slow_times[tail]) continue;
+            size_t at = tail;
+            while (at > 0 && sample > slow_times[at - 1]) {
+                slow_times[at] = slow_times[at - 1];
+                --at;
+            }
+            slow_times[at] = sample;
+        }
+        s.average_ms = sum / double(count_);
+        s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         s.worst_ms = slow_times[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);

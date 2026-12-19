@@ -4086,12 +4086,14 @@ void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint
 
 std::mutex& renderer_frames_mutex() { return g_frames_mutex; }
 
-void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
+void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
     Renderer& r = *g_renderer;
     const host::Gpu& gpu = *r.gpu;
     const std::lock_guard lock(g_pending_mutex);
     const Renderer::FrameImage& f = r.frames.at(static_cast<size_t>(gpu_frame));
-    const VkDeviceSize bytes = VkDeviceSize{f.image.width} * f.image.height * 4;
+    width = f.image.width;
+    height = f.image.height;
+    const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (r.frame_readback.size < bytes) {
         if (r.frame_readback.buffer) r.frame_readback.destroy(gpu);
         r.frame_readback = readback_buffer(gpu, bytes, r.frame_readback_coherent);
@@ -4099,7 +4101,7 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     begin_flip_commands(r);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {f.image.width, f.image.height, 1};
+    region.imageExtent = {width, height, 1};
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     vkCmdCopyImageToBuffer(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.frame_readback.buffer, 1, &region);
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

@@ -262,6 +262,6 @@ void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint
 // Hold from renderer_frame_image until the picture is presented. A flip changing the slot's image waits for it.
 std::mutex& renderer_frames_mutex();
 // Its pixels, read back (RGBA8, rows packed): a development aid, for pictures saved to files.
-void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba);
+void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height);
 
 }  // namespace rr7

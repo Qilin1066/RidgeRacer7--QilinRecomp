@@ -974,7 +974,7 @@ bool verify_reused_draw(rr7::RsxState state) {
 
 int main(int argc, char** argv) {
     uint32_t frames = 30;
-    bool touch = false, expect_ahead = false, native_write = false;
+    bool touch = false, expect_ahead = false, native_write = false, flip_readback = false;
     std::string pipelines;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -989,12 +989,13 @@ int main(int argc, char** argv) {
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
+        else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
         else if (a == "--depth-bounds-fallback") g_depth_bounds = DepthBoundsCase::unavailable;
         else if (a == "--optional-features") g_optional_features = OptionalFeatures::supported;
         else if (a == "--optional-features-fallback") g_optional_features = OptionalFeatures::unavailable;
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] "
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
                                  "[--pipelines FOLDER [--expect-ahead]]\n"), 2;
     }
@@ -1035,6 +1036,32 @@ int main(int argc, char** argv) {
         }
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
+    if (flip_readback) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        run_frame(s, drawing, bytes);
+        rr7::Frame latest;
+        rr7::set_present_sink([&](const rr7::Frame& f) { latest = f; });
+        const uint32_t address = rr7::kRsxLocal + kColour;
+        if (!rr7::renderer_flip(address, kPitch, kWidth, kHeight) || latest.gpu_frame < 0)
+            return std::fprintf(stderr, "full-size flip did not retain a GPU image\n"), 1;
+        const rr7::Frame original = latest;
+        for (unsigned i = 0; i < 3; ++i)
+            if (!rr7::renderer_flip(address, kPitch, kWidth / 2, kHeight / 2))
+                return std::fprintf(stderr, "resized flip did not retain a GPU image\n"), 1;
+        if (latest.gpu_frame != original.gpu_frame || latest.width >= original.width || latest.height >= original.height)
+            return std::fprintf(stderr, "fixture did not reuse the original slot at a smaller size\n"), 1;
+        uint32_t width = original.width, height = original.height;
+        std::vector<uint8_t> pixels;
+        rr7::renderer_frame_pixels(original.gpu_frame, pixels, width, height);
+        if (width != latest.width || height != latest.height || pixels.size() != size_t{width} * height * 4)
+            return std::fprintf(stderr, "readback pixels do not match their live slot dimensions\n"), 1;
+        std::printf("GPU readback slot reused from %ux%u to %ux%u, %zu RGBA bytes\n",
+                    original.width, original.height, width, height, pixels.size());
+        rr7::set_present_sink({});
+        return 0;
+    }
     std::printf("a frame: %u command words, %u draws; %u frames each, %s write-back%s\n", bytes / 4, kDraws, frames, g_lazy ? "lazy" : "eager",
                 touch ? ", surfaces touched after each frame" : "");
     const auto time = [&](Depth depth, const char* what) {

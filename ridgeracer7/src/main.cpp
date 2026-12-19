@@ -516,9 +516,12 @@ int main(int argc, char** argv) {
     // F9's pictures: the game's last, as RR7_SAVE_FRAME writes it.
     menu.set_frame_source([](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
         const std::lock_guard lock(frame_mutex);
-        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba);
-        else rgba = frame;
-        width = frame_width, height = frame_height;
+        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba, width, height);
+        else {
+            rgba = frame;
+            width = frame_width;
+            height = frame_height;
+        }
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
@@ -544,8 +547,9 @@ int main(int argc, char** argv) {
                 ++pictures, between_at = now;
                 if (save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
-                    rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                    write_bmp(flips + 1, pixels.data(), f.width, f.height, "between");
+                    uint32_t width = 0, height = 0;
+                    rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                    write_bmp(flips + 1, pixels.data(), width, height, "between");
                 }
                 return;
             }
@@ -575,8 +579,9 @@ int main(int argc, char** argv) {
             }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
-                if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                write_bmp(n, f.rgba ? f.rgba : pixels.data(), f.width, f.height);
+                uint32_t width = f.width, height = f.height;
+                if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                write_bmp(n, f.rgba ? f.rgba : pixels.data(), width, height);
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -706,8 +711,9 @@ int main(int argc, char** argv) {
         }
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
-            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);
-            if (!frame.empty()) write_bmp(0, frame.data(), frame_width, frame_height);
+            uint32_t saved_width = frame_width, saved_height = frame_height;
+            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame, saved_width, saved_height);
+            if (!frame.empty()) write_bmp(0, frame.data(), saved_width, saved_height);
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();

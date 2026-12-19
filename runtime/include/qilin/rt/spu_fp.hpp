@@ -347,20 +347,16 @@ QILIN_SPU_INLINE __m128i narrow(const Wide& r) {
 QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
     count_redone(lanes);
     const Wide a = widen(x), b = widen(y);
-    const auto one = [op](__m128d p, __m128d q, __m128d r) {
-        switch (op) {
-        case HostOp::Add: return _mm_add_pd(p, q);
-        case HostOp::Subtract: return _mm_sub_pd(p, q);
-        case HostOp::Multiply: return _mm_mul_pd(p, q);
-        case HostOp::Fused: return _mm_add_pd(_mm_mul_pd(p, q), r);
-        case HostOp::FusedNegateProduct: return _mm_sub_pd(r, _mm_mul_pd(p, q));
-        case HostOp::FusedNegateAddend: return _mm_sub_pd(_mm_mul_pd(p, q), r);
-        }
-        return p;
-    };
-    const Wide c = op == HostOp::Add || op == HostOp::Subtract || op == HostOp::Multiply ? a : widen(z);
-    const __m128i out = narrow({one(a.low, b.low, c.low), one(a.high, b.high, c.high)});
-    return out;
+    switch (op) {
+    case HostOp::Add: return narrow({_mm_add_pd(a.low, b.low), _mm_add_pd(a.high, b.high)});
+    case HostOp::Subtract: return narrow({_mm_sub_pd(a.low, b.low), _mm_sub_pd(a.high, b.high)});
+    case HostOp::Multiply: return narrow({_mm_mul_pd(a.low, b.low), _mm_mul_pd(a.high, b.high)});
+    default: break;
+    }
+    const Wide c = widen(z), product{_mm_mul_pd(a.low, b.low), _mm_mul_pd(a.high, b.high)};
+    if (op == HostOp::FusedNegateProduct) return narrow({_mm_sub_pd(c.low, product.low), _mm_sub_pd(c.high, product.high)});
+    if (op == HostOp::FusedNegateAddend) return narrow({_mm_sub_pd(product.low, c.low), _mm_sub_pd(product.high, c.high)});
+    return narrow({_mm_add_pd(product.low, c.low), _mm_add_pd(product.high, c.high)});
 }
 QILIN_SPU_INLINE SpuReg host_result(__m128 result, __m128i bad_operands, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
     const __m128i r = _mm_castps_si128(result);

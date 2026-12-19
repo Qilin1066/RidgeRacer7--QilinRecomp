@@ -403,6 +403,7 @@ void decoder_guards() {
     auto adec = std::make_shared<SoundDecoder>();
     adec->item = 0x1c00;
     adec->pcm.push_back(Pcm{{0xaa,0xbb,0xcc,0xdd}});
+    const auto* pcm_storage = adec->pcm.front().bytes.data();
     g_sound[1] = adec;
     constexpr uint32_t params = 0x1a80;
     store32(params + 8, 2);
@@ -429,6 +430,13 @@ void decoder_guards() {
     cellAdecGetPcm(c);
     check(c.r[3] == kOk && adec->pcm.empty() && prepared == 1 && load32(destination) == 0xaabbccdd,
           "PCM goes through the watched memory write guard");
+    auto pcm = take_pcm_buffer(*adec);
+    check(pcm.bytes.data() == pcm_storage && adec->spare_pcm.empty(), "the next PCM block reuses the retired storage");
+    adec->pcm.push_back(std::move(pcm));
+    c.r[3] = 1; c.r[4] = 0;
+    cellAdecGetPcm(c);
+    check(c.r[3] == kOk && adec->pcm.empty() && adec->spare_pcm.size() == 1 && prepared == 1,
+          "dropping PCM recycles its storage without writing guest memory");
     store32(0x1a80, 0x2000); store32(0x1a84, 16);
     std::memset(memory + 0x2000, 0, 16);
     c.r[3] = 1; c.r[4] = 0x1a80;

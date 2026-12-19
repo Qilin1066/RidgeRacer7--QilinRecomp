@@ -1075,6 +1075,7 @@ struct SoundDecoder {
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;
     std::deque<Pcm> pcm;
+    std::vector<Pcm> spare_pcm;
     bool closing = false;
     bool ending = false;  // cellAdecEndSeq, as the picture decoder's
     std::condition_variable changed;
@@ -1082,6 +1083,14 @@ struct SoundDecoder {
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<SoundDecoder>> g_sound;
+
+Pcm take_pcm_buffer(SoundDecoder& d) {
+    const std::lock_guard lock(g_mutex);
+    if (d.spare_pcm.empty()) return {};
+    Pcm pcm = std::move(d.spare_pcm.back());
+    d.spare_pcm.pop_back();
+    return pcm;
+}
 
 // The decoder, made at the first frame (its size and channels come from the frame's header).
 void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
@@ -1178,7 +1187,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
             if (channels == 6) from[1] = 2, from[2] = 1;
             const float* planes[6];
             for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
-            Pcm p;
+            Pcm p = take_pcm_buffer(*d);
             p.bytes.resize(size_t{4} * static_cast<size_t>(channels) * static_cast<size_t>(frame->nb_samples));
             pack_film_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
             out.push_back(std::move(p));
@@ -1310,10 +1319,11 @@ void cellAdecGetPcmItem(Cpu& c) {
 // cellAdecGetPcm(handle, buffer): the next PCM, into the buffer (or dropped, with none).
 void cellAdecGetPcm(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    std::shared_ptr<SoundDecoder> d;
     Pcm p;
     {
         const std::lock_guard lock(g_mutex);
-        const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+        d = sound_of(static_cast<uint32_t>(c.r[3]));
         if (!d) { c.r[3] = kAdecArgument; return; }
         if (d->pcm.empty()) {
             c.r[3] = kAdecEmpty;
@@ -1328,6 +1338,10 @@ void cellAdecGetPcm(Cpu& c) {
     if (out && !p.bytes.empty()) {
         const RendererGuestWrite write(out, p.bytes.size());
         std::memcpy(guest_memory() + out, p.bytes.data(), p.bytes.size());
+    }
+    {
+        const std::lock_guard lock(g_mutex);
+        if (!d->closing && !p.bytes.empty() && d->spare_pcm.size() < kMostPcm) d->spare_pcm.push_back(std::move(p));
     }
     c.r[3] = kOk;
 }

@@ -272,10 +272,17 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
         if (pitch < width * unit) return std::unexpected(what("a linear texture's pitch %u", pitch));
         face_bytes = size_t{pitch} * height;
     } else {
-        size_t texels = 0;
-        for (uint32_t l = 0; l < levels; ++l)
-            texels += size_t{std::max(1u, width >> l)} * std::max(1u, height >> l);
-        face_bytes = texels * unit;
+        const uint32_t top_texels = width * height;
+        uint32_t texels = top_texels;
+        if (levels > 1) {
+            // Area quarters until the shorter side reaches one, then halves along the remaining side.
+            const uint32_t last_quartered_level = std::min(levels - 1, static_cast<uint32_t>(std::countr_zero(std::min(width, height))));
+            const uint32_t last_quartered_area = top_texels >> (2 * last_quartered_level);
+            const uint32_t half_levels = levels - 1 - last_quartered_level;
+            texels = (4 * top_texels - last_quartered_area) / 3
+                     + last_quartered_area - (last_quartered_area >> half_levels);
+        }
+        face_bytes = size_t{texels} * unit;
     }
     // All cube faces have the same layout. Align the start of each face and end at the last face's actual bytes.
     const size_t at = cube ? 5 * ((face_bytes + 127) & ~size_t{127}) + face_bytes : face_bytes;

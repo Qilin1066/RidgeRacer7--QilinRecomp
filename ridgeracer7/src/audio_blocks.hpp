@@ -16,6 +16,10 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7::audio {
 
 constexpr uint32_t kBlockSamples = 256;
@@ -95,8 +99,46 @@ inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     }
     return clipped;
 }
+#if defined(__SSE2__) || defined(_M_X64)
+inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t frames) {
+    const __m128d zero = _mm_setzero_pd(), one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
+    const __m128d minus_one = _mm_set1_pd(-1.0), half = _mm_set1_pd(0.5);
+    const __m128 scale = _mm_set1_ps(32767.0f);
+    uint32_t clipped = 0;
+    const auto limited = [&](const double* in) {
+        const __m128d samples = _mm_loadu_pd(in);
+        const __m128d ordered = _mm_cmpord_pd(samples, samples);
+        const __m128d samples_or_zero = _mm_and_pd(samples, ordered);
+        const auto over = _mm_cmpgt_pd(_mm_andnot_pd(sign, samples_or_zero), one);
+        const unsigned clipped_mask = unsigned(_mm_movemask_pd(over)) | (3u ^ unsigned(_mm_movemask_pd(ordered)));
+        clipped += (clipped_mask & 1u) + (clipped_mask >> 1);
+        return _mm_cvtpd_ps(_mm_min_pd(one, _mm_max_pd(minus_one, samples_or_zero)));
+    };
+    const auto rounded = [&](const __m128 scaled) {
+        const __m128d wide = _mm_cvtps_pd(scaled);
+        // Keep the double rounding offset used by the scalar conversion.
+        const __m128d offset = _mm_or_pd(half, _mm_and_pd(sign, _mm_cmplt_pd(wide, zero)));
+        return _mm_cvttpd_epi32(_mm_add_pd(wide, offset));
+    };
+    size_t frame = 0;
+    for (; frame + 1 < frames; frame += 2) {
+        const __m128 first = limited(mix + 2 * frame);
+        const __m128 second = limited(mix + 2 * frame + 2);
+        const __m128 scaled = _mm_mul_ps(_mm_movelh_ps(first, second), scale);
+        const __m128i pcm = _mm_unpacklo_epi64(rounded(scaled), rounded(_mm_movehl_ps(scaled, scaled)));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * frame), _mm_packs_epi32(pcm, _mm_setzero_si128()));
+    }
+    if (frame < frames) clipped += convert_s16<0>(mix + 2 * frame, out + 2 * frame, 1);
+    return clipped;
+}
+#endif
+
 inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (ramp == 0) return convert_s16_unfaded(mix, out, frames);
+#else
     if (ramp == 0) return convert_s16<0>(mix, out, frames);
+#endif
     if (ramp > 0) return convert_s16<1>(mix, out, frames);
     return convert_s16<-1>(mix, out, frames);
 }

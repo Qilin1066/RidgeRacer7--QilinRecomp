@@ -216,7 +216,20 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* line = rgba.data() + size_t{y} * width * 4;
         uint8_t* out = row.data() + 1;  // first byte is filter 0
-        for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
+        uint32_t x = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            for (; width - x >= 4; x += 4, line += 16, out += 12) {
+                uint32_t pixels[4];
+                std::memcpy(pixels, line, sizeof pixels);
+                const uint32_t rgb[] = {
+                    (pixels[0] & 0x00ffffffu) | (pixels[1] << 24),
+                    ((pixels[1] >> 8) & 0x0000ffffu) | (pixels[2] << 16),
+                    ((pixels[2] >> 16) & 0x000000ffu) | (pixels[3] << 8),
+                };
+                std::memcpy(out, rgb, sizeof rgb);
+            }
+        }
+        for (; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
         for (size_t i = 0; i < stride;) {
             if (!block_left) {
                 block_left = std::min(remaining, kBlock);

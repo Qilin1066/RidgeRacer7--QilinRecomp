@@ -1016,10 +1016,19 @@ int Display::key_code(const char* name) const {
     return sc == SDL_SCANCODE_UNKNOWN ? -1 : static_cast<int>(sc);
 }
 bool Display::key_down(int code) const {
-    if (impl_->window == nullptr || code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT || !focused()) return false;
+    if (code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT) return false;
+    return keyboard_state().down(code);
+}
+Display::KeyboardState Display::keyboard_state() const {
+    static_assert(SDL_SCANCODE_UNKNOWN == 0);
+    KeyboardState state;
+    if (impl_->window == nullptr || !focused()) return state;
     int n = 0;
     const bool* k = SDL_GetKeyboardState(&n);
-    return impl_->tapped_keys[code] || (k && code < n && k[code] && !impl_->consumed_keys[code]);
+    state.tapped_ = impl_->tapped_keys;
+    state.consumed_ = impl_->consumed_keys;
+    if (k && n > 0) state.held_ = {k, static_cast<size_t>(n)};
+    return state;
 }
 void Display::right_stick(float& x, float& y) const {
     x = impl_->stick_x;

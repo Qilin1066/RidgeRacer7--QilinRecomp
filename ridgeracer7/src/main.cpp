@@ -139,7 +139,8 @@ std::filesystem::path starting_file(const std::filesystem::path& folder) { retur
 rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed) {
     rr7::HostInput in;
     in.buttons = display.buttons();
-    in.key_down = [&](int code) { return display.key_down(code); };
+    const auto keyboard = display.keyboard_state();
+    in.key_down = [&](int code) { return keyboard.down(code); };
     display.left_stick(in.left_x, in.left_y);
     display.right_stick(in.right_x, in.right_y);
     display.triggers(in.left_trigger, in.right_trigger);

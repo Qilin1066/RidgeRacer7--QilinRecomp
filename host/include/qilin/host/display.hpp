@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,20 @@ public:
     // (never, headless).
     int key_code(const char* name) const;
     bool key_down(int code) const;
+    class KeyboardState {
+    public:
+        bool down(int code) const {
+            if (code <= 0 || static_cast<std::size_t>(code) >= tapped_.size()) return false;
+            const auto i = static_cast<std::size_t>(code);
+            return tapped_[i] || (i < held_.size() && held_[i] && !consumed_[i]);
+        }
+
+    private:
+        friend class Display;
+        std::span<const bool> tapped_, consumed_, held_;
+    };
+    // A view for several key lookups on the window thread, valid until the next poll.
+    KeyboardState keyboard_state() const;
     // The sticks, -1 to 1 each way (y up), dead zone removed.
     void right_stick(float& x, float& y) const;
     void left_stick(float& x, float& y) const;

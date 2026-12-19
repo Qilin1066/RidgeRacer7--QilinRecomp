@@ -1091,12 +1091,6 @@ std::mutex g_present_mutex;
 std::mutex g_frames_mutex;  // (renderer_frames_mutex)
 std::function<void(const Frame&)> g_present;
 
-uint64_t fnv(const std::vector<uint8_t>& bytes) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    for (const uint8_t c : bytes) h = (h ^ c) * 0x100000001b3ull;
-    return h;
-}
-
 // The Vulkan format a colour surface of the RSX's is drawn in, and how many bytes a pixel has in guest memory.
 VkFormat surface_format(uint32_t format, uint32_t& bytes) {
     switch (format) {
@@ -1139,21 +1133,7 @@ const qilin::rt::TranslatedShader& find_shader(const std::vector<uint8_t>& micro
 
 // The program whose key (shaders.hpp: its microcode's hash, the inline constants left out) the microcode's is.
 const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>& microcode, bool vertex) {
-    std::vector<uint8_t> keyed = microcode;
-    if (!vertex) {
-        // The inline constants left out, as `qilin shaders` keys it: after any instruction with a source of type 2.
-        for (size_t at = 0; at + 16 <= keyed.size();) {
-            const auto word = [&](size_t i) {
-                const uint32_t w = (uint32_t{keyed[at + 4 * i]} << 24) | (uint32_t{keyed[at + 4 * i + 1]} << 16) | (uint32_t{keyed[at + 4 * i + 2]} << 8) | keyed[at + 4 * i + 3];
-                return (w << 16) | (w >> 16);
-            };
-            const bool branch = word(2) >> 31;
-            const bool constant = !branch && ((word(1) & 3) == 2 || (word(2) & 3) == 2 || (word(3) & 3) == 2);
-            at += 16;
-            if (constant && at + 16 <= keyed.size()) std::memset(keyed.data() + at, 0, 16), at += 16;
-        }
-    }
-    const uint64_t key = fnv(keyed);
+    const uint64_t key = shader_program_key(microcode, vertex);
     const auto it = g_renderer->shaders.find(key);
     if (it == g_renderer->shaders.end() || it->second->vertex != vertex)
         fatal("the game draws with a %s program (key %016llx, %zu bytes) that is not among the %zu translated: every program must be known when the game is built",

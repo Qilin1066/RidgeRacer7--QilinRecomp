@@ -55,6 +55,7 @@ void picture(uint32_t format, uint64_t room = UINT64_MAX, uint32_t width = 64, u
     store32(0x1000, format); store32(0x1004, 1); memory[0x1008] = 0xff;
     auto d = std::make_shared<Decoder>();
     d->pictures.push_back(Picture{width, height, std::vector<uint8_t>(static_cast<size_t>(y_bytes), 16), std::vector<uint8_t>(static_cast<size_t>(uv_bytes), 128), std::vector<uint8_t>(static_cast<size_t>(uv_bytes), 128)});
+    const auto* plane_storage = d->pictures.front().y.data();
     g_decoders[1] = d;
     protect_output(false);
     Cpu c; c.r[3] = 1; c.r[4] = 0x1000; c.r[5] = destination;
@@ -68,6 +69,9 @@ void picture(uint32_t format, uint64_t room = UINT64_MAX, uint32_t width = 64, u
         const uint8_t expected = format == 3 ? (i < y_bytes ? 16 : 128) : (i % 4 == 0 ? 255 : 0);
         check(memory[destination + i] == expected, "picture bytes unchanged");
     }
+    const auto recycled = take_picture_buffer(*d, width + 1, height + 1);
+    check(recycled.width == width + 1 && recycled.height == height + 1 && recycled.y.data() == plane_storage && d->spare_pictures.empty(),
+          "the next decoded picture reuses retired plane storage and gets current dimensions");
     g_decoders.clear();
 }
 
@@ -326,6 +330,12 @@ void decoder_guards() {
     c.r[3] = 1;
     cellVdecDecodeAu(c);
     check(c.r[3] == kVdecSequence && vdec->units.empty(), "closing video decoders refuse new work");
+    c.r[3] = 1;
+    cellVdecStartSeq(c);
+    check(c.r[3] == kVdecSequence, "closing video decoders refuse to start a sequence");
+    c.r[3] = 1;
+    cellVdecEndSeq(c);
+    check(c.r[3] == kVdecSequence && !vdec->ending, "closing video decoders refuse to queue a drain");
     vdec->closing = false;
     vdec->ending = true;
     c.r[3] = 1;
@@ -337,6 +347,19 @@ void decoder_guards() {
     adec->item = 0x1c00;
     adec->pcm.push_back(Pcm{{0xaa,0xbb,0xcc,0xdd}});
     g_sound[1] = adec;
+    constexpr uint32_t params = 0x1a80;
+    store32(params + 8, 2);
+    store32(params + 20, 0x84);
+    memory[params + 24] = 0;
+    memory[params + 25] = 1;
+    adec->closing = true;
+    c.r[3] = 1; c.r[4] = params;
+    cellAdecStartSeq(c);
+    check(c.r[3] == kAdecSequence && adec->channels_out != 2, "closing sound decoders refuse to start a sequence");
+    c.r[3] = 1;
+    cellAdecEndSeq(c);
+    check(c.r[3] == kAdecSequence && !adec->ending, "closing sound decoders refuse to queue a drain");
+    adec->closing = false;
     c.r[3] = 1; c.r[4] = 0;
     cellAdecGetPcmItem(c);
     check(c.r[3] == kAdecArgument && adec->pcm.size() == 1, "PCM item checks output argument");

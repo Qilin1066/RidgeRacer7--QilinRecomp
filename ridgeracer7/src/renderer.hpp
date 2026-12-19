@@ -72,7 +72,8 @@ struct Draw {
     uint32_t clip_planes = 0;
     bool line_stipple = false;  // SET_LINE_STIPPLE: refused where lines are drawn
     // The alpha test, for the fragment program (rsx_spirv.cpp): {reference, scale, -, -}, {less, equal, greater, -} passing.
-    std::array<float, 8> alpha_test{0, 0, 0, 0, 1, 1, 1, 0};
+    static constexpr std::array<float, 8> kAlphaTestOff{0, 0, 0, 0, 1, 1, 1, 0};
+    std::array<float, 8> alpha_test = kAlphaTestOff;
     std::array<TextureUnit, 16> textures{};
     // The depth test: on or off, its function (OpenGL's NEVER 0x200 to ALWAYS 0x207), whether depth is written, and the
     // depth-stencil surface (format 2: Z24S8, a big-endian word of depth in the top 24 bits and stencil in the low 8).
@@ -98,16 +99,6 @@ struct Draw {
     uint32_t depth_func = 0;
     Surface depth;
     bool logged = false;  // RR7_DRAWLOG: the renderer logs the fragment program's inline constants too
-
-    // Back to a new draw's state, its vectors emptied but keeping their storage: the RSX's thread reuses one Draw for
-    // every draw rather than allocate three vectors a draw.
-    void reset() {
-        std::vector<uint32_t> kept_indices = std::move(indices);
-        std::vector<uint8_t> kept_vertex = std::move(vertex_program), kept_fragment = std::move(fragment_program);
-        *this = Draw{};
-        kept_indices.clear(), kept_vertex.clear(), kept_fragment.clear();
-        indices = std::move(kept_indices), vertex_program = std::move(kept_vertex), fragment_program = std::move(kept_fragment);
-    }
 };
 
 // The device to draw with, and the lock every use of its queue takes (the window's presentation uses the queue too).

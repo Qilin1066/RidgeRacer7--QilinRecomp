@@ -111,6 +111,11 @@ int main(int argc, char** argv) {
     check(rr7::mip_chain(mip_pixels, 4, 1, 3) && mip_pixels.size() == 7 &&
           mip_pixels[4] == 0xff808080 && mip_pixels[5] == mip_pixels[4] && mip_pixels[6] == mip_pixels[4],
           "the rectangular replacement mip chain was incorrect");
+    std::vector<uint32_t> color_rows{0x00112233, 0x10213243, 0xff0000ff, 0x0000ff00, 0xf1020304, 0xf1020304,
+                                    0x20314253, 0x30415263, 0x8000ff11, 0x00ff0022, 0xf1020304, 0xf1020304};
+    check(rr7::mip_chain(color_rows, 6, 2, 2) && color_rows.size() == 15 &&
+          color_rows[12] == 0x18293a4b && color_rows[13] == 0x6040804d && color_rows[14] == 0xf1020304,
+          "vector mip pixels and scalar tail must round every channel independently");
 
     const std::string duplicate = rr7::pack_name(1, 1, 6);
     {

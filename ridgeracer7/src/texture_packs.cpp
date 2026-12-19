@@ -11,6 +11,10 @@
 #include <cstring>
 #include <system_error>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -71,18 +75,34 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
         const size_t to = from + size_t{w} * h;
-        for (uint32_t y = 0; y < nh; ++y)
-            for (uint32_t x = 0; x < nw; ++x) {
+        for (uint32_t y = 0; y < nh; ++y) {
+            const uint32_t* const top = px.data() + from + size_t{2 * y} * w;
+            const uint32_t* const bottom = px.data() + from + size_t{std::min(2 * y + 1, h - 1)} * w;
+            uint32_t* const out = px.data() + to + size_t{y} * nw;
+            uint32_t x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+            const __m128i zero = _mm_setzero_si128(), rounding = _mm_set1_epi16(2);
+            for (; nw - x >= 2; x += 2) {
+                const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(top + 2 * x));
+                const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bottom + 2 * x));
+                const __m128i low = _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
+                const __m128i high = _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
+                const __m128i sums = _mm_unpacklo_epi64(_mm_add_epi16(low, _mm_srli_si128(low, 8)),
+                                                       _mm_add_epi16(high, _mm_srli_si128(high, 8)));
+                const __m128i average = _mm_srli_epi16(_mm_add_epi16(sums, rounding), 2);
+                _mm_storel_epi64(reinterpret_cast<__m128i*>(out + x), _mm_packus_epi16(average, zero));
+            }
+#endif
+            for (; x < nw; ++x) {
+                const uint32_t left = 2 * x, right = std::min(left + 1, w - 1);
                 uint32_t sum[4] = {};
-                for (uint32_t dy = 0; dy < 2; ++dy)
-                    for (uint32_t dx = 0; dx < 2; ++dx) {
-                        const uint32_t v = px[from + size_t{std::min(2 * y + dy, h - 1)} * w + std::min(2 * x + dx, w - 1)];
-                        for (unsigned c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xffu;
-                    }
+                for (const uint32_t v : {top[left], top[right], bottom[left], bottom[right]})
+                    for (unsigned c = 0; c < 4; ++c) sum[c] += v >> (8 * c) & 0xffu;
                 uint32_t v = 0;
                 for (unsigned c = 0; c < 4; ++c) v |= ((sum[c] + 2) / 4) << (8 * c);
-                px[to + size_t{y} * nw + x] = v;
+                out[x] = v;
             }
+        }
         from = to;
     }
     return true;
@@ -126,7 +146,7 @@ void TexturePacks::reload() {
 
 bool TexturePacks::update() {
     {
-        const std::lock_guard lock(asked_m_);
+        std::unique_lock lock(asked_m_);
         if (asked_) {
             asked_ = false;
             if (dump_config_changed_) {
@@ -147,6 +167,8 @@ bool TexturePacks::update() {
                 }
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
             }
+            // The active paths and index belong to the RSX thread. Settings changes during the scan stay pending.
+            lock.unlock();
 
             index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
             // Index replacements in the load folder and its subdirectories.

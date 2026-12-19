@@ -30,18 +30,18 @@ IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count
 }
 
 #if RR7_INDICES_SSE2
-static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t count, bool restart, uint32_t restart_index) {
-    if (count < 8) return read_indices_plain(out, from, count, true, restart, restart_index);
+template <bool Restart>
+static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t count, uint32_t restart_index) {
+    if (count < 8) return read_indices_plain(out, from, count, true, Restart, restart_index);
     const __m128i flip = _mm_set1_epi16(INT16_MIN);
     const __m128i restart_value = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
     const __m128i zero = _mm_setzero_si128();
-    const __m128i restart_on = restart && restart_index <= UINT16_MAX ? _mm_set1_epi16(-1) : zero;
     __m128i low = _mm_set1_epi16(INT16_MAX), high = flip, restarts = zero;
     uint32_t i = 0;
     for (; count - i >= 8; i += 8) {
         const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
         const __m128i words = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
-        const __m128i is = _mm_and_si128(_mm_cmpeq_epi16(words, restart_value), restart_on);
+        const __m128i is = Restart ? _mm_cmpeq_epi16(words, restart_value) : zero;
         const __m128i marked = _mm_or_si128(words, is);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
@@ -50,7 +50,7 @@ static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t co
         high = _mm_max_epi16(high, _mm_xor_si128(_mm_andnot_si128(is, words), flip));
         restarts = _mm_or_si128(restarts, is);
     }
-    IndexRange range = read_indices_plain(out + i, from + 2 * size_t{i}, count - i, true, restart, restart_index);
+    IndexRange range = read_indices_plain(out + i, from + 2 * size_t{i}, count - i, true, Restart, restart_index);
     low = _mm_min_epi16(low, _mm_srli_si128(low, 8));
     low = _mm_min_epi16(low, _mm_srli_si128(low, 4));
     low = _mm_min_epi16(low, _mm_srli_si128(low, 2));
@@ -59,8 +59,12 @@ static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t co
     high = _mm_max_epi16(high, _mm_srli_si128(high, 2));
     const uint32_t lowest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(low, flip), 0));
     const uint32_t highest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(high, flip), 0));
-    // UINT16_MAX also serves as the lowest lane's sentinel. It can be a valid index, reflected in the maximum.
-    if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    if constexpr (Restart) {
+        // UINT16_MAX also serves as the lowest lane's sentinel. A valid index of that value appears in the maximum.
+        if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    } else {
+        range.lowest = std::min(range.lowest, lowest);
+    }
     range.highest = std::max(range.highest, highest);
     range.restarts = range.restarts || _mm_movemask_epi8(restarts) != 0;
     return range;
@@ -73,7 +77,10 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     uint32_t i = 0;
     IndexRange r;
 #if RR7_INDICES_SSE2
-    if (sixteen) return read_indices16(out, from, count, restart, restart_index);
+    if (sixteen) {
+        if (restart && restart_index <= UINT16_MAX) return read_indices16<true>(out, from, count, restart_index);
+        return read_indices16<false>(out, from, count, restart_index);
+    }
     // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
     const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
     const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();
@@ -126,6 +133,42 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     const IndexRange rest = read_indices_plain(out + i, from + (sixteen ? 2 : 4) * size_t{i}, count - i, sixteen, restart, restart_index);
     r.lowest = std::min(r.lowest, rest.lowest), r.highest = std::max(r.highest, rest.highest), r.restarts = r.restarts || rest.restarts;
     return r;
+}
+
+void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index) {
+    for (uint32_t& index : indices) {
+        if (index == kRestart) {
+            const uint32_t original = uint32_t{from[0]} << 24 | uint32_t{from[1]} << 16 | uint32_t{from[2]} << 8 | from[3];
+            if (original != restart_index) index = original - lowest;
+        } else {
+            index -= lowest;
+        }
+        from += 4;
+    }
+}
+
+uint64_t shader_program_key(std::span<const uint8_t> microcode, bool vertex) {
+    constexpr uint64_t prime = 0x100000001b3ull;
+    constexpr uint64_t zero_block = [] {
+        uint64_t factor = 1;
+        for (unsigned i = 0; i < 16; ++i) factor *= prime;
+        return factor;
+    }();
+    uint64_t key = 0xcbf29ce484222325ull;
+    if (!vertex) {
+        while (microcode.size() >= 16) {
+            const bool constant = fragment_has_inline_constant(microcode.data());
+            for (const uint8_t byte : microcode.first<16>()) key = (key ^ byte) * prime;
+            microcode = microcode.subspan(16);
+            // A constant is hashed as 16 zero bytes, each of which multiplies the key by the prime.
+            if (constant && microcode.size() >= 16) {
+                key *= zero_block;
+                microcode = microcode.subspan(16);
+            }
+        }
+    }
+    for (const uint8_t byte : microcode) key = (key ^ byte) * prime;
+    return key;
 }
 
 namespace {

@@ -929,6 +929,36 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
     }
 }
 
+bool verify_reused_draw(rr7::RsxState state) {
+    // A plain array draw in a slot previously used for an indexed draw with optional state enabled.
+    state.state[0x0194 / 4] = 0xFEED0000u;
+    state.state[0x0208 / 4] = 0x108;
+    state.state[0x0220 / 4] = 1;
+    state.state[0x08e4 / 4] = kFragment | 1u;
+    state.state[0x1d88 / 4] = kHeight | 1u << 12;
+    rr7::Draw d;
+    d.indexed = d.restarts = d.logged = true;
+    d.indices = {4, rr7::kRestart, 2};
+    d.depth_test = d.depth_write = d.depth_surface = d.stencil_test = d.depth_bounds = true;
+    d.depth = {1, 2, 3, 4, 5};
+    d.depth_func = 0x203;
+    d.bounds_min = d.bounds_max = 0.25f;
+    d.stencil_front.ref = d.stencil_back.ref = 19;
+    d.flat = d.flat_first = d.logic = true;
+    d.logic_op = 0x150a;
+    d.alpha_test.fill(0.25f);
+    d.attribute_address.fill(1);
+    for (auto& texture : d.textures) texture.address = 1;
+    if (!rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d)) return false;
+    return !d.indexed && !d.restarts && !d.logged && d.indices.empty() &&
+           !d.depth_test && !d.depth_write && !d.depth_surface && !d.stencil_test && !d.depth_bounds &&
+           d.depth.address == 0 && d.depth.width == 0 && d.depth_func == 0 &&
+           d.bounds_min == 0.0f && d.bounds_max == 1.0f && d.stencil_front.ref == 0 && d.stencil_back.ref == 0 &&
+           !d.flat && !d.flat_first && !d.logic && d.logic_op == 0 && d.alpha_test == rr7::Draw::kAlphaTestOff &&
+           std::ranges::all_of(d.attribute_address, [](uint32_t address) { return address == 0; }) &&
+           std::ranges::all_of(d.textures, [](const rr7::TextureUnit& t) { return t.address == 0; });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -993,6 +1023,7 @@ int main(int argc, char** argv) {
                 for (const uint32_t w : vertex_instruction(p, i)) rr7::run_method(s, 0x0b80, w, 0, upload);
         }
     }
+    if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     std::printf("a frame: %u command words, %u draws; %u frames each, %s write-back%s\n", bytes / 4, kDraws, frames, g_lazy ? "lazy" : "eager",
                 touch ? ", surfaces touched after each frame" : "");
     const auto time = [&](Depth depth, const char* what) {

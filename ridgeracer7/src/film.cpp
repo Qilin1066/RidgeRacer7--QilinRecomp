@@ -758,6 +758,7 @@ struct Decoder {
     uint32_t item = 0;  // the CellVdecPicItem and its CellVdecMpeg2Info, in the runtime's memory
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;  // access units to decode
+    std::optional<Unit> spare_unit;
     std::deque<Picture> pictures;
     std::vector<Picture> spare_pictures;
     bool closing = false;
@@ -770,6 +771,7 @@ std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
+constexpr size_t kLargestRecycledVideoUnit = 2u << 20;
 
 Picture take_picture_buffer(Decoder& d) {
     {
@@ -824,7 +826,13 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             av_frame_move_ref(p.get(), frame);
             out.push_back(std::move(p));
         }
-        if (!draining) callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (!draining) {
+            if (unit->size() <= kLargestRecycledVideoUnit) {
+                const std::lock_guard storage_lock(g_mutex);
+                if (!d->spare_unit) d->spare_unit.emplace(std::move(*unit));
+            }
+            callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        }
         for (Picture& p : out) {
             {
                 const std::lock_guard picture_lock(g_mutex);
@@ -931,7 +939,13 @@ void cellVdecDecodeAu(Cpu& c) {
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
     if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
-    d->units.emplace_back(guest_memory() + address, size);
+    if (d->spare_unit && size <= kLargestRecycledVideoUnit) {
+        d->spare_unit->assign(guest_memory() + address, size);
+        d->units.push_back(std::move(*d->spare_unit));
+        d->spare_unit.reset();
+    } else {
+        d->units.emplace_back(guest_memory() + address, size);
+    }
     d->changed.notify_all();
     c.r[3] = kOk;
 }

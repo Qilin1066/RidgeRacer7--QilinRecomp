@@ -443,6 +443,11 @@ void test_attributes() {
 // max(c / 32767, -1), UNORM c / 255, SCALED the number itself, floats as they are; components a format lacks 0, 0, 0, 1),
 // must be the four floats decode_attributes makes of it, bit for bit, for every type and size.
 void test_native_attributes() {
+    const uint8_t colors[]{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<uint8_t, 9> packed_colors{};
+    packed_colors.back() = 99;
+    rr7::encode_attributes(4 | (4 << 4), colors, 4, 2, packed_colors.data());
+    CHECK(std::equal(std::begin(colors), std::end(colors), packed_colors.begin()) && packed_colors.back() == 99);
     constexpr uint32_t kVertices = 7, kStride = 20;
     uint8_t guest[kVertices * kStride];
     uint32_t seed = 12345;

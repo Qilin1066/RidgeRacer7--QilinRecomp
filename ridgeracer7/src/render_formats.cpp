@@ -55,6 +55,12 @@ void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out)
     using Word = std::conditional_t<Bytes == 4, uint32_t, std::conditional_t<Bytes == 2, uint16_t, uint8_t>>;
     constexpr uint32_t padded = Bytes < 4 && Size == 3 ? 4 : Size;
     constexpr uint32_t out_stride = (Bytes * padded + 3) / 4 * 4;
+    if constexpr (Bytes == 1 && Size == 4) {
+        if (stride == 4 && count) {
+            std::memcpy(out, p, size_t{count} * 4);
+            return;
+        }
+    }
     for (uint32_t v = 0; v < count; ++v, p += stride, out += out_stride) {
         if constexpr (Bytes == 1 && Size == 4) {
             std::memcpy(out, p, 4);  // (bytes: in the same order)

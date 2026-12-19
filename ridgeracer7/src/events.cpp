@@ -14,7 +14,7 @@
 // straight to the one woken.
 #include "events.hpp"
 
-#include <deque>
+#include <vector>
 
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
@@ -23,11 +23,38 @@ namespace rr7 {
 
 namespace {
 
+// An event queue has a fixed capacity. Allocate its storage at creation so posting and
+// receiving never need a container allocation while holding the queue lock.
+struct EventFifo {
+    explicit EventFifo(size_t capacity) : slots(capacity) {}
+
+    bool empty() const { return used == 0; }
+    bool push(const Event& event) {
+        if (used == slots.size()) return false;
+        size_t tail = head + used;
+        if (tail >= slots.size()) tail -= slots.size();
+        slots[tail] = event;
+        ++used;
+        return true;
+    }
+    Event pop() {
+        const auto event = slots[head];
+        if (++head == slots.size()) head = 0;
+        --used;
+        return event;
+    }
+    void clear() { head = used = 0; }
+
+private:
+    std::vector<Event> slots;
+    size_t head = 0, used = 0;
+};
+
 struct Queue {
+    explicit Queue(size_t capacity) : events(capacity) {}
     std::mutex mutex;
     WaitQueue receivers;      // (while any waits, no event is queued: each goes to one of them)
-    std::deque<Event> events;
-    size_t capacity = 0;
+    EventFifo events;
     uint64_t key = 0;
     bool destroyed = false;
 };
@@ -59,8 +86,7 @@ uint64_t receive(Queue& queue, Event& event, uint64_t timeout) {
     std::unique_lock lock(queue.mutex);
     if (queue.destroyed) return kEsrch;
     if (!queue.events.empty()) {
-        event = queue.events.front();
-        queue.events.pop_front();
+        event = queue.events.pop();
         return kOk;
     }
     Waiter self;
@@ -121,9 +147,8 @@ void sys_event_queue_create(Cpu& c) {
         keys.lock();
         if (g_keys.contains(key)) { c.r[3] = kEexist; return; }
     }
-    auto queue = std::make_shared<Queue>();
+    auto queue = std::make_shared<Queue>(static_cast<size_t>(size));
     queue->receivers = WaitQueue(protocol == kSyncFifo ? WakeOrder::Fifo : WakeOrder::Priority);
-    queue->capacity = static_cast<size_t>(size);
     queue->key = key;
     const uint32_t id = g_queues.add(std::move(queue));
     if (key) g_keys.emplace(key, id);
@@ -290,9 +315,7 @@ uint64_t send_event(uint32_t queue_id, const Event& event) {
         w->wake();
         return kOk;
     }
-    if (queue->events.size() >= queue->capacity) return kEbusy;
-    queue->events.push_back(event);
-    return kOk;
+    return queue->events.push(event) ? kOk : kEbusy;
 }
 
 uint64_t receive_event(uint32_t queue_id, Event& event) {
@@ -302,8 +325,7 @@ uint64_t receive_event(uint32_t queue_id, Event& event) {
 }
 
 uint32_t make_event_queue(size_t capacity) {
-    auto queue = std::make_shared<Queue>();
-    queue->capacity = capacity;
+    auto queue = std::make_shared<Queue>(capacity);
     return g_queues.add(std::move(queue));
 }
 

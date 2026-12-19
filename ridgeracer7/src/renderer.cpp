@@ -557,13 +557,22 @@ struct Fsr3State {
     // This frame's such draws are counted by their pair of surfaces, to choose the next frame's.
     bool known = false;
     Key colour{}, depth{};
-    std::map<std::pair<Key, Key>, uint32_t> counts;
+    using SceneCounts = std::map<std::pair<Key, Key>, uint32_t>;
+    SceneCounts counts;
+    SceneCounts::value_type* last_counted_scene = nullptr;
+    void count_scene_draw(const Key& colour_key, const Key& depth_key) {
+        if (!last_counted_scene || last_counted_scene->first.first != colour_key || last_counted_scene->first.second != depth_key)
+            last_counted_scene = &*counts.try_emplace({colour_key, depth_key}, 0).first;
+        ++last_counted_scene->second;
+    }
     // This frame's scene: drawn for FSR 3 (jittered, and smaller when upscaling) from the flip before (`active`), drawn on
     // (`drawn`), and FSR 3 run on it (`ended`: what is drawn on its surface after is drawn as it is).
     bool active = false, drawn = false, ended = false, ran = false;
     float jitter_x = 0.0f, jitter_y = 0.0f;  // in render pixels
     uint32_t index = 0;                      // into AMD's jitter sequence
     uint32_t render_w = 0, render_h = 0, out_w = 0, out_h = 0;  // the scene's size in its image, and the image's
+    float viewport_scale_x = 1.0f, viewport_scale_y = 1.0f;
+    double rect_scale_x = 1.0, rect_scale_y = 1.0;
     bool reset = true;  // the history means nothing (a new scene, a new size)
     Clock::time_point last{};
     // Per-object motion: each 3D draw of the scene keyed (draw_key, and how many of that key came before it in the frame)
@@ -1836,12 +1845,14 @@ SurfaceEntry& entry_for(Renderer& r, const std::tuple<uint32_t, uint32_t, uint32
     return e;
 }
 
+Fsr3State::Key colour_key(const Surface& c) { return {c.address, c.format, c.pitch, 0}; }
+
 // The surface entry kept for a colour surface (its memory, whatever part of it is drawn now), its image made the first
 // time, or again larger.
 SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
     uint32_t pixel_bytes = 0;
     const VkFormat format = surface_format(c.format, pixel_bytes);
-    SurfaceEntry& e = entry_for(r, {c.address, c.format, c.pitch, 0});
+    SurfaceEntry& e = entry_for(r, colour_key(c));
     if (e.image.image && (c.width > e.desc.width || c.height > e.desc.height)) grow_surface(r, e, c.width, c.height);
     if (!e.image.image) {
         const uint32_t width = std::max(e.desc.width, c.width), height = std::max(e.desc.height, c.height);
@@ -2723,6 +2734,7 @@ void fsr3_turn(Renderer& r) {
     for (const auto& [pair, n] : f.counts)
         if (n > most) most = n, f.colour = pair.first, f.depth = pair.second;
     f.known = most > 0;
+    f.last_counted_scene = nullptr;
     f.counts.clear();
     if (f.ready == 1) {  // (turned off long enough: its images given back, once)
         const bool off = f.ratio <= 0.0f;
@@ -2740,24 +2752,29 @@ void fsr3_turn(Renderer& r) {
     const uint32_t out_w = colour->second.image.width, out_h = colour->second.image.height;
     const float ratio = std::clamp(f.ratio, 1.0f, 2.0f);
     const uint32_t w = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_w) / ratio)), h = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_h) / ratio));
-    if (!was || w != f.render_w || h != f.render_h || out_w != f.out_w || out_h != f.out_h) f.reset = true;
+    if (!was || w != f.render_w || h != f.render_h || out_w != f.out_w || out_h != f.out_h) {
+        f.reset = true;
+        f.viewport_scale_x = static_cast<float>(w) / static_cast<float>(out_w);
+        f.viewport_scale_y = static_cast<float>(h) / static_cast<float>(out_h);
+        f.rect_scale_x = static_cast<double>(w) / out_w;
+        f.rect_scale_y = static_cast<double>(h) / out_h;
+    }
     f.render_w = w, f.render_h = h, f.out_w = out_w, f.out_h = out_h;
     fsr3_upscale_jitter(static_cast<int32_t>(f.index++), std::max(fsr3_upscale_phase_count(w, out_w), 1), &f.jitter_x, &f.jitter_y);
     f.active = true;
 }
 
 // Whether a draw or clear on this surface is the scene's, drawn for FSR 3.
-bool fsr3_scene(const Renderer& r, const SurfaceEntry& target) {
+bool fsr3_scene(const Renderer& r, const Surface& colour) {
     const Fsr3State& f = r.fsr3;
-    if (!f.active || f.ended || r.replaying || target.depth) return false;
-    const auto it = r.surfaces.find(f.colour);
-    return it != r.surfaces.end() && &it->second == &target;
+    // Draw and clear callers have already obtained the colour entry for this surface.
+    return f.active && !f.ended && !r.replaying && colour_key(colour) == f.colour;
 }
 
 // A pixel rectangle of the scene's surface, as the scene is drawn in its image (its top left, smaller when upscaling).
 VkRect2D fsr3_rect(const Fsr3State& f, VkRect2D rect) {
     if (f.render_w == f.out_w && f.render_h == f.out_h) return rect;
-    const double sx = static_cast<double>(f.render_w) / f.out_w, sy = static_cast<double>(f.render_h) / f.out_h;
+    const double sx = f.rect_scale_x, sy = f.rect_scale_y;
     const auto x0 = static_cast<int32_t>(std::floor(rect.offset.x * sx)), y0 = static_cast<int32_t>(std::floor(rect.offset.y * sy));
     const auto x1 = static_cast<int32_t>(std::ceil((rect.offset.x + static_cast<double>(rect.extent.width)) * sx));
     const auto y1 = static_cast<int32_t>(std::ceil((rect.offset.y + static_cast<double>(rect.extent.height)) * sy));
@@ -3172,10 +3189,10 @@ void renderer_draw(const Draw& d) {
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
     if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
-        const Fsr3State::Key colour_key{d.color.address, d.color.format, d.color.pitch, 0u};
-        if (three_d && d.depth_surface) ++f.counts[{colour_key, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];
+        const Fsr3State::Key draw_colour = colour_key(d.color);
+        if (three_d && d.depth_surface) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
         if (f.active && f.drawn && !f.ended) {
-            bool ends = colour_key != f.colour;
+            bool ends = draw_colour != f.colour;
             for (uint32_t u = 0; u < 16 && !ends; ++u)
                 if ((fs.textures & (1u << u)) && d.textures[u].address == std::get<0>(f.colour)) ends = true;
             if (ends) fsr3_end_scene(r);
@@ -3288,7 +3305,7 @@ void renderer_draw(const Draw& d) {
     // The surface: kept on the GPU for the batch. One that overlaps another drawn in this batch (the same memory seen as
     // another surface) first has the batch written back.
     SurfaceEntry& target = colour_entry(r, d.color);
-    const bool scene = fsr3_scene(r, target);  // (drawn for FSR 3: jittered, and smaller when upscaling)
+    const bool scene = fsr3_scene(r, d.color);  // (drawn for FSR 3: jittered, and smaller when upscaling)
     if (scene) r.fsr3.drawn = true;
     SurfaceEntry* depth = nullptr;
     if (d.depth_surface) {
@@ -3834,8 +3851,8 @@ void renderer_draw(const Draw& d) {
         // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
         const Fsr3State& f = r.fsr3;
         viewport.x += f.jitter_x, viewport.y += f.jitter_y;
-        viewport.width *= static_cast<float>(f.render_w) / static_cast<float>(f.out_w);
-        viewport.height *= static_cast<float>(f.render_h) / static_cast<float>(f.out_h);
+        viewport.width *= f.viewport_scale_x;
+        viewport.height *= f.viewport_scale_y;
         scissor = fsr3_rect(f, scissor);
     }
     if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
@@ -3951,7 +3968,7 @@ void renderer_clear(const Clear& c) {
     VkClearRect rect{{{static_cast<int32_t>(across(c.x0)), static_cast<int32_t>(c.y0 * k)},
                       {x1 > c.x0 ? across(x1) - across(c.x0) : 0u, y1 > c.y0 ? (y1 - c.y0) * k : 0u}}, 0, 1};
     // (FSR 3's scene, upscaling: a clear of part of it where the scene is drawn, in the image's top left.)
-    if (target && fsr3_scene(r, *target) && !whole(*target)) rect.rect = fsr3_rect(r.fsr3, rect.rect);
+    if (target && fsr3_scene(r, c.color_surface) && !whole(*target)) rect.rect = fsr3_rect(r.fsr3, rect.rect);
     if (n && rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(r.cmd, n, clears, 1, &rect);
     if (target) target->written = true, ++target->version, target->add_drawn(c.x0, c.y0, c.x1, c.y1);
     if (depth) depth->written = true, ++depth->version, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);

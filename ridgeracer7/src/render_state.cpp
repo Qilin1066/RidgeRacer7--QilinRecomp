@@ -101,14 +101,13 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
         w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
         four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
     }
-    alignas(16) uint32_t lows[4], highs[4], any[4];
+    alignas(16) uint32_t lows[4], highs[4];
     _mm_store_si128(reinterpret_cast<__m128i*>(lows), low), _mm_store_si128(reinterpret_cast<__m128i*>(highs), high);
-    _mm_store_si128(reinterpret_cast<__m128i*>(any), restarts);
     for (unsigned k = 0; k < 4; ++k) {
         r.lowest = std::min(r.lowest, lows[k] ^ 0x80000000u);
         r.highest = std::max(r.highest, highs[k] ^ 0x80000000u);
-        r.restarts = r.restarts || any[k] != 0;
     }
+    r.restarts = _mm_movemask_epi8(restarts) != 0;
 #elif RR7_INDICES_NEON
     const uint32x4_t restart_value = vdupq_n_u32(restart_index), restart_on = vdupq_n_u32(restart ? UINT32_MAX : 0);
     uint32x4_t low = vdupq_n_u32(UINT32_MAX), high = vdupq_n_u32(0), restarts = vdupq_n_u32(0);

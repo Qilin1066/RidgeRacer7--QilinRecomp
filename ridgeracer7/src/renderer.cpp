@@ -639,6 +639,7 @@ struct Renderer {
     struct FrameImage {
         host::Image image;
         VkImageView opaque = VK_NULL_HANDLE;  // alpha 1: a display buffer's X8R8G8B8 has no alpha
+        float aspect = 16.0f / 9.0f;
     };
     std::array<FrameImage, 6> frames;  // (three a flip apart; six with interpolated frames, two a flip)
     uint32_t next_frame = 0;
@@ -4024,7 +4025,7 @@ namespace {
 // A flip's picture: an image (a surface's in TRANSFER_SRC_OPTIMAL, as the flush before left it; or FSR 3's frame made, in
 // GENERAL) copied into the next of the frames' images, in the flip's command buffer (begun). Its number. g_pending_mutex held.
 int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage from, VkImageLayout layout,
-               uint32_t width, uint32_t height, uint32_t decimate = 1) {
+               uint32_t width, uint32_t height, float aspect, uint32_t decimate = 1) {
     const uint32_t source_width = width, source_height = height;
     width = std::max(1u, width / decimate);
     height = std::max(1u, height / decimate);
@@ -4034,8 +4035,8 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     r.next_frame = (r.next_frame + 1) % (g_interpolate.load(std::memory_order_relaxed) || r.fsr3.fg ? r.frames.size() : 3);
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
     const bool resize = f.image.image && (f.image.width != width || f.image.height != height);
-    // Publish new handles only once the replacement image's copy has been submitted.
-    if ((!f.image.image || resize) && !frames_lock.owns_lock()) frames_lock.lock();
+    // Publish the aspect with its image, even if a recycled slot kept the same dimensions.
+    if ((!f.image.image || resize || f.aspect != aspect) && !frames_lock.owns_lock()) frames_lock.lock();
     if (resize) {
         {
             const std::lock_guard queue_lock(*r.queue);
@@ -4055,6 +4056,7 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
     }
+    if (f.aspect != aspect) f.aspect = aspect;
     host::transition(r.flip_cmd, f.image.image, previous_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceLayers colour{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     if (decimate == 1) {
@@ -4100,6 +4102,7 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     };
     if (!pending()) return false;
     // (Shown as drawn: at a larger render resolution, the picture that many times larger; wider when made wide.)
+    const float aspect = (16.0f / 9.0f) * (surface.wide ? r.wide : 1.0f);
     width = surface.hx(width), height *= r.scale;
     // Interpolated frames: one between the last frame and this first, shown half a frame before it (main.cpp). FSR 3's
     // frame generation's, where it is on and ran this frame; else the game's draws again, halfway.
@@ -4117,10 +4120,10 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         if (!surface.pending) return false;
         std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
         begin_flip_commands(r);  // (no batch runs while the pending lock is held)
-        if (between) between_index = frame_from(r, frames_lock, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height);
+        if (between) between_index = frame_from(r, frames_lock, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect);
         else if (generating && fsr3_make_between(r, surface, width, height))
-            between_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height);
-        index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, decimate);
+            between_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect);
+        index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, decimate);
         submit_flip_commands(r);
     }
     if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
@@ -4128,12 +4131,13 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     return true;
 }
 
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height) {
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height, float& aspect) {
     const Renderer::FrameImage& f = g_renderer->frames.at(static_cast<size_t>(gpu_frame));
     image = f.image.image;
     view = f.opaque;
     width = f.image.width;
     height = f.image.height;
+    aspect = f.aspect;
 }
 
 std::mutex& renderer_frames_mutex() { return g_frames_mutex; }

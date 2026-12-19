@@ -608,8 +608,9 @@ int main(int argc, char** argv) {
         VkImageView view = VK_NULL_HANDLE;
         uint32_t image_width = 0, image_height = 0;
         const std::lock_guard frames(rr7::renderer_frames_mutex());
-        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height);
-        display.present_image(image, view, image_width, image_height, 16.0f / 9.0f, image_height,
+        float aspect = 16.0f / 9.0f;
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height, aspect);
+        display.present_image(image, view, image_width, image_height, aspect, image_height,
                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
     };
     std::vector<uint8_t> picture;

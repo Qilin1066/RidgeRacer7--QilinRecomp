@@ -330,10 +330,16 @@ void AudioOut::fade_out() {
     const size_t frames = std::max(size_t{1}, (size_t(rate_) * 256 + 24000) / 48000);  // 5.3 ms
     if (last_[0] || last_[1]) {
         silence_.resize(frames * 2);
+        const auto fade_sample = [](int16_t sample, double gain) {
+            const double scaled = sample * gain;
+            const int whole = static_cast<int>(scaled);
+            const double fraction = scaled - whole;
+            return static_cast<int16_t>(whole + (fraction >= 0.5) - (fraction <= -0.5));
+        };
         for (size_t i = 0; i < frames; ++i) {
             const double k = 1.0 - double(i + 1) / double(frames);
-            silence_[2 * i] = static_cast<int16_t>(std::lround(last_[0] * k));
-            silence_[2 * i + 1] = static_cast<int16_t>(std::lround(last_[1] * k));
+            silence_[2 * i] = fade_sample(last_[0], k);
+            silence_[2 * i + 1] = fade_sample(last_[1], k);
         }
     } else {
         silence_.assign(frames * 2, 0);

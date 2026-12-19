@@ -3193,8 +3193,11 @@ void renderer_draw(const Draw& d) {
         if (three_d && d.depth_surface) f.count_scene_draw(draw_colour, {d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u});
         if (f.active && f.drawn && !f.ended) {
             bool ends = draw_colour != f.colour;
-            for (uint32_t u = 0; u < 16 && !ends; ++u)
-                if ((fs.textures & (1u << u)) && d.textures[u].address == std::get<0>(f.colour)) ends = true;
+            const uint32_t scene_address = std::get<0>(f.colour);
+            for (uint32_t units = fs.textures & 0xffffu; units && !ends; units &= units - 1) {
+                const auto unit = static_cast<size_t>(std::countr_zero(units));
+                if (d.textures[unit].address == scene_address) ends = true;
+            }
             if (ends) fsr3_end_scene(r);
         }
     }

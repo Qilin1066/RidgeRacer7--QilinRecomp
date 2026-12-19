@@ -66,7 +66,9 @@ void put64(uint32_t at, uint64_t v) { store32(at, static_cast<uint32_t>(v >> 32)
 // end: its bytes, then that many zeroes.
 class Unit {
 public:
-    Unit(const uint8_t* bytes, size_t size) {
+    Unit(const uint8_t* bytes, size_t size) { assign(bytes, size); }
+    void assign(const uint8_t* bytes, size_t size) {
+        bytes_.clear();
         bytes_.reserve(size + AV_INPUT_BUFFER_PADDING_SIZE);
         if (size) bytes_.insert(bytes_.end(), bytes, bytes + size);
         bytes_.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);  // (zeroes)
@@ -377,8 +379,8 @@ void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
-void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock) {
-    Unit input(data, size);
+void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
+    input.assign(data, size);
     data = input.data();
     const uint32_t reset = e.resets;
     while (size > 0 || end) {
@@ -456,7 +458,8 @@ std::expected<void, const char*> program_packets(std::span<const uint8_t> input,
     return {};
 }
 
-bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock, std::vector<ProgramPacket>& packets) {
+bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
+                 std::vector<ProgramPacket>& packets, Unit& parser_input) {
     const auto parsed = program_packets(input, packets);
     if (!parsed) {
         qilin::rt::log("film: %s", parsed.error());
@@ -471,11 +474,11 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            if (code == 0xb9 && e->parser) cut(cpu, d, *e, nullptr, 0, true, lock);
+            if (code == 0xb9 && e->parser) cut(cpu, d, *e, nullptr, 0, true, lock, parser_input);
             else if (code == 0xbd && e->id == code && e->sub == payload[0])
                 cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock);
             else if (code >= 0xe0 && e->id == code)
-                cut(cpu, d, *e, payload.data(), payload.size(), false, lock);
+                cut(cpu, d, *e, payload.data(), payload.size(), false, lock, parser_input);
         }
     }
     return true;
@@ -496,12 +499,13 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     std::vector<ProgramPacket> packets;
+    Unit parser_input(nullptr, 0);
     for (;;) {
         d->changed.wait(lock, [&] { return d->closing || !d->chunks.empty(); });
         if (d->closing) return;
         const auto [address, size, user] = d->chunks.front();
         d->user = user;
-        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets);
+        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, parser_input);
         if (d->closing) return;
         d->chunks.pop_front();
         store32(d->message, decoded ? 0 : 1);  // done or fatal input error

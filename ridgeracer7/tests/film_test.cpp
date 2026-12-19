@@ -102,6 +102,12 @@ void program_stream() {
     Unit padded(input.data(), input.size());
     const auto suffix = std::span(padded.data() + padded.size(), AV_INPUT_BUFFER_PADDING_SIZE);
     check(std::ranges::all_of(suffix, [](uint8_t byte) { return byte == 0; }), "zeroed FFmpeg parser padding");
+    const std::array<uint8_t, 3> larger{0xff, 0xff, 0xff};
+    padded.assign(larger.data(), larger.size());
+    padded.assign(input.data(), input.size());
+    check(padded.size() == 1 && padded.data()[0] == 0x42 &&
+          std::ranges::all_of(std::span(padded.data() + 1, AV_INPUT_BUFFER_PADDING_SIZE), [](uint8_t v) { return v == 0; }),
+          "reused parser input resets its padding after a shorter packet");
     Unit flush(nullptr, 0);
     check(flush.size() == 0 && flush.data()[0] == 0, "zero-sized parser flush has valid padding");
 }

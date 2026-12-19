@@ -114,7 +114,7 @@ public:
     // (Null where the driver refused to make it: said in the log once, and the draw is to be left out.)
     VkPipeline pipeline(const PipelineKey& key);
     // A texture unit's sampler, made once for each set of fields.
-    VkSampler sampler(uint32_t unit, const SamplerFields& s, uint32_t levels);
+    VkSampler sampler(uint32_t unit, const SamplerFields& s);
     // How an attribute of this format word (SET_VERTEX_DATA_ARRAY_FORMAT) is given to the GPU (render_formats.hpp): in its own
     // format where the GPU reads it (checked at the start: one it can't is converted to floats, and said so once).
     uint8_t vertex_format(uint32_t format_word) const;
@@ -178,7 +178,7 @@ private:
     std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0}, made_drawing_ns_{0};
 
     std::array<bool, 256> native_{};  // the attributes' own formats the GPU reads, by vertex_format's byte
-    std::unordered_map<std::array<uint32_t, 12>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
+    std::unordered_map<std::array<uint32_t, 6>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
 };
 
 }  // namespace rr7

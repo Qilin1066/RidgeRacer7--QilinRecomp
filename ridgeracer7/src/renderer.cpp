@@ -3443,7 +3443,7 @@ void renderer_draw(const Draw& d) {
             if (const uint32_t at_least = g_anisotropy.load(std::memory_order_relaxed);
                 at_least > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip)
                 sampled.anisotropy = at_least;
-            up.sampler = r.cache.sampler(u, sampled, levels);
+            up.sampler = r.cache.sampler(u, sampled);
         }
         if (!overlap) break;
         renderer_flush("a texture drawn in the batch");

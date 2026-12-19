@@ -156,7 +156,7 @@ public:
     // the screen's refresh. Without one, the caller locks as it sees fit.
     void set_queue_lock(std::mutex* lock);
     Gpu& gpu();
-    // Headless: the last frame presented, as RGBA8 at the target's size.
+    // Headless: the last frame presented, as RGBA8 at the target's size. Opaque black before the first frame.
     std::vector<uint8_t> read_back();
     const std::string& device_name() const;
 

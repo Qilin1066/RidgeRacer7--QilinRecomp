@@ -50,6 +50,8 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
+bool g_verify_sampler_reuse = false;
+unsigned g_sampler_creations = 0, g_sampler_borders = 0;
 struct TextureUpload { uint32_t width, height; uint64_t digest; };
 std::vector<TextureUpload>* g_texture_pack_uploads = nullptr;
 enum class DepthBoundsCase { none, supported, unavailable };
@@ -399,6 +401,11 @@ void stub_vulkan() {
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
     vkCreateSampler = [](VkDevice, const VkSamplerCreateInfo* info, const VkAllocationCallbacks*, VkSampler* out) {
+        ++g_sampler_creations;
+        if (g_verify_sampler_reuse && info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+            if (info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) g_sampler_borders |= 1;
+            if (info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE) g_sampler_borders |= 2;
+        }
         if (g_optional_features != OptionalFeatures::none && info->mipLodBias != 0.0f) {
             const bool supported = g_optional_features == OptionalFeatures::supported;
             if ((info->mipLodBias != 2.0f && info->mipLodBias != -2.0f) ||
@@ -868,9 +875,14 @@ std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
         for (uint32_t u = 0; u < (d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
             const uint32_t which = (d * 7 + u * 13) % kTextureCount;
             const bool dxt = which % 2 == 0;
-            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+            const uint32_t levels = g_verify_sampler_reuse && d == 1 ? 2 : 1;
+            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | levels << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
             s.method(0x1840 + 4 * u, {1u << 20});
+            if (g_verify_sampler_reuse) {
+                s.method(0x1a08 + 32 * u, {d < 2 ? 0x00010101u : 0x00010104u});
+                s.method(0x1a1c + 32 * u, {d % 2 ? 0xffffffffu : 0xff000000u});
+            }
             if (g_optional_features != OptionalFeatures::none) {
                 s.method(0x1a0c + 32 * u, {0x80000000u | 768u << 19 | 256u << 7 | 7u << 4});
                 s.method(0x1a14 + 32 * u, {0x02060000u | (d % 2 == 0 ? 0x0800u : 0x1800u)});
@@ -1064,6 +1076,7 @@ int main(int argc, char** argv) {
         else if (a == "--touch") g_lazy = touch = true;
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--texture-pack-toggle" && i + 1 < argc) pack_toggle = argv[++i];
+        else if (a == "--sampler-reuse") g_verify_sampler_reuse = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
@@ -1074,13 +1087,13 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const std::vector<uint32_t> words = frame_commands(pack_toggle.empty() ? kDraws : 1);
+    const std::vector<uint32_t> words = frame_commands(g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
 
@@ -1114,6 +1127,17 @@ int main(int argc, char** argv) {
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
+    if (g_verify_sampler_reuse) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        const auto before = g_sampler_creations;
+        run_frame(s, drawing, bytes);
+        const auto made = g_sampler_creations - before;
+        if (made != 3 || g_sampler_borders != 3)
+            return std::fprintf(stderr, "expected one repeat sampler and two border samplers, made %u\n", made), 1;
+        return 0;
+    }
     if (flip_readback) {
         Acts drawing;
         drawing.s = &s;

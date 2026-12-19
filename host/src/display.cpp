@@ -192,6 +192,8 @@ struct Display::Impl {
     Buffer staging2;  // the second picture's, when it's uploaded
     Image frame2;
     Image target;     // headless: what's presented
+    Buffer readback;  // allocated on the first capture of the fixed-size headless target
+    bool readback_current = false;
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
@@ -766,6 +768,7 @@ Display::~Display() {
         d.frame.destroy(d.gpu);
         d.staging2.destroy(d.gpu);
         d.frame2.destroy(d.gpu);
+        d.readback.destroy(d.gpu);
         d.target.destroy(d.gpu);
         d.destroy_pipelines();
         d.post.destroy();
@@ -1182,6 +1185,8 @@ void Display::Impl::show(Src main, const Src* second) {
         if (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
         surface_lost = r == VK_ERROR_SURFACE_LOST_KHR;
+    } else {
+        d.readback_current = false;
     }
     if (surface_lost) {  // (it waits for the queue itself)
         if (q.owns_lock()) q.unlock();
@@ -1272,31 +1277,40 @@ Gpu& Display::gpu() { return impl_->gpu; }
 std::vector<uint8_t> Display::read_back() {
     Impl& d = *impl_;
     if (d.window) die("read_back is for headless displays");
-    wait_fence(d.gpu.device, d.done, "the window's last picture");
-    Buffer out = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
-    check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {d.target.width, d.target.height, 1};
-    vkCmdCopyImageToBuffer(d.cmd, d.target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
-    check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
-    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-    cbi.commandBuffer = d.cmd;
-    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = 1;
-    si.pCommandBufferInfos = &cbi;
-    {
-        const auto q = d.lock_queue();
-        check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    const size_t bytes = size_t{d.target.width} * d.target.height * 4;
+    if (!d.shown_any) {
+        std::vector<uint8_t> black(bytes, 0);
+        for (size_t i = 3; i < bytes; i += 4) black[i] = 255;
+        return black;
     }
-    wait_fence(d.gpu.device, d.done, "the window's last picture");
-    const auto* p = static_cast<const uint8_t*>(out.mapped);
-    std::vector<uint8_t> pixels(p, p + out.size);
-    out.destroy(d.gpu);
-    return pixels;
+    if (!d.readback_current) {
+        wait_fence(d.gpu.device, d.done, "the window's last picture");
+        if (!d.readback.buffer)
+            d.readback = Buffer::host_visible(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const Buffer& out = d.readback;
+        check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
+        check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {d.target.width, d.target.height, 1};
+        vkCmdCopyImageToBuffer(d.cmd, d.target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+        check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
+        VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cbi.commandBuffer = d.cmd;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbi;
+        {
+            const auto q = d.lock_queue();
+            check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+        }
+        wait_fence(d.gpu.device, d.done, "the window's last picture");
+        d.readback_current = true;
+    }
+    const auto* p = static_cast<const uint8_t*>(d.readback.mapped);
+    return std::vector<uint8_t>(p, p + bytes);
 }
 
 const std::string& Display::device_name() const { return impl_->gpu.name; }

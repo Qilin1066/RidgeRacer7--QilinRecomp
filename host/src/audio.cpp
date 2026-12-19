@@ -328,11 +328,15 @@ void AudioOut::fade_out() {
     if (!std::exchange(started_, false)) return;
     pulls_->expecting.store(false, std::memory_order_relaxed);
     const size_t frames = std::max(size_t{1}, (size_t(rate_) * 256 + 24000) / 48000);  // 5.3 ms
-    silence_.resize(frames * 2);
-    for (size_t i = 0; i < frames; ++i) {
-        const double k = 1.0 - double(i + 1) / double(frames);
-        silence_[2 * i] = static_cast<int16_t>(std::lround(last_[0] * k));
-        silence_[2 * i + 1] = static_cast<int16_t>(std::lround(last_[1] * k));
+    if (last_[0] || last_[1]) {
+        silence_.resize(frames * 2);
+        for (size_t i = 0; i < frames; ++i) {
+            const double k = 1.0 - double(i + 1) / double(frames);
+            silence_[2 * i] = static_cast<int16_t>(std::lround(last_[0] * k));
+            silence_[2 * i + 1] = static_cast<int16_t>(std::lround(last_[1] * k));
+        }
+    } else {
+        silence_.assign(frames * 2, 0);
     }
     last_ = {};
     if (stream_ && !SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) lost("can't be given sound");

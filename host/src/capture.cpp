@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -46,17 +47,33 @@ bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
 uint32_t crc32(const uint8_t* p, size_t n) {
-    static const std::array<uint32_t, 256> table = [] {
-        std::array<uint32_t, 256> t{};
+    static constexpr auto table = [] {
+        std::array<std::array<uint32_t, 256>, 4> t{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[i] = c;
+            t[0][i] = c;
         }
+        // Each next row advances the previous remainder by one zero byte.
+        for (size_t row = 1; row < t.size(); ++row)
+            for (size_t i = 0; i < t[row].size(); ++i) {
+                const uint32_t c = t[row - 1][i];
+                t[row][i] = t[0][c & 0xff] ^ (c >> 8);
+            }
         return t;
     }();
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    uint32_t crc = 0xffffffffu;
+    while (n >= 4) {
+        uint32_t word;
+        std::memcpy(&word, p, sizeof word);
+        if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+        crc ^= word;
+        crc = table[3][crc & 0xff] ^ table[2][(crc >> 8) & 0xff] ^
+              table[1][(crc >> 16) & 0xff] ^ table[0][crc >> 24];
+        p += 4;
+        n -= 4;
+    }
+    for (size_t i = 0; i < n; ++i) crc = table[0][(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     return ~crc;
 }
 void put32(std::vector<uint8_t>& v, uint32_t x) {

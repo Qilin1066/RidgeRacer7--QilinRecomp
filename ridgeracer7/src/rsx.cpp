@@ -883,7 +883,10 @@ struct Acts {
 void serve() {
     profile_host_thread("RSX");
     raise_frame_thread("RSX");
-    const uint32_t control = rsx_setup().control;
+    const RsxSetup setup = rsx_setup();
+    const uint32_t control = setup.control;
+    // GCM installs one contiguous mapping when it starts the RSX.
+    const auto io_bytes = static_cast<uint32_t>(std::min<uint64_t>(setup.io_size, (uint64_t{1} << 32) - setup.io_address));
     r.get = load32(control + 4);
     // The state the system's start-up leaves, which the game relies on without setting: the depth surface in the RSX's own
     // memory. *A stated choice: the game sets its other surfaces' context objects (colour B to D in the RSX's memory) but
@@ -950,8 +953,9 @@ void serve() {
             continue;
         }
         idle = 0;
-        const uint32_t address = rsx_io_address(r.get);
-        if (!address) fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
+        const uint32_t address = setup.io_address + r.get;
+        if (r.get > io_bytes - 4 || !address)
+            fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load32(address);
         if (!may_hold(header, r.get)) rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
         if (g_render.on) g_render.read_on();
@@ -1016,7 +1020,7 @@ void serve() {
             const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
             const bool same = (header & 0x40000000u) != 0;  // every argument to the one method
             // (Its arguments inside the mapping, as its header is: a command at the mapping's end was read on past it.)
-            if (count && rsx_io_address(r.get + 4 * count) != address + 4 * count)
+            if (count >= (io_bytes - r.get) / 4)
                 fatal("the RSX is given a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
             run_command(r.s, method, count, same, guest_memory() + address + 4, r.get, acts);
             next = r.get + 4 + 4 * count;

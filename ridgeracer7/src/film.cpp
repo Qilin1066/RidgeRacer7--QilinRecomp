@@ -587,7 +587,9 @@ void cellDmuxSetStream(Cpu& c) {
 }
 // cellDmuxQueryEsAttr(type, filter, specific info, CellDmuxEsAttr* {memory size}): room for a few pictures.
 void cellDmuxQueryEsAttr(Cpu& c) {
-    store32(static_cast<uint32_t>(c.r[6]), 4u << 20);
+    const uint32_t attr = static_cast<uint32_t>(c.r[6]);
+    if (!guest_field(attr, 4)) { c.r[3] = kDmuxArgument; return; }
+    store32(attr, 4u << 20);
     c.r[3] = kOk;
 }
 // cellDmuxEnableEs(handle, filter, CellDmuxEsResource* {memory, size}, CellDmuxEsCb* {function, argument}, specific info, uint32_t* es handle)

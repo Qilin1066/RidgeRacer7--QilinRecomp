@@ -107,6 +107,16 @@ void program_stream() {
 void demux_state() {
     using namespace rr7;
     using namespace std::chrono_literals;
+    Cpu query;
+    store32(0, 0x11111111);
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kDmuxArgument && load32(0) == 0x11111111, "null stream attributes are rejected before writing");
+    query.r[6] = UINT32_MAX - 2;
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kDmuxArgument, "stream attributes may not cross guest memory bounds");
+    query.r[6] = 0x1200;
+    cellDmuxQueryEsAttr(query);
+    check(query.r[3] == kOk && load32(0x1200) == 4u * 1024 * 1024, "valid stream attributes still report the required buffer");
     auto d = std::make_shared<Demuxer>();
     auto e = std::make_shared<Es>();
     d->handle = 5;

@@ -173,7 +173,8 @@ void AudioOut::lost(const char* why, bool sdl_failed) {
 bool AudioOut::ready() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
-    if (stream_ && removed_.exchange(false, std::memory_order_acq_rel)) lost("was disconnected", false);
+    if (stream_ && removed_.load(std::memory_order_relaxed) && removed_.exchange(false, std::memory_order_acq_rel))
+        lost("was disconnected", false);
     if (stream_ && now - checked_ >= milliseconds(500)) {
         const auto since = now - checked_;
         checked_ = now;

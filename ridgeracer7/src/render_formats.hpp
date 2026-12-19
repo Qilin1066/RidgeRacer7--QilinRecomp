@@ -86,7 +86,7 @@ float half_float(const uint8_t* p);
 
 // A vertex attribute's `count` vertices from `p`, `stride` bytes apart, as four floats each (missing components 0, 0, 0, 1),
 // by its format word (SET_VERTEX_DATA_ARRAY_FORMAT: the type in bits 0 to 3, CELL_GCM_VERTEX_...; the size in 4 to 7), its
-// components big-endian. False for a type not taken (nothing is written then).
+// components big-endian. Unsupported types and sizes above four leave the output untouched and return false.
 bool decode_attributes(uint32_t format, const uint8_t* p, size_t stride, uint32_t count, float* out);
 // Whether decode_attributes takes an attribute of this format word (any, of size 0).
 inline bool decodable_attribute(uint32_t format) {

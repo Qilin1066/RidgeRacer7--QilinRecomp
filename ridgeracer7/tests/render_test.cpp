@@ -423,6 +423,12 @@ void test_attributes() {
     CHECK(out[0] == 1.0f && out[1] == -1.0f);
     // CMP (6) is not taken.
     CHECK(!rr7::decode_attributes(6 | (1 << 4), ub, 4, 1, out));
+    // Formats with more than four components leave even a padded destination untouched.
+    const uint8_t oversized[] = {11, 22, 33, 44, 55};
+    std::array<float, 8> padded;
+    padded.fill(3.0f);
+    CHECK(!rr7::decode_attributes(7 | (5 << 4), oversized, 5, 1, padded.data()));
+    CHECK(std::all_of(padded.begin(), padded.end(), [](float value) { return value == 3.0f; }));
     // Halves.
     const uint8_t h[][2] = {{0x3c, 0x00}, {0xc0, 0x00}, {0x00, 0x01}, {0x7c, 0x00}, {0x7b, 0xff}};
     CHECK(rr7::half_float(h[0]) == 1.0f && rr7::half_float(h[1]) == -2.0f && rr7::half_float(h[2]) == std::ldexp(1.0f, -24));

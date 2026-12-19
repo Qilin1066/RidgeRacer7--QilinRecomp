@@ -20,6 +20,14 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <tmmintrin.h>
+#define RR7_AUDIO_SSSE3 1
+#if !defined(__SSSE3__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7::audio {
 
 constexpr uint32_t kBlockSamples = 256;
@@ -78,10 +86,20 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
 }
 
 #if defined(__SSE2__) || defined(_M_X64)
+template <bool shuffle>
 inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
     const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
-    const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-    const __m128i native = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, 0xb1), 0xb1);
+    __m128i native;
+#if defined(RR7_AUDIO_SSSE3)
+    if constexpr (shuffle) {
+        const auto reverse_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        native = _mm_shuffle_epi8(words, reverse_words);
+    } else
+#endif
+    {
+        const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+        native = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, 0xb1), 0xb1);
+    }
     const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
     return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
 }
@@ -92,12 +110,12 @@ inline void store_mix_pair(double* mix, __m128d samples) {
     _mm_storeu_pd(mix, _mm_add_pd(previous, samples));
 }
 
-template <bool scale, bool add>
+template <bool scale, bool add, bool shuffle>
 inline void mix_stereo(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level);
     for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
-        const __m128 samples = read_audio_samples(block + size_t{i} * 4, exponent);
+        const __m128 samples = read_audio_samples<shuffle>(block + size_t{i} * 4, exponent);
         __m128d low = _mm_cvtps_pd(samples), high = _mm_cvtps_pd(_mm_movehl_ps(samples, samples));
         if constexpr (scale) low = _mm_mul_pd(low, gain), high = _mm_mul_pd(high, gain);
         store_mix_pair<add>(mix + i, low);
@@ -105,14 +123,14 @@ inline void mix_stereo(const uint8_t* block, float level, double* mix) {
     }
 }
 
-template <bool scale, bool add>
+template <bool scale, bool add, bool shuffle>
 inline void mix_surround(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
     for (uint32_t i = 0; i < kBlockSamples; ++i) {
         const uint8_t* frame = block + size_t{i} * 32;
-        const __m128 front = read_audio_samples(frame, exponent);
-        const __m128 surround = read_audio_samples(frame + 16, exponent);
+        const __m128 front = read_audio_samples<shuffle>(frame, exponent);
+        const __m128 surround = read_audio_samples<shuffle>(frame + 16, exponent);
         const __m128d centre = _mm_mul_pd(_mm_cvtps_pd(_mm_shuffle_ps(front, front, _MM_SHUFFLE(2, 2, 2, 2))), attenuation);
         const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
         const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
@@ -120,24 +138,40 @@ inline void mix_surround(const uint8_t* block, float level, double* mix) {
         store_mix_pair<add>(mix + 2 * i, samples);
     }
 }
+template <bool add, bool shuffle>
+inline void mix_packed(const uint8_t* block, uint32_t channels, float level, double* mix) {
+    if (level == 1.0f) {
+        if (channels == 2) mix_stereo<false, add, shuffle>(block, level, mix);
+        else if (channels == 8) mix_surround<false, add, shuffle>(block, level, mix);
+    } else {
+        if (channels == 2) mix_stereo<true, add, shuffle>(block, level, mix);
+        else if (channels == 8) mix_surround<true, add, shuffle>(block, level, mix);
+    }
+}
 #endif
 
 // The first audible port can write every sample before later ports add to the mix.
 template <bool add = true>
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
-#if defined(__SSE2__) || defined(_M_X64)
-    if (level == 1.0f) {
-        if (channels == 2) mix_stereo<false, add>(block, level, mix);
-        else if (channels == 8) mix_surround<false, add>(block, level, mix);
-    } else {
-        if (channels == 2) mix_stereo<true, add>(block, level, mix);
-        else if (channels == 8) mix_surround<true, add>(block, level, mix);
-    }
+#if defined(__SSSE3__)
+    mix_packed<add, true>(block, channels, level, mix);
+#elif defined(RR7_AUDIO_SSSE3)
+    static const bool have_shuffle = [] {
+        int registers[4];
+        __cpuid(registers, 1);
+        return (registers[2] & (1 << 9)) != 0;
+    }();
+    if (have_shuffle) mix_packed<add, true>(block, channels, level, mix);
+    else mix_packed<add, false>(block, channels, level, mix);
+#elif defined(__SSE2__) || defined(_M_X64)
+    mix_packed<add, false>(block, channels, level, mix);
 #else
     if (channels == 2) mix_channels<2, add>(block, level, mix);
     else if (channels == 8) mix_channels<8, add>(block, level, mix);
 #endif
 }
+
+#undef RR7_AUDIO_SSSE3
 
 template <int ramp>
 inline float fade_gain(size_t frame, size_t frames) {

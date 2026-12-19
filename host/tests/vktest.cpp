@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "qilin/host/display.hpp"
@@ -21,6 +22,13 @@ PFN_vkAllocateMemory forward_allocate = nullptr;
 unsigned readback_copies = 0;
 PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
 unsigned early_readbacks = 0;
+PFN_vkCmdDispatch forward_dispatch = nullptr;
+unsigned dispatched = 0;
+VKAPI_ATTR void VKAPI_CALL count_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+    ++dispatched;
+    forward_dispatch(cmd, x, y, z);
+}
+
 PFN_vkUpdateDescriptorSets forward_descriptor_update = nullptr;
 unsigned descriptor_writes = 0, descriptor_calls = 0;
 
@@ -455,6 +463,38 @@ int main() {
     if (thin[(17 * 64 + 32) * 4] != 255 || thin[(16 * 64 + 32) * 4] != 0 || thin[(18 * 64 + 32) * 4] != 0) {
         std::puts("vktest: an extreme aspect did not fit a drawable row");
         ++failures;
+    }
+    if (d.fsr_available()) {
+        pic = {};
+        pic.scaling = qilin::host::Scaling::stretch;
+        pic.smooth = false;
+        for (const auto [w, h] : {std::pair{32u, 48u}, {96u, 24u}, {32u, 36u}}) {
+            std::vector<uint8_t> stripes(size_t{w} * h * 4);
+            for (size_t i = 0; i < size_t{w} * h; ++i) {
+                stripes[4 * i] = (i / w) % 2 ? 255 : 0;
+                stripes[4 * i + 1] = (i % w) % 2 ? 255 : 0;
+                stripes[4 * i + 3] = 255;
+            }
+            pic.fsr = false;
+            d.set_picture(pic);
+            d.present(w, h, stripes.data(), 16.0f / 9.0f, h);
+            const auto plain = d.read_back();
+            pic.fsr = true;
+            d.set_picture(pic);
+            dispatched = 0;
+            forward_dispatch = vkCmdDispatch;
+            vkCmdDispatch = count_dispatch;
+            d.present_again();
+            vkCmdDispatch = forward_dispatch;
+            const bool downscales = w > 64 || h > 36;
+            const auto scaled = d.read_back();
+            if ((downscales && (dispatched != 0 || scaled != plain)) ||
+                (!downscales && (dispatched != 2 || scaled == plain))) {
+                std::printf("vktest: FSR scaling %ux%u to 64x36 used %u dispatches, pixels %s plain\n",
+                            w, h, dispatched, scaled == plain ? "match" : "differ from");
+                ++failures;
+            }
+        }
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     return failures ? 1 : 0;

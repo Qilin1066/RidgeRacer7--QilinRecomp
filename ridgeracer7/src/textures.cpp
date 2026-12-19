@@ -361,6 +361,10 @@ bool texture_is_plain_argb(const TextureUnit& t) { return (t.format & 4) == 0 &&
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     const auto extent = texture_extent(t);
     if (!extent) return std::unexpected(extent.error());
+    return texture_layout_validated(t, *extent);
+}
+
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes) {
     TextureLayout out;
     out.format = (t.format >> 8) & 0x1f;
     out.float32 = out.format == kX32Float;
@@ -368,7 +372,7 @@ std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     // (Checked by texture_extent.)
     out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
     out.faces = (t.format & 4) ? 6 : 1;
-    out.address = t.address, out.guest_bytes = *extent;
+    out.address = t.address, out.guest_bytes = guest_bytes;
     // The remap: each output (A, R, G, B) zero, one, or one of the inputs (A, R, G, B).
     uint32_t source[4], kind[4];
     for (unsigned c = 0; c < 4; ++c) source[c] = (t.remap >> (2 * c)) & 3, kind[c] = (t.remap >> (8 + 2 * c)) & 3;

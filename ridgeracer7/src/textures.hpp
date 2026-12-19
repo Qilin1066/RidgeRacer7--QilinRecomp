@@ -68,6 +68,8 @@ struct TextureLayout {
     std::array<uint8_t, 4> pick{};
 };
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);
+// Reuse a successful texture_extent result for the same descriptor. Still validates the channel remap.
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes);
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out);
 
 // The sampler's fields, decoded: filters (0 nearest, 1 linear), the mip mode (0 none, 1 nearest, 2 linear), the three wrap

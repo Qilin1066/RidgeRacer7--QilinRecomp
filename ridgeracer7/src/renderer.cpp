@@ -3457,7 +3457,7 @@ void renderer_draw(const Draw& d) {
     for (Upload& up : uploads) {
         if (!up.decode) continue;
         const TextureUnit& t = d.textures[up.unit];
-        auto layout = texture_layout(t);
+        const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes));
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
         up.replacement = nullptr, up.dump_name.clear();

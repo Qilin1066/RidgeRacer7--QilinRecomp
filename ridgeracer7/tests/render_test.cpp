@@ -524,6 +524,11 @@ void test_depth() {
             CHECK(stencil[i] == guest[4 * (i + 1)]);
         }
         CHECK(depth.back() == 0xa5a5a5a5 && stencil.back() == 0xa5);
+        std::array<uint8_t, sizeof guest + 1> roundtrip;
+        roundtrip.fill(0xa5);
+        rr7::depth_row_to_guest(depth.data(), stencil.data(), roundtrip.data() + 1, expected_depth.size(), unorm);
+        CHECK(std::equal(std::begin(guest) + 1, std::end(guest), roundtrip.begin() + 1));
+        CHECK(roundtrip.front() == 0xa5 && roundtrip.back() == 0xa5);
     }
 }
 

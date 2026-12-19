@@ -59,11 +59,40 @@ inline uint32_t depth_to_guest(uint32_t host, bool unorm) {
     return static_cast<uint32_t>(whole + (v - static_cast<float>(whole) >= 0.5f ? 1 : 0));
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+inline __m128i swap_depth_words(__m128i packed) {
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+}
+#endif
+
 // A row of a Z24S8 surface: the image's depth words and stencil bytes (its two aspects, as copied out) to guest memory's
 // big-endian words, and back.
 inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, uint8_t* to, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm) {  // (one loop for each depth format, with nothing to decide inside)
-        for (size_t i = 0; i < pixels; ++i) {
+        size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(1);
+        const __m128 upper = _mm_set1_ps(1.0f), half = _mm_set1_ps(0.5f), scale = _mm_set1_ps(16777215.0f);
+        for (; pixels - i >= 4; i += 4) {
+            __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(depth + i));
+            if constexpr (!decltype(as_unorm)::value) {
+                const __m128 floats = _mm_castsi128_ps(words);
+                const __m128 clamped = _mm_min_ps(upper, _mm_max_ps(floats, _mm_setzero_ps()));
+                const __m128 scaled = _mm_mul_ps(clamped, scale);
+                const __m128i whole = _mm_cvttps_epi32(scaled);
+                const __m128 fraction = _mm_sub_ps(scaled, _mm_cvtepi32_ps(whole));
+                words = _mm_add_epi32(whole, _mm_and_si128(_mm_castps_si128(_mm_cmpge_ps(fraction, half)), one));
+            }
+            int32_t packed_stencil;
+            std::memcpy(&packed_stencil, stencil + i, 4);
+            const __m128i s16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_stencil), zero);
+            const __m128i s32 = _mm_unpacklo_epi16(s16, zero);
+            const __m128i packed = _mm_or_si128(_mm_slli_epi32(words, 8), s32);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_depth_words(packed));
+        }
+#endif
+        for (; i < pixels; ++i) {
             const uint32_t w = std::byteswap((depth_to_guest(depth[i], as_unorm) << 8) | stencil[i]);
             std::memcpy(to + 4 * i, &w, 4);
         }
@@ -79,8 +108,7 @@ inline void depth_row_to_host(const uint8_t* from, uint32_t* depth, uint8_t* ste
         const __m128 scale = _mm_set1_ps(16777215.0f);
         for (; pixels - i >= 4; i += 4) {
             const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + i * 4));
-            const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
-            const __m128i words = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+            const __m128i words = swap_depth_words(packed);
             const __m128i depth24 = _mm_srli_epi32(words, 8);
             if constexpr (decltype(as_unorm)::value) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), depth24);

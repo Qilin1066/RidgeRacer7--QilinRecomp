@@ -177,9 +177,14 @@ int main() {
             std::puts("vktest: capture before presentation is not opaque black");
             return 1;
         }
+    d.present_again();  // the black bootstrap is a redraw, not a game frame
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
+    if (d.frame_times().size() != 0) {
+        std::puts("vktest: the black bootstrap polluted the first frame interval");
+        return 1;
+    }
     forward_allocate = vkAllocateMemory;
     forward_readback_copy = vkCmdCopyImageToBuffer;
     vkAllocateMemory = count_allocation;

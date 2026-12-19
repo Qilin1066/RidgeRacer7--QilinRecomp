@@ -322,7 +322,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(Src main, const Src* second, bool preserve_views = false);
+    bool show(Src main, const Src* second, bool preserve_views = false);
     void fullscreen_on(bool on, SDL_DisplayID display);
     bool valid_frame_size(uint32_t width, uint32_t height) const {
         const uint32_t limit = gpu.properties.limits.maxImageDimension2D;
@@ -1083,7 +1083,7 @@ void Display::rumble(bool on) {
     d.rumble_until = now + 100;
 }
 
-void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
+bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     Impl& d = *this;
     if (!preserve_views) {
         d.repeat_bindings.reset();
@@ -1107,11 +1107,11 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     uint32_t index = 0;
     VkResult acquired_result = VK_SUCCESS;
     if (d.window) {
-        if (d.background) return;  // iPadOS: nothing drawn in the background
+        if (d.background) return false;  // iPadOS: nothing drawn in the background
         const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain;
         if ((rebuild && !d.build_swapchain()) || !d.swapchain) {
             d.wait_hidden();
-            return;
+            return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
         if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
@@ -1119,9 +1119,12 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
                 d.need_rebuild = true;
-                return;
+                return false;
             }
-            if (w == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
+            if (w == VK_ERROR_SURFACE_LOST_KHR) {
+                d.recreate_surface();
+                return false;
+            }
             if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
@@ -1130,10 +1133,13 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         acquired_result = r;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
-            return;
+            return false;
         }
-        if (r == VK_ERROR_SURFACE_LOST_KHR) return d.recreate_surface();
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return;  // (the semaphore wasn't signalled: nothing to undo)
+        if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            d.recreate_surface();
+            return false;
+        }
+        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;  // (the semaphore wasn't signalled: nothing to undo)
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         ++d.present_stats.presents;
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
@@ -1203,6 +1209,7 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         si.pSignalSemaphoreInfos = &signal;
     }
     check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    bool presented = true;
     if (d.window) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pi.waitSemaphoreCount = 1;
@@ -1218,7 +1225,8 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         const VkResult r = vkQueuePresentKHR(d.gpu.queue, &pi);
         if (detail::swapchain_needs_refresh(acquired_result, r, d.suboptimal_rebuilds)) d.need_rebuild = true;
         if (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) d.waitable_id = id, d.surfaces_lost = 0;
+        presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+        if (presented) d.waitable_id = id, d.surfaces_lost = 0;
         surface_lost = r == VK_ERROR_SURFACE_LOST_KHR;
     } else {
         d.readback_current = false;
@@ -1227,6 +1235,7 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         if (q.owns_lock()) q.unlock();
         d.recreate_surface();
     }
+    return presented;
 }
 
 void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines) {
@@ -1235,8 +1244,7 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     const bool preserve_views = !d.last.image && d.frame.view && d.frame.width == width && d.frame.height == height;
     d.upload(d.staging, d.frame, width, height, rgba);
-    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr, preserve_views);
-    d.count_new();
+    if (d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, width, height, aspect, lines}, nullptr, preserve_views)) d.count_new();
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
@@ -1244,8 +1252,7 @@ void Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
     Impl& d = *impl_;
     if (!image || !view || !d.valid_frame_size(width, height)) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
-    d.show({image, view, width, height, aspect, lines, source_layout}, nullptr);
-    if (new_picture) d.count_new();
+    if (d.show({image, view, width, height, aspect, lines, source_layout}, nullptr) && new_picture) d.count_new();
 }
 
 void Display::present_pair(const Frame& main, const Frame& second) {
@@ -1256,8 +1263,7 @@ void Display::present_pair(const Frame& main, const Frame& second) {
     const bool second_ok = second.rgba && d.valid_frame_size(second.width, second.height);
     if (second_ok) d.upload(d.staging2, d.frame2, second.width, second.height, second.rgba);
     const Impl::Src b{VK_NULL_HANDLE, VK_NULL_HANDLE, second.width, second.height, second.aspect, second.lines};
-    d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, main.width, main.height, main.aspect, main.lines}, second_ok ? &b : nullptr);
-    d.count_new();
+    if (d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, main.width, main.height, main.aspect, main.lines}, second_ok ? &b : nullptr)) d.count_new();
 }
 
 void Display::present_images(const Drawn& main, const Drawn& second) {
@@ -1266,8 +1272,7 @@ void Display::present_images(const Drawn& main, const Drawn& second) {
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     const Impl::Src b{second.image, second.view, second.width, second.height, second.aspect, second.lines};
     const bool second_ok = second.image && second.view && d.valid_frame_size(second.width, second.height);
-    d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, second_ok ? &b : nullptr);
-    d.count_new();
+    if (d.show({main.image, main.view, main.width, main.height, main.aspect, main.lines}, second_ok ? &b : nullptr)) d.count_new();
 }
 
 void Display::set_inset(float fraction) { impl_->inset_fraction = std::isfinite(fraction) ? fraction : 0.0f; }
@@ -1300,7 +1305,8 @@ void Display::present_again() {
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
-        present(1, 1, black, 16.0f / 9.0f, 0);
+        d.upload(d.staging, d.frame, 1, 1, black);
+        d.show({VK_NULL_HANDLE, VK_NULL_HANDLE, 1, 1, 16.0f / 9.0f, 0}, nullptr);
         return;
     }
     d.show(d.last, d.last_had_second ? &d.last_second : nullptr, true);

@@ -73,7 +73,16 @@ int main(int argc, char** argv) {
     rr7::TexturePacks packs;
     // This guard unblocks I/O even if an assertion fails, before joining the worker.
     struct Release { ~Release() { std::lock_guard lock(mutex); release_first = release_slow = true; changed.notify_all(); } } release;
+    const auto wait_for_index = [&](const std::string& name) {
+        for (const auto until = std::chrono::steady_clock::now() + 5s; std::chrono::steady_clock::now() < until;) {
+            (void)packs.update();
+            if (packs.has(name)) return true;
+            std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    };
     packs.configure(root / "load", root / "dump-a"); (void)packs.update();
+    if (!wait_for_index(first_name)) return 2;
     (void)packs.replacement(first_name, false);
     {
         std::unique_lock lock(mutex);
@@ -81,11 +90,21 @@ int main(int argc, char** argv) {
     }
     (void)packs.replacement(rr7::pack_name(1,1,2), false);
     (void)packs.replacement(rr7::pack_name(1,1,3), false);
+    const auto obsolete_name = rr7::pack_name(1, 1, 99);
+    fs::create_directories(root / "obsolete");
+    std::ofstream(root / "obsolete" / obsolete_name) << "mock obsolete image";
+    packs.configure(root / "obsolete", root / "dump-a"); (void)packs.update();
+    packs.configure(root / "load", root / "dump-a"); (void)packs.update();
     packs.reload(); (void)packs.update();
+    {
+        std::lock_guard lock(mutex);
+        release_first = true; changed.notify_all();
+    }
+    if (!wait_for_index(barrier_name)) return 2;
+    if (packs.has(obsolete_name)) { ++failures; std::fprintf(stderr, "a superseded texture pack index was published\n"); }
     (void)packs.replacement(barrier_name, false);
     {
         std::unique_lock lock(mutex);
-        release_first = true; changed.notify_all();
         if (!changed.wait_for(lock,5s,[] { return barrier_entered; })) return 2;
         if (reads != 2) { ++failures; std::fprintf(stderr,"reload decoded %u images, including obsolete queued jobs\n", reads); }
     }
@@ -127,6 +146,7 @@ int main(int argc, char** argv) {
     std::ofstream(root / "load" / "nested" / duplicate) << "mock conflicting image";
     std::ofstream(root / "load" / duplicate) << "mock winning image";
     packs.reload(); (void)packs.update();
+    if (!wait_for_index(duplicate)) return 2;
     (void)packs.replacement(corrupt_name, false);
     (void)packs.replacement(duplicate, false);
     for (const auto until = std::chrono::steady_clock::now() + 5s;
@@ -138,6 +158,12 @@ int main(int argc, char** argv) {
     check(winner && winner->pixels.front() == 0xffffffffu,
           "duplicate selection ignored the root file, or the corrupt file stopped the worker");
     check(!packs.ready(corrupt_name), "corrupt replacement was used for drawing");
+    const auto generation_before_dump_change = packs.generation();
+    packs.configure(root / "load", root / "dump-c");
+    check(packs.update() && packs.generation() != generation_before_dump_change,
+          "changing the dump path did not notify the renderer");
+    check(packs.ready(duplicate) && packs.replacement(duplicate, false) == winner,
+          "changing only the dump path discarded a ready replacement");
     packs.dump("../outside.png", 1, 1, {0xffffffffu});
     packs.dump("short.png", 2, 2, {0xffffffffu});
     packs.dump("good.png", 1, 1, {0xffffffffu});
@@ -183,6 +209,7 @@ int main(int argc, char** argv) {
     std::ofstream(root / "load" / small) << "mock small image";
     packs.set_most_side(8);
     packs.reload(); (void)packs.update();
+    if (!wait_for_index(small)) return 2;
     (void)packs.replacement(huge, false);
     (void)packs.replacement(small, false);
     for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(small) && std::chrono::steady_clock::now() < until;) {
@@ -200,6 +227,7 @@ int main(int argc, char** argv) {
     }
     packs.set_budget(8);  // (two 1x1 replacements)
     packs.reload(); (void)packs.update();
+    if (!wait_for_index(kept.front())) return 2;
     for (const std::string& name : kept) {
         (void)packs.replacement(name, false);
         for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(name) && std::chrono::steady_clock::now() < until;) {
@@ -215,6 +243,7 @@ int main(int argc, char** argv) {
         std::lock_guard lock(mutex);
         reads_before = reads;
     }
+    check(packs.replacement(kept[1], false) != nullptr, "the replacement to refresh was not ready");
     check(!packs.replacement(kept[0], false), "a replacement let go was still drawn");
     for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(kept[0]) && std::chrono::steady_clock::now() < until;) {
         std::this_thread::sleep_for(1ms);
@@ -224,6 +253,7 @@ int main(int argc, char** argv) {
         std::lock_guard lock(mutex);
         check(packs.ready(kept[0]) && reads == reads_before + 1, "a replacement let go wasn't read again when drawn again");
     }
+    check(packs.ready(kept[1]) && !packs.ready(kept[2]), "using a replacement did not move it ahead of the oldest entry");
 
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();

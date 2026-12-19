@@ -22,6 +22,7 @@
 // the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE, and FFmpeg's planes, in the stream's
 // block order L, R, C, Ls, Rs, LFE (*the blocks' meaning a stated reading*), are put in that order.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <condition_variable>
@@ -728,18 +729,31 @@ void cellDmuxReleaseAu(Cpu& c) {
 
 // ---------------------------------------------------------------- libvdec
 
-struct Picture {
-    uint32_t width = 0, height = 0;
-    std::vector<uint8_t> y, u, v;  // 4:2:0, rows packed
+struct FreeFrame {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
 };
+using Picture = std::unique_ptr<AVFrame, FreeFrame>;
 
-bool copy_plane(const AVFrame& frame, unsigned index, uint32_t width, uint32_t height, std::vector<uint8_t>& output) {
+bool plane_has_rows(const AVFrame& frame, unsigned index, uint32_t width) {
     const auto stride = static_cast<std::ptrdiff_t>(frame.linesize[index]);
-    if (!width || !height || !frame.data[index] || (stride < 0 ? -stride : stride) < std::ptrdiff_t{width}) return false;
-    output.resize(size_t{width} * height);
-    for (uint32_t row = 0; row < height; ++row)
-        std::memcpy(output.data() + size_t{row} * width, frame.data[index] + std::ptrdiff_t{row} * stride, width);
-    return true;
+    return frame.data[index] && (stride < 0 ? -stride : stride) >= std::ptrdiff_t{width};
+}
+const uint8_t* picture_row(const AVFrame& frame, unsigned plane, uint32_t row) {
+    return frame.data[plane] + std::ptrdiff_t{row} * frame.linesize[plane];
+}
+uint64_t picture_yuv_bytes(uint32_t width, uint32_t height) {
+    return uint64_t{width} * height + 2 * uint64_t{(width + 1) / 2} * ((height + 1) / 2);
+}
+void copy_picture_plane(const AVFrame& frame, unsigned plane, uint32_t width, size_t bytes, uint8_t* out) {
+    if (frame.linesize[plane] == static_cast<int>(width)) {
+        std::memcpy(out, frame.data[plane], bytes);
+        return;
+    }
+    for (uint32_t row = 0; bytes; ++row) {
+        const size_t copy = std::min<size_t>(width, bytes);
+        std::memcpy(out, picture_row(frame, plane, row), copy);
+        out += copy, bytes -= copy;
+    }
 }
 struct Decoder {
     uint32_t handle = 0, callback = 0, argument = 0;
@@ -759,16 +773,16 @@ std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
 
-Picture take_picture_buffer(Decoder& d, uint32_t width, uint32_t height) {
-    const std::lock_guard lock(g_mutex);
-    Picture p;
-    if (!d.spare_pictures.empty()) {
-        p = std::move(d.spare_pictures.back());
-        d.spare_pictures.pop_back();
+Picture take_picture_buffer(Decoder& d) {
+    {
+        const std::lock_guard lock(g_mutex);
+        if (!d.spare_pictures.empty()) {
+            Picture p = std::move(d.spare_pictures.back());
+            d.spare_pictures.pop_back();
+            return p;
+        }
     }
-    p.width = width;
-    p.height = height;
-    return p;
+    return Picture(av_frame_alloc());
 }
 
 void decoder_thread(std::shared_ptr<Decoder> d) {
@@ -803,10 +817,13 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
         while (avcodec_receive_frame(d->context, frame) == 0) {
             if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
             if (frame->width <= 0 || frame->height <= 0) fatal("a film's picture has invalid dimensions");
-            Picture p = take_picture_buffer(*d, static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height));
-            const uint32_t cw = (p.width + 1) / 2, ch = (p.height + 1) / 2;
-            if (!copy_plane(*frame, 0, p.width, p.height, p.y) || !copy_plane(*frame, 1, cw, ch, p.u) ||
-                !copy_plane(*frame, 2, cw, ch, p.v)) fatal("a film's picture has an incomplete video plane");
+            const uint32_t width = static_cast<uint32_t>(frame->width), chroma_width = (width + 1) / 2;
+            if (!plane_has_rows(*frame, 0, width) || !plane_has_rows(*frame, 1, chroma_width) ||
+                !plane_has_rows(*frame, 2, chroma_width)) fatal("a film's picture has an incomplete video plane");
+            Picture p = take_picture_buffer(*d);
+            if (!p) fatal("FFmpeg could not allocate a queued film picture");
+            // Preserve the decoder's reference-counted planes until the guest consumes this picture.
+            av_frame_move_ref(p.get(), frame);
             out.push_back(std::move(p));
         }
         if (!draining) callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
@@ -931,10 +948,10 @@ void cellVdecGetPicItem(Cpu& c) {
         c.r[3] = kVdecEmpty;
         return;
     }
-    const Picture& p = d->pictures.front();
+    const AVFrame& p = *d->pictures.front();
     const uint32_t item = d->item, info = d->item + 128;
     std::memset(guest_memory() + item, 0, 256);
-    store32(item + 8, static_cast<uint32_t>(p.y.size() + p.u.size() + p.v.size()));
+    store32(item + 8, static_cast<uint32_t>(picture_yuv_bytes(static_cast<uint32_t>(p.width), static_cast<uint32_t>(p.height))));
     store32(item + 12, 1);                          // from one access unit
     store32(item + 72, info);
     store16(info, static_cast<uint16_t>(p.width)), store16(info + 2, static_cast<uint16_t>(p.height));
@@ -942,78 +959,95 @@ void cellVdecGetPicItem(Cpu& c) {
     c.r[3] = kOk;
 }
 // A picture as A, R, G, B bytes, rows packed: YUV taken as limited range, in fixed point with 16 bits of fraction, BT.601
-// (matrix 0) or BT.709 (1); chroma from the nearest sample (*a stated choice, for speed*). A row at a time, each pixel
-// stored as one word (the same bytes as the pixel-by-pixel loop before it, checked on random pictures and every Y, U, V).
-void to_argb(const Picture& p, uint32_t matrix, uint8_t alpha, uint8_t* to) {
+// (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
+void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
     const int32_t ry = 76309, rv = matrix ? 117489 : 104597, gu = matrix ? -13975 : -25675, gv = matrix ? -34925 : -53279, bu = matrix ? 138438 : 132201;
     const auto clamp = [](int32_t v) { return static_cast<uint32_t>(std::clamp(v, 0, 255)); };
-    const uint32_t cw = (p.width + 1) / 2;
-    // (A pixel's four bytes as one word in the host's order.)
+    const uint32_t width = static_cast<uint32_t>(p.width);
     constexpr bool kLittle = std::endian::native == std::endian::little;
     const auto word = [](uint32_t a, uint32_t r, uint32_t g, uint32_t b) {
         return kLittle ? a | r << 8 | g << 16 | b << 24 : a << 24 | r << 16 | g << 8 | b;
     };
-    for (uint32_t y = 0; y < p.height; ++y) {
-        const uint8_t* const luma = p.y.data() + size_t{y} * p.width;
-        const uint8_t* const u = p.u.data() + size_t{y / 2} * cw;
-        const uint8_t* const v = p.v.data() + size_t{y / 2} * cw;
-        uint8_t* const row = to + size_t{y} * p.width * 4;
+    // In 4:2:0 both luma rows use the same chroma coefficients.
+    const auto convert = [&]<unsigned Rows>(uint32_t y) {
+        std::array<const uint8_t*, Rows> luma;
+        std::array<uint8_t*, Rows> output;
+        for (unsigned i = 0; i < Rows; ++i) {
+            luma[i] = picture_row(p, 0, y + i);
+            output[i] = to + size_t{y + i} * width * 4;
+        }
+        const uint8_t* const u = picture_row(p, 1, y / 2);
+        const uint8_t* const v = picture_row(p, 2, y / 2);
         uint32_t x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
-        // Four luma values share two chroma samples. Saturate the signed channel results to bytes.
         const __m128i zero = _mm_setzero_si128();
-        const __m128i y_scale = _mm_set1_epi32(ry);
+        const __m128i y_scale_low = _mm_set1_epi32(ry - (1 << 16));
         const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
-        for (; x + 3 < p.width; x += 4) {
-            int32_t packed_y;
-            std::memcpy(&packed_y, luma + x, 4);
-            const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
-            const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
-            const __m128i y_even = _mm_mul_epu32(y32, y_scale);
-            const __m128i y_odd = _mm_mul_epu32(_mm_srli_si128(y32, 4), y_scale);
-            const __m128i y_round = _mm_add_epi32(_mm_or_si128(y_even, _mm_slli_si128(y_odd, 4)), y_offset);
+        for (; x + 3 < width; x += 4) {
             const int32_t u0 = u[x / 2] - 128, u1 = u[x / 2 + 1] - 128;
             const int32_t v0 = v[x / 2] - 128, v1 = v[x / 2 + 1] - 128;
-            const auto channel = [&](int32_t first, int32_t second) {
-                const __m128i chroma = _mm_set_epi32(second, second, first, first);
-                const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
-                return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+            const auto coefficients = [](int32_t first, int32_t second) {
+                return _mm_set_epi32(second, second, first, first);
             };
-            const __m128i reds = channel(rv * v0, rv * v1);
-            const __m128i greens = channel(gu * u0 + gv * v0, gu * u1 + gv * v1);
-            const __m128i blues = channel(bu * u0, bu * u1);
-            const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + size_t{x} * 4), argb);
+            const __m128i red_uv = coefficients(rv * v0, rv * v1);
+            const __m128i green_uv = coefficients(gu * u0 + gv * v0, gu * u1 + gv * v1);
+            const __m128i blue_uv = coefficients(bu * u0, bu * u1);
+            for (unsigned i = 0; i < Rows; ++i) {
+                int32_t packed_y;
+                std::memcpy(&packed_y, luma[i] + x, 4);
+                const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
+                const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
+                // The scale is 65536 plus a signed 16-bit factor, and each y32 high halfword is zero.
+                const __m128i y_term = _mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_scale_low));
+                const __m128i y_round = _mm_add_epi32(y_term, y_offset);
+                const auto channel = [&](const __m128i chroma) {
+                    const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
+                    return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+                };
+                const __m128i reds = channel(red_uv), greens = channel(green_uv), blues = channel(blue_uv);
+                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(output[i] + size_t{x} * 4), argb);
+            }
         }
 #endif
-        for (; x < p.width; ++x) {
-            const int32_t Y = (luma[x] - 16) * ry, U = u[x / 2] - 128, V = v[x / 2] - 128;
-            const uint32_t q = word(alpha, clamp((Y + rv * V + 32768) >> 16), clamp((Y + gu * U + gv * V + 32768) >> 16), clamp((Y + bu * U + 32768) >> 16));
-            std::memcpy(row + size_t{x} * 4, &q, 4);
+        for (; x < width; ++x) {
+            const int32_t U = u[x / 2] - 128, V = v[x / 2] - 128;
+            const int32_t red = rv * V + 32768, green = gu * U + gv * V + 32768, blue = bu * U + 32768;
+            for (unsigned i = 0; i < Rows; ++i) {
+                const int32_t Y = (luma[i][x] - 16) * ry;
+                const uint32_t q = word(alpha, clamp((Y + red) >> 16), clamp((Y + green) >> 16), clamp((Y + blue) >> 16));
+                std::memcpy(output[i] + size_t{x} * 4, &q, 4);
+            }
         }
-    }
+    };
+    uint32_t row = 0;
+    for (; row + 1 < rows; row += 2) convert.template operator()<2>(row);
+    if (row < rows) convert.template operator()<1>(row);
 }
 
-void write_picture(Picture& p, uint32_t type, uint32_t matrix, uint8_t alpha, uint32_t out) {
+void write_picture(const AVFrame& p, uint32_t type, uint32_t matrix, uint8_t alpha, uint32_t out) {
     // The picture is written by the host, not the game: one larger than the game's block (in the heap) would run past it,
     // into memory not the game's, and stop it there (once, in one run of four, as a film started; why is not yet known).
     // Written only as far as the block goes, and told.
-    uint64_t bytes = type == 3 ? p.y.size() + p.u.size() + p.v.size() : uint64_t{p.width} * p.height * 4;
+    const uint32_t width = static_cast<uint32_t>(p.width), height = static_cast<uint32_t>(p.height);
+    const uint64_t luma_bytes = uint64_t{width} * height;
+    uint32_t rows = height;
+    uint64_t bytes = type == 3 ? picture_yuv_bytes(width, height) : luma_bytes * 4;
     if (const uint64_t room = std::min(heap_room(out), (uint64_t{1} << 32) - out); room < bytes) {
         static std::atomic<int> told{0};
         if (told.fetch_add(1) < 8)
             qilin::rt::log("(film) cellVdecGetPicture: a %ux%u picture (%llu bytes, format %u) into %08x, %llu bytes before its block ends: cut short",
                            p.width, p.height, static_cast<unsigned long long>(bytes), type, out, static_cast<unsigned long long>(room));
         if (type == 3) {
-            bytes = std::min<uint64_t>(room, p.y.size());
+            bytes = std::min(room, luma_bytes);
             if (bytes == 0) return;
             const RendererGuestWrite write(out, bytes);
-            std::memcpy(guest_memory() + out, p.y.data(), bytes);
+            copy_picture_plane(p, 0, width, static_cast<size_t>(bytes), guest_memory() + out);
             return;
         }
-        p.height = static_cast<uint32_t>(room / (uint64_t{p.width} * 4));
-        bytes = uint64_t{p.width} * p.height * 4;
+        rows = static_cast<uint32_t>(room / (uint64_t{width} * 4));
+        bytes = uint64_t{width} * rows * 4;
     }
     // Video frames are also textures. Prepare the entire destination before a
     // native copy/conversion, and keep it writable until finished: it may be
@@ -1024,12 +1058,15 @@ void write_picture(Picture& p, uint32_t type, uint32_t matrix, uint8_t alpha, ui
     if (type == 3) {
         // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
         uint8_t* to = guest_memory() + out;
-        std::memcpy(to, p.y.data(), p.y.size());
-        std::memcpy(to + p.y.size(), p.u.data(), p.u.size());
-        std::memcpy(to + p.y.size() + p.u.size(), p.v.data(), p.v.size());
+        const uint32_t chroma_width = (width + 1) / 2;
+        const size_t chroma_bytes = size_t{chroma_width} * ((height + 1) / 2);
+        const auto y_bytes = static_cast<size_t>(luma_bytes);
+        copy_picture_plane(p, 0, width, y_bytes, to);
+        copy_picture_plane(p, 1, chroma_width, chroma_bytes, to + y_bytes);
+        copy_picture_plane(p, 2, chroma_width, chroma_bytes, to + y_bytes + chroma_bytes);
         return;
     }
-    to_argb(p, matrix, alpha, guest_memory() + out);
+    to_argb(p, rows, matrix, alpha, guest_memory() + out);
 }
 
 // cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.
@@ -1061,10 +1098,12 @@ void cellVdecGetPicture(Cpu& c) {
         d->changed.notify_all();  // (room for the next)
     }
     c.r[3] = kOk;
-    if (out) write_picture(p, type, matrix, alpha, out);
-    // Recycle after the caller's guest buffer has been fully written, including clipped and dropped pictures.
+    if (out) write_picture(*p, type, matrix, alpha, out);
+    if (!p) return;
+    // Free the plane references outside the decoder lock and keep the frame descriptor for the next picture.
+    av_frame_unref(p.get());
     const std::lock_guard lock(g_mutex);
-    if (!d->closing && !p.y.empty() && d->spare_pictures.size() < kMostPictures) d->spare_pictures.push_back(std::move(p));
+    if (!d->closing && d->spare_pictures.size() < kMostPictures) d->spare_pictures.push_back(std::move(p));
 }
 
 // ---------------------------------------------------------------- cellAdec

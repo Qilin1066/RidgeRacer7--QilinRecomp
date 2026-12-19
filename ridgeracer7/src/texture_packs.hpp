@@ -12,9 +12,12 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,8 +52,8 @@ public:
     void reload();
 
     // ---- The RSX's thread ----
-    // Takes up a change: the load folder indexed again, what was read dropped. True when anything changed (every
-    // texture is then looked at again: generation()).
+    // Applies settings and takes any finished index or images from the worker. True when settings or the index change
+    // (every texture is then looked at again: generation()).
     bool update();
     uint64_t generation() const { return generation_; }
     bool active() const { return !index_.empty() || !dump_.empty(); }
@@ -78,21 +81,32 @@ public:
     size_t held_bytes() const { return held_bytes_; }
 
 private:
+    using TextureIndex = std::unordered_map<std::string, std::filesystem::path>;
+    struct ScanRequest {
+        uint64_t generation;
+        std::filesystem::path folder;
+    };
+    struct ScanResult {
+        uint64_t generation;
+        TextureIndex index;
+    };
     void run();
+    TextureIndex scan_index(const ScanRequest& scan) const;
 
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
     std::filesystem::path asked_load_, asked_dump_;
-    bool asked_ = false, dump_config_changed_ = false, retry_failed_dumps_ = false;
+    std::atomic<bool> asked_{false};  // settings are still read under asked_m_
+    bool dump_config_changed_ = false, retry_failed_dumps_ = false;
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
-    std::unordered_map<std::string, std::filesystem::path> index_;
+    TextureIndex index_;
     struct Ready {
+        std::string name;
         std::unique_ptr<PackImage> image;
-        uint64_t used = 0;  // use_ when it was last taken
     };
-    std::unordered_map<std::string, Ready> ready_;
-    uint64_t use_ = 0;
+    std::list<Ready> ready_order_;  // least recently used first; the lookup's keys view these names
+    std::unordered_map<std::string_view, std::list<Ready>::iterator> ready_;
     size_t held_bytes_ = 0, budget_ = size_t{1} << 30;
     void keep_within_budget();
     std::atomic<uint32_t> most_side_{0};
@@ -100,6 +114,8 @@ private:
     std::atomic<size_t> dropped_count_{0};
     static constexpr size_t kDumpBacklog = size_t{64} << 20;
     uint64_t generation_ = 0;
+    // A dump path change leaves the active load generation valid. The worker checks this to abandon obsolete scans.
+    std::atomic<uint64_t> load_generation_{0};
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.
     struct Job {
@@ -116,8 +132,15 @@ private:
     uint64_t dump_generation_ = 0;  // shared with the worker under m_
     std::vector<std::string> failed_dumps_;
     size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
-    std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
-    std::vector<uint64_t> done_generation_;
+    struct Loaded {
+        uint64_t generation;
+        std::string name;
+        std::unique_ptr<PackImage> image;
+    };
+    std::vector<Loaded> done_;
+    std::optional<ScanRequest> scan_request_;
+    std::optional<ScanResult> scan_result_;
+    std::atomic<bool> has_results_{false};  // results themselves are still moved under m_
     bool stop_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

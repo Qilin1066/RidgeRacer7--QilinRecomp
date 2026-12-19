@@ -26,14 +26,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "gcm.hpp"
+#include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/memory.hpp"
 #include "qilin/rt/shaders.hpp"
@@ -47,6 +50,8 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
+struct TextureUpload { uint32_t width, height; uint64_t digest; };
+std::vector<TextureUpload>* g_texture_pack_uploads = nullptr;
 enum class DepthBoundsCase { none, supported, unavailable };
 DepthBoundsCase g_depth_bounds = DepthBoundsCase::none;
 constexpr float kBoundsMin = 0.25f, kBoundsMax = 0.75f;
@@ -654,7 +659,17 @@ void stub_vulkan() {
                     if (bits != 0xc0200000u) qilin::rt::fatal("X32_FLOAT upload changed float bits or included row padding");
                 }
         }
-        for (uint32_t i = 0; i < count; ++i) digest(from->memory + copies[i].bufferOffset, size_t{copies[i].imageExtent.width} * copies[i].imageExtent.height * 4);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& copy = copies[i];
+            const auto* bytes = from->memory + copy.bufferOffset;
+            const size_t size = size_t{copy.imageExtent.width} * copy.imageExtent.height * 4;
+            digest(bytes, size);
+            if (g_texture_pack_uploads) {
+                uint64_t hash = 0xcbf29ce484222325ull;
+                for (size_t j = 0; j < size; ++j) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
+                g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
+            }
+        }
     };
 }
 
@@ -802,7 +817,7 @@ void fill_guest() {
 }
 
 // One frame's commands: the surfaces and the window set, a clear, 2,000 draws, a flip.
-std::vector<uint32_t> frame_commands() {
+std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
     Stream s;
     s.method(0x0194, {0xFEED0000u, 0xFEED0000u});  // colour A, zeta: the RSX's memory
     s.method(0x0200, {kWidth << 16, kHeight << 16, 8u | 2u << 5 | 1u << 8, kPitch, kColour, kDepth});
@@ -825,7 +840,7 @@ std::vector<uint32_t> frame_commands() {
     s.method(0x1740, {2u | 3u << 4 | kVertexStride << 8});
     s.method(0x174c, {4u | 4u << 4 | kVertexStride << 8});
     s.method(0x1760, {2u | 2u << 4 | kVertexStride << 8});
-    for (uint32_t d = 0; d < kDraws; ++d) {
+    for (uint32_t d = 0; d < draw_count; ++d) {
         if (d % 100 == 0) s.method(0x1ea0, {(d / 100 % kVertexPrograms) * 32});  // the vertex program
         if (d % 4 == 0) s.method(0x0a6c, {0x203u + d / 4 % 2, 1, 1});            // depth function, mask, test
         if (d % 10 == 0) s.method(0x0310, {d / 10 % 2, 0x03030302u, 0x03030303u});  // blending
@@ -940,6 +955,66 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
     }
 }
 
+bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    auto root = prefix;
+    root += "-" + std::to_string(Clock::now().time_since_epoch().count());
+    const auto dump = root / "dump";
+    const auto load = root / "load";
+    if (!fs::create_directories(load)) return false;
+    struct Fixture {
+        fs::path root, original, replacement;
+        ~Fixture() {
+            rr7::renderer_set_texture_packs({}, {});
+            g_texture_pack_uploads = nullptr;
+            std::error_code ec;
+            if (!original.empty()) fs::remove(original, ec);
+            if (!replacement.empty()) fs::remove(replacement, ec);
+            fs::remove(root / "dump", ec);
+            fs::remove(root / "load", ec);
+            fs::remove(root, ec);
+        }
+    } fixture{root, {}, {}};
+    Acts drawing;
+    drawing.s = &state;
+    drawing.depth = Depth::draw;
+    std::vector<TextureUpload> uploads;
+    g_texture_pack_uploads = &uploads;
+    rr7::renderer_set_texture_packs({}, dump);
+    run_frame(state, drawing, bytes);
+    if (uploads.size() != 1 || uploads.front().width != 256 || uploads.front().height != 256)
+        return std::fprintf(stderr, "the fixture did not upload the original 256x256 texture\n"), false;
+    const auto original = uploads.front();
+    for (const auto deadline = Clock::now() + 5s; fixture.original.empty() && Clock::now() < deadline;) {
+        for (const auto& entry : fs::directory_iterator(dump))
+            if (entry.path().extension() == ".png") fixture.original = entry.path();
+        if (fixture.original.empty()) std::this_thread::sleep_for(1ms);
+    }
+    if (fixture.original.empty()) return std::fprintf(stderr, "the renderer did not dump the original texture\n"), false;
+    const std::array<uint32_t, 4> alternate{0xffff0000, 0xff00ffff, 0xff00ff00, 0xff0000ff};
+    std::string error;
+    fixture.replacement = load / fixture.original.filename();
+    if (!qilin::host::save_png(fixture.replacement, 2, 2, alternate.data(), error))
+        return std::fprintf(stderr, "cannot write the replacement fixture: %s\n", error.c_str()), false;
+    rr7::renderer_set_texture_packs(load, {});
+    for (const auto deadline = Clock::now() + 5s; Clock::now() < deadline;) {
+        run_frame(state, drawing, bytes);
+        if (uploads.back().width == 2 && uploads.back().height == 2) break;
+        std::this_thread::sleep_for(1ms);
+    }
+    if (uploads.back().width != 2 || uploads.back().height != 2)
+        return std::fprintf(stderr, "the fixture did not upload the 2x2 replacement\n"), false;
+    const size_t replaced = uploads.size();
+    rr7::renderer_set_texture_packs({}, {});
+    run_frame(state, drawing, bytes);
+    if (uploads.size() != replaced + 1 || uploads.back().width != original.width ||
+        uploads.back().height != original.height || uploads.back().digest != original.digest)
+        return std::fprintf(stderr, "disabling the pack did not restore the original texture bytes\n"), false;
+    run_frame(state, drawing, bytes);
+    return uploads.size() == replaced + 1;
+}
+
 bool verify_reused_draw(rr7::RsxState state) {
     // A plain array draw in a slot previously used for an indexed draw with optional state enabled.
     state.state[0x0194 / 4] = 0xFEED0000u;
@@ -976,6 +1051,7 @@ int main(int argc, char** argv) {
     uint32_t frames = 30;
     bool touch = false, expect_ahead = false, native_write = false, flip_readback = false;
     std::string pipelines;
+    std::filesystem::path pack_toggle;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -987,6 +1063,7 @@ int main(int argc, char** argv) {
         else if (a == "--lazy") g_lazy = true;
         else if (a == "--touch") g_lazy = touch = true;
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
+        else if (a == "--texture-pack-toggle" && i + 1 < argc) pack_toggle = argv[++i];
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
@@ -997,13 +1074,13 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const std::vector<uint32_t> words = frame_commands();
+    const std::vector<uint32_t> words = frame_commands(pack_toggle.empty() ? kDraws : 1);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
 
@@ -1036,6 +1113,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
+    if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
     if (flip_readback) {
         Acts drawing;
         drawing.s = &s;

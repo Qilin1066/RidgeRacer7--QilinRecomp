@@ -685,6 +685,12 @@ struct Renderer {
     VkCommandBuffer uploads = VK_NULL_HANDLE;
     bool uploads_begun = false;  // (begun at the batch's first upload ahead of its draws)
     PipelineCache cache;  // the shader modules, pipelines and samplers drawn with (renderer_pipelines.hpp)
+    struct SamplerDecode {
+        std::array<uint32_t, 4> registers{};
+        SamplerFields fields;
+        bool valid = false;
+    };
+    std::array<SamplerDecode, 16> sampler_decodes;
     host::Buffer arena;
     VkDeviceSize arena_used = 0, align = 256;
     // The vertex constants' copy in the arena: valid in batch `constants_batch` (a count of flushes) while the game's
@@ -3439,11 +3445,16 @@ void renderer_draw(const Draw& d) {
             }
             up.ahead = up.cached->used != r.flushes;
             up.cached->used = r.flushes;
-            const auto fields = decode_sampler(t);
-            if (!fields) fatal("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
+            const std::array sampler_registers{t.wrap, t.filter, t.control0, t.border};
+            auto& decoded = r.sampler_decodes[u];
+            if (!decoded.valid || decoded.registers != sampler_registers) {
+                const auto fields = decode_sampler(t);
+                if (!fields) fatal("texture %u: %s, which the renderer doesn't take yet", u, fields.error().c_str());
+                decoded = {sampler_registers, *fields, true};
+            }
             // (The settings' anisotropic filtering, at least, for a filtered texture with mipmaps, where the GPU has it:
             // the HUD's and other unmipped pictures are drawn as the game has them.)
-            SamplerFields sampled = *fields;
+            SamplerFields sampled = decoded.fields;
             const uint32_t levels = (t.format >> 16) & 0xffff;
             if (((t.format >> 8) & 0x1f) == kTextureX32Float && !r.cache.float_linear()) {
                 // (A float texture where the GPU can't filter R32_SFLOAT: sampled nearest, which a linear sampler on it was

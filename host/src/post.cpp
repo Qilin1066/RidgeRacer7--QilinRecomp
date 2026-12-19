@@ -238,6 +238,8 @@ void Post::make_fsr() {
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
     const Gpu& gpu = *gpu_;
     fsr = fsr && compute_ && out_w && out_h;
+    const bool same_input = fsr_ && w_ == w && h_ == h;
+    const bool same_sharpness = fsr_ && sharpness_ == sharpness;
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
     Result r{source, w, h};
     if (!smaa && !fsr) return r;
@@ -274,6 +276,14 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
+        if (resized || !same_input) fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
+        if (!same_sharpness) fsr::rcas_constants(sharpness, fsr_push_[1]);
+        if (resized) {
+            for (auto& push : fsr_push_) {
+                push[16] = out_w;
+                push[17] = out_h;
+            }
+        }
         if (resized || fsr_source_ != r.view) {
             const VkImageView in[2] = {r.view, fsr_images_[0].view};
             ImageWrites<4> descriptors;
@@ -340,10 +350,7 @@ void Post::record(VkCommandBuffer cmd) {
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
             transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            uint32_t push[20] = {};
-            if (pass == 0) fsr::easu_constants(w_, h_, out.width, out.height, push);
-            else fsr::rcas_constants(sharpness_, push);
-            push[16] = out.width, push[17] = out.height;
+            const auto& push = fsr_push_[pass];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);

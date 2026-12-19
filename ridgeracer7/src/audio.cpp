@@ -84,6 +84,8 @@ struct Port {
 
     size_t block_size() const { return audio::block_bytes(std::max(1u, channels)); }
     uint32_t size() const { return static_cast<uint32_t>(blocks * block_size()); }
+    // Open ports have a power-of-two block count.
+    uint32_t wrap_block_index(uint64_t index) const { return static_cast<uint32_t>(index) & (blocks - 1); }
 };
 
 std::mutex g_mutex;
@@ -109,7 +111,7 @@ uint8_t* block_of(const Port& port, uint64_t index) {
 // Whether every running port the game answers has its next block written (under g_mutex).
 bool blocks_ready() {
     for (const Port& port : g_ports)
-        if (port.status == kRunning && port.answering && !audio::written(block_of(port, load64(port.read_index) % port.blocks), port.block_size())) return false;
+        if (port.status == kRunning && port.answering && !audio::written(block_of(port, port.wrap_block_index(load64(port.read_index))), port.block_size())) return false;
     return true;
 }
 
@@ -146,14 +148,14 @@ uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
     for (Port& port : g_ports) {
         if (port.status != kRunning) continue;
         const size_t bytes = port.block_size();
-        const uint64_t index = load64(port.read_index) % port.blocks;
+        const uint32_t index = port.wrap_block_index(load64(port.read_index));
         uint8_t* const block = block_of(port, index);
         const bool written = port.channels && audio::written(block, bytes);
         if (written && port.routed) audio::mix_block(block, port.channels, port.level, mix.data());
         if (!written && port.answering) ++missed;
         port.answering = written;
         audio::mark_unwritten(block, bytes);
-        store64(port.read_index, (index + 1) % port.blocks);
+        store64(port.read_index, port.wrap_block_index(index + 1));
     }
     // Keep event delivery ordered with quit and unsubscribe. send_event only enqueues or wakes a receiver;
     // it does not wait on the guest.

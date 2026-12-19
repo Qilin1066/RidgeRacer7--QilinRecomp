@@ -36,11 +36,15 @@ public:
         // check returns first, and calls that an overflow, C4756.)
         const auto sample = static_cast<float>(std::min(ms, static_cast<double>(std::numeric_limits<float>::max())));
         if (sample == 0) return;  // a positive double can still underflow the stored float
+        summary_current_ = false;
         ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;
         if (count_ < kWindow) ++count_;
     }
-    void clear() { count_ = next_ = 0; }
+    void clear() {
+        count_ = next_ = 0;
+        summary_current_ = false;
+    }
     size_t size() const { return count_; }
 
     // Copy the most recent frame times, oldest first, into caller-owned storage.
@@ -61,6 +65,7 @@ public:
     }
 
     Summary summary() const {
+        if (summary_current_) return summary_cache_;
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
@@ -93,12 +98,16 @@ public:
         };
         s.low1_fps = low(10);
         s.low01_fps = low(1);
+        summary_cache_ = s;
+        summary_current_ = true;
         return s;
     }
 
 private:
     std::array<float, kWindow> ring_{};
     size_t next_ = 0, count_ = 0;
+    mutable Summary summary_cache_{};
+    mutable bool summary_current_ = false;
 };
 
 }  // namespace qilin::host

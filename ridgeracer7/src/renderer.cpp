@@ -1276,16 +1276,50 @@ std::vector<HudRect> g_hud_last, g_hud_now;
 void hud_turn() {
     std::vector<HudRect>& rects = g_hud_now;
     const size_t n = rects.size();
-    std::vector<size_t> root(n);
+    if (n == 0) {
+        g_hud_last.clear();
+        return;
+    }
+    static std::vector<size_t> root;
+    root.resize(n);
     std::iota(root.begin(), root.end(), size_t{0});
     const auto find = [&](size_t i) {
         while (root[i] != i) i = root[i] = root[root[i]];
         return i;
     };
-    for (size_t i = 0; i < n; ++i)
-        for (size_t j = i + 1; j < n; ++j)
-            if (hud_touch(rects[i], rects[j])) root[find(i)] = find(j);
-    std::vector<HudRect> group(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
+    const auto join = [&](size_t i, size_t j, size_t component) {
+        if (root[j] != component && hud_touch(rects[i], rects[j])) root[find(j)] = component;
+    };
+    bool sweep = false;
+    if (n >= 32) {
+        // If every rectangle spans the same column, sorting by the left edge cannot skip any pairs.
+        float latest_left = rects.front().x0, earliest_right = rects.front().x1;
+        for (const HudRect& rect : rects) {
+            latest_left = std::max(latest_left, rect.x0);
+            earliest_right = std::min(earliest_right, rect.x1);
+        }
+        sweep = latest_left > earliest_right + kHudNear;
+    }
+    if (!sweep) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t component = find(i);
+            for (size_t j = i + 1; j < n; ++j) join(i, j, component);
+        }
+    } else {
+        // Large HUDs include many rectangles that are too far apart to share a group.
+        static std::vector<size_t> by_left;
+        by_left.resize(n);
+        std::iota(by_left.begin(), by_left.end(), size_t{0});
+        std::ranges::sort(by_left, [&](size_t a, size_t b) { return rects[a].x0 < rects[b].x0; });
+        for (size_t i = 0; i < n; ++i) {
+            const size_t first = by_left[i];
+            const size_t component = find(first);
+            const float right = rects[first].x1 + kHudNear;
+            for (size_t j = i + 1; j < n && rects[by_left[j]].x0 <= right; ++j) join(first, by_left[j], component);
+        }
+    }
+    static std::vector<HudRect> group;
+    group.assign(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
     for (size_t i = 0; i < n; ++i) {
         HudRect& g = group[find(i)];
         g.x0 = std::min(g.x0, rects[i].x0), g.x1 = std::max(g.x1, rects[i].x1), g.y0 = std::min(g.y0, rects[i].y0), g.y1 = std::max(g.y1, rects[i].y1);

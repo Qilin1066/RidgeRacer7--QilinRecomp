@@ -1141,13 +1141,13 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     const bool fsr = d.picture.fsr && d.picture.scaling != Scaling::integer && (placed.extent.width > main.w || placed.extent.height > main.h);
     const Post::Result shown = d.post.prepare(main.image ? main.view : d.frame.view, main.w, main.h, d.picture.smaa, fsr, placed.extent.width,
                                               placed.extent.height, d.picture.sharpness);
-    const bool can_reuse_bindings = !d.picture.smaa && !fsr;
+    if (shown.view_recreated) d.repeat_bindings.reset();
     const PresentBindings bindings{
         shown.view,
         second ? (second->image ? second->view : d.frame2.view) : VK_NULL_HANDLE,
         d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest};
     // A repeated or uploaded frame can share bindings while its sampled views remain alive.
-    if (!can_reuse_bindings || d.repeat_bindings != bindings) {
+    if (d.repeat_bindings != bindings) {
         const VkDescriptorImageInfo ii[2]{
             {bindings.sampler, bindings.main, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {d.linear, bindings.second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
@@ -1159,8 +1159,7 @@ void Display::Impl::show(Src main, const Src* second, bool preserve_views) {
             wr[i].pImageInfo = &ii[i];
         }
         vkUpdateDescriptorSets(d.gpu.device, second ? 2 : 1, wr, 0, nullptr);
-        if (can_reuse_bindings) d.repeat_bindings = bindings;
-        else d.repeat_bindings.reset();
+        d.repeat_bindings = bindings;
     }
 
     // (From here to the present, the queue is in use: the overlay's own submissions too, a font's upload.)

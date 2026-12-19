@@ -300,6 +300,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             smaa_source_ = source;
         }
         r.view = smaa_images_[2].view;
+        r.view_recreated = resized;
     }
     if (fsr) {
         make_fsr();
@@ -330,7 +331,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             descriptors.submit(gpu.device, resized ? 4 : 1);
             fsr_source_ = r.view;
         }
-        r = {fsr_images_[1].view, out_w, out_h};
+        r = {fsr_images_[1].view, out_w, out_h, resized};
     }
     return r;
 }

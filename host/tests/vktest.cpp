@@ -302,13 +302,13 @@ int main() {
     d.set_picture(pic);
     d.present(8, 4, frame.data(), 2.0f, 4);
     const auto antialiased = d.read_back();
-    if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != antialiased) {
+    if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != antialiased) {
         std::printf("vktest: repeating SMAA wrote %u descriptors or changed the output\n", writes);
         ++failures;
     }
     auto green_frame = frame;
     for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
-    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 1 || descriptor_calls != 1 || d.read_back() == antialiased) {
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 0 || descriptor_calls != 0 || d.read_back() == antialiased) {
         std::puts("vktest: a same-size SMAA upload did not retain descriptors and refresh its pixels");
         ++failures;
     }
@@ -324,19 +324,19 @@ int main() {
         d.set_picture(pic);
         d.present(8, 4, frame.data(), 2.0f, 4);
         const auto upscaled = d.read_back();
-        if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != upscaled) {
+        if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != upscaled) {
             std::printf("vktest: repeating FSR wrote %u descriptors or changed the output\n", writes);
             ++failures;
         }
         pic.scaling = qilin::host::Scaling::fit;
         d.set_picture(pic);
-        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 1) {
+        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 0) {
             std::puts("vktest: a resized FSR target did not refresh its bindings once");
             ++failures;
         }
         pic.smaa = true;
         d.set_picture(pic);
-        if (repeat_writes() != 2 || descriptor_calls != 2 || repeat_writes() != 1) {
+        if (repeat_writes() != 1 || descriptor_calls != 1 || repeat_writes() != 0) {
             std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
             ++failures;
         }

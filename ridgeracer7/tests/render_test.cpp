@@ -224,6 +224,28 @@ void test_sixteen_bits() {
     }
 }
 
+void test_packed_16bit_words() {
+    // Exercise every source word, including the alpha bit and both widths of the green channel.
+    constexpr unsigned side = 256;
+    std::vector<uint8_t> guest(side * side * 2);
+    for (unsigned word = 0; word < side * side; ++word) {
+        guest[word * 2] = static_cast<uint8_t>(word >> 8);
+        guest[word * 2 + 1] = static_cast<uint8_t>(word);
+    }
+    for (const bool opaque : {false, true}) {
+        const auto format = opaque ? kR5G6B5 : kA1R5G5B5;
+        const auto t = decode(unit(format | kLinear, side, side, side * 2, kIdentity), guest);
+        const auto five = [](unsigned value) { return static_cast<uint8_t>((value << 3) | (value >> 2)); };
+        for (unsigned word = 0; word < side * side; ++word) {
+            const auto r = five((word >> (opaque ? 11 : 10)) & 31);
+            const auto g = opaque ? static_cast<uint8_t>(((word >> 5) & 63) * 4 + ((word >> 9) & 3))
+                                  : five((word >> 5) & 31);
+            const uint8_t a = opaque || (word & 0x8000) ? 255 : 0;
+            CHECK(texel(t, word % side, word / side) == (Rgba{r, g, five(word & 31), a}));
+        }
+    }
+}
+
 void test_b8() {
     // B8's byte is input B: every output from B gives it in all four; output A of kind one gives 255 there.
     const std::vector<uint8_t> memory{0x5a, 0xc3};
@@ -1032,6 +1054,7 @@ int main() {
     test_a8r8g8b8();
     test_x32_float();
     test_sixteen_bits();
+    test_packed_16bit_words();
     test_b8();
     test_dxt();
     test_swizzled();

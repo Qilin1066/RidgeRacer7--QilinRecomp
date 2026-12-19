@@ -369,42 +369,71 @@ void decode_swizzled_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t
         row_offset = (row_offset - ymask) & ymask;
     }
 }
-__m128i argb4444_words(const uint8_t* src) {
+template <uint32_t Format>
+__m128i packed_color_words(const uint8_t* src) {
     const auto words = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
-    const auto mask = _mm_set1_epi8(0x0f);
-    const auto high = _mm_and_si128(_mm_srli_epi16(words, 4), mask);
-    const auto low = _mm_and_si128(words, mask);
-    const auto nibbles = _mm_unpacklo_epi8(high, low);
-    return _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
+    if constexpr (Format == kA4R4G4B4) {
+        const auto mask = _mm_set1_epi8(0x0f);
+        const auto high = _mm_and_si128(_mm_srli_epi16(words, 4), mask);
+        const auto low = _mm_and_si128(words, mask);
+        const auto nibbles = _mm_unpacklo_epi8(high, low);
+        return _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
+    } else {
+        const auto native = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+        const auto mask5 = _mm_set1_epi16(31);
+        const auto b = _mm_and_si128(native, mask5);
+        constexpr int r_shift = Format == kR5G6B5 ? 11 : 10;
+        const auto r = _mm_and_si128(_mm_srli_epi16(native, r_shift), mask5);
+        const auto expand5 = [](__m128i v) { return _mm_or_si128(_mm_slli_epi16(v, 3), _mm_srli_epi16(v, 2)); };
+        const auto g_low = _mm_srli_epi16(native, 5);
+        const auto g = [&] {
+            if constexpr (Format == kR5G6B5) {
+                const auto g6 = _mm_and_si128(g_low, _mm_set1_epi16(63));
+                return _mm_or_si128(_mm_slli_epi16(g6, 2), _mm_srli_epi16(g6, 4));
+            } else {
+                return expand5(_mm_and_si128(g_low, mask5));
+            }
+        }();
+        const auto alpha = [&] {
+            if constexpr (Format == kR5G6B5) return _mm_set1_epi16(255);
+            else return _mm_and_si128(_mm_srai_epi16(native, 15), _mm_set1_epi16(255));
+        }();
+        const auto a_r = _mm_packus_epi16(alpha, expand5(r));
+        const auto g_b = _mm_packus_epi16(g, expand5(b));
+        const auto ga = _mm_unpacklo_epi8(a_r, g_b);
+        const auto rb = _mm_unpackhi_epi8(a_r, g_b);
+        return _mm_unpacklo_epi8(ga, rb);
+    }
 }
-
+template <uint32_t Format>
 #if defined(_MSC_VER)
 __declspec(noinline)
 #endif
-void decode_linear_4444(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
+void decode_linear_16bit(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
                          const std::array<uint8_t, 4>& pick) {
     const auto remap = texture_shuffle(pick);
     for (uint32_t y = 0; y < h; ++y) {
         const auto* row = level + size_t{y} * pitch;
         uint32_t x = 0;
         for (; x + 4 <= w; x += 4) {
-            const auto pixels = remap_texture_words(argb4444_words(row + size_t{x} * 2), remap);
+            const auto pixels = remap_texture_words(packed_color_words<Format>(row + size_t{x} * 2), remap);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), pixels);
             rgba += 16;
         }
         for (; x < w; ++x) {
             uint8_t channels[6]{0, 0, 0, 0, 0, 255};
-            texel(kA4R4G4B4, row + size_t{x} * 2, channels);
+            texel(Format, row + size_t{x} * 2, channels);
             for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
             rgba += 4;
         }
     }
 }
 
+template <uint32_t Format>
 #if defined(_MSC_VER)
 __declspec(noinline)
 #endif
-void decode_swizzled_4444(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
+void decode_swizzled_16bit(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
                           const std::array<uint8_t, 4>& pick) {
     const auto remap = texture_shuffle(pick);
     const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
@@ -418,7 +447,7 @@ void decode_swizzled_4444(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
         uint8_t* bottom = top + pitch;
         size_t column = 0;
         for (uint32_t x = 0; x < w; x += 2) {
-            const auto pixels = remap_texture_words(argb4444_words(src + column), remap);
+            const auto pixels = remap_texture_words(packed_color_words<Format>(src + column), remap);
             _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), pixels);
             _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(pixels, 8));
             column = (column - xmask) & xmask;
@@ -809,7 +838,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
 #if defined(RR7_TEXTURE_SSSE3)
             } else if (f == kA4R4G4B4 && !linear && w >= 2 && h >= 2 && can_shuffle_texture_bytes()) {
-                decode_swizzled_4444(level, rgba, w, h, pick);
+                decode_swizzled_16bit<kA4R4G4B4>(level, rgba, w, h, pick);
                 at += size_t{w} * h * 2;
 #endif
             } else if (f == kB8) {
@@ -825,8 +854,21 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
 #if defined(RR7_TEXTURE_SSSE3)
                 const bool packed_4444 = f == kA4R4G4B4 && (linear ? w >= 4 : w * h >= 4) && can_shuffle_texture_bytes();
                 if (packed_4444) {
-                    if (linear) decode_linear_4444(level, rgba, w, h, pitch, pick);
-                    else decode_linear_4444(level, rgba, w * h, 1, w * h * 2, pick);
+                    if (linear) decode_linear_16bit<kA4R4G4B4>(level, rgba, w, h, pitch, pick);
+                    else decode_linear_16bit<kA4R4G4B4>(level, rgba, w * h, 1, w * h * 2, pick);
+                    at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
+                    continue;
+                }
+#endif
+#if defined(RR7_TEXTURE_SSSE3)
+                if ((f == kA1R5G5B5 || f == kR5G6B5) && (linear ? w >= 4 : w * h >= 4) && can_shuffle_texture_bytes()) {
+                    const auto decode = [&]<uint32_t Format>() {
+                        if (linear) decode_linear_16bit<Format>(level, rgba, w, h, pitch, pick);
+                        else if (w == 1 || h == 1) decode_linear_16bit<Format>(level, rgba, w * h, 1, w * h * 2, pick);
+                        else decode_swizzled_16bit<Format>(level, rgba, w, h, pick);
+                    };
+                    if (f == kA1R5G5B5) decode.template operator()<kA1R5G5B5>();
+                    else decode.template operator()<kR5G6B5>();
                     at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
                     continue;
                 }

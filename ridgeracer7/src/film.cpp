@@ -308,8 +308,10 @@ constexpr size_t kInfoSlots = 64;
 
 static_assert(std::has_single_bit(kInfoSlots));
 
+struct Demuxer;
 struct Es {
-    uint32_t handle = 0, demuxer = 0;
+    uint32_t handle = 0;
+    Demuxer* demuxer = nullptr;  // valid while the stream is registered under g_mutex
     uint32_t id = 0, sub = 0;          // the filter: program stream id and sub-id
     uint32_t memory = 0, memory_size = 0, used_from = 0, used_to = 0;  // a ring of access units in the game's memory
     uint32_t callback = 0, argument = 0, message = 0;
@@ -528,11 +530,6 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     }
 }
 
-std::shared_ptr<Demuxer> demuxer_of(uint32_t handle) {
-    const auto it = g_demuxers.find(handle);
-    if (it == g_demuxers.end()) fatal("a demultiplexer %08x that was never opened", handle);
-    return it->second;
-}
 // cellDmuxQueryAttr(CellDmuxType*, CellDmuxAttr* {memory size, version upper, lower}): this demultiplexer keeps nothing
 // in the game's memory but a few messages.
 void cellDmuxQueryAttr(Cpu& c) {
@@ -638,7 +635,7 @@ void cellDmuxEnableEs(Cpu& c) {
         if (!e->parser || !e->parser_context) fatal("FFmpeg's MPEG video parser can't be made");
     }
     e->handle = g_next_handle++;
-    e->demuxer = d->handle;
+    e->demuxer = d.get();
     const auto position = std::ranges::lower_bound(d->es, e->handle, {}, &Es::handle);
     if (position != d->es.end() && (*position)->handle == e->handle) *position = e;
     else d->es.insert(position, e);
@@ -666,7 +663,7 @@ void cellDmuxResetEs(Cpu& c) {
     e->pending.clear();
     e->pending_from = 0;
     ++e->resets;
-    demuxer_of(e->demuxer)->changed.notify_all();
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 void cellDmuxDisableEs(Cpu& c) {
@@ -677,11 +674,11 @@ void cellDmuxDisableEs(Cpu& c) {
         return;
     }
     const auto& e = it->second;
-    const auto d = demuxer_of(e->demuxer);
+    Demuxer& d = *e->demuxer;
     e->disabled = true;
-    std::erase(d->es, e);
+    std::erase(d.es, e);
     g_es.erase(it);
-    d->changed.notify_all();
+    d.changed.notify_all();
     c.r[3] = kOk;
 }
 // cellDmuxGetAu(es, CellDmuxAuInfo** info, void** specific info): the next access unit found, now the game's.
@@ -724,7 +721,7 @@ void cellDmuxReleaseAu(Cpu& c) {
     --e->taken;
     const uint32_t occupied = e->taken + e->ready;
     e->used_from = occupied ? e->unit_addresses[(e->next_slot - occupied) % kInfoSlots] - e->memory : e->used_to;
-    demuxer_of(e->demuxer)->changed.notify_all();
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 

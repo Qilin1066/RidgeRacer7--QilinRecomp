@@ -159,7 +159,7 @@ void demux_state() {
     auto e = std::make_shared<Es>();
     d->handle = 5;
     e->handle = 10;
-    e->demuxer = d->handle;
+    e->demuxer = d.get();
     e->memory = 0x20000;
     e->memory_size = 4096;
     g_demuxers[d->handle] = d;
@@ -234,7 +234,7 @@ void demux_audio_frames() {
     auto e = std::make_shared<Es>();
     d->handle = 5;
     e->handle = 10;
-    e->demuxer = d->handle;
+    e->demuxer = d.get();
     e->memory = 0x20000;
     e->memory_size = 4096;
     e->info_slots = 0x22000;

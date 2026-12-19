@@ -1252,7 +1252,9 @@ constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generat
 }
 std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
-    g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
+    const uint64_t options = fsr3_options(ratio, sharpness, frame_generation);
+    if (g_fsr3_options.load(std::memory_order_relaxed) != options)
+        g_fsr3_options.store(options, std::memory_order_relaxed);
 }
 // Insets in [0, 0.25] leave the two top bits free for the placement mode.
 constexpr unsigned kHudModeShift = 62;
@@ -1261,7 +1263,8 @@ std::atomic<uint64_t> g_hud_options{0};
 void renderer_set_hud(unsigned mode, float inset_x, float inset_y) {
     const auto inset_bits = [](float value) { return std::bit_cast<uint32_t>(std::min(0.25f, std::max(0.0f, value))); };
     const uint64_t options = (uint64_t{std::min(mode, 2u)} << kHudModeShift) | (uint64_t{inset_bits(inset_x)} << 32) | inset_bits(inset_y);
-    g_hud_options.store(options, std::memory_order_relaxed);
+    if (g_hud_options.load(std::memory_order_relaxed) != options)
+        g_hud_options.store(options, std::memory_order_relaxed);
 }
 
 namespace {

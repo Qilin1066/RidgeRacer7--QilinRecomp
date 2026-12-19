@@ -1838,12 +1838,14 @@ SurfaceEntry& entry_for(Renderer& r, const std::tuple<uint32_t, uint32_t, uint32
     return e;
 }
 
+Fsr3State::Key colour_key(const Surface& c) { return {c.address, c.format, c.pitch, 0}; }
+
 // The surface entry kept for a colour surface (its memory, whatever part of it is drawn now), its image made the first
 // time, or again larger.
 SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
     uint32_t pixel_bytes = 0;
     const VkFormat format = surface_format(c.format, pixel_bytes);
-    SurfaceEntry& e = entry_for(r, {c.address, c.format, c.pitch, 0});
+    SurfaceEntry& e = entry_for(r, colour_key(c));
     if (e.image.image && (c.width > e.desc.width || c.height > e.desc.height)) grow_surface(r, e, c.width, c.height);
     if (!e.image.image) {
         const uint32_t width = std::max(e.desc.width, c.width), height = std::max(e.desc.height, c.height);
@@ -2755,11 +2757,10 @@ void fsr3_turn(Renderer& r) {
 }
 
 // Whether a draw or clear on this surface is the scene's, drawn for FSR 3.
-bool fsr3_scene(const Renderer& r, const SurfaceEntry& target) {
+bool fsr3_scene(const Renderer& r, const Surface& colour) {
     const Fsr3State& f = r.fsr3;
-    if (!f.active || f.ended || r.replaying || target.depth) return false;
-    const auto it = r.surfaces.find(f.colour);
-    return it != r.surfaces.end() && &it->second == &target;
+    // Draw and clear callers have already obtained the colour entry for this surface.
+    return f.active && !f.ended && !r.replaying && colour_key(colour) == f.colour;
 }
 
 // A pixel rectangle of the scene's surface, as the scene is drawn in its image (its top left, smaller when upscaling).
@@ -3180,10 +3181,10 @@ void renderer_draw(const Draw& d) {
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
     if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
-        const Fsr3State::Key colour_key{d.color.address, d.color.format, d.color.pitch, 0u};
-        if (three_d && d.depth_surface) ++f.counts[{colour_key, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];
+        const Fsr3State::Key draw_colour = colour_key(d.color);
+        if (three_d && d.depth_surface) ++f.counts[{draw_colour, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];
         if (f.active && f.drawn && !f.ended) {
-            bool ends = colour_key != f.colour;
+            bool ends = draw_colour != f.colour;
             for (uint32_t u = 0; u < 16 && !ends; ++u)
                 if ((fs.textures & (1u << u)) && d.textures[u].address == std::get<0>(f.colour)) ends = true;
             if (ends) fsr3_end_scene(r);
@@ -3296,7 +3297,7 @@ void renderer_draw(const Draw& d) {
     // The surface: kept on the GPU for the batch. One that overlaps another drawn in this batch (the same memory seen as
     // another surface) first has the batch written back.
     SurfaceEntry& target = colour_entry(r, d.color);
-    const bool scene = fsr3_scene(r, target);  // (drawn for FSR 3: jittered, and smaller when upscaling)
+    const bool scene = fsr3_scene(r, d.color);  // (drawn for FSR 3: jittered, and smaller when upscaling)
     if (scene) r.fsr3.drawn = true;
     SurfaceEntry* depth = nullptr;
     if (d.depth_surface) {
@@ -3959,7 +3960,7 @@ void renderer_clear(const Clear& c) {
     VkClearRect rect{{{static_cast<int32_t>(across(c.x0)), static_cast<int32_t>(c.y0 * k)},
                       {x1 > c.x0 ? across(x1) - across(c.x0) : 0u, y1 > c.y0 ? (y1 - c.y0) * k : 0u}}, 0, 1};
     // (FSR 3's scene, upscaling: a clear of part of it where the scene is drawn, in the image's top left.)
-    if (target && fsr3_scene(r, *target) && !whole(*target)) rect.rect = fsr3_rect(r.fsr3, rect.rect);
+    if (target && fsr3_scene(r, c.color_surface) && !whole(*target)) rect.rect = fsr3_rect(r.fsr3, rect.rect);
     if (n && rect.rect.extent.width && rect.rect.extent.height) vkCmdClearAttachments(r.cmd, n, clears, 1, &rect);
     if (target) target->written = true, ++target->version, target->add_drawn(c.x0, c.y0, c.x1, c.y1);
     if (depth) depth->written = true, ++depth->version, depth->add_drawn(c.x0, c.y0, c.x1, c.y1);

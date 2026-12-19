@@ -898,6 +898,21 @@ static size_t decode_dxt_level(const uint8_t* level, uint8_t* rgba, uint32_t w, 
 }
 
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
+    const uint32_t remap = std::bit_cast<uint32_t>(layout.pick);
+    constexpr uint32_t constant_bits = 0x04040404u;
+    if ((remap & constant_bits) == constant_bits && !layout.float32) {
+        const uint32_t pixel = (remap & 0x01010101u) * 255u;
+        if (pixel == 0 || pixel == UINT32_MAX) {
+            std::memset(out, static_cast<uint8_t>(pixel), layout.bytes);
+        } else {
+            std::array<uint32_t, 16> pixels;
+            pixels.fill(pixel);
+            size_t i = 0;
+            for (; layout.bytes - i >= sizeof pixels; i += sizeof pixels) std::memcpy(out + i, pixels.data(), sizeof pixels);
+            if (i < layout.bytes) std::memcpy(out + i, pixels.data(), layout.bytes - i);
+        }
+        return;
+    }
     const uint32_t f = layout.format, width = layout.width, height = layout.height, pitch = layout.pitch;
     const bool linear = layout.linear;
     const std::array<uint8_t, 4> pick = layout.pick;

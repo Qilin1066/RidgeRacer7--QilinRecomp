@@ -437,6 +437,19 @@ void test_float_texture() {
     CHECK(rr7::texture_layout(reported).has_value());
 }
 
+void test_constant_texture_remap() {
+    auto t = unit(kA8R8G8B8, 8, 8, 0, 0x1100);
+    t.format |= 4 | (2u << 16);  // cube faces and three levels
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->faces == 6 && layout->levels == 3);
+    if (!layout) return;
+    std::vector<uint8_t> out(layout->bytes + 2, 0xcc);
+    rr7::decode_texels(*layout, nullptr, out.data() + 1);
+    constexpr Rgba green{0, 255, 0, 255};
+    for (size_t i = 0; i < layout->bytes; i += 4)
+        CHECK(std::equal(green.begin(), green.end(), out.data() + 1 + i));
+    CHECK(out.front() == 0xcc && out.back() == 0xcc);
+}
 void test_remapped_argb_pairs() {
     const auto test = [](bool linear, unsigned width, unsigned height) {
         const unsigned pitch = linear ? width * 4 + 4 : 0;
@@ -1092,6 +1105,7 @@ void test_draw_ranges() {
 
 int main() {
     test_float_texture();
+    test_constant_texture_remap();
     test_remapped_argb_pairs();
     test_read_indices();
     test_shader_program_key();

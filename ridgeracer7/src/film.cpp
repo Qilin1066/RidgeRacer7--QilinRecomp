@@ -1126,6 +1126,19 @@ void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t*
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), swap_words(_mm_unpacklo_epi32(left, right)));
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), swap_words(_mm_unpackhi_epi32(left, right)));
         }
+    } else if constexpr (Channels == 6) {
+        for (; samples - i >= 2; i += 2) {
+            const auto pair = [&](unsigned channel) {
+                const auto first = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel] + i));
+                const auto second = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel + 1] + i));
+                return _mm_unpacklo_epi32(first, second);
+            };
+            const auto first = pair(0), middle = pair(2), last = pair(4);
+            uint8_t* dest = out + 24 * i;
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), swap_words(_mm_unpacklo_epi64(first, middle)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 16), swap_words(_mm_unpacklo_epi64(last, _mm_srli_si128(first, 8))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 32), swap_words(_mm_unpackhi_epi64(middle, last)));
+        }
     }
 #endif
     for (; i < samples; ++i)

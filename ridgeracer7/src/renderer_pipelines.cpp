@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -583,15 +584,16 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             if (!native_[f]) qilin::rt::log("the GPU reads no vertices of Vulkan format %d: the RSX's %s x%u is given to it as floats", static_cast<int>(vertex_input(f).format), kTypes[type], size);
         }
     // The driver's cache as an earlier run left it, if this device and driver wrote it and it is whole.
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> file;
+    std::span<const uint8_t> data;
     if (!folder_.empty()) {
-        std::vector<uint8_t> file = read_file(folder_ / kCacheFile);
+        file = read_file(folder_ / kCacheFile);
         if (file.size() >= sizeof(CacheHeader)) {
             CacheHeader h;
             std::memcpy(&h, file.data(), sizeof h);
-            const uint64_t bytes = file.size() - sizeof h;
-            const CacheHeader want = cache_header(gpu, bytes, fnv64(file.data() + sizeof h, bytes));
-            if (std::memcmp(&h, &want, sizeof h) == 0) data.assign(file.begin() + sizeof h, file.end());
+            const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
+            const CacheHeader want = cache_header(gpu, body.size(), fnv64(body.data(), body.size()));
+            if (std::memcmp(&h, &want, sizeof h) == 0) data = body;
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }

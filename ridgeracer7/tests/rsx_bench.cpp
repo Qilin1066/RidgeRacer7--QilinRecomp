@@ -462,7 +462,12 @@ void stub_vulkan() {
         }
         return VK_SUCCESS;
     };
-    vkCreatePipelineCache = [](VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*, VkPipelineCache* out) {
+    vkCreatePipelineCache = [](VkDevice, const VkPipelineCacheCreateInfo* info, const VkAllocationCallbacks*, VkPipelineCache* out) {
+        if (info->initialDataSize) {
+            if (!info->pInitialData || info->initialDataSize != 32) return VK_ERROR_INITIALIZATION_FAILED;
+            const auto data = std::span(static_cast<const uint8_t*>(info->pInitialData), info->initialDataSize);
+            if (!std::ranges::all_of(data, [](uint8_t byte) { return byte == 0; })) return VK_ERROR_INITIALIZATION_FAILED;
+        }
         return *out = fake_handle<VkPipelineCache>(), VK_SUCCESS;
     };
     vkGetPipelineCacheData = [](VkDevice, VkPipelineCache, size_t* size, void* data) {

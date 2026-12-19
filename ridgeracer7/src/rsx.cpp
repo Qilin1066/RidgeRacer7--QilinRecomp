@@ -838,6 +838,9 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
             // (The same vertical blank read twice, in one tick of the clock: a gap of 0 counted at index -1.)
             if (g_times.every && g_flip_shown_at && shown_at > g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
             g_flip_shown_at = shown_at;
+        } else {
+            // WaitFlip applies to this immediate flip, so it must not wait on an earlier one.
+            g_flip_shown_at = 0;
         }
         timed(g_times.flip_ns, trace::kRsxFlip, [&] { flip(argument, at); });
         trace::at_flip(g_flips);

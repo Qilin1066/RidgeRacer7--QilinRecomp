@@ -263,6 +263,12 @@ void test_b8() {
         for (unsigned i = 0; i < morton.size(); ++i)
             CHECK(texel(strip, vertical ? 0 : i, vertical ? i : 0) == (Rgba{0xff, morton[i], morton[i], 0xff}));
     }
+    const std::vector<uint8_t> padded{1,2,3,4,5,6,7,255,255, 8,9,10,11,12,13,14,255,255};
+    const auto linear = decode(unit(kB8 | kLinear, 7, 2, 9, 0xa5ff), padded);
+    for (unsigned i = 0; i < 14; ++i) {
+        const auto value = static_cast<uint8_t>(i + 1);
+        CHECK(texel(linear, i % 7, i / 7) == (Rgba{0xff, value, value, 0xff}));
+    }
     // A remap that reads another input of it is refused (Mesa's driver reads only B: what the others hold isn't known here).
     CHECK(!rr7::decode_texture(unit(kB8 | kLinear, 2, 1, 2, kIdentity), memory.data()));
 }

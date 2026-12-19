@@ -205,11 +205,12 @@ void answer_dialog(uint64_t id, int32_t button);
 // The player's controller as the console's first (pad.cpp): the buttons as the console has them (digital1: select 1, L3 2,
 // R3 4, start 8, up 0x10, right 0x20, down 0x40, left 0x80; digital2: L2 1, R2 2, L1 4, R1 8, triangle 0x10, circle 0x20,
 // cross 0x40, square 0x80), the sticks (0 to 255, 128 the middle, y down) and the pressures (right, left, up, down, triangle,
-// circle, cross, square, L1, R1, L2, R2: 0 to 255). Set by the window's thread at each poll.
+// circle, cross, square, L1, R1, L2, R2: 0 to 255). Published by the window's thread when its state changes.
 struct PadState {
     uint16_t digital1 = 0, digital2 = 0;
     uint16_t right_x = 128, right_y = 128, left_x = 128, left_y = 128;
     uint16_t pressure[12] = {};
+    bool operator==(const PadState&) const = default;
 };
 void set_pad_state(const PadState& state);
 // SPURS's tasks (spurs.cpp), run as SPU programs on host threads (spu.cpp), with a SPURS kernel of the runtime's in their

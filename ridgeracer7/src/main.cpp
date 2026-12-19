@@ -657,6 +657,7 @@ int main(int argc, char** argv) {
             }
         }
     }).detach();
+    rr7::PadState published_pad;
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
@@ -731,10 +732,11 @@ int main(int argc, char** argv) {
                     (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
-            if (quiet || menu.is_open()) {  // (the menu's input isn't the game's)
-                rr7::set_pad_state(pressed);
-            } else {
-                rr7::set_pad_state(read_pad(display, controls, pressed));
+            // The menu's input does not reach the game.
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed);
+            if (current != published_pad) {
+                rr7::set_pad_state(current);
+                published_pad = current;
             }
         }
         // A dialog of the system's that asks the player something: a message box of the host's, over the window.

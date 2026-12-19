@@ -3181,11 +3181,13 @@ void renderer_draw(const Draw& d) {
             if (v[0] != 0 || v[1] != 0 || v[2] != 0 || v[3] != 0) qilin::rt::log("(draw)   vertex constant %u: %g %g %g %g", c, v[0], v[1], v[2], v[3]);
         }
     }
-    // What the fragment program reads, the vertex program must write (COL0 1, COL1 2, FOGC 5, TEXn 7 + n).
-    static constexpr unsigned kLocation[14] = {0, 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    for (unsigned n = 1; n < 14; ++n)
-        if ((fs.inputs & (1u << n)) && !(vs.outputs & (1u << kLocation[n])))
-            fatal("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address, n, vs.address);
+    // Match the fragment's COL0/COL1 (bits 1/2), fog (bit 3), and texture coordinates (bits 4–13).
+    constexpr uint32_t colors = 0x0006, fog = 0x0008, texcoords = 0x3ff0;
+    const uint32_t written = (vs.outputs & colors) | ((vs.outputs >> 2) & fog) | ((vs.outputs >> 3) & texcoords);
+    const uint32_t missing = fs.inputs & (colors | fog | texcoords) & ~written;
+    if (missing)
+        fatal("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address,
+              static_cast<unsigned>(std::countr_zero(missing)), vs.address);
     // The primitive as Vulkan draws it (render_state.hpp), over the order the vertices are drawn in: the game's indices, or
     // the vertices one after another. (Neither copied: the game's list as the draw holds it, or a list of 0, 1, 2... kept
     // for that, grown as needed.)

@@ -3484,7 +3484,8 @@ void renderer_draw(const Draw& d) {
                 continue;
             }
         }
-        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(VkDeviceSize{in.stride} * d.count));
+        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on())
+            vertex_jobs().add(job, static_cast<size_t>(source_span));
         else VertexJobs::run(job);
         g_stats.arena_bytes += VkDeviceSize{in.stride} * d.count, arena_wrote(kArenaVertices, VkDeviceSize{in.stride} * d.count);
         if (d.logged && d.count)

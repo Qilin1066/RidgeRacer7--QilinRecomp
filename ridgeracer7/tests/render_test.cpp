@@ -363,6 +363,17 @@ void test_surfaces_as_textures() {
     CHECK(v == 1.0f);
     rr7::pixels_to_guest(13, f.data(), f_back.data(), 1);
     CHECK(f_back == one);
+    // Four vector pixels and a scalar tail at an unaligned row offset, with untouched surrounding bytes.
+    const std::vector<uint8_t> odd_row{0xab, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0xab};
+    const std::vector<uint8_t> odd_rgba{0xab, 2, 3, 4, 1, 6, 7, 8, 5, 10, 11, 12, 9, 14, 15, 16, 13, 18, 19, 20, 17, 0xab};
+    const std::vector<uint8_t> odd_float{0xab, 4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 16, 15, 14, 13, 20, 19, 18, 17, 0xab};
+    std::vector<uint8_t> odd_host(odd_row.size(), 0xab), odd_back(odd_row.size(), 0xab);
+    for (const unsigned format : {8u, 13u}) {
+        rr7::pixels_to_host(format, odd_row.data() + 1, odd_host.data() + 1, 5);
+        CHECK(odd_host == (format == 8 ? odd_rgba : odd_float));
+        rr7::pixels_to_guest(format, odd_host.data() + 1, odd_back.data() + 1, 5);
+        CHECK(odd_back == odd_row);
+    }
     // Which textures take that path: only the remap as stored, linear, one level.
     CHECK(rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)));
     CHECK(!rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, 0xaa6c)));
@@ -437,12 +448,20 @@ void test_attributes() {
     const uint8_t h[][2] = {{0x3c, 0x00}, {0xc0, 0x00}, {0x00, 0x01}, {0x7c, 0x00}, {0x7b, 0xff}};
     CHECK(rr7::half_float(h[0]) == 1.0f && rr7::half_float(h[1]) == -2.0f && rr7::half_float(h[2]) == std::ldexp(1.0f, -24));
     CHECK(std::isinf(rr7::half_float(h[3])) && rr7::half_float(h[4]) == 65504.0f);
+    const uint8_t tiny_negative[]{0x80, 0x01}, negative_zero[]{0x80, 0x00};
+    CHECK(rr7::half_float(tiny_negative) == -0x1p-24f);
+    CHECK(rr7::half_float(negative_zero) == 0.0f && std::signbit(rr7::half_float(negative_zero)));
 }
 
 // An attribute in its own format (encode_attributes), read as the GPU reads its format (Vulkan's conversions: SNORM
 // max(c / 32767, -1), UNORM c / 255, SCALED the number itself, floats as they are; components a format lacks 0, 0, 0, 1),
 // must be the four floats decode_attributes makes of it, bit for bit, for every type and size.
 void test_native_attributes() {
+    const uint8_t colors[]{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<uint8_t, 9> packed_colors{};
+    packed_colors.back() = 99;
+    rr7::encode_attributes(4 | (4 << 4), colors, 4, 2, packed_colors.data());
+    CHECK(std::equal(std::begin(colors), std::end(colors), packed_colors.begin()) && packed_colors.back() == 99);
     constexpr uint32_t kVertices = 7, kStride = 20;
     uint8_t guest[kVertices * kStride];
     uint32_t seed = 12345;
@@ -458,6 +477,13 @@ void test_native_attributes() {
             CHECK(stride % 4 == 0 && stride >= bytes * given && stride < bytes * given + 4);
             std::vector<uint8_t> native(size_t{kVertices} * stride);
             rr7::encode_attributes(f, guest, kStride, kVertices, native.data());
+            if (given == size && stride == bytes * size) {
+                std::vector<uint8_t> packed(native.size()), packed_native(native.size());
+                for (uint32_t v = 0; v < kVertices; ++v)
+                    std::memcpy(packed.data() + size_t{v} * stride, guest + size_t{v} * kStride, stride);
+                rr7::encode_attributes(f, packed.data(), stride, kVertices, packed_native.data());
+                CHECK(packed_native == native);
+            }
             float floats[kVertices * 4];
             CHECK(rr7::decode_attributes(type | size << 4, guest, kStride, kVertices, floats));
             for (uint32_t v = 0; v < kVertices; ++v) {
@@ -496,6 +522,25 @@ void test_depth() {
     CHECK(all);
     CHECK(rr7::depth_to_guest(rr7::depth_to_host(0xffffff, false), false) == 0xffffff);
     CHECK(rr7::depth_to_host(0x123456, true) == 0x123456 && rr7::depth_to_guest(0xab123456u, true) == 0x123456);
+    const uint8_t guest[]{0xee, 0,0,0,0x12, 0x12,0x34,0x56,0x23, 0xff,0xff,0xff,0x34, 0,0,1,0x45, 0x80,0,0,0x56};
+    constexpr std::array<uint32_t, 5> expected_depth{0, 0x123456, 0xffffff, 1, 0x800000};
+    for (const bool unorm : {false, true}) {
+        std::array<uint32_t, 6> depth{};
+        std::array<uint8_t, 6> stencil{};
+        depth.back() = 0xa5a5a5a5;
+        stencil.back() = 0xa5;
+        rr7::depth_row_to_host(guest + 1, depth.data(), stencil.data(), expected_depth.size(), unorm);
+        for (size_t i = 0; i < expected_depth.size(); ++i) {
+            CHECK(depth[i] == rr7::depth_to_host(expected_depth[i], unorm));
+            CHECK(stencil[i] == guest[4 * (i + 1)]);
+        }
+        CHECK(depth.back() == 0xa5a5a5a5 && stencil.back() == 0xa5);
+        std::array<uint8_t, sizeof guest + 1> roundtrip;
+        roundtrip.fill(0xa5);
+        rr7::depth_row_to_guest(depth.data(), stencil.data(), roundtrip.data() + 1, expected_depth.size(), unorm);
+        CHECK(std::equal(std::begin(guest) + 1, std::end(guest), roundtrip.begin() + 1));
+        CHECK(roundtrip.front() == 0xa5 && roundtrip.back() == 0xa5);
+    }
 }
 
 
@@ -530,6 +575,8 @@ void test_assembly() {
     {
         const Indices order{0, 1, 2, 3, kRestart, 4, 5, 6};
         const auto a = assemble(6, order, true, Provoking::any, made);
+        const auto with_known_restart = assemble(6, order, true, Provoking::any, made, true);
+        CHECK(with_known_restart && with_known_restart->restart && !with_known_restart->made);
         CHECK(a && a->topology == Topology::triangle_strip && !a->made && a->restart && made.empty());
         const auto flat = assemble(6, order, true, Provoking::first, made);
         CHECK(flat && flat->topology == Topology::triangles && flat->made && !flat->restart && made == (Indices{0, 1, 2, 1, 3, 2, 4, 5, 6}));
@@ -704,6 +751,18 @@ void test_read_indices() {
     CHECK(r.lowest == 2 && r.highest == 0x100 && r.restarts && out == (std::array<uint32_t, 4>{5, rr7::kRestart, 2, 0x100}));
     const rr7::IndexRange none = rr7::read_indices(out.data(), sample + 2, 1, true, true, 0xffff);
     CHECK(none.lowest > none.highest);
+    std::array<uint8_t, 16> end_indices;
+    end_indices.fill(0xff);
+    std::array<uint32_t, 8> end_out{};
+    const auto all_max = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT32_MAX);
+    CHECK(all_max.lowest == UINT16_MAX && all_max.highest == UINT16_MAX && !all_max.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == UINT16_MAX; }));
+    const auto all_restart = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(all_restart.lowest > all_restart.highest && all_restart.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == rr7::kRestart; }));
+    end_indices[0] = 0x90;
+    const auto mixed = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(mixed.lowest == 0x90ff && mixed.highest == 0x90ff && mixed.restarts);
 }
 
 // SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all

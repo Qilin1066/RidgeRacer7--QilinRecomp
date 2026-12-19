@@ -11,29 +11,50 @@
 #include <cstring>
 #include <type_traits>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7 {
 
 // A colour surface's pixels, guest memory to the image's bytes and back. A8R8G8B8 (format 8) is A, R, G, B in memory and
 // R, G, B, A in the image, as a texture of the same bytes decodes (textures.hpp: the renderer copies a surface's image to a
 // texture's on the GPU, so the two must agree); F_X32 (13) is a big-endian float. (As words, on a little-endian host as
 // load32 and store32 assume: A8R8G8B8 is a rotation by a byte, a float a byte swap.)
-// (One loop for each, so that the compiler can make each a run of vector shuffles.)
-template <class Word>
-void map_words(const uint8_t* from, uint8_t* to, size_t pixels, Word word) {
-    for (size_t i = 0; i < pixels; ++i) {
+#if defined(__SSE2__) || defined(_M_X64)
+inline __m128i swap_words(__m128i packed) {
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+}
+#endif
+
+template <int Rotation>
+void map_words(const uint8_t* from, uint8_t* to, size_t pixels) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; pixels - i >= 4; i += 4) {
+        const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
+        __m128i mapped;
+        if constexpr (Rotation == 0) mapped = swap_words(words);
+        else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), mapped);
+    }
+#endif
+    for (; i < pixels; ++i) {
         uint32_t w;
         std::memcpy(&w, from + 4 * i, 4);
-        w = word(w);
+        if constexpr (Rotation == 0) w = std::byteswap(w);
+        else w = std::rotl(w, Rotation);
         std::memcpy(to + 4 * i, &w, 4);
     }
 }
 inline void pixels_to_host(uint32_t format, const uint8_t* from, uint8_t* to, size_t pixels) {
-    if (format == 8) map_words(from, to, pixels, [](uint32_t w) { return std::rotr(w, 8); });
-    else map_words(from, to, pixels, [](uint32_t w) { return std::byteswap(w); });
+    if (format == 8) map_words<24>(from, to, pixels);
+    else map_words<0>(from, to, pixels);
 }
 inline void pixels_to_guest(uint32_t format, const uint8_t* from, uint8_t* to, size_t pixels) {
-    if (format == 8) map_words(from, to, pixels, [](uint32_t w) { return std::rotl(w, 8); });
-    else map_words(from, to, pixels, [](uint32_t w) { return std::byteswap(w); });
+    if (format == 8) map_words<8>(from, to, pixels);
+    else map_words<0>(from, to, pixels);
 }
 
 // A Z24S8 surface's depth (a big-endian word's top 24 bits) as the depth aspect's word, and back. With D24_UNORM_S8_UINT
@@ -59,7 +80,29 @@ inline uint32_t depth_to_guest(uint32_t host, bool unorm) {
 // big-endian words, and back.
 inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, uint8_t* to, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm) {  // (one loop for each depth format, with nothing to decide inside)
-        for (size_t i = 0; i < pixels; ++i) {
+        size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(1);
+        const __m128 upper = _mm_set1_ps(1.0f), half = _mm_set1_ps(0.5f), scale = _mm_set1_ps(16777215.0f);
+        for (; pixels - i >= 4; i += 4) {
+            __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(depth + i));
+            if constexpr (!decltype(as_unorm)::value) {
+                const __m128 floats = _mm_castsi128_ps(words);
+                const __m128 clamped = _mm_min_ps(upper, _mm_max_ps(floats, _mm_setzero_ps()));
+                const __m128 scaled = _mm_mul_ps(clamped, scale);
+                const __m128i whole = _mm_cvttps_epi32(scaled);
+                const __m128 fraction = _mm_sub_ps(scaled, _mm_cvtepi32_ps(whole));
+                words = _mm_add_epi32(whole, _mm_and_si128(_mm_castps_si128(_mm_cmpge_ps(fraction, half)), one));
+            }
+            int32_t packed_stencil;
+            std::memcpy(&packed_stencil, stencil + i, 4);
+            const __m128i s16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_stencil), zero);
+            const __m128i s32 = _mm_unpacklo_epi16(s16, zero);
+            const __m128i packed = _mm_or_si128(_mm_slli_epi32(words, 8), s32);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_words(packed));
+        }
+#endif
+        for (; i < pixels; ++i) {
             const uint32_t w = std::byteswap((depth_to_guest(depth[i], as_unorm) << 8) | stencil[i]);
             std::memcpy(to + 4 * i, &w, 4);
         }
@@ -69,7 +112,26 @@ inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, ui
 }
 inline void depth_row_to_host(const uint8_t* from, uint32_t* depth, uint8_t* stencil, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm) {
-        for (size_t i = 0; i < pixels; ++i) {
+        size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i stencil_mask = _mm_set1_epi32(0xff), zero = _mm_setzero_si128();
+        const __m128 scale = _mm_set1_ps(16777215.0f);
+        for (; pixels - i >= 4; i += 4) {
+            const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + i * 4));
+            const __m128i words = swap_words(packed);
+            const __m128i depth24 = _mm_srli_epi32(words, 8);
+            if constexpr (decltype(as_unorm)::value) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), depth24);
+            } else {
+                const __m128 value = _mm_div_ps(_mm_cvtepi32_ps(depth24), scale);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), _mm_castps_si128(value));
+            }
+            const __m128i s16 = _mm_packs_epi32(_mm_and_si128(words, stencil_mask), zero);
+            const uint32_t s8 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(s16, zero)));
+            std::memcpy(stencil + i, &s8, 4);
+        }
+#endif
+        for (; i < pixels; ++i) {
             uint32_t w;
             std::memcpy(&w, from + 4 * i, 4);
             w = std::byteswap(w);

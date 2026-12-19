@@ -38,9 +38,9 @@ struct Assembly {
 // windings. With primitive restart a strip is drawn as it is, with Vulkan's (whose restart index for 32-bit indices is
 // kRestart), and every piece of anything else made into a list. With flat shading every primitive is made into a list
 // whose first vertex is the RSX's provoking one, its winding kept (a quad's diagonal then runs from the provoking vertex).
-// `may_restart` false: the caller knows the order holds no kRestart (gather_draw found none), and it isn't looked for.
+// `has_restart`: when the caller counted restart markers while reading the indices, reuse that result.
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices, bool may_restart = true);
+                                              std::vector<uint32_t>& indices, std::optional<bool> has_restart = std::nullopt);
 
 // A draw's indices read from guest memory (`count` of them, big-endian, 16-bit if `sixteen` else 32-bit) into `out`, with
 // those equal to `restart_index` made kRestart where `restart` is on; and the range of the others, [lowest, highest]

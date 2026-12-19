@@ -1,6 +1,7 @@
 #include "render_state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 
 #if defined(__SSE2__) || defined(_M_X64)
@@ -28,12 +29,51 @@ IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count
     return r;
 }
 
+#if RR7_INDICES_SSE2
+static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t count, bool restart, uint32_t restart_index) {
+    if (count < 8) return read_indices_plain(out, from, count, true, restart, restart_index);
+    const __m128i flip = _mm_set1_epi16(INT16_MIN);
+    const __m128i restart_value = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i restart_on = restart && restart_index <= UINT16_MAX ? _mm_set1_epi16(-1) : zero;
+    __m128i low = _mm_set1_epi16(INT16_MAX), high = flip, restarts = zero;
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
+        const __m128i words = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+        const __m128i is = _mm_and_si128(_mm_cmpeq_epi16(words, restart_value), restart_on);
+        const __m128i marked = _mm_or_si128(words, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
+        // Flipping the sign bit lets signed 16-bit min/max keep the original unsigned order.
+        low = _mm_min_epi16(low, _mm_xor_si128(marked, flip));
+        high = _mm_max_epi16(high, _mm_xor_si128(_mm_andnot_si128(is, words), flip));
+        restarts = _mm_or_si128(restarts, is);
+    }
+    IndexRange range = read_indices_plain(out + i, from + 2 * size_t{i}, count - i, true, restart, restart_index);
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 8));
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 4));
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 2));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 8));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 4));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 2));
+    const uint32_t lowest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(low, flip), 0));
+    const uint32_t highest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(high, flip), 0));
+    // UINT16_MAX also serves as the lowest lane's sentinel. It can be a valid index, reflected in the maximum.
+    if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    range.highest = std::max(range.highest, highest);
+    range.restarts = range.restarts || _mm_movemask_epi8(restarts) != 0;
+    return range;
+}
+#endif
+
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
     // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)
     uint32_t i = 0;
     IndexRange r;
 #if RR7_INDICES_SSE2
+    if (sixteen) return read_indices16(out, from, count, restart, restart_index);
     // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
     const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
     const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();
@@ -49,20 +89,10 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
         restarts = _mm_or_si128(restarts, is);
         i += 4;
     };
-    if (sixteen) {
-        while (i + 8 <= count) {
-            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
-            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
-            const __m128i upper = _mm_unpackhi_epi16(w, _mm_setzero_si128());
-            four(_mm_unpacklo_epi16(w, _mm_setzero_si128()));
-            four(upper);
-        }
-    } else {
-        while (i + 4 <= count) {
-            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * size_t{i}));
-            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
-            four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
-        }
+    while (count - i >= 4) {
+        __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * size_t{i}));
+        w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
+        four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
     }
     alignas(16) uint32_t lows[4], highs[4], any[4];
     _mm_store_si128(reinterpret_cast<__m128i*>(lows), low), _mm_store_si128(reinterpret_cast<__m128i*>(highs), high);
@@ -159,10 +189,10 @@ Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::p
 }  // namespace
 
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices, bool may_restart) {
+                                              std::vector<uint32_t>& indices, std::optional<bool> has_restart) {
     indices.clear();
     if (primitive < 1 || primitive > 10 || primitive == 3) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
-    const bool restart = given_indexed && may_restart && std::ranges::find(order, kRestart) != order.end();  // (0, 1, 2... has none)
+    const bool restart = given_indexed && (has_restart ? *has_restart : std::ranges::find(order, kRestart) != order.end());
     if (!restart && provoking == Provoking::any) {
         switch (primitive) {
         case 1: return Assembly{Topology::points, given_indexed, false};

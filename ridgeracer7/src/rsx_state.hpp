@@ -314,6 +314,15 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             i += n;
             continue;
         }
+        if (same && s.primitive && (m == 0x1814 || m == 0x1824)) {
+            // Repeated DRAW_ARRAYS or DRAW_INDEX_ARRAY in a single primitive.
+            const bool indexed = m == 0x1824;
+            for (; i < count; ++i) {
+                const uint32_t argument = load_be32(args + 4 * i);
+                add_range(s, argument & 0xffffffu, (argument >> 24) + 1, indexed);
+            }
+            return;
+        }
         run_non_state_method(s, m, load_be32(args + 4 * i), at, acts);
         ++i;
     }

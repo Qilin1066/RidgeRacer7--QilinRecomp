@@ -564,6 +564,8 @@ struct Fsr3State {
     float jitter_x = 0.0f, jitter_y = 0.0f;  // in render pixels
     uint32_t index = 0;                      // into AMD's jitter sequence
     uint32_t render_w = 0, render_h = 0, out_w = 0, out_h = 0;  // the scene's size in its image, and the image's
+    float viewport_scale_x = 1.0f, viewport_scale_y = 1.0f;
+    double rect_scale_x = 1.0, rect_scale_y = 1.0;
     bool reset = true;  // the history means nothing (a new scene, a new size)
     Clock::time_point last{};
     // Per-object motion: each 3D draw of the scene keyed (draw_key, and how many of that key came before it in the frame)
@@ -2740,7 +2742,13 @@ void fsr3_turn(Renderer& r) {
     const uint32_t out_w = colour->second.image.width, out_h = colour->second.image.height;
     const float ratio = std::clamp(f.ratio, 1.0f, 2.0f);
     const uint32_t w = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_w) / ratio)), h = std::max(1u, static_cast<uint32_t>(static_cast<float>(out_h) / ratio));
-    if (!was || w != f.render_w || h != f.render_h || out_w != f.out_w || out_h != f.out_h) f.reset = true;
+    if (!was || w != f.render_w || h != f.render_h || out_w != f.out_w || out_h != f.out_h) {
+        f.reset = true;
+        f.viewport_scale_x = static_cast<float>(w) / static_cast<float>(out_w);
+        f.viewport_scale_y = static_cast<float>(h) / static_cast<float>(out_h);
+        f.rect_scale_x = static_cast<double>(w) / out_w;
+        f.rect_scale_y = static_cast<double>(h) / out_h;
+    }
     f.render_w = w, f.render_h = h, f.out_w = out_w, f.out_h = out_h;
     fsr3_upscale_jitter(static_cast<int32_t>(f.index++), std::max(fsr3_upscale_phase_count(w, out_w), 1), &f.jitter_x, &f.jitter_y);
     f.active = true;
@@ -2757,7 +2765,7 @@ bool fsr3_scene(const Renderer& r, const SurfaceEntry& target) {
 // A pixel rectangle of the scene's surface, as the scene is drawn in its image (its top left, smaller when upscaling).
 VkRect2D fsr3_rect(const Fsr3State& f, VkRect2D rect) {
     if (f.render_w == f.out_w && f.render_h == f.out_h) return rect;
-    const double sx = static_cast<double>(f.render_w) / f.out_w, sy = static_cast<double>(f.render_h) / f.out_h;
+    const double sx = f.rect_scale_x, sy = f.rect_scale_y;
     const auto x0 = static_cast<int32_t>(std::floor(rect.offset.x * sx)), y0 = static_cast<int32_t>(std::floor(rect.offset.y * sy));
     const auto x1 = static_cast<int32_t>(std::ceil((rect.offset.x + static_cast<double>(rect.extent.width)) * sx));
     const auto y1 = static_cast<int32_t>(std::ceil((rect.offset.y + static_cast<double>(rect.extent.height)) * sy));
@@ -3834,8 +3842,8 @@ void renderer_draw(const Draw& d) {
         // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
         const Fsr3State& f = r.fsr3;
         viewport.x += f.jitter_x, viewport.y += f.jitter_y;
-        viewport.width *= static_cast<float>(f.render_w) / static_cast<float>(f.out_w);
-        viewport.height *= static_cast<float>(f.render_h) / static_cast<float>(f.out_h);
+        viewport.width *= f.viewport_scale_x;
+        viewport.height *= f.viewport_scale_y;
         scissor = fsr3_rect(f, scissor);
     }
     if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||

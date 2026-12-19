@@ -285,7 +285,10 @@ int main(int argc, char** argv) {
         const uint32_t opcode = static_cast<uint32_t>(s.opcode) << (32 - s.bits), opcode_mask = ~uint32_t{0} << (32 - s.bits);
         int made = 0;
         for (int tries = 0; tries < 4000 && made < per; ++tries) {
-            const uint32_t word = opcode | (rng() & s.defined & ~opcode_mask);
+            uint32_t word = opcode | (rng() & s.defined & ~opcode_mask);
+            // Exercise both the shared-source and the general shuffle lowering.
+            if (s.op == spu::Op::shufb && made < per / 2)
+                word = (word & ~(0x7fu << 14)) | ((word >> 7) & 0x7fu) << 14;
             const spu::Insn in = spu::decode(word);
             if (in.op != s.op || !spu_in_slice(in)) continue;
             const uint32_t pc = 0x3000u + 4 * (rng() & 0xfffu);

@@ -96,20 +96,22 @@ bool before(const SchedThread* a, const SchedThread* b) {
 std::vector<SchedThread*>::iterator best_ready() { return std::ranges::min_element(g_ready, before); }
 
 void note_best() {
-    const auto it = best_ready();
-    g_best_waiting.store(it == g_ready.end() ? INT32_MAX : (*it)->priority.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    int32_t best = INT32_MAX;
+    for (const SchedThread* thread : g_ready) best = std::min(best, thread->priority.load(std::memory_order_relaxed));
+    g_best_waiting.store(best, std::memory_order_relaxed);
 }
 
 void enqueue(SchedThread* t) {
     t->queued = true;
     t->since = std::chrono::steady_clock::now();
     g_ready.push_back(t);
-    note_best();
+    const int32_t priority = t->priority.load(std::memory_order_relaxed);
+    if (priority < g_best_waiting.load(std::memory_order_relaxed)) g_best_waiting.store(priority, std::memory_order_relaxed);
 }
 void dequeue(SchedThread* t) {
     std::erase(g_ready, t);
     t->queued = false;
-    note_best();
+    if (t->priority.load(std::memory_order_relaxed) == g_best_waiting.load(std::memory_order_relaxed)) note_best();
 }
 
 void grant(SchedThread* t) {
@@ -126,21 +128,25 @@ int32_t worst_holder() {
     return worst;
 }
 
-// When `t` may run on a lent token, by the holders now: its time queued (t->since) at once, or after a patience; never
-// with lending off. Under g_mutex.
-std::chrono::steady_clock::time_point borrow_time(const SchedThread* t) {
-    if (!g_lend) return std::chrono::steady_clock::time_point::max();
-    const int32_t worst = worst_holder(), mine = t->priority.load(std::memory_order_relaxed);
+// When `t` may run on a lent token, given the worst holder's priority. Under g_mutex.
+std::chrono::steady_clock::time_point borrow_time(const SchedThread* t, int32_t worst) {
+    const int32_t mine = t->priority.load(std::memory_order_relaxed);
     if (worst > mine) return t->since;  // (at once: the console would have preempted that holder)
     return t->since + (worst == mine ? std::chrono::steady_clock::duration(kPatience) : kLongPatience);
+}
+
+std::chrono::steady_clock::time_point borrow_time(const SchedThread* t) {
+    return g_lend ? borrow_time(t, worst_holder()) : std::chrono::steady_clock::time_point::max();
 }
 
 // The holders or a priority have changed: a waiting thread that may now borrow sooner than it is waiting to is woken to
 // look again. (Nothing else changes when a thread may borrow but time: the waiters wake for that by themselves, so none
 // polls.) Under g_mutex.
 void hurry_waiters() {
+    if (!g_lend || g_ready.empty()) return;
+    const int32_t worst = worst_holder();
     for (SchedThread* const other : g_ready)
-        if (borrow_time(other) < other->wake_at) other->parker.unpark();
+        if (borrow_time(other, worst) < other->wake_at) other->parker.unpark();
 }
 
 // Waits, queued, until `t` is given a token (or lent one). Under g_mutex. RR7_TRACE has the wait and how it ended.
@@ -341,7 +347,11 @@ uint64_t lent_tokens() { return g_lent.load(); }
 uint64_t core_wakeups() { return g_wakeups.load(); }
 std::chrono::microseconds last_lend_patience() { return std::chrono::microseconds(g_lend_patience_us.load(std::memory_order_relaxed)); }
 int32_t free_core_tokens() { return free_of(g_state.load()); }
-uint32_t threads_waiting_for_core() { return waiting_of(g_state.load()); }
+uint32_t threads_waiting_for_core() {
+    // The token counter reserves a wait before the thread and its priority are published to the queue.
+    const std::lock_guard lock(g_mutex);
+    return static_cast<uint32_t>(g_ready.size());
+}
 uint64_t waits_begun() { return g_waits.load(); }
 
 // ---- waking orders ----

@@ -579,7 +579,12 @@ private:
         case Op::xorhi: ri("xor_", splat_half(i10)); return true;
         case Op::xorbi: ri("xor_", splat_byte(i10)); return true;
         case Op::selb: rrr("selb"); return true;
-        case Op::shufb: rrr("shufb"); return true;
+        case Op::shufb:
+            if (a == b) {
+                const std::string x = R(a), control = R(t);
+                line(std::format("{} = spu::shufb_same({}, {});", D(in.rt4()), x, control));
+            } else rrr("shufb");
+            return true;
 
         // ---------------------------------------------------------------- shifts and rotates
         case Op::shlh: rr("shlh"); return true;

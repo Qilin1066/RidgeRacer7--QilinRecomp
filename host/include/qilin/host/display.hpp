@@ -88,9 +88,10 @@ public:
     // multiples and the CRT's raster go by it). Black around it.
     void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
     // Show a sampled colour image with its rendering already submitted to this display's queue.
-    // The caller keeps its image, pixels and layout available through present_again.
+    // The caller keeps its image, pixels and layout available through present_again. Call again with new_picture
+    // false to redraw from a refreshed external image without counting it as another game frame.
     void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
-                       VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                       VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bool new_picture = true);
     // Two pictures: the television's, placed as above, and a second (the
     // one) in the window's bottom-right corner over it, at the size
     // set_inset gives (not drawn while that is 0). Uploaded, or drawn on this

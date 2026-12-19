@@ -257,14 +257,11 @@ void present_frame(const Frame& frame);
 // memory, which is then copied to a picture of the renderer's own on the GPU and given to the present sink without
 // passing through guest memory; false if guest memory holds it (the caller shows it from there).
 bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height);
-// A picture renderer_flip made: its image (TRANSFER_SRC_OPTIMAL, sampled; its copy submitted to the queue before the
-// flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later (and the frames
-// between them).
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view);
-// Held from renderer_frame_image until the picture is presented: a flip of a new size, which makes its picture's image
-// again, waits for it.
+// Resolve a frame slot to its current sampled image, opaque view and dimensions for Display::present_image.
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height);
+// Hold from renderer_frame_image until the picture is presented. A flip changing the slot's image waits for it.
 std::mutex& renderer_frames_mutex();
 // Its pixels, read back (RGBA8, rows packed): a development aid, for pictures saved to files.
-void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba);
+void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height);
 
 }  // namespace rr7

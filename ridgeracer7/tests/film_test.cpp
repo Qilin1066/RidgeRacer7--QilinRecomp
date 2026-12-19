@@ -28,6 +28,7 @@ unsigned prepared = 0;
 std::mutex write_mutex;
 bool no_access = false;
 void (*descriptor_hook)(rr7::Cpu&, uint32_t) = nullptr;
+bool run_audio_worker = false;
 
 void check(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", why); std::exit(1); }
@@ -403,6 +404,7 @@ void decoder_guards() {
     auto adec = std::make_shared<SoundDecoder>();
     adec->item = 0x1c00;
     adec->pcm.push_back(Pcm{{0xaa,0xbb,0xcc,0xdd}});
+    const auto* pcm_storage = adec->pcm.front().bytes.data();
     g_sound[1] = adec;
     constexpr uint32_t params = 0x1a80;
     store32(params + 8, 2);
@@ -429,6 +431,13 @@ void decoder_guards() {
     cellAdecGetPcm(c);
     check(c.r[3] == kOk && adec->pcm.empty() && prepared == 1 && load32(destination) == 0xaabbccdd,
           "PCM goes through the watched memory write guard");
+    auto pcm = take_pcm_buffer(*adec);
+    check(pcm.bytes.data() == pcm_storage && adec->spare_pcm.empty(), "the next PCM block reuses the retired storage");
+    adec->pcm.push_back(std::move(pcm));
+    c.r[3] = 1; c.r[4] = 0;
+    cellAdecGetPcm(c);
+    check(c.r[3] == kOk && adec->pcm.empty() && adec->spare_pcm.size() == 1 && prepared == 1,
+          "dropping PCM recycles its storage without writing guest memory");
     store32(0x1a80, 0x2000); store32(0x1a84, 16);
     std::memset(memory + 0x2000, 0, 16);
     c.r[3] = 1; c.r[4] = 0x1a80;
@@ -469,6 +478,36 @@ void film_pcm() {
                 check(rr7::be32(output.data() + 1 + i * frame + static_cast<size_t>(k) * 4) == input[(i + static_cast<size_t>(k)) % input.size()],
                       "film PCM words match in channel order, including the scalar tail");
     }
+}
+
+void sound_sequence_format() {
+    using namespace rr7;
+    auto decoder = std::make_shared<SoundDecoder>();
+    decoder->handle = 1;
+    decoder->callback = 2;
+    const std::array<uint8_t, 8> stereo{0x0f, 0xd0, 0x48, 0x7f, 0, 0, 0, 0};
+    open_atrac(*decoder, stereo.data(), 2);
+    check(decoder->context->sample_rate == 48000 && decoder->context->ch_layout.nb_channels == 2,
+          "the first film audio sequence has its own input format");
+    g_sound[decoder->handle] = decoder;
+    decoder->ending = true;
+    descriptor_hook = [](Cpu& cpu, uint32_t function) {
+        check(function == 2 && cpu.r[4] == 3, "the audio worker announces the end of the sequence");
+        const std::lock_guard lock(g_mutex);
+        const auto& d = g_sound.at(static_cast<uint32_t>(cpu.r[3]));
+        check(!d->context && !d->ending, "the next audio sequence is ready to open a new format");
+        d->closing = true;
+    };
+    run_audio_worker = true;
+    sound_thread(decoder);
+    run_audio_worker = false;
+    descriptor_hook = nullptr;
+    const std::array<uint8_t, 8> surround{0x0f, 0xd0, 0x34, 0xbf, 0, 0, 0, 0};
+    open_atrac(*decoder, surround.data(), 6);
+    check(decoder->context->sample_rate == 44100 && decoder->context->ch_layout.nb_channels == 6 && decoder->context->block_align == 1536,
+          "the new sequence uses its own sample rate, channels and frame size");
+    avcodec_free_context(&decoder->context);
+    g_sound.clear();
 }
 template <typename DecoderMap>
 void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
@@ -521,7 +560,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
     protect_output(true);
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
-void become_guest_thread(Cpu&, uint32_t, int32_t) { std::abort(); }
+void become_guest_thread(Cpu&, uint32_t, int32_t) { check(run_audio_worker, "unexpected guest thread"); }
 void leave_guest_thread() {}
 void call_descriptor(Cpu& cpu, uint32_t function) {
     check(descriptor_hook != nullptr, "unexpected guest callback");
@@ -553,6 +592,7 @@ int main(int argc, char** argv) {
     demux_state();
     demux_audio_frames();
     film_pcm();
+    sound_sequence_format();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

@@ -270,6 +270,13 @@ int main() {
         const auto first = d.read_back();
         d.present_again();
         const auto repeated = d.read_back();
+        const size_t frame_samples = d.frame_times().size();
+        d.present_image(ready.image, ready.view, 8, 4, 2.0f, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        const auto refreshed = d.read_back();
+        if (refreshed != first || d.frame_times().size() != frame_samples) {
+            std::puts("vktest: refreshing an external image changed output or counted a new game frame");
+            ++failures;
+        }
         vkCmdPipelineBarrier2 = forward_barrier;
         if (counted_transitions != 0) {
             std::puts("vktest: display changed an already shader-readable layout");

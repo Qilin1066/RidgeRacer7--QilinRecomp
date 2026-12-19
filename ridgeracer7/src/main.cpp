@@ -516,9 +516,12 @@ int main(int argc, char** argv) {
     // F9's pictures: the game's last, as RR7_SAVE_FRAME writes it.
     menu.set_frame_source([](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
         const std::lock_guard lock(frame_mutex);
-        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba);
-        else rgba = frame;
-        width = frame_width, height = frame_height;
+        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba, width, height);
+        else {
+            rgba = frame;
+            width = frame_width;
+            height = frame_height;
+        }
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
@@ -544,8 +547,9 @@ int main(int argc, char** argv) {
                 ++pictures, between_at = now;
                 if (save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
-                    rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                    write_bmp(flips + 1, pixels.data(), f.width, f.height, "between");
+                    uint32_t width = 0, height = 0;
+                    rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                    write_bmp(flips + 1, pixels.data(), width, height, "between");
                 }
                 return;
             }
@@ -553,9 +557,13 @@ int main(int argc, char** argv) {
             if (last_flip != std::chrono::steady_clock::time_point{})
                 flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
             last_flip = now;
-            if (!f.rgba && now - between_at < flip_period) {
-                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = between_at + flip_period / 2;
+            const auto preceding_between = std::exchange(between_at, std::chrono::steady_clock::time_point{});
+            const auto due = preceding_between + flip_period / 2;
+            if (!f.rgba && preceding_between != std::chrono::steady_clock::time_point{} && now < due) {
+                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = due;
             } else {
+                // A newer real frame supersedes any frame the window has yet to show.
+                held_frame = -1;
                 // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
@@ -571,8 +579,9 @@ int main(int argc, char** argv) {
             }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
-                if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                write_bmp(n, f.rgba ? f.rgba : pixels.data(), f.width, f.height);
+                uint32_t width = f.width, height = f.height;
+                if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                write_bmp(n, f.rgba ? f.rgba : pixels.data(), width, height);
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -588,6 +597,16 @@ int main(int argc, char** argv) {
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
     uint64_t shown = 0;
+    int shown_gpu_frame = -1;
+    const auto present_gpu_frame = [&](bool new_picture) {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t image_width = 0, image_height = 0;
+        const std::lock_guard frames(rr7::renderer_frames_mutex());
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height);
+        display.present_image(image, view, image_width, image_height, 16.0f / 9.0f, image_height,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
+    };
     std::vector<uint8_t> picture;
     const std::vector<Press> presses = presses_asked();
     uint32_t width = 0, height = 0;
@@ -692,8 +711,9 @@ int main(int argc, char** argv) {
         }
         if (seconds && std::chrono::steady_clock::now() > ends) {
             const std::lock_guard lock(frame_mutex);
-            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);
-            if (!frame.empty()) write_bmp(0, frame.data(), frame_width, frame_height);
+            uint32_t saved_width = frame_width, saved_height = frame_height;
+            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame, saved_width, saved_height);
+            if (!frame.empty()) write_bmp(0, frame.data(), saved_width, saved_height);
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
@@ -782,12 +802,9 @@ int main(int argc, char** argv) {
                 width = frame_width, height = frame_height;
                 shown = pictures;
             }
-            if (on_gpu >= 0) {
-                VkImage image = VK_NULL_HANDLE;
-                VkImageView view = VK_NULL_HANDLE;
-                const std::lock_guard frames(rr7::renderer_frames_mutex());
-                rr7::renderer_frame_image(on_gpu, image, view);
-                display.present_image(image, view, width, height, 16.0f / 9.0f, height, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            shown_gpu_frame = on_gpu;
+            if (shown_gpu_frame >= 0) {
+                present_gpu_frame(true);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
@@ -799,10 +816,10 @@ int main(int argc, char** argv) {
                 write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
                 save_shown.erase(save_shown.begin());
             }
+        } else if (shown_gpu_frame >= 0) {
+            // The renderer may have replaced the image stored for this frame slot.
+            present_gpu_frame(false);
         } else {
-            // (Under the renderer's lock, as present_image is: the picture shown again may be one of the renderer's, which a
-            // flip at a new size destroys and makes again.)
-            const std::lock_guard frames(rr7::renderer_frames_mutex());
             display.present_again();
         }
     }

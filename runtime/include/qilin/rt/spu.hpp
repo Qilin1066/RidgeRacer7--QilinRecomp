@@ -591,6 +591,9 @@ QILIN_SPU_BULKY SpuReg shufb_words(const SpuReg& x, const SpuReg& y, const SpuRe
     return r;
 }
 #if QILIN_SPU_SSSE3
+QILIN_SPU_INLINE __m128i shufb_constants(const SpuReg& c) {
+    return _mm_shuffle_epi8(_mm_setr_epi8(0, 0, 0, 0, 0, 0, -1, -128, 0, 0, 0, 0, 0, 0, 0, 0), _mm_and_si128(_mm_srli_epi16(c.v, 5), _mm_set1_epi8(0x07)));
+}
 // (pshufb gives zero for an index of 128 or more and otherwise reads its low four bits. Adding 0x70, with saturation, to
 // an index of a's (0-15) leaves it below 128, to one of b's (16-31) or a constant's takes it to 128 or more; with bit 4
 // flipped first, the same picks b's.)
@@ -598,20 +601,31 @@ QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c)
     const __m128i index = _mm_xor_si128(_mm_and_si128(c.v, _mm_set1_epi8(static_cast<char>(0x9f))), _mm_set1_epi8(0x03));
     const __m128i from_a = _mm_shuffle_epi8(x.v, _mm_adds_epu8(index, _mm_set1_epi8(0x70)));
     const __m128i from_b = _mm_shuffle_epi8(y.v, _mm_adds_epu8(_mm_xor_si128(index, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x70)));
-    const __m128i constant = _mm_shuffle_epi8(_mm_setr_epi8(0, 0, 0, 0, 0, 0, -1, -128, 0, 0, 0, 0, 0, 0, 0, 0), _mm_and_si128(_mm_srli_epi16(c.v, 5), _mm_set1_epi8(0x07)));
-    return vec(_mm_or_si128(_mm_or_si128(from_a, from_b), constant));
+    return vec(_mm_or_si128(_mm_or_si128(from_a, from_b), shufb_constants(c)));
+}
+// Both input banks name the same bytes. pshufb already ignores bits 4 to 6.
+QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) {
+    const __m128i index = _mm_xor_si128(c.v, _mm_set1_epi8(0x03));
+    return vec(_mm_or_si128(_mm_shuffle_epi8(x.v, index), shufb_constants(c)));
 }
 #elif QILIN_SPU_NEON
+QILIN_SPU_INLINE uint8x16_t shufb_constants(const SpuReg& c) {
+    const uint8x16_t constants = {0, 0, 0, 0, 0, 0, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0};
+    return vqtbl1q_u8(constants, vshrq_n_u8(u8(c), 5));
+}
 // (tbx keeps what it had for an index of 32 or more: the constant.)
 QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c) {
-    const uint8x16_t constants = {0, 0, 0, 0, 0, 0, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 0};
-    const uint8x16_t constant = vqtbl1q_u8(constants, vshrq_n_u8(u8(c), 5));
     const uint8x16_t index = veorq_u8(vandq_u8(u8(c), vdupq_n_u8(0x9f)), vdupq_n_u8(0x03));
     const uint8x16x2_t both = {{u8(x), u8(y)}};
-    return vec(vqtbx2q_u8(constant, both, index));
+    return vec(vqtbx2q_u8(shufb_constants(c), both, index));
+}
+QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) {
+    const uint8x16_t index = veorq_u8(vandq_u8(u8(c), vdupq_n_u8(0x8f)), vdupq_n_u8(0x03));
+    return vec(vqtbx1q_u8(shufb_constants(c), u8(x), index));
 }
 #else
 QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c) { return shufb_words(x, y, c); }
+QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) { return shufb_words(x, x, c); }
 #endif
 
 // ---- shifts and rotates of elements ----

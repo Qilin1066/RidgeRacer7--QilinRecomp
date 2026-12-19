@@ -162,8 +162,9 @@ inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     return clipped;
 }
 #if defined(__SSE2__) || defined(_M_X64)
-template <int ramp>
+template <int ramp, bool full_block = false>
 inline uint32_t convert_s16_sse2(const double* mix, int16_t* out, size_t frames) {
+    if constexpr (full_block) frames = kBlockSamples;
     const __m128d one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
     const __m128d minus_one = _mm_set1_pd(-1.0);
     const __m128 scale = _mm_set1_ps(32767.0f);
@@ -200,6 +201,8 @@ inline uint32_t convert_s16_sse2(const double* mix, int16_t* out, size_t frames)
 inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
 #if defined(__SSE2__) || defined(_M_X64)
     if (ramp == 0) return convert_s16_sse2<0>(mix, out, frames);
+    if (frames == kBlockSamples)
+        return ramp > 0 ? convert_s16_sse2<1, true>(mix, out, frames) : convert_s16_sse2<-1, true>(mix, out, frames);
     if (ramp > 0) return convert_s16_sse2<1>(mix, out, frames);
     return convert_s16_sse2<-1>(mix, out, frames);
 #else

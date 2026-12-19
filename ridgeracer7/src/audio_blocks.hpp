@@ -81,7 +81,7 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
 inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
     const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
     const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-    const __m128i native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+    const __m128i native = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, 0xb1), 0xb1);
     const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
     return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
 }

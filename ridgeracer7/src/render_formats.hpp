@@ -11,6 +11,10 @@
 #include <cstring>
 #include <type_traits>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7 {
 
 // A colour surface's pixels, guest memory to the image's bytes and back. A8R8G8B8 (format 8) is A, R, G, B in memory and
@@ -69,7 +73,27 @@ inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, ui
 }
 inline void depth_row_to_host(const uint8_t* from, uint32_t* depth, uint8_t* stencil, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm) {
-        for (size_t i = 0; i < pixels; ++i) {
+        size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i stencil_mask = _mm_set1_epi32(0xff), zero = _mm_setzero_si128();
+        const __m128 scale = _mm_set1_ps(16777215.0f);
+        for (; pixels - i >= 4; i += 4) {
+            const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + i * 4));
+            const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+            const __m128i words = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+            const __m128i depth24 = _mm_srli_epi32(words, 8);
+            if constexpr (decltype(as_unorm)::value) {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), depth24);
+            } else {
+                const __m128 value = _mm_div_ps(_mm_cvtepi32_ps(depth24), scale);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), _mm_castps_si128(value));
+            }
+            const __m128i s16 = _mm_packs_epi32(_mm_and_si128(words, stencil_mask), zero);
+            const uint32_t s8 = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(s16, zero)));
+            std::memcpy(stencil + i, &s8, 4);
+        }
+#endif
+        for (; i < pixels; ++i) {
             uint32_t w;
             std::memcpy(&w, from + 4 * i, 4);
             w = std::byteswap(w);

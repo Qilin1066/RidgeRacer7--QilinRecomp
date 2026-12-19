@@ -511,6 +511,20 @@ void test_depth() {
     CHECK(all);
     CHECK(rr7::depth_to_guest(rr7::depth_to_host(0xffffff, false), false) == 0xffffff);
     CHECK(rr7::depth_to_host(0x123456, true) == 0x123456 && rr7::depth_to_guest(0xab123456u, true) == 0x123456);
+    const uint8_t guest[]{0xee, 0,0,0,0x12, 0x12,0x34,0x56,0x23, 0xff,0xff,0xff,0x34, 0,0,1,0x45, 0x80,0,0,0x56};
+    constexpr std::array<uint32_t, 5> expected_depth{0, 0x123456, 0xffffff, 1, 0x800000};
+    for (const bool unorm : {false, true}) {
+        std::array<uint32_t, 6> depth{};
+        std::array<uint8_t, 6> stencil{};
+        depth.back() = 0xa5a5a5a5;
+        stencil.back() = 0xa5;
+        rr7::depth_row_to_host(guest + 1, depth.data(), stencil.data(), expected_depth.size(), unorm);
+        for (size_t i = 0; i < expected_depth.size(); ++i) {
+            CHECK(depth[i] == rr7::depth_to_host(expected_depth[i], unorm));
+            CHECK(stencil[i] == guest[4 * (i + 1)]);
+        }
+        CHECK(depth.back() == 0xa5a5a5a5 && stencil.back() == 0xa5);
+    }
 }
 
 

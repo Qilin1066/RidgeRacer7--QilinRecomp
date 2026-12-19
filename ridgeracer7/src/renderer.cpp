@@ -765,6 +765,7 @@ struct Renderer {
     bool kept_full = false;  // a run found no room in the batch being recorded
     bool kept_copied = false;  // runs copied into their places among the batch's uploads (a barrier ends them)
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
+    uint64_t touched_first = uint64_t{1} << 32, touched_end = 0;
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
     uint32_t area_width = 0, area_height = 0;  // and its area
@@ -1462,6 +1463,7 @@ uint64_t surface_hash(const Surface& d) {
 
 // Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than those `except` lists).
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, std::span<SurfaceEntry* const> except) {
+    if (address >= r.touched_end || uint64_t{address} + bytes <= r.touched_first) return false;
     for (const SurfaceEntry* s : r.touched)
         if (overlaps(address, bytes, s->desc.address, surface_bytes(s->desc)) && std::ranges::find(except, s) == except.end()) return true;
     return false;
@@ -1840,6 +1842,14 @@ struct LoadClear {
     bool color_done = false, depth_done = false, stencil_done = false;
 };
 
+void mark_surface_touched(Renderer& r, SurfaceEntry& surface) {
+    surface.touched = true;
+    r.touched.push_back(&surface);
+    const uint64_t address = surface.desc.address;
+    r.touched_first = std::min(r.touched_first, address);
+    r.touched_end = std::max(r.touched_end, address + surface_bytes(surface.desc));
+}
+
 // A rendering instance open on these surfaces (either may be absent, not both), each brought from guest memory as the
 // batch first draws to it (`discard_*`: unless the batch begins by replacing every pixel of it).
 void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, LoadClear* clear = nullptr) {
@@ -1849,13 +1859,11 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     const Clock::time_point upload_start = Clock::now();
     if (first_touch) {
         surface_from_guest(cmd, *target, discard_target);
-        target->touched = true;
-        r.touched.push_back(target);
+        mark_surface_touched(r, *target);
     }
     if (depth_first_touch) {
         surface_from_guest(cmd, *depth, discard_depth);
-        depth->touched = true;
-        r.touched.push_back(depth);
+        mark_surface_touched(r, *depth);
     }
     g_stats.upload_ns += since(upload_start);
     if (r.rendering == target && r.rendering_depth == depth && (target || depth)) return;
@@ -2203,6 +2211,8 @@ void renderer_flush(const char* why) {
         s->touched = false;
     }
     r.touched.clear();
+    r.touched_first = uint64_t{1} << 32;
+    r.touched_end = 0;
     g_stats.writeback_ns += since(writeback_start);
     // Textures unused for a while can go (unused in the last 300 batches: those that used them are no longer in flight),
     // the longest unused first, a few a flush. (All of them at once, when new scenery took the cache past its size, was

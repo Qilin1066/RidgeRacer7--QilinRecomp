@@ -35,8 +35,11 @@ void map_words(const uint8_t* from, uint8_t* to, size_t pixels) {
     for (; pixels - i >= 4; i += 4) {
         const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
         __m128i mapped;
-        if constexpr (Rotation == 0) mapped = swap_words(words);
-        else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
+        if constexpr (Rotation == 0) {
+            const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+            constexpr int swap_halfwords = _MM_SHUFFLE(2, 3, 0, 1);
+            mapped = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, swap_halfwords), swap_halfwords);
+        } else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), mapped);
     }
 #endif

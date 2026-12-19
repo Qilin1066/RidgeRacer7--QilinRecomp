@@ -230,6 +230,18 @@ void test_dxt() {
         CHECK(texel(t, 3, 0) == (Rgba{0x55, 0x00, 0xaa, 0xff}));
         CHECK(texel(t, 0, 1) == (Rgba{0xff, 0x00, 0x00, 0xff}));
     }
+    {
+        constexpr std::array<Rgba, 4> colors{Rgba{0xff, 0, 0, 0xff}, Rgba{0, 0, 0xff, 0xff},
+                                            Rgba{0xaa, 0, 0x55, 0xff}, Rgba{0x55, 0, 0xaa, 0xff}};
+        std::vector<uint8_t> block{0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0};
+        for (unsigned indices = 0; indices < 256; ++indices) {
+            for (unsigned y = 0; y < 4; ++y) block[4 + y] = static_cast<uint8_t>(indices ^ (y * 0x55u));
+            const auto t = decode(unit(kDxt1, 4, 4, 0, kIdentity), block);
+            for (unsigned y = 0; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    CHECK(texel(t, x, y) == colors[(block[4 + y] >> (2 * x)) & 3]);
+        }
+    }
     // With the first endpoint not above the second: three colours and transparent black.
     {
         const std::vector<uint8_t> memory{0x1f, 0x00, 0x00, 0xf8, 0xe4, 0x00, 0x00, 0x00};

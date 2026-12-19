@@ -66,9 +66,35 @@ void texel(uint32_t f, const uint8_t* p, uint8_t* argb) {
     }
 }
 
+#if defined(RR7_TEXTURE_SSSE3)
+bool can_shuffle_texture_bytes() {
+#if defined(__SSSE3__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        return (features[2] & (1 << 9)) != 0;
+    }();
+    return supported;
+#endif
+}
+
+constexpr auto kDxtRowShuffle = [] {
+    std::array<std::array<uint8_t, 16>, 256> rows{};
+    for (unsigned indices = 0; indices < rows.size(); ++indices)
+        for (unsigned texel = 0; texel < 4; ++texel) {
+            const unsigned palette_offset = 4 * ((indices >> (2 * texel)) & 3);
+            for (unsigned byte = 0; byte < 4; ++byte)
+                rows[indices][4 * texel + byte] = static_cast<uint8_t>(palette_offset + byte);
+        }
+    return rows;
+}();
+#endif
+
 // One 4 by 4 block of DXT1, 3 or 5 (as on a PC: little-endian; *the RSX's byte order for them is a stated reading, to
 // be confirmed by the picture*), as sixteen A, R, G, B texels in rows. Interpolated values round down (*a stated choice*).
-void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4]) {
+void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bool packed_colors) {
     const uint8_t* colour = f == kDxt1 ? p : p + 8;
     const uint32_t c0 = colour[0] | (uint32_t{colour[1]} << 8), c1 = colour[2] | (uint32_t{colour[3]} << 8);
     const uint32_t indices = colour[4] | (uint32_t{colour[5]} << 8) | (uint32_t{colour[6]} << 16) | (uint32_t{colour[7]} << 24);
@@ -83,7 +109,19 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4]) {
     }
     palette[2][0] = 255;
     palette[3][0] = four ? 255 : 0;
-    for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
+#if defined(RR7_TEXTURE_SSSE3)
+    if (packed_colors) {
+        const auto colors = _mm_loadu_si128(reinterpret_cast<const __m128i*>(palette));
+        for (unsigned row = 0; row < 4; ++row) {
+            const auto& selection = kDxtRowShuffle[(indices >> (8 * row)) & 0xff];
+            const auto pattern = _mm_loadu_si128(reinterpret_cast<const __m128i*>(selection.data()));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(argb[4 * row]), _mm_shuffle_epi8(colors, pattern));
+        }
+    } else
+#endif
+    {
+        for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
+    }
     if (f == kDxt23) {
         for (unsigned i = 0; i < 8; ++i) {
             const unsigned pair = p[i];
@@ -238,19 +276,6 @@ void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
 }
 
 #if defined(RR7_TEXTURE_SSSE3)
-bool can_shuffle_texture_bytes() {
-#if defined(__SSSE3__)
-    return true;
-#else
-    static const bool supported = [] {
-        int features[4]{};
-        __cpuid(features, 1);
-        return (features[2] & (1 << 9)) != 0;
-    }();
-    return supported;
-#endif
-}
-
 struct TextureShuffle {
     __m128i indices, fill;
 };
@@ -604,13 +629,16 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * unit_bytes(f);
                 const uint32_t stride = linear && pitch && l == 0 ? pitch : row;  // (not below a row: texture_extent)
 #if defined(RR7_TEXTURE_SSSE3)
-                const bool remap_full_rows = !layout.as_stored && w >= 4 && can_shuffle_texture_bytes();
+                const bool packed_colors = can_shuffle_texture_bytes();
+                const bool remap_full_rows = !layout.as_stored && w >= 4 && packed_colors;
                 const auto remap = remap_full_rows ? texture_shuffle(pick) : TextureShuffle{};
+#else
+                constexpr bool packed_colors = false;
 #endif
                 for (uint32_t by = 0; by < bh; ++by)
                     for (uint32_t bx = 0; bx < bw; ++bx) {
                         uint8_t argb[16][4] = {};
-                        block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
+                        block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb, packed_colors);
                         const uint32_t first_x = bx * 4, first_y = by * 4;
                         const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
                         if (layout.as_stored && cols == 4) {

@@ -86,18 +86,20 @@ inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
     return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
 }
 
+template <bool scale>
 inline void mix_stereo(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level);
     for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
         const __m128 samples = read_audio_samples(block + size_t{i} * 4, exponent);
-        const __m128d low = _mm_mul_pd(_mm_cvtps_pd(samples), gain);
-        const __m128d high = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(samples, samples)), gain);
+        __m128d low = _mm_cvtps_pd(samples), high = _mm_cvtps_pd(_mm_movehl_ps(samples, samples));
+        if constexpr (scale) low = _mm_mul_pd(low, gain), high = _mm_mul_pd(high, gain);
         _mm_storeu_pd(mix + i, _mm_add_pd(_mm_loadu_pd(mix + i), low));
         _mm_storeu_pd(mix + i + 2, _mm_add_pd(_mm_loadu_pd(mix + i + 2), high));
     }
 }
 
+template <bool scale>
 inline void mix_surround(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
@@ -108,16 +110,21 @@ inline void mix_surround(const uint8_t* block, float level, double* mix) {
         const __m128d centre = _mm_mul_pd(_mm_cvtps_pd(_mm_shuffle_ps(front, front, _MM_SHUFFLE(2, 2, 2, 2))), attenuation);
         const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
         const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
-        const __m128d scaled = _mm_mul_pd(stereo, gain);
-        _mm_storeu_pd(mix + 2 * i, _mm_add_pd(_mm_loadu_pd(mix + 2 * i), scaled));
+        const __m128d samples = scale ? _mm_mul_pd(stereo, gain) : stereo;
+        _mm_storeu_pd(mix + 2 * i, _mm_add_pd(_mm_loadu_pd(mix + 2 * i), samples));
     }
 }
 #endif
 
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
 #if defined(__SSE2__) || defined(_M_X64)
-    if (channels == 2) mix_stereo(block, level, mix);
-    else if (channels == 8) mix_surround(block, level, mix);
+    if (level == 1.0f) {
+        if (channels == 2) mix_stereo<false>(block, level, mix);
+        else if (channels == 8) mix_surround<false>(block, level, mix);
+    } else {
+        if (channels == 2) mix_stereo<true>(block, level, mix);
+        else if (channels == 8) mix_surround<true>(block, level, mix);
+    }
 #else
     if (channels == 2) mix_channels<2>(block, level, mix);
     else if (channels == 8) mix_channels<8>(block, level, mix);

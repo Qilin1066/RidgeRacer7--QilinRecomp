@@ -302,8 +302,8 @@ QILIN_SPU_INLINE void count_redone(int lanes) {
 }
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128 f32(const SpuReg& x) { return _mm_castsi128_ps(x.v); }
-QILIN_SPU_INLINE __m128i exponents(__m128i v) { return _mm_and_si128(_mm_srli_epi32(v, 23), _mm_set1_epi32(0xff)); }
-QILIN_SPU_INLINE __m128i top_exponent(const SpuReg& v) { return _mm_cmpeq_epi32(exponents(v.v), _mm_set1_epi32(0xff)); }
+QILIN_SPU_INLINE __m128i exponents(__m128i v) { return _mm_and_si128(v, _mm_set1_epi32(0x7f800000)); }
+QILIN_SPU_INLINE __m128i top_exponent(const SpuReg& v) { return _mm_cmpeq_epi32(exponents(v.v), _mm_set1_epi32(0x7f800000)); }
 QILIN_SPU_INLINE __m128i either(__m128i x, __m128i y) { return _mm_or_si128(x, y); }
 QILIN_SPU_INLINE __m128 host_add(__m128 x, __m128 y) { return _mm_add_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_subtract(__m128 x, __m128 y) { return _mm_sub_ps(x, y); }
@@ -365,7 +365,7 @@ QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, H
 QILIN_SPU_INLINE SpuReg host_result(__m128 result, __m128i bad_operands, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
     const __m128i r = _mm_castps_si128(result);
     const __m128i e = exponents(r);
-    const __m128i bad = _mm_or_si128(bad_operands, _mm_cmpgt_epi32(e, _mm_set1_epi32(253)));
+    const __m128i bad = _mm_or_si128(bad_operands, _mm_cmpgt_epi32(e, _mm_set1_epi32(253 << 23)));
     const __m128i out = _mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), r);
     if (const int lanes = _mm_movemask_ps(_mm_castsi128_ps(bad))) return vec(wide_lanes(a.v, b.v, c.v, lanes, op));
     return vec(out);

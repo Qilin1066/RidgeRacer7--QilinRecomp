@@ -100,19 +100,23 @@ Resolved resolve(const std::string& path) {
     Resolved out;
     // The path's parts; `.` is nothing and `..` goes up, but not past the mount point.
     const std::string_view names = path;
-    std::vector<std::string_view> parts;
+    std::array<std::string_view, 8> parts;
+    size_t count = 0;
+    std::vector<std::string_view> extra;
     for (size_t at = 0; at < path.size();) {
         const size_t end = std::min(path.find('/', at), path.size());
         const std::string_view part = names.substr(at, end - at);
         at = end + 1;
         if (part.empty() || part == ".") continue;
         if (part == "..") {
-            if (parts.size() > 1) parts.pop_back();
+            if (!extra.empty()) extra.pop_back();
+            else if (count > 1) --count;
             continue;
         }
-        parts.push_back(part);
+        if (count < parts.size()) parts[count++] = part;
+        else extra.push_back(part);
     }
-    if (path.empty() || path[0] != '/' || parts.empty()) {
+    if (path.empty() || path[0] != '/' || count == 0) {
         out.error = kEnoent;
         return out;
     }
@@ -132,8 +136,8 @@ Resolved resolve(const std::string& path) {
         out.error = kEnotmounted;
         return out;
     }
-    for (size_t i = 1; i < parts.size(); ++i) {
-        const auto component = parts[i];
+    for (size_t i = 1; i < count + extra.size(); ++i) {
+        const auto component = i < count ? parts[i] : extra[i - count];
         // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
         if (component.find_first_of("\\:") != std::string_view::npos) {
             out.error = kEnoent;

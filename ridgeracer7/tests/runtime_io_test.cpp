@@ -202,6 +202,9 @@ void file_semantics() {
               "a multichunk read publishes only the bytes before EOF");
         close_file(fd);
     }
+    const auto nested = "a/b/c/d/e/f/g/h/i/j/../../../../../../../../../../probe.bin";
+    check(open_file(nested, 0, fd) == rr7::kOk, "a deep guest path can pop overflow and inline parent components");
+    close_file(fd);
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
     check(call("cellFsOpen", {0x1000, 0, 0xFFFFFFFEu, 0, 0}) == rr7::kEfault, "open refuses a descriptor output running off the end of memory");
 #ifdef _WIN32  // (Windows alone: a host sharing failure, and a name too long for cellFs)

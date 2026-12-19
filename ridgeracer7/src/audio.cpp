@@ -91,6 +91,7 @@ struct Port {
 std::mutex g_mutex;
 bool g_initialised = false;
 std::array<Port, kPorts> g_ports;
+uint32_t g_running_ports = 0;  // one bit per running port, maintained under g_mutex
 struct Notification { uint64_t key; uint32_t queue; };
 std::vector<Notification> g_notify;
 std::function<std::unique_ptr<qilin::host::AudioOut>()> g_output;
@@ -110,8 +111,10 @@ uint8_t* block_of(const Port& port, uint64_t index) {
 
 // Whether every running port the game answers has its next block written (under g_mutex).
 bool blocks_ready() {
-    for (const Port& port : g_ports)
-        if (port.status == kRunning && port.answering && !audio::written(block_of(port, port.wrap_block_index(load64(port.read_index))), port.block_size())) return false;
+    for (auto ports = g_running_ports; ports; ports &= ports - 1) {
+        const Port& port = g_ports[std::countr_zero(ports)];
+        if (port.answering && !audio::written(block_of(port, port.wrap_block_index(load64(port.read_index))), port.block_size())) return false;
+    }
     return true;
 }
 
@@ -148,8 +151,8 @@ struct TakenBlock {
 TakenBlock take_blocks(std::array<double, kBlockSamples * 2>& mix) {
     TakenBlock taken;
     if (!g_initialised) return taken;
-    for (Port& port : g_ports) {
-        if (port.status != kRunning) continue;
+    for (auto ports = g_running_ports; ports; ports &= ports - 1) {
+        Port& port = g_ports[std::countr_zero(ports)];
         const size_t bytes = port.block_size();
         const uint32_t index = port.wrap_block_index(load64(port.read_index));
         uint8_t* const block = block_of(port, index);
@@ -318,6 +321,7 @@ void cellAudioQuit(Cpu& c) {
         return;
     }
     for (Port& port : g_ports) port.status = kClosed;
+    g_running_ports = 0;
     g_initialised = false;
     c.r[3] = kOk;
 }
@@ -416,6 +420,7 @@ void cellAudioPortStart(Cpu& c) {
     }
     audio::mark_unwritten(guest_memory() + port->buffer, port->size());
     port->status = kRunning;
+    g_running_ports |= 1u << (port - g_ports.data());
     port->answering = false;  // (until the game is seen to write a block)
     c.r[3] = kOk;
 }
@@ -430,6 +435,7 @@ void cellAudioPortStop(Cpu& c) {
         return;
     }
     port.status = kReady;
+    g_running_ports &= ~(1u << number);
     c.r[3] = kOk;
 }
 void cellAudioPortClose(Cpu& c) {
@@ -437,6 +443,7 @@ void cellAudioPortClose(Cpu& c) {
     Port* port = open_port(c);
     if (!port) return;
     port->status = kClosed;
+    g_running_ports &= ~(1u << (port - g_ports.data()));
     c.r[3] = kOk;
 }
 

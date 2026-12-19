@@ -1121,15 +1121,23 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
 // constants between draws: the last eight are compared first, constants left out, before the key is worked out.
 const qilin::rt::TranslatedShader& find_shader(const std::vector<uint8_t>& microcode, bool vertex) {
     auto& recent = g_renderer->recent_shaders[vertex];
-    for (size_t i = 0; i < recent.size() && recent[i].shader; ++i)
-        if (same_program(microcode, recent[i].microcode, *recent[i].shader)) {
-            std::rotate(recent.begin(), recent.begin() + static_cast<std::ptrdiff_t>(i), recent.begin() + static_cast<std::ptrdiff_t>(i) + 1);
-            return *recent[0].shader;
-        }
+    const auto promote = [&](auto at) {
+        auto entry = std::move(*at);
+        std::move_backward(recent.begin(), at, at + 1);
+        recent.front() = std::move(entry);
+    };
+    if (const auto* const first = recent.front().shader) {
+        if (same_program(microcode, recent.front().microcode, *first)) return *first;
+        for (auto at = recent.begin() + 1; at != recent.end() && at->shader; ++at)
+            if (same_program(microcode, at->microcode, *at->shader)) {
+                promote(at);
+                return *recent.front().shader;
+            }
+    }
     const qilin::rt::TranslatedShader& found = find_shader_keyed(microcode, vertex);
-    std::rotate(recent.begin(), recent.end() - 1, recent.end());
-    recent[0].microcode.assign(microcode.begin(), microcode.end());
-    recent[0].shader = &found;
+    recent.back().microcode.assign(microcode.begin(), microcode.end());
+    recent.back().shader = &found;
+    promote(recent.end() - 1);
     return found;
 }
 

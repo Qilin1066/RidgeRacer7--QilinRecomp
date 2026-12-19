@@ -3,8 +3,8 @@
 // Each present draws into the window's image (or, headless, the target)
 // with dynamic rendering: black, then the picture through its look in the
 // rectangle the scaling gives, then the overlay. One present is in flight at
-// a time (the fence is waited for before the next is recorded), so the one
-// descriptor set is rewritten for each.
+// a time (the fence is waited for before the next is recorded). Descriptor
+// updates take place between submissions.
 #include "qilin/host/display.hpp"
 #include "swapchain.hpp"
 #include "post.hpp"
@@ -24,6 +24,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -301,6 +302,12 @@ struct Display::Impl {
     Src last, last_second;
     bool last_had_second = false;
     bool shown_any = false;
+    struct PresentBindings {
+        VkImageView main, second;
+        VkSampler sampler;
+        bool operator==(const PresentBindings&) const = default;
+    };
+    std::optional<PresentBindings> repeat_bindings;
     // The second picture: its width as a fraction of the window's (0: not
     // shown), and where it was drawn last.
     float inset_fraction = 0;
@@ -315,7 +322,7 @@ struct Display::Impl {
         last_new = now, counting = true;
     }
 
-    void show(Src main, const Src* second);
+    void show(Src main, const Src* second, bool repeating = false);
     void fullscreen_on(bool on, SDL_DisplayID display);
     bool valid_frame_size(uint32_t width, uint32_t height) const {
         const uint32_t limit = gpu.properties.limits.maxImageDimension2D;
@@ -1061,8 +1068,9 @@ void Display::rumble(bool on) {
     d.rumble_until = now + 100;
 }
 
-void Display::Impl::show(Src main, const Src* second) {
+void Display::Impl::show(Src main, const Src* second, bool repeating) {
     Impl& d = *this;
+    if (!repeating) d.repeat_bindings.reset();
     const auto valid_aspect = [](const Src& src) {
         return std::isfinite(src.aspect) && src.aspect > 0 ? src.aspect : float(src.w) / float(src.h);
     };
@@ -1128,17 +1136,27 @@ void Display::Impl::show(Src main, const Src* second) {
     const bool fsr = d.picture.fsr && d.picture.scaling != Scaling::integer && (placed.extent.width > main.w || placed.extent.height > main.h);
     const Post::Result shown = d.post.prepare(main.image ? main.view : d.frame.view, main.w, main.h, d.picture.smaa, fsr, placed.extent.width,
                                               placed.extent.height, d.picture.sharpness);
-    VkDescriptorImageInfo ii[2]{
-        {d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest, shown.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-        {d.linear, second && second->image ? second->view : d.frame2.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-    VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
-    for (int i = 0; i < 2; ++i) {
-        wr[i].dstSet = i ? d.set2 : d.set;
-        wr[i].descriptorCount = 1;
-        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr[i].pImageInfo = &ii[i];
+    const bool can_reuse_bindings = !d.picture.smaa && !fsr;
+    const PresentBindings bindings{
+        shown.view,
+        second ? (second->image ? second->view : d.frame2.view) : VK_NULL_HANDLE,
+        d.picture.smooth || d.picture.look == Look::crt ? d.linear : d.nearest};
+    // The previous plain frame retains its views for repeat. New frames and post-processing can replace views.
+    if (!can_reuse_bindings || d.repeat_bindings != bindings) {
+        const VkDescriptorImageInfo ii[2]{
+            {bindings.sampler, bindings.main, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {d.linear, bindings.second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet wr[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (int i = 0; i < 2; ++i) {
+            wr[i].dstSet = i ? d.set2 : d.set;
+            wr[i].descriptorCount = 1;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wr[i].pImageInfo = &ii[i];
+        }
+        vkUpdateDescriptorSets(d.gpu.device, second ? 2 : 1, wr, 0, nullptr);
+        if (can_reuse_bindings) d.repeat_bindings = bindings;
+        else d.repeat_bindings.reset();
     }
-    vkUpdateDescriptorSets(d.gpu.device, second ? 2 : 1, wr, 0, nullptr);
 
     // (From here to the present, the queue is in use: the overlay's own submissions too, a font's upload.)
     auto q = d.lock_queue();
@@ -1267,7 +1285,7 @@ void Display::present_again() {
         present(1, 1, black, 16.0f / 9.0f, 0);
         return;
     }
-    d.show(d.last, d.last_had_second ? &d.last_second : nullptr);
+    d.show(d.last, d.last_had_second ? &d.last_second : nullptr, true);
 }
 
 void Display::pause_frame_times() { impl_->counting = false; }

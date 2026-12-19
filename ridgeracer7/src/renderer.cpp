@@ -893,18 +893,21 @@ public:
     // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
     void finish() {
         std::unique_lock lock(mutex_);
-        reads_from_ = reads_to_ = nullptr;
         while (!queue_.empty()) {
             const Job job = queue_.back();
             queue_.pop_back();
             --queued_;
+            ++busy_;
             lock.unlock();
             run(job);
             lock.lock();
+            finished_job();
         }
         ++waiting_;
-        done_.wait(lock, [this] { return busy_ == 0; });
+        done_.wait(lock, [this] { return busy_ == 0 && queue_.empty(); });
         --waiting_;
+        // Concurrent drains and guest writes must still see work that a caller is converting itself.
+        reads_from_ = reads_to_ = nullptr;
         layouts_.clear();
     }
     static void run(const Job& j) {
@@ -942,8 +945,11 @@ private:
             lock.unlock();
             run(job);
             lock.lock();
-            if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
+            finished_job();
         }
+    }
+    void finished_job() {
+        if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
     }
     void note_reads(const uint8_t* from, size_t bytes) {
         if (!reads_to_) reads_from_ = from, reads_to_ = from + bytes;
@@ -2369,9 +2375,12 @@ void renderer_guest_access(uint32_t address, uint64_t bytes) {
 RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes)
     : lock_(g_pending_mutex, std::defer_lock) {
     if (bytes == 0 || !renderer_started()) return;
+    if (t_holding_pending) fatal("a native guest write was requested while holding the renderer's pending lock");
+    // Finish reads queued by earlier draws before overwriting their guest bytes. A worker may need the pending lock
+    // to read from a deferred surface, so wait before taking it here.
+    vertex_jobs().finish_if_reads(guest_memory() + address, static_cast<size_t>(bytes));
     // watch_pages and both kinds of surface write-back take this same lock.
     // Take it before unwatching, and keep it until the native write is complete.
-    if (t_holding_pending) fatal("a native guest write was requested while holding the renderer's pending lock");
     lock_.lock();
     t_holding_pending = true;  // an unexpected guest fault must report, not try to take our lock again
     if (write_watch()) unwatch_bytes(address, uint64_t{address} + bytes);
@@ -3309,8 +3318,8 @@ void renderer_draw(const Draw& d) {
     for (int pass = 0; pass < 2; ++pass) {
         uploads.clear();
         bool overlap = false;
-        for (uint32_t u = 0; u < 16; ++u) {
-            if (!(fs.textures & (1u << u))) continue;
+        for (uint32_t remaining = fs.textures & 0xffffu; remaining; remaining &= remaining - 1) {
+            const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
             if (!t.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", fs.address, u);
             const auto extent = texture_extent(t);

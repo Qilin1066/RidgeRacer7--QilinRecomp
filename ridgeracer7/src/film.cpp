@@ -357,7 +357,8 @@ uint32_t ring_room(Es& e, uint32_t size) {
     return e.used_from - e.used_to > size ? e.memory + e.used_to : 0;
 }
 
-// One access unit cut from the stream: into the ring (waiting for room), announced to the game.
+// One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
+// if the stream resets while waiting, and copy it under the lock before running the guest callback.
 void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
     if (e.memory_size < 16 || size > e.memory_size - 16)
         fatal("a film's access unit of %u bytes, larger than its stream's memory (%u)", size, e.memory_size);
@@ -391,8 +392,7 @@ void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
             fatal("FFmpeg's MPEG video parser did not consume a film's stream");
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
-            const std::vector<uint8_t> unit(out, out + out_size);  // (the parser's buffer is its own)
-            found(cpu, d, e, unit.data(), static_cast<uint32_t>(unit.size()), lock);
+            found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock);
             if (d.closing || e.disabled || e.resets != reset) return;
         }
         if (end && size == 0 && out_size == 0) break;
@@ -409,8 +409,7 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         if (f[0] != 0x0f || f[1] != 0xd0) fatal("a film's sound stream has no frame header where one should be");
         const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
         if (e.pending.size() - at < bytes) break;
-        const std::vector<uint8_t> unit(f, f + bytes);  // (found lets go of the lock: the game may reset the stream meanwhile)
-        found(cpu, d, e, unit.data(), bytes, lock);
+        found(cpu, d, e, f, bytes, lock);
         // (Reset meanwhile: what was pending is gone, and `at` is past its end.)
         if (d.closing || e.disabled || e.resets != resets) return;
         at += bytes;
@@ -459,27 +458,27 @@ std::expected<void, const char*> program_packets(std::span<const uint8_t> input,
 }
 
 bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
-                 std::vector<ProgramPacket>& packets, Unit& parser_input) {
+                 std::vector<ProgramPacket>& packets, std::vector<std::shared_ptr<Es>>& streams, Unit& parser_input) {
     const auto parsed = program_packets(input, packets);
     if (!parsed) {
         qilin::rt::log("film: %s", parsed.error());
         return false;
     }
-    std::vector<std::shared_ptr<Es>> streams;
     for (const auto& [code, payload] : packets) {
         if (d.closing) break;
-        // A stream may be disabled while its callback runs.
-        streams.clear();
-        for (const auto& [handle, e] : d.es) streams.push_back(e);
+        // Hold the matching streams while guest callbacks can disable them or change the stream list.
+        for (const auto& [handle, e] : d.es) {
+            const bool matches = code == 0xb9 ? e->parser != nullptr : e->id == code && (code != 0xbd || e->sub == payload[0]);
+            if (matches) streams.push_back(e);
+        }
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            if (code == 0xb9 && e->parser) cut(cpu, d, *e, nullptr, 0, true, lock, parser_input);
-            else if (code == 0xbd && e->id == code && e->sub == payload[0])
-                cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock);
-            else if (code >= 0xe0 && e->id == code)
-                cut(cpu, d, *e, payload.data(), payload.size(), false, lock, parser_input);
+            if (code == 0xb9) cut(cpu, d, *e, nullptr, 0, true, lock, parser_input);
+            else if (code == 0xbd) cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock);
+            else cut(cpu, d, *e, payload.data(), payload.size(), false, lock, parser_input);
         }
+        streams.clear();
     }
     return true;
 }
@@ -499,13 +498,14 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
     std::vector<ProgramPacket> packets;
+    std::vector<std::shared_ptr<Es>> streams;
     Unit parser_input(nullptr, 0);
     for (;;) {
         d->changed.wait(lock, [&] { return d->closing || !d->chunks.empty(); });
         if (d->closing) return;
         const auto [address, size, user] = d->chunks.front();
         d->user = user;
-        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, parser_input);
+        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, streams, parser_input);
         if (d->closing) return;
         d->chunks.pop_front();
         store32(d->message, decoded ? 0 : 1);  // done or fatal input error

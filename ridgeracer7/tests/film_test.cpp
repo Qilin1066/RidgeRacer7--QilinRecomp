@@ -27,6 +27,7 @@ uint64_t capacity = UINT64_MAX, expected_bytes = 0;
 unsigned prepared = 0;
 std::mutex write_mutex;
 bool no_access = false;
+void (*descriptor_hook)(rr7::Cpu&, uint32_t) = nullptr;
 
 void check(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", why); std::exit(1); }
@@ -192,6 +193,62 @@ void demux_state() {
     c.r[3] = d->handle;
     cellDmuxClose(c);
     check(c.r[3] == kDmuxSequence && !d->closing, "a demux callback cannot join its own worker");
+    g_demuxers.clear();
+}
+
+void demux_audio_frames() {
+    using namespace rr7;
+    auto d = std::make_shared<Demuxer>();
+    auto e = std::make_shared<Es>();
+    d->handle = 5;
+    e->handle = 10;
+    e->demuxer = d->handle;
+    e->memory = 0x20000;
+    e->memory_size = 4096;
+    e->info_slots = 0x22000;
+    e->message = 0x23000;
+    e->callback = 1;
+    g_demuxers[d->handle] = d;
+    g_es[e->handle] = e;
+    d->es[e->handle] = e;
+    descriptor_hook = [](Cpu& cpu, uint32_t function) {
+        check(function == 1, "demux announces an audio frame");
+        if (cpu.r[6]) {
+            cpu.r[3] = cpu.r[4];
+            cellDmuxResetEs(cpu);
+            check(cpu.r[3] == kOk, "guest callback can reset the source stream");
+        }
+    };
+    const std::array<uint8_t, 16> frame{0x0f, 0xd0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::array<uint8_t, 32> two_frames{};
+    std::ranges::copy(frame, two_frames.begin());
+    std::ranges::copy(frame, two_frames.begin() + frame.size());
+    Cpu cpu;
+    std::unique_lock lock(g_mutex);
+    cut_sound(cpu, *d, *e, two_frames.data(), 11, lock);
+    check(e->ready.empty() && e->pending.size() == 11, "retain a partial audio frame");
+    cut_sound(cpu, *d, *e, two_frames.data() + 11, two_frames.size() - 11, lock);
+    check(e->ready.size() == 2 && e->pending.empty() && std::memcmp(memory + e->memory, two_frames.data(), two_frames.size()) == 0,
+          "queue both complete frames with identical bytes");
+    e->argument = 1;
+    cut_sound(cpu, *d, *e, two_frames.data(), two_frames.size(), lock);
+    check(e->ready.empty() && e->pending.empty() && e->resets == 1, "a reset discards the remainder of the current source");
+    e->argument = 0;
+    e->id = 0xbd;
+    e->sub = 0x80;
+    auto other = std::make_shared<Es>();
+    other->id = 0xbd;
+    other->sub = 0x81;
+    d->es[11] = other;
+    std::vector<uint8_t> packet{0, 0, 1, 0xbd, 0, 39, 0x80, 0, 0, 0x80, 0, 0, 0};
+    packet.insert(packet.end(), two_frames.begin(), two_frames.end());
+    std::vector<ProgramPacket> packets;
+    std::vector<std::shared_ptr<Es>> streams;
+    Unit parser_input(nullptr, 0);
+    check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready.size() == 2 && other->ready.empty() && streams.empty(),
+          "route private audio to its substream and release the snapshot after the packet");
+    descriptor_hook = nullptr;
+    g_es.clear();
     g_demuxers.clear();
 }
 
@@ -466,7 +523,10 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
 RendererGuestWrite::~RendererGuestWrite() = default;
 void become_guest_thread(Cpu&, uint32_t, int32_t) { std::abort(); }
 void leave_guest_thread() {}
-void call_descriptor(Cpu&, uint32_t) { std::abort(); }
+void call_descriptor(Cpu& cpu, uint32_t function) {
+    check(descriptor_hook != nullptr, "unexpected guest callback");
+    descriptor_hook(cpu, function);
+}
 bool holds_core() { return false; }
 void give_up_core() {}
 void take_core() {}
@@ -491,6 +551,7 @@ int main(int argc, char** argv) {
     check(memory != nullptr, "allocate guest memory");
     program_stream();
     demux_state();
+    demux_audio_frames();
     film_pcm();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));

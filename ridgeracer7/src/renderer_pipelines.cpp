@@ -7,8 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iterator>
+#include <limits>
 #include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -206,9 +207,14 @@ struct KeysHeader {
 };
 
 std::vector<uint8_t> read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    std::vector<uint8_t> bytes;
+    if (size <= 0 || static_cast<uintmax_t>(size) > bytes.max_size() || size > std::numeric_limits<std::streamsize>::max()) return {};
+    bytes.resize(static_cast<size_t>(size));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof()) return {};
+    return bytes;
 }
 // Written whole or not at all: to a file beside it, then put in its place.
 bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
@@ -239,18 +245,18 @@ void append(std::vector<uint8_t>& out, const T& v) {
 }
 
 bool write_driver_cache(const host::Gpu& gpu, VkPipelineCache cache, const std::filesystem::path& path) {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> out;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         size_t bytes = 0;
-        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, data.data());
+        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes || bytes > out.max_size() - sizeof(CacheHeader)) return false;
+        out.resize(sizeof(CacheHeader) + bytes);
+        uint8_t* const payload = out.data() + sizeof(CacheHeader);
+        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, payload);
         if (result == VK_INCOMPLETE) continue;  // another pipeline made the cache grow between calls
-        if (result != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        std::vector<uint8_t> out;
-        append(out, cache_header(gpu, data.size(), fnv64(data.data(), data.size())));
-        out.insert(out.end(), data.begin(), data.end());
+        if (result != VK_SUCCESS || !bytes || bytes > out.size() - sizeof(CacheHeader)) return false;
+        const CacheHeader header = cache_header(gpu, bytes, fnv64(payload, bytes));
+        std::memcpy(out.data(), &header, sizeof header);
+        out.resize(sizeof header + bytes);
         return write_file(path, out);
     }
     return false;
@@ -578,15 +584,16 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             if (!native_[f]) qilin::rt::log("the GPU reads no vertices of Vulkan format %d: the RSX's %s x%u is given to it as floats", static_cast<int>(vertex_input(f).format), kTypes[type], size);
         }
     // The driver's cache as an earlier run left it, if this device and driver wrote it and it is whole.
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> file;
+    std::span<const uint8_t> data;
     if (!folder_.empty()) {
-        std::vector<uint8_t> file = read_file(folder_ / kCacheFile);
+        file = read_file(folder_ / kCacheFile);
         if (file.size() >= sizeof(CacheHeader)) {
             CacheHeader h;
             std::memcpy(&h, file.data(), sizeof h);
-            const uint64_t bytes = file.size() - sizeof h;
-            const CacheHeader want = cache_header(gpu, bytes, fnv64(file.data() + sizeof h, bytes));
-            if (std::memcmp(&h, &want, sizeof h) == 0) data.assign(file.begin() + sizeof h, file.end());
+            const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
+            const CacheHeader want = cache_header(gpu, body.size(), h.hash);
+            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body;
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }

@@ -135,6 +135,18 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     return r;
 }
 
+void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index) {
+    for (uint32_t& index : indices) {
+        if (index == kRestart) {
+            const uint32_t original = uint32_t{from[0]} << 24 | uint32_t{from[1]} << 16 | uint32_t{from[2]} << 8 | from[3];
+            if (original != restart_index) index = original - lowest;
+        } else {
+            index -= lowest;
+        }
+        from += 4;
+    }
+}
+
 namespace {
 
 std::string what(const char* format, uint32_t value) {

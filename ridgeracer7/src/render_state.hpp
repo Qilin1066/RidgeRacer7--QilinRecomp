@@ -52,6 +52,9 @@ struct IndexRange {
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
 // ...the loop alone (what the vector code is tested against).
 IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
+// When the original 32-bit range includes UINT32_MAX, it shares the temporary marker used by read_indices.
+// Recover those entries from the original words as the indices are rebased into the GPU's local range.
+void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index);
 
 // How polygons are rasterised: their faces' polygon mode (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE: OpenGL's POINT 0x1B00,
 // LINE 0x1B01, FILL 0x1B02, and 0, as the system leaves it, taken as FILL) and whether polygon offset applies (the

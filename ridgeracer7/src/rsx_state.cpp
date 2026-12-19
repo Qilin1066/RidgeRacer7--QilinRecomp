@@ -140,16 +140,18 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart, restart_index);
         if (range.lowest > range.highest) return false;  // (nothing but restarts)
         const uint32_t lowest = range.lowest, highest = range.highest;
+        // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
+        if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
+            fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
         d.restarts = range.restarts;
         if (lowest != 0) {
             if (!d.restarts)
                 for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
+            else if (highest == kRestart)
+                rebase_indices_with_max(d.indices, g.memory + base, lowest, restart_index);
             else
                 for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
         }
-        // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
-        if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
-            fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
         d.first = lowest, d.count = highest - lowest + 1;
         d.indexed = true;
     }

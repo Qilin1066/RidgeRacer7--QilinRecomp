@@ -763,6 +763,12 @@ void test_read_indices() {
     end_indices[0] = 0x90;
     const auto mixed = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
     CHECK(mixed.lowest == 0x90ff && mixed.highest == 0x90ff && mixed.restarts);
+    constexpr std::array<uint8_t, 16> wide_indices{0xff,0xff,0xff,0xfc, 0xff,0xff,0xff,0xff, 0,0,0,7, 0xff,0xff,0xff,0xfd};
+    std::array<uint32_t, 4> rebased{};
+    const auto wide = rr7::read_indices(rebased.data(), wide_indices.data(), 4, false, true, 7);
+    CHECK(wide.restarts && wide.lowest == 0xfffffffcu && wide.highest == UINT32_MAX);
+    rr7::rebase_indices_with_max(rebased, wide_indices.data(), wide.lowest, 7);
+    CHECK(rebased == (std::array<uint32_t, 4>{0, 3, rr7::kRestart, 1}));
 }
 
 // SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all

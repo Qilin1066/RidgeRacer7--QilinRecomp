@@ -1002,11 +1002,12 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
                 const __m128i y_term = _mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_scale_low));
                 const __m128i y_round = _mm_add_epi32(y_term, y_offset);
                 const auto channel = [&](const __m128i chroma) {
-                    const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
-                    return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+                    return _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
                 };
-                const __m128i reds = channel(red_uv), greens = channel(green_uv), blues = channel(blue_uv);
-                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
+                const __m128i red_green = _mm_packus_epi16(_mm_packs_epi32(channel(red_uv), channel(green_uv)), zero);
+                const __m128i blues = _mm_packus_epi16(_mm_packs_epi32(channel(blue_uv), zero), zero);
+                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, red_green),
+                                                       _mm_unpacklo_epi8(_mm_srli_si128(red_green, 4), blues));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(output[i] + size_t{x} * 4), argb);
             }
         }

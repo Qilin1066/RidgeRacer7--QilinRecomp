@@ -93,6 +93,11 @@ int main() {
         const auto faded = out.queued_frames();
         out.fade_out();
         check(faded > before && out.queued_frames() == faded, "a stream fades only once until given new samples");
+        const std::vector<int16_t> silence(kBlock * 2, 0);
+        out.put(silence.data(), kBlock);
+        const auto silent_before = out.queued_frames();
+        out.fade_out();
+        check(out.queued_frames() == silent_before + kBlock, "a silent stream keeps the duration of the fade block");
     }
     {
         AudioOut out(48000);

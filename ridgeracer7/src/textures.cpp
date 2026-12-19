@@ -155,6 +155,32 @@ void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     const auto lw = static_cast<uint32_t>(std::countr_zero(w));
     const auto lh = static_cast<uint32_t>(std::countr_zero(h));
 #if defined(__SSE2__) || defined(_M_X64)
+    if (w >= 4 && h >= 2) {
+        // Two consecutive Morton tiles contain two rows of four texels.
+        const uint32_t xmask = swizzled(w - 4, 0, lw, lh) * 4;
+        const uint32_t ymask = swizzled(0, h - 2, lw, lh) * 4;
+        const size_t pitch = size_t{w} * 4;
+        uint32_t row_offset = 0;
+        for (uint32_t y = 0; y < h; y += 2) {
+            const uint8_t* row = level + row_offset;
+            uint8_t* top = rgba + size_t{y} * pitch;
+            uint8_t* bottom = top + pitch;
+            uint32_t column = 0;
+            for (uint32_t x = 0; x < w; x += 4) {
+                const auto left = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + column));
+                const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + column + 16));
+                const auto rotate = [](__m128i pixels) {
+                    return _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
+                };
+                const auto first = rotate(left), second = rotate(right);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(top + size_t{x} * 4), _mm_unpacklo_epi64(first, second));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_unpackhi_epi64(first, second));
+                column = (column - xmask) & xmask;
+            }
+            row_offset = (row_offset - ymask) & ymask;
+        }
+        return;
+    }
     if (h > 1) {
         // A 2 by 2 tile is four consecutive texels. Write its two horizontal pairs to their separate rows.
         const uint32_t xmask = swizzled(w - 2, 0, lw, lh) * 4;

@@ -332,7 +332,27 @@ std::atomic<uint64_t> g_vblanks{0};
 std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
-std::chrono::steady_clock::time_point vblank_time(uint64_t n) { return g_vblank_origin + std::chrono::nanoseconds(n * 1001000000ull / 60); }
+// Three blanks take exactly 50,050,000 ns. Round each timestamp up so the clock reaches it
+// at the same nanosecond that next_vertical_blank() advances past it.
+constexpr int64_t kVblankCycleNs = 50'050'000;
+constexpr int64_t kBlanksPerCycle = 3;
+constexpr int64_t vblank_offset_ns(int64_t n) {
+    const int64_t cycles = n / kBlanksPerCycle;
+    const int64_t remainder = n % kBlanksPerCycle;
+    return cycles * kVblankCycleNs + (remainder * kVblankCycleNs + kBlanksPerCycle - 1) / kBlanksPerCycle;
+}
+constexpr uint64_t blank_after_ns(int64_t elapsed) {
+    const int64_t cycles = elapsed / kVblankCycleNs;
+    const int64_t remainder = elapsed % kVblankCycleNs;
+    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / kVblankCycleNs + 1);
+}
+static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
+static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
+static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);
+
+std::chrono::steady_clock::time_point vblank_time(uint64_t n) {
+    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n)));
+}
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
 std::atomic<uint64_t> g_vblank_count{0}, g_vblank_late_ns{0}, g_vblank_late_max_ns{0}, g_vblank_late_1ms{0};
@@ -374,8 +394,7 @@ void vblank_thread() {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
     // (From the next blank on the shared clock.)
-    const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    for (uint64_t n = static_cast<uint64_t>(since) * 60 / 1001000000ull + 1;; ++n) {
+    for (uint64_t n = next_vertical_blank();; ++n) {
         // Held while the settings menu pauses the game (pause.hpp), then on from the next blank, not catching up.
         if (hold_while_paused(HoldPoint::vertical_blank)) n = next_vertical_blank();
         sleep_until_precisely(vblank_time(n));  // (a plain sleep on Windows is late by up to a millisecond or more)
@@ -437,7 +456,7 @@ uint32_t flip_mode() {
 
 uint64_t next_vertical_blank() {
     const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    return static_cast<uint64_t>(since) * 60 / 1001000000ull + 1;
+    return blank_after_ns(since);
 }
 
 void wait_for_vertical_blank(uint64_t n) {

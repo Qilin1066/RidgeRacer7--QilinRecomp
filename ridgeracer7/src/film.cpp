@@ -44,6 +44,7 @@
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "render_formats.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1071,6 +1072,40 @@ void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
         fatal("a film's sound of %d channels, which the game wants as %u (downmixing isn't provided yet)", channels, channels_out);
 }
 
+// From FFmpeg's planar float channels to the console's interleaved, big-endian words.
+template <size_t Channels>
+void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t* out) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    if constexpr (Channels == 1) {
+        for (; samples - i >= 4; i += 4) {
+            const auto words = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), swap_words(words));
+        }
+    } else if constexpr (Channels == 2) {
+        for (; samples - i >= 4; i += 4) {
+            const auto left = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            const auto right = _mm_castps_si128(_mm_loadu_ps(planes[1] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), swap_words(_mm_unpacklo_epi32(left, right)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), swap_words(_mm_unpackhi_epi32(left, right)));
+        }
+    }
+#endif
+    for (; i < samples; ++i)
+        for (size_t channel = 0; channel < Channels; ++channel) {
+            const uint32_t v = std::bit_cast<uint32_t>(planes[channel][i]);
+            uint8_t* q = out + (i * Channels + channel) * 4;
+            q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16);
+            q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
+        }
+}
+
+void pack_film_pcm(const float* const* planes, int channels, size_t samples, uint8_t* out) {
+    if (channels == 1) pack_film_pcm_channels<1>(planes, samples, out);
+    else if (channels == 2) pack_film_pcm_channels<2>(planes, samples, out);
+    else pack_film_pcm_channels<6>(planes, samples, out);
+}
+
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
@@ -1113,14 +1148,11 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
                 fatal("a film's sound of %d channels, whose order isn't known here", channels);
             int from[6] = {0,1,2,3,4,5};
             if (channels == 6) from[1] = 2, from[2] = 1;
+            const float* planes[6];
+            for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
             Pcm p;
             p.bytes.resize(size_t{4} * static_cast<size_t>(channels) * static_cast<size_t>(frame->nb_samples));
-            for (int i = 0; i < frame->nb_samples; ++i)
-                for (int k = 0; k < channels; ++k) {
-                    const uint32_t v = std::bit_cast<uint32_t>(reinterpret_cast<const float*>(frame->extended_data[from[k]])[i]);
-                    uint8_t* q = p.bytes.data() + (size_t{static_cast<uint32_t>(i)} * static_cast<size_t>(channels) + static_cast<size_t>(k)) * 4;
-                    q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16), q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
-                }
+            pack_film_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
             out.push_back(std::move(p));
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done

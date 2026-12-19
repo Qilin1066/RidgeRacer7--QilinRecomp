@@ -364,6 +364,26 @@ void decoder_guards() {
     check(c.r[3] == kAdecSequence && adec->units.empty(), "draining audio decoders refuse new work");
     g_sound.clear();
 }
+
+void film_pcm() {
+    constexpr std::array<uint32_t, 7> input{0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0x7fc00005, 0x00112233};
+    std::array<std::array<float, input.size()>, 6> data{};
+    std::array<const float*, data.size()> planes{};
+    for (size_t channel = 0; channel < data.size(); ++channel) {
+        for (size_t i = 0; i < input.size(); ++i) data[channel][i] = std::bit_cast<float>(input[(i + channel) % input.size()]);
+        planes[channel] = data[channel].data();
+    }
+    for (const int channels : {1, 2, 6}) {
+        const size_t frame = static_cast<size_t>(channels) * 4;
+        std::vector<uint8_t> output(2 + input.size() * frame, 0xab);
+        rr7::pack_film_pcm(planes.data(), channels, input.size(), output.data() + 1);
+        check(output.front() == 0xab && output.back() == 0xab, "PCM packing preserves bytes outside the buffer");
+        for (size_t i = 0; i < input.size(); ++i)
+            for (int k = 0; k < channels; ++k)
+                check(rr7::be32(output.data() + 1 + i * frame + static_cast<size_t>(k) * 4) == input[(i + static_cast<size_t>(k)) % input.size()],
+                      "film PCM words match in channel order, including the scalar tail");
+    }
+}
 template <typename DecoderMap>
 void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
     using namespace rr7;
@@ -442,6 +462,7 @@ int main(int argc, char** argv) {
     check(memory != nullptr, "allocate guest memory");
     program_stream();
     demux_state();
+    film_pcm();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

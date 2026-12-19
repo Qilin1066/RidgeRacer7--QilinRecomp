@@ -308,6 +308,26 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                     }
                 }
                 at += size_t{pitch} * h;
+            } else if (layout.float32) {
+                // A swizzled float row needs only the two disjoint address masks. Preserve each IEEE word.
+                const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+                const size_t xmask = size_t{swizzled(w - 1, 0, lw, lh)} * 4;
+                const size_t ymask = size_t{swizzled(0, h - 1, lw, lh)} * 4;
+                size_t row_offset = 0;
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t* row = level + row_offset;
+                    uint8_t* q = rgba + size_t{y} * w * 4;
+                    size_t column = 0;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        uint32_t bits;
+                        std::memcpy(&bits, row + column, 4);
+                        if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
+                        std::memcpy(q + size_t{x} * 4, &bits, 4);
+                        column = (column - xmask) & xmask;
+                    }
+                    row_offset = (row_offset - ymask) & ymask;
+                }
+                at += size_t{w} * h * 4;
             } else {
                 const uint32_t bytes = unit_bytes(f);
                 const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
@@ -324,16 +344,6 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];
-                    if (layout.float32) {
-                        // Preserve the IEEE word, including signs, values outside 0..1 and NaN payloads.
-                        uint8_t* q = rgba + size_t{y} * w * 4;
-                        for (uint32_t x = 0; x < w; ++x) {
-                            const uint8_t* p = row + xs[x];
-                            const uint32_t word = uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | p[3];
-                            std::memcpy(q + 4 * size_t{x}, &word, 4);
-                        }
-                        continue;
-                    }
                     for (uint32_t x = 0; x < w; ++x) {
                         uint8_t argb[4] = {};  // (every format texel() takes fills all four)
                         texel(f, row + xs[x], argb);

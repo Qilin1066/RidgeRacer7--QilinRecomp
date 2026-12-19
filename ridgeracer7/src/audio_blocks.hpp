@@ -77,7 +77,8 @@ inline void mix_block(const uint8_t* block, uint32_t channels, float level, doub
 
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades
 // in (after a pause or the port's start, so that the sound's first step doesn't click), 0 neither.
-inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+template <int ramp>
+inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     uint32_t clipped = 0;
     for (size_t i = 0; i < frames; ++i) {
         const float k = ramp == 0 ? 1.0f : ramp > 0 ? float(i + 1) / float(frames) : 1.0f - float(i + 1) / float(frames);
@@ -93,6 +94,11 @@ inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp 
         }
     }
     return clipped;
+}
+inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+    if (ramp == 0) return convert_s16<0>(mix, out, frames);
+    if (ramp > 0) return convert_s16<1>(mix, out, frames);
+    return convert_s16<-1>(mix, out, frames);
 }
 
 }  // namespace rr7::audio

@@ -28,7 +28,10 @@ constexpr uint32_t kUnwritten = std::endian::native == std::endian::little ? std
 constexpr size_t block_bytes(uint32_t channels) { return size_t{kBlockSamples} * channels * 4; }
 
 inline void mark_unwritten(uint8_t* block, size_t bytes) {
-    for (size_t i = 0; i + 4 <= bytes; i += 4) std::memcpy(block + i, &kUnwritten, 4);
+    constexpr uint32_t markers[] = {kUnwritten, kUnwritten, kUnwritten, kUnwritten};
+    size_t i = 0;
+    for (; bytes - i >= sizeof markers; i += sizeof markers) std::memcpy(block + i, markers, sizeof markers);
+    for (; bytes - i >= 4; i += 4) std::memcpy(block + i, &kUnwritten, 4);
 }
 
 // Whether the game has written the block since it was marked: its first, middle and last words have all changed (a

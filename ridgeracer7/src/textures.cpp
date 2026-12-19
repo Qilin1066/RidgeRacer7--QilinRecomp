@@ -223,9 +223,7 @@ uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes) {
     const bool linear = (t.format >> 13) & 1, cube = (t.format & 4) != 0;
     if (f != kA8R8G8B8 || !linear || levels != 1) return 0;
     // The remap as stored: each output (A, R, G, B) its own input.
-    for (unsigned c = 0; c < 4; ++c)
-        if (((t.remap >> (2 * c)) & 3) != c || ((t.remap >> (8 + 2 * c)) & 3) != 2) return 0;
-    if (t.remap >> 16) return 0;
+    if (t.remap != 0xaae4u) return 0;
     if (!texture_extent(t)) return 0;
     const uint32_t height = t.rect & 0xffff, pitch = t.control3 & 0xfffff;
     // (Each face begins on 128 bytes, as texture_extent lays them out.)

@@ -235,6 +235,9 @@ void test_dxt() {
         const std::vector<uint8_t> memory{0x1f, 0x00, 0x00, 0xf8, 0xe4, 0x00, 0x00, 0x00};
         const Texels t = decode(unit(kDxt1, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 2, 0) == (Rgba{0x7f, 0x00, 0x7f, 0xff}));
+        const auto remapped = decode(unit(kDxt1, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 2, 0) == (Rgba{0xff, 0x00, 0x7f, 0xff}));
+        CHECK(texel(remapped, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
         CHECK(texel(t, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
     }
     // DXT3: sixteen 4-bit alphas first, texel 0 the low nibble; then a colour block (white).
@@ -243,6 +246,8 @@ void test_dxt() {
         const Texels t = decode(unit(kDxt23, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 0, 0) == (Rgba{0xff, 0xff, 0xff, 0xff}));
         CHECK(texel(t, 1, 0) == (Rgba{0xff, 0xff, 0xff, 0x22}));
+        const auto remapped = decode(unit(kDxt23, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 1, 0) == (Rgba{0x22, 0xff, 0xff, 0x22}));
         CHECK(texel(t, 2, 0) == (Rgba{0xff, 0xff, 0xff, 0x00}));
     }
     // DXT5: two alpha endpoints, then 3-bit indices little-endian (texel 0 code 0, texel 1 code 1, texel 2 code 2).
@@ -251,6 +256,8 @@ void test_dxt() {
         const Texels t = decode(unit(kDxt45, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 0, 0)[3] == 0xff && texel(t, 1, 0)[3] == 0x00 && texel(t, 2, 0)[3] == (6 * 255) / 7);
         CHECK(texel(t, 2, 0)[0] == 0xff);
+        const auto remapped = decode(unit(kDxt45, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 2, 0) == (Rgba{(6 * 255) / 7, 0xff, 0xff, (6 * 255) / 7}));
     }
 }
 

@@ -603,6 +603,10 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
             if (compressed(f)) {
                 const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * unit_bytes(f);
                 const uint32_t stride = linear && pitch && l == 0 ? pitch : row;  // (not below a row: texture_extent)
+#if defined(RR7_TEXTURE_SSSE3)
+                const bool remap_full_rows = !layout.as_stored && w >= 4 && can_shuffle_texture_bytes();
+                const auto remap = remap_full_rows ? texture_shuffle(pick) : TextureShuffle{};
+#endif
                 for (uint32_t by = 0; by < bh; ++by)
                     for (uint32_t bx = 0; bx < bw; ++bx) {
                         uint8_t argb[16][4] = {};
@@ -612,6 +616,14 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                         if (layout.as_stored && cols == 4) {
                             for (uint32_t y = 0; y < rows; ++y)
                                 argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
+#if defined(RR7_TEXTURE_SSSE3)
+                        } else if (remap_full_rows && cols == 4) {
+                            for (uint32_t y = 0; y < rows; ++y) {
+                                const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * y]));
+                                auto* dst = rgba + (size_t{first_y + y} * w + first_x) * 4;
+                                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), remap_texture_words(pixels, remap));
+                            }
+#endif
                         } else {
                             for (uint32_t y = 0; y < rows; ++y)
                                 for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);

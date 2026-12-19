@@ -708,6 +708,21 @@ int main(int argc, char** argv) {
         rr7::to_argb(*samples, 1, 1, 74, argb.data());
         check(argb == bt709, "BT.709 preserves ARGB bytes across a four-pixel block and its tail");
     }
+    {
+        const auto samples = fixture_picture(4, 3, 16, 128, 128);
+        std::fill_n(samples->data[0] + samples->linesize[0], 4, 235);
+        std::fill_n(samples->data[0] + 2 * samples->linesize[0], 4, 235);
+        std::fill_n(samples->data[1] + samples->linesize[1], 2, 16);
+        std::fill_n(samples->data[2] + samples->linesize[2], 2, 240);
+        std::array<uint8_t, 4 * 3 * 4> argb{};
+        rr7::to_argb(*samples, 3, 0, 0xff, argb.data());
+        constexpr std::array<std::array<uint8_t, 4>, 3> pixels{{
+            {255, 0, 0, 0}, {255, 255, 255, 255}, {255, 255, 208, 29}}};
+        for (unsigned row = 0; row < pixels.size(); ++row)
+            for (unsigned x = 0; x < 4; ++x)
+                check(std::memcmp(argb.data() + 4 * (4 * row + x), pixels[row].data(), 4) == 0,
+                      "two luma rows share chroma and the final odd row reads its own chroma");
+    }
     no_access = true;  // surfaces awaiting write-back are unreadable, not just read-only
     picture(3); picture(0);
     picture(3, UINT64_MAX, 1280, 720);  // the size seen at issue #5's exact frame address

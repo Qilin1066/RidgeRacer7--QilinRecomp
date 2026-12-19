@@ -22,6 +22,7 @@
 // the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE, and FFmpeg's planes, in the stream's
 // block order L, R, C, Ls, Rs, LFE (*the blocks' meaning a stated reading*), are put in that order.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <condition_variable>
@@ -958,57 +959,71 @@ void cellVdecGetPicItem(Cpu& c) {
     c.r[3] = kOk;
 }
 // A picture as A, R, G, B bytes, rows packed: YUV taken as limited range, in fixed point with 16 bits of fraction, BT.601
-// (matrix 0) or BT.709 (1); chroma from the nearest sample (*a stated choice, for speed*). A row at a time, each pixel
-// stored as one word (the same bytes as the pixel-by-pixel loop before it, checked on random pictures and every Y, U, V).
+// (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
 void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
     const int32_t ry = 76309, rv = matrix ? 117489 : 104597, gu = matrix ? -13975 : -25675, gv = matrix ? -34925 : -53279, bu = matrix ? 138438 : 132201;
     const auto clamp = [](int32_t v) { return static_cast<uint32_t>(std::clamp(v, 0, 255)); };
     const uint32_t width = static_cast<uint32_t>(p.width);
-    // (A pixel's four bytes as one word in the host's order.)
     constexpr bool kLittle = std::endian::native == std::endian::little;
     const auto word = [](uint32_t a, uint32_t r, uint32_t g, uint32_t b) {
         return kLittle ? a | r << 8 | g << 16 | b << 24 : a << 24 | r << 16 | g << 8 | b;
     };
-    for (uint32_t y = 0; y < rows; ++y) {
-        const uint8_t* const luma = picture_row(p, 0, y);
+    // In 4:2:0 both luma rows use the same chroma coefficients.
+    const auto convert = [&]<unsigned Rows>(uint32_t y) {
+        std::array<const uint8_t*, Rows> luma;
+        std::array<uint8_t*, Rows> output;
+        for (unsigned i = 0; i < Rows; ++i) {
+            luma[i] = picture_row(p, 0, y + i);
+            output[i] = to + size_t{y + i} * width * 4;
+        }
         const uint8_t* const u = picture_row(p, 1, y / 2);
         const uint8_t* const v = picture_row(p, 2, y / 2);
-        uint8_t* const row = to + size_t{y} * width * 4;
         uint32_t x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
-        // Four luma values share two chroma samples. Saturate the signed channel results to bytes.
         const __m128i zero = _mm_setzero_si128();
         const __m128i y_scale = _mm_set1_epi32(ry);
         const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
         for (; x + 3 < width; x += 4) {
-            int32_t packed_y;
-            std::memcpy(&packed_y, luma + x, 4);
-            const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
-            const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
-            const __m128i y_even = _mm_mul_epu32(y32, y_scale);
-            const __m128i y_odd = _mm_mul_epu32(_mm_srli_si128(y32, 4), y_scale);
-            const __m128i y_round = _mm_add_epi32(_mm_or_si128(y_even, _mm_slli_si128(y_odd, 4)), y_offset);
             const int32_t u0 = u[x / 2] - 128, u1 = u[x / 2 + 1] - 128;
             const int32_t v0 = v[x / 2] - 128, v1 = v[x / 2 + 1] - 128;
-            const auto channel = [&](int32_t first, int32_t second) {
-                const __m128i chroma = _mm_set_epi32(second, second, first, first);
-                const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
-                return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+            const auto coefficients = [](int32_t first, int32_t second) {
+                return _mm_set_epi32(second, second, first, first);
             };
-            const __m128i reds = channel(rv * v0, rv * v1);
-            const __m128i greens = channel(gu * u0 + gv * v0, gu * u1 + gv * v1);
-            const __m128i blues = channel(bu * u0, bu * u1);
-            const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + size_t{x} * 4), argb);
+            const __m128i red_uv = coefficients(rv * v0, rv * v1);
+            const __m128i green_uv = coefficients(gu * u0 + gv * v0, gu * u1 + gv * v1);
+            const __m128i blue_uv = coefficients(bu * u0, bu * u1);
+            for (unsigned i = 0; i < Rows; ++i) {
+                int32_t packed_y;
+                std::memcpy(&packed_y, luma[i] + x, 4);
+                const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
+                const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
+                const __m128i y_even = _mm_mul_epu32(y32, y_scale);
+                const __m128i y_odd = _mm_mul_epu32(_mm_srli_si128(y32, 4), y_scale);
+                const __m128i y_round = _mm_add_epi32(_mm_or_si128(y_even, _mm_slli_si128(y_odd, 4)), y_offset);
+                const auto channel = [&](const __m128i chroma) {
+                    const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
+                    return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+                };
+                const __m128i reds = channel(red_uv), greens = channel(green_uv), blues = channel(blue_uv);
+                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(output[i] + size_t{x} * 4), argb);
+            }
         }
 #endif
         for (; x < width; ++x) {
-            const int32_t Y = (luma[x] - 16) * ry, U = u[x / 2] - 128, V = v[x / 2] - 128;
-            const uint32_t q = word(alpha, clamp((Y + rv * V + 32768) >> 16), clamp((Y + gu * U + gv * V + 32768) >> 16), clamp((Y + bu * U + 32768) >> 16));
-            std::memcpy(row + size_t{x} * 4, &q, 4);
+            const int32_t U = u[x / 2] - 128, V = v[x / 2] - 128;
+            const int32_t red = rv * V + 32768, green = gu * U + gv * V + 32768, blue = bu * U + 32768;
+            for (unsigned i = 0; i < Rows; ++i) {
+                const int32_t Y = (luma[i][x] - 16) * ry;
+                const uint32_t q = word(alpha, clamp((Y + red) >> 16), clamp((Y + green) >> 16), clamp((Y + blue) >> 16));
+                std::memcpy(output[i] + size_t{x} * 4, &q, 4);
+            }
         }
-    }
+    };
+    uint32_t row = 0;
+    for (; row + 1 < rows; row += 2) convert.template operator()<2>(row);
+    if (row < rows) convert.template operator()<1>(row);
 }
 
 void write_picture(const AVFrame& p, uint32_t type, uint32_t matrix, uint8_t alpha, uint32_t out) {

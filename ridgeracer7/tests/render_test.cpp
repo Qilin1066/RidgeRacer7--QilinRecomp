@@ -749,6 +749,18 @@ void test_read_indices() {
     CHECK(r.lowest == 2 && r.highest == 0x100 && r.restarts && out == (std::array<uint32_t, 4>{5, rr7::kRestart, 2, 0x100}));
     const rr7::IndexRange none = rr7::read_indices(out.data(), sample + 2, 1, true, true, 0xffff);
     CHECK(none.lowest > none.highest);
+    std::array<uint8_t, 16> end_indices;
+    end_indices.fill(0xff);
+    std::array<uint32_t, 8> end_out{};
+    const auto all_max = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT32_MAX);
+    CHECK(all_max.lowest == UINT16_MAX && all_max.highest == UINT16_MAX && !all_max.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == UINT16_MAX; }));
+    const auto all_restart = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(all_restart.lowest > all_restart.highest && all_restart.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == rr7::kRestart; }));
+    end_indices[0] = 0x90;
+    const auto mixed = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(mixed.lowest == 0x90ff && mixed.highest == 0x90ff && mixed.restarts);
 }
 
 // SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all

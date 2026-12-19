@@ -291,7 +291,14 @@ QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL exact_lanes(HostVector res
 // as the whole numbers' (the differential test runs it in the `exact` way), at a few dozen vector instructions where
 // the whole numbers took a few hundred: a race meets about a million such lanes a second (SPU_Sound_r.elf most).
 QILIN_SPU_INLINE void count_redone(int lanes) {
-    g_lanes_redone += static_cast<uint64_t>(std::popcount(static_cast<unsigned>(lanes)));
+    const unsigned mask = static_cast<unsigned>(lanes);
+#if QILIN_SPU_SSE2
+    // A movemask has four bits. Sum each pair, then the two pair counts.
+    const unsigned pairs = (mask & 5u) + ((mask >> 1) & 5u);
+    g_lanes_redone += (pairs & 3u) + (pairs >> 2);
+#else
+    g_lanes_redone += static_cast<uint64_t>(std::popcount(mask));
+#endif
 }
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128 f32(const SpuReg& x) { return _mm_castsi128_ps(x.v); }

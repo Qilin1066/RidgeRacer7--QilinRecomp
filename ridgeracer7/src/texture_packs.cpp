@@ -154,6 +154,7 @@ bool TexturePacks::update() {
                 dropped_.clear(), dropped_count_.store(0, std::memory_order_relaxed);
                 dump_config_changed_ = false;
             }
+            const bool reindex = load_ != asked_load_ || retry_failed_dumps_;
             load_ = asked_load_, dump_ = asked_dump_;
             ++generation_;
             // A reload makes pending replacements obsolete. Keep queued saves for the current dump folder.
@@ -165,15 +166,18 @@ bool TexturePacks::update() {
                     failed_dumps_.clear();
                     retry_failed_dumps_ = false;
                 }
-                std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
+                if (reindex) {
+                    ++load_generation_;
+                    std::erase_if(queue_, [](const Job& job) { return !job.save; });
+                }
             }
             // The active paths and index belong to the RSX thread. Settings changes during the scan stay pending.
             lock.unlock();
 
-            index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
+            if (reindex) index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
             // Index replacements in the load folder and its subdirectories.
             std::error_code ec;
-            if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
+            if (reindex && !load_.empty() && std::filesystem::is_directory(load_, ec)) {
                 // PNG files whose names aren't a replacement's: counted, and the first named, so a pack's author can see
                 // why a texture isn't replaced (a renamed file, a hash of another tool's).
                 size_t misnamed = 0;
@@ -238,7 +242,7 @@ bool TexturePacks::update() {
         done.swap(done_);
     }
     for (Loaded& loaded : done)
-        if (loaded.generation == generation_) {
+        if (loaded.generation == load_generation_) {
             Ready& r = ready_[loaded.name];
             if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
             held_bytes_ += loaded.image->pixels.size() * sizeof(uint32_t);
@@ -266,7 +270,7 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {
         const std::lock_guard lock(m_);
-        queue_.push_back(Job{generation_, name, file->second, mipmapped, false, 0, 0, {}});
+        queue_.push_back(Job{load_generation_, name, file->second, mipmapped, false, 0, 0, {}});
     }
     work_.notify_one();
     return nullptr;

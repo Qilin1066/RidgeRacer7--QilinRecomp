@@ -100,6 +100,7 @@ private:
     std::atomic<size_t> dropped_count_{0};
     static constexpr size_t kDumpBacklog = size_t{64} << 20;
     uint64_t generation_ = 0;
+    uint64_t load_generation_ = 0;  // dump path changes invalidate renderer lookups, but leave load jobs valid
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.
     struct Job {

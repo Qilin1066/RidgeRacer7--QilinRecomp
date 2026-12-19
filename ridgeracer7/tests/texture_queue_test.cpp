@@ -138,6 +138,12 @@ int main(int argc, char** argv) {
     check(winner && winner->pixels.front() == 0xffffffffu,
           "duplicate selection ignored the root file, or the corrupt file stopped the worker");
     check(!packs.ready(corrupt_name), "corrupt replacement was used for drawing");
+    const auto generation_before_dump_change = packs.generation();
+    packs.configure(root / "load", root / "dump-c");
+    check(packs.update() && packs.generation() != generation_before_dump_change,
+          "changing the dump path did not notify the renderer");
+    check(packs.ready(duplicate) && packs.replacement(duplicate, false) == winner,
+          "changing only the dump path discarded a ready replacement");
     packs.dump("../outside.png", 1, 1, {0xffffffffu});
     packs.dump("short.png", 2, 2, {0xffffffffu});
     packs.dump("good.png", 1, 1, {0xffffffffu});

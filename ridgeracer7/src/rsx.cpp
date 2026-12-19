@@ -182,12 +182,12 @@ public:
     // not yet done reads them.
     bool may_write(uint32_t address, uint64_t bytes) {
         if (done_.load(std::memory_order_acquire) == pushed_) clear_reads();
-        const uint64_t end = uint64_t{address} + std::max<uint64_t>(bytes, 1);
+        const uint64_t length = std::max<uint64_t>(bytes, 1);
+        if (length > (uint64_t{1} << 32) - address) return false;
+        const uint64_t end = uint64_t{address} + length;
         for (const auto& [from, to] : surfaces_)
             if (address < to && from < end) return false;
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page)
-            if (read_[page >> 6] & (uint64_t{1} << (page & 63))) return false;
-        return true;
+        return !visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) { return (read_[block] & mask) != 0; });
     }
 
 private:
@@ -265,23 +265,25 @@ private:
             }
         }
     }
-    void note_read(uint32_t address, uint64_t bytes) {
-        const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
+    template <class Visit>
+    static bool visit_page_blocks(uint32_t address, uint64_t end, Visit visit) {
         const uint32_t first = address >> kPageBits, last = static_cast<uint32_t>((end - 1) >> kPageBits);
         const uint32_t first_block = first >> 6, last_block = last >> 6;
-        const auto mark = [&](uint32_t block, uint64_t mask) {
+        const uint64_t head = UINT64_MAX << (first & 63), tail = UINT64_MAX >> (63 - (last & 63));
+        if (first_block == last_block) return visit(first_block, head & tail);
+        if (visit(first_block, head)) return true;
+        for (uint32_t block = first_block + 1; block < last_block; ++block)
+            if (visit(block, UINT64_MAX)) return true;
+        return visit(last_block, tail);
+    }
+    void note_read(uint32_t address, uint64_t bytes) {
+        const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
+        visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) {
             uint64_t& word = read_[block];
             if (!word) read_words_.push_back(block);
             word |= mask;
-        };
-        const uint64_t head = UINT64_MAX << (first & 63), tail = UINT64_MAX >> (63 - (last & 63));
-        if (first_block == last_block) {
-            mark(first_block, head & tail);
-            return;
-        }
-        mark(first_block, head);
-        for (uint32_t block = first_block + 1; block < last_block; ++block) mark(block, UINT64_MAX);
-        mark(last_block, tail);
+            return false;
+        });
     }
     void clear_reads() {
         for (const uint32_t block : read_words_) read_[block] = 0;

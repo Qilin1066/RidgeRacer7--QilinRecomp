@@ -48,11 +48,6 @@ uint8_t expand(uint32_t v, unsigned bits) {  // n bits to 8 by repeating the hig
 
 // One texel of an uncompressed format, big-endian in memory, as A, R, G, B.
 void texel(uint32_t f, const uint8_t* p, uint8_t* argb) {
-    if (f == kB8) {
-        argb[0] = argb[1] = argb[2] = 0;
-        argb[3] = p[0];
-        return;  // B8 has one byte; do not read the following texel.
-    }
     const uint32_t h = (uint32_t{p[0]} << 8) | p[1];
     switch (f) {
     case kA8R8G8B8: argb[0] = p[0], argb[1] = p[1], argb[2] = p[2], argb[3] = p[3]; break;
@@ -262,6 +257,31 @@ void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     }
 }
 
+void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
+               const std::array<uint8_t, 4>& pick) {
+    std::array<uint8_t, 4> keep{}, opaque{};
+    for (unsigned c = 0; c < keep.size(); ++c) {
+        keep[c] = pick[c] == 3 ? 255 : 0;
+        opaque[c] = pick[c] == 5 ? 255 : 0;
+    }
+    const uint32_t mask = std::bit_cast<uint32_t>(keep), fill = std::bit_cast<uint32_t>(opaque);
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const uint32_t xmask = linear ? 0 : swizzled(w - 1, 0, lw, lh);
+    const uint32_t ymask = linear ? 0 : swizzled(0, h - 1, lw, lh);
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = level + row_offset;
+        uint32_t column = 0;
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t pixel = (row[column] * 0x01010101u & mask) | fill;
+            std::memcpy(rgba, &pixel, sizeof pixel);
+            rgba += sizeof pixel;
+            column = linear ? column + 1 : (column - xmask) & xmask;
+        }
+        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
+    }
+}
+
 }  // namespace
 
 std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
@@ -412,6 +432,9 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
             } else if (f == kA8R8G8B8) {
                 decode_remapped_argb(level, rgba, w, h, pitch, linear, pick);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
+            } else if (f == kB8) {
+                decode_b8(level, rgba, w, h, pitch, linear, pick);
+                at += linear ? size_t{pitch} * h : size_t{w} * h;
             } else if (layout.float32 && linear) {
                 // Linear float rows contain consecutive big-endian words, with padding only after each row.
                 for (uint32_t y = 0; y < h; ++y) {

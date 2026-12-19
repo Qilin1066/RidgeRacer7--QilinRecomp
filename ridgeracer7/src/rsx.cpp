@@ -30,6 +30,7 @@
 
 #include "gcm.hpp"
 #include "rsx_state.hpp"
+#include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
 #include "kernel.hpp"
@@ -138,7 +139,9 @@ public:
             const uint32_t format = d.attribute_format[a];
             if (((format >> 4) & 0xf) == 0) continue;
             const uint32_t stride = (format >> 8) & 0xff;
-            note_read(d.attribute_address[a] + stride * d.first, uint64_t{stride} * d.count + 64);
+            const uint64_t first = uint64_t{d.attribute_address[a]} + uint64_t{stride} * d.first;
+            const uint64_t span = vertex_source_span(format, stride, d.count);
+            if (span && first <= UINT32_MAX) note_read(static_cast<uint32_t>(first), span);
         }
         for (const TextureUnit& t : d.textures) {
             if (!t.enabled() || !t.address) continue;

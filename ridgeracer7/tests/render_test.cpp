@@ -771,6 +771,26 @@ void test_read_indices() {
     CHECK(rebased == (std::array<uint32_t, 4>{0, 3, rr7::kRestart, 1}));
 }
 
+void test_shader_program_key() {
+    std::array<uint8_t, 83> program{};
+    for (size_t i = 0; i < program.size(); ++i) program[i] = static_cast<uint8_t>(37 * i);
+    program[5] = 2;                         // inline constant at [16, 32)
+    program[32 + 5] = 2;
+    program[32 + 10] = 0x80;                // a branch, which does not consume a constant
+    program[48 + 9] = 2;                    // inline constant at [64, 80)
+    const auto reference = [](std::span<const uint8_t> bytes) {
+        uint64_t key = 0xcbf29ce484222325ull;
+        for (const uint8_t byte : bytes) key = (key ^ byte) * 0x100000001b3ull;
+        return key;
+    };
+    CHECK(rr7::shader_program_key(program, true) == reference(program));
+    auto masked = program;
+    std::fill_n(masked.begin() + 16, 16, uint8_t{0});
+    CHECK(rr7::shader_program_key(std::span(program).first(70), false) == reference(std::span(masked).first(70)));
+    std::fill_n(masked.begin() + 64, 16, uint8_t{0});
+    CHECK(rr7::shader_program_key(program, false) == reference(masked));
+}
+
 // SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all
 // (a strip drawn a range at a time lost the two triangles across each join: holes in the scenery); ranges that don't follow
 // on, or that switch between indices and arrays, stay draws of their own.
@@ -830,6 +850,7 @@ void test_draw_ranges() {
 int main() {
     test_float_texture();
     test_read_indices();
+    test_shader_program_key();
     test_a8r8g8b8();
     test_x32_float();
     test_sixteen_bits();

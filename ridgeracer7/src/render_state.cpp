@@ -147,6 +147,30 @@ void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, u
     }
 }
 
+uint64_t shader_program_key(std::span<const uint8_t> microcode, bool vertex) {
+    constexpr uint64_t prime = 0x100000001b3ull;
+    constexpr uint64_t zero_block = [] {
+        uint64_t factor = 1;
+        for (unsigned i = 0; i < 16; ++i) factor *= prime;
+        return factor;
+    }();
+    uint64_t key = 0xcbf29ce484222325ull;
+    if (!vertex) {
+        while (microcode.size() >= 16) {
+            const bool constant = fragment_has_inline_constant(microcode.data());
+            for (const uint8_t byte : microcode.first<16>()) key = (key ^ byte) * prime;
+            microcode = microcode.subspan(16);
+            // A constant is hashed as 16 zero bytes, each of which multiplies the key by the prime.
+            if (constant && microcode.size() >= 16) {
+                key *= zero_block;
+                microcode = microcode.subspan(16);
+            }
+        }
+    }
+    for (const uint8_t byte : microcode) key = (key ^ byte) * prime;
+    return key;
+}
+
 namespace {
 
 std::string what(const char* format, uint32_t value) {

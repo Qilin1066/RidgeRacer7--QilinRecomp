@@ -56,6 +56,14 @@ IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count
 // Recover those entries from the original words as the indices are rebased into the GPU's local range.
 void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index);
 
+// Fragment words exchange their 16-bit halves in guest memory. Only these bytes describe the source kinds and branch bit.
+inline bool fragment_has_inline_constant(const uint8_t* instruction) {
+    return !(instruction[10] & 0x80) &&
+           ((instruction[5] & 3) == 2 || (instruction[9] & 3) == 2 || (instruction[13] & 3) == 2);
+}
+// The translated shader's lookup key, using zero bytes in place of fragment inline constants.
+uint64_t shader_program_key(std::span<const uint8_t> microcode, bool vertex);
+
 // How polygons are rasterised: their faces' polygon mode (SET_FRONT_POLYGON_MODE, SET_BACK_POLYGON_MODE: OpenGL's POINT 0x1B00,
 // LINE 0x1B01, FILL 0x1B02, and 0, as the system leaves it, taken as FILL) and whether polygon offset applies (the
 // enable for the mode drawn in: SET_POLY_OFFSET_POINT_ENABLE, LINE, FILL). Vulkan has one polygon mode for both faces: faces

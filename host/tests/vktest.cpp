@@ -15,6 +15,8 @@ namespace {
 VkImage counted_image = VK_NULL_HANDLE;
 unsigned counted_transitions = 0;
 PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
+unsigned readback_allocations = 0;
+PFN_vkAllocateMemory forward_allocate = nullptr;
 
 VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
@@ -22,6 +24,12 @@ VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependency
         if (image.image == counted_image && image.oldLayout != image.newLayout) ++counted_transitions;
     }
     forward_barrier(cmd, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL count_allocation(VkDevice device, const VkMemoryAllocateInfo* info,
+                                               const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+    ++readback_allocations;
+    return forward_allocate(device, info, callbacks, memory);
 }
 
 bool swapchain_capabilities() {
@@ -120,9 +128,17 @@ int main() {
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
+    forward_allocate = vkAllocateMemory;
+    vkAllocateMemory = count_allocation;
     const std::vector<uint8_t> px = d.read_back();
+    const auto repeated_px = d.read_back();
+    vkAllocateMemory = forward_allocate;
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;
+    if (readback_allocations != 1 || repeated_px != px) {
+        std::printf("vktest: two headless readbacks used %u allocations or changed the pixels\n", readback_allocations);
+        ++failures;
+    }
     auto expect = [&](int x, int y, uint8_t r, const char* what) {
         if (at(x, y)[0] != r || at(x, y)[1] != 0 || at(x, y)[2] != 0) {
             std::printf("vktest: %s at (%d,%d) is %u,%u,%u\n", what, x, y, at(x, y)[0], at(x, y)[1], at(x, y)[2]);

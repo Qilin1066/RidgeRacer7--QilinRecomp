@@ -192,6 +192,7 @@ struct Display::Impl {
     Buffer staging2;  // the second picture's, when it's uploaded
     Image frame2;
     Image target;     // headless: what's presented
+    Buffer readback;  // allocated on the first capture of the fixed-size headless target
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
@@ -766,6 +767,7 @@ Display::~Display() {
         d.frame.destroy(d.gpu);
         d.staging2.destroy(d.gpu);
         d.frame2.destroy(d.gpu);
+        d.readback.destroy(d.gpu);
         d.target.destroy(d.gpu);
         d.destroy_pipelines();
         d.post.destroy();
@@ -1273,7 +1275,9 @@ std::vector<uint8_t> Display::read_back() {
     Impl& d = *impl_;
     if (d.window) die("read_back is for headless displays");
     wait_fence(d.gpu.device, d.done, "the window's last picture");
-    Buffer out = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (!d.readback.buffer)
+        d.readback = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const Buffer& out = d.readback;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1294,9 +1298,7 @@ std::vector<uint8_t> Display::read_back() {
     }
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     const auto* p = static_cast<const uint8_t*>(out.mapped);
-    std::vector<uint8_t> pixels(p, p + out.size);
-    out.destroy(d.gpu);
-    return pixels;
+    return std::vector<uint8_t>(p, p + out.size);
 }
 
 const std::string& Display::device_name() const { return impl_->gpu.name; }

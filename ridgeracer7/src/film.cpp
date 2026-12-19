@@ -306,16 +306,15 @@ constexpr uint64_t kDmuxEmpty = 0x80610204u;
 constexpr uint64_t kDmuxSequence = 0x80610202u, kDmuxFatal = 0x80610205u;
 constexpr size_t kInfoSlots = 64;
 
-struct Au {
-    uint32_t address = 0, size = 0;  // in the stream's memory
-    uint32_t info = 0;               // its CellDmuxAuInfo, in guest memory
-};
+static_assert(std::has_single_bit(kInfoSlots));
+
 struct Es {
     uint32_t handle = 0, demuxer = 0;
     uint32_t id = 0, sub = 0;          // the filter: program stream id and sub-id
     uint32_t memory = 0, memory_size = 0, used_from = 0, used_to = 0;  // a ring of access units in the game's memory
     uint32_t callback = 0, argument = 0, message = 0;
-    std::deque<Au> ready, taken;       // found and not yet got; got and not yet released
+    std::array<uint32_t, kInfoSlots> unit_addresses{};
+    uint32_t ready = 0, taken = 0;     // awaiting delivery and awaiting release
     std::vector<uint8_t> pending;      // buffered audio, with a consumed prefix retained until compaction
     size_t pending_from = 0;
     AVCodecParserContext* parser = nullptr;
@@ -349,8 +348,9 @@ uint32_t g_next_handle = 0x0d000001u;
 
 // Room for an access unit of `size` bytes in the stream's ring, or 0.
 uint32_t ring_room(Es& e, uint32_t size) {
-    if (e.ready.size() + e.taken.size() >= kInfoSlots) return 0;
-    if (e.ready.empty() && e.taken.empty()) e.used_from = e.used_to = 0;
+    const uint32_t occupied = e.ready + e.taken;
+    if (occupied >= kInfoSlots) return 0;
+    if (!occupied) e.used_from = e.used_to = 0;
     if (e.used_to >= e.used_from) {
         if (e.memory_size - e.used_to >= size) return e.memory + e.used_to;
         if (e.used_from > size) return e.memory;  // wrap
@@ -370,10 +370,12 @@ void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
     if (d.closing || e.disabled || reset != e.resets) return;
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
-    Au au{at, size, e.info_slots + 32 * (e.next_slot++ % static_cast<uint32_t>(kInfoSlots))};
-    std::memset(guest_memory() + au.info, 0, 32);
-    store32(au.info, at), store32(au.info + 4, size);
-    e.ready.push_back(au);
+    const auto slot = e.next_slot++ % kInfoSlots;
+    const uint32_t info = e.info_slots + 32 * static_cast<uint32_t>(slot);
+    std::memset(guest_memory() + info, 0, 32);
+    store32(info, at), store32(info + 4, size);
+    e.unit_addresses[slot] = at;
+    ++e.ready;
     store32(e.message, 0);  // an access unit found
     put64(e.message + 8, d.user);
     lock.unlock();
@@ -664,8 +666,9 @@ void cellDmuxResetEs(Cpu& c) {
         av_parser_close(e->parser);
         e->parser = parser;
     }
-    e->dropped += static_cast<uint32_t>(e->taken.size());
-    e->ready.clear(), e->taken.clear(), e->pending.clear();
+    e->dropped += e->taken;
+    e->ready = e->taken = 0;
+    e->pending.clear();
     e->pending_from = 0;
     ++e->resets;
     demuxer_of(e->demuxer)->changed.notify_all();
@@ -694,14 +697,14 @@ void cellDmuxGetAu(Cpu& c) {
     const auto& e = it->second;
     // None found (yet, or no longer: the game resets the stream when a film is skipped, and may ask once more): empty, as
     // the library answers. (This stopped the game here once, in one run of four, as a film was skipped.)
-    if (e->ready.empty()) {
+    if (!e->ready) {
         c.r[3] = kDmuxEmpty;
         return;
     }
-    const Au au = e->ready.front();
-    e->ready.pop_front();
-    e->taken.push_back(au);
-    store32(info, au.info);
+    const uint32_t slot = (e->next_slot - e->ready) % kInfoSlots;
+    --e->ready;
+    ++e->taken;
+    store32(info, e->info_slots + 32 * slot);
     if (specific) store32(specific, 0);
     c.r[3] = kOk;
 }
@@ -711,7 +714,7 @@ void cellDmuxReleaseAu(Cpu& c) {
     const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
     if (it == g_es.end()) { c.r[3] = kDmuxArgument; return; }
     const auto& e = it->second;
-    if (e->taken.empty()) {
+    if (!e->taken) {
         // One the game got before it reset the stream, which dropped it: its room is free already. (The game's player can
         // reset as it skips a film while its decoding thread still holds a unit: seen once in a scripted run through the
         // menus, which stopped here.) Only when none got since is outstanding: taking the count first would, if the game
@@ -722,9 +725,9 @@ void cellDmuxReleaseAu(Cpu& c) {
         c.r[3] = kOk;
         return;
     }
-    e->taken.pop_front();
-    const Au* next = !e->taken.empty() ? &e->taken.front() : !e->ready.empty() ? &e->ready.front() : nullptr;
-    e->used_from = next ? next->address - e->memory : e->used_to;
+    --e->taken;
+    const uint32_t occupied = e->taken + e->ready;
+    e->used_from = occupied ? e->unit_addresses[(e->next_slot - occupied) % kInfoSlots] - e->memory : e->used_to;
     demuxer_of(e->demuxer)->changed.notify_all();
     c.r[3] = kOk;
 }

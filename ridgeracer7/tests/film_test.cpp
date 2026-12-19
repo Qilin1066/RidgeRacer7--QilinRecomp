@@ -165,17 +165,24 @@ void demux_state() {
     g_demuxers[d->handle] = d;
     g_es[e->handle] = e;
     d->es.push_back(e);
-    e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+    e->info_slots = 0x1100;
+    const auto fill_ready = [&] {
+        e->unit_addresses.fill(e->memory);
+        e->ready = static_cast<uint32_t>(kInfoSlots);
+        e->next_slot += e->ready;
+    };
+
+    fill_ready();
     check(ring_room(*e, 1) == 0, "full access-unit metadata ring blocks reuse");
 
     Cpu c;
     c.r[3] = e->handle;
     c.r[4] = 0;
     cellDmuxGetAu(c);
-    check(c.r[3] == kDmuxArgument && e->ready.size() == kInfoSlots, "null output does not consume a unit");
+    check(c.r[3] == kDmuxArgument && e->ready == kInfoSlots, "null output does not consume a unit");
     c.r[3] = e->handle;
     cellDmuxReleaseAu(c);
-    check(c.r[3] == kDmuxSequence && e->ready.size() == kInfoSlots, "out-of-sequence release preserves queued units");
+    check(c.r[3] == kDmuxSequence && e->ready == kInfoSlots, "out-of-sequence release preserves queued units");
     c.r[3] = e->handle;
     c.r[4] = 0x1400;
     cellDmuxGetAu(c);
@@ -183,7 +190,7 @@ void demux_state() {
     c.r[3] = e->handle;
     cellDmuxReleaseAu(c);
     check(c.r[3] == kOk && ring_room(*e, 1) == e->memory, "release makes the metadata slot available");
-    e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+    fill_ready();
 
     for (bool disable : {false, true}) {
         const uint8_t byte = 0;
@@ -199,8 +206,8 @@ void demux_state() {
         check(c.r[3] == kOk && producer.wait_for(1s) == std::future_status::ready, "reset or disable wakes the producer");
         producer.get();
         if (!disable) {
-            check(e->ready.empty(), "reset leaves the previous access unit discarded");
-            e->ready.resize(kInfoSlots, Au{e->memory, 64, 0x1100});
+            check(!e->ready, "reset leaves the previous access unit discarded");
+            fill_ready();
         }
     }
     c.r[3] = d->handle;
@@ -251,18 +258,33 @@ void demux_audio_frames() {
     Cpu cpu;
     std::unique_lock lock(g_mutex);
     cut_sound(cpu, *d, *e, two_frames.data(), 11, lock);
-    check(e->ready.empty() && e->pending.size() == 11, "retain a partial audio frame");
+    check(!e->ready && e->pending.size() == 11, "retain a partial audio frame");
     cut_sound(cpu, *d, *e, two_frames.data() + 11, two_frames.size() - 11, lock);
-    check(e->ready.size() == 2 && e->pending.empty() && std::memcmp(memory + e->memory, two_frames.data(), two_frames.size()) == 0,
+    check(e->ready == 2 && e->pending.empty() && std::memcmp(memory + e->memory, two_frames.data(), two_frames.size()) == 0,
           "queue both complete frames with identical bytes");
     cut_sound(cpu, *d, *e, two_frames.data(), 20, lock);
-    check(e->ready.size() == 3 && e->pending_from == frame.size() && e->pending.size() - e->pending_from == 4,
+    check(e->ready == 3 && e->pending_from == frame.size() && e->pending.size() - e->pending_from == 4,
           "a partial frame stays buffered behind the consumed prefix");
     e->argument = 1;
     cut_sound(cpu, *d, *e, two_frames.data() + 20, two_frames.size() - 20, lock);
-    check(e->ready.empty() && e->pending.empty() && e->pending_from == 0 && e->resets == 1,
+    check(!e->ready && e->pending.empty() && e->pending_from == 0 && e->resets == 1,
           "a reset discards both the buffered source and its consumed prefix");
     e->argument = 0;
+    e->next_slot = UINT32_MAX;
+    cut_sound(cpu, *d, *e, two_frames.data(), two_frames.size(), lock);
+    lock.unlock();
+    for (const unsigned slot : {63u, 0u}) {
+        cpu.r[3] = e->handle;
+        cpu.r[4] = 0x1400;
+        cpu.r[5] = 0;
+        cellDmuxGetAu(cpu);
+        check(cpu.r[3] == kOk && load32(0x1400) == e->info_slots + 32 * slot,
+              "get access units in FIFO order across the slot counter wrap");
+        cpu.r[3] = e->handle;
+        cellDmuxReleaseAu(cpu);
+        check(cpu.r[3] == kOk, "release a wrapped access unit");
+    }
+    lock.lock();
     e->id = 0xbd;
     e->sub = 0x80;
     auto other = std::make_shared<Es>();
@@ -275,7 +297,7 @@ void demux_audio_frames() {
     std::vector<ProgramPacket> packets;
     std::vector<std::shared_ptr<Es>> streams;
     Unit parser_input(nullptr, 0);
-    check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready.size() == 2 && other->ready.empty() && streams.empty(),
+    check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready == 2 && !other->ready && streams.empty(),
           "route private audio to its substream and release the snapshot after the packet");
     descriptor_hook = nullptr;
     g_es.clear();

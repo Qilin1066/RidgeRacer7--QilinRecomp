@@ -44,17 +44,25 @@ VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
     return m;
 }
 
-void write_image(const Gpu& gpu, VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view,
-                 VkImageLayout layout) {
-    const VkDescriptorImageInfo ii{sampler, view, layout};
-    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    w.dstSet = set;
-    w.dstBinding = binding;
-    w.descriptorCount = 1;
-    w.descriptorType = type;
-    w.pImageInfo = &ii;
-    vkUpdateDescriptorSets(gpu.device, 1, &w, 0, nullptr);
-}
+template<uint32_t Count>
+struct ImageWrites {
+    VkDescriptorImageInfo images[Count];
+    VkWriteDescriptorSet writes[Count];
+
+    void set(uint32_t index, VkDescriptorSet target, uint32_t binding, VkDescriptorType type,
+             VkSampler sampler, VkImageView view, VkImageLayout layout) {
+        images[index] = {sampler, view, layout};
+        VkWriteDescriptorSet& write = writes[index];
+        write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = target;
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = type;
+        write.pImageInfo = &images[index];
+    }
+
+    void submit(VkDevice device) const { vkUpdateDescriptorSets(device, Count, writes, 0, nullptr); }
+};
 }  // namespace
 
 void Post::create(const Gpu& gpu) {
@@ -249,8 +257,11 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
                                               {smaa_images_[0].view, area_.view, search_.view},
                                               {source, smaa_images_[1].view, search_.view}};
+            ImageWrites<9> descriptors;
             for (uint32_t pass = 0; pass < 3; ++pass)
-                for (uint32_t i = 0; i < 3; ++i) write_image(gpu, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+                for (uint32_t i = 0; i < 3; ++i)
+                    descriptors.set(3 * pass + i, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+            descriptors.submit(gpu.device);
             smaa_source_ = source;
         }
         r.view = smaa_images_[2].view;
@@ -265,10 +276,13 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
             }
         if (resized || fsr_source_ != r.view) {
             const VkImageView in[2] = {r.view, fsr_images_[0].view};
+            ImageWrites<4> descriptors;
             for (uint32_t pass = 0; pass < 2; ++pass) {
-                write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-                write_image(gpu, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+                descriptors.set(2 * pass, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
+                descriptors.set(2 * pass + 1, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
+                                fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
             }
+            descriptors.submit(gpu.device);
             fsr_source_ = r.view;
         }
         r = {fsr_images_[1].view, out_w, out_h};

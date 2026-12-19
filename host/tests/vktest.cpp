@@ -22,11 +22,12 @@ unsigned readback_copies = 0;
 PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
 unsigned early_readbacks = 0;
 PFN_vkUpdateDescriptorSets forward_descriptor_update = nullptr;
-unsigned descriptor_writes = 0;
+unsigned descriptor_writes = 0, descriptor_calls = 0;
 
 VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t write_count, const VkWriteDescriptorSet* writes,
                                                     uint32_t copy_count, const VkCopyDescriptorSet* copies) {
     descriptor_writes += write_count;
+    ++descriptor_calls;
     forward_descriptor_update(device, write_count, writes, copy_count, copies);
 }
 
@@ -269,7 +270,7 @@ int main() {
     d.present_pair(tv, pad);
     const auto count_writes = [&](auto present) {
         forward_descriptor_update = vkUpdateDescriptorSets;
-        descriptor_writes = 0;
+        descriptor_writes = descriptor_calls = 0;
         vkUpdateDescriptorSets = count_descriptor_update;
         present();
         vkUpdateDescriptorSets = forward_descriptor_update;
@@ -307,7 +308,7 @@ int main() {
     }
     auto green_frame = frame;
     for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
-    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 10 || d.read_back() == antialiased) {
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 10 || descriptor_calls != 2 || d.read_back() == antialiased) {
         std::puts("vktest: a new SMAA source did not refresh its descriptors and pixels");
         ++failures;
     }
@@ -323,13 +324,13 @@ int main() {
         }
         pic.scaling = qilin::host::Scaling::fit;
         d.set_picture(pic);
-        if (repeat_writes() != 5 || d.read_back() == upscaled || repeat_writes() != 1) {
+        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 1) {
             std::puts("vktest: a resized FSR target did not refresh its bindings once");
             ++failures;
         }
         pic.smaa = true;
         d.set_picture(pic);
-        if (repeat_writes() != 14 || repeat_writes() != 1) {
+        if (repeat_writes() != 14 || descriptor_calls != 3 || repeat_writes() != 1) {
             std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
             ++failures;
         }

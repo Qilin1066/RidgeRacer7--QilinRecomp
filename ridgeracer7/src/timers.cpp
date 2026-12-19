@@ -10,6 +10,7 @@
 #include <new>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "events.hpp"
 #include "kernel.hpp"
@@ -19,6 +20,7 @@ namespace rr7 {
 namespace {
 
 struct Timer {
+    uint32_t id = 0;
     bool running = false;
     uint64_t due = 0, period = 0;  // in microseconds of the system's time
     uint32_t queue = 0;            // connected to this queue, or 0
@@ -27,7 +29,7 @@ struct Timer {
 
 std::mutex g_mutex;  // guards every timer, and the table
 Parker g_changed;    // the service thread's: woken when a timer changes
-std::map<uint32_t, Timer> g_timers;
+std::vector<Timer> g_timers;  // IDs increase, so the service scans in the same order as lookups.
 uint32_t g_next_id = 0x11000001u;
 
 struct Service {
@@ -78,7 +80,7 @@ void serve() {
     while (!g_service.stopping) {
         // The earliest timer due, if any is running.
         Timer* next = nullptr;
-        for (auto& [id, timer] : g_timers)
+        for (auto& timer : g_timers)
             if (timer.running && (!next || timer.due < next->due)) next = &timer;
         const uint64_t now = system_time();
         if (!next || next->due > now) {
@@ -94,9 +96,12 @@ void serve() {
     }
 }
 
+auto timer_position(uint32_t id) { return std::ranges::lower_bound(g_timers, id, {}, &Timer::id); }
+
 Timer* find(uint64_t id) {
-    const auto it = g_timers.find(static_cast<uint32_t>(id));
-    return it == g_timers.end() ? nullptr : &it->second;
+    const auto key = static_cast<uint32_t>(id);
+    const auto it = timer_position(key);
+    return it != g_timers.end() && it->id == key ? &*it : nullptr;
 }
 
 // sys_timer_create(sys_timer_t* id)
@@ -113,14 +118,14 @@ void sys_timer_create(Cpu& c) {
         return;
     }
     try {
-        g_timers.emplace(id, Timer{});
+        g_timers.push_back(Timer{.id = id});
         if (!g_service.worker.joinable()) g_service.worker = std::thread(serve);
     } catch (const std::bad_alloc&) {
-        g_timers.erase(id);
+        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
         c.r[3] = kEagain;
         return;
     } catch (const std::system_error&) {
-        g_timers.erase(id);
+        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
         c.r[3] = kEagain;
         return;
     }
@@ -132,17 +137,18 @@ void sys_timer_create(Cpu& c) {
 // sys_timer_destroy(id): not while it is connected to a queue.
 void sys_timer_destroy(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    Timer* timer = find(c.r[3]);
-    if (!timer) {
+    const auto id = static_cast<uint32_t>(c.r[3]);
+    const auto it = timer_position(id);
+    if (it == g_timers.end() || it->id != id) {
         c.r[3] = kEsrch;
         return;
     }
-    check_connection(*timer);
-    if (timer->queue) {
+    check_connection(*it);
+    if (it->queue) {
         c.r[3] = kEisconn;
         return;
     }
-    g_timers.erase(static_cast<uint32_t>(c.r[3]));
+    g_timers.erase(it);
     g_changed.unpark();
     c.r[3] = kOk;
 }

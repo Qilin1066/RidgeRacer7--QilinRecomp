@@ -257,6 +257,29 @@ void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     }
 }
 
+// Linear float words are adjacent within a row, with guest byte order and optional row padding.
+void decode_linear_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = level + size_t{y} * pitch;
+        uint8_t* dst = rgba + size_t{y} * w * 4;
+        uint32_t x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        for (; x + 4 <= w; x += 4) {
+            const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t{x} * 4));
+            const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+            const auto swapped = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t{x} * 4), swapped);
+        }
+#endif
+        for (; x < w; ++x) {
+            uint32_t bits;
+            std::memcpy(&bits, src + size_t{x} * 4, 4);
+            if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
+            std::memcpy(dst + size_t{x} * 4, &bits, 4);
+        }
+    }
+}
+
 void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
                const std::array<uint8_t, 4>& pick) {
     std::array<uint8_t, 4> keep{}, opaque{};
@@ -447,17 +470,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 decode_b8(level, rgba, w, h, pitch, linear, pick);
                 at += linear ? size_t{pitch} * h : size_t{w} * h;
             } else if (layout.float32 && linear) {
-                // Linear float rows contain consecutive big-endian words, with padding only after each row.
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint8_t* row = level + size_t{y} * pitch;
-                    uint8_t* q = rgba + size_t{y} * w * 4;
-                    for (uint32_t x = 0; x < w; ++x) {
-                        uint32_t bits;
-                        std::memcpy(&bits, row + size_t{x} * 4, 4);
-                        bits = std::byteswap(bits);
-                        std::memcpy(q + size_t{x} * 4, &bits, 4);
-                    }
-                }
+                decode_linear_float(level, rgba, w, h, pitch);
                 at += size_t{pitch} * h;
             } else if (layout.float32) {
                 // A swizzled float row needs only the two disjoint address masks. Preserve each IEEE word.

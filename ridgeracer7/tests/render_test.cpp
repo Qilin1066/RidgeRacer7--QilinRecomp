@@ -272,6 +272,24 @@ void test_float_texture() {
         CHECK(texel(preview,0,1) == (Rgba{255,255,255,255}));
         CHECK(texel(preview,1,1) == (Rgba{0,0,0,0}));
     }
+    constexpr std::array<uint32_t, 10> wide_words{
+        0x80000000, 0x3f000000, 0x40100000, 0x7fc12345, 0xff800000,
+        0x00000001, 0x007fffff, 0x7fa01234, 0x12345678, 0xabcd0123};
+    const auto wide = rr7::texture_layout(unit(0x9c | kLinear, 5, 2, 23, kIdentity));
+    CHECK(wide && wide->bytes == wide_words.size() * 4 && wide->guest_bytes == 46);
+    if (wide) {
+        std::array<uint8_t, 47> source{};
+        std::array<uint8_t, 42> output{};
+        output.fill(0xcc);
+        for (size_t i = 0; i < wide_words.size(); ++i)
+            for (unsigned byte = 0; byte < 4; ++byte)
+                source[1 + i / 5 * 23 + i % 5 * 4 + byte] = static_cast<uint8_t>(wide_words[i] >> (24 - byte * 8));
+        rr7::decode_texels(*wide, source.data() + 1, output.data() + 1);
+        std::array<uint32_t, 10> actual{};
+        std::memcpy(actual.data(), output.data() + 1, wide->bytes);
+        CHECK(actual == wide_words && output.front() == 0xcc && output.back() == 0xcc);
+    }
+
     // The descriptor that stopped the reporter's race must be a recognized layout.
     auto reported = unit(0x9c | kLinear, 16, 16, 64, kIdentity);
     reported.format = 0x0001bc29;

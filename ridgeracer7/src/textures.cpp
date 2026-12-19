@@ -179,7 +179,9 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     if ((t.format & 3) != 1 && (t.format & 3) != 2) return std::unexpected(what("a texture in location %u", t.format & 3));
     if (((t.format >> 4) & 0xf) != 2) return std::unexpected(what("a texture of %u dimensions", (t.format >> 4) & 0xf));
     if ((t.format >> 14) & 1) return std::unexpected(std::string("unnormalised texture coordinates"));
-    if (!unit_bytes(f)) return std::unexpected(what("texture format %u", f));
+    const uint32_t unit = unit_bytes(f);
+    if (!unit) return std::unexpected(what("texture format %u", f));
+    const bool blocks = compressed(f);
     const bool cube = (t.format & 4) != 0;
     if (cube && (t.rect >> 16) != (t.rect & 0xffff)) return std::unexpected(std::string("a cube map that isn't square"));
     const uint32_t width = t.rect >> 16, height = t.rect & 0xffff, levels = (t.format >> 16) & 0xffff, depth = t.control3 >> 20, pitch = t.control3 & 0xfffff;
@@ -189,20 +191,26 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     if (levels > static_cast<uint32_t>(std::bit_width(std::max(width, height))))
         return std::unexpected(what("a texture with %u mip levels past its terminal level", levels));
     if (depth != 1) return std::unexpected(what("a texture of depth %u", depth));
-    if (linear && !compressed(f) && levels > 1) return std::unexpected(std::string("a linear texture with mipmaps"));
-    if (!linear && !compressed(f) && !(std::has_single_bit(width) && std::has_single_bit(height))) return std::unexpected(std::string("a swizzled texture whose sides aren't powers of two"));
+    if (linear && !blocks && levels > 1) return std::unexpected(std::string("a linear texture with mipmaps"));
+    if (!linear && !blocks && !(std::has_single_bit(width) && std::has_single_bit(height))) return std::unexpected(std::string("a swizzled texture whose sides aren't powers of two"));
     size_t face_bytes = 0;
-    for (uint32_t l = 0; l < levels; ++l) {
-        const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
-        if (compressed(f)) {
-            const uint32_t bh = (h + 3) / 4, row = (w + 3) / 4 * unit_bytes(f);
-            const uint32_t stride = linear && pitch && l == 0 ? pitch : row;
-            if (stride < row) return std::unexpected(what("a compressed texture's pitch %u", pitch));
-            face_bytes += size_t{stride} * bh;
-        } else {
-            if (linear && pitch < w * unit_bytes(f)) return std::unexpected(what("a linear texture's pitch %u", pitch));
-            face_bytes += linear ? size_t{pitch} * h : size_t{w} * h * unit_bytes(f);
+    if (blocks) {
+        const uint32_t top_row = (width + 3) / 4 * unit;
+        const uint32_t top_stride = linear && pitch ? pitch : top_row;
+        if (top_stride < top_row) return std::unexpected(what("a compressed texture's pitch %u", pitch));
+        face_bytes = size_t{top_stride} * ((height + 3) / 4);
+        for (uint32_t l = 1; l < levels; ++l) {
+            const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
+            face_bytes += size_t{(w + 3) / 4} * ((h + 3) / 4) * unit;
         }
+    } else if (linear) {
+        if (pitch < width * unit) return std::unexpected(what("a linear texture's pitch %u", pitch));
+        face_bytes = size_t{pitch} * height;
+    } else {
+        size_t texels = 0;
+        for (uint32_t l = 0; l < levels; ++l)
+            texels += size_t{std::max(1u, width >> l)} * std::max(1u, height >> l);
+        face_bytes = texels * unit;
     }
     // All cube faces have the same layout. Align the start of each face and end at the last face's actual bytes.
     const size_t at = cube ? 5 * ((face_bytes + 127) & ~size_t{127}) + face_bytes : face_bytes;

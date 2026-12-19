@@ -262,6 +262,18 @@ void test_dxt() {
         CHECK(texel(remapped, 1, 0) == (Rgba{0x22, 0xff, 0xff, 0x22}));
         CHECK(texel(t, 2, 0) == (Rgba{0xff, 0xff, 0xff, 0x00}));
     }
+    {
+        std::vector<uint8_t> block(16, 0);
+        block[8] = block[9] = 0xff;
+        for (unsigned packed = 0; packed < 256; ++packed) {
+            for (unsigned i = 0; i < 8; ++i) block[i] = static_cast<uint8_t>(packed ^ (i * 17));
+            const auto t = decode(unit(kDxt23, 4, 4, 0, kIdentity), block);
+            for (unsigned i = 0; i < 16; ++i) {
+                const auto alpha = static_cast<uint8_t>(((block[i / 2] >> (4 * (i % 2))) & 15) * 17);
+                CHECK(texel(t, i % 4, i / 4) == (Rgba{0xff, 0xff, 0xff, alpha}));
+            }
+        }
+    }
     // DXT5: two alpha endpoints, then 3-bit indices little-endian (texel 0 code 0, texel 1 code 1, texel 2 code 2).
     {
         const std::vector<uint8_t> memory{0xff, 0x00, 0x88, 0, 0, 0, 0, 0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};

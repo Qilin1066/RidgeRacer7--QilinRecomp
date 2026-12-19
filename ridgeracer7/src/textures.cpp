@@ -90,6 +90,28 @@ constexpr auto kDxtRowShuffle = [] {
         }
     return rows;
 }();
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void apply_dxt3_alpha(const uint8_t* p, uint8_t (*argb)[4]) {
+    const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    const auto mask = _mm_set1_epi8(0x0f);
+    const auto low = _mm_and_si128(bytes, mask);
+    const auto high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+    const auto nibbles = _mm_unpacklo_epi8(low, high);
+    auto alpha = _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
+    const auto clear_alpha = _mm_set1_epi32(-256);
+    const auto zero = _mm_setzero_si128();
+    for (unsigned row = 0; row < 4; ++row) {
+        const auto rgb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * row]));
+        const auto a = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alpha, zero), zero);
+        const auto combined = _mm_or_si128(_mm_and_si128(rgb, clear_alpha), a);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(argb[4 * row]), combined);
+        alpha = _mm_srli_si128(alpha, 4);
+    }
+}
+
 #endif
 
 // One 4 by 4 block of DXT1, 3 or 5 (as on a PC: little-endian; *the RSX's byte order for them is a stated reading, to
@@ -123,6 +145,12 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bo
         for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
     }
     if (f == kDxt23) {
+#if defined(RR7_TEXTURE_SSSE3)
+        if (packed_colors) {
+            apply_dxt3_alpha(p, argb);
+            return;
+        }
+#endif
         for (unsigned i = 0; i < 8; ++i) {
             const unsigned pair = p[i];
             argb[2 * i][0] = static_cast<uint8_t>((pair & 15) * 17);

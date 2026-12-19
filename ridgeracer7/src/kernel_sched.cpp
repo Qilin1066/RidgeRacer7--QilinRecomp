@@ -347,7 +347,11 @@ uint64_t lent_tokens() { return g_lent.load(); }
 uint64_t core_wakeups() { return g_wakeups.load(); }
 std::chrono::microseconds last_lend_patience() { return std::chrono::microseconds(g_lend_patience_us.load(std::memory_order_relaxed)); }
 int32_t free_core_tokens() { return free_of(g_state.load()); }
-uint32_t threads_waiting_for_core() { return waiting_of(g_state.load()); }
+uint32_t threads_waiting_for_core() {
+    // The token counter reserves a wait before the thread and its priority are published to the queue.
+    const std::lock_guard lock(g_mutex);
+    return static_cast<uint32_t>(g_ready.size());
+}
 uint64_t waits_begun() { return g_waits.load(); }
 
 // ---- waking orders ----

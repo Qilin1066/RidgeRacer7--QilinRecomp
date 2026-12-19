@@ -282,6 +282,19 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 if (linear || w == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : 4);
                 else decode_swizzled_argb(level, rgba, w, h);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
+            } else if (layout.float32 && linear) {
+                // Linear float rows contain consecutive big-endian words, with padding only after each row.
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t* row = level + size_t{y} * pitch;
+                    uint8_t* q = rgba + size_t{y} * w * 4;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        uint32_t bits;
+                        std::memcpy(&bits, row + size_t{x} * 4, 4);
+                        bits = std::byteswap(bits);
+                        std::memcpy(q + size_t{x} * 4, &bits, 4);
+                    }
+                }
+                at += size_t{pitch} * h;
             } else {
                 const uint32_t bytes = unit_bytes(f);
                 const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));

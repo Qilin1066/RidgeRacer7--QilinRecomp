@@ -70,7 +70,7 @@ private:
     void game_page();
     void draw_hint();
     void draw_banner();
-    void take_capture_frame();
+    bool take_capture_frame();
     void finish_capture();
     void draw_frame_times();
     void bind(const Binding& b);

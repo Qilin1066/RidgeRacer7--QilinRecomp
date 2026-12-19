@@ -193,7 +193,7 @@ struct Display::Impl {
     Image frame2;
     Image target;     // headless: what's presented
     Buffer readback;  // allocated on the first capture of the fixed-size headless target
-    bool readback_current = false;
+    bool readback_current = false, readback_coherent = true;
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
@@ -1286,7 +1286,7 @@ std::vector<uint8_t> Display::read_back() {
     if (!d.readback_current) {
         wait_fence(d.gpu.device, d.done, "the window's last picture");
         if (!d.readback.buffer)
-            d.readback = Buffer::host_visible(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            d.readback = Buffer::readback(d.gpu, bytes, d.readback_coherent);
         const Buffer& out = d.readback;
         check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
         check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
@@ -1296,6 +1296,7 @@ std::vector<uint8_t> Display::read_back() {
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {d.target.width, d.target.height, 1};
         vkCmdCopyImageToBuffer(d.cmd, d.target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out.buffer, 1, &region);
+        transfer_to_host(d.cmd);
         check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
         VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         cbi.commandBuffer = d.cmd;
@@ -1307,6 +1308,10 @@ std::vector<uint8_t> Display::read_back() {
             check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
         }
         wait_fence(d.gpu.device, d.done, "the window's last picture");
+        if (!d.readback_coherent) {
+            const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, out.memory, 0, VK_WHOLE_SIZE};
+            check(vkInvalidateMappedMemoryRanges(d.gpu.device, 1, &range), "vkInvalidateMappedMemoryRanges");
+        }
         d.readback_current = true;
     }
     const auto* p = static_cast<const uint8_t*>(d.readback.mapped);

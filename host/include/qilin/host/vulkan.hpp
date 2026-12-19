@@ -101,8 +101,11 @@ struct Buffer {
     void* mapped = nullptr;
     VkDeviceSize size = 0;
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
+    // Prefer CPU-cached memory. Noncoherent allocations need invalidation after the transfer has completed.
+    static Buffer readback(const Gpu& gpu, VkDeviceSize size, bool& coherent, VkBufferUsageFlags extra_usage = 0);
     void destroy(const Gpu& gpu);
 };
+void transfer_to_host(VkCommandBuffer cmd);
 struct Image {
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;

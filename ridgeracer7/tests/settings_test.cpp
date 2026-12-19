@@ -285,6 +285,13 @@ int main() {
         in.left_trigger = 0.25f;
         p = compose(t, in);
         check((p.digital2 & 0x01) && p.pressure[10] == 255, "a key on L2 presses it all the way, whatever the trigger");
+        ControlTable combined = t;
+        combined.entries[kCtlCross].pad |= host::kPadLT | host::kPadRT;
+        in = keys({});
+        in.left_trigger = 0.75f;
+        in.right_trigger = 0.25f;
+        p = compose(combined, in);
+        check(p.pressure[6] == 191, "two trigger bindings use the greater pull");
         // The sticks: the controller's as they are, y down; keys push them all the way.
         in = keys({});
         in.left_x = -1.0f, in.left_y = 1.0f, in.right_x = 0.5f;

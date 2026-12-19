@@ -245,18 +245,18 @@ void append(std::vector<uint8_t>& out, const T& v) {
 }
 
 bool write_driver_cache(const host::Gpu& gpu, VkPipelineCache cache, const std::filesystem::path& path) {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> out;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         size_t bytes = 0;
-        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, data.data());
+        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes || bytes > out.max_size() - sizeof(CacheHeader)) return false;
+        out.resize(sizeof(CacheHeader) + bytes);
+        uint8_t* const payload = out.data() + sizeof(CacheHeader);
+        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, payload);
         if (result == VK_INCOMPLETE) continue;  // another pipeline made the cache grow between calls
-        if (result != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        std::vector<uint8_t> out;
-        append(out, cache_header(gpu, data.size(), fnv64(data.data(), data.size())));
-        out.insert(out.end(), data.begin(), data.end());
+        if (result != VK_SUCCESS || !bytes || bytes > out.size() - sizeof(CacheHeader)) return false;
+        const CacheHeader header = cache_header(gpu, bytes, fnv64(payload, bytes));
+        std::memcpy(out.data(), &header, sizeof header);
+        out.resize(sizeof header + bytes);
         return write_file(path, out);
     }
     return false;

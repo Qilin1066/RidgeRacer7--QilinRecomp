@@ -471,10 +471,16 @@ void stub_vulkan() {
         return *out = fake_handle<VkPipelineCache>(), VK_SUCCESS;
     };
     vkGetPipelineCacheData = [](VkDevice, VkPipelineCache, size_t* size, void* data) {
-        // (A cache's data as a driver gives it: here 32 bytes of nothing.)
-        if (data) std::memset(data, 0, std::min<size_t>(*size, 32));
-        *size = 32;
-        return VK_SUCCESS;
+        static std::atomic<bool> grew{false};
+        if (!data) {
+            *size = grew.load(std::memory_order_relaxed) ? 32 : 16;
+            return VK_SUCCESS;
+        }
+        // The driver's cache grows once between the size query and the read.
+        grew.store(true, std::memory_order_relaxed);
+        *size = std::min<size_t>(*size, 32);
+        std::memset(data, 0, *size);
+        return *size == 32 ? VK_SUCCESS : VK_INCOMPLETE;
     };
     NOP(vkDestroyPipeline);
     NOP(vkDestroyPipelineCache);

@@ -151,6 +151,8 @@ int main(int argc, char** argv) {
     check(call("cellAudioPortStart", stereo_port) == 0 &&
           !rr7::audio::written(memory.data() + buffer, rr7::audio::block_bytes(2)), "restart marks prior samples unwritten");
     check(call("cellAudioSetPortLevel", stereo_port, 0, 0.25) == 0, "live port level is accepted");
+    check(call("cellAudioSetPortLevel", stereo_port, 0, 0.0) == 0, "mute the running port");
+    std::fill_n(memory.data() + buffer, rr7::audio::block_bytes(2), uint8_t{0});
 
     check(call("cellAudioSetNotifyEventQueue", key) == 0x80310709, "a missing queue is rejected");
     live_queue = 5;
@@ -160,6 +162,10 @@ int main(int argc, char** argv) {
     paused = false;
     check(wait_for([] { return !parked.load(); }), "run the mixer");
     std::this_thread::sleep_for(30ms);
+    paused = true;
+    check(wait_for([] { return parked.load(); }) &&
+          !rr7::audio::written(memory.data() + buffer, rr7::audio::block_bytes(2)), "a muted running port still consumes its audio blocks");
+    paused = false;
     check(deliveries == 0, "reusing a key does not redirect a subscription");
     check(call("cellAudioSetNotifyEventQueue", key) == 0 && wait_for([] { return deliveries.load() > 0; }), "replacement subscribes independently");
     check(call("cellAudioRemoveNotifyEventQueue", key) == 0, "remove registration");

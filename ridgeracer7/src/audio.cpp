@@ -150,7 +150,7 @@ uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
         const uint32_t index = port.wrap_block_index(load64(port.read_index));
         uint8_t* const block = block_of(port, index);
         const bool written = port.channels && audio::written(block, bytes);
-        if (written && port.routed) audio::mix_block(block, port.channels, port.level, mix.data());
+        if (written && port.routed && port.level != 0.0f) audio::mix_block(block, port.channels, port.level, mix.data());
         if (!written && port.answering) ++missed;
         port.answering = written;
         audio::mark_unwritten(block, bytes);

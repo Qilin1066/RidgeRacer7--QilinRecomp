@@ -79,22 +79,24 @@ void program_stream() {
     stream.insert(stream.end(), video.begin(), video.end());
     stream.insert(stream.end(), audio.begin(), audio.end());
     stream.insert(stream.end(), {0,0,1,0xb9,0});
-    const auto packets = program_packets(stream);
-    check(packets && packets->size() == 3 && packets->at(0).payload.size() == 1 &&
-          packets->at(0).payload.front() == 0x42 && packets->at(1).payload.size() == 5 &&
-          packets->at(1).payload.back() == 0x24 && packets->at(2).code == 0xb9, "valid ordered film packets");
-    check(!program_packets(std::span(stream).first(4)), "pack header checked before reading stuffing length");
-    check(!program_packets(std::span(stream).first(14)), "pack stuffing must fit");
-    check(!program_packets(std::span(video).first(5)), "packet length must fit");
-    check(!program_packets(std::span(video).first(9)), "PES packet must fit");
+    std::vector<ProgramPacket> packets;
+    check(program_packets(stream, packets) && packets.size() == 3 && packets[0].payload.size() == 1 &&
+          packets[0].payload.front() == 0x42 && packets[1].payload.size() == 5 &&
+          packets[1].payload.back() == 0x24 && packets[2].code == 0xb9, "valid ordered film packets");
+    check(!program_packets(std::span(stream).first(4), packets), "pack header checked before reading stuffing length");
+    check(!program_packets(std::span(stream).first(14), packets), "pack stuffing must fit");
+    check(!program_packets(std::span(video).first(5), packets), "packet length must fit");
+    check(!program_packets(std::span(video).first(9), packets), "PES packet must fit");
     auto bad = video;
     bad[8] = 8;
-    check(!program_packets(bad), "PES optional header lies inside its envelope");
+    check(!program_packets(bad, packets), "PES optional header lies inside its envelope");
     auto bad_audio = audio;
     bad_audio[8] = 2;
-    check(!program_packets(bad_audio), "private audio prefix must lie inside its payload");
+    check(!program_packets(bad_audio, packets), "private audio prefix must lie inside its payload");
     stream.back() = 1;
-    check(!program_packets(stream), "non-padding bytes cannot end the chunk");
+    check(!program_packets(stream, packets), "non-padding bytes cannot end the chunk");
+    check(program_packets(video, packets) && packets.size() == 1 && packets[0].payload.front() == 0x42,
+          "a new chunk replaces the previous packet list after an error");
 
     const std::array<uint8_t, 1> input{0x42};
     Unit padded(input.data(), input.size());
@@ -255,8 +257,8 @@ void real_pamf(const std::filesystem::path& path) {
     std::vector<uint8_t> first_packs(2048 * 64);
     check(bool(file.read(reinterpret_cast<char*>(first_packs.data()), static_cast<std::streamsize>(first_packs.size()))),
           "read representative real PES packs");
-    const auto packets = program_packets(first_packs);
-    check(packets && !packets->empty(), "validate representative real PES structures");
+    std::vector<ProgramPacket> packets;
+    check(program_packets(first_packs, packets) && !packets.empty(), "validate representative real PES structures");
     g_readers.clear();
 }
 

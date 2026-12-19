@@ -420,8 +420,9 @@ struct ProgramPacket {
     std::span<const uint8_t> payload;
 };
 
-std::expected<std::vector<ProgramPacket>, const char*> program_packets(std::span<const uint8_t> input) {
-    std::vector<ProgramPacket> packets;
+// A valid chunk is dispatched only after every packet has been checked.
+std::expected<void, const char*> program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
+    packets.clear();
     while (input.size() >= 4) {
         if (be32(input.data()) >> 8 != 1) return std::unexpected("missing start code");
         const uint8_t code = input[3];
@@ -451,17 +452,17 @@ std::expected<std::vector<ProgramPacket>, const char*> program_packets(std::span
     }
     if (std::ranges::any_of(input, [](uint8_t byte) { return byte != 0; }))
         return std::unexpected("incomplete start code");
-    return packets;
+    return {};
 }
 
-bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock) {
-    const auto packets = program_packets(input);
-    if (!packets) {
-        qilin::rt::log("film: %s", packets.error());
+bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock, std::vector<ProgramPacket>& packets) {
+    const auto parsed = program_packets(input, packets);
+    if (!parsed) {
+        qilin::rt::log("film: %s", parsed.error());
         return false;
     }
     std::vector<std::shared_ptr<Es>> streams;
-    for (const auto& [code, payload] : *packets) {
+    for (const auto& [code, payload] : packets) {
         if (d.closing) break;
         // A stream may be disabled while its callback runs.
         streams.clear();
@@ -493,12 +494,13 @@ void demuxer_thread(std::shared_ptr<Demuxer> d) {
     const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     std::unique_lock lock(g_mutex);
     d->worker = std::this_thread::get_id();
+    std::vector<ProgramPacket> packets;
     for (;;) {
         d->changed.wait(lock, [&] { return d->closing || !d->chunks.empty(); });
         if (d->closing) return;
         const auto [address, size, user] = d->chunks.front();
         d->user = user;
-        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock);
+        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets);
         if (d->closing) return;
         d->chunks.pop_front();
         store32(d->message, decoded ? 0 : 1);  // done or fatal input error

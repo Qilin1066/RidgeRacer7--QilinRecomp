@@ -250,6 +250,10 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
         }
         return;
     }
+    if (count == 1) {
+        run_method(s, method, load_be32(args), at, acts);
+        return;
+    }
     for (uint32_t i = 0; i < count;) {
         const uint32_t m = same ? method : method + 4 * i, left = count - i;
         if (const uint32_t run = m < 0x10000 ? kStateRun[m / 4] : 0) {

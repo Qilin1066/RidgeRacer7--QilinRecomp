@@ -1212,11 +1212,15 @@ void renderer_reload_texture_packs() {
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
 void renderer_set_original_display(bool original) { g_original_display.store(original, std::memory_order_relaxed); }
 std::atomic<float> g_widescreen{1.0f};
-std::atomic<uint32_t> g_display_width{0}, g_display_height{0};
+std::atomic<uint64_t> g_display_size{0};
+constexpr uint64_t display_size(uint32_t width, uint32_t height) { return (uint64_t{width} << 32) | height; }
+bool is_display_size(const Surface& surface) {
+    return g_display_size.load(std::memory_order_relaxed) == display_size(surface.width, surface.height);
+}
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
 float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
 void renderer_set_display_size(uint32_t width, uint32_t height) {
-    g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
+    g_display_size.store(display_size(width, height), std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
 constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
@@ -1802,8 +1806,7 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
 // A surface's image's pixels across to the game's: the render scale, and wider still where it is the display buffers'
 // size and the picture is wide (renderer_set_widescreen).
 void set_xk(const Renderer& r, SurfaceEntry& e) {
-    e.wide = r.wide > 1.0f && e.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-             e.desc.height == g_display_height.load(std::memory_order_relaxed);
+    e.wide = r.wide > 1.0f && is_display_size(e.desc);
     e.xk = static_cast<float>(r.scale) * (e.wide ? r.wide : 1.0f);
 }
 
@@ -3717,8 +3720,8 @@ void renderer_draw(const Draw& d) {
     open_rendering(r, &target, depth, false, false);
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.
-    if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.replaying && !three_d && target.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-        target.desc.height == g_display_height.load(std::memory_order_relaxed) && std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; })) {
+    if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.replaying && !three_d && is_display_size(target.desc) &&
+        std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; })) {
         fsr3_keep_hudless(r, target);
         open_rendering(r, &target, depth, false, false);
     }
@@ -3754,8 +3757,7 @@ void renderer_draw(const Draw& d) {
     float shift_x = 0.0f, shift_y = 0.0f;  // (in the viewport's pixels)
     const float inset_x = g_hud_inset_x.load(std::memory_order_relaxed), inset_y = g_hud_inset_y.load(std::memory_order_relaxed);
     HudRect place;
-    if (flat && (vs.inputs & 1u) && target.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-        target.desc.height == g_display_height.load(std::memory_order_relaxed) && hud_rect(d, window.push, place)) {
+    if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
         // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
         // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
         // menu on it together in the middle.)

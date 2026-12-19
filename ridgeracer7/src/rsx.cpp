@@ -267,15 +267,25 @@ private:
     }
     void note_read(uint32_t address, uint64_t bytes) {
         const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page) {
-            uint64_t& word = read_[page >> 6];
-            const uint64_t bit = uint64_t{1} << (page & 63);
-            if (!(word & bit)) word |= bit, read_pages_.push_back(static_cast<uint32_t>(page));
+        const uint32_t first = address >> kPageBits, last = static_cast<uint32_t>((end - 1) >> kPageBits);
+        const uint32_t first_block = first >> 6, last_block = last >> 6;
+        const auto mark = [&](uint32_t block, uint64_t mask) {
+            uint64_t& word = read_[block];
+            if (!word) read_words_.push_back(block);
+            word |= mask;
+        };
+        const uint64_t head = UINT64_MAX << (first & 63), tail = UINT64_MAX >> (63 - (last & 63));
+        if (first_block == last_block) {
+            mark(first_block, head & tail);
+            return;
         }
+        mark(first_block, head);
+        for (uint32_t block = first_block + 1; block < last_block; ++block) mark(block, UINT64_MAX);
+        mark(last_block, tail);
     }
     void clear_reads() {
-        for (const uint32_t page : read_pages_) read_[page >> 6] = 0;
-        read_pages_.clear();
+        for (const uint32_t block : read_words_) read_[block] = 0;
+        read_words_.clear();
     }
     void note_surface(const Surface& sf) {
         const uint64_t from = sf.address, to = from + uint64_t{sf.pitch ? sf.pitch : sf.width * 4} * sf.height;
@@ -299,7 +309,7 @@ private:
     std::deque<Item> items_;
     bool sleeping_ = false;
     std::vector<uint64_t> read_ = std::vector<uint64_t>((uint64_t{1} << (32 - kPageBits)) / 64);  // pages a draw not yet done reads
-    std::vector<uint32_t> read_pages_;
+    std::vector<uint32_t> read_words_;
     std::vector<std::pair<uint64_t, uint64_t>> surfaces_;
 };
 RenderThread g_render;

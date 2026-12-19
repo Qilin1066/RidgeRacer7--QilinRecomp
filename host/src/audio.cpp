@@ -20,7 +20,7 @@ namespace qilin::host {
 // What the card's thread sees of its requests (on_pull), for put() and take_paced_stats().
 struct AudioOut::Pulls {
     std::atomic<bool> expecting{false};  // sound is being put: the queue running dry is an underrun
-    std::atomic<uint32_t> pulls{0}, underruns{0}, last_frames{0};
+    std::atomic<uint32_t> reported_pulls{0}, underruns{0}, last_frames{0};
     std::atomic<uint32_t> alive{0};  // every request, never taken back to 0: a card that stops asking has stopped
     std::atomic<uint64_t> short_frames{0};
 };
@@ -39,7 +39,6 @@ struct StreamLock {
 void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     auto& p = *static_cast<AudioOut::Pulls*>(userdata);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
-    p.pulls.fetch_add(1, std::memory_order_relaxed);
     p.alive.fetch_add(1, std::memory_order_relaxed);
     p.last_frames.store(static_cast<uint32_t>(total / kFrameBytes), std::memory_order_relaxed);
     if (!p.expecting.load(std::memory_order_relaxed)) return;
@@ -350,7 +349,14 @@ void AudioOut::fade_out() {
 
 AudioOut::PacedStats AudioOut::take_paced_stats() {
     PacedStats s;
-    s.pulls = pulls_->pulls.exchange(0, std::memory_order_relaxed);
+    // Reuse the cumulative liveness counter, so a request only needs one atomic increment.
+    // Acquire the previous reader's snapshot before reading alive, including after a failed CAS.
+    uint32_t reported = pulls_->reported_pulls.load(std::memory_order_acquire);
+    uint32_t alive;
+    do {
+        alive = pulls_->alive.load(std::memory_order_relaxed);
+    } while (!pulls_->reported_pulls.compare_exchange_weak(reported, alive, std::memory_order_acq_rel, std::memory_order_acquire));
+    s.pulls = alive - reported;  // wraps in the same way as the old interval counter
     s.underruns = pulls_->underruns.exchange(0, std::memory_order_relaxed);
     s.short_frames = pulls_->short_frames.exchange(0, std::memory_order_relaxed);
     return s;

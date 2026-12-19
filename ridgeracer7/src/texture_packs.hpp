@@ -83,7 +83,8 @@ private:
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
     std::filesystem::path asked_load_, asked_dump_;
-    bool asked_ = false, dump_config_changed_ = false, retry_failed_dumps_ = false;
+    std::atomic<bool> asked_{false};  // settings are still read under asked_m_
+    bool dump_config_changed_ = false, retry_failed_dumps_ = false;
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
     std::unordered_map<std::string, std::filesystem::path> index_;
@@ -123,6 +124,7 @@ private:
         std::unique_ptr<PackImage> image;
     };
     std::vector<Loaded> done_;
+    std::atomic<bool> has_loaded_{false};  // results themselves are still moved under m_
     bool stop_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

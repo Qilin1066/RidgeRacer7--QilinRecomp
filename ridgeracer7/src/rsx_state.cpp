@@ -188,14 +188,15 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             uint32_t last = start;
             while (last < 512 && !(s.program[4 * last + 3] & 1)) ++last;
             if (last == 512) fatal("the vertex program from slot %u has no last instruction", start);
-            s.made_program.resize(size_t{last - start + 1} * 16);
-            for (size_t w = 0; w < s.made_program.size() / 4; ++w) {
+            auto program = std::make_shared<std::vector<uint8_t>>(size_t{last - start + 1} * 16);
+            for (size_t w = 0; w < program->size() / 4; ++w) {
                 const uint32_t big = std::byteswap(s.program[4 * start + w]);
-                std::memcpy(s.made_program.data() + 4 * w, &big, 4);
+                std::memcpy(program->data() + 4 * w, &big, 4);
             }
+            s.made_program = std::move(program);
             s.made_start = start, s.made_version = s.program_version;
         }
-        d.vertex_program.assign(s.made_program.begin(), s.made_program.end());
+        if (d.vertex_program != s.made_program) d.vertex_program = s.made_program;
     }
     // The fragment program: from its address to the instruction marked as the end, with its inline constants.
     {

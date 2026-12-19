@@ -14,6 +14,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64)
@@ -172,7 +173,7 @@ struct RsxState {
     // The vertex program as the last draw had it (gather_draw): from slot `made_start`, at `made_version`, as bytes.
     uint32_t made_start = UINT32_MAX;
     uint64_t made_version = 0;
-    std::vector<uint8_t> made_program;
+    std::shared_ptr<const std::vector<uint8_t>> made_program;
 
     uint32_t operator[](uint32_t method) const { return state[method / 4]; }
     float as_float(uint32_t method) const { return std::bit_cast<float>(state[method / 4]); }

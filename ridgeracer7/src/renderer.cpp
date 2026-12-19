@@ -3163,7 +3163,8 @@ void renderer_draw(const Draw& d) {
     // (A surface of no width or height draws nothing, as a clear of one does: it made a Vulkan image of 0 texels and
     // divided by its size for the window's mapping.)
     if (!d.color.width || !d.color.height) return;
-    const qilin::rt::TranslatedShader& vs = find_shader(d.vertex_program, true);
+    if (!d.vertex_program) fatal("an RSX draw has no vertex microcode");
+    const qilin::rt::TranslatedShader& vs = find_shader(*d.vertex_program, true);
     const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
     if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next

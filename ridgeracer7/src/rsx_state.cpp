@@ -189,12 +189,10 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             if (uint64_t{address} + offset + 16 > (uint64_t{1} << 32))
                 fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
             const uint8_t* p = g.memory + address + offset;
-            const auto word = [&](unsigned i) {
-                const uint32_t w = load_be32(p + 4 * i);
-                return (w << 16) | (w >> 16);
-            };
-            const bool end = word(0) & 1, branch = word(2) >> 31;
-            const bool constant = !branch && ((word(1) & 3) == 2 || (word(2) & 3) == 2 || (word(3) & 3) == 2);
+            // Fragment words exchange their 16-bit halves. Only these bytes carry the end bit,
+            // branch bit and source kinds used to find the instruction length.
+            const bool end = (p[1] & 1) != 0, branch = (p[10] & 0x80) != 0;
+            const bool constant = !branch && ((p[5] & 3) == 2 || (p[9] & 3) == 2 || (p[13] & 3) == 2);
             offset += constant ? 32 : 16;
             if (end) break;
             if (offset > 0x10000) fatal("the fragment program at %08x has no end in 64 KiB", address);

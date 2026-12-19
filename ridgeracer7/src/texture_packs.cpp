@@ -126,7 +126,7 @@ void TexturePacks::reload() {
 
 bool TexturePacks::update() {
     {
-        const std::lock_guard lock(asked_m_);
+        std::unique_lock lock(asked_m_);
         if (asked_) {
             asked_ = false;
             if (dump_config_changed_) {
@@ -147,6 +147,8 @@ bool TexturePacks::update() {
                 }
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
             }
+            // The active paths and index belong to the RSX thread. Settings changes during the scan stay pending.
+            lock.unlock();
 
             index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
             // Index replacements in the load folder and its subdirectories.

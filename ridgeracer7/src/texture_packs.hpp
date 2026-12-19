@@ -12,10 +12,12 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -100,11 +102,11 @@ private:
     std::filesystem::path load_, dump_;
     TextureIndex index_;
     struct Ready {
+        std::string name;
         std::unique_ptr<PackImage> image;
-        uint64_t used = 0;  // use_ when it was last taken
     };
-    std::unordered_map<std::string, Ready> ready_;
-    uint64_t use_ = 0;
+    std::list<Ready> ready_order_;  // least recently used first; the lookup's keys view these names
+    std::unordered_map<std::string_view, std::list<Ready>::iterator> ready_;
     size_t held_bytes_ = 0, budget_ = size_t{1} << 30;
     void keep_within_budget();
     std::atomic<uint32_t> most_side_{0};

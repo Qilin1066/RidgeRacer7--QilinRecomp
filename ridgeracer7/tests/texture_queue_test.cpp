@@ -243,6 +243,7 @@ int main(int argc, char** argv) {
         std::lock_guard lock(mutex);
         reads_before = reads;
     }
+    check(packs.replacement(kept[1], false) != nullptr, "the replacement to refresh was not ready");
     check(!packs.replacement(kept[0], false), "a replacement let go was still drawn");
     for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(kept[0]) && std::chrono::steady_clock::now() < until;) {
         std::this_thread::sleep_for(1ms);
@@ -252,6 +253,7 @@ int main(int argc, char** argv) {
         std::lock_guard lock(mutex);
         check(packs.ready(kept[0]) && reads == reads_before + 1, "a replacement let go wasn't read again when drawn again");
     }
+    check(packs.ready(kept[1]) && !packs.ready(kept[2]), "using a replacement did not move it ahead of the oldest entry");
 
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();

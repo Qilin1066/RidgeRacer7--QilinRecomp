@@ -231,7 +231,7 @@ bool TexturePacks::update() {
         lock.unlock();
 
         if (reindex) {
-            index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
+            index_.clear(), ready_.clear(), ready_order_.clear(), requested_.clear(), held_bytes_ = 0;
             if (!load_.empty()) work_.notify_one();
         }
         if (!dump_.empty()) {
@@ -265,10 +265,23 @@ bool TexturePacks::update() {
         }
         for (Loaded& loaded : done)
             if (loaded.generation == generation) {
-                Ready& r = ready_[loaded.name];
-                if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
-                held_bytes_ += loaded.image->pixels.size() * sizeof(uint32_t);
-                r.image = std::move(loaded.image), r.used = ++use_;
+                const size_t bytes = loaded.image->pixels.size() * sizeof(uint32_t);
+                if (const auto found = ready_.find(loaded.name); found != ready_.end()) {
+                    auto item = found->second;
+                    held_bytes_ -= item->image->pixels.size() * sizeof(uint32_t);
+                    item->image = std::move(loaded.image);
+                    ready_order_.splice(ready_order_.end(), ready_order_, item);
+                } else {
+                    ready_order_.push_back({std::move(loaded.name), std::move(loaded.image)});
+                    const auto item = std::prev(ready_order_.end());
+                    try {
+                        ready_.emplace(item->name, item);
+                    } catch (...) {
+                        ready_order_.pop_back();
+                        throw;
+                    }
+                }
+                held_bytes_ += bytes;
             }
     }
     keep_within_budget();
@@ -276,19 +289,21 @@ bool TexturePacks::update() {
 }
 
 void TexturePacks::keep_within_budget() {
-    // (Rarely past it, and then a few at a time: a look through them all for the one drawn longest ago is cheap enough.)
     while (held_bytes_ > budget_ && ready_.size() > 1) {
-        auto oldest = ready_.begin();
-        for (auto it = ready_.begin(); it != ready_.end(); ++it)
-            if (it->second.used < oldest->second.used) oldest = it;
-        held_bytes_ -= oldest->second.image->pixels.size() * sizeof(uint32_t);
-        requested_.erase(oldest->first);  // (asked for again when next drawn)
-        ready_.erase(oldest);
+        const Ready& oldest = ready_order_.front();
+        held_bytes_ -= oldest.image->pixels.size() * sizeof(uint32_t);
+        requested_.erase(oldest.name);  // (asked for again when next drawn)
+        ready_.erase(oldest.name);
+        ready_order_.pop_front();
     }
 }
 
 const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
-    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.used = ++use_, it->second.image.get();
+    if (const auto it = ready_.find(name); it != ready_.end()) {
+        ready_order_.splice(ready_order_.end(), ready_order_, it->second);
+        ++replaced_;
+        return it->second->image.get();
+    }
     const auto file = index_.find(name);
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {

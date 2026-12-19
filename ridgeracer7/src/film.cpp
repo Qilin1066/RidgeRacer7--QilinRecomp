@@ -879,6 +879,7 @@ void cellVdecDecodeAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
     d->units.emplace_back(guest_memory() + address, size);
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1218,6 +1219,7 @@ void cellAdecDecodeAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
     d->units.emplace_back(frame, size);
     d->changed.notify_all();
     c.r[3] = kOk;

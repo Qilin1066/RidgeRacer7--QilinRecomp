@@ -303,6 +303,16 @@ void decoder_guards() {
     c.r[3] = 1; c.r[4] = 0; c.r[5] = 0x1a80;
     cellVdecDecodeAu(c);
     check(c.r[3] == kVdecAu && vdec->units.empty(), "access unit size must fit FFmpeg's signed packet size");
+    store32(0x1a84, 16);
+    vdec->closing = true;
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecSequence && vdec->units.empty(), "closing video decoders refuse new work");
+    vdec->closing = false;
+    vdec->ending = true;
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecSequence && vdec->units.empty(), "draining video decoders refuse new work");
     g_decoders.clear();
 
     auto adec = std::make_shared<SoundDecoder>();
@@ -330,6 +340,16 @@ void decoder_guards() {
     c.r[3] = 1;
     cellAdecDecodeAu(c);
     check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
+    adec->units.clear();
+    adec->closing = true;
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecSequence && adec->units.empty(), "closing audio decoders refuse new work");
+    adec->closing = false;
+    adec->ending = true;
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecSequence && adec->units.empty(), "draining audio decoders refuse new work");
     g_sound.clear();
 }
 template <typename DecoderMap>

@@ -1236,12 +1236,14 @@ std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
     g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
 }
-std::atomic<unsigned> g_hud{0};                         // renderer_set_hud
-std::atomic<float> g_hud_inset_x{0.0f}, g_hud_inset_y{0.0f};
+// Insets in [0, 0.25] leave the two top bits free for the placement mode.
+constexpr unsigned kHudModeShift = 62;
+constexpr uint32_t kHudInsetMask = 0x3fffffffu;
+std::atomic<uint64_t> g_hud_options{0};
 void renderer_set_hud(unsigned mode, float inset_x, float inset_y) {
-    g_hud.store(std::min(mode, 2u), std::memory_order_relaxed);
-    g_hud_inset_x.store(std::clamp(inset_x, 0.0f, 0.25f), std::memory_order_relaxed);
-    g_hud_inset_y.store(std::clamp(inset_y, 0.0f, 0.25f), std::memory_order_relaxed);
+    const auto inset_bits = [](float value) { return std::bit_cast<uint32_t>(std::min(0.25f, std::max(0.0f, value))); };
+    const uint64_t options = (uint64_t{std::min(mode, 2u)} << kHudModeShift) | (uint64_t{inset_bits(inset_x)} << 32) | inset_bits(inset_y);
+    g_hud_options.store(options, std::memory_order_relaxed);
 }
 
 namespace {
@@ -3738,7 +3740,8 @@ void renderer_draw(const Draw& d) {
     std::array<float, 8> vertex_push = window.push;
     // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
     const bool flat = vs.constants_end - vs.constants_first < 4;
-    const unsigned hud = g_hud.load(std::memory_order_relaxed);
+    const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
+    const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
     if (target.wide) {
         vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
         bool from_memory = false;
@@ -3755,7 +3758,8 @@ void renderer_draw(const Draw& d) {
     // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
     // edge of a wider picture and in by the insets.
     float shift_x = 0.0f, shift_y = 0.0f;  // (in the viewport's pixels)
-    const float inset_x = g_hud_inset_x.load(std::memory_order_relaxed), inset_y = g_hud_inset_y.load(std::memory_order_relaxed);
+    const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
+    const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
     HudRect place;
     if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
         // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an

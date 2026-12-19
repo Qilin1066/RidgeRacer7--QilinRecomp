@@ -582,6 +582,22 @@ void decode_swizzled_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint
 #if defined(_MSC_VER)
 __declspec(noinline)
 #endif
+void decode_b8_strip(const uint8_t* level, uint8_t* rgba, uint32_t count, uint32_t mask, uint32_t fill) {
+    const auto keep = _mm_set1_epi32(std::bit_cast<int32_t>(mask));
+    const auto opaque = _mm_set1_epi32(std::bit_cast<int32_t>(fill));
+    for (uint32_t i = 0; i < count; i += 4) {
+        int32_t packed;
+        std::memcpy(&packed, level + i, sizeof packed);
+        const auto bytes = _mm_cvtsi32_si128(packed);
+        const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
+        const auto pixels = _mm_or_si128(_mm_and_si128(_mm_unpacklo_epi16(pairs, pairs), keep), opaque);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba + size_t{i} * 4), pixels);
+    }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
 void decode_b8_tiles(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t mask, uint32_t fill) {
     const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
     const size_t xmask = swizzled(w - 2, 0, lw, lh), ymask = swizzled(0, h - 2, lw, lh);
@@ -638,6 +654,10 @@ void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint
     }
     const uint32_t mask = std::bit_cast<uint32_t>(keep), fill = std::bit_cast<uint32_t>(opaque);
 #if defined(__SSE2__) || defined(_M_X64)
+    if (!linear && (w == 1 || h == 1) && w * h >= 4) {
+        decode_b8_strip(level, rgba, w * h, mask, fill);
+        return;
+    }
     if (!linear && w >= 2 && h >= 2) {
         decode_b8_tiles(level, rgba, w, h, mask, fill);
         return;

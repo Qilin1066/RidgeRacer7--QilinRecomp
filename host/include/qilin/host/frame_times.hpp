@@ -71,7 +71,7 @@ public:
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         const size_t slowest = std::max<size_t>(1, count_ / 100);
-        std::array<float, kWindow / 100> slow_times;
+        std::array<float, kWindow / 100> slow_times{};
         std::partial_sort_copy(ring_.begin(), end, slow_times.begin(), slow_times.begin() + slowest, std::greater<float>());
         s.worst_ms = slow_times[0];
         const auto low = [&](size_t per_thousand) {

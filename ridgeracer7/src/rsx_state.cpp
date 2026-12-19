@@ -111,9 +111,13 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.two_sided = state(0x142c) != 0;
     // User clip planes (SET_USER_CLIP_PLANE_CONTROL: a plane's test in each of the low six nibbles, 0 off, 1 LT, 2 GE).
     d.clip_planes = state(0x1478);
-    for (unsigned n = 0; n < 8; ++n)
-        if (const uint32_t test = (d.clip_planes >> (4 * n)) & 0xf; test > 2 || (n >= 6 && test))
-            fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", n, test, at);
+    // The top two nibbles must be zero. In each other nibble, only one of bits 0 and 1 may be set.
+    const uint32_t invalid_planes = (d.clip_planes & 0xffccccccu) | (d.clip_planes & (d.clip_planes << 1) & 0x00222222u);
+    if (invalid_planes) {
+        const unsigned plane = static_cast<unsigned>(std::countr_zero(invalid_planes)) / 4;
+        const uint32_t test = (d.clip_planes >> (4 * plane)) & 0xf;
+        fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", plane, test, at);
+    }
     if (state(0x147c)) fatal("a draw with polygon stipple, which the renderer doesn't take yet (at offset %08x)", at);
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;

@@ -157,12 +157,20 @@ namespace spu {
 // Where SPU byte `a` of the local store is.
 inline constexpr uint32_t kLsSwizzle = std::endian::native == std::endian::little ? 3u : 0u;
 constexpr uint32_t ls_index(uint32_t a) { return a ^ kLsSwizzle; }
-// Sixteen bytes with each word's four reversed, by the host's byte shuffle (SSSE3, NEON), for the local store's copies.
+// Sixteen bytes with each word's four reversed for local-store copies.
 #if QILIN_SPU_SSSE3
 #define QILIN_SPU_SWAP16 1
 inline void swap_words16(uint8_t* to, const uint8_t* from) {
     const __m128i reversed = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(from)), reversed));
+}
+#elif QILIN_SPU_SSE2
+#define QILIN_SPU_SWAP16 1
+inline void swap_words16(uint8_t* to, const uint8_t* from) {
+    const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from));
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+    constexpr int order = _MM_SHUFFLE(2, 3, 0, 1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, order), order));
 }
 #elif QILIN_SPU_NEON
 #define QILIN_SPU_SWAP16 1

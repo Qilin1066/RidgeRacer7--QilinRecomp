@@ -131,13 +131,23 @@ inline void mix_block(const uint8_t* block, uint32_t channels, float level, doub
 #endif
 }
 
+template <int ramp>
+inline float fade_gain(size_t frame, size_t frames) {
+    if constexpr (ramp == 0) {
+        return 1.0f;
+    } else {
+        const float progress = float(frame + 1) / float(frames);
+        return ramp > 0 ? progress : 1.0f - progress;
+    }
+}
+
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades
 // in (after a pause or the port's start, so that the sound's first step doesn't click), 0 neither.
 template <int ramp>
 inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     uint32_t clipped = 0;
     for (size_t i = 0; i < frames; ++i) {
-        const float k = ramp == 0 ? 1.0f : ramp > 0 ? float(i + 1) / float(frames) : 1.0f - float(i + 1) / float(frames);
+        const float k = fade_gain<ramp>(i, frames);
         for (size_t j = 0; j < 2; ++j) {
             const double v = mix[2 * i + j] * k;
             if (!(std::fabs(v) <= 1.0f)) ++clipped;  // (a NaN counts, and becomes 0)
@@ -152,13 +162,15 @@ inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     return clipped;
 }
 #if defined(__SSE2__) || defined(_M_X64)
-inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t frames) {
+template <int ramp>
+inline uint32_t convert_s16_sse2(const double* mix, int16_t* out, size_t frames) {
     const __m128d one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
     const __m128d minus_one = _mm_set1_pd(-1.0);
     const __m128 scale = _mm_set1_ps(32767.0f);
     uint32_t clipped = 0;
-    const auto limited = [&](const double* in) {
-        const __m128d samples = _mm_loadu_pd(in);
+    const auto limited = [&](size_t at) {
+        __m128d samples = _mm_loadu_pd(mix + 2 * at);
+        if constexpr (ramp != 0) samples = _mm_mul_pd(samples, _mm_set1_pd(fade_gain<ramp>(at, frames)));
         const __m128d ordered = _mm_cmpord_pd(samples, samples);
         const __m128d samples_or_zero = _mm_and_pd(samples, ordered);
         const auto over = _mm_cmpgt_pd(_mm_andnot_pd(sign, samples_or_zero), one);
@@ -168,8 +180,8 @@ inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t fram
     };
     size_t frame = 0;
     for (; frame + 1 < frames; frame += 2) {
-        const __m128 first = limited(mix + 2 * frame);
-        const __m128 second = limited(mix + 2 * frame + 2);
+        const __m128 first = limited(frame);
+        const __m128 second = limited(frame + 1);
         const __m128 scaled = _mm_mul_ps(_mm_movelh_ps(first, second), scale);
         const __m128i truncated = _mm_cvttps_epi32(scaled);
         // Truncation leaves an exactly representable fraction. Test it directly so values below half stay below it.
@@ -179,19 +191,22 @@ inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t fram
         const __m128i pcm = _mm_add_epi32(truncated, _mm_and_si128(round, step));
         _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * frame), _mm_packs_epi32(pcm, _mm_setzero_si128()));
     }
-    if (frame < frames) clipped += convert_s16<0>(mix + 2 * frame, out + 2 * frame, 1);
+    // The final frame uses the endpoint gain, also reached by a one-frame ramp.
+    if (frame < frames) clipped += convert_s16<ramp>(mix + 2 * frame, out + 2 * frame, 1);
     return clipped;
 }
 #endif
 
 inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
 #if defined(__SSE2__) || defined(_M_X64)
-    if (ramp == 0) return convert_s16_unfaded(mix, out, frames);
+    if (ramp == 0) return convert_s16_sse2<0>(mix, out, frames);
+    if (ramp > 0) return convert_s16_sse2<1>(mix, out, frames);
+    return convert_s16_sse2<-1>(mix, out, frames);
 #else
     if (ramp == 0) return convert_s16<0>(mix, out, frames);
-#endif
     if (ramp > 0) return convert_s16<1>(mix, out, frames);
     return convert_s16<-1>(mix, out, frames);
+#endif
 }
 
 }  // namespace rr7::audio

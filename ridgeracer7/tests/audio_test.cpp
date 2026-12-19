@@ -423,6 +423,10 @@ void blocks() {
     odd.back() = 42;
     check(audio::to_s16(tail, odd.data(), 3) == 2 && odd == (std::array<int16_t, 7>{0, 16384, -16384, 32767, 32767, 0, 42}),
           "PCM conversion handles an odd frame count and leaves the next sample untouched");
+    check(audio::to_s16(tail, odd.data(), 3, 1) == 2 && odd == (std::array<int16_t, 7>{0, 5461, -10922, 21845, 32767, 0, 42}),
+          "an odd fade in reaches full gain at its last frame");
+    check(audio::to_s16(tail, odd.data(), 3, -1) == 2 && odd == (std::array<int16_t, 7>{0, 10922, -5461, 10922, 0, 0, 42}),
+          "an odd fade out reaches silence at its last frame");
 }
 
 }  // namespace

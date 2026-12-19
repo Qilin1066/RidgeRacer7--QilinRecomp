@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <system_error>
+#include <utility>
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -115,6 +116,8 @@ TexturePacks::~TexturePacks() {
         const std::lock_guard lock(m_);
         // Finish requested dumps before joining; obsolete loads need no shutdown I/O.
         std::erase_if(queue_, [](const Job& job) { return !job.save; });
+        scan_request_.reset();
+        load_generation_.fetch_add(1, std::memory_order_relaxed);
         stop_ = true;
     }
     work_.notify_all();
@@ -145,6 +148,57 @@ void TexturePacks::reload() {
     asked_.store(true, std::memory_order_release);
 }
 
+TexturePacks::TextureIndex TexturePacks::scan_index(const ScanRequest& scan) const {
+    TextureIndex index;
+    std::error_code ec;
+    if (load_generation_.load(std::memory_order_relaxed) != scan.generation ||
+        !std::filesystem::is_directory(scan.folder, ec)) return index;
+    // PNG files whose names aren't a replacement's: counted, and the first named, so a pack's author can see
+    // why a texture isn't replaced (a renamed file, a hash of another tool's).
+    size_t misnamed = 0;
+    std::string first_misnamed;
+    const auto options = std::filesystem::directory_options::skip_permission_denied;
+    for (auto it = std::filesystem::recursive_directory_iterator(scan.folder, options, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (load_generation_.load(std::memory_order_relaxed) != scan.generation) return {};
+        // (Its own error: one entry that can't be looked at must not end the scan, as the loop's ec would.)
+        std::error_code entry_error;
+        if (!it->is_regular_file(entry_error)) continue;
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        const std::string file = qilin::utf8_path(it->path().filename());
+        if (!pack_hash(file, w, h, hash)) {
+            std::string ext = qilin::utf8_path(it->path().extension());
+            for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ext == ".png") {
+                if (!misnamed++) first_misnamed = qilin::utf8_path(it->path().lexically_relative(scan.folder));
+            }
+            continue;
+        }
+        const std::string name = pack_name(w, h, hash);
+        if (const auto [at, fresh] = index.emplace(name, it->path()); !fresh) {
+            auto ignored = it->path();
+            const auto current = at->second.lexically_relative(scan.folder);
+            const auto candidate = ignored.lexically_relative(scan.folder);
+            const auto current_depth = std::distance(current.begin(), current.end());
+            const auto candidate_depth = std::distance(candidate.begin(), candidate.end());
+            if (candidate_depth < current_depth || (candidate_depth == current_depth && candidate < current))
+                std::swap(at->second, ignored);
+            qilin::rt::log("texture packs: using %s; ignoring duplicate %s",
+                           qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
+        }
+    }
+    if (ec)
+        qilin::rt::log("texture packs: the search of %s stopped early (%s): replacements past there aren't used",
+                       qilin::utf8_path(scan.folder).c_str(), ec.message().c_str());
+    qilin::rt::log("texture packs: %zu replacements in %s", index.size(), qilin::utf8_path(scan.folder).c_str());
+    if (misnamed)
+        qilin::rt::log("texture packs: %zu PNG file%s not named <width>x<height>_<16 hex digits>.png, as the dump names "
+                       "them, so not used (%s%s)", misnamed, misnamed == 1 ? " is" : "s are", first_misnamed.c_str(),
+                       misnamed > 1 ? ", ..." : "");
+    return index;
+}
+
 bool TexturePacks::update() {
     if (asked_.load(std::memory_order_acquire)) {
         std::unique_lock lock(asked_m_);
@@ -167,62 +221,21 @@ bool TexturePacks::update() {
                 retry_failed_dumps_ = false;
             }
             if (reindex) {
-                ++load_generation_;
+                const uint64_t generation = load_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
                 std::erase_if(queue_, [](const Job& job) { return !job.save; });
+                if (load_.empty()) scan_request_.reset();
+                else scan_request_ = ScanRequest{generation, load_};
             }
         }
         // The active paths and index belong to the RSX thread. Settings changes during the scan stay pending.
         lock.unlock();
 
-        if (reindex) index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
-        // Index replacements in the load folder and its subdirectories.
-        std::error_code ec;
-        if (reindex && !load_.empty() && std::filesystem::is_directory(load_, ec)) {
-            // PNG files whose names aren't a replacement's: counted, and the first named, so a pack's author can see
-            // why a texture isn't replaced (a renamed file, a hash of another tool's).
-            size_t misnamed = 0;
-            std::string first_misnamed;
-            const auto options = std::filesystem::directory_options::skip_permission_denied;
-            for (auto it = std::filesystem::recursive_directory_iterator(load_, options, ec);
-                 !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                // (Its own error: one entry that can't be looked at must not end the scan, as the loop's ec would.)
-                std::error_code entry_error;
-                if (!it->is_regular_file(entry_error)) continue;
-                uint32_t w = 0, h = 0;
-                uint64_t hash = 0;
-                const std::string file = qilin::utf8_path(it->path().filename());
-                if (!pack_hash(file, w, h, hash)) {
-                    std::string ext = qilin::utf8_path(it->path().extension());
-                    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    if (ext == ".png") {
-                        if (!misnamed++) first_misnamed = qilin::utf8_path(it->path().lexically_relative(load_));
-                    }
-                    continue;
-                }
-                const std::string name = pack_name(w, h, hash);
-                if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
-                    auto ignored = it->path();
-                    const auto current = at->second.lexically_relative(load_);
-                    const auto candidate = ignored.lexically_relative(load_);
-                    const auto current_depth = std::distance(current.begin(), current.end());
-                    const auto candidate_depth = std::distance(candidate.begin(), candidate.end());
-                    if (candidate_depth < current_depth || (candidate_depth == current_depth && candidate < current))
-                        std::swap(at->second, ignored);
-                    qilin::rt::log("texture packs: using %s; ignoring duplicate %s",
-                                   qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
-                }
-            }
-            if (ec)
-                qilin::rt::log("texture packs: the search of %s stopped early (%s): replacements past there aren't used",
-                               qilin::utf8_path(load_).c_str(), ec.message().c_str());
-            qilin::rt::log("texture packs: %zu replacements in %s", index_.size(), qilin::utf8_path(load_).c_str());
-            if (misnamed)
-                qilin::rt::log("texture packs: %zu PNG file%s not named <width>x<height>_<16 hex digits>.png, as the dump names "
-                               "them, so not used (%s%s)", misnamed, misnamed == 1 ? " is" : "s are", first_misnamed.c_str(),
-                               misnamed > 1 ? ", ..." : "");
+        if (reindex) {
+            index_.clear(), ready_.clear(), requested_.clear(), held_bytes_ = 0;
+            if (!load_.empty()) work_.notify_one();
         }
         if (!dump_.empty()) {
-            ec.clear();
+            std::error_code ec;
             std::filesystem::create_directories(dump_, ec);
             if (ec) {
                 qilin::rt::log("texture packs: cannot use dump folder %s (%s): no textures are dumped", qilin::utf8_path(dump_).c_str(),
@@ -234,16 +247,24 @@ bool TexturePacks::update() {
         }
         return true;
     }
-    // Replacements read since: kept for their names (those read for an earlier generation dropped).
-    if (has_loaded_.load(std::memory_order_acquire)) {
+    // Only publish the worker's index and replacements for the current load generation.
+    bool indexed = false;
+    if (has_results_.load(std::memory_order_acquire)) {
+        std::optional<ScanResult> scan;
         std::vector<Loaded> done;
         {
             const std::lock_guard lock(m_);
+            scan = std::exchange(scan_result_, std::nullopt);
             done.swap(done_);
-            has_loaded_.store(false, std::memory_order_relaxed);
+            has_results_.store(false, std::memory_order_relaxed);
+        }
+        const uint64_t generation = load_generation_.load(std::memory_order_relaxed);
+        if (scan && scan->generation == generation) {
+            index_ = std::move(scan->index);
+            if (!index_.empty()) ++generation_, indexed = true;
         }
         for (Loaded& loaded : done)
-            if (loaded.generation == load_generation_) {
+            if (loaded.generation == generation) {
                 Ready& r = ready_[loaded.name];
                 if (r.image) held_bytes_ -= r.image->pixels.size() * sizeof(uint32_t);
                 held_bytes_ += loaded.image->pixels.size() * sizeof(uint32_t);
@@ -251,7 +272,7 @@ bool TexturePacks::update() {
             }
     }
     keep_within_budget();
-    return false;
+    return indexed;
 }
 
 void TexturePacks::keep_within_budget() {
@@ -272,7 +293,7 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {
         const std::lock_guard lock(m_);
-        queue_.push_back(Job{load_generation_, name, file->second, mipmapped, false, 0, 0, {}});
+        queue_.push_back(Job{load_generation_.load(std::memory_order_relaxed), name, file->second, mipmapped, false, 0, 0, {}});
     }
     work_.notify_one();
     return nullptr;
@@ -315,13 +336,32 @@ bool TexturePacks::retry_dump(const std::string& name) {
 
 void TexturePacks::run() {
     for (;;) {
+        std::optional<ScanRequest> scan;
         Job job;
         {
             std::unique_lock lock(m_);
-            work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            work_.wait(lock, [&] { return stop_ || scan_request_ || !queue_.empty(); });
             if (stop_ && queue_.empty()) return;
-            job = std::move(queue_.front());
-            queue_.pop_front();
+            scan = std::exchange(scan_request_, std::nullopt);
+            if (!scan) {
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+        }
+        if (scan) {
+            try {
+                TextureIndex index = scan_index(*scan);
+                const std::lock_guard lock(m_);
+                if (scan->generation == load_generation_.load(std::memory_order_relaxed)) {
+                    scan_result_ = ScanResult{scan->generation, std::move(index)};
+                    has_results_.store(true, std::memory_order_release);
+                }
+            } catch (const std::filesystem::filesystem_error&) {
+                qilin::rt::log("texture packs: could not index the replacement folder after a filesystem error");
+            } catch (const std::bad_alloc&) {
+                qilin::rt::log("texture packs: could not index the replacement folder after a memory allocation failed");
+            }
+            continue;
         }
         std::string error;
         if (job.save) {
@@ -357,7 +397,7 @@ void TexturePacks::run() {
             }
             const std::lock_guard lock(m_);
             done_.push_back({job.generation, std::move(job.name), std::move(image)});
-            has_loaded_.store(true, std::memory_order_release);
+            has_results_.store(true, std::memory_order_release);
         } catch (const std::filesystem::filesystem_error&) {
             qilin::rt::log("texture packs: a replacement was skipped after a filesystem error");
         } catch (const std::bad_alloc&) {

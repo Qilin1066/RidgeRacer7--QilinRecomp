@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -49,8 +50,8 @@ public:
     void reload();
 
     // ---- The RSX's thread ----
-    // Takes up a change: the load folder indexed again, what was read dropped. True when anything changed (every
-    // texture is then looked at again: generation()).
+    // Applies settings and takes any finished index or images from the worker. True when settings or the index change
+    // (every texture is then looked at again: generation()).
     bool update();
     uint64_t generation() const { return generation_; }
     bool active() const { return !index_.empty() || !dump_.empty(); }
@@ -78,7 +79,17 @@ public:
     size_t held_bytes() const { return held_bytes_; }
 
 private:
+    using TextureIndex = std::unordered_map<std::string, std::filesystem::path>;
+    struct ScanRequest {
+        uint64_t generation;
+        std::filesystem::path folder;
+    };
+    struct ScanResult {
+        uint64_t generation;
+        TextureIndex index;
+    };
     void run();
+    TextureIndex scan_index(const ScanRequest& scan) const;
 
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
@@ -87,7 +98,7 @@ private:
     bool dump_config_changed_ = false, retry_failed_dumps_ = false;
     // The RSX's thread's.
     std::filesystem::path load_, dump_;
-    std::unordered_map<std::string, std::filesystem::path> index_;
+    TextureIndex index_;
     struct Ready {
         std::unique_ptr<PackImage> image;
         uint64_t used = 0;  // use_ when it was last taken
@@ -101,7 +112,8 @@ private:
     std::atomic<size_t> dropped_count_{0};
     static constexpr size_t kDumpBacklog = size_t{64} << 20;
     uint64_t generation_ = 0;
-    uint64_t load_generation_ = 0;  // dump path changes invalidate renderer lookups, but leave load jobs valid
+    // A dump path change leaves the active load generation valid. The worker checks this to abandon obsolete scans.
+    std::atomic<uint64_t> load_generation_{0};
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.
     struct Job {
@@ -124,7 +136,9 @@ private:
         std::unique_ptr<PackImage> image;
     };
     std::vector<Loaded> done_;
-    std::atomic<bool> has_loaded_{false};  // results themselves are still moved under m_
+    std::optional<ScanRequest> scan_request_;
+    std::optional<ScanResult> scan_result_;
+    std::atomic<bool> has_results_{false};  // results themselves are still moved under m_
     bool stop_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

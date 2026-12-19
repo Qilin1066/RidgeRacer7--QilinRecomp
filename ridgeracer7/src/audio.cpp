@@ -220,12 +220,13 @@ void mixer() {
             }
             continue;
         }
-        bool ready;
-        {
+        const int64_t woke_at = now_ns();
+        bool ready = false;
+        if (woke_at >= pacer.due()) {
             const std::lock_guard lock(g_mutex);
             ready = blocks_ready();
         }
-        const qilin::host::AudioPacer::Step step = pacer.step(now_ns(), ready);
+        const qilin::host::AudioPacer::Step step = pacer.step(woke_at, ready);
         if (step.kind == qilin::host::AudioPacer::Step::Kind::wait) {
             qilin::host::sleep_precisely_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(step.until))));
             continue;

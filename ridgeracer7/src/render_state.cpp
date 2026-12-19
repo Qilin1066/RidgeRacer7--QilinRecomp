@@ -13,6 +13,14 @@
 #define RR7_INDICES_NEON 1
 #endif
 
+#if defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <smmintrin.h>
+#define RR7_INDICES_SSE41 1
+#if !defined(__SSE4_1__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7 {
 
 template <class Index>
@@ -80,6 +88,50 @@ static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t co
 }
 #endif
 
+#if defined(RR7_INDICES_SSE41)
+static bool can_use_unsigned_index_minmax() {
+#if defined(__SSE4_1__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        constexpr int required = (1 << 19) | (1 << 9);  // SSE4.1 min/max and SSSE3 byte shuffle
+        return (features[2] & required) == required;
+    }();
+    return supported;
+#endif
+}
+
+static IndexRange read_indices32_sse41(uint32_t* out, const uint8_t* from, uint32_t count, bool restart,
+                                       uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const auto marker = _mm_set1_epi32(std::bit_cast<int32_t>(restart_index));
+    const auto restart_on = _mm_set1_epi32(restart ? -1 : 0);
+    __m128i low = _mm_set1_epi32(-1), high = _mm_setzero_si128(), found = _mm_setzero_si128();
+    uint32_t i = 0;
+    for (; count - i >= 4; i += 4) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 4));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = _mm_and_si128(_mm_cmpeq_epi32(v, marker), restart_on);
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), marked);
+        low = _mm_min_epu32(low, marked);
+        high = _mm_max_epu32(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0x4e));
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0xb1));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0x4e));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0xb1));
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 4, count - i, false, restart, restart_index);
+    range.lowest = std::min(range.lowest, static_cast<uint32_t>(_mm_cvtsi128_si32(low)));
+    range.highest = std::max(range.highest, static_cast<uint32_t>(_mm_cvtsi128_si32(high)));
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+#endif
+
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
     // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)
@@ -90,6 +142,10 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
         if (restart && restart_index <= UINT16_MAX) return read_indices16<true>(out, from, count, restart_index);
         return read_indices16<false>(out, from, count, restart_index);
     }
+#if defined(RR7_INDICES_SSE41)
+    if (count >= 16 && can_use_unsigned_index_minmax())
+        return read_indices32_sse41(out, from, count, restart, restart_index);
+#endif
     // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
     const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
     const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();

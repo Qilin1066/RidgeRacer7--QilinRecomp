@@ -994,13 +994,15 @@ bool Display::poll() {
         }
     }
     // (The mouse's buttons only while it is over this window: a click on another window isn't the game's.)
-    const SDL_MouseButtonFlags mouse = SDL_GetMouseFocus() == d.window ? ((SDL_GetMouseState(nullptr, nullptr) & ~d.consumed_mouse) | mouse_pressed) : SDL_MouseButtonFlags{0};
+    const bool mouse_here = SDL_GetMouseFocus() == d.window;
+    const SDL_MouseButtonFlags physical_mouse = mouse_here ? SDL_GetMouseState(nullptr, nullptr) : 0;
+    const SDL_MouseButtonFlags mouse = mouse_here ? (physical_mouse & ~d.consumed_mouse) | mouse_pressed : 0;
     if (mouse & SDL_BUTTON_LMASK) b |= kPadClick;
     d.mouse_right = (mouse & SDL_BUTTON_RMASK) != 0;
     if (d.log_input && b != d.logged) say("input: buttons 0x%05x", b);
     d.logged = b;
-    if (SDL_GetMouseFocus() == d.window)
-        d.menu_mouse_buttons |= SDL_GetMouseState(nullptr, nullptr);
+    if (mouse_here)
+        d.menu_mouse_buttons |= physical_mouse;
     else
         d.menu_mouse_buttons = 0;
     d.buttons = b;

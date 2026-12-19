@@ -114,9 +114,13 @@ constexpr bool is_state(uint32_t method) { return method < 0x10000 && ((kStateBi
 // How many state methods in a row from each method on (0 for one that isn't state): a command's arguments to them are
 // stored in one pass.
 inline constexpr auto kStateRun = [] {
-    std::array<uint16_t, 0x10000 / 4> run{};
-    for (uint32_t word = 0x10000 / 4; word-- > 0;)
-        run[word] = is_state(word * 4) ? static_cast<uint16_t>(word + 1 < run.size() ? run[word + 1] + 1 : 1) : uint16_t{0};
+    std::array<uint8_t, 0x10000 / 4> run{};
+    uint32_t length = 0;
+    for (uint32_t word = 0x10000 / 4; word-- > 0;) {
+        // Longer runs can be copied in successive groups.
+        length = is_state(word * 4) ? std::min(length + 1, 255u) : 0;
+        run[word] = static_cast<uint8_t>(length);
+    }
     return run;
 }();
 static_assert(kStateRun[0x1a00 / 4] == 128 && kStateRun[0x1a04 / 4] == 127 && kStateRun[0x1a00 / 4 + 128] == 0 && kStateRun[0x0100 / 4] == 0);

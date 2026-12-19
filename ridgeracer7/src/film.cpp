@@ -859,7 +859,9 @@ void cellVdecOpen(Cpu& c) {
 // cellVdecStartSeq(handle)
 void cellVdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    c.r[3] = decoder_of(static_cast<uint32_t>(c.r[3])) ? kOk : kVdecArgument;
+    const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
+    c.r[3] = d->closing ? kVdecSequence : kOk;
 }
 // cellVdecEndSeq(handle): the sequence ends once what was given is decoded; the callback then gets "sequence done" (2).
 // (The European disc's film player calls it; the others close the decoder straight away.)
@@ -867,6 +869,7 @@ void cellVdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
+    if (d->closing) { c.r[3] = kVdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1235,6 +1238,7 @@ void cellAdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing) { c.r[3] = kAdecSequence; return; }
     d->channels_out = channels;
     c.r[3] = kOk;
 }
@@ -1243,6 +1247,7 @@ void cellAdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing) { c.r[3] = kAdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;

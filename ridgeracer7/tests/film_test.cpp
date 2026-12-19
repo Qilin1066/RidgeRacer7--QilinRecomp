@@ -233,6 +233,20 @@ void demux_audio_frames() {
     e->argument = 1;
     cut_sound(cpu, *d, *e, two_frames.data(), two_frames.size(), lock);
     check(e->ready.empty() && e->pending.empty() && e->resets == 1, "a reset discards the remainder of the current source");
+    e->argument = 0;
+    e->id = 0xbd;
+    e->sub = 0x80;
+    auto other = std::make_shared<Es>();
+    other->id = 0xbd;
+    other->sub = 0x81;
+    d->es[11] = other;
+    std::vector<uint8_t> packet{0, 0, 1, 0xbd, 0, 39, 0x80, 0, 0, 0x80, 0, 0, 0};
+    packet.insert(packet.end(), two_frames.begin(), two_frames.end());
+    std::vector<ProgramPacket> packets;
+    std::vector<std::shared_ptr<Es>> streams;
+    Unit parser_input(nullptr, 0);
+    check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready.size() == 2 && other->ready.empty() && streams.empty(),
+          "route private audio to its substream and release the snapshot after the packet");
     descriptor_hook = nullptr;
     g_es.clear();
     g_demuxers.clear();

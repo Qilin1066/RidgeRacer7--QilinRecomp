@@ -139,10 +139,9 @@ void log_counts(const char* when, const Counts& c) {
                    ull{c.underruns}, ull{c.short_frames}, ull{c.resyncs}, ull{c.clipped});
 }
 
-// One period: take the running ports' next blocks and notify the game.
+// One period: take the running ports' next blocks and notify the game. Under g_mutex.
 uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
     mix.fill(0.0);
-    const std::lock_guard lock(g_mutex);
     if (!g_initialised) return 0;
     uint32_t missed = 0;
     for (Port& port : g_ports) {
@@ -221,19 +220,19 @@ void mixer() {
             continue;
         }
         const int64_t woke_at = now_ns();
-        bool ready = false;
-        if (woke_at >= pacer.due()) {
+        const auto step = [&] {
+            if (woke_at < pacer.due()) return pacer.step(woke_at, false);
             const std::lock_guard lock(g_mutex);
-            ready = blocks_ready();
-        }
-        const qilin::host::AudioPacer::Step step = pacer.step(woke_at, ready);
+            const auto decision = pacer.step(woke_at, blocks_ready());
+            if (decision.kind == qilin::host::AudioPacer::Step::Kind::take) second.missed += take_blocks(mix);
+            return decision;
+        }();
         if (step.kind == qilin::host::AudioPacer::Step::Kind::wait) {
             qilin::host::sleep_precisely_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(step.until))));
             continue;
         }
         if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
             volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
-        second.missed += take_blocks(mix);
         second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
         fade_in = false;
         std::optional<double> queued;

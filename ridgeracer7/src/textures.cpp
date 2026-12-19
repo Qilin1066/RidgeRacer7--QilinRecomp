@@ -171,6 +171,47 @@ void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     }
 }
 
+// Decode two adjacent ARGB texels while applying the same channel selection to both.
+void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
+                          bool linear, const std::array<uint8_t, 4>& pick) {
+    constexpr uint64_t channel = 0x000000ff000000ffull;
+    using Pack = std::array<uint64_t, 6>;
+    const auto convert = [&](uint64_t texels) {
+        const Pack choices{texels & channel, (texels >> 8) & channel, (texels >> 16) & channel,
+                           (texels >> 24) & channel, 0, channel};
+        return choices[pick[0]] | (choices[pick[1]] << 8) | (choices[pick[2]] << 16) | (choices[pick[3]] << 24);
+    };
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w));
+    const auto lh = static_cast<uint32_t>(std::countr_zero(h));
+    const uint32_t xmask = linear || w == 1 ? 0 : swizzled(w - 2, 0, lw, lh) * 4;
+    const uint32_t ymask = linear ? 0 : swizzled(0, h - 1, lw, lh) * 4;
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = level + row_offset;
+        uint32_t x = 0, column = 0;
+        for (; x + 1 < w; x += 2) {
+            uint64_t texels;
+            std::memcpy(&texels, row + column, 8);
+            if constexpr (std::endian::native == std::endian::big) texels = std::byteswap(texels);
+            uint64_t result = convert(texels);
+            if constexpr (std::endian::native == std::endian::big) result = std::byteswap(result);
+            std::memcpy(rgba, &result, 8);
+            rgba += 8;
+            column = linear ? column + 8 : (column - xmask) & xmask;
+        }
+        if (x < w) {
+            uint32_t texel;
+            std::memcpy(&texel, row + column, 4);
+            if constexpr (std::endian::native == std::endian::big) texel = std::byteswap(texel);
+            uint32_t result = static_cast<uint32_t>(convert(texel));
+            if constexpr (std::endian::native == std::endian::big) result = std::byteswap(result);
+            std::memcpy(rgba, &result, 4);
+            rgba += 4;
+        }
+        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
+    }
+}
+
 }  // namespace
 
 std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
@@ -310,6 +351,9 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
             } else if (f == kA8R8G8B8 && layout.as_stored) {
                 if (linear || w == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : 4);
                 else decode_swizzled_argb(level, rgba, w, h);
+                at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
+            } else if (f == kA8R8G8B8) {
+                decode_remapped_argb(level, rgba, w, h, pitch, linear, pick);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
             } else if (layout.float32 && linear) {
                 // Linear float rows contain consecutive big-endian words, with padding only after each row.

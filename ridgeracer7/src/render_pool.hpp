@@ -11,12 +11,13 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace rr7 {
 
 class BlockSpace {
 public:
-    explicit BlockSpace(uint64_t size) : size_(size) {
+    explicit BlockSpace(uint64_t size) : size_(size), free_upper_bound_(size) {
         if (size) free_.emplace(0, size);
     }
     uint64_t size() const { return size_; }
@@ -27,37 +28,65 @@ public:
     }
     // The offset of `bytes` (more than 0) at a multiple of `alignment` (a power of two), or none if no free piece holds it.
     std::optional<uint64_t> take(uint64_t bytes, uint64_t alignment) {
-        if (!bytes || !alignment || (alignment & (alignment - 1))) return std::nullopt;
+        if (!bytes || bytes > free_upper_bound_ || !alignment || (alignment & (alignment - 1))) return std::nullopt;
+        uint64_t largest = 0;
         for (auto it = free_.begin(); it != free_.end(); ++it) {
-            const uint64_t from = it->first, end = from + it->second;
+            const uint64_t from = it->first, available = it->second, end = from + available;
             const uint64_t at = (from + alignment - 1) & ~(alignment - 1);
-            if (at < from || at > end || end - at < bytes) continue;
-            free_.erase(it);
-            if (at > from) free_.emplace(from, at - from);              // (the gap before it)
-            if (at + bytes < end) free_.emplace(at + bytes, end - at - bytes);  // (and what is left after it)
+            if (at < from || at > end || end - at < bytes) {
+                if (available > largest) largest = available;
+                continue;
+            }
+            const uint64_t after = at + bytes;
+            if (at > from) {
+                if (after < end) free_.emplace_hint(std::next(it), after, end - after);
+                it->second = at - from;
+            } else if (after < end) {
+                const auto next = std::next(it);
+                auto tail = free_.extract(it);
+                tail.key() = after;
+                tail.mapped() = end - after;
+                free_.insert(next, std::move(tail));
+            } else {
+                free_.erase(it);
+            }
             return at;
         }
+        free_upper_bound_ = largest;
         return std::nullopt;
     }
     // A piece take gave, given back.
     void give(uint64_t at, uint64_t bytes) {
         auto next = free_.lower_bound(at);
         if (next != free_.begin()) {
-            const auto before = std::prev(next);
+            auto before = std::prev(next);
             if (before->first + before->second == at) {  // (joins the free piece before it)
-                at = before->first, bytes += before->second;
-                free_.erase(before);
+                before->second += bytes;
+                if (next != free_.end() && at + bytes == next->first) {
+                    before->second += next->second;
+                    free_.erase(next);
+                }
+                if (before->second > free_upper_bound_) free_upper_bound_ = before->second;
+                return;
             }
         }
         if (next != free_.end() && at + bytes == next->first) {  // (and the one after)
-            bytes += next->second;
-            free_.erase(next);
+            const auto after = std::next(next);
+            auto joined = free_.extract(next);
+            joined.key() = at;
+            joined.mapped() += bytes;
+            if (joined.mapped() > free_upper_bound_) free_upper_bound_ = joined.mapped();
+            free_.insert(after, std::move(joined));
+            return;
         }
         free_.emplace(at, bytes);
+        if (bytes > free_upper_bound_) free_upper_bound_ = bytes;
     }
 
 private:
     uint64_t size_;
+    // A failed full scan tightens this bound. Allocation can only shrink free pieces.
+    uint64_t free_upper_bound_;
     std::map<uint64_t, uint64_t> free_;  // offset -> bytes
 };
 

@@ -524,27 +524,52 @@ class CheckedPages {
 public:
     void mark(uint64_t batch, uint32_t address, uint64_t bytes) {
         if (batch != batch_) {
-            if (any_) std::ranges::fill(bits_, 0);
+            if (any_) std::fill(bits_.data() + dirty_first_, bits_.data() + dirty_end_, 0);
             batch_ = batch, any_ = false;
         }
         if (bytes == 0) return;
-        any_ = true;
+        const uint64_t first = address >> kShift;
         const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
-        for (uint64_t page = address >> kShift; page <= last; ++page) bits_[page >> 6] |= uint64_t{1} << (page & 63);
+        const size_t first_word = static_cast<size_t>(first >> 6), last_word = static_cast<size_t>(last >> 6);
+        dirty_first_ = any_ ? std::min(dirty_first_, first_word) : first_word;
+        dirty_end_ = any_ ? std::max(dirty_end_, last_word + 1) : last_word + 1;
+        any_ = true;
+        if (first == last) {
+            bits_[first_word] |= uint64_t{1} << (first & 63);
+            return;
+        }
+        const uint64_t from_first = UINT64_MAX << (first & 63), through_last = UINT64_MAX >> (63 - (last & 63));
+        if (first_word == last_word) {
+            bits_[first_word] |= from_first & through_last;
+        } else {
+            bits_[first_word] |= from_first;
+            std::fill(bits_.data() + first_word + 1, bits_.data() + last_word, UINT64_MAX);
+            bits_[last_word] |= through_last;
+        }
     }
     // Whether [address, address + bytes) may overlap something marked in `batch`.
     bool may_overlap(uint64_t batch, uint32_t address, uint64_t bytes) const {
         if (batch != batch_ || !any_ || bytes == 0) return false;
+        const uint64_t first = address >> kShift;
         const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
-        for (uint64_t page = address >> kShift; page <= last; ++page)
-            if (bits_[page >> 6] & (uint64_t{1} << (page & 63))) return true;
-        return false;
+        const size_t first_word = static_cast<size_t>(first >> 6);
+        if (first == last) return (bits_[first_word] & (uint64_t{1} << (first & 63))) != 0;
+
+        const size_t last_word = static_cast<size_t>(last >> 6);
+        const uint64_t from_first = UINT64_MAX << (first & 63);
+        const uint64_t through_last = UINT64_MAX >> (63 - (last & 63));
+        if (first_word == last_word) return (bits_[first_word] & from_first & through_last) != 0;
+        if (bits_[first_word] & from_first) return true;
+        for (size_t word = first_word + 1; word < last_word; ++word)
+            if (bits_[word]) return true;
+        return (bits_[last_word] & through_last) != 0;
     }
 
 private:
     static constexpr unsigned kShift = 12;
     std::vector<uint64_t> bits_ = std::vector<uint64_t>((uint64_t{1} << (32 - kShift)) / 64);
     uint64_t batch_ = UINT64_MAX;
+    size_t dirty_first_ = 0, dirty_end_ = 0;
     bool any_ = false;
 };
 
@@ -1478,7 +1503,9 @@ namespace {
 // Room in the batch's arena: an offset, aligned for any use (uniform buffers' alignment the strictest). `written`: how much of
 // it the CPU writes (counted: renderer_counters).
 VkDeviceSize arena_take(Renderer& r, VkDeviceSize size, VkDeviceSize written) {
-    const VkDeviceSize at = (r.arena_used + r.align - 1) / r.align * r.align;
+    // Both Vulkan alignment limits used for r.align are powers of two.
+    const VkDeviceSize alignment_mask = r.align - 1;
+    const VkDeviceSize at = (r.arena_used + alignment_mask) & ~alignment_mask;
     if (at + size > r.arena.size) fatal("the renderer's arena is full mid-draw (a draw's needs are checked before it starts)");
     r.arena_used = at + size;
     g_stats.arena_bytes += written;

@@ -330,10 +330,11 @@ QILIN_SPU_INLINE Wide widen(__m128i w) {
 // magnitudes outside the SPU's range. The operands from widen and their sums and products are finite in double precision.
 QILIN_SPU_INLINE __m128i narrow(const Wide& r) {
     const __m128i low = _mm_castpd_si128(r.low), high = _mm_castpd_si128(r.high);
-    const __m128i upper_words = _mm_unpacklo_epi64(_mm_shuffle_epi32(low, _MM_SHUFFLE(3, 1, 3, 1)),
-                                                  _mm_shuffle_epi32(high, _MM_SHUFFLE(3, 1, 3, 1)));
-    const __m128i kept_bits = _mm_unpacklo_epi64(_mm_shuffle_epi32(_mm_srli_epi64(low, 29), _MM_SHUFFLE(2, 0, 2, 0)),
-                                                _mm_shuffle_epi32(_mm_srli_epi64(high, 29), _MM_SHUFFLE(2, 0, 2, 0)));
+    // SHUFPS can gather the same word of each 64-bit lane from both halves.
+    const __m128i upper_words = _mm_castps_si128(
+        _mm_shuffle_ps(_mm_castsi128_ps(low), _mm_castsi128_ps(high), _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m128i kept_bits = _mm_castps_si128(
+        _mm_shuffle_ps(_mm_castsi128_ps(_mm_srli_epi64(low, 29)), _mm_castsi128_ps(_mm_srli_epi64(high, 29)), _MM_SHUFFLE(2, 0, 2, 0)));
     const __m128i exponent = _mm_and_si128(upper_words, _mm_set1_epi32(0x7ff00000));
     const __m128i sign = _mm_and_si128(upper_words, _mm_set1_epi32(INT32_MIN));
     constexpr int exponent_offset = 1023 - 127;

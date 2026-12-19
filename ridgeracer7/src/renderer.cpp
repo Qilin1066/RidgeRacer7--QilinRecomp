@@ -3482,15 +3482,17 @@ void renderer_draw(const Draw& d) {
             std::memcpy(out, kStart, sizeof kStart);
             continue;
         }
-        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
-        if (d.count && uint64_t{d.attribute_address[a]} + (uint64_t{d.first} + d.count) * stride > (uint64_t{1} << 32))
-            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
-        const uint32_t address = d.attribute_address[a] + d.first * stride;
-        const uint8_t* from = guest_memory() + address;
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
+        // Check the bytes read by the attribute, including the components of a zero-stride array.
+        const uint64_t first_address = uint64_t{d.attribute_address[a]} + uint64_t{d.first} * stride;
+        const uint64_t source_span = vertex_source_span(format_word, stride, d.count);
+        if (d.count && first_address + source_span > (uint64_t{1} << 32))
+            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
+        const uint32_t address = static_cast<uint32_t>(first_address);
+        const uint8_t* from = guest_memory() + address;
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
         if (!in.per_instance && d.count && !d.logged && keep_vertices()) {
-            if (const KeptRun* k = keep_run(r, job, address, uint64_t{stride} * d.count, (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16, offsets[slot - 1])) {
+            if (const KeptRun* k = keep_run(r, job, address, source_span, (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16, offsets[slot - 1])) {
                 slot_buffers[slot - 1] = r.vertex_keep.buffer(k->block), offsets[slot - 1] = k->at;
                 continue;
             }

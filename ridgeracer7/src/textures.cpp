@@ -122,7 +122,23 @@ void argb_four_to_rgba(const uint8_t* src, uint8_t* dest) {
 #endif
 }
 
+void argb_single_to_rgba(const uint8_t* src, uint8_t* dst) {
+    uint32_t pixel;
+    std::memcpy(&pixel, src, sizeof pixel);
+    pixel = std::rotr(pixel, 8);
+    std::memcpy(dst, &pixel, sizeof pixel);
+}
+
 void decode_linear_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
+    // Tight rows form one contiguous run, including a swizzled single column.
+    if (pitch == w * 4) {
+        w *= h;
+        h = 1;
+    } else if (w == 1) {
+        for (uint32_t y = 0; y < h; ++y)
+            argb_single_to_rgba(level + size_t{y} * pitch, rgba + size_t{y} * 4);
+        return;
+    }
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* row = level + size_t{y} * pitch;
         uint32_t x = 0;
@@ -137,10 +153,7 @@ void decode_linear_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_
             rgba += 8;
         }
         if (x < w) {
-            uint32_t v;
-            std::memcpy(&v, row + size_t{x} * 4, sizeof v);
-            v = std::rotr(v, 8);
-            std::memcpy(rgba, &v, sizeof v);
+            argb_single_to_rgba(row + size_t{x} * 4, rgba);
             rgba += 4;
         }
     }

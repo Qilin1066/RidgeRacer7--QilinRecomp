@@ -1199,12 +1199,12 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
 }
 
 void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
-                            VkImageLayout source_layout) {
+                            VkImageLayout source_layout, bool new_picture) {
     Impl& d = *impl_;
     if (!image || !view || !d.valid_frame_size(width, height)) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     d.show({image, view, width, height, aspect, lines, source_layout}, nullptr);
-    d.count_new();
+    if (new_picture) d.count_new();
 }
 
 void Display::present_pair(const Frame& main, const Frame& second) {

@@ -592,6 +592,16 @@ int main(int argc, char** argv) {
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
     uint64_t shown = 0;
+    int shown_gpu_frame = -1;
+    const auto present_gpu_frame = [&](bool new_picture) {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t image_width = 0, image_height = 0;
+        const std::lock_guard frames(rr7::renderer_frames_mutex());
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height);
+        display.present_image(image, view, image_width, image_height, 16.0f / 9.0f, image_height,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
+    };
     std::vector<uint8_t> picture;
     const std::vector<Press> presses = presses_asked();
     uint32_t width = 0, height = 0;
@@ -786,12 +796,9 @@ int main(int argc, char** argv) {
                 width = frame_width, height = frame_height;
                 shown = pictures;
             }
-            if (on_gpu >= 0) {
-                VkImage image = VK_NULL_HANDLE;
-                VkImageView view = VK_NULL_HANDLE;
-                const std::lock_guard frames(rr7::renderer_frames_mutex());
-                rr7::renderer_frame_image(on_gpu, image, view);
-                display.present_image(image, view, width, height, 16.0f / 9.0f, height, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            shown_gpu_frame = on_gpu;
+            if (shown_gpu_frame >= 0) {
+                present_gpu_frame(true);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
@@ -803,10 +810,10 @@ int main(int argc, char** argv) {
                 write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
                 save_shown.erase(save_shown.begin());
             }
+        } else if (shown_gpu_frame >= 0) {
+            // The renderer may have replaced the image stored for this frame slot.
+            present_gpu_frame(false);
         } else {
-            // (Under the renderer's lock, as present_image is: the picture shown again may be one of the renderer's, which a
-            // flip at a new size destroys and makes again.)
-            const std::lock_guard frames(rr7::renderer_frames_mutex());
             display.present_again();
         }
     }

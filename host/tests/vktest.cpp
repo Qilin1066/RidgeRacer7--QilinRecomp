@@ -312,6 +312,30 @@ int main() {
         ++failures;
     }
     pic.smaa = false;
+    if (d.fsr_available()) {
+        pic.fsr = true;
+        d.set_picture(pic);
+        d.present(8, 4, frame.data(), 2.0f, 4);
+        const auto upscaled = d.read_back();
+        if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != upscaled) {
+            std::printf("vktest: repeating FSR wrote %u descriptors or changed the output\n", writes);
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::fit;
+        d.set_picture(pic);
+        if (repeat_writes() != 5 || d.read_back() == upscaled || repeat_writes() != 1) {
+            std::puts("vktest: a resized FSR target did not refresh its bindings once");
+            ++failures;
+        }
+        pic.smaa = true;
+        d.set_picture(pic);
+        if (repeat_writes() != 14 || repeat_writes() != 1) {
+            std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::stretch;
+        pic.smaa = pic.fsr = false;
+    }
     d.set_picture(pic);
     d.set_inset(0);
     d.present_pair(tv, pad);

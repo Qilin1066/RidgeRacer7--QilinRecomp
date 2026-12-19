@@ -257,15 +257,19 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     }
     if (fsr) {
         make_fsr();
-        if (fsr_images_[0].width != out_w || fsr_images_[0].height != out_h)
+        const bool resized = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
+        if (resized)
             for (Image& im : fsr_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        const VkImageView in[2] = {r.view, fsr_images_[0].view};
-        for (uint32_t pass = 0; pass < 2; ++pass) {
-            write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-            write_image(gpu, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+        if (resized || fsr_source_ != r.view) {
+            const VkImageView in[2] = {r.view, fsr_images_[0].view};
+            for (uint32_t pass = 0; pass < 2; ++pass) {
+                write_image(gpu, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
+                write_image(gpu, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+            }
+            fsr_source_ = r.view;
         }
         r = {fsr_images_[1].view, out_w, out_h};
     }

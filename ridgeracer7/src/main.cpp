@@ -432,7 +432,8 @@ int main(int argc, char** argv) {
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
-    rr7::set_audio_volume(settings.volume, false);
+    std::pair published_volume{settings.volume, false};
+    rr7::set_audio_volume(published_volume.first, published_volume.second);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
     host::Display::Options o;
@@ -694,7 +695,11 @@ int main(int argc, char** argv) {
             if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
-        rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
+        const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};
+        if (volume != published_volume) {
+            rr7::set_audio_volume(volume.first, volume.second);
+            published_volume = volume;
+        }
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));

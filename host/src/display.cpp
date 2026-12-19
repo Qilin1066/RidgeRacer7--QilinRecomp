@@ -630,8 +630,8 @@ struct Display::Impl {
 
     // Record: the sources ready to sample, then the drawing into dst (the
     // picture, and the second in its corner), left in final_layout.
-    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, const Src& main,
-                const Src* second) {
+    void record(VkImage dst, VkImageView dst_view, VkExtent2D dst_size, VkImageLayout final_layout, const VkRect2D& placed,
+                const Src& main, const Src* second) {
         prepare(main, staging, frame);
         if (second) prepare(*second, staging2, frame2);
         post.record(cmd);  // (the main picture's SMAA and FSR, as prepared in show())
@@ -639,7 +639,10 @@ struct Display::Impl {
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        // A full-size picture covers the attachment. Smaller viewports require opaque black bars.
+        const bool covers_target = placed.offset.x == 0 && placed.offset.y == 0 &&
+                                   placed.extent.width == dst_size.width && placed.extent.height == dst_size.height;
+        color.loadOp = covers_target ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
@@ -648,8 +651,7 @@ struct Display::Impl {
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &color;
         vkCmdBeginRendering(cmd, &ri);
-        const VkRect2D r = place(dst_size, main.aspect, main.lines);
-        pic_x = float(r.offset.x), pic_y = float(r.offset.y), pic_w = float(r.extent.width), pic_h = float(r.extent.height);
+        pic_x = float(placed.offset.x), pic_y = float(placed.offset.y), pic_w = float(placed.extent.width), pic_h = float(placed.extent.height);
         const VkViewport vp{pic_x, pic_y, pic_w, pic_h, 0, 1};
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
@@ -1169,7 +1171,7 @@ void Display::Impl::show(Src main, const Src* second, bool repeating) {
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(d.cmd, &bi), "vkBeginCommandBuffer");
-    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, main, second);
+    d.record(dst, dst_view, dst_size, d.window ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, placed, main, second);
     check(vkEndCommandBuffer(d.cmd), "vkEndCommandBuffer");
 
     VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};

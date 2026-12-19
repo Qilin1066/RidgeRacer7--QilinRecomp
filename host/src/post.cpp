@@ -44,6 +44,34 @@ VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
     return m;
 }
 
+struct ImageUse {
+    VkImageLayout layout;
+    VkPipelineStageFlags2 stage;
+    VkAccessFlags2 access;
+};
+
+VkImageMemoryBarrier2 post_transition(VkImage image, ImageUse before, ImageUse after) {
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = before.stage;
+    barrier.srcAccessMask = before.access;
+    barrier.dstStageMask = after.stage;
+    barrier.dstAccessMask = after.access;
+    barrier.oldLayout = before.layout;
+    barrier.newLayout = after.layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return barrier;
+}
+
+void submit_post_transitions(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers) {
+    VkDependencyInfo dependencies{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependencies.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+    dependencies.pImageMemoryBarriers = barriers.data();
+    vkCmdPipelineBarrier2(cmd, &dependencies);
+}
+
 template<uint32_t Count>
 struct ImageWrites {
     VkDescriptorImageInfo images[Count];
@@ -61,7 +89,7 @@ struct ImageWrites {
         write.pImageInfo = &images[index];
     }
 
-    void submit(VkDevice device) const { vkUpdateDescriptorSets(device, Count, writes, 0, nullptr); }
+    void submit(VkDevice device, uint32_t count = Count) const { vkUpdateDescriptorSets(device, count, writes, 0, nullptr); }
 };
 }  // namespace
 
@@ -238,6 +266,8 @@ void Post::make_fsr() {
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
     const Gpu& gpu = *gpu_;
     fsr = fsr && compute_ && out_w && out_h;
+    const bool same_input = fsr_ && w_ == w && h_ == h;
+    const bool same_sharpness = fsr_ && sharpness_ == sharpness;
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
     Result r{source, w, h};
     if (!smaa && !fsr) return r;
@@ -253,15 +283,20 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
         if (resized || smaa_source_ != source) {
-            // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
-            const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
-                                              {smaa_images_[0].view, area_.view, search_.view},
-                                              {source, smaa_images_[1].view, search_.view}};
             ImageWrites<9> descriptors;
-            for (uint32_t pass = 0; pass < 3; ++pass)
-                for (uint32_t i = 0; i < 3; ++i)
-                    descriptors.set(3 * pass + i, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
-            descriptors.submit(gpu.device);
+            descriptors.set(0, smaa_sets_[0], 0, sampled, linear_, source, read);
+            descriptors.set(1, smaa_sets_[2], 0, sampled, linear_, source, read);
+            if (resized) {
+                // The lookup tables, edges and weights are stable until the SMAA targets are recreated.
+                descriptors.set(2, smaa_sets_[0], 1, sampled, linear_, area_.view, read);
+                descriptors.set(3, smaa_sets_[0], 2, sampled, nearest_, search_.view, read);
+                descriptors.set(4, smaa_sets_[1], 0, sampled, linear_, smaa_images_[0].view, read);
+                descriptors.set(5, smaa_sets_[1], 1, sampled, linear_, area_.view, read);
+                descriptors.set(6, smaa_sets_[1], 2, sampled, nearest_, search_.view, read);
+                descriptors.set(7, smaa_sets_[2], 1, sampled, linear_, smaa_images_[1].view, read);
+                descriptors.set(8, smaa_sets_[2], 2, sampled, nearest_, search_.view, read);
+            }
+            descriptors.submit(gpu.device, resized ? 9 : 2);
             smaa_source_ = source;
         }
         r.view = smaa_images_[2].view;
@@ -274,15 +309,25 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 im.destroy(gpu);
                 im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        if (resized || fsr_source_ != r.view) {
-            const VkImageView in[2] = {r.view, fsr_images_[0].view};
-            ImageWrites<4> descriptors;
-            for (uint32_t pass = 0; pass < 2; ++pass) {
-                descriptors.set(2 * pass, fsr_sets_[pass], 0, sampled, linear_, in[pass], read);
-                descriptors.set(2 * pass + 1, fsr_sets_[pass], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
-                                fsr_images_[pass].view, VK_IMAGE_LAYOUT_GENERAL);
+        if (resized || !same_input) fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
+        if (!same_sharpness) fsr::rcas_constants(sharpness, fsr_push_[1]);
+        if (resized) {
+            for (auto& push : fsr_push_) {
+                push[16] = out_w;
+                push[17] = out_h;
             }
-            descriptors.submit(gpu.device);
+        }
+        if (resized || fsr_source_ != r.view) {
+            ImageWrites<4> descriptors;
+            descriptors.set(0, fsr_sets_[0], 0, sampled, linear_, r.view, read);
+            if (resized) {
+                descriptors.set(1, fsr_sets_[0], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
+                                fsr_images_[0].view, VK_IMAGE_LAYOUT_GENERAL);
+                descriptors.set(2, fsr_sets_[1], 0, sampled, linear_, fsr_images_[0].view, read);
+                descriptors.set(3, fsr_sets_[1], 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE,
+                                fsr_images_[1].view, VK_IMAGE_LAYOUT_GENERAL);
+            }
+            descriptors.submit(gpu.device, resized ? 4 : 1);
             fsr_source_ = r.view;
         }
         r = {fsr_images_[1].view, out_w, out_h};
@@ -309,10 +354,17 @@ void Post::record(VkCommandBuffer cmd) {
             }
             tables_uploaded_ = true;
         }
+        constexpr ImageUse discard{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+        constexpr ImageUse color{VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+        // The previous frame has finished. Each pass writes a different image, so prepare all three together.
+        const VkImageMemoryBarrier2 targets[] = {post_transition(smaa_images_[0].image, discard, color),
+                                                post_transition(smaa_images_[1].image, discard, color),
+                                                post_transition(smaa_images_[2].image, discard, color)};
+        submit_post_transitions(cmd, targets);
         const float metrics[4] = {1.0f / float(w_), 1.0f / float(h_), float(w_), float(h_)};
         for (uint32_t pass = 0; pass < 3; ++pass) {
             Image& out = smaa_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             ca.imageView = out.view;
             ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -333,22 +385,27 @@ void Post::record(VkCommandBuffer cmd) {
             vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof metrics, metrics);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRendering(cmd);
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
+            const auto consumer = pass == 2 && fsr_ ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            const auto ready = post_transition(out.image, color, {read, consumer, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            submit_post_transitions(cmd, {&ready, 1});
         }
     }
     if (fsr_) {
+        constexpr ImageUse discard{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+        constexpr ImageUse storage{VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        const VkImageMemoryBarrier2 targets[] = {post_transition(fsr_images_[0].image, discard, storage),
+                                                post_transition(fsr_images_[1].image, discard, storage)};
+        submit_post_transitions(cmd, targets);
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-            uint32_t push[20] = {};
-            if (pass == 0) fsr::easu_constants(w_, h_, out.width, out.height, push);
-            else fsr::rcas_constants(sharpness_, push);
-            push[16] = out.width, push[17] = out.height;
+            const auto& push = fsr_push_[pass];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
             vkCmdDispatch(cmd, (out.width + 15) / 16, (out.height + 15) / 16, 1);  // a 16x16 tile a group
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, read);
+            const auto consumer = pass == 0 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            const auto ready = post_transition(out.image, storage, {read, consumer, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            submit_post_transitions(cmd, {&ready, 1});
         }
     }
 }

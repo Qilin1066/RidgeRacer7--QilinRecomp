@@ -2,6 +2,10 @@
 
 #include <cmath>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7 {
 
 namespace {
@@ -50,6 +54,27 @@ Word swapped(const uint8_t* p) {
     if constexpr (sizeof(Word) == 1) return w;
     else return std::byteswap(w);
 }
+#if defined(__SSE2__) || defined(_M_X64)
+template <class Word>
+void encode_packed(const uint8_t* p, size_t components, uint8_t* out) {
+    constexpr size_t step = 16 / sizeof(Word);
+    while (components >= step) {
+        const __m128i from = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        __m128i swapped_bytes = _mm_or_si128(_mm_slli_epi16(from, 8), _mm_srli_epi16(from, 8));
+        if constexpr (sizeof(Word) == 4)
+            swapped_bytes = _mm_or_si128(_mm_slli_epi32(swapped_bytes, 16), _mm_srli_epi32(swapped_bytes, 16));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out), swapped_bytes);
+        p += 16;
+        out += 16;
+        components -= step;
+    }
+    for (; components > 0; --components, p += sizeof(Word), out += sizeof(Word)) {
+        const Word word = swapped<Word>(p);
+        std::memcpy(out, &word, sizeof word);
+    }
+}
+#endif
+
 template <uint32_t Bytes, uint32_t Size, uint32_t One>
 void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     using Word = std::conditional_t<Bytes == 4, uint32_t, std::conditional_t<Bytes == 2, uint16_t, uint8_t>>;
@@ -61,6 +86,14 @@ void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out)
             return;
         }
     }
+#if defined(__SSE2__) || defined(_M_X64)
+    if constexpr (Bytes > 1 && padded == Size && out_stride == Bytes * Size) {
+        if (stride == out_stride) {
+            encode_packed<Word>(p, size_t{count} * Size, out);
+            return;
+        }
+    }
+#endif
     for (uint32_t v = 0; v < count; ++v, p += stride, out += out_stride) {
         if constexpr (Bytes == 1 && Size == 4) {
             std::memcpy(out, p, 4);  // (bytes: in the same order)

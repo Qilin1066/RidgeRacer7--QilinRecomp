@@ -463,6 +463,13 @@ void test_native_attributes() {
             CHECK(stride % 4 == 0 && stride >= bytes * given && stride < bytes * given + 4);
             std::vector<uint8_t> native(size_t{kVertices} * stride);
             rr7::encode_attributes(f, guest, kStride, kVertices, native.data());
+            if (given == size && stride == bytes * size) {
+                std::vector<uint8_t> packed(native.size()), packed_native(native.size());
+                for (uint32_t v = 0; v < kVertices; ++v)
+                    std::memcpy(packed.data() + size_t{v} * stride, guest + size_t{v} * kStride, stride);
+                rr7::encode_attributes(f, packed.data(), stride, kVertices, packed_native.data());
+                CHECK(packed_native == native);
+            }
             float floats[kVertices * 4];
             CHECK(rr7::decode_attributes(type | size << 4, guest, kStride, kVertices, floats));
             for (uint32_t v = 0; v < kVertices; ++v) {

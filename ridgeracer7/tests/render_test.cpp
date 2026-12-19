@@ -726,6 +726,7 @@ void test_draw_ranges() {
         command(s, acts, 0x1824, {range(10, 256), range(266, 256), range(522, 88)});
         rr7::run_method(s, 0x1808, 0, 0, acts);
         CHECK(acts.drawn == (std::vector<Drawn>{{10, 600, true}}));
+        CHECK(s.primitive == 0 && s.ranges.empty());
     }
     {  // the same of arrays, one method at a time; then the next primitive begins afresh
         rr7::RsxState s;

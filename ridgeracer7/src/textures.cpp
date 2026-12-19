@@ -272,16 +272,29 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                     for (uint32_t bx = 0; bx < bw; ++bx) {
                         uint8_t argb[16][4] = {};
                         block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
-                        for (uint32_t i = 0; i < 16; ++i) {
-                            const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
-                            if (x < w && y < h) put(x, y, argb[i]);
-                        }
+                        const uint32_t first_x = bx * 4, first_y = by * 4;
+                        const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
+                        for (uint32_t y = 0; y < rows; ++y)
+                            for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
                     }
                 at += size_t{stride} * bh;
             } else if (f == kA8R8G8B8 && layout.as_stored) {
                 if (linear || w == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : 4);
                 else decode_swizzled_argb(level, rgba, w, h);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
+            } else if (layout.float32 && linear) {
+                // Linear float rows contain consecutive big-endian words, with padding only after each row.
+                for (uint32_t y = 0; y < h; ++y) {
+                    const uint8_t* row = level + size_t{y} * pitch;
+                    uint8_t* q = rgba + size_t{y} * w * 4;
+                    for (uint32_t x = 0; x < w; ++x) {
+                        uint32_t bits;
+                        std::memcpy(&bits, row + size_t{x} * 4, 4);
+                        bits = std::byteswap(bits);
+                        std::memcpy(q + size_t{x} * 4, &bits, 4);
+                    }
+                }
+                at += size_t{pitch} * h;
             } else {
                 const uint32_t bytes = unit_bytes(f);
                 const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
@@ -289,7 +302,12 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 // place, so the offset of (x, y) is that of (x, 0) plus that of (0, y). (A linear texture's pitch is at
                 // least a row: texture_extent.)
                 std::vector<size_t> xs(w), ys(h);
-                for (uint32_t x = 0; x < w; ++x) xs[x] = linear ? size_t{x} * bytes : size_t{swizzled(x, 0, lw, lh)} * bytes;
+                const size_t xmask = linear ? 0 : size_t{swizzled(w - 1, 0, lw, lh)} * bytes;
+                size_t column = 0;
+                for (uint32_t x = 0; x < w; ++x) {
+                    xs[x] = column;
+                    column = linear ? column + bytes : (column - xmask) & xmask;
+                }
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];

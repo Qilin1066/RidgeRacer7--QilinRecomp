@@ -220,6 +220,7 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
             s.ranges.clear();
         } else {
             for (const RsxState::Range& range : s.ranges) acts.draw(range.first, range.count, range.indexed, at);
+            s.primitive = 0;
             s.ranges.clear();
         }
         return;
@@ -248,6 +249,10 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             qilin::rt::log("(rsx) %08x: %04x = %08x", at, m, argument);
             run_method(s, m, argument, at, acts);
         }
+        return;
+    }
+    if (count == 1) {
+        run_method(s, method, load_be32(args), at, acts);
         return;
     }
     for (uint32_t i = 0; i < count;) {

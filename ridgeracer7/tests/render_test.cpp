@@ -356,7 +356,9 @@ void test_remapped_argb_pairs() {
     test(true, 3, 3);
     test(true, 7, 3);
     test(false, 4, 2);
+    test(false, 8, 2);
     test(false, 1, 4);
+    test(false, 1, 16);
 }
 
 void test_swizzled() {

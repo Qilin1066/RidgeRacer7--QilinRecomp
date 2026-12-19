@@ -289,14 +289,42 @@ void decode_linear_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w
         }
     }
 }
+void decode_swizzled_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
+                                   const std::array<uint8_t, 4>& pick) {
+    if (w == 1 || h == 1) {
+        decode_linear_remapped_argb(level, rgba, w * h, 1, w * h * 4, pick);
+        return;
+    }
+    const auto remap = texture_shuffle(pick);
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 4;
+    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 4;
+    const size_t pitch = size_t{w} * 4;
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; y += 2) {
+        const uint8_t* src = level + row_offset;
+        uint8_t* top = rgba + size_t{y} * pitch;
+        uint8_t* bottom = top + pitch;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; x += 2) {
+            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + column));
+            const auto converted = remap_texture_words(pixels, remap);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), converted);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(converted, 8));
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+}
 #endif
 
 // Decode two adjacent ARGB texels while applying the same channel selection to both.
 void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
                           bool linear, const std::array<uint8_t, 4>& pick) {
 #if defined(RR7_TEXTURE_SSSE3)
-    if (linear && w >= 4 && can_shuffle_texture_bytes()) {
-        decode_linear_remapped_argb(level, rgba, w, h, pitch, pick);
+    if ((linear ? w >= 4 : w * h >= 16) && can_shuffle_texture_bytes()) {
+        if (linear) decode_linear_remapped_argb(level, rgba, w, h, pitch, pick);
+        else decode_swizzled_remapped_argb(level, rgba, w, h, pick);
         return;
     }
 #endif

@@ -290,6 +290,29 @@ void test_float_texture() {
         CHECK(actual == wide_words && output.front() == 0xcc && output.back() == 0xcc);
     }
 
+    for (const auto [w, h] : {std::pair{4u, 8u}, {8u, 4u}, {1u, 8u}, {8u, 1u}}) {
+        const auto swizzled = rr7::texture_layout(unit(0x9c, w, h, 0, kIdentity));
+        CHECK(swizzled && swizzled->bytes == w * h * 4);
+        if (!swizzled) continue;
+        std::array<uint8_t, 129> source{};
+        std::array<uint32_t, 32> decoded{};
+        for (unsigned i = 0; i < w * h; ++i) {
+            source[1 + i * 4] = 0x7f;
+            source[2 + i * 4] = 0xc0;
+            source[3 + i * 4] = static_cast<uint8_t>(0x70 - i);
+            source[4 + i * 4] = static_cast<uint8_t>(i);
+        }
+        rr7::decode_texels(*swizzled, source.data() + 1, reinterpret_cast<uint8_t*>(decoded.data()));
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const unsigned i = w == 1 ? y : h == 1 ? x :
+                    (x & 1u) | ((y & 1u) << 1) | ((x & 2u) << 1) |
+                    ((y & 2u) << 2) | ((x | y) & 4u) << 2;
+                CHECK(decoded[y * w + x] == (0x7fc00000u | ((0x70 - i) << 8) | i));
+            }
+        }
+    }
+
     // The descriptor that stopped the reporter's race must be a recognized layout.
     auto reported = unit(0x9c | kLinear, 16, 16, 64, kIdentity);
     reported.format = 0x0001bc29;

@@ -257,6 +257,13 @@ void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     }
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+__m128i swap_texture_words(__m128i words) {
+    const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+}
+#endif
+
 // Linear float words are adjacent within a row, with guest byte order and optional row padding.
 void decode_linear_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
     for (uint32_t y = 0; y < h; ++y) {
@@ -266,9 +273,7 @@ void decode_linear_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32
 #if defined(__SSE2__) || defined(_M_X64)
         for (; x + 4 <= w; x += 4) {
             const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t{x} * 4));
-            const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-            const auto swapped = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t{x} * 4), swapped);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t{x} * 4), swap_texture_words(words));
         }
 #endif
         for (; x < w; ++x) {
@@ -278,6 +283,51 @@ void decode_linear_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32
             std::memcpy(dst + size_t{x} * 4, &bits, 4);
         }
     }
+}
+
+void decode_swizzled_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h) {
+    if (w == 1 || h == 1) {
+        decode_linear_float(level, rgba, w * h, 1, w * h * 4);
+        return;
+    }
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const size_t pitch = size_t{w} * 4;
+    size_t row_offset = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    // Each pair of rows takes one half of every consecutive 2 by 2 Morton tile.
+    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 4;
+    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 4;
+    for (uint32_t y = 0; y < h; y += 2) {
+        const uint8_t* src = level + row_offset;
+        uint8_t* top = rgba + size_t{y} * pitch;
+        uint8_t* bottom = top + pitch;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; x += 2) {
+            const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + column));
+            const auto swapped = swap_texture_words(words);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), swapped);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(swapped, 8));
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+#else
+    const size_t xmask = size_t{swizzled(w - 1, 0, lw, lh)} * 4;
+    const size_t ymask = size_t{swizzled(0, h - 1, lw, lh)} * 4;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* src = level + row_offset;
+        uint8_t* dst = rgba + size_t{y} * pitch;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t bits;
+            std::memcpy(&bits, src + column, 4);
+            if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
+            std::memcpy(dst + size_t{x} * 4, &bits, 4);
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+#endif
 }
 
 void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
@@ -473,24 +523,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 decode_linear_float(level, rgba, w, h, pitch);
                 at += size_t{pitch} * h;
             } else if (layout.float32) {
-                // A swizzled float row needs only the two disjoint address masks. Preserve each IEEE word.
-                const uint32_t lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-                const size_t xmask = size_t{swizzled(w - 1, 0, lw, lh)} * 4;
-                const size_t ymask = size_t{swizzled(0, h - 1, lw, lh)} * 4;
-                size_t row_offset = 0;
-                for (uint32_t y = 0; y < h; ++y) {
-                    const uint8_t* row = level + row_offset;
-                    uint8_t* q = rgba + size_t{y} * w * 4;
-                    size_t column = 0;
-                    for (uint32_t x = 0; x < w; ++x) {
-                        uint32_t bits;
-                        std::memcpy(&bits, row + column, 4);
-                        if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
-                        std::memcpy(q + size_t{x} * 4, &bits, 4);
-                        column = (column - xmask) & xmask;
-                    }
-                    row_offset = (row_offset - ymask) & ymask;
-                }
+                decode_swizzled_float(level, rgba, w, h);
                 at += size_t{w} * h * 4;
             } else {
                 const uint32_t bytes = unit_bytes(f);

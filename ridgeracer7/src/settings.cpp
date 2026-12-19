@@ -916,6 +916,7 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     constexpr float kHeld = 1.0f / 16;
     const float left_pull = in.left_trigger > kHeld ? std::min(in.left_trigger, 1.0f) : 0.0f;
     const float right_pull = in.right_trigger > kHeld ? std::min(in.right_trigger, 1.0f) : 0.0f;
+    const uint32_t pressed_triggers = (left_pull > 0 ? host::kPadLT : 0u) | (right_pull > 0 ? host::kPadRT : 0u);
     // How far each control is pressed, 0 to 1.
     const auto amount = [&](unsigned c) {
         const ControlTable::Entry& e = t.entries[c];
@@ -924,6 +925,7 @@ PadState compose(const ControlTable& t, const HostInput& in) {
         if (in.key_down)
             for (const int code : e.keys)
                 if (in.key_down(code)) return 1.0f;
+        if (!(e.pad & pressed_triggers)) return 0.0f;
         return std::max((e.pad & host::kPadLT) ? left_pull : 0.0f, (e.pad & host::kPadRT) ? right_pull : 0.0f);
     };
     PadState pad;

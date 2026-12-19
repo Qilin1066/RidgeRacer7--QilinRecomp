@@ -174,11 +174,13 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     } else {
         d.indices.clear();
     }
-    for (uint32_t a = 0; a < 16; ++a) {
-        d.attribute_format[a] = state(0x1740 + 4 * a);
+    const uint32_t vertex_base = state(0x1738);
+    std::memcpy(d.attribute_format.data(), &s.state[0x1740 / 4],
+                d.attribute_format.size() * sizeof(uint32_t));
+    for (uint32_t a = 0; a < d.attribute_format.size(); ++a) {
         if ((d.attribute_format[a] >> 4) & 0xf) {
             const uint32_t offset = state(0x1680 + 4 * a);
-            d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + state(0x1738), "a vertex array");
+            d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + vertex_base, "a vertex array");
         } else {
             d.attribute_address[a] = 0;
         }

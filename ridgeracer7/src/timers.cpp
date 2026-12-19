@@ -75,6 +75,14 @@ void expire(Timer& timer, uint64_t now) {
     }
 }
 
+// A stopped timer has no event to settle and cannot change the worker's next deadline.
+void stop(Timer& timer) {
+    if (!timer.running) return;
+    expire(timer, system_time());
+    timer.running = false;
+    g_changed.unpark();
+}
+
 void serve() {
     std::unique_lock lock(g_mutex);
     while (!g_service.stopping) {
@@ -166,7 +174,7 @@ void sys_timer_get_information(Cpu& c) {
         return;
     }
     check_connection(*timer);
-    expire(*timer, system_time());
+    if (timer->running) expire(*timer, system_time());
     store64(out, timer->running ? timer->due : 0);
     store64(out + 8, timer->running ? timer->period : 0);
     store32(out + 16, timer->running ? 1 : 0);
@@ -229,9 +237,7 @@ void sys_timer_stop(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    expire(*timer, system_time());
-    timer->running = false;
-    g_changed.unpark();
+    stop(*timer);
     c.r[3] = kOk;
 }
 
@@ -274,10 +280,8 @@ void sys_timer_disconnect_event_queue(Cpu& c) {
         c.r[3] = kEnotconn;
         return;
     }
-    expire(*timer, system_time());
+    stop(*timer);
     timer->queue = 0;
-    timer->running = false;
-    g_changed.unpark();
     c.r[3] = kOk;
 }
 

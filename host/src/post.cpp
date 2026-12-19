@@ -44,6 +44,34 @@ VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
     return m;
 }
 
+struct ImageUse {
+    VkImageLayout layout;
+    VkPipelineStageFlags2 stage;
+    VkAccessFlags2 access;
+};
+
+VkImageMemoryBarrier2 post_transition(VkImage image, ImageUse before, ImageUse after) {
+    VkImageMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    barrier.srcStageMask = before.stage;
+    barrier.srcAccessMask = before.access;
+    barrier.dstStageMask = after.stage;
+    barrier.dstAccessMask = after.access;
+    barrier.oldLayout = before.layout;
+    barrier.newLayout = after.layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return barrier;
+}
+
+void submit_post_transitions(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> barriers) {
+    VkDependencyInfo dependencies{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dependencies.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+    dependencies.pImageMemoryBarriers = barriers.data();
+    vkCmdPipelineBarrier2(cmd, &dependencies);
+}
+
 template<uint32_t Count>
 struct ImageWrites {
     VkDescriptorImageInfo images[Count];
@@ -319,10 +347,17 @@ void Post::record(VkCommandBuffer cmd) {
             }
             tables_uploaded_ = true;
         }
+        constexpr ImageUse discard{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+        constexpr ImageUse color{VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+        // The previous frame has finished. Each pass writes a different image, so prepare all three together.
+        const VkImageMemoryBarrier2 targets[] = {post_transition(smaa_images_[0].image, discard, color),
+                                                post_transition(smaa_images_[1].image, discard, color),
+                                                post_transition(smaa_images_[2].image, discard, color)};
+        submit_post_transitions(cmd, targets);
         const float metrics[4] = {1.0f / float(w_), 1.0f / float(h_), float(w_), float(h_)};
         for (uint32_t pass = 0; pass < 3; ++pass) {
             Image& out = smaa_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             ca.imageView = out.view;
             ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -343,7 +378,9 @@ void Post::record(VkCommandBuffer cmd) {
             vkCmdPushConstants(cmd, smaa_layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof metrics, metrics);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRendering(cmd);
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, read);
+            const auto consumer = pass == 2 && fsr_ ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            const auto ready = post_transition(out.image, color, {read, consumer, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            submit_post_transitions(cmd, {&ready, 1});
         }
     }
     if (fsr_) {

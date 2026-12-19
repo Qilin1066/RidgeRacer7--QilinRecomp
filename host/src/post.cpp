@@ -238,17 +238,21 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (smaa) {
         make_smaa();
-        if (smaa_images_[0].width != w || smaa_images_[0].height != h)
+        const bool resized = smaa_images_[0].width != w || smaa_images_[0].height != h;
+        if (resized)
             for (Image& im : smaa_images_) {
                 im.destroy(gpu);
                 im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
-        // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
-        const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
-                                          {smaa_images_[0].view, area_.view, search_.view},
-                                          {source, smaa_images_[1].view, search_.view}};
-        for (uint32_t pass = 0; pass < 3; ++pass)
-            for (uint32_t i = 0; i < 3; ++i) write_image(gpu, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+        if (resized || smaa_source_ != source) {
+            // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
+            const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
+                                              {smaa_images_[0].view, area_.view, search_.view},
+                                              {source, smaa_images_[1].view, search_.view}};
+            for (uint32_t pass = 0; pass < 3; ++pass)
+                for (uint32_t i = 0; i < 3; ++i) write_image(gpu, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
+            smaa_source_ = source;
+        }
         r.view = smaa_images_[2].view;
     }
     if (fsr) {

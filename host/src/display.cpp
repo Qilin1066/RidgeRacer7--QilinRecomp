@@ -1070,7 +1070,10 @@ void Display::rumble(bool on) {
 
 void Display::Impl::show(Src main, const Src* second, bool repeating) {
     Impl& d = *this;
-    if (!repeating) d.repeat_bindings.reset();
+    if (!repeating) {
+        d.repeat_bindings.reset();
+        d.post.invalidate_source();
+    }
     const auto valid_aspect = [](const Src& src) {
         return std::isfinite(src.aspect) && src.aspect > 0 ? src.aspect : float(src.w) / float(src.h);
     };

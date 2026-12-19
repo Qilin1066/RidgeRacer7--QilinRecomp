@@ -267,14 +267,15 @@ int main() {
     const qilin::host::Display::Frame tv{8, 4, frame.data(), 2.0f, 4}, pad{4, 4, green.data(), 854.0f / 480.0f, 480};
     d.set_inset(0.5f);
     d.present_pair(tv, pad);
-    const auto repeat_writes = [&] {
+    const auto count_writes = [&](auto present) {
         forward_descriptor_update = vkUpdateDescriptorSets;
         descriptor_writes = 0;
         vkUpdateDescriptorSets = count_descriptor_update;
-        d.present_again();
+        present();
         vkUpdateDescriptorSets = forward_descriptor_update;
         return descriptor_writes;
     };
+    const auto repeat_writes = [&] { return count_writes([&] { d.present_again(); }); };
     for (int pass = 0; pass < 2; ++pass) {  // presented, then shown again (present_again)
         const std::vector<uint8_t> s = d.read_back();
         auto px2 = [&](int x, int y) { return &s[static_cast<size_t>(y * 64 + x) * 4]; };
@@ -296,6 +297,22 @@ int main() {
         std::puts("vktest: a changed picture sampler did not refresh the repeated pair once");
         ++failures;
     }
+    pic.smaa = true;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    const auto antialiased = d.read_back();
+    if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != antialiased) {
+        std::printf("vktest: repeating SMAA wrote %u descriptors or changed the output\n", writes);
+        ++failures;
+    }
+    auto green_frame = frame;
+    for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 10 || d.read_back() == antialiased) {
+        std::puts("vktest: a new SMAA source did not refresh its descriptors and pixels");
+        ++failures;
+    }
+    pic.smaa = false;
+    d.set_picture(pic);
     d.set_inset(0);
     d.present_pair(tv, pad);
     if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 0) {

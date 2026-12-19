@@ -19,6 +19,8 @@ public:
     void destroy();
     // FSR's passes are compute shaders: not on a device whose queue has none.
     bool fsr_available() const { return compute_; }
+    // Each new presentation can refer to a different view even if the Vulkan handle is reused.
+    void invalidate_source() { smaa_source_ = VK_NULL_HANDLE; }
 
     struct Result {
         VkImageView view;
@@ -47,6 +49,7 @@ private:
     VkPipeline smaa_pipelines_[3] = {};
     VkDescriptorSet smaa_sets_[3] = {};
     Image smaa_images_[3];
+    VkImageView smaa_source_ = VK_NULL_HANDLE;
     Image area_, search_;  // its lookup tables
     Buffer tables_;        // until they're uploaded (the first record)
     bool tables_uploaded_ = false;

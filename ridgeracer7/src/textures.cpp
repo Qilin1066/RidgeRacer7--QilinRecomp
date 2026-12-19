@@ -116,20 +116,23 @@ void apply_dxt3_alpha(const uint8_t* p, uint8_t (*argb)[4]) {
 
 // One 4 by 4 block of DXT1, 3 or 5 (as on a PC: little-endian; *the RSX's byte order for them is a stated reading, to
 // be confirmed by the picture*), as sixteen A, R, G, B texels in rows. Interpolated values round down (*a stated choice*).
-void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bool packed_colors) {
-    const uint8_t* colour = f == kDxt1 ? p : p + 8;
+template <uint32_t Format>
+void block(const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bool packed_colors) {
+    const uint8_t* colour = Format == kDxt1 ? p : p + 8;
     const uint32_t c0 = colour[0] | (uint32_t{colour[1]} << 8), c1 = colour[2] | (uint32_t{colour[3]} << 8);
     const uint32_t indices = colour[4] | (uint32_t{colour[5]} << 8) | (uint32_t{colour[6]} << 16) | (uint32_t{colour[7]} << 24);
     uint8_t palette[4][4];
     const auto rgb = [](uint32_t c, uint8_t* out) { out[0] = 255, out[1] = expand(c >> 11, 5), out[2] = expand(c >> 5, 6), out[3] = expand(c, 5); };
     rgb(c0, palette[0]);
-    if (f == kDxt1 && indices == 0) {
-        // Every texel selects the first color, whatever the other endpoint.
-        for (unsigned i = 0; i < 16; ++i) std::memcpy(argb[i], palette[0], 4);
-        return;
+    if constexpr (Format == kDxt1) {
+        if (indices == 0) {
+            // Every texel selects the first color, whatever the other endpoint.
+            for (unsigned i = 0; i < 16; ++i) std::memcpy(argb[i], palette[0], 4);
+            return;
+        }
     }
     rgb(c1, palette[1]);
-    const bool four = f != kDxt1 || c0 > c1;  // DXT3 and 5 always take four colours
+    const bool four = Format != kDxt1 || c0 > c1;  // DXT3 and 5 always take four colours
     for (unsigned k = 1; k < 4; ++k) {
         palette[2][k] = static_cast<uint8_t>(four ? (2 * palette[0][k] + palette[1][k]) / 3 : (palette[0][k] + palette[1][k]) / 2);
         palette[3][k] = static_cast<uint8_t>(four ? (palette[0][k] + 2 * palette[1][k]) / 3 : 0);
@@ -149,7 +152,7 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bo
     {
         for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
     }
-    if (f == kDxt23) {
+    if constexpr (Format == kDxt23) {
 #if defined(RR7_TEXTURE_SSSE3)
         if (packed_colors) {
             apply_dxt3_alpha(p, argb);
@@ -161,7 +164,7 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bo
             argb[2 * i][0] = static_cast<uint8_t>((pair & 15) * 17);
             argb[2 * i + 1][0] = static_cast<uint8_t>((pair >> 4) * 17);
         }
-    } else if (f == kDxt45) {
+    } else if constexpr (Format == kDxt45) {
         const uint32_t a0 = p[0], a1 = p[1];
         uint64_t bits = 0;
         for (unsigned i = 0; i < 6; ++i) bits |= uint64_t{p[2 + i]} << (8 * i);
@@ -844,6 +847,56 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     return out;
 }
 
+template <uint32_t Format>
+static size_t decode_dxt_level(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
+                               bool as_stored, const std::array<uint8_t, 4>& pick) {
+    constexpr uint32_t block_bytes = Format == kDxt1 ? 8 : 16;
+    const auto put = [&](uint32_t x, uint32_t y, const uint8_t* argb) {
+        const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
+        uint8_t* q = rgba + (size_t{y} * w + x) * 4;
+        for (unsigned c = 0; c < 4; ++c) q[c] = choices[pick[c]];
+    };
+    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * block_bytes;
+    const uint32_t stride = pitch ? pitch : row;  // (not below a row: texture_extent)
+#if defined(RR7_TEXTURE_SSSE3)
+    const bool packed_colors = can_shuffle_texture_bytes();
+    const bool remap_full_rows = !as_stored && w >= 4 && packed_colors;
+    const auto remap = remap_full_rows ? texture_shuffle(pick) : TextureShuffle{};
+#else
+    constexpr bool packed_colors = false;
+#endif
+    for (uint32_t by = 0; by < bh; ++by)
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            uint8_t argb[16][4];  // block fills every channel of all 16 texels
+            block<Format>(level + size_t{by} * stride + size_t{bx} * block_bytes, argb, packed_colors);
+            const uint32_t first_x = bx * 4, first_y = by * 4;
+            const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
+            if (as_stored && cols == 4) {
+                for (uint32_t y = 0; y < rows; ++y)
+                    argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
+#if defined(RR7_TEXTURE_SSSE3)
+            } else if (remap_full_rows) {
+                for (uint32_t y = 0; y < rows; ++y) {
+                    const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * y]));
+                    auto* dst = rgba + (size_t{first_y + y} * w + first_x) * 4;
+                    const auto mapped = remap_texture_words(pixels, remap);
+                    if (cols == 4) {
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), mapped);
+                    } else {
+                        alignas(16) uint8_t clipped_pixels[16];
+                        _mm_store_si128(reinterpret_cast<__m128i*>(clipped_pixels), mapped);
+                        std::memcpy(dst, clipped_pixels, size_t{cols} * 4);
+                    }
+                }
+#endif
+            } else {
+                for (uint32_t y = 0; y < rows; ++y)
+                    for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
+            }
+        }
+    return size_t{stride} * bh;
+}
+
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
     const uint32_t f = layout.format, width = layout.width, height = layout.height, pitch = layout.pitch;
     const bool linear = layout.linear;
@@ -855,51 +908,13 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
             const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
             uint8_t* const rgba = out + layout.level_offset[size_t{face} * layout.levels + l];
             const uint8_t* level = memory + layout.address + at;
-            const auto put = [&](uint32_t x, uint32_t y, const uint8_t* argb) {
-                const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
-                uint8_t* q = rgba + (size_t{y} * w + x) * 4;
-                for (unsigned c = 0; c < 4; ++c) q[c] = choices[pick[c]];
-            };
             if (compressed(f)) {
-                const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * unit_bytes(f);
-                const uint32_t stride = linear && pitch && l == 0 ? pitch : row;  // (not below a row: texture_extent)
-#if defined(RR7_TEXTURE_SSSE3)
-                const bool packed_colors = can_shuffle_texture_bytes();
-                const bool remap_full_rows = !layout.as_stored && w >= 4 && packed_colors;
-                const auto remap = remap_full_rows ? texture_shuffle(pick) : TextureShuffle{};
-#else
-                constexpr bool packed_colors = false;
-#endif
-                for (uint32_t by = 0; by < bh; ++by)
-                    for (uint32_t bx = 0; bx < bw; ++bx) {
-                        uint8_t argb[16][4];  // block fills every channel of all 16 texels
-                        block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb, packed_colors);
-                        const uint32_t first_x = bx * 4, first_y = by * 4;
-                        const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
-                        if (layout.as_stored && cols == 4) {
-                            for (uint32_t y = 0; y < rows; ++y)
-                                argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
-#if defined(RR7_TEXTURE_SSSE3)
-                        } else if (remap_full_rows) {
-                            for (uint32_t y = 0; y < rows; ++y) {
-                                const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * y]));
-                                auto* dst = rgba + (size_t{first_y + y} * w + first_x) * 4;
-                                const auto mapped = remap_texture_words(pixels, remap);
-                                if (cols == 4) {
-                                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), mapped);
-                                } else {
-                                    alignas(16) uint8_t clipped_pixels[16];
-                                    _mm_store_si128(reinterpret_cast<__m128i*>(clipped_pixels), mapped);
-                                    std::memcpy(dst, clipped_pixels, size_t{cols} * 4);
-                                }
-                            }
-#endif
-                        } else {
-                            for (uint32_t y = 0; y < rows; ++y)
-                                for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
-                        }
-                    }
-                at += size_t{stride} * bh;
+                const uint32_t stride = linear && l == 0 ? pitch : 0;
+                switch (f) {
+                case kDxt1: at += decode_dxt_level<kDxt1>(level, rgba, w, h, stride, layout.as_stored, pick); break;
+                case kDxt23: at += decode_dxt_level<kDxt23>(level, rgba, w, h, stride, layout.as_stored, pick); break;
+                case kDxt45: at += decode_dxt_level<kDxt45>(level, rgba, w, h, stride, layout.as_stored, pick); break;
+                }
             } else if (f == kA8R8G8B8 && layout.as_stored) {
                 if (linear || w == 1 || h == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : w * 4);
                 else decode_swizzled_argb(level, rgba, w, h);

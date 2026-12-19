@@ -278,6 +278,45 @@ void test_float_texture() {
     CHECK(rr7::texture_layout(reported).has_value());
 }
 
+void test_remapped_argb_pairs() {
+    const auto test = [](bool linear, unsigned width, unsigned height) {
+        const unsigned pitch = linear ? width * 4 + 4 : 0;
+        std::vector<uint8_t> memory((linear ? pitch : width * 4) * height, 0xcc);
+        const auto argb = [](unsigned x, unsigned y) {
+            const auto base = static_cast<uint8_t>(16 * y + 4 * x + 40);
+            return std::array<uint8_t, 6>{base, uint8_t(base + 1), uint8_t(base + 2), uint8_t(base + 3), 0, 255};
+        };
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                // 4 × 2 Morton tiles are pairs in x, pairs in y, then the next pair in x.
+                const unsigned at = linear ? y * pitch + x * 4 : (width == 1 ? y : ((x & 1) + 2 * y + 4 * (x >> 1))) * 4;
+                const auto pixel = argb(x, y);
+                std::copy_n(pixel.begin(), 4, memory.begin() + at);
+            }
+        for (unsigned pattern = 0; pattern < 6 * 6 * 6 * 6; ++pattern) {
+            unsigned digits = pattern, remap = 0;
+            std::array<unsigned, 4> pick{};
+            for (unsigned output = 0; output < 4; ++output) {
+                const unsigned choice = digits % 6;
+                digits /= 6;
+                pick[(output + 3) % 4] = choice;
+                const unsigned kind = choice < 4 ? 2 : choice - 4;
+                remap |= kind << (8 + 2 * output);
+                if (kind == 2) remap |= choice << (2 * output);
+            }
+            const auto texture = decode(unit(kA8R8G8B8 | (linear ? kLinear : 0), width, height, pitch, remap), memory);
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto pixel = argb(x, y);
+                    CHECK(texel(texture, x, y) == (Rgba{pixel[pick[0]], pixel[pick[1]], pixel[pick[2]], pixel[pick[3]]}));
+                }
+        }
+    };
+    test(true, 3, 3);
+    test(false, 4, 2);
+    test(false, 1, 4);
+}
+
 void test_swizzled() {
     // Swizzled (no LN bit): the bits of x and y interleaved, x's first, the longer side's last on their own. Texel k in
     // memory has red k.
@@ -891,6 +930,7 @@ void test_draw_ranges() {
 
 int main() {
     test_float_texture();
+    test_remapped_argb_pairs();
     test_read_indices();
     test_shader_program_key();
     test_a8r8g8b8();

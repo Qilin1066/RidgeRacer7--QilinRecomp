@@ -737,6 +737,7 @@ struct Decoder {
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;  // access units to decode
     std::deque<Picture> pictures;
+    std::vector<Picture> spare_pictures;
     bool closing = false;
     bool ending = false;  // cellVdecEndSeq: once the units queued are decoded, the rest drained and "sequence done" sent
     std::condition_variable changed;
@@ -747,6 +748,18 @@ std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
+
+Picture take_picture_buffer(Decoder& d, uint32_t width, uint32_t height) {
+    const std::lock_guard lock(g_mutex);
+    Picture p;
+    if (!d.spare_pictures.empty()) {
+        p = std::move(d.spare_pictures.back());
+        d.spare_pictures.pop_back();
+    }
+    p.width = width;
+    p.height = height;
+    return p;
+}
 
 void decoder_thread(std::shared_ptr<Decoder> d) {
     Cpu cpu;
@@ -780,7 +793,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
         while (avcodec_receive_frame(d->context, frame) == 0) {
             if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
             if (frame->width <= 0 || frame->height <= 0) fatal("a film's picture has invalid dimensions");
-            Picture p{static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height), {}, {}, {}};
+            Picture p = take_picture_buffer(*d, static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height));
             const uint32_t cw = (p.width + 1) / 2, ch = (p.height + 1) / 2;
             if (!copy_plane(*frame, 0, p.width, p.height, p.y) || !copy_plane(*frame, 1, cw, ch, p.u) ||
                 !copy_plane(*frame, 2, cw, ch, p.v)) fatal("a film's picture has an incomplete video plane");
@@ -968,35 +981,7 @@ void to_argb(const Picture& p, uint32_t matrix, uint8_t alpha, uint8_t* to) {
     }
 }
 
-// cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.
-// YUV is taken as limited range; chroma is taken from the nearest sample (*a stated choice, for speed*).
-void cellVdecGetPicture(Cpu& c) {
-    const uint32_t format = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
-    Picture p;
-    uint32_t type = 0, matrix = 0;
-    uint8_t alpha = 0;
-    {
-        const std::lock_guard lock(g_mutex);
-        const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
-        if (!d) { c.r[3] = kVdecArgument; return; }
-        if (d->pictures.empty()) {
-            c.r[3] = kVdecEmpty;
-            return;
-        }
-        if (out) {
-            if (!guest_field(format, 9)) { c.r[3] = kVdecArgument; return; }
-            type = load32(format);
-            matrix = load32(format + 4);
-            alpha = guest_memory()[format + 8];
-            // Planar YUV has no colour matrix. The game leaves that field unset.
-            if ((type != 0 && type != 3) || (type == 0 && matrix > 1)) { c.r[3] = kVdecArgument; return; }
-        }
-        p = std::move(d->pictures.front());
-        d->pictures.pop_front();
-        d->changed.notify_all();  // (room for the next)
-    }
-    c.r[3] = kOk;
-    if (!out) return;  // dropped
+void write_picture(Picture& p, uint32_t type, uint32_t matrix, uint8_t alpha, uint32_t out) {
     // The picture is written by the host, not the game: one larger than the game's block (in the heap) would run past it,
     // into memory not the game's, and stop it there (once, in one run of four, as a film started; why is not yet known).
     // Written only as far as the block goes, and told.
@@ -1031,6 +1016,41 @@ void cellVdecGetPicture(Cpu& c) {
         return;
     }
     to_argb(p, matrix, alpha, guest_memory() + out);
+}
+
+// cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.
+// YUV is taken as limited range; chroma is taken from the nearest sample (*a stated choice, for speed*).
+void cellVdecGetPicture(Cpu& c) {
+    const uint32_t format = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
+    std::shared_ptr<Decoder> d;
+    Picture p;
+    uint32_t type = 0, matrix = 0;
+    uint8_t alpha = 0;
+    {
+        const std::lock_guard lock(g_mutex);
+        d = decoder_of(static_cast<uint32_t>(c.r[3]));
+        if (!d) { c.r[3] = kVdecArgument; return; }
+        if (d->pictures.empty()) {
+            c.r[3] = kVdecEmpty;
+            return;
+        }
+        if (out) {
+            if (!guest_field(format, 9)) { c.r[3] = kVdecArgument; return; }
+            type = load32(format);
+            matrix = load32(format + 4);
+            alpha = guest_memory()[format + 8];
+            // Planar YUV has no colour matrix. The game leaves that field unset.
+            if ((type != 0 && type != 3) || (type == 0 && matrix > 1)) { c.r[3] = kVdecArgument; return; }
+        }
+        p = std::move(d->pictures.front());
+        d->pictures.pop_front();
+        d->changed.notify_all();  // (room for the next)
+    }
+    c.r[3] = kOk;
+    if (out) write_picture(p, type, matrix, alpha, out);
+    // Recycle after the caller's guest buffer has been fully written, including clipped and dropped pictures.
+    const std::lock_guard lock(g_mutex);
+    if (!d->closing && !p.y.empty() && d->spare_pictures.size() < kMostPictures) d->spare_pictures.push_back(std::move(p));
 }
 
 // ---------------------------------------------------------------- cellAdec

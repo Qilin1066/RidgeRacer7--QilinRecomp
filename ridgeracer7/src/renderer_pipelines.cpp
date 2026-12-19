@@ -7,7 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iterator>
+#include <limits>
 #include <set>
 #include <string>
 #include <system_error>
@@ -206,9 +206,14 @@ struct KeysHeader {
 };
 
 std::vector<uint8_t> read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    std::vector<uint8_t> bytes;
+    if (size <= 0 || static_cast<uintmax_t>(size) > bytes.max_size() || size > std::numeric_limits<std::streamsize>::max()) return {};
+    bytes.resize(static_cast<size_t>(size));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof()) return {};
+    return bytes;
 }
 // Written whole or not at all: to a file beside it, then put in its place.
 bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {

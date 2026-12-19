@@ -189,7 +189,7 @@ struct CachedTexture : Watch {
     uint64_t hash = 0;
     uint64_t used = UINT64_MAX;  // the batch it was last used in (none yet)
     uint64_t checked = UINT64_MAX;  // the batch its hash was last taken in
-    uint32_t address = 0;           // and the guest bytes hashed then
+    uint32_t address = 0;           // the validated guest range for this cache key
     uint64_t bytes = 0;
     // The surfaces its image was last copied from on the GPU (a face each), and their versions then; none if its texels
     // were last decoded from guest memory.
@@ -3352,9 +3352,13 @@ void renderer_draw(const Draw& d) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
             if (!t.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", fs.address, u);
-            const auto extent = texture_extent(t);
-            if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
-            const size_t bytes = *extent;
+            CachedTexture& cached = r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
+            if (!cached.bytes) {
+                const auto extent = texture_extent(t);
+                if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
+                cached.address = t.address, cached.bytes = *extent;
+            }
+            const size_t bytes = static_cast<size_t>(cached.bytes);
             // A picture the renderer drew and holds (in this batch, or not yet written back): copied on the GPU. Likewise a
             // cube map whose six faces are such pictures (the game draws its reflections' six faces as surfaces, one after
             // another, and samples them as a cube): read from guest memory, it ended the batch and wrote all six back.
@@ -3371,7 +3375,7 @@ void renderer_draw(const Draw& d) {
             Upload& up = uploads.emplace_back();
             up.unit = u;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
-            up.cached = &r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
+            up.cached = &cached;
             if (((fs.cube_textures >> u) & 1) != ((t.format >> 2) & 1))
                 fatal("the fragment program at %08x samples texture %u as %s, and it is %s", fs.address, u, (fs.cube_textures >> u) & 1 ? "a cube map" : "2D",
                       (t.format >> 2) & 1 ? "a cube map" : "2D");
@@ -3411,8 +3415,7 @@ void renderer_draw(const Draw& d) {
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (may_watch && up.decode) unwatch(*up.cached);
                 up.cached->hash = hash;
-                up.cached->address = t.address, up.cached->bytes = bytes;
-                mark_checked(r, *up.cached);  // (after: it marks the pages of those bytes)
+                mark_checked(r, *up.cached);
             } else {
                 up.decode = false;
             }

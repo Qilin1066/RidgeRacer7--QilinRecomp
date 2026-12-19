@@ -3357,7 +3357,7 @@ void renderer_draw(const Draw& d) {
             // another, and samples them as a cube): read from guest memory, it ended the batch and wrote all six back.
             std::array<SurfaceEntry*, 6> surfaces{};
             size_t face_bytes = 0;
-            const uint32_t faces = texture_surface_faces(t, &face_bytes);
+            const uint32_t faces = texture_surface_faces_validated(t, &face_bytes);
             uint32_t held = 0;
             while (held < faces && (surfaces[held] = held_surface(r, t, static_cast<uint32_t>(t.address + held * face_bytes)))) ++held;
             if (held != faces) surfaces = {}, held = 0;  // (all or none: a face guest memory holds is read with the rest from there)

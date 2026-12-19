@@ -39,6 +39,8 @@ bool texture_is_plain_argb(const TextureUnit& t);
 // The same for a cube map: 6 if each of its faces is such a surface's pixels (linear A8R8G8B8, one level, the remap as
 // stored), the faces `face_bytes` apart in guest memory; 1 for a 2D texture texture_is_plain_argb takes; else 0.
 uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes = nullptr);
+// For a descriptor that has already passed texture_extent.
+uint32_t texture_surface_faces_validated(const TextureUnit& t, size_t* face_bytes);
 
 // Reads a texture's texels from `memory` (guest memory); or what isn't taken, and the texture is not read.
 std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory);

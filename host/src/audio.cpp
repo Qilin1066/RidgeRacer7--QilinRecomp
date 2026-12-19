@@ -38,12 +38,13 @@ struct StreamLock {
 // of the resampler's margin when the card's rate differs); a queue short of it by more than that margin ran dry.
 void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     auto& p = *static_cast<AudioOut::Pulls*>(userdata);
-    const int queued = SDL_GetAudioStreamQueued(stream);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
     p.pulls.fetch_add(1, std::memory_order_relaxed);
     p.alive.fetch_add(1, std::memory_order_relaxed);
     p.last_frames.store(static_cast<uint32_t>(total / kFrameBytes), std::memory_order_relaxed);
-    if (!p.expecting.load(std::memory_order_relaxed) || queued < 0) return;
+    if (!p.expecting.load(std::memory_order_relaxed)) return;
+    const int queued = SDL_GetAudioStreamQueued(stream);
+    if (queued < 0) return;
     const int short_bytes = total - queued;
     if (short_bytes > kMarginFrames * kFrameBytes) {
         p.underruns.fetch_add(1, std::memory_order_relaxed);
@@ -295,20 +296,24 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
         if (frames && !SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return "can't be given sound";
         if (frames) {
             last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
-            started_ = true;
-            pulls_->expecting.store(true, std::memory_order_relaxed);
+            if (!started_) {
+                started_ = true;
+                pulls_->expecting.store(true, std::memory_order_relaxed);
+            }
         }
         return nullptr;
     };
     if (const char* reason = submit()) lost(reason);
 }
 
-size_t AudioOut::queued_frames() {
-    if (!stream_) return 0;
+size_t AudioOut::queued_frames() { return queue_depth().value_or(0); }
+
+std::optional<size_t> AudioOut::queue_depth() {
+    if (!stream_) return std::nullopt;
     const int queued = SDL_GetAudioStreamQueued(stream_);
     if (queued < 0) {
         lost("can't say what it has queued");
-        return 0;
+        return std::nullopt;
     }
     return static_cast<size_t>(queued) / 4;
 }
@@ -319,8 +324,8 @@ size_t AudioOut::pull_frames() const {
 }
 
 void AudioOut::fade_out() {
-    pulls_->expecting.store(false, std::memory_order_relaxed);
     if (!std::exchange(started_, false)) return;
+    pulls_->expecting.store(false, std::memory_order_relaxed);
     const size_t frames = std::max(size_t{1}, (size_t(rate_) * 256 + 24000) / 48000);  // 5.3 ms
     silence_.resize(frames * 2);
     for (size_t i = 0; i < frames; ++i) {

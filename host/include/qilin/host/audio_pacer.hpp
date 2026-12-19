@@ -123,6 +123,7 @@ public:
         first_look_.reset();
         waiting_ = false;
         ratio_ = 1.0;
+        int64_t period = c_.period_ns;
         if (!queued) smoothed_ = c_.target_frames;
         if (queued && std::isfinite(*queued) && *queued >= 0) {
             smoothed_ += (*queued - smoothed_) * c_.smoothing;
@@ -132,8 +133,10 @@ public:
             s_.max_queued = s_.queue_readings ? std::max(s_.max_queued, *queued) : *queued;
             s_.sum_queued += *queued;
             ++s_.queue_readings;
+            period = std::llround(static_cast<double>(c_.period_ns) * ratio_);
+        } else if (constexpr int64_t limit = int64_t{1} << 53; period > limit || period < -limit) {
+            period = std::llround(static_cast<double>(period));
         }
-        const auto period = std::llround(static_cast<double>(c_.period_ns) * ratio_);
         if (now - due_ > c_.resync_ns) {
             due_ = now + (forced ? std::max<int64_t>(period, c_.period_ns) : period);
             ++s_.resyncs;

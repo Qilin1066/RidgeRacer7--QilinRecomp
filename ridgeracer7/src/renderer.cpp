@@ -642,7 +642,7 @@ struct Renderer {
     VkDescriptorSetLayout sets[2] = {};
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool descriptors = VK_NULL_HANDLE;
-    std::map<uint64_t, const qilin::rt::TranslatedShader*> shaders;  // by key
+    std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders;  // by key
     // The programs last drawn with, newest first, by their microcode as the game gave it (find_shader).
     struct ShaderMemo {
         std::vector<uint8_t> microcode;
@@ -1121,15 +1121,23 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
 // constants between draws: the last eight are compared first, constants left out, before the key is worked out.
 const qilin::rt::TranslatedShader& find_shader(const std::vector<uint8_t>& microcode, bool vertex) {
     auto& recent = g_renderer->recent_shaders[vertex];
-    for (size_t i = 0; i < recent.size() && recent[i].shader; ++i)
-        if (same_program(microcode, recent[i].microcode, *recent[i].shader)) {
-            std::rotate(recent.begin(), recent.begin() + static_cast<std::ptrdiff_t>(i), recent.begin() + static_cast<std::ptrdiff_t>(i) + 1);
-            return *recent[0].shader;
-        }
+    const auto promote = [&](auto at) {
+        auto entry = std::move(*at);
+        std::move_backward(recent.begin(), at, at + 1);
+        recent.front() = std::move(entry);
+    };
+    if (const auto* const first = recent.front().shader) {
+        if (same_program(microcode, recent.front().microcode, *first)) return *first;
+        for (auto at = recent.begin() + 1; at != recent.end() && at->shader; ++at)
+            if (same_program(microcode, at->microcode, *at->shader)) {
+                promote(at);
+                return *recent.front().shader;
+            }
+    }
     const qilin::rt::TranslatedShader& found = find_shader_keyed(microcode, vertex);
-    std::rotate(recent.begin(), recent.end() - 1, recent.end());
-    recent[0].microcode.assign(microcode.begin(), microcode.end());
-    recent[0].shader = &found;
+    recent.back().microcode.assign(microcode.begin(), microcode.end());
+    recent.back().shader = &found;
+    promote(recent.end() - 1);
     return found;
 }
 
@@ -1412,6 +1420,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     lasting.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     lasting.maxSets = kLastingSets, lasting.poolSizeCount = 1, lasting.pPoolSizes = lasting_sizes;
     host::check(vkCreateDescriptorPool(gpu.device, &lasting, nullptr, &r->lasting_pool), "vkCreateDescriptorPool");
+    r->shaders.reserve(qilin::rt::kTranslatedShaderCount);
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i) r->shaders[qilin::rt::kTranslatedShaders[i].key] = &qilin::rt::kTranslatedShaders[i];
     // Set 0's binding 1 is as large as the most inline constants any program has (each draw's are taken that large).
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i)

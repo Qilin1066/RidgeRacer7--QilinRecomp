@@ -191,8 +191,10 @@ void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provokin
     case 2:
         for (size_t v = 0; v + 2 <= m; v += 2) last ? out.insert(out.end(), {s[v + 1], s[v]}) : out.insert(out.end(), {s[v], s[v + 1]});
         break;
+    case 3:  // Line loop: the strip plus a segment from the last vertex back to the first.
     case 4:
         for (size_t v = 1; v < m; ++v) last ? out.insert(out.end(), {s[v], s[v - 1]}) : out.insert(out.end(), {s[v - 1], s[v]});
+        if (primitive == 3 && m >= 2) last ? out.insert(out.end(), {s.front(), s.back()}) : out.insert(out.end(), {s.back(), s.front()});
         break;
     case 5:
         for (size_t v = 0; v + 3 <= m; v += 3) last ? tri(s[v + 2], s[v], s[v + 1]) : tri(s[v], s[v + 1], s[v + 2]);
@@ -227,14 +229,14 @@ void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provokin
     }
 }
 
-Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::points : primitive == 2 || primitive == 4 ? Topology::lines : Topology::triangles; }
+Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::points : primitive < 5 ? Topology::lines : Topology::triangles; }
 
 }  // namespace
 
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
                                               std::vector<uint32_t>& indices, std::optional<bool> has_restart) {
     indices.clear();
-    if (primitive < 1 || primitive > 10 || primitive == 3) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
+    if (primitive < 1 || primitive > 10) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
     const bool restart = given_indexed && (has_restart ? *has_restart : std::ranges::find(order, kRestart) != order.end());
     if (!restart && provoking == Provoking::any) {
         switch (primitive) {
@@ -243,7 +245,7 @@ std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<cons
         case 4: return Assembly{Topology::line_strip, given_indexed, false};
         case 5: return Assembly{Topology::triangles, given_indexed, false};
         case 6: return Assembly{Topology::triangle_strip, given_indexed, false};
-        default: break;  // fans, quads, quad strips and polygons: made into triangles
+        default: break;  // loops, fans, quads, quad strips and polygons: expanded into lists
         }
     }
     // (Strips restart in Vulkan as on the RSX: most of the game's scenery is drawn so, and made into lists it was a tenth of

@@ -1212,11 +1212,15 @@ void renderer_reload_texture_packs() {
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
 void renderer_set_original_display(bool original) { g_original_display.store(original, std::memory_order_relaxed); }
 std::atomic<float> g_widescreen{1.0f};
-std::atomic<uint32_t> g_display_width{0}, g_display_height{0};
+std::atomic<uint64_t> g_display_size{0};
+constexpr uint64_t display_size(uint32_t width, uint32_t height) { return (uint64_t{width} << 32) | height; }
+bool is_display_size(const Surface& surface) {
+    return g_display_size.load(std::memory_order_relaxed) == display_size(surface.width, surface.height);
+}
 void renderer_set_widescreen(float wide) { g_widescreen.store(std::clamp(wide, 1.0f, 4.0f), std::memory_order_relaxed); }
 float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
 void renderer_set_display_size(uint32_t width, uint32_t height) {
-    g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
+    g_display_size.store(display_size(width, height), std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
 constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
@@ -1232,12 +1236,14 @@ std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
     g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
 }
-std::atomic<unsigned> g_hud{0};                         // renderer_set_hud
-std::atomic<float> g_hud_inset_x{0.0f}, g_hud_inset_y{0.0f};
+// Insets in [0, 0.25] leave the two top bits free for the placement mode.
+constexpr unsigned kHudModeShift = 62;
+constexpr uint32_t kHudInsetMask = 0x3fffffffu;
+std::atomic<uint64_t> g_hud_options{0};
 void renderer_set_hud(unsigned mode, float inset_x, float inset_y) {
-    g_hud.store(std::min(mode, 2u), std::memory_order_relaxed);
-    g_hud_inset_x.store(std::clamp(inset_x, 0.0f, 0.25f), std::memory_order_relaxed);
-    g_hud_inset_y.store(std::clamp(inset_y, 0.0f, 0.25f), std::memory_order_relaxed);
+    const auto inset_bits = [](float value) { return std::bit_cast<uint32_t>(std::min(0.25f, std::max(0.0f, value))); };
+    const uint64_t options = (uint64_t{std::min(mode, 2u)} << kHudModeShift) | (uint64_t{inset_bits(inset_x)} << 32) | inset_bits(inset_y);
+    g_hud_options.store(options, std::memory_order_relaxed);
 }
 
 namespace {
@@ -1802,8 +1808,7 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
 // A surface's image's pixels across to the game's: the render scale, and wider still where it is the display buffers'
 // size and the picture is wide (renderer_set_widescreen).
 void set_xk(const Renderer& r, SurfaceEntry& e) {
-    e.wide = r.wide > 1.0f && e.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-             e.desc.height == g_display_height.load(std::memory_order_relaxed);
+    e.wide = r.wide > 1.0f && is_display_size(e.desc);
     e.xk = static_cast<float>(r.scale) * (e.wide ? r.wide : 1.0f);
 }
 
@@ -1890,16 +1895,18 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     const VkCommandBuffer cmd = r.cmd;
     const bool first_touch = target && !target->touched, depth_first_touch = depth && !depth->touched;
     if (first_touch || depth_first_touch || r.rendering != target || r.rendering_depth != depth) end_rendering(r);
-    const Clock::time_point upload_start = Clock::now();
-    if (first_touch) {
-        surface_from_guest(cmd, *target, discard_target);
-        mark_surface_touched(r, *target);
+    if (first_touch || depth_first_touch) {
+        const Clock::time_point upload_start = Clock::now();
+        if (first_touch) {
+            surface_from_guest(cmd, *target, discard_target);
+            mark_surface_touched(r, *target);
+        }
+        if (depth_first_touch) {
+            surface_from_guest(cmd, *depth, discard_depth);
+            mark_surface_touched(r, *depth);
+        }
+        g_stats.upload_ns += since(upload_start);
     }
-    if (depth_first_touch) {
-        surface_from_guest(cmd, *depth, discard_depth);
-        mark_surface_touched(r, *depth);
-    }
-    g_stats.upload_ns += since(upload_start);
     if (r.rendering == target && r.rendering_depth == depth && (target || depth)) return;
     // (Between rendering instances on a surface, its earlier draws are made visible to the next.)
     if (target && !first_touch) host::transition(cmd, target->image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -3181,11 +3188,13 @@ void renderer_draw(const Draw& d) {
             if (v[0] != 0 || v[1] != 0 || v[2] != 0 || v[3] != 0) qilin::rt::log("(draw)   vertex constant %u: %g %g %g %g", c, v[0], v[1], v[2], v[3]);
         }
     }
-    // What the fragment program reads, the vertex program must write (COL0 1, COL1 2, FOGC 5, TEXn 7 + n).
-    static constexpr unsigned kLocation[14] = {0, 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
-    for (unsigned n = 1; n < 14; ++n)
-        if ((fs.inputs & (1u << n)) && !(vs.outputs & (1u << kLocation[n])))
-            fatal("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address, n, vs.address);
+    // Match the fragment's COL0/COL1 (bits 1/2), fog (bit 3), and texture coordinates (bits 4–13).
+    constexpr uint32_t colors = 0x0006, fog = 0x0008, texcoords = 0x3ff0;
+    const uint32_t written = (vs.outputs & colors) | ((vs.outputs >> 2) & fog) | ((vs.outputs >> 3) & texcoords);
+    const uint32_t missing = fs.inputs & (colors | fog | texcoords) & ~written;
+    if (missing)
+        fatal("the fragment program at %08x reads input %u, which the vertex program at %08x doesn't write", fs.address,
+              static_cast<unsigned>(std::countr_zero(missing)), vs.address);
     // The primitive as Vulkan draws it (render_state.hpp), over the order the vertices are drawn in: the game's indices, or
     // the vertices one after another. (Neither copied: the game's list as the draw holds it, or a list of 0, 1, 2... kept
     // for that, grown as needed.)
@@ -3713,8 +3722,8 @@ void renderer_draw(const Draw& d) {
     open_rendering(r, &target, depth, false, false);
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.
-    if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.replaying && !three_d && target.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-        target.desc.height == g_display_height.load(std::memory_order_relaxed) && std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; })) {
+    if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.replaying && !three_d && is_display_size(target.desc) &&
+        std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; })) {
         fsr3_keep_hudless(r, target);
         open_rendering(r, &target, depth, false, false);
     }
@@ -3731,7 +3740,8 @@ void renderer_draw(const Draw& d) {
     std::array<float, 8> vertex_push = window.push;
     // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
     const bool flat = vs.constants_end - vs.constants_first < 4;
-    const unsigned hud = g_hud.load(std::memory_order_relaxed);
+    const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
+    const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
     if (target.wide) {
         vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
         bool from_memory = false;
@@ -3748,10 +3758,10 @@ void renderer_draw(const Draw& d) {
     // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
     // edge of a wider picture and in by the insets.
     float shift_x = 0.0f, shift_y = 0.0f;  // (in the viewport's pixels)
-    const float inset_x = g_hud_inset_x.load(std::memory_order_relaxed), inset_y = g_hud_inset_y.load(std::memory_order_relaxed);
+    const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
+    const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
     HudRect place;
-    if (flat && (vs.inputs & 1u) && target.desc.width == g_display_width.load(std::memory_order_relaxed) &&
-        target.desc.height == g_display_height.load(std::memory_order_relaxed) && hud_rect(d, window.push, place)) {
+    if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
         // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
         // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
         // menu on it together in the middle.)

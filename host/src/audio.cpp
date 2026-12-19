@@ -303,12 +303,14 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
     if (const char* reason = submit()) lost(reason);
 }
 
-size_t AudioOut::queued_frames() {
-    if (!stream_) return 0;
+size_t AudioOut::queued_frames() { return queue_depth().value_or(0); }
+
+std::optional<size_t> AudioOut::queue_depth() {
+    if (!stream_) return std::nullopt;
     const int queued = SDL_GetAudioStreamQueued(stream_);
     if (queued < 0) {
         lost("can't say what it has queued");
-        return 0;
+        return std::nullopt;
     }
     return static_cast<size_t>(queued) / 4;
 }

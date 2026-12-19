@@ -45,7 +45,7 @@ int main() {
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "no-such-driver", SDL_HINT_OVERRIDE);
     {
         AudioOut out(48000);
-        check(!out.playing(), "no sound system: the output is made all the same, silent");
+        check(!out.playing() && !out.queue_depth(), "no sound system: output is silent and has no queue reading");
         check(said(out.take_notes(), "goes on without sound"), "and says so");
         for (int i = 0; i < 20; ++i) out.put(block.data(), kBlock, i == 0 ? kPrime : 0);
         out.set_volume(50);
@@ -88,6 +88,7 @@ int main() {
         out.stop_device_for_test();
         out.put(block.data(), kBlock);
         const auto before = out.queued_frames();
+        check(out.queue_depth() == std::optional{before}, "an available stream reports its exact queue depth");
         out.fade_out();
         const auto faded = out.queued_frames();
         out.fade_out();
@@ -101,7 +102,7 @@ int main() {
         out.push(block.data(), 1, 0);
         out.push(nullptr, 1, 48000);
         out.push(block.data(), std::numeric_limits<size_t>::max(), 48000);
-        check(out.queued_frames() == 0 && out.take_notes().size() == 5,
+        check(out.queue_depth() == std::optional<size_t>{0} && out.take_notes().size() == 5,
               "invalid input and priming buffers are rejected before touching SDL");
         const std::vector<int16_t> previous(12000, 1);
         out.put(previous.data(), previous.size() / 2);

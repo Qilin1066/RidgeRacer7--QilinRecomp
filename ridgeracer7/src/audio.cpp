@@ -239,7 +239,7 @@ void mixer() {
         if (out) {
             out->put(samples.data(), kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
             // (With no device playing, the blocks are taken by the host's clock alone, as with no output.)
-            if (out->playing()) queued = static_cast<double>(out->queued_frames());
+            if (const auto frames = out->queue_depth()) queued = static_cast<double>(*frames);
         }
         const int64_t now = now_ns();
         prime = pacer.taken(now, step.forced, queued);

@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,8 @@ public:
     // queued with them, to make that many (the producer asks for it at its start, after a pause, after a stall).
     void put(const int16_t* left_right, size_t frames, size_t prime_frames = 0);
     size_t queued_frames();
+    // Available only while the queue depth can be read from the playback device.
+    std::optional<size_t> queue_depth();
     // How much the card takes at a time, in this stream's frames: its last request, or its buffer's size until then.
     size_t pull_frames() const;
     // Before a pause: a ramp from the last sample put down to silence (so the stop doesn't click); the card running

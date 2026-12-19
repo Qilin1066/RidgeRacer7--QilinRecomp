@@ -28,6 +28,7 @@ unsigned prepared = 0;
 std::mutex write_mutex;
 bool no_access = false;
 void (*descriptor_hook)(rr7::Cpu&, uint32_t) = nullptr;
+bool run_audio_worker = false;
 
 void check(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", why); std::exit(1); }
@@ -478,6 +479,36 @@ void film_pcm() {
                       "film PCM words match in channel order, including the scalar tail");
     }
 }
+
+void sound_sequence_format() {
+    using namespace rr7;
+    auto decoder = std::make_shared<SoundDecoder>();
+    decoder->handle = 1;
+    decoder->callback = 2;
+    const std::array<uint8_t, 8> stereo{0x0f, 0xd0, 0x48, 0x7f, 0, 0, 0, 0};
+    open_atrac(*decoder, stereo.data(), 2);
+    check(decoder->context->sample_rate == 48000 && decoder->context->ch_layout.nb_channels == 2,
+          "the first film audio sequence has its own input format");
+    g_sound[decoder->handle] = decoder;
+    decoder->ending = true;
+    descriptor_hook = [](Cpu& cpu, uint32_t function) {
+        check(function == 2 && cpu.r[4] == 3, "the audio worker announces the end of the sequence");
+        const std::lock_guard lock(g_mutex);
+        const auto& d = g_sound.at(static_cast<uint32_t>(cpu.r[3]));
+        check(!d->context && !d->ending, "the next audio sequence is ready to open a new format");
+        d->closing = true;
+    };
+    run_audio_worker = true;
+    sound_thread(decoder);
+    run_audio_worker = false;
+    descriptor_hook = nullptr;
+    const std::array<uint8_t, 8> surround{0x0f, 0xd0, 0x34, 0xbf, 0, 0, 0, 0};
+    open_atrac(*decoder, surround.data(), 6);
+    check(decoder->context->sample_rate == 44100 && decoder->context->ch_layout.nb_channels == 6 && decoder->context->block_align == 1536,
+          "the new sequence uses its own sample rate, channels and frame size");
+    avcodec_free_context(&decoder->context);
+    g_sound.clear();
+}
 template <typename DecoderMap>
 void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
     using namespace rr7;
@@ -529,7 +560,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
     protect_output(true);
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
-void become_guest_thread(Cpu&, uint32_t, int32_t) { std::abort(); }
+void become_guest_thread(Cpu&, uint32_t, int32_t) { check(run_audio_worker, "unexpected guest thread"); }
 void leave_guest_thread() {}
 void call_descriptor(Cpu& cpu, uint32_t function) {
     check(descriptor_hook != nullptr, "unexpected guest callback");
@@ -561,6 +592,7 @@ int main(int argc, char** argv) {
     demux_state();
     demux_audio_frames();
     film_pcm();
+    sound_sequence_format();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

@@ -1162,9 +1162,13 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
             // The sequence's end (cellAdecEndSeq): ATRAC3plus keeps nothing back, so only "sequence done", which is 3 here
             // (the sound decoder's messages: unit done 0, PCM out 1, error 2, sequence done 3; the picture decoder's has
             // sequence done 2 and error 3. Sent as 2, the European disc's film player took it for an error and stopped.)
-            d->ending = false;
             lock.unlock();
-            if (d->context) avcodec_flush_buffers(d->context);
+            // The next sequence may have a different ATS rate, channel layout or frame size.
+            avcodec_free_context(&d->context);
+            {
+                const std::lock_guard end_lock(g_mutex);
+                d->ending = false;
+            }
             callback(cpu, d->callback, d->handle, 3, 0, d->argument);
             lock.lock();
             continue;

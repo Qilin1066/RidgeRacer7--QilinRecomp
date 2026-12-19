@@ -289,7 +289,12 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 // place, so the offset of (x, y) is that of (x, 0) plus that of (0, y). (A linear texture's pitch is at
                 // least a row: texture_extent.)
                 std::vector<size_t> xs(w), ys(h);
-                for (uint32_t x = 0; x < w; ++x) xs[x] = linear ? size_t{x} * bytes : size_t{swizzled(x, 0, lw, lh)} * bytes;
+                const size_t xmask = linear ? 0 : size_t{swizzled(w - 1, 0, lw, lh)} * bytes;
+                size_t column = 0;
+                for (uint32_t x = 0; x < w; ++x) {
+                    xs[x] = column;
+                    column = linear ? column + bytes : (column - xmask) & xmask;
+                }
                 for (uint32_t y = 0; y < h; ++y) ys[y] = linear ? size_t{y} * pitch : size_t{swizzled(0, y, lw, lh)} * bytes;
                 for (uint32_t y = 0; y < h; ++y) {
                     const uint8_t* row = level + ys[y];

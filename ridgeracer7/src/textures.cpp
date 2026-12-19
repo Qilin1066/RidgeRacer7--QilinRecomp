@@ -272,10 +272,10 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                     for (uint32_t bx = 0; bx < bw; ++bx) {
                         uint8_t argb[16][4] = {};
                         block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
-                        for (uint32_t i = 0; i < 16; ++i) {
-                            const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
-                            if (x < w && y < h) put(x, y, argb[i]);
-                        }
+                        const uint32_t first_x = bx * 4, first_y = by * 4;
+                        const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
+                        for (uint32_t y = 0; y < rows; ++y)
+                            for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
                     }
                 at += size_t{stride} * bh;
             } else if (f == kA8R8G8B8 && layout.as_stored) {

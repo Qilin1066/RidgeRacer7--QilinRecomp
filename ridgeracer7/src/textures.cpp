@@ -259,11 +259,17 @@ std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
         out.pick[c] = static_cast<uint8_t>(kind[o] == 0 ? 4 : kind[o] == 1 ? 5 : source[o]);
     }
     out.as_stored = out.pick == std::array<uint8_t, 4>{1, 2, 3, 0};  // R, G, B, A as they are
-    for (uint32_t face = 0; face < out.faces; ++face)
-        for (uint32_t l = 0; l < out.levels; ++l) {
-            out.level_offset[size_t{face} * out.levels + l] = out.bytes;
-            out.bytes += size_t{std::max(1u, out.width >> l)} * std::max(1u, out.height >> l) * 4;
-        }
+    size_t face_bytes = 0;
+    for (uint32_t l = 0; l < out.levels; ++l) {
+        out.level_offset[l] = face_bytes;
+        face_bytes += size_t{std::max(1u, out.width >> l)} * std::max(1u, out.height >> l) * 4;
+    }
+    for (uint32_t face = 1; face < out.faces; ++face) {
+        const size_t base = face * face_bytes;
+        for (uint32_t l = 0; l < out.levels; ++l)
+            out.level_offset[size_t{face} * out.levels + l] = base + out.level_offset[l];
+    }
+    out.bytes = face_bytes * out.faces;
     return out;
 }
 

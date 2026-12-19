@@ -82,7 +82,11 @@ void block(uint32_t f, const uint8_t* p, uint8_t (*argb)[4]) {
     palette[3][0] = four ? 255 : 0;
     for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
     if (f == kDxt23) {
-        for (unsigned i = 0; i < 16; ++i) argb[i][0] = expand(p[i / 2] >> (4 * (i & 1)), 4);
+        for (unsigned i = 0; i < 8; ++i) {
+            const unsigned pair = p[i];
+            argb[2 * i][0] = static_cast<uint8_t>((pair & 15) * 17);
+            argb[2 * i + 1][0] = static_cast<uint8_t>((pair >> 4) * 17);
+        }
     } else if (f == kDxt45) {
         const uint32_t a0 = p[0], a1 = p[1];
         uint64_t bits = 0;

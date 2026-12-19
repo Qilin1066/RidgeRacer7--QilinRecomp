@@ -165,6 +165,27 @@ int main(int argc, char** argv) {
     paused = true;
     check(wait_for([] { return parked.load(); }) &&
           !rr7::audio::written(memory.data() + buffer, rr7::audio::block_bytes(2)), "a muted running port still consumes its audio blocks");
+
+    const uint32_t read_index = rr7::load32(0x1200);
+    const auto stopped_index = rr7::load64(read_index);
+    auto* stopped_block = memory.data() + buffer + stopped_index * rr7::audio::block_bytes(2);
+    check(call("cellAudioPortStop", stereo_port) == 0, "stop a running stereo port");
+    std::fill_n(stopped_block, rr7::audio::block_bytes(2), uint8_t{0});
+    paused = false;
+    check(wait_for([] { return !parked.load(); }), "run the mixer while stereo is stopped");
+    std::this_thread::sleep_for(20ms);
+    paused = true;
+    check(wait_for([] { return parked.load(); }) && rr7::load64(read_index) == stopped_index &&
+          rr7::audio::written(stopped_block, rr7::audio::block_bytes(2)), "a stopped port leaves its block and cursor alone");
+    check(call("cellAudioPortStart", stereo_port) == 0 && call("cellAudioPortClose", stereo_port) == 0 &&
+          open(2, 4, 0x101010) == 0 && rr7::load32(0x1100) == stereo_port, "close a running port and reopen its slot");
+    const auto reopened_index = rr7::load64(read_index);
+    paused = false;
+    check(wait_for([] { return !parked.load(); }), "run the mixer after reopening stereo");
+    std::this_thread::sleep_for(20ms);
+    paused = true;
+    check(wait_for([] { return parked.load(); }) && rr7::load64(read_index) == reopened_index,
+          "reopening a port does not resume consuming until start");
     paused = false;
     check(deliveries == 0, "reusing a key does not redirect a subscription");
     check(call("cellAudioSetNotifyEventQueue", key) == 0 && wait_for([] { return deliveries.load() > 0; }), "replacement subscribes independently");

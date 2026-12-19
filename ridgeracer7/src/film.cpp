@@ -758,6 +758,7 @@ struct Decoder {
     uint32_t item = 0;  // the CellVdecPicItem and its CellVdecMpeg2Info, in the runtime's memory
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;  // access units to decode
+    std::optional<Unit> spare_unit;
     std::deque<Picture> pictures;
     std::vector<Picture> spare_pictures;
     bool closing = false;
@@ -770,6 +771,7 @@ std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
+constexpr size_t kLargestRecycledVideoUnit = 2u << 20;
 
 Picture take_picture_buffer(Decoder& d) {
     {
@@ -824,7 +826,13 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             av_frame_move_ref(p.get(), frame);
             out.push_back(std::move(p));
         }
-        if (!draining) callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (!draining) {
+            if (unit->size() <= kLargestRecycledVideoUnit) {
+                const std::lock_guard storage_lock(g_mutex);
+                if (!d->spare_unit) d->spare_unit.emplace(std::move(*unit));
+            }
+            callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        }
         for (Picture& p : out) {
             {
                 const std::lock_guard picture_lock(g_mutex);
@@ -931,7 +939,13 @@ void cellVdecDecodeAu(Cpu& c) {
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
     if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
-    d->units.emplace_back(guest_memory() + address, size);
+    if (d->spare_unit && size <= kLargestRecycledVideoUnit) {
+        d->spare_unit->assign(guest_memory() + address, size);
+        d->units.push_back(std::move(*d->spare_unit));
+        d->spare_unit.reset();
+    } else {
+        d->units.emplace_back(guest_memory() + address, size);
+    }
     d->changed.notify_all();
     c.r[3] = kOk;
 }
@@ -1173,21 +1187,32 @@ void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
 }
 
 // From FFmpeg's planar float channels to the console's interleaved, big-endian words.
-template <size_t Channels>
+template <size_t Channels, bool shuffle>
 void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t* out) {
     size_t i = 0;
 #if defined(__SSE2__) || defined(_M_X64)
+    const auto to_guest = [](__m128i words) {
+#if defined(RR7_RENDER_SSSE3)
+        if constexpr (shuffle) {
+            const auto reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            return _mm_shuffle_epi8(words, reverse);
+        } else
+#endif
+        {
+            return swap_words(words);
+        }
+    };
     if constexpr (Channels == 1) {
         for (; samples - i >= 4; i += 4) {
             const auto words = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), swap_words(words));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), to_guest(words));
         }
     } else if constexpr (Channels == 2) {
         for (; samples - i >= 4; i += 4) {
             const auto left = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
             const auto right = _mm_castps_si128(_mm_loadu_ps(planes[1] + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), swap_words(_mm_unpacklo_epi32(left, right)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), swap_words(_mm_unpackhi_epi32(left, right)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), to_guest(_mm_unpacklo_epi32(left, right)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), to_guest(_mm_unpackhi_epi32(left, right)));
         }
     } else if constexpr (Channels == 6) {
         for (; samples - i >= 2; i += 2) {
@@ -1198,9 +1223,9 @@ void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t*
             };
             const auto first = pair(0), middle = pair(2), last = pair(4);
             uint8_t* dest = out + 24 * i;
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), swap_words(_mm_unpacklo_epi64(first, middle)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 16), swap_words(_mm_unpacklo_epi64(last, _mm_srli_si128(first, 8))));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 32), swap_words(_mm_unpackhi_epi64(middle, last)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), to_guest(_mm_unpacklo_epi64(first, middle)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 16), to_guest(_mm_unpacklo_epi64(last, _mm_srli_si128(first, 8))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 32), to_guest(_mm_unpackhi_epi64(middle, last)));
         }
     }
 #endif
@@ -1213,10 +1238,18 @@ void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t*
         }
 }
 
+template <bool shuffle>
+void pack_film_pcm_impl(const float* const* planes, int channels, size_t samples, uint8_t* out) {
+    if (channels == 1) pack_film_pcm_channels<1, shuffle>(planes, samples, out);
+    else if (channels == 2) pack_film_pcm_channels<2, shuffle>(planes, samples, out);
+    else pack_film_pcm_channels<6, shuffle>(planes, samples, out);
+}
+
 void pack_film_pcm(const float* const* planes, int channels, size_t samples, uint8_t* out) {
-    if (channels == 1) pack_film_pcm_channels<1>(planes, samples, out);
-    else if (channels == 2) pack_film_pcm_channels<2>(planes, samples, out);
-    else pack_film_pcm_channels<6>(planes, samples, out);
+#if defined(RR7_RENDER_SSSE3)
+    if (can_shuffle_guest_words()) return pack_film_pcm_impl<true>(planes, channels, samples, out);
+#endif
+    pack_film_pcm_impl<false>(planes, channels, samples, out);
 }
 
 void sound_thread(std::shared_ptr<SoundDecoder> d) {

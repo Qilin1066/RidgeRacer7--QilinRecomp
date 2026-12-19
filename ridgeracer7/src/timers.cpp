@@ -3,13 +3,15 @@
 // once or every period.
 //
 // One host thread serves every timer: it sleeps until the earliest is due, precisely (a condition variable's timeout on
-// Windows is whole milliseconds), and is woken early by any change to the timers.
+// Windows is whole milliseconds), and is woken early when that deadline changes.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <new>
+#include <optional>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include "events.hpp"
 #include "kernel.hpp"
@@ -19,6 +21,7 @@ namespace rr7 {
 namespace {
 
 struct Timer {
+    uint32_t id = 0;
     bool running = false;
     uint64_t due = 0, period = 0;  // in microseconds of the system's time
     uint32_t queue = 0;            // connected to this queue, or 0
@@ -26,8 +29,9 @@ struct Timer {
 };
 
 std::mutex g_mutex;  // guards every timer, and the table
-Parker g_changed;    // the service thread's: woken when a timer changes
-std::map<uint32_t, Timer> g_timers;
+Parker g_changed;    // the service thread's: woken when its earliest deadline changes
+std::optional<uint64_t> g_parked_due;  // deadline used by the worker's current park, under g_mutex
+std::vector<Timer> g_timers;  // IDs increase, so the service scans in the same order as lookups.
 uint32_t g_next_id = 0x11000001u;
 
 struct Service {
@@ -73,30 +77,44 @@ void expire(Timer& timer, uint64_t now) {
     }
 }
 
+// A stopped timer has no event to settle and cannot change the worker's next deadline.
+void stop(Timer& timer) {
+    if (!timer.running) return;
+    const bool affects_wake = g_parked_due && timer.due <= *g_parked_due;
+    expire(timer, system_time());
+    timer.running = false;
+    if (affects_wake) g_changed.unpark();
+}
+
 void serve() {
     std::unique_lock lock(g_mutex);
     while (!g_service.stopping) {
         // The earliest timer due, if any is running.
         Timer* next = nullptr;
-        for (auto& [id, timer] : g_timers)
+        for (auto& timer : g_timers)
             if (timer.running && (!next || timer.due < next->due)) next = &timer;
         const uint64_t now = system_time();
         if (!next || next->due > now) {
             constexpr uint64_t kYear = uint64_t{366} * 24 * 3600 * 1000000;  // (as good as for ever, and can't overflow)
             const auto when = next ? std::chrono::steady_clock::now() + std::chrono::microseconds(std::min(next->due - now, kYear))
                                    : std::chrono::steady_clock::time_point::max();
+            g_parked_due = next ? std::optional{next->due} : std::nullopt;
             lock.unlock();
             g_changed.park_until(when);
             lock.lock();
+            g_parked_due.reset();
             continue;  // (the table may have changed: look again)
         }
         expire(*next, now);
     }
 }
 
+auto timer_position(uint32_t id) { return std::ranges::lower_bound(g_timers, id, {}, &Timer::id); }
+
 Timer* find(uint64_t id) {
-    const auto it = g_timers.find(static_cast<uint32_t>(id));
-    return it == g_timers.end() ? nullptr : &it->second;
+    const auto key = static_cast<uint32_t>(id);
+    const auto it = timer_position(key);
+    return it != g_timers.end() && it->id == key ? &*it : nullptr;
 }
 
 // sys_timer_create(sys_timer_t* id)
@@ -113,14 +131,14 @@ void sys_timer_create(Cpu& c) {
         return;
     }
     try {
-        g_timers.emplace(id, Timer{});
+        g_timers.push_back(Timer{.id = id});
         if (!g_service.worker.joinable()) g_service.worker = std::thread(serve);
     } catch (const std::bad_alloc&) {
-        g_timers.erase(id);
+        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
         c.r[3] = kEagain;
         return;
     } catch (const std::system_error&) {
-        g_timers.erase(id);
+        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
         c.r[3] = kEagain;
         return;
     }
@@ -132,18 +150,20 @@ void sys_timer_create(Cpu& c) {
 // sys_timer_destroy(id): not while it is connected to a queue.
 void sys_timer_destroy(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    Timer* timer = find(c.r[3]);
-    if (!timer) {
+    const auto id = static_cast<uint32_t>(c.r[3]);
+    const auto it = timer_position(id);
+    if (it == g_timers.end() || it->id != id) {
         c.r[3] = kEsrch;
         return;
     }
-    check_connection(*timer);
-    if (timer->queue) {
+    const bool affects_wake = it->running && g_parked_due && it->due <= *g_parked_due;
+    check_connection(*it);
+    if (it->queue) {
         c.r[3] = kEisconn;
         return;
     }
-    g_timers.erase(static_cast<uint32_t>(c.r[3]));
-    g_changed.unpark();
+    g_timers.erase(it);
+    if (affects_wake) g_changed.unpark();
     c.r[3] = kOk;
 }
 
@@ -160,7 +180,7 @@ void sys_timer_get_information(Cpu& c) {
         return;
     }
     check_connection(*timer);
-    expire(*timer, system_time());
+    if (timer->running) expire(*timer, system_time());
     store64(out, timer->running ? timer->due : 0);
     store64(out + 8, timer->running ? timer->period : 0);
     store32(out + 16, timer->running ? 1 : 0);
@@ -211,7 +231,7 @@ void sys_timer_start(Cpu& c) {
     timer->due = first;
     timer->period = period;
     timer->running = true;
-    g_changed.unpark();
+    if (!g_parked_due || first < *g_parked_due) g_changed.unpark();
     c.r[3] = kOk;
 }
 
@@ -223,9 +243,7 @@ void sys_timer_stop(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    expire(*timer, system_time());
-    timer->running = false;
-    g_changed.unpark();
+    stop(*timer);
     c.r[3] = kOk;
 }
 
@@ -268,10 +286,8 @@ void sys_timer_disconnect_event_queue(Cpu& c) {
         c.r[3] = kEnotconn;
         return;
     }
-    expire(*timer, system_time());
+    stop(*timer);
     timer->queue = 0;
-    timer->running = false;
-    g_changed.unpark();
     c.r[3] = kOk;
 }
 

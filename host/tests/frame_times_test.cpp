@@ -38,6 +38,9 @@ int main() {
     check(near(s.low1_fps, 20.0), "1% low");
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
+    check(t.summary().worst_ms == s.worst_ms, "a redraw sees the same summary");
+    t.add(54.0);
+    check(t.summary().frames == 1001 && t.summary().worst_ms == 54.0, "a new picture refreshes a cached summary");
 
     // The window rolls: after 1200 more even frames the slow ones are gone.
     for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
@@ -47,6 +50,7 @@ int main() {
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
+    check(t.summary().frames == 0 && t.summary().worst_ms == 0, "clearing a history clears its cached statistics");
     for (int i = 0; i < 9; ++i) t.add(10.0);
     t.add(40.0);
     s = t.summary();

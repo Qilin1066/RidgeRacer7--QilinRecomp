@@ -31,6 +31,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 #include <fcntl.h>
@@ -96,56 +97,55 @@ Resolved resolve(const std::string& path) {
         too_long.error = kEnametoolong;
         return too_long;
     }
-    struct Mount {
-        const char* name;
-        stdfs::path host;
-        bool read_only;
-    };
-    const stdfs::path& usrdir = game().usrdir;
-    const Mount mounts[] = {
-        {"dev_bdvd", usrdir.empty() ? stdfs::path() : usrdir.parent_path().parent_path(), true},
-        {"app_home", usrdir, true},
-        {"dev_hdd0", game().hdd, false},
-        {"dev_flash", game().flash, true},
-    };
     Resolved out;
     // The path's parts; `.` is nothing and `..` goes up, but not past the mount point.
-    std::vector<std::string> parts;
+    const std::string_view names = path;
+    std::array<std::string_view, 8> parts;
+    size_t count = 0;
+    std::vector<std::string_view> extra;
     for (size_t at = 0; at < path.size();) {
         const size_t end = std::min(path.find('/', at), path.size());
-        const std::string part = path.substr(at, end - at);
+        const std::string_view part = names.substr(at, end - at);
         at = end + 1;
         if (part.empty() || part == ".") continue;
         if (part == "..") {
-            if (parts.size() > 1) parts.pop_back();
+            if (!extra.empty()) extra.pop_back();
+            else if (count > 1) --count;
             continue;
         }
-        parts.push_back(part);
+        if (count < parts.size()) parts[count++] = part;
+        else extra.push_back(part);
     }
-    if (path.empty() || path[0] != '/' || parts.empty()) {
+    if (path.empty() || path[0] != '/' || count == 0) {
         out.error = kEnoent;
         return out;
     }
-    for (const Mount& mount : mounts) {
-        if (parts[0] != mount.name) continue;
-        if (mount.host.empty()) {
-            out.error = kEnotmounted;
-            return out;
-        }
-        out.host = mount.host;
-        for (size_t i = 1; i < parts.size(); ++i) {
-            // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
-            if (parts[i].find_first_of("\\:") != std::string::npos) {
-                out.error = kEnoent;
-                return out;
-            }
-            out.host /= stdfs::path(std::u8string(parts[i].begin(), parts[i].end()));  // the name is UTF-8, as the console's are
-        }
-        out.read_only = mount.read_only;
+    const auto& data = game();
+    if (parts[0] == "dev_bdvd") {
+        if (!data.usrdir.empty()) out.host = data.usrdir.parent_path().parent_path();
+    } else if (parts[0] == "app_home") {
+        out.host = data.usrdir;
+    } else if (parts[0] == "dev_hdd0") {
+        out.host = data.hdd;
+    } else if (parts[0] == "dev_flash") {
+        out.host = data.flash;
+    } else {
+        qilin::rt::log("the game names %s, which is under no mount point this runtime has", path.c_str());
+    }
+    if (out.host.empty()) {
+        out.error = kEnotmounted;
         return out;
     }
-    qilin::rt::log("the game names %s, which is under no mount point this runtime has", path.c_str());
-    out.error = kEnotmounted;
+    for (size_t i = 1; i < count + extra.size(); ++i) {
+        const auto component = i < count ? parts[i] : extra[i - count];
+        // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
+        if (component.find_first_of("\\:") != std::string_view::npos) {
+            out.error = kEnoent;
+            return out;
+        }
+        out.host /= stdfs::path(std::u8string(component.begin(), component.end()));  // UTF-8 on the console
+    }
+    out.read_only = parts[0] != "dev_hdd0";
     return out;
 }
 

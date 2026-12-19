@@ -398,20 +398,39 @@ void WaitQueue::push(Waiter& w) {
     g_waits.fetch_add(1, std::memory_order_relaxed);
     w.seq = ++seq_;
     w.woken = false;
-    waiters_.push_back(&w);
+    if (first_) overflow_.push_back(&w);
+    else first_ = &w;
 }
 
-Waiter* WaitQueue::pop() {
-    if (waiters_.empty()) return nullptr;
-    auto it = waiters_.begin();  // (pushed in order: the first is the longest waiting)
-    if (order_ == WakeOrder::Priority)
-        it = std::ranges::min_element(waiters_, [](const Waiter* a, const Waiter* b) { return a->priority != b->priority ? a->priority < b->priority : a->seq < b->seq; });
-    Waiter* const w = *it;
-    waiters_.erase(it);
+Waiter* WaitQueue::pop_first() {
+    Waiter* const w = first_;
+    if (overflow_.empty()) {
+        first_ = nullptr;
+    } else {
+        first_ = overflow_.front();
+        overflow_.erase(overflow_.begin());
+    }
     return w;
 }
 
-bool WaitQueue::remove(Waiter& w) { return std::erase(waiters_, &w) != 0; }
+Waiter* WaitQueue::pop() {
+    if (!first_ || overflow_.empty() || order_ == WakeOrder::Fifo) return pop_first();
+    const auto less = [](const Waiter* a, const Waiter* b) {
+        return a->priority != b->priority ? a->priority < b->priority : a->seq < b->seq;
+    };
+    const auto it = std::ranges::min_element(overflow_, less);
+    if (!less(*it, first_)) return pop_first();
+    Waiter* const w = *it;
+    overflow_.erase(it);
+    return w;
+}
+
+bool WaitQueue::remove(Waiter& w) {
+    const bool removed = std::erase(overflow_, &w) != 0;
+    if (first_ != &w) return removed;
+    pop_first();
+    return true;
+}
 
 // ---- waiting without spinning ----
 

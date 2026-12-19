@@ -81,6 +81,16 @@ void encode_packed(const uint8_t* p, size_t components, uint8_t* out) {
 #if defined(_MSC_VER)
 __declspec(noinline)
 #endif
+void encode_interleaved_short4(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
+    for (uint32_t v = 0; v < count; ++v, p += stride, out += 8) {
+        const __m128i words = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out), swap_native_lanes<uint16_t>(words));
+    }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
 void encode_interleaved_float4(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     for (uint32_t v = 0; v < count; ++v, p += stride, out += 16) {
         const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
@@ -103,6 +113,22 @@ void encode_interleaved_float2(const uint8_t* p, size_t stride, uint32_t count, 
     }
 }
 
+template <class Word, uint32_t Size, uint32_t Padded, uint32_t One>
+void encode_vertex(const uint8_t* p, uint8_t* out) {
+    if constexpr (sizeof(Word) == 1 && Size == 4) {
+        std::memcpy(out, p, 4);
+    } else {
+        for (uint32_t c = 0; c < Size; ++c) {
+            const Word w = swapped<Word>(p + sizeof(Word) * c);
+            std::memcpy(out + sizeof(Word) * c, &w, sizeof(Word));
+        }
+        if constexpr (Padded != Size) {
+            const auto one = static_cast<Word>(One);
+            std::memcpy(out + sizeof(Word) * 3, &one, sizeof(Word));
+        }
+    }
+}
+
 template <uint32_t Bytes, uint32_t Size, uint32_t One>
 void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     using Word = std::conditional_t<Bytes == 4, uint32_t, std::conditional_t<Bytes == 2, uint16_t, uint8_t>>;
@@ -121,23 +147,26 @@ void encode_sized(const uint8_t* p, size_t stride, uint32_t count, uint8_t* out)
             return;
         }
     }
-#endif
-    for (uint32_t v = 0; v < count; ++v, p += stride, out += out_stride) {
-        if constexpr (Bytes == 1 && Size == 4) {
-            std::memcpy(out, p, 4);  // (bytes: in the same order)
-        } else {
-            for (uint32_t c = 0; c < Size; ++c) {
-                const Word w = swapped<Word>(p + Bytes * c);
-                std::memcpy(out + Bytes * c, &w, Bytes);
-            }
-            if constexpr (padded != Size) {
-                const auto one = static_cast<Word>(One);
-                std::memcpy(out + Bytes * 3, &one, Bytes);
-            }
+    if constexpr (Bytes == 2 && Size == 4) {
+        if (stride != 0) {
+            encode_interleaved_short4(p, stride, count, out);
+            return;
         }
-        // (Bytes past the components, up to the stride's whole word, are never read.)
     }
+#endif
+    if constexpr (out_stride <= 8 && out_stride == Bytes * padded) {
+        if (stride == 0 && count > 1) {
+            uint8_t vertex[out_stride];
+            encode_vertex<Word, Size, padded, One>(p, vertex);
+            for (uint32_t v = 0; v < count; ++v, out += out_stride)
+                std::memcpy(out, vertex, out_stride);
+            return;
+        }
+    }
+    for (uint32_t v = 0; v < count; ++v, p += stride, out += out_stride)
+        encode_vertex<Word, Size, padded, One>(p, out);
 }
+
 template <uint32_t Bytes, uint32_t One>
 void encode_type(uint32_t size, const uint8_t* p, size_t stride, uint32_t count, uint8_t* out) {
     switch (size) {
@@ -155,7 +184,7 @@ void encode_attributes(uint8_t f, const uint8_t* p, size_t stride, uint32_t coun
     switch (f & 0xf) {
     case 1: return encode_type<2, 0x7fff>(size, p, stride, count, out);  // S1: 1.0 is 32767
     case 2:  // F (three floats are a format of their own)
-        if (size == 2 && stride != 8) return encode_interleaved_float2(p, stride, count, out);
+        if (size == 2 && stride != 8 && stride != 0) return encode_interleaved_float2(p, stride, count, out);
 #if defined(__SSE2__) || defined(_M_X64)
         if (size == 4) {
             if (stride == 16) return encode_packed<uint32_t>(p, size_t{count} * 4, out);

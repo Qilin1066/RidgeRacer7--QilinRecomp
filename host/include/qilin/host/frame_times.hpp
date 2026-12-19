@@ -11,7 +11,6 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <limits>
 #include <span>
 #include <vector>
@@ -37,11 +36,15 @@ public:
         // check returns first, and calls that an overflow, C4756.)
         const auto sample = static_cast<float>(std::min(ms, static_cast<double>(std::numeric_limits<float>::max())));
         if (sample == 0) return;  // a positive double can still underflow the stored float
+        summary_current_ = false;
         ring_[next_] = sample;
         next_ = (next_ + 1) % kWindow;
         if (count_ < kWindow) ++count_;
     }
-    void clear() { count_ = next_ = 0; }
+    void clear() {
+        count_ = next_ = 0;
+        summary_current_ = false;
+    }
     size_t size() const { return count_; }
 
     // Copy the most recent frame times, oldest first, into caller-owned storage.
@@ -62,17 +65,29 @@ public:
     }
 
     Summary summary() const {
+        if (summary_current_) return summary_cache_;
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
         const auto end = ring_.begin() + count_;
-        double sum = 0;
-        for (auto it = ring_.begin(); it != end; ++it) sum += *it;
-        s.average_ms = sum / double(count_);
-        s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         const size_t slowest = std::max<size_t>(1, count_ / 100);
         std::array<float, kWindow / 100> slow_times{};
-        std::partial_sort_copy(ring_.begin(), end, slow_times.begin(), slow_times.begin() + slowest, std::greater<float>());
+        // Valid samples are positive. Keep the slowest ones in descending order.
+        const size_t tail = slowest - 1;
+        double sum = 0;
+        for (auto it = ring_.begin(); it != end; ++it) {
+            const float sample = *it;
+            sum += sample;
+            if (sample <= slow_times[tail]) continue;
+            size_t at = tail;
+            while (at > 0 && sample > slow_times[at - 1]) {
+                slow_times[at] = slow_times[at - 1];
+                --at;
+            }
+            slow_times[at] = sample;
+        }
+        s.average_ms = sum / double(count_);
+        s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         s.worst_ms = slow_times[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
@@ -83,12 +98,16 @@ public:
         };
         s.low1_fps = low(10);
         s.low01_fps = low(1);
+        summary_cache_ = s;
+        summary_current_ = true;
         return s;
     }
 
 private:
     std::array<float, kWindow> ring_{};
     size_t next_ = 0, count_ = 0;
+    mutable Summary summary_cache_{};
+    mutable bool summary_current_ = false;
 };
 
 }  // namespace qilin::host

@@ -506,6 +506,21 @@ void decoder_guards() {
     c.r[3] = 1;
     cellVdecDecodeAu(c);
     check(c.r[3] == kVdecSequence && vdec->units.empty(), "draining video decoders refuse new work");
+    vdec->ending = false;
+    const std::array<uint8_t, 128> previous{};
+    vdec->spare_unit.emplace(previous.data(), previous.size());
+    const auto* reused = vdec->spare_unit->data();
+    std::memset(memory + 0x2000, 0xa6, 16);
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kOk && !vdec->spare_unit && vdec->units.size() == 1, "enqueue a valid video unit using the spare buffer");
+    auto& queued = vdec->units.front();
+    check(queued.data() == reused && queued.size() == 16, "reuse the allocation for a shorter video unit");
+    std::memset(memory + 0x2000, 0x44, 16);
+    check(std::ranges::all_of(std::span(queued.data(), 16), [](uint8_t byte) { return byte == 0xa6; }),
+          "the enqueued packet owns its copy of the guest bytes");
+    check(std::ranges::all_of(std::span(queued.data() + queued.size(), AV_INPUT_BUFFER_PADDING_SIZE), [](uint8_t byte) { return byte == 0; }),
+          "a recycled video input retains FFmpeg padding");
     g_decoders.clear();
 
     auto adec = std::make_shared<SoundDecoder>();

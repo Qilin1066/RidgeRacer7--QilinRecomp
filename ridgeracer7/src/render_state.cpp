@@ -13,6 +13,14 @@
 #define RR7_INDICES_NEON 1
 #endif
 
+#if defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <smmintrin.h>
+#define RR7_INDICES_SSE41 1
+#if !defined(__SSE4_1__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7 {
 
 template <class Index>
@@ -80,6 +88,82 @@ static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t co
 }
 #endif
 
+#if defined(RR7_INDICES_SSE41)
+static bool can_use_unsigned_index_minmax() {
+#if defined(__SSE4_1__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        constexpr int required = (1 << 19) | (1 << 9);  // SSE4.1 min/max and SSSE3 byte shuffle
+        return (features[2] & required) == required;
+    }();
+    return supported;
+#endif
+}
+
+template <bool Restart>
+static IndexRange read_indices16_sse41(uint32_t* out, const uint8_t* from, uint32_t count, uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    const auto marker = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
+    const auto zero = _mm_setzero_si128(), ones = _mm_set1_epi16(-1);
+    __m128i low = ones, high = zero, found = zero;
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 2));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = Restart ? _mm_cmpeq_epi16(v, marker) : zero;
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
+        low = _mm_min_epu16(low, marked);
+        high = _mm_max_epu16(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    const uint32_t lowest = _mm_extract_epi16(_mm_minpos_epu16(low), 0);
+    const uint32_t highest = UINT16_MAX - _mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(high, ones)), 0);
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 2, count - i, true, Restart, restart_index);
+    if constexpr (Restart) {
+        // The all-marker minimum and a genuine 0xffff coincide, so consult the maximum too.
+        if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    } else {
+        range.lowest = std::min(range.lowest, lowest);
+    }
+    range.highest = std::max(range.highest, highest);
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+
+static IndexRange read_indices32_sse41(uint32_t* out, const uint8_t* from, uint32_t count, bool restart,
+                                       uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const auto marker = _mm_set1_epi32(std::bit_cast<int32_t>(restart_index));
+    const auto restart_on = _mm_set1_epi32(restart ? -1 : 0);
+    __m128i low = _mm_set1_epi32(-1), high = _mm_setzero_si128(), found = _mm_setzero_si128();
+    uint32_t i = 0;
+    for (; count - i >= 4; i += 4) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 4));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = _mm_and_si128(_mm_cmpeq_epi32(v, marker), restart_on);
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), marked);
+        low = _mm_min_epu32(low, marked);
+        high = _mm_max_epu32(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0x4e));
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0xb1));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0x4e));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0xb1));
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 4, count - i, false, restart, restart_index);
+    range.lowest = std::min(range.lowest, static_cast<uint32_t>(_mm_cvtsi128_si32(low)));
+    range.highest = std::max(range.highest, static_cast<uint32_t>(_mm_cvtsi128_si32(high)));
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+#endif
+
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
     // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)
@@ -87,9 +171,19 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     IndexRange r;
 #if RR7_INDICES_SSE2
     if (sixteen) {
+#if defined(RR7_INDICES_SSE41)
+        if (count >= 64 && can_use_unsigned_index_minmax()) {
+            if (restart && restart_index <= UINT16_MAX) return read_indices16_sse41<true>(out, from, count, restart_index);
+            return read_indices16_sse41<false>(out, from, count, restart_index);
+        }
+#endif
         if (restart && restart_index <= UINT16_MAX) return read_indices16<true>(out, from, count, restart_index);
         return read_indices16<false>(out, from, count, restart_index);
     }
+#if defined(RR7_INDICES_SSE41)
+    if (count >= 16 && can_use_unsigned_index_minmax())
+        return read_indices32_sse41(out, from, count, restart, restart_index);
+#endif
     // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
     const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
     const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();
@@ -192,17 +286,40 @@ std::string what(const char* format, uint32_t value) {
 // takes a fan triangle's last, its first-vertex convention the triangle's second; a polygon's is always its first.)
 void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provoking, std::vector<uint32_t>& out) {
     const size_t m = s.size();
-    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
-    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { out.insert(out.end(), {a, b, c}); };
+    if (primitive == 1) {
+        out.insert(out.end(), s.begin(), s.end());
+        return;
+    }
+
+    size_t count;
     switch (primitive) {
-    case 1: out.insert(out.end(), s.begin(), s.end()); break;
+    case 2: count = m / 2 * 2; break;
+    case 3: count = m >= 2 ? m * 2 : 0; break;
+    case 4: count = m >= 2 ? (m - 1) * 2 : 0; break;
+    case 5: count = m / 3 * 3; break;
+    case 6:
+    case 7:
+    case 10: count = m >= 3 ? (m - 2) * 3 : 0; break;
+    case 8: count = m / 4 * 6; break;
+    case 9: count = m >= 4 ? (m / 2 - 1) * 6 : 0; break;
+    default: return;
+    }
+    if (!count) return;
+
+    const size_t begin = out.size();
+    out.resize(begin + count);
+    uint32_t* next = out.data() + begin;
+    const auto line = [&](uint32_t a, uint32_t b) { *next++ = a; *next++ = b; };
+    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
+    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { *next++ = a; *next++ = b; *next++ = c; };
+    switch (primitive) {
     case 2:
-        for (size_t v = 0; v + 2 <= m; v += 2) last ? out.insert(out.end(), {s[v + 1], s[v]}) : out.insert(out.end(), {s[v], s[v + 1]});
+        for (size_t v = 0; v + 2 <= m; v += 2) last ? line(s[v + 1], s[v]) : line(s[v], s[v + 1]);
         break;
     case 3:  // Line loop: the strip plus a segment from the last vertex back to the first.
     case 4:
-        for (size_t v = 1; v < m; ++v) last ? out.insert(out.end(), {s[v], s[v - 1]}) : out.insert(out.end(), {s[v - 1], s[v]});
-        if (primitive == 3 && m >= 2) last ? out.insert(out.end(), {s.front(), s.back()}) : out.insert(out.end(), {s.back(), s.front()});
+        for (size_t v = 1; v < m; ++v) last ? line(s[v], s[v - 1]) : line(s[v - 1], s[v]);
+        if (primitive == 3 && m >= 2) last ? line(s.front(), s.back()) : line(s.back(), s.front());
         break;
     case 5:
         for (size_t v = 0; v + 3 <= m; v += 3) last ? tri(s[v + 2], s[v], s[v + 1]) : tri(s[v], s[v + 1], s[v + 2]);

@@ -15,6 +15,14 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <tmmintrin.h>
+#define RR7_RENDER_SSSE3 1
+#if !defined(__SSSE3__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7 {
 
 // A colour surface's pixels, guest memory to the image's bytes and back. A8R8G8B8 (format 8) is A, R, G, B in memory and
@@ -35,8 +43,11 @@ void map_words(const uint8_t* from, uint8_t* to, size_t pixels) {
     for (; pixels - i >= 4; i += 4) {
         const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
         __m128i mapped;
-        if constexpr (Rotation == 0) mapped = swap_words(words);
-        else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
+        if constexpr (Rotation == 0) {
+            const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+            constexpr int swap_halfwords = _MM_SHUFFLE(2, 3, 0, 1);
+            mapped = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, swap_halfwords), swap_halfwords);
+        } else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), mapped);
     }
 #endif
@@ -78,12 +89,34 @@ inline uint32_t depth_to_guest(uint32_t host, bool unorm) {
 
 // A row of a Z24S8 surface: the image's depth words and stencil bytes (its two aspects, as copied out) to guest memory's
 // big-endian words, and back.
+#if defined(RR7_RENDER_SSSE3)
+inline bool can_shuffle_guest_words() {
+#if defined(__SSSE3__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        return (features[2] & (1 << 9)) != 0;
+    }();
+    return supported;
+#endif
+}
+
+#endif
+
 inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, uint8_t* to, size_t pixels, bool unorm) {
-    const auto row = [&](auto as_unorm) {  // (one loop for each depth format, with nothing to decide inside)
+    const auto row = [&](auto as_unorm, [[maybe_unused]] auto shuffle) {
         size_t i = 0;
 #if defined(__SSE2__) || defined(_M_X64)
         const __m128i zero = _mm_setzero_si128(), one = _mm_set1_epi32(1);
         const __m128 upper = _mm_set1_ps(1.0f), half = _mm_set1_ps(0.5f), scale = _mm_set1_ps(16777215.0f);
+#if defined(RR7_RENDER_SSSE3)
+        const __m128i depth_mask = _mm_setr_epi8(2, 1, 0, -128, 6, 5, 4, -128,
+                                                10, 9, 8, -128, 14, 13, 12, -128);
+        const __m128i stencil_mask = _mm_setr_epi8(-128, -128, -128, 0, -128, -128, -128, 1,
+                                                  -128, -128, -128, 2, -128, -128, -128, 3);
+#endif
         for (; pixels - i >= 4; i += 4) {
             __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(depth + i));
             if constexpr (!decltype(as_unorm)::value) {
@@ -96,10 +129,19 @@ inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, ui
             }
             int32_t packed_stencil;
             std::memcpy(&packed_stencil, stencil + i, 4);
-            const __m128i s16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_stencil), zero);
-            const __m128i s32 = _mm_unpacklo_epi16(s16, zero);
-            const __m128i packed = _mm_or_si128(_mm_slli_epi32(words, 8), s32);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_words(packed));
+#if defined(RR7_RENDER_SSSE3)
+            if constexpr (decltype(shuffle)::value) {
+                const __m128i z24 = _mm_shuffle_epi8(words, depth_mask);
+                const __m128i s8 = _mm_shuffle_epi8(_mm_cvtsi32_si128(packed_stencil), stencil_mask);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), _mm_or_si128(z24, s8));
+            } else
+#endif
+            {
+                const __m128i s16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_stencil), zero);
+                const __m128i s32 = _mm_unpacklo_epi16(s16, zero);
+                const __m128i packed = _mm_or_si128(_mm_slli_epi32(words, 8), s32);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_words(packed));
+            }
         }
 #endif
         for (; i < pixels; ++i) {
@@ -107,12 +149,46 @@ inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, ui
             std::memcpy(to + 4 * i, &w, 4);
         }
     };
-    if (unorm) row(std::true_type{});
-    else row(std::false_type{});
+#if defined(RR7_RENDER_SSSE3)
+    if (!unorm && pixels >= 4 && can_shuffle_guest_words()) {
+        row(std::false_type{}, std::true_type{});
+        return;
+    }
+#endif
+    if (unorm) row(std::true_type{}, std::false_type{});
+    else row(std::false_type{}, std::false_type{});
 }
+#if defined(RR7_RENDER_SSSE3)
+template <bool Unorm>
+size_t shuffle_guest_depth(const uint8_t* from, uint32_t* depth, uint8_t* stencil, size_t pixels) {
+    const __m128i depth_mask = _mm_setr_epi8(2, 1, 0, -128, 6, 5, 4, -128,
+                                            10, 9, 8, -128, 14, 13, 12, -128);
+    const __m128i stencil_mask = _mm_setr_epi8(3, 7, 11, 15, -128, -128, -128, -128,
+                                              -128, -128, -128, -128, -128, -128, -128, -128);
+    size_t i = 0;
+    for (; pixels - i >= 4; i += 4) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
+        const __m128i d24 = _mm_shuffle_epi8(packed, depth_mask);
+        if constexpr (Unorm) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), d24);
+        } else {
+            const auto floats = _mm_div_ps(_mm_cvtepi32_ps(d24), _mm_set1_ps(16777215.0f));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), _mm_castps_si128(floats));
+        }
+        const uint32_t st = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_shuffle_epi8(packed, stencil_mask)));
+        std::memcpy(stencil + i, &st, 4);
+    }
+    return i;
+}
+#endif
+
 inline void depth_row_to_host(const uint8_t* from, uint32_t* depth, uint8_t* stencil, size_t pixels, bool unorm) {
     const auto row = [&](auto as_unorm) {
         size_t i = 0;
+#if defined(RR7_RENDER_SSSE3)
+        if (pixels >= 4 && can_shuffle_guest_words())
+            i = shuffle_guest_depth<decltype(as_unorm)::value>(from, depth, stencil, pixels);
+#endif
 #if defined(__SSE2__) || defined(_M_X64)
         const __m128i stencil_mask = _mm_set1_epi32(0xff), zero = _mm_setzero_si128();
         const __m128 scale = _mm_set1_ps(16777215.0f);

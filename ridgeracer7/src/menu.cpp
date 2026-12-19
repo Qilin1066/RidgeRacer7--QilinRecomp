@@ -378,7 +378,7 @@ void Menu::tick() {
     // A paused or stalled game may stop before all requested frames arrive.
     if (frames_wanted_ && (open_ || SDL_GetTicks() - capture_last_frame_ms_ >= 1000)) {
         capture_stuck_ = !open_;
-        if (capture_stuck_) qilin::rt::log("F9: no new frame for a second: finishing the capture");
+        if (capture_stuck_) qilin::rt::log("F9: no capturable frame for a second: finishing the capture");
         if (frames_.empty()) take_capture_frame();
         finish_capture();
         capture_stuck_ = false;
@@ -442,18 +442,19 @@ void Menu::request_capture() {
 
 void Menu::frame_shown() {
     ++frames_shown_;
-    if (!frames_wanted_) return;
+    if (!frames_wanted_ || !take_capture_frame()) return;
     capture_last_frame_ms_ = SDL_GetTicks();
-    take_capture_frame();
     if (--frames_wanted_ == 0) finish_capture();
 }
 
-void Menu::take_capture_frame() {
+bool Menu::take_capture_frame() {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
-    if (!frame_source_ || !frame_source_(rgba, w, h)) return;
+    if (!frame_source_ || !frame_source_(rgba, w, h)) return false;
     auto png = qilin::host::png_rgb(rgba, w, h);
-    if (!png.empty()) frames_.push_back(std::move(png));
+    if (png.empty()) return false;
+    frames_.push_back(std::move(png));
+    return true;
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the log so far, the settings, and what the

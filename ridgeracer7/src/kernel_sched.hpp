@@ -171,11 +171,13 @@ public:
     Waiter* pop();
     // Takes `w` off the queue (a wait that timed out); false if it isn't on it.
     bool remove(Waiter& w);
-    bool empty() const { return waiters_.empty(); }
-    size_t size() const { return waiters_.size(); }
+    bool empty() const { return first_ == nullptr; }
+    size_t size() const { return (first_ ? 1 : 0) + overflow_.size(); }
 
 private:
-    std::vector<Waiter*> waiters_;
+    Waiter* pop_first();
+    Waiter* first_ = nullptr;  // the common single waiter does not need a vector allocation
+    std::vector<Waiter*> overflow_;
     uint64_t seq_ = 0;
     WakeOrder order_;
 };

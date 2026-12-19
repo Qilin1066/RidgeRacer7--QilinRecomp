@@ -600,15 +600,17 @@ int main(int argc, char** argv) {
     // Until the game's first flip, black.
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
+    display.pause_frame_times();
     uint64_t shown = 0;
     int shown_gpu_frame = -1;
     const auto present_gpu_frame = [&](bool new_picture) {
         VkImage image = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
-        uint32_t image_width = 0, image_height = 0;
+        uint32_t image_width = 0, image_height = 0, lines = 0;
         const std::lock_guard frames(rr7::renderer_frames_mutex());
-        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height);
-        display.present_image(image, view, image_width, image_height, 16.0f / 9.0f, image_height,
+        float aspect = 16.0f / 9.0f;
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height, aspect, lines);
+        display.present_image(image, view, image_width, image_height, aspect, lines,
                               VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
     };
     std::vector<uint8_t> picture;

@@ -301,17 +301,23 @@ QILIN_SPU_INLINE __m128i either(__m128i x, __m128i y) { return _mm_or_si128(x, y
 QILIN_SPU_INLINE __m128 host_add(__m128 x, __m128 y) { return _mm_add_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_subtract(__m128 x, __m128 y) { return _mm_sub_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_multiply(__m128 x, __m128 y) { return _mm_mul_ps(x, y); }
-// Four SPU singles as doubles (words 0 and 1 in `low`): a zero exponent 0, the largest one a number (taken one binade
-// down, as a float, then doubled).
+// Four SPU singles as doubles (words 0 and 1 in `low`). Their sign stays in the top bit, and the exponent bias
+// changes from 127 to 1023. A zero exponent is flushed before use, and exponent 255 stays finite.
 struct Wide {
     __m128d low, high;
 };
 QILIN_SPU_INLINE Wide widen(__m128i w) {
-    const __m128i e = exponents(w);
-    const __m128i top = _mm_and_si128(_mm_cmpeq_epi32(e, _mm_set1_epi32(0xff)), _mm_set1_epi32(0x00800000));
-    const __m128 v = _mm_castsi128_ps(_mm_sub_epi32(_mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), w), top));
-    const __m128 scale = _mm_castsi128_ps(_mm_add_epi32(_mm_set1_epi32(0x3f800000), top));  // 1, or 2 for the largest exponent
-    return {_mm_mul_pd(_mm_cvtps_pd(v), _mm_cvtps_pd(scale)), _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), _mm_cvtps_pd(_mm_movehl_ps(scale, scale)))};
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i sign = _mm_set1_epi64x(INT64_MIN);
+    const __m128i exponent_bias = _mm_set1_epi64x(int64_t{1023 - 127} << 52);
+    const __m128i flush = _mm_cmpeq_epi32(_mm_and_si128(w, _mm_set1_epi32(0x7f800000)), zero);
+    const auto half = [=](__m128i words, __m128i mask) {
+        const __m128i magnitude = _mm_srli_epi64(_mm_andnot_si128(sign, words), 3);
+        const __m128i normal = _mm_or_si128(_mm_add_epi64(magnitude, exponent_bias), _mm_and_si128(sign, words));
+        return _mm_castsi128_pd(_mm_andnot_si128(mask, normal));
+    };
+    return {half(_mm_unpacklo_epi32(zero, w), _mm_unpacklo_epi32(flush, flush)),
+            half(_mm_unpackhi_epi32(zero, w), _mm_unpackhi_epi32(flush, flush))};
 }
 // Four doubles back as SPU singles, truncated: below 2^128 as floats are (too small: +0), from 2^128 halved as a float
 // and its exponent put up by one (from 2^129 halving reaches the float's largest, 0x7F7FFFFF: one up, the saturation).

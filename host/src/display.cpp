@@ -738,6 +738,8 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
         d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
 #else
+        // Apply the same refresh policy as a runtime fullscreen toggle before creating the swapchain.
+        if (options.fullscreen) set_fullscreen(true);
         Uint32 n = 0;
         const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
         if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
@@ -764,7 +766,6 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     check(vkCreateFence(d.gpu.device, &fi, nullptr, &d.done), "vkCreateFence");
-    if (d.window && options.fullscreen) set_fullscreen(true);  // created borderless: now the mode that shows frames evenly
 }
 
 Display::~Display() {

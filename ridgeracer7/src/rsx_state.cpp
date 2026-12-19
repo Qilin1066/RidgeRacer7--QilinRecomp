@@ -31,7 +31,7 @@ uint32_t surface_location(uint32_t object) {
 bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d) {
     const auto state = [&](uint32_t method) { return s[method]; };
     const auto state_float = [&](uint32_t method) { return s.as_float(method); };
-    d.reset();
+    d.logged = false;
     // The colour surface: only surface A, linear, not antialiased, in this first renderer.
     const uint32_t format = state(0x0208);
     if (((format >> 8) & 0xf) != 1) fatal("a draw to a surface of type %u (not linear), which the renderer doesn't take yet (at offset %08x)", (format >> 8) & 0xf, at);
@@ -46,20 +46,25 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.window_offset_x = state(0x02b8) & 0xffff, d.window_offset_y = state(0x02b8) >> 16;
     d.color_mask = state(0x0324);
     // What the first renderer doesn't take: said by name.
-    if (state(0x0a74)) {
-        d.depth_test = true;
-        d.depth_func = state(0x0a6c), d.depth_write = state(0x0a70) != 0;
-        if (d.depth_func < 0x200 || d.depth_func > 0x207) fatal("a depth test with function %#x (at offset %08x)", d.depth_func, at);
-    }
+    d.depth_test = state(0x0a74) != 0;
+    d.depth_write = d.depth_test && state(0x0a70) != 0;
+    d.depth_func = d.depth_test ? state(0x0a6c) : 0;
+    if (d.depth_test && (d.depth_func < 0x200 || d.depth_func > 0x207))
+        fatal("a depth test with function %#x (at offset %08x)", d.depth_func, at);
     // The depth bounds test (SET_DEPTH_BOUNDS_TEST_ENABLE, DEPTH_BOUNDS_MIN, MAX: floats) reads the depth surface too.
-    if (state(0x0380)) d.depth_bounds = true, d.bounds_min = state_float(0x0384), d.bounds_max = state_float(0x0388);
-    if (d.depth_test || state(0x0328) || d.depth_bounds) {
-        d.depth_surface = true;
+    d.depth_bounds = state(0x0380) != 0;
+    d.bounds_min = d.depth_bounds ? state_float(0x0384) : 0.0f;
+    d.bounds_max = d.depth_bounds ? state_float(0x0388) : 1.0f;
+    d.stencil_test = state(0x0328) != 0;
+    d.depth_surface = d.depth_test || d.stencil_test || d.depth_bounds;
+    if (d.depth_surface) {
         const uint32_t depth_format = (format >> 5) & 7;  // 1 Z16, 2 Z24S8
         if (depth_format != 2) fatal("a depth test on a depth surface of format %u, which the renderer doesn't take yet (at offset %08x)", depth_format, at);
         d.depth.format = depth_format, d.depth.pitch = state(0x022c);
         d.depth.address = guest_address(g, surface_location(state(0x0198)), state(0x0214), "a depth surface");
         d.depth.width = state(0x0200) >> 16, d.depth.height = state(0x0204) >> 16;
+    } else {
+        d.depth = Surface{};
     }
     // Polygon offset (SET_POLY_OFFSET_POINT_ENABLE, LINE, FILL, SCALE_FACTOR, BIAS): Vulkan's depth bias, the slope factor and the
     // constant, for polygons drawn in a mode whose enable is on (render_state.hpp). *With D32S8 a unit of bias follows the depth's
@@ -72,7 +77,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     // The stencil test (NV30/40's: Mesa's nv30-40_3d.xml.h): 0x328 on, 0x32c write mask, 0x330 function, 0x334 reference,
     // 0x338 function mask, 0x33c/0x340/0x344 the operations on failing, the depth test failing, passing; the back faces' at
     // 0x348 on (two-sided) to 0x364.
-    if (state(0x0328)) {
+    if (d.stencil_test) {
         const auto side = [&](uint32_t base) {
             Draw::Stencil st;
             st.write_mask = state(base + 4) & 0xff, st.func = state(base + 8), st.ref = state(base + 12) & 0xff, st.func_mask = state(base + 16) & 0xff;
@@ -80,15 +85,18 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             if (st.func < 0x200 || st.func > 0x207) fatal("a stencil test with function %#x (at offset %08x)", st.func, at);
             return st;
         };
-        d.stencil_test = true;
         d.stencil_front = side(0x0328);
         d.stencil_back = state(0x0348) ? side(0x0348) : d.stencil_front;
+    } else {
+        d.stencil_front = d.stencil_back = Draw::Stencil{};
     }
     // Flat shading (SET_SHADE_MODE: OpenGL's FLAT 0x1D00, SMOOTH 0x1D01, 0 as the system leaves it), with the provoking vertex
     // SET_FLAT_SHADE_OP gives: 0 a primitive's last, OpenGL's convention, 1 its first (*a stated reading*: NV40's FLATSHADE_FIRST,
     // as Mesa's driver names the method).
-    if (const uint32_t shade = state(0x0368); shade == 0x1d00) {
-        d.flat = true;
+    const uint32_t shade = state(0x0368);
+    d.flat = shade == 0x1d00;
+    d.flat_first = false;
+    if (d.flat) {
         const uint32_t op = state(0x1450);
         if (op > 1) fatal("a draw with flat shading by %#x (SET_FLAT_SHADE_OP), which the renderer doesn't know (at offset %08x)", op, at);
         d.flat_first = op == 1;
@@ -96,7 +104,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         fatal("a draw with shade mode %#x, which the renderer doesn't know (at offset %08x)", shade, at);
     }
     // A logic operation (SET_LOGIC_OP_ENABLE, SET_LOGIC_OP: OpenGL's), which replaces blending.
-    if (state(0x0374)) d.logic = true, d.logic_op = state(0x0378);
+    d.logic = state(0x0374) != 0;
+    d.logic_op = d.logic ? state(0x0378) : 0;
     // State this renderer doesn't take, refused by name rather than ignored: polygon stipple (Vulkan has none).
     // Two-sided colours (SET_TWO_SIDE_LIGHT_EN): on back faces the vertex program's back colours.
     d.two_sided = state(0x142c) != 0;
@@ -115,9 +124,12 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         if (function < 0x200 || function > 0x207) fatal("an alpha test with function %#x (at offset %08x)", function, at);
         if (d.color.format != 8) fatal("an alpha test on a surface of format %u, which the renderer doesn't take yet (at offset %08x)", d.color.format, at);
         d.alpha_test = {static_cast<float>(state(0x030c) & 0xff), 255.0f, 0, 0, float(function & 1), float((function >> 1) & 1), float((function >> 2) & 1), 0};
+    } else {
+        d.alpha_test = Draw::kAlphaTestOff;
     }
     if (state(0x173c)) fatal("a draw with a base vertex index, which the renderer doesn't take yet (at offset %08x)", at);
     d.primitive = s.primitive, d.first = first, d.count = count;
+    d.indexed = d.restarts = false;
     if (indexed) {
         // The indices (SET_INDEX_ARRAY_ADDRESS, and INDEX_ARRAY_DMA: location in bit 0, type in bits 4 to 7, 0 32-bit and 1
         // 16-bit), big-endian, from `first`: the vertices fetched are the range they use, and the indices rebased to it.
@@ -154,12 +166,17 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         }
         d.first = lowest, d.count = highest - lowest + 1;
         d.indexed = true;
+    } else {
+        d.indices.clear();
     }
     for (uint32_t a = 0; a < 16; ++a) {
         d.attribute_format[a] = state(0x1740 + 4 * a);
-        if (((d.attribute_format[a] >> 4) & 0xf) == 0) continue;
-        const uint32_t offset = state(0x1680 + 4 * a);
-        d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + state(0x1738), "a vertex array");
+        if ((d.attribute_format[a] >> 4) & 0xf) {
+            const uint32_t offset = state(0x1680 + 4 * a);
+            d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + state(0x1738), "a vertex array");
+        } else {
+            d.attribute_address[a] = 0;
+        }
     }
     d.vertex_constants = s.constants.data(), d.constants_version = s.constants_version;
     // The vertex program: from its start to the instruction marked last, as big-endian bytes (made again only when the
@@ -230,7 +247,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         t.control3 = state(0x1840 + 4 * u);
         // (Units the program doesn't sample may be enabled with no texture at all: the renderer checks those it reads.)
         const uint32_t location = t.format & 3;
-        if (t.enabled() && (location == 1 || location == 2)) t.address = guest_address(g, location == 1 ? 0 : 1, t.offset, "a texture");
+        t.address = t.enabled() && (location == 1 || location == 2) ? guest_address(g, location == 1 ? 0 : 1, t.offset, "a texture") : 0;
     }
     d.cull_face = state(0x1830), d.front_face = state(0x1834);
     return true;

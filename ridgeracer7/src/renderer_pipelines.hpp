@@ -178,7 +178,7 @@ private:
     std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0}, made_drawing_ns_{0};
 
     std::array<bool, 256> native_{};  // the attributes' own formats the GPU reads, by vertex_format's byte
-    std::unordered_map<std::array<uint32_t, 11>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
+    std::unordered_map<std::array<uint32_t, 6>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
 };
 
 }  // namespace rr7

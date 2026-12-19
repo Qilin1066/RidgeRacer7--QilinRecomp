@@ -90,8 +90,10 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
     // Mip counts belong to the image view. The sampler uses a border colour only in border clamp mode.
     const uint32_t border = s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4 ? s.border : 0;
-    const std::array<uint32_t, 11> key{s.mag, s.min, s.mip, s.wrap[0], s.wrap[1], s.wrap[2], std::bit_cast<uint32_t>(bias),
-                                      std::bit_cast<uint32_t>(min_lod), std::bit_cast<uint32_t>(max_lod), std::bit_cast<uint32_t>(anisotropy), border};
+    // Magnification and minification use one bit each, mip mode uses two, and each wrap mode uses three.
+    const uint32_t modes = s.mag | (s.min << 1) | (s.mip << 2) | (s.wrap[0] << 4) | (s.wrap[1] << 7) | (s.wrap[2] << 10);
+    const std::array<uint32_t, 6> key{modes, std::bit_cast<uint32_t>(bias), std::bit_cast<uint32_t>(min_lod),
+                                      std::bit_cast<uint32_t>(max_lod), std::bit_cast<uint32_t>(anisotropy), border};
     VkSampler& made = samplers_[key];
     if (made) return made;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};

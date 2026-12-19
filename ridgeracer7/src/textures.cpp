@@ -369,6 +369,37 @@ void decode_swizzled_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t
         row_offset = (row_offset - ymask) & ymask;
     }
 }
+#if defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void decode_swizzled_4444(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
+                          const std::array<uint8_t, 4>& pick) {
+    const auto remap = texture_shuffle(pick);
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 2;
+    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 2;
+    const auto nibble_mask = _mm_set1_epi8(0x0f);
+    const size_t pitch = size_t{w} * 4;
+    size_t row_offset = 0;
+    for (uint32_t y = 0; y < h; y += 2) {
+        const uint8_t* src = level + row_offset;
+        uint8_t* top = rgba + size_t{y} * pitch;
+        uint8_t* bottom = top + pitch;
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; x += 2) {
+            const auto words = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + column));
+            const auto high = _mm_and_si128(_mm_srli_epi16(words, 4), nibble_mask);
+            const auto low = _mm_and_si128(words, nibble_mask);
+            const auto nibbles = _mm_unpacklo_epi8(high, low);
+            const auto bytes = _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
+            const auto pixels = remap_texture_words(bytes, remap);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), pixels);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(pixels, 8));
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+}
 #endif
 
 // Decode two adjacent ARGB texels while applying the same channel selection to both.
@@ -730,6 +761,11 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
             } else if (f == kA8R8G8B8) {
                 decode_remapped_argb(level, rgba, w, h, pitch, linear, pick);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
+#if defined(RR7_TEXTURE_SSSE3)
+            } else if (f == kA4R4G4B4 && !linear && w >= 2 && h >= 2 && can_shuffle_texture_bytes()) {
+                decode_swizzled_4444(level, rgba, w, h, pick);
+                at += size_t{w} * h * 2;
+#endif
             } else if (f == kB8) {
                 decode_b8(level, rgba, w, h, pitch, linear, pick);
                 at += linear ? size_t{pitch} * h : size_t{w} * h;

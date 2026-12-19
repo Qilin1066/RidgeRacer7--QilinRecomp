@@ -112,15 +112,24 @@ void argb_pair_to_rgba(const uint8_t* src, uint8_t* dest) {
     std::memcpy(dest, &pair, sizeof pair);
 }
 
+void argb_four_to_rgba(const uint8_t* src, uint8_t* dest) {
+#if defined(__SSE2__) || defined(_M_X64)
+    const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+    const auto converted = _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), converted);
+#else
+    argb_pair_to_rgba(src, dest);
+    argb_pair_to_rgba(src + 8, dest + 8);
+#endif
+}
+
 void decode_linear_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* row = level + size_t{y} * pitch;
         uint32_t x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
         for (; x + 3 < w; x += 4) {
-            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t{x} * 4));
-            const auto converted = _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), converted);
+            argb_four_to_rgba(row + size_t{x} * 4, rgba);
             rgba += 16;
         }
 #endif
@@ -274,8 +283,13 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                         block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb);
                         const uint32_t first_x = bx * 4, first_y = by * 4;
                         const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
-                        for (uint32_t y = 0; y < rows; ++y)
-                            for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
+                        if (layout.as_stored && cols == 4) {
+                            for (uint32_t y = 0; y < rows; ++y)
+                                argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
+                        } else {
+                            for (uint32_t y = 0; y < rows; ++y)
+                                for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
+                        }
                     }
                 at += size_t{stride} * bh;
             } else if (f == kA8R8G8B8 && layout.as_stored) {

@@ -600,6 +600,7 @@ int main(int argc, char** argv) {
     // Until the game's first flip, black.
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
+    display.pause_frame_times();
     uint64_t shown = 0;
     int shown_gpu_frame = -1;
     const auto present_gpu_frame = [&](bool new_picture) {

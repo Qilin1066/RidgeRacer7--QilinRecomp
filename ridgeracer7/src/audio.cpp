@@ -139,14 +139,15 @@ void log_counts(const char* when, const Counts& c) {
                    ull{c.underruns}, ull{c.short_frames}, ull{c.resyncs}, ull{c.clipped});
 }
 
-// One period: take the running ports' next blocks and notify the game. Under g_mutex.
-uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
-    if (!g_initialised) {
-        mix.fill(0.0);
-        return 0;
-    }
+struct TakenBlock {
     uint32_t missed = 0;
     bool mixed = false;
+};
+
+// One period: take the running ports' next blocks and notify the game. Under g_mutex.
+TakenBlock take_blocks(std::array<double, kBlockSamples * 2>& mix) {
+    TakenBlock taken;
+    if (!g_initialised) return taken;
     for (Port& port : g_ports) {
         if (port.status != kRunning) continue;
         const size_t bytes = port.block_size();
@@ -154,22 +155,21 @@ uint32_t take_blocks(std::array<double, kBlockSamples * 2>& mix) {
         uint8_t* const block = block_of(port, index);
         const bool written = port.channels && audio::written(block, bytes);
         if (written && port.routed && port.level != 0.0f) {
-            if (mixed) audio::mix_block(block, port.channels, port.level, mix.data());
+            if (taken.mixed) audio::mix_block(block, port.channels, port.level, mix.data());
             else {
                 audio::mix_block<false>(block, port.channels, port.level, mix.data());
-                mixed = true;
+                taken.mixed = true;
             }
         }
-        if (!written && port.answering) ++missed;
+        if (!written && port.answering) ++taken.missed;
         port.answering = written;
         audio::mark_unwritten(block, bytes);
         store64(port.read_index, port.wrap_block_index(index + 1));
     }
-    if (!mixed) mix.fill(0.0);
     // Keep event delivery ordered with quit and unsubscribe. send_event only enqueues or wakes a receiver;
     // it does not wait on the guest.
     for (const Notification& entry : g_notify) send_event(entry.queue, {0, 0, 0, 0});
-    return missed;
+    return taken;
 }
 
 void mixer() {
@@ -212,6 +212,7 @@ void mixer() {
 
     std::array<double, kBlockSamples * 2> mix{};
     std::array<int16_t, kBlockSamples * 2> samples{};
+    static constexpr std::array<int16_t, kBlockSamples * 2> silence{};
     Counts second;
     int64_t next_report = now_ns() + 1'000'000'000;
     bool fade_in = false, prime = true;  // (the card's queue is primed with silence at the start, after a pause or a stall)
@@ -230,11 +231,12 @@ void mixer() {
             continue;
         }
         const int64_t woke_at = now_ns();
+        TakenBlock taken;
         const auto step = [&] {
             if (woke_at < pacer.due()) return pacer.step(woke_at, false);
             const std::lock_guard lock(g_mutex);
             const auto decision = pacer.step(woke_at, blocks_ready());
-            if (decision.kind == qilin::host::AudioPacer::Step::Kind::take) second.missed += take_blocks(mix);
+            if (decision.kind == qilin::host::AudioPacer::Step::Kind::take) taken = take_blocks(mix);
             return decision;
         }();
         if (step.kind == qilin::host::AudioPacer::Step::Kind::wait) {
@@ -243,11 +245,16 @@ void mixer() {
         }
         if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
             volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
-        second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
+        second.missed += taken.missed;
+        const int16_t* pcm = silence.data();
+        if (taken.mixed) {
+            second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
+            pcm = samples.data();
+        }
         fade_in = false;
         std::optional<double> queued;
         if (out) {
-            out->put(samples.data(), kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
+            out->put(pcm, kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
             // (With no device playing, the blocks are taken by the host's clock alone, as with no output.)
             if (const auto frames = out->queue_depth()) queued = static_cast<double>(*frames);
         }

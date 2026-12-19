@@ -550,10 +550,19 @@ public:
     // Whether [address, address + bytes) may overlap something marked in `batch`.
     bool may_overlap(uint64_t batch, uint32_t address, uint64_t bytes) const {
         if (batch != batch_ || !any_ || bytes == 0) return false;
+        const uint64_t first = address >> kShift;
         const uint64_t last = std::min<uint64_t>(uint64_t{address} + bytes - 1, UINT32_MAX) >> kShift;
-        for (uint64_t page = address >> kShift; page <= last; ++page)
-            if (bits_[page >> 6] & (uint64_t{1} << (page & 63))) return true;
-        return false;
+        const size_t first_word = static_cast<size_t>(first >> 6);
+        if (first == last) return (bits_[first_word] & (uint64_t{1} << (first & 63))) != 0;
+
+        const size_t last_word = static_cast<size_t>(last >> 6);
+        const uint64_t from_first = UINT64_MAX << (first & 63);
+        const uint64_t through_last = UINT64_MAX >> (63 - (last & 63));
+        if (first_word == last_word) return (bits_[first_word] & from_first & through_last) != 0;
+        if (bits_[first_word] & from_first) return true;
+        for (size_t word = first_word + 1; word < last_word; ++word)
+            if (bits_[word]) return true;
+        return (bits_[last_word] & through_last) != 0;
     }
 
 private:

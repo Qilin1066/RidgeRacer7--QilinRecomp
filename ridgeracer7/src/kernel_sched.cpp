@@ -9,9 +9,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
@@ -59,7 +60,7 @@ constexpr uint32_t waiting_of(uint64_t s) { return static_cast<uint32_t>(s >> 32
 
 std::mutex g_mutex;                          // guards what follows, and every thread's granted, queued and seq
 std::vector<SchedThread*> g_ready;           // waiting for a token
-std::map<uint32_t, SchedThread*> g_threads;  // every scheduled thread, by id
+std::vector<SchedThread*> g_threads;        // every scheduled thread, sorted by id
 int64_t g_back_seq = 0, g_front_seq = 0;     // places: a new waiter's (last among equals), a preempted one's (first)
 SchedThread* g_best_ready = nullptr;  // the first waiter by priority and order, under g_mutex
 std::atomic<int32_t> g_best_waiting{INT32_MAX};  // the best priority in g_ready (INT32_MAX: none), read without the lock
@@ -69,6 +70,10 @@ bool g_lend = true;  // (under g_mutex)
 std::atomic<uint64_t> g_lent{0}, g_waits{0}, g_wakeups{0};
 std::atomic<int64_t> g_lend_patience_us{-1};  // (last_lend_patience)
 thread_local SchedThread* t_self = nullptr;
+
+auto thread_position(uint32_t id) {
+    return std::ranges::lower_bound(g_threads, id, {}, &SchedThread::id);
+}
 
 void configure_locked(int tokens, bool free_threads, bool lend) {
     g_lend = lend;
@@ -126,7 +131,7 @@ void grant(SchedThread* t) {
 // The worst priority among the threads holding a token (INT32_MIN if none holds one). Under g_mutex.
 int32_t worst_holder() {
     int32_t worst = INT32_MIN;
-    for (const auto& [id, other] : g_threads)
+    for (const SchedThread* other : g_threads)
         if (other->holding.load(std::memory_order_relaxed)) worst = std::max(worst, other->priority.load(std::memory_order_relaxed));
     return worst;
 }
@@ -179,10 +184,10 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
         const uint64_t lent = g_lent.fetch_add(1) + 1;
         if (lent <= kLentLogged) {
             std::string holders;
-            for (const auto& [id, other] : g_threads)
+            for (const SchedThread* other : g_threads)
                 if (other->holding.load(std::memory_order_relaxed)) {
                     char part[48];
-                    std::snprintf(part, sizeof part, " %08x (priority %d)", id, other->priority.load(std::memory_order_relaxed));
+                    std::snprintf(part, sizeof part, " %08x (priority %d)", other->id, other->priority.load(std::memory_order_relaxed));
                     holders += part;
                 }
             qilin::rt::log("(scheduler) thread %08x (priority %d) runs on a lent token after %lld us waiting; the tokens are held by%s%s", t->id,
@@ -246,12 +251,14 @@ bool threads_run_freely() { return g_free.load(std::memory_order_relaxed); }
 
 SchedThread* new_sched_thread(uint32_t id, int32_t priority) {
     configure_from_environment();
-    auto* t = new SchedThread;
+    auto t = std::make_unique<SchedThread>();
     t->id = id;
     t->priority.store(priority);
     const std::lock_guard lock(g_mutex);
-    if (!g_threads.emplace(id, t).second) qilin::rt::fatal("the scheduler was given thread %08x twice", id);
-    return t;
+    const auto at = thread_position(id);
+    if (at != g_threads.end() && (*at)->id == id) qilin::rt::fatal("the scheduler was given thread %08x twice", id);
+    g_threads.insert(at, t.get());
+    return t.release();
 }
 
 void bind_sched_thread(SchedThread* thread) {
@@ -266,7 +273,8 @@ void end_sched_thread() {
     give_up_core();
     t_self = nullptr;
     const std::lock_guard lock(g_mutex);
-    g_threads.erase(t->id);
+    const auto at = thread_position(t->id);
+    if (at != g_threads.end() && (*at)->id == t->id) g_threads.erase(at);
     delete t;
 }
 
@@ -333,10 +341,18 @@ void yield_core() {
 
 void set_sched_priority(uint32_t id, int32_t priority) {
     const std::lock_guard lock(g_mutex);
-    const auto it = g_threads.find(id);
-    if (it == g_threads.end()) return;  // (a thread the scheduler never runs)
-    it->second->priority.store(priority, std::memory_order_relaxed);
-    if (it->second->queued) refresh_best();
+    const auto at = thread_position(id);
+    if (at == g_threads.end() || (*at)->id != id) return;  // (a thread the scheduler never runs)
+    SchedThread* const thread = *at;
+    thread->priority.store(priority, std::memory_order_relaxed);
+    if (thread->queued) {
+        if (thread == g_best_ready) {
+            if (g_ready.size() > 1 && priority > g_best_waiting.load(std::memory_order_relaxed)) refresh_best();
+            else note_best(thread);
+        } else if (before(thread, g_best_ready)) {
+            note_best(thread);
+        }
+    }
     hurry_waiters();
 }
 

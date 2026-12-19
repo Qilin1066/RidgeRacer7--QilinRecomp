@@ -16,6 +16,7 @@ VkImage counted_image = VK_NULL_HANDLE;
 unsigned counted_transitions = 0;
 PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
 unsigned readback_allocations = 0;
+uint32_t readback_memory_type = UINT32_MAX;
 PFN_vkAllocateMemory forward_allocate = nullptr;
 unsigned readback_copies = 0;
 PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
@@ -32,6 +33,7 @@ VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependency
 VKAPI_ATTR VkResult VKAPI_CALL count_allocation(VkDevice device, const VkMemoryAllocateInfo* info,
                                                const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
     ++readback_allocations;
+    readback_memory_type = info->memoryTypeIndex;
     return forward_allocate(device, info, callbacks, memory);
 }
 
@@ -43,6 +45,21 @@ VKAPI_ATTR void VKAPI_CALL count_readback_copy(VkCommandBuffer cmd, VkImage imag
                                               VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
     ++readback_copies;
     forward_readback_copy(cmd, image, layout, buffer, count, regions);
+}
+
+bool cached_readback_available(const qilin::host::Gpu& gpu, VkDeviceSize bytes) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bytes;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer probe = VK_NULL_HANDLE;
+    qilin::host::check(vkCreateBuffer(gpu.device, &info, nullptr, &probe), "readback test buffer");
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(gpu.device, probe, &requirements);
+    vkDestroyBuffer(gpu.device, probe, nullptr);
+    constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < gpu.memory.memoryTypeCount; ++i)
+        if ((requirements.memoryTypeBits & (1u << i)) && (gpu.memory.memoryTypes[i].propertyFlags & cached) == cached) return true;
+    return false;
 }
 
 bool swapchain_capabilities() {
@@ -167,6 +184,12 @@ int main() {
     if (readback_allocations != 1 || readback_copies != 1 || repeated_px != px) {
         std::printf("vktest: two headless readbacks used %u allocations and %u GPU copies or changed the pixels\n",
                     readback_allocations, readback_copies);
+        ++failures;
+    }
+    if (cached_readback_available(d.gpu(), px.size()) &&
+        (readback_memory_type >= d.gpu().memory.memoryTypeCount ||
+         !(d.gpu().memory.memoryTypes[readback_memory_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))) {
+        std::printf("vktest: readback chose uncached memory type %u despite an available cached type\n", readback_memory_type);
         ++failures;
     }
     auto expect = [&](int x, int y, uint8_t r, const char* what) {

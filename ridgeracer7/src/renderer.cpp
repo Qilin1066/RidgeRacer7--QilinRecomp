@@ -114,36 +114,6 @@ struct SurfaceEntry {
 
 // A buffer the CPU reads back from: in host-cached memory where there is some (uncached memory is read a word at a time
 // across the bus: a 1920 by 1080 surface took most of a second), else as host_visible makes it.
-host::Buffer readback_buffer(const host::Gpu& gpu, VkDeviceSize size, bool& coherent) {
-    host::Buffer b;
-    b.size = size;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = size;
-    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    host::check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
-    VkPhysicalDeviceMemoryProperties memory{};
-    vkGetPhysicalDeviceMemoryProperties(gpu.physical, &memory);
-    uint32_t chosen = UINT32_MAX;
-    for (const VkMemoryPropertyFlags want : {VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
-                                             VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT),
-                                             VkMemoryPropertyFlags(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)}) {
-        for (uint32_t i = 0; i < memory.memoryTypeCount && chosen == UINT32_MAX; ++i)
-            if ((req.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & want) == want) chosen = i;
-        if (chosen != UINT32_MAX) break;
-    }
-    if (chosen == UINT32_MAX) fatal("the GPU has no memory the CPU can read back from");
-    coherent = (memory.memoryTypes[chosen].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = chosen;
-    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
-    host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
-    host::check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
-    return b;
-}
-
 // Textures' images in a few large blocks of the GPU's memory (render_pool.hpp says why): an image is bound at a place
 // in a block of a memory type it takes, a new block made when none has room; one larger than a quarter of a block has
 // memory of its own, as before. The RSX's thread only (images are made in draws and let go at flushes).
@@ -1875,7 +1845,7 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
         e.image = host::Image::create(*r.gpu, e.hx(width), height * r.scale, format,
                                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (r.scale > 1 || e.wide) e.native = host::Image::create(*r.gpu, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        e.staging = readback_buffer(*r.gpu, VkDeviceSize{width} * height * 4, e.coherent);
+        e.staging = host::Buffer::readback(*r.gpu, VkDeviceSize{width} * height * 4, e.coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
     return e;
 }
@@ -1895,7 +1865,7 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
                                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                           (sampled ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : VkImageUsageFlags{0}));
         if (r.scale > 1 || e.wide) e.native = host::Image::create(gpu, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        e.staging = readback_buffer(gpu, VkDeviceSize{width} * height * 5, e.coherent);
+        e.staging = host::Buffer::readback(gpu, VkDeviceSize{width} * height * 5, e.coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = e.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = r.depth_format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
@@ -4127,7 +4097,7 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& 
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (r.frame_readback.size < bytes) {
         if (r.frame_readback.buffer) r.frame_readback.destroy(gpu);
-        r.frame_readback = readback_buffer(gpu, bytes, r.frame_readback_coherent);
+        r.frame_readback = host::Buffer::readback(gpu, bytes, r.frame_readback_coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
     begin_flip_commands(r);
     VkBufferImageCopy region{};
@@ -4136,12 +4106,7 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& 
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     vkCmdCopyImageToBuffer(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.frame_readback.buffer, 1, &region);
     host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    VkMemoryBarrier2 to_host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-    to_host_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, to_host_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    to_host_barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, to_host_barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
-    VkDependencyInfo dependency{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dependency.memoryBarrierCount = 1, dependency.pMemoryBarriers = &to_host_barrier;
-    vkCmdPipelineBarrier2(r.flip_cmd, &dependency);
+    host::transfer_to_host(r.flip_cmd);
     submit_flip_commands(r);
     host::wait_fence(gpu.device, r.flip_fence, "the game's last frame");
     if (!r.frame_readback_coherent) {

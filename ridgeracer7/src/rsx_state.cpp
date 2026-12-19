@@ -199,6 +199,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             }
             s.made_program = std::move(program);
             s.made_start = start, s.made_version = s.program_version;
+            s.made_end_word = 4 * (last + 1);
         }
         if (d.vertex_program != s.made_program) d.vertex_program = s.made_program;
     }

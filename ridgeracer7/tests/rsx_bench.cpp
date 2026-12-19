@@ -1048,13 +1048,29 @@ bool verify_reused_draw(rr7::RsxState state) {
     d.attribute_address.fill(1);
     for (auto& texture : d.textures) texture.address = 1;
     if (!rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d)) return false;
-    return !d.indexed && !d.restarts && !d.logged && d.indices.empty() &&
+    const bool cleared = !d.indexed && !d.restarts && !d.logged && d.indices.empty() &&
            !d.depth_test && !d.depth_write && !d.depth_surface && !d.stencil_test && !d.depth_bounds &&
            d.depth.address == 0 && d.depth.width == 0 && d.depth_func == 0 &&
            d.bounds_min == 0.0f && d.bounds_max == 1.0f && d.stencil_front.ref == 0 && d.stencil_back.ref == 0 &&
            !d.flat && !d.flat_first && !d.logic && d.logic_op == 0 && d.alpha_test == rr7::Draw::kAlphaTestOff &&
            std::ranges::all_of(d.attribute_address, [](uint32_t address) { return address == 0; }) &&
            std::ranges::all_of(d.textures, [](const rr7::TextureUnit& t) { return t.address == 0; });
+    if (!cleared || state.made_end_word >= state.program.size()) return false;
+
+    const auto program = d.vertex_program;
+    const auto original = *program;
+    // An upload immediately after the terminal instruction preserves the cached bytes.
+    state.program_at = state.made_end_word;
+    state.program[state.program_at] ^= 0x80000000;
+    state.finish_program_upload(1);
+    if (!rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d) || d.vertex_program != program) return false;
+
+    // An upload to the program's last word replaces its snapshot while the previous draw retains its bytes.
+    state.program_at = state.made_end_word - 1;
+    state.program[state.program_at] ^= 0x80000000;
+    state.finish_program_upload(1);
+    return rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d) &&
+           d.vertex_program != program && *d.vertex_program != original && *program == original;
 }
 
 }  // namespace

@@ -159,7 +159,7 @@ struct RsxState {
     // word written to each goes.
     std::array<uint32_t, 512 * 4> program{};
     uint32_t program_at = 0;
-    uint64_t program_version = 0;  // counts uploads to it (gather_draw remakes a draw's program only when this changes)
+    uint64_t program_version = 0;  // changes when an upload touches the cached program
     std::array<float, 468 * 4> constants{};
     uint32_t constant_at = 0;
     uint64_t constants_version = 0;  // counts writes to them: the renderer reuses its copy while this is unchanged
@@ -172,8 +172,15 @@ struct RsxState {
     std::vector<Range> ranges;
     // The vertex program as the last draw had it (gather_draw): from slot `made_start`, at `made_version`, as bytes.
     uint32_t made_start = UINT32_MAX;
+    uint32_t made_end_word = 0;  // exclusive end of the cached instruction span, in words
     uint64_t made_version = 0;
     std::shared_ptr<const std::vector<uint8_t>> made_program;
+
+    void finish_program_upload(uint32_t words) {
+        const uint32_t end = program_at + words;
+        if (program_at < made_end_word && end > made_start * 4) ++program_version;
+        program_at = end;
+    }
 
     uint32_t operator[](uint32_t method) const { return state[method / 4]; }
     float as_float(uint32_t method) const { return std::bit_cast<float>(state[method / 4]); }
@@ -213,8 +220,8 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
     }
     if (method >= 0x0b80 && method < 0x0c00) {  // SET_TRANSFORM_PROGRAM: a word of a vertex program
         if (s.program_at >= s.program.size()) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
-        s.program[s.program_at++] = argument;
-        ++s.program_version;
+        s.program[s.program_at] = argument;
+        s.finish_program_upload(1);
         return;
     }
     if (method >= 0x1f00 && method < 0x1f80) {  // SET_TRANSFORM_CONSTANT: a word of the constants
@@ -297,7 +304,8 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             const uint32_t n = same ? left : std::min(left, (0x0c00 - m) / 4);
             if (n > s.program.size() - s.program_at) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
             load_be32s(s.program.data() + s.program_at, args + 4 * i, n);
-            s.program_at += n, s.program_version += n, i += n;
+            s.finish_program_upload(n);
+            i += n;
             continue;
         }
         run_method(s, m, load_be32(args + 4 * i), at, acts);

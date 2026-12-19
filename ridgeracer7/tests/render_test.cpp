@@ -269,6 +269,13 @@ void test_b8() {
         const auto value = static_cast<uint8_t>(i + 1);
         CHECK(texel(linear, i % 7, i / 7) == (Rgba{0xff, value, value, 0xff}));
     }
+    std::vector<uint8_t> wide_guest(72, 255);
+    for (unsigned i = 0; i < 66; ++i) wide_guest[36 * (i / 33) + i % 33] = static_cast<uint8_t>(i);
+    const auto wide = decode(unit(kB8 | kLinear, 33, 2, 36, 0xa5ff), wide_guest);
+    for (unsigned i = 0; i < 66; ++i) {
+        const auto value = static_cast<uint8_t>(i);
+        CHECK(texel(wide, i % 33, i / 33) == (Rgba{0xff, value, value, 0xff}));
+    }
     // A remap that reads another input of it is refused (Mesa's driver reads only B: what the others hold isn't known here).
     CHECK(!rr7::decode_texture(unit(kB8 | kLinear, 2, 1, 2, kIdentity), memory.data()));
 }

@@ -585,13 +585,26 @@ __declspec(noinline)
 void decode_b8_strip(const uint8_t* level, uint8_t* rgba, uint32_t count, uint32_t mask, uint32_t fill) {
     const auto keep = _mm_set1_epi32(std::bit_cast<int32_t>(mask));
     const auto opaque = _mm_set1_epi32(std::bit_cast<int32_t>(fill));
-    for (uint32_t i = 0; i < count; i += 4) {
+    const auto store = [&](size_t index, __m128i words) {
+        const auto pixels = _mm_or_si128(_mm_and_si128(words, keep), opaque);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba + index * 4), pixels);
+    };
+    uint32_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(level + i));
+        const auto low = _mm_unpacklo_epi8(bytes, bytes);
+        const auto high = _mm_unpackhi_epi8(bytes, bytes);
+        store(i, _mm_unpacklo_epi16(low, low));
+        store(i + 4, _mm_unpackhi_epi16(low, low));
+        store(i + 8, _mm_unpacklo_epi16(high, high));
+        store(i + 12, _mm_unpackhi_epi16(high, high));
+    }
+    for (; i < count; i += 4) {
         int32_t packed;
         std::memcpy(&packed, level + i, sizeof packed);
         const auto bytes = _mm_cvtsi32_si128(packed);
         const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
-        const auto pixels = _mm_or_si128(_mm_and_si128(_mm_unpacklo_epi16(pairs, pairs), keep), opaque);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba + size_t{i} * 4), pixels);
+        store(i, _mm_unpacklo_epi16(pairs, pairs));
     }
 }
 

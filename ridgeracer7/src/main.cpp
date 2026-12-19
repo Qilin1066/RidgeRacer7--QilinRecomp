@@ -778,7 +778,7 @@ int main(int argc, char** argv) {
                 VkImageView view = VK_NULL_HANDLE;
                 const std::lock_guard frames(rr7::renderer_frames_mutex());
                 rr7::renderer_frame_image(on_gpu, image, view);
-                display.present_image(image, view, width, height, 16.0f / 9.0f, height);
+                display.present_image(image, view, width, height, 16.0f / 9.0f, height, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }

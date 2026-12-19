@@ -12,6 +12,18 @@
 #include "../src/swapchain.hpp"
 
 namespace {
+VkImage counted_image = VK_NULL_HANDLE;
+unsigned counted_transitions = 0;
+PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const auto& image = info->pImageMemoryBarriers[i];
+        if (image.image == counted_image && image.oldLayout != image.newLayout) ++counted_transitions;
+    }
+    forward_barrier(cmd, info);
+}
+
 bool swapchain_capabilities() {
     using namespace qilin::host::detail;
     VkSurfaceCapabilitiesKHR caps{};
@@ -223,6 +235,54 @@ int main() {
     if (d.read_back() != main_only) {
         std::puts("vktest: malformed frames replaced the last good frame");
         ++failures;
+    }
+    {
+        using namespace qilin::host;
+        const Gpu& gpu = d.gpu();
+        Image ready = Image::create(gpu, 8, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool_info.queueFamilyIndex = gpu.family;
+        check(vkCreateCommandPool(gpu.device, &pool_info, nullptr, &pool), "vkCreateCommandPool");
+        VkCommandBuffer upload = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool = pool;
+        allocation.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu.device, &allocation, &upload), "vkAllocateCommandBuffers");
+        const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        check(vkBeginCommandBuffer(upload, &begin), "vkBeginCommandBuffer");
+        transition(upload, ready.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkClearColorValue red{{1.0f, 0.0f, 0.0f, 1.0f}};
+        vkCmdClearColorImage(upload, ready.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &color);
+        transition(upload, ready.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        check(vkEndCommandBuffer(upload), "vkEndCommandBuffer");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &upload;
+        check(vkQueueSubmit(gpu.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
+
+        counted_image = ready.image;
+        counted_transitions = 0;
+        forward_barrier = vkCmdPipelineBarrier2;
+        vkCmdPipelineBarrier2 = count_barrier;
+        d.present_image(ready.image, ready.view, 8, 4, 2.0f, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const auto first = d.read_back();
+        d.present_again();
+        const auto repeated = d.read_back();
+        vkCmdPipelineBarrier2 = forward_barrier;
+        if (counted_transitions != 0) {
+            std::puts("vktest: display changed an already shader-readable layout");
+            ++failures;
+        }
+        if (first != main_only || repeated != first) {
+            std::puts("vktest: a shader-readable source changed on presentation or repeat");
+            ++failures;
+        }
+        d.present(8, 4, frame.data(), 2.0f, 4);  // drop the display's reference to the external image
+        check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
+        vkDestroyCommandPool(gpu.device, pool, nullptr);
+        ready.destroy(gpu);
     }
     pic.scaling = qilin::host::Scaling::fit;
     d.set_picture(pic);

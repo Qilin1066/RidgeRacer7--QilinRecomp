@@ -592,8 +592,8 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             CacheHeader h;
             std::memcpy(&h, file.data(), sizeof h);
             const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
-            const CacheHeader want = cache_header(gpu, body.size(), fnv64(body.data(), body.size()));
-            if (std::memcmp(&h, &want, sizeof h) == 0) data = body;
+            const CacheHeader want = cache_header(gpu, body.size(), h.hash);
+            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body;
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }

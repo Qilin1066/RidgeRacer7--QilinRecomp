@@ -187,22 +187,21 @@ std::expected<size_t, std::string> texture_extent(const TextureUnit& t) {
     if (depth != 1) return std::unexpected(what("a texture of depth %u", depth));
     if (linear && !compressed(f) && levels > 1) return std::unexpected(std::string("a linear texture with mipmaps"));
     if (!linear && !compressed(f) && !(std::has_single_bit(width) && std::has_single_bit(height))) return std::unexpected(std::string("a swizzled texture whose sides aren't powers of two"));
-    size_t at = 0;
-    for (uint32_t face = 0; face < (cube ? 6u : 1u); ++face) {
-        at = (at + 127) & ~size_t{127};  // a cube map's faces each begin on 128 bytes (*a stated reading*)
-        for (uint32_t l = 0; l < levels; ++l) {
-            const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
-            if (compressed(f)) {
-                const uint32_t bh = (h + 3) / 4, row = (w + 3) / 4 * unit_bytes(f);
-                const uint32_t stride = linear && pitch && l == 0 ? pitch : row;
-                if (stride < row) return std::unexpected(what("a compressed texture's pitch %u", pitch));
-                at += size_t{stride} * bh;
-            } else {
-                if (linear && pitch < w * unit_bytes(f)) return std::unexpected(what("a linear texture's pitch %u", pitch));
-                at += linear ? size_t{pitch} * h : size_t{w} * h * unit_bytes(f);
-            }
+    size_t face_bytes = 0;
+    for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
+        if (compressed(f)) {
+            const uint32_t bh = (h + 3) / 4, row = (w + 3) / 4 * unit_bytes(f);
+            const uint32_t stride = linear && pitch && l == 0 ? pitch : row;
+            if (stride < row) return std::unexpected(what("a compressed texture's pitch %u", pitch));
+            face_bytes += size_t{stride} * bh;
+        } else {
+            if (linear && pitch < w * unit_bytes(f)) return std::unexpected(what("a linear texture's pitch %u", pitch));
+            face_bytes += linear ? size_t{pitch} * h : size_t{w} * h * unit_bytes(f);
         }
     }
+    // All cube faces have the same layout. Align the start of each face and end at the last face's actual bytes.
+    const size_t at = cube ? 5 * ((face_bytes + 127) & ~size_t{127}) + face_bytes : face_bytes;
     if (at > (uint64_t{1} << 32) - t.address) return std::unexpected(std::string("a texture extending beyond guest memory"));
     return at;
 }

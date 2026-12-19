@@ -311,6 +311,14 @@ void test_texture_layout() {
     cube.format |= 4;  // a cube map: six faces of one level
     const auto faces = rr7::texture_layout(cube);
     CHECK(faces && faces->faces == 6 && faces->bytes == 6 * 4 * 4 * 4 && faces->level_offset[5] == 5 * 4 * 4 * 4);
+    TextureUnit compressed_cube = unit(kDxt1, 16, 16, 0, kIdentity);
+    compressed_cube.format = (compressed_cube.format & 0xffffu) | (4u << 16) | 4;
+    constexpr size_t cube_bytes = 5 * 256 + 176;
+    CHECK(rr7::texture_extent(compressed_cube) == cube_bytes);
+    compressed_cube.address = UINT32_MAX - static_cast<uint32_t>(cube_bytes) + 1;
+    CHECK(rr7::texture_extent(compressed_cube) == cube_bytes);
+    ++compressed_cube.address;
+    CHECK(!rr7::texture_extent(compressed_cube));
     TextureUnit deep = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
     deep.format = (deep.format & 0xffffu) | (17u << 16);
     CHECK(!rr7::texture_layout(deep));

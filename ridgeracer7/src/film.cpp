@@ -981,7 +981,7 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         uint32_t x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
         const __m128i zero = _mm_setzero_si128();
-        const __m128i y_scale = _mm_set1_epi32(ry);
+        const __m128i y_scale_low = _mm_set1_epi32(ry - (1 << 16));
         const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
         for (; x + 3 < width; x += 4) {
@@ -998,9 +998,9 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
                 std::memcpy(&packed_y, luma[i] + x, 4);
                 const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
                 const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
-                const __m128i y_even = _mm_mul_epu32(y32, y_scale);
-                const __m128i y_odd = _mm_mul_epu32(_mm_srli_si128(y32, 4), y_scale);
-                const __m128i y_round = _mm_add_epi32(_mm_or_si128(y_even, _mm_slli_si128(y_odd, 4)), y_offset);
+                // The scale is 65536 plus a signed 16-bit factor, and each y32 high halfword is zero.
+                const __m128i y_term = _mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_scale_low));
+                const __m128i y_round = _mm_add_epi32(y_term, y_offset);
                 const auto channel = [&](const __m128i chroma) {
                     const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
                     return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);

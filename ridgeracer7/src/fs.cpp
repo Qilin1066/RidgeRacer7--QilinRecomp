@@ -22,6 +22,7 @@
 // openers, 0x1afdc, 0xfc90c and 0x3854d8). Here such an open reads the copy
 // RPCS3 decrypted, X.edat.unedat, and a folder lists that copy as X.edat.
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -384,10 +385,26 @@ void cellFsRead(Cpu& c) {
         return;
     }
     const int64_t from = g_trace ? tell_host(file) : 0;
-    renderer_guest_access(buffer, bytes);
-    const size_t got = std::fread(guest_memory() + buffer, 1, static_cast<size_t>(bytes), file);
-    const auto result = std::ferror(file) ? file_error(errno) : kOk;
-    if (result != kOk) std::clearerr(file);
+    // Read from disk without holding the renderer's lock. Fence earlier draws and hold the lock only
+    // while publishing the bytes that were actually read into guest memory.
+    std::array<uint8_t, 64 * 1024> staging;
+    size_t got = 0;
+    uint64_t result = kOk;
+    do {
+        const size_t wanted = std::min(staging.size(), static_cast<size_t>(bytes) - got);
+        const size_t read = std::fread(staging.data(), 1, wanted, file);
+        if (std::ferror(file)) {
+            result = file_error(errno);
+            std::clearerr(file);
+        }
+        if (read) {
+            const uint32_t address = buffer + static_cast<uint32_t>(got);
+            const RendererGuestWrite write(address, read);
+            std::memcpy(guest_memory() + address, staging.data(), read);
+            got += read;
+        }
+        if (read < wanted || result != kOk) break;
+    } while (got < bytes);
     if (g_trace) qilin::rt::log("(files) thread %08x read %u: %llu bytes at %lld to %08x, got %zu", current_thread(), static_cast<uint32_t>(c.r[3]), static_cast<unsigned long long>(bytes), static_cast<long long>(from), buffer, got);
     if (out) store64(out, got);
     c.r[3] = result;

@@ -26,6 +26,7 @@
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace {
@@ -121,6 +122,8 @@ void read_close() {
         check(cpu.r[3] == rr7::kOk, "read failed");
     });
     wait_entered();
+    check(std::memcmp(memory.data() + 0x3000, "\0\0\0\0\0", 5) == 0,
+          "file data is not published before the renderer write guard is available");
     std::promise<void> started;
     auto ready = started.get_future();
     auto closer = std::async(std::launch::async, [fd, &started] {
@@ -180,6 +183,24 @@ void file_semantics() {
         std::ifstream reread(info.hdd / "probe.bin", std::ios::binary);
         const std::string now((std::istreambuf_iterator<char>(reread)), {});
         check(now == "heXYo++", "the write after a read reaches the file at the read's end");
+    }
+    {
+        constexpr uint32_t destination = 0x10000;
+        std::vector<uint8_t> large(64 * 1024 + 19);
+        for (size_t i = 0; i < large.size(); ++i) large[i] = static_cast<uint8_t>(i * 37 + 11);
+        {
+            std::ofstream file(info.hdd / "staged-read.bin", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(large.data()), static_cast<std::streamsize>(large.size()));
+            check(file.good(), "write the multichunk file fixture");
+        }
+        memory[destination + large.size()] = 0x7e;
+        check(open_file("staged-read.bin", 0, fd) == rr7::kOk, "open the multichunk file fixture");
+        check(call("cellFsRead", {fd, destination, large.size() + 1, kResult}) == rr7::kOk &&
+              rr7::load64(kResult) == large.size() &&
+              std::memcmp(memory.data() + destination, large.data(), large.size()) == 0 &&
+              memory[destination + large.size()] == 0x7e,
+              "a multichunk read publishes only the bytes before EOF");
+        close_file(fd);
     }
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
     check(call("cellFsOpen", {0x1000, 0, 0xFFFFFFFEu, 0, 0}) == rr7::kEfault, "open refuses a descriptor output running off the end of memory");
@@ -350,7 +371,9 @@ uint32_t load32(uint32_t address) { uint32_t value; std::memcpy(&value, memory.d
 uint64_t load64(uint32_t address) { uint64_t value; std::memcpy(&value, memory.data() + address, 8); return std::byteswap(value); }
 void store32(uint32_t address, uint32_t value) { value = std::byteswap(value); std::memcpy(memory.data() + address, &value, 4); }
 void store64(uint32_t address, uint64_t value) { value = std::byteswap(value); std::memcpy(memory.data() + address, &value, 8); }
-void renderer_guest_access(uint32_t, uint64_t) { if (block_read) park(); }
+void renderer_guest_access(uint32_t, uint64_t) {}
+RendererGuestWrite::RendererGuestWrite(uint32_t, uint64_t) { if (block_read) park(); }
+RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
 void set_current_thread(uint32_t id) { thread_id = id; }
 void set_current_cpu(const Cpu*) {}

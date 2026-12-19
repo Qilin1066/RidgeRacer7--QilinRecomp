@@ -231,9 +231,13 @@ void demux_audio_frames() {
     cut_sound(cpu, *d, *e, two_frames.data() + 11, two_frames.size() - 11, lock);
     check(e->ready.size() == 2 && e->pending.empty() && std::memcmp(memory + e->memory, two_frames.data(), two_frames.size()) == 0,
           "queue both complete frames with identical bytes");
+    cut_sound(cpu, *d, *e, two_frames.data(), 20, lock);
+    check(e->ready.size() == 3 && e->pending_from == frame.size() && e->pending.size() - e->pending_from == 4,
+          "a partial frame stays buffered behind the consumed prefix");
     e->argument = 1;
-    cut_sound(cpu, *d, *e, two_frames.data(), two_frames.size(), lock);
-    check(e->ready.empty() && e->pending.empty() && e->resets == 1, "a reset discards the remainder of the current source");
+    cut_sound(cpu, *d, *e, two_frames.data() + 20, two_frames.size() - 20, lock);
+    check(e->ready.empty() && e->pending.empty() && e->pending_from == 0 && e->resets == 1,
+          "a reset discards both the buffered source and its consumed prefix");
     e->argument = 0;
     e->id = 0xbd;
     e->sub = 0x80;

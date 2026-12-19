@@ -110,7 +110,9 @@ void enqueue(SchedThread* t) {
     if (!g_best_ready || before(t, g_best_ready)) note_best(t);
 }
 void dequeue(SchedThread* t) {
-    std::erase(g_ready, t);
+    const auto entry = std::ranges::find(g_ready, t);
+    if (entry == g_ready.end()) qilin::rt::fatal("scheduler thread %08x has no ready entry", t->id);
+    g_ready.erase(entry);
     t->queued = false;
     if (t == g_best_ready) refresh_best();
 }

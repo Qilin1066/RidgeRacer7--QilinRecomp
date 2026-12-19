@@ -933,7 +933,7 @@ PadState compose(const ControlTable& t, const HostInput& in) {
         if (a <= 0) continue;
         const Ds3Button& d = kDs3[c];
         (d.second ? pad.digital2 : pad.digital1) |= d.bit;
-        if (d.pressure >= 0) pad.pressure[d.pressure] = static_cast<uint16_t>(std::lround(a * 255.0f));
+        if (d.pressure >= 0) pad.pressure[d.pressure] = a == 1.0f ? uint16_t{255} : static_cast<uint16_t>(std::lround(a * 255.0f));
     }
     float lx = in.left_x, ly = in.left_y, rx = in.right_x, ry = in.right_y;
     if (amount(kCtlLeftUp) > 0) ly = 1;

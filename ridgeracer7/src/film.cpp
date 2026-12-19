@@ -315,7 +315,8 @@ struct Es {
     uint32_t memory = 0, memory_size = 0, used_from = 0, used_to = 0;  // a ring of access units in the game's memory
     uint32_t callback = 0, argument = 0, message = 0;
     std::deque<Au> ready, taken;       // found and not yet got; got and not yet released
-    std::vector<uint8_t> pending;      // the elementary stream not yet cut
+    std::vector<uint8_t> pending;      // buffered audio, with a consumed prefix retained until compaction
+    size_t pending_from = 0;
     AVCodecParserContext* parser = nullptr;
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
@@ -401,9 +402,13 @@ void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
 
 // The sound stream's new bytes, cut into frames with their headers.
 void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
+    if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
+        e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
+        e.pending_from = 0;
+    }
     e.pending.insert(e.pending.end(), data, data + size);
     const uint32_t resets = e.resets;
-    size_t at = 0;
+    size_t at = e.pending_from;
     while (e.pending.size() - at >= 8) {
         const uint8_t* f = e.pending.data() + at;
         if (f[0] != 0x0f || f[1] != 0xd0) fatal("a film's sound stream has no frame header where one should be");
@@ -414,7 +419,11 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         if (d.closing || e.disabled || e.resets != resets) return;
         at += bytes;
     }
-    e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(at));
+    if (at == e.pending.size()) {
+        e.pending.clear();
+        at = 0;
+    }
+    e.pending_from = at;
 }
 
 struct ProgramPacket {
@@ -654,6 +663,7 @@ void cellDmuxResetEs(Cpu& c) {
     }
     e->dropped += static_cast<uint32_t>(e->taken.size());
     e->ready.clear(), e->taken.clear(), e->pending.clear();
+    e->pending_from = 0;
     ++e->resets;
     demuxer_of(e->demuxer)->changed.notify_all();
     c.r[3] = kOk;

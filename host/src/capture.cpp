@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -46,17 +47,33 @@ bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
 uint32_t crc32(const uint8_t* p, size_t n) {
-    static const std::array<uint32_t, 256> table = [] {
-        std::array<uint32_t, 256> t{};
+    static constexpr auto table = [] {
+        std::array<std::array<uint32_t, 256>, 4> t{};
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            t[i] = c;
+            t[0][i] = c;
         }
+        // Each next row advances the previous remainder by one zero byte.
+        for (size_t row = 1; row < t.size(); ++row)
+            for (size_t i = 0; i < t[row].size(); ++i) {
+                const uint32_t c = t[row - 1][i];
+                t[row][i] = t[0][c & 0xff] ^ (c >> 8);
+            }
         return t;
     }();
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+    uint32_t crc = 0xffffffffu;
+    while (n >= 4) {
+        uint32_t word;
+        std::memcpy(&word, p, sizeof word);
+        if constexpr (std::endian::native == std::endian::big) word = std::byteswap(word);
+        crc ^= word;
+        crc = table[3][crc & 0xff] ^ table[2][(crc >> 8) & 0xff] ^
+              table[1][(crc >> 16) & 0xff] ^ table[0][crc >> 24];
+        p += 4;
+        n -= 4;
+    }
+    for (size_t i = 0; i < n; ++i) crc = table[0][(crc ^ p[i]) & 0xff] ^ (crc >> 8);
     return ~crc;
 }
 void put32(std::vector<uint8_t>& v, uint32_t x) {
@@ -199,7 +216,20 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* line = rgba.data() + size_t{y} * width * 4;
         uint8_t* out = row.data() + 1;  // first byte is filter 0
-        for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
+        uint32_t x = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            for (; width - x >= 4; x += 4, line += 16, out += 12) {
+                uint32_t pixels[4];
+                std::memcpy(pixels, line, sizeof pixels);
+                const uint32_t rgb[] = {
+                    (pixels[0] & 0x00ffffffu) | (pixels[1] << 24),
+                    ((pixels[1] >> 8) & 0x0000ffffu) | (pixels[2] << 16),
+                    ((pixels[2] >> 16) & 0x000000ffu) | (pixels[3] << 8),
+                };
+                std::memcpy(out, rgb, sizeof rgb);
+            }
+        }
+        for (; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
         for (size_t i = 0; i < stride;) {
             if (!block_left) {
                 block_left = std::min(remaining, kBlock);

@@ -1,6 +1,7 @@
 #include "rsx_state.hpp"
 
 #include <algorithm>
+#include <cstddef>
 
 #include "gcm.hpp"
 #include "render_state.hpp"
@@ -249,8 +250,9 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
             t = {};
             continue;
         }
-        t.offset = state(base), t.format = state(base + 4), t.wrap = state(base + 8), t.control0 = control;
-        t.remap = state(base + 0x10), t.filter = state(base + 0x14), t.rect = state(base + 0x18), t.border = state(base + 0x1c);
+        // The eight consecutive hardware registers have the same order in TextureUnit.
+        static_assert(offsetof(TextureUnit, border) - offsetof(TextureUnit, offset) == 7 * sizeof(uint32_t));
+        std::memcpy(reinterpret_cast<std::byte*>(&t) + offsetof(TextureUnit, offset), &s.state[base / 4], 8 * sizeof(uint32_t));
         t.control3 = state(0x1840 + 4 * u);
         // (Units the program doesn't sample may be enabled with no texture at all: the renderer checks those it reads.)
         const uint32_t location = t.format & 3;

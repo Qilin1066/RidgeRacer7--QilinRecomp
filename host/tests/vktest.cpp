@@ -17,6 +17,8 @@ unsigned counted_transitions = 0;
 PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
 unsigned readback_allocations = 0;
 PFN_vkAllocateMemory forward_allocate = nullptr;
+unsigned readback_copies = 0;
+PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
 unsigned early_readbacks = 0;
 
 VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
@@ -35,6 +37,12 @@ VKAPI_ATTR VkResult VKAPI_CALL count_allocation(VkDevice device, const VkMemoryA
 
 VKAPI_ATTR void VKAPI_CALL count_early_readback(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {
     ++early_readbacks;
+}
+
+VKAPI_ATTR void VKAPI_CALL count_readback_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+                                              VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
+    ++readback_copies;
+    forward_readback_copy(cmd, image, layout, buffer, count, regions);
 }
 
 bool swapchain_capabilities() {
@@ -147,14 +155,18 @@ int main() {
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
     forward_allocate = vkAllocateMemory;
+    forward_readback_copy = vkCmdCopyImageToBuffer;
     vkAllocateMemory = count_allocation;
+    vkCmdCopyImageToBuffer = count_readback_copy;
     const std::vector<uint8_t> px = d.read_back();
     const auto repeated_px = d.read_back();
+    vkCmdCopyImageToBuffer = forward_readback_copy;
     vkAllocateMemory = forward_allocate;
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;
-    if (readback_allocations != 1 || repeated_px != px) {
-        std::printf("vktest: two headless readbacks used %u allocations or changed the pixels\n", readback_allocations);
+    if (readback_allocations != 1 || readback_copies != 1 || repeated_px != px) {
+        std::printf("vktest: two headless readbacks used %u allocations and %u GPU copies or changed the pixels\n",
+                    readback_allocations, readback_copies);
         ++failures;
     }
     auto expect = [&](int x, int y, uint8_t r, const char* what) {

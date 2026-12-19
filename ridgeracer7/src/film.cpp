@@ -533,12 +533,6 @@ std::shared_ptr<Demuxer> demuxer_of(uint32_t handle) {
     if (it == g_demuxers.end()) fatal("a demultiplexer %08x that was never opened", handle);
     return it->second;
 }
-std::shared_ptr<Es> es_of(uint32_t handle) {
-    const auto it = g_es.find(handle);
-    if (it == g_es.end()) fatal("a demultiplexer's stream %08x that was never enabled", handle);
-    return it->second;
-}
-
 // cellDmuxQueryAttr(CellDmuxType*, CellDmuxAttr* {memory size, version upper, lower}): this demultiplexer keeps nothing
 // in the game's memory but a few messages.
 void cellDmuxQueryAttr(Cpu& c) {
@@ -655,11 +649,12 @@ void cellDmuxEnableEs(Cpu& c) {
 // cellDmuxDisableEs(es), cellDmuxResetEs(es): its access units dropped (and with Disable, the stream).
 void cellDmuxResetEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
+    const auto& e = it->second;
     if (e->parser) {
         auto* parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
         if (!parser) { c.r[3] = kDmuxFatal; return; }
@@ -676,15 +671,16 @@ void cellDmuxResetEs(Cpu& c) {
 }
 void cellDmuxDisableEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
+    const auto& e = it->second;
     const auto d = demuxer_of(e->demuxer);
     e->disabled = true;
     std::erase(d->es, e);
-    g_es.erase(e->handle);
+    g_es.erase(it);
     d->changed.notify_all();
     c.r[3] = kOk;
 }

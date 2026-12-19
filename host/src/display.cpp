@@ -951,12 +951,14 @@ bool Display::poll() {
         // The triggers and the stick as a D-pad press at half travel and let go a little below it (analog.hpp), so an
         // axis resting near half travel doesn't chatter and skip a menu cursor along.
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
+        const int left_trigger = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        const int right_trigger = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
         uint32_t axis = 0;
         const auto axis_bit = [&](int value, uint32_t bit) {
             if (axis_pressed(value, 50, (pad.axis_held & bit) != 0)) axis |= bit;
         };
-        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER), kPadLT);
-        axis_bit(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), kPadRT);
+        axis_bit(left_trigger, kPadLT);
+        axis_bit(right_trigger, kPadRT);
         if (d.stick_as_dpad) {
             axis_bit(-x, kPadLeft);
             axis_bit(x, kPadRight);
@@ -974,8 +976,8 @@ bool Display::poll() {
         };
         stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
         stick(x, y, d.left_x, d.left_y);
-        d.left_trigger = std::max(d.left_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
-        d.right_trigger = std::max(d.right_trigger, std::clamp(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) / 32767.0f, 0.0f, 1.0f));
+        d.left_trigger = std::max(d.left_trigger, std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f));
+        d.right_trigger = std::max(d.right_trigger, std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f));
         // Use the first controller with a readable, finite sample.
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};

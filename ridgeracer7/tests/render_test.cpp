@@ -437,6 +437,9 @@ void test_attributes() {
     const uint8_t h[][2] = {{0x3c, 0x00}, {0xc0, 0x00}, {0x00, 0x01}, {0x7c, 0x00}, {0x7b, 0xff}};
     CHECK(rr7::half_float(h[0]) == 1.0f && rr7::half_float(h[1]) == -2.0f && rr7::half_float(h[2]) == std::ldexp(1.0f, -24));
     CHECK(std::isinf(rr7::half_float(h[3])) && rr7::half_float(h[4]) == 65504.0f);
+    const uint8_t tiny_negative[]{0x80, 0x01}, negative_zero[]{0x80, 0x00};
+    CHECK(rr7::half_float(tiny_negative) == -0x1p-24f);
+    CHECK(rr7::half_float(negative_zero) == 0.0f && std::signbit(rr7::half_float(negative_zero)));
 }
 
 // An attribute in its own format (encode_attributes), read as the GPU reads its format (Vulkan's conversions: SNORM

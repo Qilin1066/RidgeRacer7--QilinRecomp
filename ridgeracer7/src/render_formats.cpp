@@ -161,7 +161,7 @@ float half_float(const uint8_t* p) {
     const uint16_t h = static_cast<uint16_t>((p[0] << 8) | p[1]);
     const uint32_t sign = (h >> 15) & 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
     if (e != 0 && e != 31) return std::bit_cast<float>((sign << 31) | ((e + 112) << 23) | (m << 13));
-    const float v = e == 0 ? std::ldexp(static_cast<float>(m), -24) : m ? NAN : INFINITY;
+    const float v = e == 0 ? static_cast<float>(m) * 0x1p-24f : m ? NAN : INFINITY;
     return sign ? -v : v;
 }
 

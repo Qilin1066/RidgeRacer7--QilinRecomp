@@ -21,23 +21,40 @@ namespace rr7 {
 // R, G, B, A in the image, as a texture of the same bytes decodes (textures.hpp: the renderer copies a surface's image to a
 // texture's on the GPU, so the two must agree); F_X32 (13) is a big-endian float. (As words, on a little-endian host as
 // load32 and store32 assume: A8R8G8B8 is a rotation by a byte, a float a byte swap.)
-// (One loop for each, so that the compiler can make each a run of vector shuffles.)
-template <class Word>
-void map_words(const uint8_t* from, uint8_t* to, size_t pixels, Word word) {
-    for (size_t i = 0; i < pixels; ++i) {
+#if defined(__SSE2__) || defined(_M_X64)
+inline __m128i swap_words(__m128i packed) {
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+}
+#endif
+
+template <int Rotation>
+void map_words(const uint8_t* from, uint8_t* to, size_t pixels) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; pixels - i >= 4; i += 4) {
+        const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
+        __m128i mapped;
+        if constexpr (Rotation == 0) mapped = swap_words(words);
+        else mapped = _mm_or_si128(_mm_slli_epi32(words, Rotation), _mm_srli_epi32(words, 32 - Rotation));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), mapped);
+    }
+#endif
+    for (; i < pixels; ++i) {
         uint32_t w;
         std::memcpy(&w, from + 4 * i, 4);
-        w = word(w);
+        if constexpr (Rotation == 0) w = std::byteswap(w);
+        else w = std::rotl(w, Rotation);
         std::memcpy(to + 4 * i, &w, 4);
     }
 }
 inline void pixels_to_host(uint32_t format, const uint8_t* from, uint8_t* to, size_t pixels) {
-    if (format == 8) map_words(from, to, pixels, [](uint32_t w) { return std::rotr(w, 8); });
-    else map_words(from, to, pixels, [](uint32_t w) { return std::byteswap(w); });
+    if (format == 8) map_words<24>(from, to, pixels);
+    else map_words<0>(from, to, pixels);
 }
 inline void pixels_to_guest(uint32_t format, const uint8_t* from, uint8_t* to, size_t pixels) {
-    if (format == 8) map_words(from, to, pixels, [](uint32_t w) { return std::rotl(w, 8); });
-    else map_words(from, to, pixels, [](uint32_t w) { return std::byteswap(w); });
+    if (format == 8) map_words<8>(from, to, pixels);
+    else map_words<0>(from, to, pixels);
 }
 
 // A Z24S8 surface's depth (a big-endian word's top 24 bits) as the depth aspect's word, and back. With D24_UNORM_S8_UINT
@@ -58,13 +75,6 @@ inline uint32_t depth_to_guest(uint32_t host, bool unorm) {
     const int32_t whole = static_cast<int32_t>(v);
     return static_cast<uint32_t>(whole + (v - static_cast<float>(whole) >= 0.5f ? 1 : 0));
 }
-
-#if defined(__SSE2__) || defined(_M_X64)
-inline __m128i swap_depth_words(__m128i packed) {
-    const __m128i halves = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
-    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
-}
-#endif
 
 // A row of a Z24S8 surface: the image's depth words and stencil bytes (its two aspects, as copied out) to guest memory's
 // big-endian words, and back.
@@ -89,7 +99,7 @@ inline void depth_row_to_guest(const uint32_t* depth, const uint8_t* stencil, ui
             const __m128i s16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_stencil), zero);
             const __m128i s32 = _mm_unpacklo_epi16(s16, zero);
             const __m128i packed = _mm_or_si128(_mm_slli_epi32(words, 8), s32);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_depth_words(packed));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 4 * i), swap_words(packed));
         }
 #endif
         for (; i < pixels; ++i) {
@@ -108,7 +118,7 @@ inline void depth_row_to_host(const uint8_t* from, uint32_t* depth, uint8_t* ste
         const __m128 scale = _mm_set1_ps(16777215.0f);
         for (; pixels - i >= 4; i += 4) {
             const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + i * 4));
-            const __m128i words = swap_depth_words(packed);
+            const __m128i words = swap_words(packed);
             const __m128i depth24 = _mm_srli_epi32(words, 8);
             if constexpr (decltype(as_unorm)::value) {
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(depth + i), depth24);

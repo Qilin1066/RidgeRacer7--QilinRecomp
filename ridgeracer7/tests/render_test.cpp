@@ -363,6 +363,17 @@ void test_surfaces_as_textures() {
     CHECK(v == 1.0f);
     rr7::pixels_to_guest(13, f.data(), f_back.data(), 1);
     CHECK(f_back == one);
+    // Four vector pixels and a scalar tail at an unaligned row offset, with untouched surrounding bytes.
+    const std::vector<uint8_t> odd_row{0xab, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0xab};
+    const std::vector<uint8_t> odd_rgba{0xab, 2, 3, 4, 1, 6, 7, 8, 5, 10, 11, 12, 9, 14, 15, 16, 13, 18, 19, 20, 17, 0xab};
+    const std::vector<uint8_t> odd_float{0xab, 4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 16, 15, 14, 13, 20, 19, 18, 17, 0xab};
+    std::vector<uint8_t> odd_host(odd_row.size(), 0xab), odd_back(odd_row.size(), 0xab);
+    for (const unsigned format : {8u, 13u}) {
+        rr7::pixels_to_host(format, odd_row.data() + 1, odd_host.data() + 1, 5);
+        CHECK(odd_host == (format == 8 ? odd_rgba : odd_float));
+        rr7::pixels_to_guest(format, odd_host.data() + 1, odd_back.data() + 1, 5);
+        CHECK(odd_back == odd_row);
+    }
     // Which textures take that path: only the remap as stored, linear, one level.
     CHECK(rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)));
     CHECK(!rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, 0xaa6c)));

@@ -234,16 +234,21 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.blend = state(0x0310) != 0;
     d.blend_src = state(0x0314), d.blend_dst = state(0x0318), d.blend_equation = state(0x0320);
     d.cull = state(0x183c) != 0;
-    // The texture units: their state, and where an enabled one's texels are (the format word's location: 1 the RSX's memory, 2 main memory).
+    // The enabled texture units and where their texels are (location 1: RSX memory, 2: main memory).
     for (uint32_t u = 0; u < 16; ++u) {
         TextureUnit& t = d.textures[u];
         const uint32_t base = 0x1a00 + 32 * u;
-        t.offset = state(base), t.format = state(base + 4), t.wrap = state(base + 8), t.control0 = state(base + 0xc);
+        const uint32_t control = state(base + 0xc);
+        if (!(control >> 31)) {
+            t = {};
+            continue;
+        }
+        t.offset = state(base), t.format = state(base + 4), t.wrap = state(base + 8), t.control0 = control;
         t.remap = state(base + 0x10), t.filter = state(base + 0x14), t.rect = state(base + 0x18), t.border = state(base + 0x1c);
         t.control3 = state(0x1840 + 4 * u);
         // (Units the program doesn't sample may be enabled with no texture at all: the renderer checks those it reads.)
         const uint32_t location = t.format & 3;
-        t.address = t.enabled() && (location == 1 || location == 2) ? guest_address(g, location == 1 ? 0 : 1, t.offset, "a texture") : 0;
+        t.address = (location == 1 || location == 2) ? guest_address(g, location == 1 ? 0 : 1, t.offset, "a texture") : 0;
     }
     d.cull_face = state(0x1830), d.front_face = state(0x1834);
     return true;

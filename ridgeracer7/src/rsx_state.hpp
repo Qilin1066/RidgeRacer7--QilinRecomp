@@ -16,6 +16,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -132,6 +136,20 @@ inline uint32_t load_be32(const uint8_t* p) {
 // `count` big-endian words to host words, in one pass (the compiler makes it a run of vector shuffles).
 inline void load_be32s(uint32_t* to, const uint8_t* from, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) to[i] = load_be32(from + 4 * i);
+}
+
+// Vertex constants are IEEE words. Swapping in integer lanes preserves all their bits.
+inline void load_be32_floats(float* to, const uint8_t* from, uint32_t count) {
+    uint32_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; count - i >= 4; i += 4) {
+        const auto big = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
+        const auto halves = _mm_or_si128(_mm_slli_epi16(big, 8), _mm_srli_epi16(big, 8));
+        const auto native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+        _mm_storeu_ps(to + i, _mm_castsi128_ps(native));
+    }
+#endif
+    for (; i < count; ++i) to[i] = std::bit_cast<float>(load_be32(from + 4 * i));
 }
 
 struct RsxState {
@@ -270,8 +288,7 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
         if (m >= 0x1f00 && m < 0x1f80) {  // SET_TRANSFORM_CONSTANT: words of the constants
             const uint32_t n = same ? left : std::min(left, (0x1f80 - m) / 4);
             if (n > s.constants.size() - s.constant_at) fatal("vertex constants written past the 468 (at offset %08x)", at);
-            float* to = s.constants.data() + s.constant_at;
-            for (uint32_t k = 0; k < n; ++k) to[k] = std::bit_cast<float>(load_be32(args + 4 * (i + k)));
+            load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n);
             s.constant_at += n, s.constants_version += n, i += n;
             continue;
         }

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace qilin::host {
@@ -43,11 +44,20 @@ public:
     void clear() { count_ = next_ = 0; }
     size_t size() const { return count_; }
 
-    // The most recent n frame times, oldest first (for a graph).
+    // Copy the most recent frame times, oldest first, into caller-owned storage.
+    std::span<const float> recent(std::span<float> out) const {
+        const size_t n = std::min(out.size(), count_);
+        if (n == 0) return out.first(0);
+        const size_t first = next_ >= n ? next_ - n : next_ + kWindow - n;
+        const size_t contiguous = std::min(n, kWindow - first);
+        std::copy_n(ring_.data() + first, contiguous, out.data());
+        if (contiguous != n) std::copy_n(ring_.data(), n - contiguous, out.data() + contiguous);
+        return out.first(n);
+    }
+
     std::vector<float> recent(size_t n) const {
-        n = std::min(n, count_);
-        std::vector<float> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = ring_[(next_ + kWindow - n + i) % kWindow];
+        std::vector<float> out(std::min(n, count_));
+        recent(std::span<float>(out));
         return out;
     }
 

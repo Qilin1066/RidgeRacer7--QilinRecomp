@@ -23,6 +23,7 @@
 namespace rr7::audio {
 
 constexpr uint32_t kBlockSamples = 256;
+constexpr double kMinus3dB = 0.70710678;
 constexpr uint32_t kUnwritten = std::endian::native == std::endian::little ? std::byteswap(0x7FA5A5A5u) : 0x7FA5A5A5u;
 
 constexpr size_t block_bytes(uint32_t channels) { return size_t{kBlockSamples} * channels * 4; }
@@ -67,7 +68,6 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
         if constexpr (channels == 2) {
             left = sample(i, 0), right = sample(i, 1);
         } else {
-            constexpr double kMinus3dB = 0.70710678;
             const double centre = sample(i, 2) * kMinus3dB;
             left = sample(i, 0) + centre + (sample(i, 4) + sample(i, 6)) * kMinus3dB;
             right = sample(i, 1) + centre + (sample(i, 5) + sample(i, 7)) * kMinus3dB;
@@ -78,19 +78,38 @@ inline void mix_channels(const uint8_t* block, float level, double* mix) {
 }
 
 #if defined(__SSE2__) || defined(_M_X64)
+inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
+    const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+    const __m128i native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+    const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
+    return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
+}
+
 inline void mix_stereo(const uint8_t* block, float level, double* mix) {
     const __m128i exponent = _mm_set1_epi32(0x7f800000);
     const __m128d gain = _mm_set1_pd(level);
     for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
-        const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + size_t{i} * 4));
-        const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-        const __m128i native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
-        const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
-        const __m128 samples = _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
+        const __m128 samples = read_audio_samples(block + size_t{i} * 4, exponent);
         const __m128d low = _mm_mul_pd(_mm_cvtps_pd(samples), gain);
         const __m128d high = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(samples, samples)), gain);
         _mm_storeu_pd(mix + i, _mm_add_pd(_mm_loadu_pd(mix + i), low));
         _mm_storeu_pd(mix + i + 2, _mm_add_pd(_mm_loadu_pd(mix + i + 2), high));
+    }
+}
+
+inline void mix_surround(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
+    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+        const uint8_t* frame = block + size_t{i} * 32;
+        const __m128 front = read_audio_samples(frame, exponent);
+        const __m128 surround = read_audio_samples(frame + 16, exponent);
+        const __m128d centre = _mm_mul_pd(_mm_cvtps_pd(_mm_shuffle_ps(front, front, _MM_SHUFFLE(2, 2, 2, 2))), attenuation);
+        const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
+        const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
+        const __m128d scaled = _mm_mul_pd(stereo, gain);
+        _mm_storeu_pd(mix + 2 * i, _mm_add_pd(_mm_loadu_pd(mix + 2 * i), scaled));
     }
 }
 #endif
@@ -98,10 +117,11 @@ inline void mix_stereo(const uint8_t* block, float level, double* mix) {
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
 #if defined(__SSE2__) || defined(_M_X64)
     if (channels == 2) mix_stereo(block, level, mix);
+    else if (channels == 8) mix_surround(block, level, mix);
 #else
     if (channels == 2) mix_channels<2>(block, level, mix);
-#endif
     else if (channels == 8) mix_channels<8>(block, level, mix);
+#endif
 }
 
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades

@@ -553,9 +553,13 @@ int main(int argc, char** argv) {
             if (last_flip != std::chrono::steady_clock::time_point{})
                 flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
             last_flip = now;
-            if (!f.rgba && now - between_at < flip_period) {
-                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = between_at + flip_period / 2;
+            const auto preceding_between = std::exchange(between_at, std::chrono::steady_clock::time_point{});
+            const auto due = preceding_between + flip_period / 2;
+            if (!f.rgba && preceding_between != std::chrono::steady_clock::time_point{} && now < due) {
+                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = due;
             } else {
+                // A newer real frame supersedes any frame the window has yet to show.
+                held_frame = -1;
                 // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();

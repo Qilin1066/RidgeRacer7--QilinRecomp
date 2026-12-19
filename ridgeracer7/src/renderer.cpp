@@ -1890,16 +1890,18 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     const VkCommandBuffer cmd = r.cmd;
     const bool first_touch = target && !target->touched, depth_first_touch = depth && !depth->touched;
     if (first_touch || depth_first_touch || r.rendering != target || r.rendering_depth != depth) end_rendering(r);
-    const Clock::time_point upload_start = Clock::now();
-    if (first_touch) {
-        surface_from_guest(cmd, *target, discard_target);
-        mark_surface_touched(r, *target);
+    if (first_touch || depth_first_touch) {
+        const Clock::time_point upload_start = Clock::now();
+        if (first_touch) {
+            surface_from_guest(cmd, *target, discard_target);
+            mark_surface_touched(r, *target);
+        }
+        if (depth_first_touch) {
+            surface_from_guest(cmd, *depth, discard_depth);
+            mark_surface_touched(r, *depth);
+        }
+        g_stats.upload_ns += since(upload_start);
     }
-    if (depth_first_touch) {
-        surface_from_guest(cmd, *depth, discard_depth);
-        mark_surface_touched(r, *depth);
-    }
-    g_stats.upload_ns += since(upload_start);
     if (r.rendering == target && r.rendering_depth == depth && (target || depth)) return;
     // (Between rendering instances on a surface, its earlier draws are made visible to the next.)
     if (target && !first_touch) host::transition(cmd, target->image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);

@@ -49,15 +49,15 @@ inline float guest_float(const uint8_t* p) {
 // Adds a block's samples, at `level`, to `mix` (256 left-right pairs). An 8-channel block (front left and right,
 // centre, bass, surround left and right, back left and right) is mixed down with the centre and surrounds at -3 dB and
 // no bass: *a stated choice (the usual coefficients), to be compared with the console's own down-mixer.*
-inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
-    if (channels != 2 && channels != 8) return;
+template <uint32_t channels>
+inline void mix_channels(const uint8_t* block, float level, double* mix) {
     const auto sample = [&](uint32_t frame, uint32_t channel) {
         const float value = guest_float(block + (size_t{frame} * channels + channel) * 4);
         return std::isfinite(value) ? static_cast<double>(value) : 0.0;
     };
     for (uint32_t i = 0; i < kBlockSamples; ++i) {
         double left, right;
-        if (channels == 2) {
+        if constexpr (channels == 2) {
             left = sample(i, 0), right = sample(i, 1);
         } else {
             constexpr double kMinus3dB = 0.70710678;
@@ -68,6 +68,11 @@ inline void mix_block(const uint8_t* block, uint32_t channels, float level, doub
         mix[2 * i] += left * level;
         mix[2 * i + 1] += right * level;
     }
+}
+
+inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
+    if (channels == 2) mix_channels<2>(block, level, mix);
+    else if (channels == 8) mix_channels<8>(block, level, mix);
 }
 
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades

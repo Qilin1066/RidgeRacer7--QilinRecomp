@@ -1274,9 +1274,15 @@ Gpu& Display::gpu() { return impl_->gpu; }
 std::vector<uint8_t> Display::read_back() {
     Impl& d = *impl_;
     if (d.window) die("read_back is for headless displays");
+    const size_t bytes = size_t{d.target.width} * d.target.height * 4;
+    if (!d.shown_any) {
+        std::vector<uint8_t> black(bytes, 0);
+        for (size_t i = 3; i < bytes; i += 4) black[i] = 255;
+        return black;
+    }
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     if (!d.readback.buffer)
-        d.readback = Buffer::host_visible(d.gpu, VkDeviceSize{d.target.width} * d.target.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        d.readback = Buffer::host_visible(d.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const Buffer& out = d.readback;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");

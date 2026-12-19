@@ -17,6 +17,7 @@ unsigned counted_transitions = 0;
 PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
 unsigned readback_allocations = 0;
 PFN_vkAllocateMemory forward_allocate = nullptr;
+unsigned early_readbacks = 0;
 
 VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
@@ -30,6 +31,10 @@ VKAPI_ATTR VkResult VKAPI_CALL count_allocation(VkDevice device, const VkMemoryA
                                                const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
     ++readback_allocations;
     return forward_allocate(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR void VKAPI_CALL count_early_readback(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {
+    ++early_readbacks;
 }
 
 bool swapchain_capabilities() {
@@ -125,6 +130,19 @@ int main() {
     o.width = 64;
     o.height = 36;
     qilin::host::Display d(o);
+    const auto forward_copy = vkCmdCopyImageToBuffer;
+    vkCmdCopyImageToBuffer = count_early_readback;
+    const auto blank = d.read_back();
+    vkCmdCopyImageToBuffer = forward_copy;
+    if (early_readbacks || blank.size() != 64 * 36 * 4 || d.frame_times().size() != 0) {
+        std::printf("vktest: capture before presentation read an uninitialized image (%u GPU copies) or created a frame sample\n", early_readbacks);
+        return 1;
+    }
+    for (size_t i = 0; i < blank.size(); ++i)
+        if (blank[i] != (i % 4 == 3 ? 255 : 0)) {
+            std::puts("vktest: capture before presentation is not opaque black");
+            return 1;
+        }
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows

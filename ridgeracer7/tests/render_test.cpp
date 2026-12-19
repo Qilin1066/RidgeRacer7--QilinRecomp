@@ -354,6 +354,7 @@ void test_remapped_argb_pairs() {
         }
     };
     test(true, 3, 3);
+    test(true, 7, 3);
     test(false, 4, 2);
     test(false, 1, 4);
 }

@@ -12,6 +12,14 @@
 #include <emmintrin.h>
 #endif
 
+#if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <tmmintrin.h>
+#define RR7_TEXTURE_SSSE3 1
+#if !defined(__SSSE3__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7 {
 
 namespace {
@@ -229,9 +237,69 @@ void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint3
     }
 }
 
+#if defined(RR7_TEXTURE_SSSE3)
+bool can_shuffle_texture_bytes() {
+#if defined(__SSSE3__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        return (features[2] & (1 << 9)) != 0;
+    }();
+    return supported;
+#endif
+}
+
+struct TextureShuffle {
+    __m128i indices, fill;
+};
+
+TextureShuffle texture_shuffle(const std::array<uint8_t, 4>& pick) {
+    std::array<uint8_t, 16> indices{}, fill{};
+    for (unsigned i = 0; i < indices.size(); ++i) {
+        const unsigned channel = pick[i % 4];
+        indices[i] = static_cast<uint8_t>(channel < 4 ? (i & ~3u) + channel : 0x80);
+        fill[i] = channel == 5 ? 0xff : 0;
+    }
+    return {_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices.data())),
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(fill.data()))};
+}
+
+__m128i remap_texture_words(__m128i words, const TextureShuffle& remap) {
+    return _mm_or_si128(_mm_shuffle_epi8(words, remap.indices), remap.fill);
+}
+
+void decode_linear_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
+                                 const std::array<uint8_t, 4>& pick) {
+    const auto remap = texture_shuffle(pick);
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* row = level + size_t{y} * pitch;
+        uint32_t x = 0;
+        for (; x + 4 <= w; x += 4) {
+            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t{x} * 4));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), remap_texture_words(pixels, remap));
+            rgba += 16;
+        }
+        for (; x < w; ++x) {
+            const auto* pixel = row + size_t{x} * 4;
+            const uint8_t channels[] = {pixel[0], pixel[1], pixel[2], pixel[3], 0, 0xff};
+            for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
+            rgba += 4;
+        }
+    }
+}
+#endif
+
 // Decode two adjacent ARGB texels while applying the same channel selection to both.
 void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
                           bool linear, const std::array<uint8_t, 4>& pick) {
+#if defined(RR7_TEXTURE_SSSE3)
+    if (linear && w >= 4 && can_shuffle_texture_bytes()) {
+        decode_linear_remapped_argb(level, rgba, w, h, pitch, pick);
+        return;
+    }
+#endif
     constexpr uint64_t channel = 0x000000ff000000ffull;
     using Pack = std::array<uint64_t, 6>;
     const auto convert = [&](uint64_t texels) {

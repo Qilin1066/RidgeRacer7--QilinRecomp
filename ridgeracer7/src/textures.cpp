@@ -380,7 +380,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                     }
                 at += size_t{stride} * bh;
             } else if (f == kA8R8G8B8 && layout.as_stored) {
-                if (linear || w == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : 4);
+                if (linear || w == 1 || h == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : w * 4);
                 else decode_swizzled_argb(level, rgba, w, h);
                 at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
             } else if (f == kA8R8G8B8) {

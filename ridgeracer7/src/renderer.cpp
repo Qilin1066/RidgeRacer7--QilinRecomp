@@ -1477,7 +1477,7 @@ uint64_t surface_hash(const Surface& d) {
 // Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than those `except` lists).
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, std::span<SurfaceEntry* const> except) {
     for (const SurfaceEntry* s : r.touched)
-        if (std::ranges::find(except, s) == except.end() && overlaps(address, bytes, s->desc.address, surface_bytes(s->desc))) return true;
+        if (overlaps(address, bytes, s->desc.address, surface_bytes(s->desc)) && std::ranges::find(except, s) == except.end()) return true;
     return false;
 }
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, SurfaceEntry* except) {

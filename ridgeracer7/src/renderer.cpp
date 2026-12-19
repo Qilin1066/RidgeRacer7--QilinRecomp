@@ -225,9 +225,9 @@ struct CachedTexture : Watch {
     // were last decoded from guest memory.
     std::array<const SurfaceEntry*, 6> copied{};
     std::array<uint64_t, 6> copied_version{};
-    // Texture packs: the packs' generation it was last looked at in, and whether its replacement is being read.
+    // Texture packs: the last generation checked, whether a replacement is pending and whether the image holds one.
     uint64_t pack_generation = 0;
-    bool pack_waiting = false;
+    bool pack_waiting = false, pack_replaced = false;
     // Dumping: how many of its dumps in a row came soon after the one before (a texture the game rewrites as it plays, a
     // film's frames or a reflection, was a new PNG at every change: thousands), and when the last was.
     uint32_t quick_dumps = 0;
@@ -3415,7 +3415,8 @@ void renderer_draw(const Draw& d) {
             }
             // Texture packs: a 2D texture from guest memory is decoded again when the packs have changed since it was last
             // looked at, or its replacement has been read since (texture_packs.hpp).
-            if (!held && r.packs.active() && ((t.format >> 8) & 0x1f) != kTextureX32Float && !((fs.cube_textures >> u) & 1) && up.cached->hash) {
+            if (!held && (r.packs.active() || up.cached->pack_replaced) && ((t.format >> 8) & 0x1f) != kTextureX32Float &&
+                !((fs.cube_textures >> u) & 1) && up.cached->hash) {
                 if (up.cached->pack_generation != r.packs.generation())
                     up.cached->pack_generation = r.packs.generation(), up.decode = true;
                 else if (up.cached->pack_waiting &&
@@ -3454,6 +3455,7 @@ void renderer_draw(const Draw& d) {
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
         up.replacement = nullptr, up.dump_name.clear();
+        up.cached->pack_waiting = false;
         if (r.packs.active() && !up.texels.float32 && up.texels.faces == 1 && up.cached->hash) {
             const std::string name = pack_name(up.texels.width, up.texels.height, pack_key(up.cached->hash, t.format, t.remap));
             up.cached->pack_waiting = r.packs.has(name);
@@ -3682,6 +3684,7 @@ void renderer_draw(const Draw& d) {
                     up.cached->copied[k] = &from, up.cached->copied_version[k] = from.version;
                 }
                 transition_texture(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                up.cached->pack_replaced = false;
                 continue;
             }
             if (!up.decode) continue;
@@ -3708,6 +3711,7 @@ void renderer_draw(const Draw& d) {
                     c.imageExtent = {std::max(1u, up.texels.width >> l), std::max(1u, up.texels.height >> l), 1};
                 }
             vkCmdCopyBufferToImage(copy_cmd, r.arena.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(levels.size()), levels.data());
+            up.cached->pack_replaced = up.replacement != nullptr;
             g_stats.copied_bytes += up.texels.bytes;
             transition_texture(copy_cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }

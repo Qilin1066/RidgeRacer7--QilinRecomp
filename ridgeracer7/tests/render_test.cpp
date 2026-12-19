@@ -605,8 +605,16 @@ void test_assembly() {
         const auto strip = assemble(6, iota(5), true, Provoking::any, made, false);
         CHECK(strip && strip->topology == Topology::triangle_strip && !strip->made);
     }
-    // Line loops (3) and numbers past polygons aren't taken.
-    CHECK(!assemble(3, iota(4), false, Provoking::any, made));
+    // A loop closes each run of vertices, and the closing edge uses the same flat-shading rule.
+    {
+        const auto loop = assemble(3, iota(4), false, Provoking::any, made);
+        CHECK(loop && loop->topology == Topology::lines && loop->indexed && loop->made && !loop->restart);
+        CHECK(made == (Indices{0, 1, 1, 2, 2, 3, 3, 0}));
+        const Indices split{8, 13, 21, kRestart, 34, kRestart, kRestart, 55, 89, kRestart};
+        CHECK(assemble(3, split, true, Provoking::first, made) && made == (Indices{8, 13, 13, 21, 21, 8, 55, 89, 89, 55}));
+        CHECK(assemble(3, split, true, Provoking::last, made) && made == (Indices{13, 8, 21, 13, 8, 21, 89, 55, 55, 89}));
+        CHECK(assemble(3, iota(1), false, Provoking::any, made) && made.empty());
+    }
     CHECK(!assemble(11, iota(4), false, Provoking::any, made));
 }
 

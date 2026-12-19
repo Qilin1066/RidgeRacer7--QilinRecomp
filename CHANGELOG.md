@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.5] - 2026-12-19
+
+- Reduce CPU overhead in the RSX renderer, texture decoding and draw submission.
+- Improve audio work, movie decoding and frame pacing.
+- Apply the selected fullscreen refresh mode before creating the first swapchain and keep CRT scanlines aligned with the original raster.
+
 ## [0.17.4] - 2026-12-18
 
 ### Fixed

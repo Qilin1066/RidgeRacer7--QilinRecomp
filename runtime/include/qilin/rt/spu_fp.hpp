@@ -319,15 +319,22 @@ QILIN_SPU_INLINE Wide widen(__m128i w) {
     return {half(_mm_unpacklo_epi32(zero, w), _mm_unpacklo_epi32(flush, flush)),
             half(_mm_unpackhi_epi32(zero, w), _mm_unpackhi_epi32(flush, flush))};
 }
-// Four doubles back as SPU singles, truncated: below 2^128 as floats are (too small: +0), from 2^128 halved as a float
-// and its exponent put up by one (from 2^129 halving reaches the float's largest, 0x7F7FFFFF: one up, the saturation).
+// Four finite doubles back as SPU singles. Drop the low fraction bits to truncate, keep exponent 255, and clamp
+// magnitudes outside the SPU's range. The operands from widen and their sums and products are finite in double precision.
 QILIN_SPU_INLINE __m128i narrow(const Wide& r) {
-    const __m128 f = _mm_movelh_ps(_mm_cvtpd_ps(r.low), _mm_cvtpd_ps(r.high));
-    const __m128d half = _mm_set1_pd(0.5);
-    const __m128i g = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(_mm_mul_pd(r.low, half)), _mm_cvtpd_ps(_mm_mul_pd(r.high, half))));
-    const __m128i big = _mm_cmpgt_epi32(_mm_and_si128(g, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7effffff));
-    const __m128i small = _mm_castps_si128(_mm_and_ps(f, _mm_cmpneq_ps(f, _mm_setzero_ps())));
-    return _mm_or_si128(_mm_and_si128(big, _mm_add_epi32(g, _mm_set1_epi32(0x00800000))), _mm_andnot_si128(big, small));
+    const __m128i low = _mm_castpd_si128(r.low), high = _mm_castpd_si128(r.high);
+    const __m128i upper_words = _mm_unpacklo_epi64(_mm_shuffle_epi32(low, _MM_SHUFFLE(3, 1, 3, 1)),
+                                                  _mm_shuffle_epi32(high, _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m128i kept_bits = _mm_unpacklo_epi64(_mm_shuffle_epi32(_mm_srli_epi64(low, 29), _MM_SHUFFLE(2, 0, 2, 0)),
+                                                _mm_shuffle_epi32(_mm_srli_epi64(high, 29), _MM_SHUFFLE(2, 0, 2, 0)));
+    const __m128i exponent = _mm_and_si128(upper_words, _mm_set1_epi32(0x7ff00000));
+    const __m128i sign = _mm_and_si128(upper_words, _mm_set1_epi32(INT32_MIN));
+    constexpr int exponent_offset = 1023 - 127;
+    const __m128i normal = _mm_sub_epi32(kept_bits, _mm_set1_epi32(std::bit_cast<int32_t>(static_cast<uint32_t>(exponent_offset) << 23)));
+    const __m128i too_small = _mm_cmpgt_epi32(_mm_set1_epi32((exponent_offset + 1) << 20), exponent);
+    const __m128i too_large = _mm_cmpgt_epi32(exponent, _mm_set1_epi32((exponent_offset + 255) << 20));
+    const __m128i magnitude = _mm_and_si128(_mm_or_si128(too_large, normal), _mm_set1_epi32(INT32_MAX));
+    return _mm_andnot_si128(too_small, _mm_or_si128(magnitude, sign));
 }
 QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
     count_redone(lanes);

@@ -3315,8 +3315,8 @@ void renderer_draw(const Draw& d) {
     for (int pass = 0; pass < 2; ++pass) {
         uploads.clear();
         bool overlap = false;
-        for (uint32_t u = 0; u < 16; ++u) {
-            if (!(fs.textures & (1u << u))) continue;
+        for (uint32_t remaining = fs.textures & 0xffffu; remaining; remaining &= remaining - 1) {
+            const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
             if (!t.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", fs.address, u);
             const auto extent = texture_extent(t);

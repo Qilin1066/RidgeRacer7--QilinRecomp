@@ -38,12 +38,13 @@ struct StreamLock {
 // of the resampler's margin when the card's rate differs); a queue short of it by more than that margin ran dry.
 void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     auto& p = *static_cast<AudioOut::Pulls*>(userdata);
-    const int queued = SDL_GetAudioStreamQueued(stream);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
     p.pulls.fetch_add(1, std::memory_order_relaxed);
     p.alive.fetch_add(1, std::memory_order_relaxed);
     p.last_frames.store(static_cast<uint32_t>(total / kFrameBytes), std::memory_order_relaxed);
-    if (!p.expecting.load(std::memory_order_relaxed) || queued < 0) return;
+    if (!p.expecting.load(std::memory_order_relaxed)) return;
+    const int queued = SDL_GetAudioStreamQueued(stream);
+    if (queued < 0) return;
     const int short_bytes = total - queued;
     if (short_bytes > kMarginFrames * kFrameBytes) {
         p.underruns.fetch_add(1, std::memory_order_relaxed);

@@ -207,6 +207,13 @@ void test_sixteen_bits() {
         CHECK(texel(decode(unit(kA4R4G4B4 | kLinear, 1, 1, 2, remap_one(1, 3)), memory), 0, 0) == (Rgba{0x44, 0x33, 0x44, 0x11}));
         std::vector<uint8_t> tile{0x12,0x34, 0x23,0x45, 0x34,0x56, 0x45,0x67,
                                   0x56,0x78, 0x67,0x89, 0x78,0x9a, 0x89,0xab};
+        const std::vector<uint8_t> line{0x12,0x34, 0x23,0x45, 0x34,0x56, 0x45,0x67, 0x56,0x78, 0xff};
+        const auto padded_line = decode(unit(kA4R4G4B4 | kLinear, 5, 1, 11, remap_one(1, 3)), line);
+        for (unsigned x = 0; x < 5; ++x) {
+            const auto base = static_cast<uint8_t>(x * 17);
+            CHECK(texel(padded_line, x, 0) ==
+                  (Rgba{uint8_t(base + 0x44), uint8_t(base + 0x33), uint8_t(base + 0x44), uint8_t(base + 0x11)}));
+        }
         const auto width_four = decode(unit(kA4R4G4B4, 4, 2, 0, remap_one(1, 3)), tile);
         constexpr std::array<unsigned, 8> morton{0, 1, 4, 5, 2, 3, 6, 7};
         for (unsigned i = 0; i < morton.size(); ++i) {

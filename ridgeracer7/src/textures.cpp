@@ -637,7 +637,7 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
 #endif
                 for (uint32_t by = 0; by < bh; ++by)
                     for (uint32_t bx = 0; bx < bw; ++bx) {
-                        uint8_t argb[16][4] = {};
+                        uint8_t argb[16][4];  // block fills every channel of all 16 texels
                         block(f, level + size_t{by} * stride + size_t{bx} * unit_bytes(f), argb, packed_colors);
                         const uint32_t first_x = bx * 4, first_y = by * 4;
                         const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);

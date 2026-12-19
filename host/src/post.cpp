@@ -89,7 +89,7 @@ struct ImageWrites {
         write.pImageInfo = &images[index];
     }
 
-    void submit(VkDevice device) const { vkUpdateDescriptorSets(device, Count, writes, 0, nullptr); }
+    void submit(VkDevice device, uint32_t count = Count) const { vkUpdateDescriptorSets(device, count, writes, 0, nullptr); }
 };
 }  // namespace
 
@@ -283,15 +283,20 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             }
         if (resized || smaa_source_ != source) {
-            // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
-            const VkImageView inputs[3][3] = {{source, area_.view, search_.view},
-                                              {smaa_images_[0].view, area_.view, search_.view},
-                                              {source, smaa_images_[1].view, search_.view}};
             ImageWrites<9> descriptors;
-            for (uint32_t pass = 0; pass < 3; ++pass)
-                for (uint32_t i = 0; i < 3; ++i)
-                    descriptors.set(3 * pass + i, smaa_sets_[pass], i, sampled, i == 2 ? nearest_ : linear_, inputs[pass][i], read);
-            descriptors.submit(gpu.device);
+            descriptors.set(0, smaa_sets_[0], 0, sampled, linear_, source, read);
+            descriptors.set(1, smaa_sets_[2], 0, sampled, linear_, source, read);
+            if (resized) {
+                // The lookup tables, edges and weights are stable until the SMAA targets are recreated.
+                descriptors.set(2, smaa_sets_[0], 1, sampled, linear_, area_.view, read);
+                descriptors.set(3, smaa_sets_[0], 2, sampled, nearest_, search_.view, read);
+                descriptors.set(4, smaa_sets_[1], 0, sampled, linear_, smaa_images_[0].view, read);
+                descriptors.set(5, smaa_sets_[1], 1, sampled, linear_, area_.view, read);
+                descriptors.set(6, smaa_sets_[1], 2, sampled, nearest_, search_.view, read);
+                descriptors.set(7, smaa_sets_[2], 1, sampled, linear_, smaa_images_[1].view, read);
+                descriptors.set(8, smaa_sets_[2], 2, sampled, nearest_, search_.view, read);
+            }
+            descriptors.submit(gpu.device, resized ? 9 : 2);
             smaa_source_ = source;
         }
         r.view = smaa_images_[2].view;

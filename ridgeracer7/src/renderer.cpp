@@ -765,6 +765,7 @@ struct Renderer {
     bool kept_full = false;  // a run found no room in the batch being recorded
     bool kept_copied = false;  // runs copied into their places among the batch's uploads (a barrier ends them)
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
+    uint64_t touched_first = uint64_t{1} << 32, touched_end = 0;
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
     uint32_t area_width = 0, area_height = 0;  // and its area
@@ -1218,12 +1219,18 @@ void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_width.store(width, std::memory_order_relaxed), g_display_height.store(height, std::memory_order_relaxed);
 }
 void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
-std::atomic<float> g_fsr3_ratio{0.0f}, g_fsr3_sharpness{0.8f};  // renderer_set_fsr3
-std::atomic<bool> g_fsr3_fg{false};
+constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
+constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
+constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
+    // The clamped ratio is nonnegative. Its sign bit has room for frame generation, keeping all three settings atomic.
+    ratio = ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f;
+    sharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    return (uint64_t{std::bit_cast<uint32_t>(ratio)} << 32) | std::bit_cast<uint32_t>(sharpness) |
+           (frame_generation ? kFsr3FrameGeneration : 0);
+}
+std::atomic<uint64_t> g_fsr3_options{fsr3_options(0.0f, 0.8f, false)};
 void renderer_set_fsr3(float ratio, float sharpness, bool frame_generation) {
-    g_fsr3_ratio.store(ratio > 0.0f ? std::clamp(ratio, 1.0f, 2.0f) : 0.0f, std::memory_order_relaxed);
-    g_fsr3_sharpness.store(std::clamp(sharpness, 0.0f, 1.0f), std::memory_order_relaxed);
-    g_fsr3_fg.store(frame_generation, std::memory_order_relaxed);
+    g_fsr3_options.store(fsr3_options(ratio, sharpness, frame_generation), std::memory_order_relaxed);
 }
 std::atomic<unsigned> g_hud{0};                         // renderer_set_hud
 std::atomic<float> g_hud_inset_x{0.0f}, g_hud_inset_y{0.0f};
@@ -1269,16 +1276,50 @@ std::vector<HudRect> g_hud_last, g_hud_now;
 void hud_turn() {
     std::vector<HudRect>& rects = g_hud_now;
     const size_t n = rects.size();
-    std::vector<size_t> root(n);
+    if (n == 0) {
+        g_hud_last.clear();
+        return;
+    }
+    static std::vector<size_t> root;
+    root.resize(n);
     std::iota(root.begin(), root.end(), size_t{0});
     const auto find = [&](size_t i) {
         while (root[i] != i) i = root[i] = root[root[i]];
         return i;
     };
-    for (size_t i = 0; i < n; ++i)
-        for (size_t j = i + 1; j < n; ++j)
-            if (hud_touch(rects[i], rects[j])) root[find(i)] = find(j);
-    std::vector<HudRect> group(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
+    const auto join = [&](size_t i, size_t j, size_t component) {
+        if (root[j] != component && hud_touch(rects[i], rects[j])) root[find(j)] = component;
+    };
+    bool sweep = false;
+    if (n >= 32) {
+        // If every rectangle spans the same column, sorting by the left edge cannot skip any pairs.
+        float latest_left = rects.front().x0, earliest_right = rects.front().x1;
+        for (const HudRect& rect : rects) {
+            latest_left = std::max(latest_left, rect.x0);
+            earliest_right = std::min(earliest_right, rect.x1);
+        }
+        sweep = latest_left > earliest_right + kHudNear;
+    }
+    if (!sweep) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t component = find(i);
+            for (size_t j = i + 1; j < n; ++j) join(i, j, component);
+        }
+    } else {
+        // Large HUDs include many rectangles that are too far apart to share a group.
+        static std::vector<size_t> by_left;
+        by_left.resize(n);
+        std::iota(by_left.begin(), by_left.end(), size_t{0});
+        std::ranges::sort(by_left, [&](size_t a, size_t b) { return rects[a].x0 < rects[b].x0; });
+        for (size_t i = 0; i < n; ++i) {
+            const size_t first = by_left[i];
+            const size_t component = find(first);
+            const float right = rects[first].x1 + kHudNear;
+            for (size_t j = i + 1; j < n && rects[by_left[j]].x0 <= right; ++j) join(first, by_left[j], component);
+        }
+    }
+    static std::vector<HudRect> group;
+    group.assign(n, HudRect{2.0f, -2.0f, 2.0f, -2.0f});
     for (size_t i = 0; i < n; ++i) {
         HudRect& g = group[find(i)];
         g.x0 = std::min(g.x0, rects[i].x0), g.x1 = std::max(g.x1, rects[i].x1), g.y0 = std::min(g.y0, rects[i].y0), g.y1 = std::max(g.y1, rects[i].y1);
@@ -1456,6 +1497,7 @@ uint64_t surface_hash(const Surface& d) {
 
 // Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than those `except` lists).
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, std::span<SurfaceEntry* const> except) {
+    if (address >= r.touched_end || uint64_t{address} + bytes <= r.touched_first) return false;
     for (const SurfaceEntry* s : r.touched)
         if (overlaps(address, bytes, s->desc.address, surface_bytes(s->desc)) && std::ranges::find(except, s) == except.end()) return true;
     return false;
@@ -1834,6 +1876,14 @@ struct LoadClear {
     bool color_done = false, depth_done = false, stencil_done = false;
 };
 
+void mark_surface_touched(Renderer& r, SurfaceEntry& surface) {
+    surface.touched = true;
+    r.touched.push_back(&surface);
+    const uint64_t address = surface.desc.address;
+    r.touched_first = std::min(r.touched_first, address);
+    r.touched_end = std::max(r.touched_end, address + surface_bytes(surface.desc));
+}
+
 // A rendering instance open on these surfaces (either may be absent, not both), each brought from guest memory as the
 // batch first draws to it (`discard_*`: unless the batch begins by replacing every pixel of it).
 void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, LoadClear* clear = nullptr) {
@@ -1843,13 +1893,11 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     const Clock::time_point upload_start = Clock::now();
     if (first_touch) {
         surface_from_guest(cmd, *target, discard_target);
-        target->touched = true;
-        r.touched.push_back(target);
+        mark_surface_touched(r, *target);
     }
     if (depth_first_touch) {
         surface_from_guest(cmd, *depth, discard_depth);
-        depth->touched = true;
-        r.touched.push_back(depth);
+        mark_surface_touched(r, *depth);
     }
     g_stats.upload_ns += since(upload_start);
     if (r.rendering == target && r.rendering_depth == depth && (target || depth)) return;
@@ -2197,6 +2245,8 @@ void renderer_flush(const char* why) {
         s->touched = false;
     }
     r.touched.clear();
+    r.touched_first = uint64_t{1} << 32;
+    r.touched_end = 0;
     g_stats.writeback_ns += since(writeback_start);
     // Textures unused for a while can go (unused in the last 300 batches: those that used them are no longer in flight),
     // the longest unused first, a few a flush. (All of them at once, when new scenery took the cache past its size, was
@@ -2638,9 +2688,10 @@ void fsr3_turn(Renderer& r) {
     Fsr3State& f = r.fsr3;
     const bool was = f.active && f.ran;
     if (!was) f.fg_reset = true;
-    f.ratio = g_fsr3_ratio.load(std::memory_order_relaxed);
-    f.sharpness = g_fsr3_sharpness.load(std::memory_order_relaxed);
-    f.fg = g_fsr3_fg.load(std::memory_order_relaxed);
+    const uint64_t options = g_fsr3_options.load(std::memory_order_relaxed);
+    f.ratio = std::bit_cast<float>(static_cast<uint32_t>((options & kFsr3RatioMask) >> 32));
+    f.sharpness = std::bit_cast<float>(static_cast<uint32_t>(options));
+    f.fg = (options & kFsr3FrameGeneration) != 0;
     f.active = f.drawn = f.ended = f.ran = false;
     f.have_hudless = false;
     f.moved.clear();
@@ -3096,7 +3147,7 @@ void renderer_draw(const Draw& d) {
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
-    if (!r.replaying && g_fsr3_ratio.load(std::memory_order_relaxed) > 0.0f) {
+    if (!r.replaying && (g_fsr3_options.load(std::memory_order_relaxed) & kFsr3RatioMask)) {
         Fsr3State& f = r.fsr3;
         const Fsr3State::Key colour_key{d.color.address, d.color.format, d.color.pitch, 0u};
         if (three_d && d.depth_surface) ++f.counts[{colour_key, Fsr3State::Key{d.depth.address, 0x100u | d.depth.format, d.depth.pitch, 0u}}];
@@ -3477,7 +3528,8 @@ void renderer_draw(const Draw& d) {
                 continue;
             }
         }
-        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(VkDeviceSize{in.stride} * d.count));
+        if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on())
+            vertex_jobs().add(job, static_cast<size_t>(source_span));
         else VertexJobs::run(job);
         g_stats.arena_bytes += VkDeviceSize{in.stride} * d.count, arena_wrote(kArenaVertices, VkDeviceSize{in.stride} * d.count);
         if (d.logged && d.count)

@@ -37,14 +37,7 @@ void decode_attribute(const uint8_t* p, size_t stride, uint32_t size, uint32_t c
     case 1: return decode_sized<Type, 1>(p, stride, count, out);
     case 2: return decode_sized<Type, 2>(p, stride, count, out);
     case 3: return decode_sized<Type, 3>(p, stride, count, out);
-    case 4: return decode_sized<Type, 4>(p, stride, count, out);
-    default: break;
-    }
-    // (A size past four, as the format word allows: written as it always was, its components past the fourth into the next
-    // vertex's, which that vertex's own then replace.)
-    for (uint32_t v = 0; v < count; ++v, p += stride, out += 4) {
-        out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
-        for (uint32_t c = 0; c < size; ++c) out[c] = component<Type>(p, c);
+    default: return decode_sized<Type, 4>(p, stride, count, out);
     }
 }
 
@@ -117,6 +110,7 @@ bool decode_attributes(uint32_t format, const uint8_t* p, size_t stride, uint32_
         for (uint32_t v = 0; v < count; ++v) out[4 * v] = out[4 * v + 1] = out[4 * v + 2] = 0.0f, out[4 * v + 3] = 1.0f;
         return true;
     }
+    if (size > 4) return false;
     switch (type) {
     case 1: decode_attribute<1>(p, stride, size, count, out); return true;
     case 2: decode_attribute<2>(p, stride, size, count, out); return true;

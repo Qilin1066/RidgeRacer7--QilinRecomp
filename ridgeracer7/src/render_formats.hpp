@@ -86,7 +86,7 @@ float half_float(const uint8_t* p);
 
 // A vertex attribute's `count` vertices from `p`, `stride` bytes apart, as four floats each (missing components 0, 0, 0, 1),
 // by its format word (SET_VERTEX_DATA_ARRAY_FORMAT: the type in bits 0 to 3, CELL_GCM_VERTEX_...; the size in 4 to 7), its
-// components big-endian. False for a type not taken (nothing is written then).
+// components big-endian. Unsupported types and sizes above four leave the output untouched and return false.
 bool decode_attributes(uint32_t format, const uint8_t* p, size_t stride, uint32_t count, float* out);
 // Whether decode_attributes takes an attribute of this format word (any, of size 0).
 inline bool decodable_attribute(uint32_t format) {
@@ -104,11 +104,20 @@ inline constexpr bool vertex_format_native(uint8_t f) {
     const uint32_t type = f & 0xf, size = f >> 4;
     return f != kVertexFloats && f != kVertexConstant && type >= 1 && type <= 7 && type != 6 && size >= 1 && size <= 4;
 }
+inline constexpr uint32_t vertex_component_bytes(uint32_t type) {
+    return type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2;
+}
+// The occupied guest range ends at the last vertex's final component.
+inline constexpr uint64_t vertex_source_span(uint32_t format, uint32_t stride, uint32_t count) {
+    const uint32_t components = (format >> 4) & 0xf;
+    return count ? uint64_t{count - 1} * stride + components * vertex_component_bytes(format & 0xf) : 0;
+}
+
 // The bytes a vertex takes in an attribute's own format (its components' bytes, three made four: the GPU's formats of
 // three 8- and 16-bit components are not required to exist), a whole number of words.
 inline constexpr uint32_t native_stride(uint8_t f) {
     const uint32_t type = f & 0xf, size = f >> 4;
-    const uint32_t bytes = (type == 2 ? 4 : type == 4 || type == 7 ? 1 : 2) * (type != 2 && size == 3 ? 4 : size);
+    const uint32_t bytes = vertex_component_bytes(type) * (type != 2 && size == 3 ? 4 : size);
     return (bytes + 3) / 4 * 4;
 }
 // An attribute's `count` vertices from `p`, `stride` bytes apart, in its own format (vertex_format_native): each component

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace qilin::host {
@@ -43,11 +44,20 @@ public:
     void clear() { count_ = next_ = 0; }
     size_t size() const { return count_; }
 
-    // The most recent n frame times, oldest first (for a graph).
+    // Copy the most recent frame times, oldest first, into caller-owned storage.
+    std::span<const float> recent(std::span<float> out) const {
+        const size_t n = std::min(out.size(), count_);
+        if (n == 0) return out.first(0);
+        const size_t first = next_ >= n ? next_ - n : next_ + kWindow - n;
+        const size_t contiguous = std::min(n, kWindow - first);
+        std::copy_n(ring_.data() + first, contiguous, out.data());
+        if (contiguous != n) std::copy_n(ring_.data(), n - contiguous, out.data() + contiguous);
+        return out.first(n);
+    }
+
     std::vector<float> recent(size_t n) const {
-        n = std::min(n, count_);
-        std::vector<float> out(n);
-        for (size_t i = 0; i < n; ++i) out[i] = ring_[(next_ + kWindow - n + i) % kWindow];
+        std::vector<float> out(std::min(n, count_));
+        recent(std::span<float>(out));
         return out;
     }
 
@@ -55,19 +65,19 @@ public:
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
-        std::array<float, kWindow> t;
-        const auto end = std::copy_n(ring_.begin(), count_, t.begin());
+        const auto end = ring_.begin() + count_;
         double sum = 0;
-        for (auto it = t.begin(); it != end; ++it) sum += *it;
+        for (auto it = ring_.begin(); it != end; ++it) sum += *it;
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         const size_t slowest = std::max<size_t>(1, count_ / 100);
-        std::partial_sort(t.begin(), t.begin() + slowest, end, std::greater<float>());
-        s.worst_ms = t[0];
+        std::array<float, kWindow / 100> slow_times{};
+        std::partial_sort_copy(ring_.begin(), end, slow_times.begin(), slow_times.begin() + slowest, std::greater<float>());
+        s.worst_ms = slow_times[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
             double w = 0;
-            for (size_t i = 0; i < n; ++i) w += t[i];
+            for (size_t i = 0; i < n; ++i) w += slow_times[i];
             w /= double(n);
             return w > 0 ? 1000.0 / w : 0.0;
         };

@@ -376,6 +376,15 @@ void blocks() {
     audio::mix_block(nullptr, 0, 1.0f, mix.data());
     check(mix[1] == 0.25f, "a clock-only input does not affect the mix");
 
+    std::memset(block.data(), 0, block.size());
+    // The first four words are two stereo frames.
+    put(0, 0, -0.75f), put(0, 1, std::numeric_limits<float>::quiet_NaN());
+    put(0, 2, -std::numeric_limits<float>::infinity()), put(0, 3, 0.5f);
+    mix.fill(0.25);
+    audio::mix_block(block.data(), 2, 0.5f, mix.data());
+    check(mix[0] == -0.125 && mix[1] == 0.25 && mix[2] == 0.25 && mix[3] == 0.5 && mix[4] == 0.25,
+          "stereo mixing preserves channel order, gain, and prior port audio");
+
     mix.fill(0.0);
     std::memset(block.data(), 0, block.size());
     const float largest = std::numeric_limits<float>::max();
@@ -408,6 +417,12 @@ void blocks() {
         for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(static_cast<float>(pair[j]) * 32767.0f);
     }
     check(same, "PCM rounding agrees on ties and adjacent values");
+
+    const double tail[]{0, 0.5, -0.5, 1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
+    std::array<int16_t, 7> odd{};
+    odd.back() = 42;
+    check(audio::to_s16(tail, odd.data(), 3) == 2 && odd == (std::array<int16_t, 7>{0, 16384, -16384, 32767, 32767, 0, 42}),
+          "PCM conversion handles an odd frame count and leaves the next sample untouched");
 }
 
 }  // namespace

@@ -16,15 +16,23 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 namespace rr7::audio {
 
 constexpr uint32_t kBlockSamples = 256;
+constexpr double kMinus3dB = 0.70710678;
 constexpr uint32_t kUnwritten = std::endian::native == std::endian::little ? std::byteswap(0x7FA5A5A5u) : 0x7FA5A5A5u;
 
 constexpr size_t block_bytes(uint32_t channels) { return size_t{kBlockSamples} * channels * 4; }
 
 inline void mark_unwritten(uint8_t* block, size_t bytes) {
-    for (size_t i = 0; i + 4 <= bytes; i += 4) std::memcpy(block + i, &kUnwritten, 4);
+    constexpr uint32_t markers[] = {kUnwritten, kUnwritten, kUnwritten, kUnwritten};
+    size_t i = 0;
+    for (; bytes - i >= sizeof markers; i += sizeof markers) std::memcpy(block + i, markers, sizeof markers);
+    for (; bytes - i >= 4; i += 4) std::memcpy(block + i, &kUnwritten, 4);
 }
 
 // Whether the game has written the block since it was marked: its first, middle and last words have all changed (a
@@ -49,18 +57,17 @@ inline float guest_float(const uint8_t* p) {
 // Adds a block's samples, at `level`, to `mix` (256 left-right pairs). An 8-channel block (front left and right,
 // centre, bass, surround left and right, back left and right) is mixed down with the centre and surrounds at -3 dB and
 // no bass: *a stated choice (the usual coefficients), to be compared with the console's own down-mixer.*
-inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
-    if (channels != 2 && channels != 8) return;
+template <uint32_t channels>
+inline void mix_channels(const uint8_t* block, float level, double* mix) {
     const auto sample = [&](uint32_t frame, uint32_t channel) {
         const float value = guest_float(block + (size_t{frame} * channels + channel) * 4);
         return std::isfinite(value) ? static_cast<double>(value) : 0.0;
     };
     for (uint32_t i = 0; i < kBlockSamples; ++i) {
         double left, right;
-        if (channels == 2) {
+        if constexpr (channels == 2) {
             left = sample(i, 0), right = sample(i, 1);
         } else {
-            constexpr double kMinus3dB = 0.70710678;
             const double centre = sample(i, 2) * kMinus3dB;
             left = sample(i, 0) + centre + (sample(i, 4) + sample(i, 6)) * kMinus3dB;
             right = sample(i, 1) + centre + (sample(i, 5) + sample(i, 7)) * kMinus3dB;
@@ -70,9 +77,57 @@ inline void mix_block(const uint8_t* block, uint32_t channels, float level, doub
     }
 }
 
+#if defined(__SSE2__) || defined(_M_X64)
+inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
+    const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
+    const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+    const __m128i native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+    const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
+    return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
+}
+
+inline void mix_stereo(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level);
+    for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
+        const __m128 samples = read_audio_samples(block + size_t{i} * 4, exponent);
+        const __m128d low = _mm_mul_pd(_mm_cvtps_pd(samples), gain);
+        const __m128d high = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(samples, samples)), gain);
+        _mm_storeu_pd(mix + i, _mm_add_pd(_mm_loadu_pd(mix + i), low));
+        _mm_storeu_pd(mix + i + 2, _mm_add_pd(_mm_loadu_pd(mix + i + 2), high));
+    }
+}
+
+inline void mix_surround(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
+    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+        const uint8_t* frame = block + size_t{i} * 32;
+        const __m128 front = read_audio_samples(frame, exponent);
+        const __m128 surround = read_audio_samples(frame + 16, exponent);
+        const __m128d centre = _mm_mul_pd(_mm_cvtps_pd(_mm_shuffle_ps(front, front, _MM_SHUFFLE(2, 2, 2, 2))), attenuation);
+        const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
+        const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
+        const __m128d scaled = _mm_mul_pd(stereo, gain);
+        _mm_storeu_pd(mix + 2 * i, _mm_add_pd(_mm_loadu_pd(mix + 2 * i), scaled));
+    }
+}
+#endif
+
+inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (channels == 2) mix_stereo(block, level, mix);
+    else if (channels == 8) mix_surround(block, level, mix);
+#else
+    if (channels == 2) mix_channels<2>(block, level, mix);
+    else if (channels == 8) mix_channels<8>(block, level, mix);
+#endif
+}
+
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades
 // in (after a pause or the port's start, so that the sound's first step doesn't click), 0 neither.
-inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+template <int ramp>
+inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     uint32_t clipped = 0;
     for (size_t i = 0; i < frames; ++i) {
         const float k = ramp == 0 ? 1.0f : ramp > 0 ? float(i + 1) / float(frames) : 1.0f - float(i + 1) / float(frames);
@@ -88,6 +143,49 @@ inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp 
         }
     }
     return clipped;
+}
+#if defined(__SSE2__) || defined(_M_X64)
+inline uint32_t convert_s16_unfaded(const double* mix, int16_t* out, size_t frames) {
+    const __m128d zero = _mm_setzero_pd(), one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
+    const __m128d minus_one = _mm_set1_pd(-1.0), half = _mm_set1_pd(0.5);
+    const __m128 scale = _mm_set1_ps(32767.0f);
+    uint32_t clipped = 0;
+    const auto limited = [&](const double* in) {
+        const __m128d samples = _mm_loadu_pd(in);
+        const __m128d ordered = _mm_cmpord_pd(samples, samples);
+        const __m128d samples_or_zero = _mm_and_pd(samples, ordered);
+        const auto over = _mm_cmpgt_pd(_mm_andnot_pd(sign, samples_or_zero), one);
+        const unsigned clipped_mask = unsigned(_mm_movemask_pd(over)) | (3u ^ unsigned(_mm_movemask_pd(ordered)));
+        clipped += (clipped_mask & 1u) + (clipped_mask >> 1);
+        return _mm_cvtpd_ps(_mm_min_pd(one, _mm_max_pd(minus_one, samples_or_zero)));
+    };
+    const auto rounded = [&](const __m128 scaled) {
+        const __m128d wide = _mm_cvtps_pd(scaled);
+        // Keep the double rounding offset used by the scalar conversion.
+        const __m128d offset = _mm_or_pd(half, _mm_and_pd(sign, _mm_cmplt_pd(wide, zero)));
+        return _mm_cvttpd_epi32(_mm_add_pd(wide, offset));
+    };
+    size_t frame = 0;
+    for (; frame + 1 < frames; frame += 2) {
+        const __m128 first = limited(mix + 2 * frame);
+        const __m128 second = limited(mix + 2 * frame + 2);
+        const __m128 scaled = _mm_mul_ps(_mm_movelh_ps(first, second), scale);
+        const __m128i pcm = _mm_unpacklo_epi64(rounded(scaled), rounded(_mm_movehl_ps(scaled, scaled)));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * frame), _mm_packs_epi32(pcm, _mm_setzero_si128()));
+    }
+    if (frame < frames) clipped += convert_s16<0>(mix + 2 * frame, out + 2 * frame, 1);
+    return clipped;
+}
+#endif
+
+inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (ramp == 0) return convert_s16_unfaded(mix, out, frames);
+#else
+    if (ramp == 0) return convert_s16<0>(mix, out, frames);
+#endif
+    if (ramp > 0) return convert_s16<1>(mix, out, frames);
+    return convert_s16<-1>(mix, out, frames);
 }
 
 }  // namespace rr7::audio

@@ -56,6 +56,13 @@ int main() {
     check(r.size() == 3 && r[0] == 10.0f && r[2] == 40.0f, "recent, oldest first");
     check(t.recent(100).size() == 10, "recent clamps");
 
+    t.clear();
+    for (size_t i = 1; i <= FrameTimes::kWindow + 1; ++i) t.add(static_cast<double>(i));
+    std::array<float, 3> sample_buffer{};
+    const auto wrapped = t.recent(sample_buffer);
+    check(wrapped.size() == 3 && wrapped[0] == 1199.0f && wrapped[1] == 1200.0f && wrapped[2] == 1201.0f,
+          "recent copies both sides of the frame history wrap in order");
+
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.
     using qilin::host::audio_rate_ratio;

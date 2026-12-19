@@ -1,6 +1,7 @@
 #include "renderer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -1476,7 +1477,7 @@ uint64_t surface_hash(const Surface& d) {
 // Whether guest memory [address, address + bytes) overlaps a surface drawn in this batch (other than those `except` lists).
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, std::span<SurfaceEntry* const> except) {
     for (const SurfaceEntry* s : r.touched)
-        if (std::ranges::find(except, s) == except.end() && overlaps(address, bytes, s->desc.address, surface_bytes(s->desc))) return true;
+        if (overlaps(address, bytes, s->desc.address, surface_bytes(s->desc)) && std::ranges::find(except, s) == except.end()) return true;
     return false;
 }
 bool touched_overlap(const Renderer& r, uint32_t address, uint64_t bytes, SurfaceEntry* except) {
@@ -3481,15 +3482,17 @@ void renderer_draw(const Draw& d) {
             std::memcpy(out, kStart, sizeof kStart);
             continue;
         }
-        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
-        if (d.count && uint64_t{d.attribute_address[a]} + (uint64_t{d.first} + d.count) * stride > (uint64_t{1} << 32))
-            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
-        const uint32_t address = d.attribute_address[a] + d.first * stride;
-        const uint8_t* from = guest_memory() + address;
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
+        // Check the bytes read by the attribute, including the components of a zero-stride array.
+        const uint64_t first_address = uint64_t{d.attribute_address[a]} + uint64_t{d.first} * stride;
+        const uint64_t source_span = vertex_source_span(format_word, stride, d.count);
+        if (d.count && first_address + source_span > (uint64_t{1} << 32))
+            fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
+        const uint32_t address = static_cast<uint32_t>(first_address);
+        const uint8_t* from = guest_memory() + address;
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
         if (!in.per_instance && d.count && !d.logged && keep_vertices()) {
-            if (const KeptRun* k = keep_run(r, job, address, uint64_t{stride} * d.count, (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16, offsets[slot - 1])) {
+            if (const KeptRun* k = keep_run(r, job, address, source_span, (VkDeviceSize{in.stride} * d.count + 15) / 16 * 16, offsets[slot - 1])) {
                 slot_buffers[slot - 1] = r.vertex_keep.buffer(k->block), offsets[slot - 1] = k->at;
                 continue;
             }
@@ -3937,6 +3940,7 @@ int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, 
         f.image.destroy(gpu);
         f = {};
     }
+    const VkImageLayout previous_layout = f.image.image ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     if (!f.image.image) {
         f.image = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM,
                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
@@ -3946,7 +3950,7 @@ int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, 
         vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         host::check(vkCreateImageView(gpu.device, &vci, nullptr, &f.opaque), "vkCreateImageView");
     }
-    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    host::transition(r.flip_cmd, f.image.image, previous_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageSubresourceLayers colour{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     if (decimate == 1) {
         VkImageCopy copy{};
@@ -3960,7 +3964,7 @@ int frame_from(Renderer& r, VkImage from, VkImageLayout layout, uint32_t width, 
         blit.dstOffsets[1] = {int32_t(width), int32_t(height), 1};
         vkCmdBlitImage(r.flip_cmd, from, layout, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     }
-    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return index;
 }
 }  // namespace
@@ -4039,7 +4043,9 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {f.image.width, f.image.height, 1};
+    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     vkCmdCopyImageToBuffer(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.frame_readback.buffer, 1, &region);
+    host::transition(r.flip_cmd, f.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkMemoryBarrier2 to_host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     to_host_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, to_host_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     to_host_barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, to_host_barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
@@ -4054,8 +4060,21 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba) {
     }
     // (Copied out with the alpha the surface had: a display buffer's X byte. Shown opaque.)
     const uint8_t* from = static_cast<const uint8_t*>(r.frame_readback.mapped);
-    rgba.assign(from, from + bytes);
-    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+    rgba.resize(static_cast<size_t>(bytes));
+    constexpr uint64_t opaque = std::endian::native == std::endian::little ? 0xff000000ff000000ull : 0x000000ff000000ffull;
+    size_t at = 0;
+    // Copy four RGBA pixels at a time, forcing their alpha without another pass over the frame.
+    for (; rgba.size() - at >= 16; at += 16) {
+        std::array<uint64_t, 2> pixels;
+        std::memcpy(pixels.data(), from + at, sizeof pixels);
+        pixels[0] |= opaque;
+        pixels[1] |= opaque;
+        std::memcpy(rgba.data() + at, pixels.data(), sizeof pixels);
+    }
+    for (; at < rgba.size(); at += 4) {
+        std::memcpy(rgba.data() + at, from + at, 3);
+        rgba[at + 3] = 255;
+    }
 }
 
 void set_present_sink(std::function<void(const Frame&)> sink) {

@@ -36,6 +36,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
@@ -875,6 +879,7 @@ void cellVdecDecodeAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
     d->units.emplace_back(guest_memory() + address, size);
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -917,7 +922,36 @@ void to_argb(const Picture& p, uint32_t matrix, uint8_t alpha, uint8_t* to) {
         const uint8_t* const u = p.u.data() + size_t{y / 2} * cw;
         const uint8_t* const v = p.v.data() + size_t{y / 2} * cw;
         uint8_t* const row = to + size_t{y} * p.width * 4;
-        for (uint32_t x = 0; x < p.width; ++x) {
+        uint32_t x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        // Four luma values share two chroma samples. Saturate the signed channel results to bytes.
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i y_scale = _mm_set1_epi32(ry);
+        const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
+        const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
+        for (; x + 3 < p.width; x += 4) {
+            int32_t packed_y;
+            std::memcpy(&packed_y, luma + x, 4);
+            const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
+            const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
+            const __m128i y_even = _mm_mul_epu32(y32, y_scale);
+            const __m128i y_odd = _mm_mul_epu32(_mm_srli_si128(y32, 4), y_scale);
+            const __m128i y_round = _mm_add_epi32(_mm_or_si128(y_even, _mm_slli_si128(y_odd, 4)), y_offset);
+            const int32_t u0 = u[x / 2] - 128, u1 = u[x / 2 + 1] - 128;
+            const int32_t v0 = v[x / 2] - 128, v1 = v[x / 2 + 1] - 128;
+            const auto channel = [&](int32_t first, int32_t second) {
+                const __m128i chroma = _mm_set_epi32(second, second, first, first);
+                const __m128i rgb = _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
+                return _mm_packus_epi16(_mm_packs_epi32(rgb, zero), zero);
+            };
+            const __m128i reds = channel(rv * v0, rv * v1);
+            const __m128i greens = channel(gu * u0 + gv * v0, gu * u1 + gv * v1);
+            const __m128i blues = channel(bu * u0, bu * u1);
+            const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, reds), _mm_unpacklo_epi8(greens, blues));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(row + size_t{x} * 4), argb);
+        }
+#endif
+        for (; x < p.width; ++x) {
             const int32_t Y = (luma[x] - 16) * ry, U = u[x / 2] - 128, V = v[x / 2] - 128;
             const uint32_t q = word(alpha, clamp((Y + rv * V + 32768) >> 16), clamp((Y + gu * U + gv * V + 32768) >> 16), clamp((Y + bu * U + 32768) >> 16));
             std::memcpy(row + size_t{x} * 4, &q, 4);
@@ -1185,6 +1219,7 @@ void cellAdecDecodeAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
     d->units.emplace_back(frame, size);
     d->changed.notify_all();
     c.r[3] = kOk;

@@ -303,6 +303,16 @@ void decoder_guards() {
     c.r[3] = 1; c.r[4] = 0; c.r[5] = 0x1a80;
     cellVdecDecodeAu(c);
     check(c.r[3] == kVdecAu && vdec->units.empty(), "access unit size must fit FFmpeg's signed packet size");
+    store32(0x1a84, 16);
+    vdec->closing = true;
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecSequence && vdec->units.empty(), "closing video decoders refuse new work");
+    vdec->closing = false;
+    vdec->ending = true;
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecSequence && vdec->units.empty(), "draining video decoders refuse new work");
     g_decoders.clear();
 
     auto adec = std::make_shared<SoundDecoder>();
@@ -330,6 +340,16 @@ void decoder_guards() {
     c.r[3] = 1;
     cellAdecDecodeAu(c);
     check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
+    adec->units.clear();
+    adec->closing = true;
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecSequence && adec->units.empty(), "closing audio decoders refuse new work");
+    adec->closing = false;
+    adec->ending = true;
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecSequence && adec->units.empty(), "draining audio decoders refuse new work");
     g_sound.clear();
 }
 template <typename DecoderMap>
@@ -424,6 +444,18 @@ int main(int argc, char** argv) {
     picture(0, 1); picture(0, 256);  // less than a row, exactly a row
     picture(3, 4608);  // clipped YUV preserves the existing luma-only behavior
     picture(3, UINT64_MAX, 3, 5); picture(0, UINT64_MAX, 3, 5);
+    {
+        const rr7::Picture samples{7, 1, {0, 16, 64, 128, 200, 235, 255}, {16, 128, 240, 255}, {240, 64, 128, 0}};
+        constexpr std::array<uint8_t, 28> bt601{
+            74,160,0,0, 74,179,0,0, 74,0,108,56, 74,28,182,130, 74,214,170,255, 74,255,211,255, 74,74,255,255};
+        constexpr std::array<uint8_t, 28> bt709{
+            74,182,0,0, 74,201,0,0, 74,0,90,56, 74,16,165,130, 74,214,190,255, 74,255,231,255, 74,49,255,255};
+        std::array<uint8_t, 28> argb{};
+        rr7::to_argb(samples, 0, 74, argb.data());
+        check(argb == bt601, "BT.601 preserves ARGB bytes across a four-pixel block and its tail");
+        rr7::to_argb(samples, 1, 74, argb.data());
+        check(argb == bt709, "BT.709 preserves ARGB bytes across a four-pixel block and its tail");
+    }
     no_access = true;  // surfaces awaiting write-back are unreadable, not just read-only
     picture(3); picture(0);
     picture(3, UINT64_MAX, 1280, 720);  // the size seen at issue #5's exact frame address

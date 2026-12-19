@@ -170,6 +170,7 @@ struct Display::Impl {
         uint32_t w = 0, h = 0;
         float aspect = 16.0f / 9.0f;
         uint32_t lines = 0;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     };
     Options options;
     Picture picture;
@@ -613,8 +614,8 @@ struct Display::Impl {
             region.imageExtent = {im.width, im.height, 1};
             vkCmdCopyBufferToImage(cmd, stage.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        } else {  // drawn by the caller: wait for it
-            transition(cmd, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        } else if (src.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            transition(cmd, src.image, src.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
 
@@ -674,10 +675,10 @@ struct Display::Impl {
         vkCmdEndRendering(cmd);
         transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
         // The caller's images back as it gave them.
-        if (main.image != VK_NULL_HANDLE)
-            transition(cmd, main.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        if (second && second->image != VK_NULL_HANDLE)
-            transition(cmd, second->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (main.image != VK_NULL_HANDLE && main.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            transition(cmd, main.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, main.layout);
+        if (second && second->image != VK_NULL_HANDLE && second->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            transition(cmd, second->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, second->layout);
     }
 };
 
@@ -1197,11 +1198,12 @@ void Display::present(uint32_t width, uint32_t height, const uint8_t* rgba, floa
     d.count_new();
 }
 
-void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines) {
+void Display::present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                            VkImageLayout source_layout) {
     Impl& d = *impl_;
     if (!image || !view || !d.valid_frame_size(width, height)) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
-    d.show({image, view, width, height, aspect, lines}, nullptr);
+    d.show({image, view, width, height, aspect, lines, source_layout}, nullptr);
     d.count_new();
 }
 

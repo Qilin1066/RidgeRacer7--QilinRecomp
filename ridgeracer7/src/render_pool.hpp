@@ -11,6 +11,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace rr7 {
 
@@ -32,9 +33,19 @@ public:
             const uint64_t from = it->first, end = from + it->second;
             const uint64_t at = (from + alignment - 1) & ~(alignment - 1);
             if (at < from || at > end || end - at < bytes) continue;
-            free_.erase(it);
-            if (at > from) free_.emplace(from, at - from);              // (the gap before it)
-            if (at + bytes < end) free_.emplace(at + bytes, end - at - bytes);  // (and what is left after it)
+            const uint64_t after = at + bytes;
+            if (at > from) {
+                if (after < end) free_.emplace_hint(std::next(it), after, end - after);
+                it->second = at - from;
+            } else if (after < end) {
+                const auto next = std::next(it);
+                auto tail = free_.extract(it);
+                tail.key() = after;
+                tail.mapped() = end - after;
+                free_.insert(next, std::move(tail));
+            } else {
+                free_.erase(it);
+            }
             return at;
         }
         return std::nullopt;
@@ -43,15 +54,23 @@ public:
     void give(uint64_t at, uint64_t bytes) {
         auto next = free_.lower_bound(at);
         if (next != free_.begin()) {
-            const auto before = std::prev(next);
+            auto before = std::prev(next);
             if (before->first + before->second == at) {  // (joins the free piece before it)
-                at = before->first, bytes += before->second;
-                free_.erase(before);
+                before->second += bytes;
+                if (next != free_.end() && at + bytes == next->first) {
+                    before->second += next->second;
+                    free_.erase(next);
+                }
+                return;
             }
         }
         if (next != free_.end() && at + bytes == next->first) {  // (and the one after)
-            bytes += next->second;
-            free_.erase(next);
+            const auto after = std::next(next);
+            auto joined = free_.extract(next);
+            joined.key() = at;
+            joined.mapped() += bytes;
+            free_.insert(after, std::move(joined));
+            return;
         }
         free_.emplace(at, bytes);
     }

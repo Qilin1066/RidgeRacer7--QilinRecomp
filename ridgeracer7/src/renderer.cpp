@@ -785,7 +785,7 @@ struct Renderer {
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
     uint64_t replays = 0;
-    uint64_t draws = 0, flushes = 0;
+    uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
     // written to disk once the game has made none for a while.
@@ -815,6 +815,11 @@ struct Stats {
     std::atomic<uint64_t> copied_bytes{0};                // copied by the GPU between buffers and images (texels, surfaces up and back)
 };
 Stats g_stats;
+
+// These counters are updated only by the thread recording draws. Other threads take snapshots.
+void add_draw_stat(std::atomic<uint64_t>& counter, uint64_t amount) {
+    counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
 
 // ---- vertices converted off the RSX's thread ----
 // A race frame's draws convert 20 to 60 MB of vertices from guest memory into the arena, 2 to 6 ms of the RSX's thread
@@ -3487,7 +3492,7 @@ void renderer_draw(const Draw& d) {
         }
         ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
     }
-    g_stats.texture_ns += since(texture_start);
+    add_draw_stat(g_stats.texture_ns, since(texture_start));
     restart();
     bool any_decoded = false;  // (or copied from a surface: either is done outside a rendering instance, but uploads ahead)
     for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.copy;
@@ -3841,7 +3846,7 @@ void renderer_draw(const Draw& d) {
     if (!pipeline) {
         // The graphics driver refused to make this draw's pipeline (said in the log, once for each: renderer_pipelines.cpp).
         // The draw is left out and the game goes on: nothing is bound or drawn, and its surfaces aren't marked as written.
-        g_stats.draw_ns += since(draw_start);
+        add_draw_stat(g_stats.draw_ns, since(draw_start));
         return;
     }
     if (pipeline != bound.pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
@@ -3921,9 +3926,8 @@ void renderer_draw(const Draw& d) {
         depth->add_drawn(window.x0, window.y0, window.x1, window.y1);
     }
     lap(DrawStep::commands);
-    ++r.draws;
-    ++g_stats.draws;
-    g_stats.draw_ns += since(draw_start);
+    add_draw_stat(g_stats.draws, 1);
+    add_draw_stat(g_stats.draw_ns, since(draw_start));
 }
 
 void renderer_clear(const Clear& c) {

@@ -880,11 +880,18 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                             for (uint32_t y = 0; y < rows; ++y)
                                 argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
 #if defined(RR7_TEXTURE_SSSE3)
-                        } else if (remap_full_rows && cols == 4) {
+                        } else if (remap_full_rows) {
                             for (uint32_t y = 0; y < rows; ++y) {
                                 const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * y]));
                                 auto* dst = rgba + (size_t{first_y + y} * w + first_x) * 4;
-                                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), remap_texture_words(pixels, remap));
+                                const auto mapped = remap_texture_words(pixels, remap);
+                                if (cols == 4) {
+                                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), mapped);
+                                } else {
+                                    alignas(16) uint8_t clipped_pixels[16];
+                                    _mm_store_si128(reinterpret_cast<__m128i*>(clipped_pixels), mapped);
+                                    std::memcpy(dst, clipped_pixels, size_t{cols} * 4);
+                                }
                             }
 #endif
                         } else {

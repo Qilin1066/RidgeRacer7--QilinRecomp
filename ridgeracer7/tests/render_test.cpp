@@ -323,6 +323,22 @@ void test_dxt() {
         CHECK(texel(remapped, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
         CHECK(texel(t, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
     }
+    // A clipped remapped row must not write the unused texels into the next row.
+    for (const unsigned width : {5u, 6u, 7u}) {
+        const auto layout = rr7::texture_layout(unit(kDxt1 | kLinear, width, 3, 16, remap_one(1, 3)));
+        CHECK(layout && layout->bytes == width * 3 * 4);
+        if (!layout) continue;
+        const std::array<uint8_t, 16> blocks{0, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0};
+        std::vector<uint8_t> out(layout->bytes + 2, 0xcc);
+        rr7::decode_texels(*layout, blocks.data(), out.data() + 1);
+        for (unsigned y = 0; y < 3; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const auto* pixel = out.data() + 1 + (y * width + x) * 4;
+                const uint8_t rb = x >= 4 ? 255 : 0;
+                CHECK(pixel[0] == rb && pixel[1] == 0 && pixel[2] == rb && pixel[3] == 255);
+            }
+        CHECK(out.front() == 0xcc && out.back() == 0xcc);
+    }
     // DXT3: sixteen 4-bit alphas first, texel 0 the low nibble; then a colour block (white).
     {
         const std::vector<uint8_t> memory{0x2f, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};

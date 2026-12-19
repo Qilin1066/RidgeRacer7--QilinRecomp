@@ -384,15 +384,21 @@ void Post::record(VkCommandBuffer cmd) {
         }
     }
     if (fsr_) {
+        constexpr ImageUse discard{VK_IMAGE_LAYOUT_UNDEFINED, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE};
+        constexpr ImageUse storage{VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        const VkImageMemoryBarrier2 targets[] = {post_transition(fsr_images_[0].image, discard, storage),
+                                                post_transition(fsr_images_[1].image, discard, storage)};
+        submit_post_transitions(cmd, targets);
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& out = fsr_images_[pass];
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
             const auto& push = fsr_push_[pass];
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_pipelines_[pass]);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fsr_layout_, 0, 1, &fsr_sets_[pass], 0, nullptr);
             vkCmdPushConstants(cmd, fsr_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
             vkCmdDispatch(cmd, (out.width + 15) / 16, (out.height + 15) / 16, 1);  // a 16x16 tile a group
-            transition(cmd, out.image, VK_IMAGE_LAYOUT_GENERAL, read);
+            const auto consumer = pass == 0 ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            const auto ready = post_transition(out.image, storage, {read, consumer, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            submit_post_transitions(cmd, {&ready, 1});
         }
     }
 }

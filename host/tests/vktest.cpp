@@ -21,6 +21,15 @@ PFN_vkAllocateMemory forward_allocate = nullptr;
 unsigned readback_copies = 0;
 PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
 unsigned early_readbacks = 0;
+PFN_vkUpdateDescriptorSets forward_descriptor_update = nullptr;
+unsigned descriptor_writes = 0, descriptor_calls = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t write_count, const VkWriteDescriptorSet* writes,
+                                                    uint32_t copy_count, const VkCopyDescriptorSet* copies) {
+    descriptor_writes += write_count;
+    ++descriptor_calls;
+    forward_descriptor_update(device, write_count, writes, copy_count, copies);
+}
 
 VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
@@ -259,6 +268,15 @@ int main() {
     const qilin::host::Display::Frame tv{8, 4, frame.data(), 2.0f, 4}, pad{4, 4, green.data(), 854.0f / 480.0f, 480};
     d.set_inset(0.5f);
     d.present_pair(tv, pad);
+    const auto count_writes = [&](auto present) {
+        forward_descriptor_update = vkUpdateDescriptorSets;
+        descriptor_writes = descriptor_calls = 0;
+        vkUpdateDescriptorSets = count_descriptor_update;
+        present();
+        vkUpdateDescriptorSets = forward_descriptor_update;
+        return descriptor_writes;
+    };
+    const auto repeat_writes = [&] { return count_writes([&] { d.present_again(); }); };
     for (int pass = 0; pass < 2; ++pass) {  // presented, then shown again (present_again)
         const std::vector<uint8_t> s = d.read_back();
         auto px2 = [&](int x, int y) { return &s[static_cast<size_t>(y * 64 + x) * 4]; };
@@ -269,8 +287,57 @@ int main() {
                         px2(32, 18)[0], px2(32, 18)[1], px2(62, 34)[0], px2(62, 34)[1]);
             ++failures;
         }
-        d.present_again();
+        if (const unsigned writes = repeat_writes(); writes != 0) {
+            std::printf("vktest: unchanged repeated picture wrote %u descriptors\n", writes);
+            ++failures;
+        }
     }
+    pic.smooth = !pic.smooth;
+    d.set_picture(pic);
+    if (repeat_writes() != 2 || repeat_writes() != 0) {
+        std::puts("vktest: a changed picture sampler did not refresh the repeated pair once");
+        ++failures;
+    }
+    pic.smaa = true;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    const auto antialiased = d.read_back();
+    if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != antialiased) {
+        std::printf("vktest: repeating SMAA wrote %u descriptors or changed the output\n", writes);
+        ++failures;
+    }
+    auto green_frame = frame;
+    for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 10 || descriptor_calls != 2 || d.read_back() == antialiased) {
+        std::puts("vktest: a new SMAA source did not refresh its descriptors and pixels");
+        ++failures;
+    }
+    pic.smaa = false;
+    if (d.fsr_available()) {
+        pic.fsr = true;
+        d.set_picture(pic);
+        d.present(8, 4, frame.data(), 2.0f, 4);
+        const auto upscaled = d.read_back();
+        if (const unsigned writes = repeat_writes(); writes != 1 || d.read_back() != upscaled) {
+            std::printf("vktest: repeating FSR wrote %u descriptors or changed the output\n", writes);
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::fit;
+        d.set_picture(pic);
+        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 1) {
+            std::puts("vktest: a resized FSR target did not refresh its bindings once");
+            ++failures;
+        }
+        pic.smaa = true;
+        d.set_picture(pic);
+        if (repeat_writes() != 14 || descriptor_calls != 3 || repeat_writes() != 1) {
+            std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::stretch;
+        pic.smaa = pic.fsr = false;
+    }
+    d.set_picture(pic);
     d.set_inset(0);
     d.present_pair(tv, pad);
     if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 0) {
@@ -278,7 +345,10 @@ int main() {
         ++failures;
     }
     d.set_inset(0.5f);
-    d.present_again();
+    if (repeat_writes() != 2) {
+        std::puts("vktest: showing the second picture did not refresh the repeated pair");
+        ++failures;
+    }
     if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 255) {
         std::puts("vktest: showing the inset again lost the last second picture");
         ++failures;

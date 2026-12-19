@@ -893,18 +893,21 @@ public:
     // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
     void finish() {
         std::unique_lock lock(mutex_);
-        reads_from_ = reads_to_ = nullptr;
         while (!queue_.empty()) {
             const Job job = queue_.back();
             queue_.pop_back();
             --queued_;
+            ++busy_;
             lock.unlock();
             run(job);
             lock.lock();
+            finished_job();
         }
         ++waiting_;
-        done_.wait(lock, [this] { return busy_ == 0; });
+        done_.wait(lock, [this] { return busy_ == 0 && queue_.empty(); });
         --waiting_;
+        // Concurrent drains and guest writes must still see work that a caller is converting itself.
+        reads_from_ = reads_to_ = nullptr;
         layouts_.clear();
     }
     static void run(const Job& j) {
@@ -942,8 +945,11 @@ private:
             lock.unlock();
             run(job);
             lock.lock();
-            if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
+            finished_job();
         }
+    }
+    void finished_job() {
+        if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
     }
     void note_reads(const uint8_t* from, size_t bytes) {
         if (!reads_to_) reads_from_ = from, reads_to_ = from + bytes;

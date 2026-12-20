@@ -70,15 +70,40 @@ void write_out(const char* name, const std::vector<uint32_t>& spirv) {
 }
 
 // MOV R0, f[COL0] (or COL1, or TEX0), the end: a fragment program that reads one input.
-CgProgram fragment_reading(uint32_t input) {
+CgProgram fragment_reading(uint32_t input, uint32_t op = kFpMov, uint32_t unit = 0) {
     const auto source = [](uint32_t type, uint32_t index, uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
         return type | (index << 2) | (x << 9) | (y << 11) | (z << 13) | (w << 15);
     };
     CgProgram fp;
     fp.header = {2, 0, 0, 1u << input, 0, 0, 0};
-    const uint32_t words[] = {(uint32_t{kFpMov} << 24) | (input << 13) | (0xfu << 9) | 1u, source(1, 0, 0, 1, 2, 3) | (7u << 18) | (0xe4u << 21), 0, 0};
+    const uint32_t words[] = {(op << 24) | (unit << 17) | (input << 13) | (0xfu << 9) | 1u, source(1, 0, 0, 1, 2, 3) | (7u << 18) | (0xe4u << 21), 0, 0};
     for (const uint32_t v : words) put_be32(fp.microcode, (v << 16) | (v >> 16));
     return fp;
+}
+
+void test_texture_dimensions() {
+    CgProgram fp = fragment_reading(4, kFpTex, 1);
+    fp.parameters.emplace_back().type = 0x42a;  // Cg sampler2D
+    fp.parameters.back().resource = 0x801;      // texture unit 1
+    fp.parameters.back().variability = 0x1006;  // uniform
+    const auto plain = translate(fp);
+    const auto cube = translate(fp, Variant{.cube_textures = 2});
+    CHECK(plain && cube);
+    if (!plain || !cube) return;
+    CHECK(plain->textures == 2 && plain->cube_textures == 0);
+    CHECK(cube->textures == 2 && cube->cube_textures == 2);
+    const auto sample_dimension = [](const Translation& shader) {
+        for (const auto& in : instructions(shader.spirv))
+            if ((in[0] & 0xffff) == 25 && in.size() >= 5) return in[3];  // OpTypeImage's Dim operand
+        return 0u;
+    };
+    CHECK(sample_dimension(*plain) == 1);  // 2D
+    CHECK(sample_dimension(*cube) == 3);   // Cube
+    write_out("fs_texture_2d", plain->spirv);
+    write_out("fs_texture_cube", cube->spirv);
+    fp.parameters.back().type = 0x42d;  // Cg samplerCube
+    const auto back_to_2d = translate(fp, Variant{.cube_textures = 0});
+    CHECK(back_to_2d && back_to_2d->cube_textures == 0 && sample_dimension(*back_to_2d) == 1);
 }
 
 void test_flat() {
@@ -226,6 +251,7 @@ void test_motion() {
 }  // namespace
 
 int main() {
+    test_texture_dimensions();
     test_flat();
     test_two_sided();
     test_clip();

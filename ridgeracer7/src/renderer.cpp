@@ -1173,6 +1173,23 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
     return *it->second;
 }
 
+const qilin::rt::TranslatedShader& fragment_shader(const Draw& d) {
+    const auto& shader = find_shader(d.fragment_program, false);
+    uint32_t cubes = 0;
+    for (uint32_t units = shader.textures; units; units &= units - 1) {
+        const auto unit = static_cast<unsigned>(std::countr_zero(units));
+        const TextureUnit& texture = d.textures[unit];
+        if (!texture.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", shader.address, unit);
+        cubes |= uint32_t{texture.cube()} << unit;
+    }
+    if (cubes == shader.cube_textures) return shader;
+    const auto& shaders = g_renderer->shaders;
+    const auto it = shaders.find(qilin::rt::fragment_texture_key(shader.key, cubes));
+    if (it != shaders.end() && it->second->texture_source_key == shader.key && it->second->cube_textures == cubes)
+        return *it->second;
+    fatal("the fragment program at %08x has no form for bound cube texture mask %#x (Cg mask %#x)", shader.address, cubes, shader.cube_textures);
+}
+
 // A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make); its memory from
 // the pool (`slot` says where).
 host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TexturePool& pool, TexturePool::Slot& slot) {
@@ -3198,7 +3215,7 @@ void renderer_draw(const Draw& d) {
     if (!d.color.width || !d.color.height) return;
     if (!d.vertex_program) fatal("an RSX draw has no vertex microcode");
     const qilin::rt::TranslatedShader& vs = find_shader(*d.vertex_program, true);
-    const qilin::rt::TranslatedShader& fs = find_shader(d.fragment_program, false);
+    const qilin::rt::TranslatedShader& fs = fragment_shader(d);
     if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
@@ -3364,7 +3381,6 @@ void renderer_draw(const Draw& d) {
         for (uint32_t remaining = fs.textures & 0xffffu; remaining; remaining &= remaining - 1) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
-            if (!t.enabled()) fatal("the fragment program at %08x samples texture %u, which is not enabled", fs.address, u);
             CachedTexture& cached = r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
             if (!cached.bytes) {
                 const auto extent = texture_extent(t);
@@ -3389,9 +3405,6 @@ void renderer_draw(const Draw& d) {
             up.unit = u;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
             up.cached = &cached;
-            if (((fs.cube_textures >> u) & 1) != ((t.format >> 2) & 1))
-                fatal("the fragment program at %08x samples texture %u as %s, and it is %s", fs.address, u, (fs.cube_textures >> u) & 1 ? "a cube map" : "2D",
-                      (t.format >> 2) & 1 ? "a cube map" : "2D");
             // Its bytes are hashed once a batch. Within one the game can't change a texture the batch has drawn with: it can't
             // know the RSX is done with it without a label, a wait or a flip, each of which ends the batch. (The texture
             // cache's invalidation doesn't change that, and the game sends one before nearly every draw.)

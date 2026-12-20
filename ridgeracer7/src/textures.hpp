@@ -18,6 +18,7 @@ struct TextureUnit {
     uint32_t address = 0;  // the texels' address in guest memory (from the offset and the format word's location)
     uint32_t offset = 0, format = 0, wrap = 0, control0 = 0, remap = 0, filter = 0, rect = 0, border = 0, control3 = 0;
     bool enabled() const { return control0 >> 31; }
+    bool cube() const { return (format >> 2) & 1; }
 };
 
 // A texture's texels as RGBA8, or native-endian scalar float32 for X32_FLOAT (the image view applies its remap),

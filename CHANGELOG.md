@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.6] - 2026-12-20
+
+### Fixed
+
+- Select the fragment shader that matches the texture bound by the game when a sampler switches between 2D and cubemap, avoiding the renderer stop reported in #43.
+- On Android, export the latest or previous game session log alongside the build log. This helps diagnose the crash reported in #42.
+
 ## [0.17.5] - 2026-12-19
 
 - Reduce CPU overhead in the RSX renderer, texture decoding and draw submission.

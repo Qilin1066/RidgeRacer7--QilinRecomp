@@ -20,10 +20,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 
 // Import the player's PS3 disc and system fonts before building on the device.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_LOG = 2;
+    private static final int IMPORT = 1, EXPORT_BUILD_LOG = 2, EXPORT_GAME_LOG = 3, EXPORT_PREVIOUS_GAME_LOG = 4;
     private Button play, choose, log;
     private boolean copying, building;
     private TextView status;
@@ -74,11 +76,7 @@ public final class LauncherActivity extends Activity {
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
             + "dev_flash fonts. Import that folder here and connect a game controller to play."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
-        log.setOnClickListener(v -> {
-            if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }
-            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile().getName()), EXPORT_LOG);
-        });
+        log.setOnClickListener(v -> chooseLog());
         android.widget.ScrollView scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         update();
@@ -104,11 +102,37 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { building = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
-    private File logFile() {
-        File buildLog = DeviceBuild.log(this);
-        if (buildLog.isFile()) return buildLog;
+    private File logFile(int request) {
+        if (request == EXPORT_BUILD_LOG) return DeviceBuild.log(this);
         String game = getString(R.string.qilin_game);
-        return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
+        String suffix = request == EXPORT_PREVIOUS_GAME_LOG ? ".old.log" : ".log";
+        return new File(getFilesDir(), "qilin/" + game + "/" + game + suffix);
+    }
+    private void chooseLog() {
+        List<Integer> requests = new ArrayList<>();
+        List<String> labels = new ArrayList<>();
+        if (logFile(EXPORT_GAME_LOG).isFile()) {
+            requests.add(EXPORT_GAME_LOG);
+            labels.add("Latest game session");
+        }
+        if (logFile(EXPORT_PREVIOUS_GAME_LOG).isFile()) {
+            requests.add(EXPORT_PREVIOUS_GAME_LOG);
+            labels.add("Previous game session");
+        }
+        if (logFile(EXPORT_BUILD_LOG).isFile()) {
+            requests.add(EXPORT_BUILD_LOG);
+            labels.add("On-device build");
+        }
+        if (requests.isEmpty()) {
+            message("No troubleshooting log yet", "Build or start the game first.");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Save troubleshooting log")
+            .setItems(labels.toArray(new String[0]), (dialog, which) -> {
+                int request = requests.get(which);
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                    .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile(request).getName()), request);
+            }).show();
     }
     private void update() {
         choose.setEnabled(!copying && !building);
@@ -181,7 +205,8 @@ public final class LauncherActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request < IMPORT || request > EXPORT_PREVIOUS_GAME_LOG ||
+                result != RESULT_OK || data == null || data.getData() == null) return;
         if (copying) return;
         Uri uri = data.getData();
         copying = true; update();
@@ -197,8 +222,8 @@ public final class LauncherActivity extends Activity {
                     DeviceBuild.checkDisc(this, temporary);
                     delete(gameFolder(this));
                     if (!temporary.renameTo(gameFolder(this))) throw new IOException("Cannot keep the copied game.");
-                } else if (request == EXPORT_LOG) {
-                    try (InputStream in = new FileInputStream(logFile());
+                } else {
+                    try (InputStream in = new FileInputStream(logFile(request));
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
                         if (out == null) throw new IOException("Cannot write the log.");
                         byte[] buffer = new byte[65536]; int n;

@@ -9,11 +9,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace qilin::rt {
 
+// Give an alternate fragment shader its own pipeline key, while preserving the keys of the original shaders.
+constexpr uint64_t fragment_texture_key(uint64_t program_key, uint32_t cube_textures) {
+    return program_key ^ (0x9e3779b97f4a7c15ull * (1ull + cube_textures));
+}
+
 struct TranslatedShader {
-    uint64_t key;      // the hash of its microcode, a fragment program's inline constants left out (rsx_spirv.hpp)
+    uint64_t key;      // the microcode hash (inline constants left out), adjusted for alternate texture dimensions
     bool vertex;
     uint32_t address;  // where its compiled form lies in the program
     const uint32_t* spirv;
@@ -30,6 +36,7 @@ struct TranslatedShader {
     // A vertex program's constants read, [first, end): all 468 if it indexes them; end 0 where not known (a table written
     // before they were recorded) or none are read, when the renderer gives it all of them.
     uint32_t constants_first, constants_end;
+    std::optional<uint64_t> texture_source_key{};  // the original shader's key for an alternate texture form
 };
 
 extern const TranslatedShader kTranslatedShaders[];

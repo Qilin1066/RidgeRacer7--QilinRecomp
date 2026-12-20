@@ -14,6 +14,7 @@ source (KhronosGroup/SPIRV-Tools with SPIRV-Headers in external/spirv-headers:
 `cmake --build <build> --target spirv-val`), or take it from a Vulkan SDK.
 """
 import argparse
+from collections import Counter
 import pathlib
 import re
 import struct
@@ -45,13 +46,17 @@ def main() -> int:
         print(f"{out} can't be made ({e.strerror or e})", file=sys.stderr)
         return 1
     failed = forms = 0
-    for _, vertex, address, index in rows:
+    addresses = Counter(address for _, _, address, _ in rows)
+    for shader_key, vertex, address, index in rows:
         # The program's plain form, then its other forms for draw state, each a module of its own.
         for key in [index] + sorted(k for k in modules if k.startswith(index + "v")):
             words = [int(w, 16) for w in re.findall(r"0x([0-9a-f]{8})u", modules[key])]
             form = key[len(index) + 1:]
             forms += form != ""
-            path = out / f"{'vs' if vertex == 'true' else 'fs'}_{address}{'_' + form if form else ''}.spv"
+            name = f"{'vs' if vertex == 'true' else 'fs'}_{address}"
+            if addresses[address] > 1:
+                name += f"_{shader_key}"
+            path = out / f"{name}{'_' + form if form else ''}.spv"
             try:
                 path.write_bytes(struct.pack(f"<{len(words)}I", *words))
             except OSError as e:

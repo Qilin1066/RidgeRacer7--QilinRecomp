@@ -33,6 +33,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gcm.hpp"
@@ -51,6 +52,11 @@ namespace {
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
 bool g_verify_sampler_reuse = false;
+bool g_verify_cube_shader = false;
+unsigned g_cube_draws = 0;
+constexpr uint32_t kCubeSpirv[] = {0x07230203u, 0x200301u};
+std::unordered_set<VkImageView> g_cube_views;
+VkShaderModule g_cube_module = VK_NULL_HANDLE;
 unsigned g_sampler_creations = 0, g_sampler_borders = 0;
 struct TextureUpload { uint32_t width, height; uint64_t digest; };
 std::vector<TextureUpload>* g_texture_pack_uploads = nullptr;
@@ -276,6 +282,13 @@ void digest_draw(uint32_t vertices) {
     if (!g_digesting) return;
     rr7::renderer_vertices_read();  // (the vertices converted off the RSX's thread: in the arena by the time the GPU reads it)
     const PipelineRecord& p = *g_bound.pipeline;
+    if (g_verify_cube_shader) {
+        const auto& textures = g_sets.at(g_bound.textures);
+        const auto unit = std::ranges::find(textures, 1u, &SetTexture::binding);
+        const bool cube = g_cube_draws++ == 1;
+        if (unit == textures.end() || g_cube_views.contains(unit->view) != cube || (p.modules[1] == g_cube_module) != cube)
+            qilin::rt::fatal("texture unit 1 and its fragment shader disagree with the expected dimension");
+    }
     GpuState s = p.state;
     const GpuState& d = g_bound.dynamic;
     if (p.dynamic & kCull) s.cull = d.cull;
@@ -396,7 +409,9 @@ void stub_vulkan() {
             else if (c.r == VK_COMPONENT_SWIZZLE_ZERO && c.a == VK_COMPONENT_SWIZZLE_ONE) ++g_float_remapped_views;
             else qilin::rt::fatal("X32_FLOAT view lost remap selectors");
         }
-        return *out = fake_handle<VkImageView>(), VK_SUCCESS;
+        *out = fake_handle<VkImageView>();
+        if (g_verify_cube_shader && info->viewType == VK_IMAGE_VIEW_TYPE_CUBE) g_cube_views.insert(*out);
+        return VK_SUCCESS;
     };
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
@@ -422,6 +437,7 @@ void stub_vulkan() {
     vkCreateShaderModule = [](VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* out) {
         const std::lock_guard lock(g_pipelines_mutex);
         *out = fake_handle<VkShaderModule>();
+        if (g_verify_cube_shader && info->pCode == kCubeSpirv) g_cube_module = *out;
         uint64_t h = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < info->codeSize; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(info->pCode)[i]) * 0x100000001b3ull;
         g_modules[*out] = h;
@@ -751,13 +767,23 @@ qilin::rt::TranslatedShader make_shader(bool vertex, unsigned program) {
     return s;
 }
 
+qilin::rt::TranslatedShader make_cube_shader() {
+    auto s = make_shader(false, 3);
+    s.cube_textures = 2;
+    s.texture_source_key = s.key;
+    s.key = qilin::rt::fragment_texture_key(s.key, s.cube_textures);
+    s.spirv = kCubeSpirv, s.spirv_words = std::size(kCubeSpirv);
+    return s;
+}
+
 }  // namespace
 
 namespace qilin::rt {
-extern const TranslatedShader kTranslatedShaders[kVertexPrograms + kFragmentPrograms] = {
+extern const TranslatedShader kTranslatedShaders[] = {
     make_shader(true, 0),  make_shader(true, 1),  make_shader(true, 2),  make_shader(true, 3),  make_shader(false, 0), make_shader(false, 1),
-    make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7)};
-extern const size_t kTranslatedShaderCount = kVertexPrograms + kFragmentPrograms;
+    make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7),
+    make_cube_shader()};
+extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 }  // namespace qilin::rt
 
 // ---- What the renderer needs of the machine ----
@@ -818,7 +844,7 @@ void fill_guest() {
             for (uint32_t y = 0; y < 16; ++y)
                 for (uint32_t x = 0; x < 16; ++x) put_be32(m + rr7::kRsxLocal + kTextures + i * 32768 + y * 80 + x * 4, 0xc0200000u);
     for (uint32_t d = 0; d < kDraws; ++d) {
-        const std::vector<uint8_t> program = fragment_microcode(d % kFragmentPrograms, d);
+        const std::vector<uint8_t> program = fragment_microcode(g_verify_cube_shader ? 3 : d % kFragmentPrograms, d);
         std::memcpy(m + rr7::kRsxLocal + kFragment + d * 128, program.data(), program.size());
     }
 }
@@ -872,13 +898,18 @@ std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
             }
         }
         // Texture 0 (and 1 for some programs): DXT1 256 by 256, or A8R8G8B8 swizzled 128 by 128.
-        for (uint32_t u = 0; u < (d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
+        for (uint32_t u = 0; u < (g_verify_cube_shader || d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
             const uint32_t which = (d * 7 + u * 13) % kTextureCount;
             const bool dxt = which % 2 == 0;
             const uint32_t levels = g_verify_sampler_reuse && d == 1 ? 2 : 1;
             s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | levels << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
             s.method(0x1840 + 4 * u, {1u << 20});
+            if (g_verify_cube_shader && u == 1) {
+                const uint32_t cube = d == 1 ? 1u << 2 : 0;
+                s.method(0x1a00 + 32 * u, {kTextures, 1u | cube | 2u << 4 | 0x86u << 8 | 1u << 16});
+                s.method(0x1a18 + 32 * u, {32u << 16 | 32u});
+            }
             if (g_verify_sampler_reuse) {
                 s.method(0x1a08 + 32 * u, {d < 2 ? 0x00010101u : 0x00010104u});
                 s.method(0x1a1c + 32 * u, {d % 2 ? 0xffffffffu : 0xff000000u});
@@ -1093,6 +1124,7 @@ int main(int argc, char** argv) {
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
         else if (a == "--texture-pack-toggle" && i + 1 < argc) pack_toggle = argv[++i];
         else if (a == "--sampler-reuse") g_verify_sampler_reuse = true;
+        else if (a == "--cube-shader") g_verify_cube_shader = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
@@ -1103,13 +1135,14 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const std::vector<uint32_t> words = frame_commands(g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1);
+    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1;
+    const std::vector<uint32_t> words = frame_commands(draws);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
 
@@ -1143,6 +1176,13 @@ int main(int argc, char** argv) {
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
+    if (g_verify_cube_shader) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        run_frame(s, drawing, bytes);
+        return g_cube_draws == draws ? 0 : 1;
+    }
     if (g_verify_sampler_reuse) {
         Acts drawing;
         drawing.s = &s;

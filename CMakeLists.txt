@@ -652,6 +652,7 @@ add_test(NAME ridgeracer7_texture_pack_toggle
     COMMAND ridgeracer7_rsx_bench --texture-pack-toggle "${CMAKE_CURRENT_BINARY_DIR}/packs-toggle-$<CONFIG>")
 set_tests_properties(ridgeracer7_texture_pack_toggle PROPERTIES TIMEOUT 15)
 add_test(NAME ridgeracer7_rsx_sampler_reuse COMMAND ridgeracer7_rsx_bench --sampler-reuse)
+add_test(NAME ridgeracer7_rsx_cube_shader COMMAND ridgeracer7_rsx_bench --cube-shader)
 set_tests_properties(ridgeracer7_float_textures_workers PROPERTIES ENVIRONMENT "RR7_VERTEX_JOB_BYTES=0;RR7_VERTEX_JOBS=2")
 set_tests_properties(ridgeracer7_float_textures ridgeracer7_float_textures_workers PROPERTIES TIMEOUT 30)
 add_test(NAME ridgeracer7_native_write_eager COMMAND ridgeracer7_rsx_bench --frames 2 --native-write)

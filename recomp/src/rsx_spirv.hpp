@@ -17,7 +17,7 @@
 //     the flat form, and with their back colours at 3 and 4 in the two-sided form (Variant);
 //   - inline constants: set 0, binding 1, a uniform block of vec4, one for each constant slot in the order they come
 //     (`constant_slots` says where each is in the microcode, for the renderer to read the game's values from it);
-//   - textures: set 1, binding n for texture unit n: a 2D or cube sampler, as the program's Cg parameters say;
+//   - textures: set 1, binding n for texture unit n: a 2D or cube sampler, as the program's Cg parameters say by default;
 //   - outputs: location 0 the colour (R0, or H0 when the header says), locations 1 to 3 R2, R3, R4 (H4, H6, H8)
 //     when the program writes them (the RSX's other colour targets).
 // The H registers are the halves of the R registers (H2n and H2n+1 of Rn: the programs' register counts show it).
@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,7 @@ struct Variant {
     bool two_sided = false;
     bool clip = false;
     bool motion = false;
+    std::optional<uint32_t> cube_textures{};  // fragment: override Cg sampler dimensions with these sampled cube units
 };
 constexpr unsigned variant_number(const Variant& v) { return v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
 constexpr Variant variant_of(bool vertex, unsigned number) {

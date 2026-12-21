@@ -100,7 +100,7 @@ void write_crash_stderr(const char* prefix, const char* format, std::va_list arg
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), message, static_cast<DWORD>(count + 1), &written, nullptr);
 #else
-    (void)::write(STDERR_FILENO, message, count + 1);
+    [[maybe_unused]] const auto written = ::write(STDERR_FILENO, message, count + 1);
 #endif
 }
 

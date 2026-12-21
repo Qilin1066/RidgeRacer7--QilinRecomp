@@ -101,8 +101,9 @@ int main() {
             if (stats.underruns > stats.pulls || (stats.underruns == 0) != (stats.short_frames == 0)) coherent = false;
             if (stats.underruns) underrun = true;
         };
-        std::jthread reader([&](std::stop_token stop) {
-            while (!stop.stop_requested()) {
+        std::atomic<bool> stop_reader{false};
+        std::thread reader([&] {
+            while (!stop_reader.load(std::memory_order_relaxed)) {
                 sample();
                 std::this_thread::yield();
             }
@@ -111,7 +112,7 @@ int main() {
             sample();
             SDL_Delay(1);
         }
-        reader.request_stop();
+        stop_reader.store(true, std::memory_order_relaxed);
         reader.join();
         check(underrun && coherent, "each stats reader gets complete pull and underrun counts");
     }

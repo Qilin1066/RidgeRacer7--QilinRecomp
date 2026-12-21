@@ -538,6 +538,7 @@ int main(int argc, char** argv) {
     // The cameras as wide as the renderer draws: as asked, or 16:9 where the GPU's images can't be that wide (the cameras
     // were widened regardless: the 3D squeezed into a 16:9 picture).
     rr7::set_aspect_patch(rr7::renderer_widescreen());
+    rr7::set_draw_distance_patch(settings.draw_distance);
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
     rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder, &settings_problems);

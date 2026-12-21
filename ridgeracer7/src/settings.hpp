@@ -99,6 +99,7 @@ struct Settings {
     std::string monitor;              // the display's name (empty: the main one)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
+    unsigned draw_distance = 1;       // game camera and scene depth limit, from the next start
     unsigned anisotropy = 1;          // texture filtering at least: 1 (the game's own), 2, 4, 8 or 16
     unsigned render_resolution = 1;   // the surfaces drawn 1-4 times the game's size each way (from the next start)
     // The picture's shape (from the next start): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9

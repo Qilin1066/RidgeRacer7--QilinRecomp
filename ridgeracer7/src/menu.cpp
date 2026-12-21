@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "machine.hpp"
 #include "pause.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/audio.hpp"
@@ -837,6 +838,16 @@ void Menu::display_page() {
             if (s_.aspect_ratio == kAspectNames[i]) aspect = i;
         if (ImGui::Combo("Aspect ratio", &aspect, kAspects, 4)) s_.aspect_ratio = kAspectNames[aspect];
         ImGui::TextDisabled("From the next start. Wider: the race seen wider, not stretched; 4:3 and 16:10 screens show 16:9.");
+        static const char* const kDistances[] = {"1x (original)", "2x", "4x", "8x", "16x"};
+        int distance = std::countr_zero(s_.draw_distance);
+        if (ImGui::Combo("Draw distance", &distance, kDistances, 5)) {
+            s_.draw_distance = 1u << distance;
+            set_draw_distance_patch(s_.draw_distance);
+        }
+        if (draw_distance_live())
+            ImGui::TextDisabled("Camera updates when play resumes. Scene depth updates when a race loads.");
+        else
+            ImGui::TextDisabled("Older lifted code applies this setting at the next game start.");
         static const char* const kHudNames[] = {"edges", "middle", "stretched"};
         static const char* const kHuds[] = {"At the screen's edges", "In the middle 16:9 (as on a 16:9 TV)", "Stretched (as the game draws it)"};
         int hud = 0;

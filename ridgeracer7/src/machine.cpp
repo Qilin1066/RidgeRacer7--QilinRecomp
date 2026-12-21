@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdlib>
@@ -53,6 +54,11 @@ Machine* g_machine = nullptr;
 // A development aid: with RR7_ERRORS in the environment, every error code the system hands the game is logged (a game may ignore one).
 bool g_log_errors = false;
 float g_aspect_patch = 1.0f;
+constexpr uint32_t kStockDistance = std::bit_cast<uint32_t>(10000.0f);
+std::atomic<unsigned> g_draw_distance_patch{1};
+std::atomic<bool> g_draw_distance_adjusted{false};
+std::atomic<bool> g_draw_distance_live{false};
+std::array<uint32_t, 2> g_draw_distance_addresses{};
 // Another: with RR7_CALLS=<a thread's id in hex, or "all">, every call that thread makes to the system is logged with its first arguments and its result.
 uint32_t g_trace_thread = 0;
 bool g_trace_all = false;
@@ -150,6 +156,12 @@ extern "C" void __gcov_dump(void);
 #endif
 
 void set_aspect_patch(float wide) { g_aspect_patch = wide; }
+void set_draw_distance_patch(unsigned multiplier) {
+    if (multiplier != 1) g_draw_distance_adjusted.store(true, std::memory_order_relaxed);
+    g_draw_distance_patch.store(multiplier, std::memory_order_release);
+}
+
+bool draw_distance_live() { return g_draw_distance_live.load(std::memory_order_relaxed); }
 
 namespace {
 // The 16:9 the game's cameras are made with (a float), and where each known build keeps it: the race's views' and a view's
@@ -157,7 +169,37 @@ namespace {
 // 004b18dc: 000cbe4c, 000cc1b8, 000cff9c).
 constexpr uint32_t kAspect16By9 = 0x3FE38E39u;
 constexpr std::array<std::array<uint32_t, 2>, 2> kCameraAspects{{{0x004B17A8u, 0x004B18D4u}, {0x004B17B0u, 0x004B18DCu}}};
+// The scene depth limit (the race setup and its scene allocator), and the
+// far clip value read at camera construction. Both are 10,000 in these builds.
+constexpr std::array<std::array<uint32_t, 2>, 2> kCameraDistances{{{0x004B1788u, 0x004B18E4u}, {0x004B1790u, 0x004B18ECu}}};
 }  // namespace
+
+// The lifted loads run on the PPU threads. Select the current value at each load without writing shared guest data.
+uint64_t read_draw_distance(const uint8_t* memory, uint32_t address) {
+    if (address && (address == g_draw_distance_addresses[0] || address == g_draw_distance_addresses[1])) {
+        if (!draw_distance_live()) g_draw_distance_live.store(true, std::memory_order_relaxed);
+        return std::bit_cast<uint32_t>(10000.0f * static_cast<float>(g_draw_distance_patch.load(std::memory_order_acquire)));
+    }
+    return qilin::rt::read32(memory, address);
+}
+
+void update_camera_draw_distance(uint8_t* memory, uint32_t camera) {
+    if (!g_draw_distance_addresses[0]) return;
+    if (!draw_distance_live()) g_draw_distance_live.store(true, std::memory_order_relaxed);
+    const auto multiplier = g_draw_distance_patch.load(std::memory_order_acquire);
+    if (multiplier == 1 && !g_draw_distance_adjusted.load(std::memory_order_relaxed)) return;
+
+    // r3 is the camera receiving the projection update. Its far plane is at +0x19c and the projection dirty byte at +0x101.
+    const auto current = qilin::rt::read32(memory, camera + 0x19C);
+    const auto wanted = std::bit_cast<uint32_t>(10000.0f * static_cast<float>(multiplier));
+    if (current == wanted) return;
+    // A stock far plane and the four values produced by this setting all have the same mantissa.
+    // Keep the game's other far planes (for example, special-purpose cameras).
+    if (current < kStockDistance || current > std::bit_cast<uint32_t>(160000.0f) ||
+        ((current - kStockDistance) & 0x007FFFFFu)) return;
+    qilin::rt::write32(memory, camera + 0x19C, wanted);
+    qilin::rt::write8(memory, camera + 0x101, 1);
+}
 
 bool camera_aspect_known(const qilin::Elf& elf) {
     return std::ranges::any_of(kCameraAspects, [&](const std::array<uint32_t, 2>& places) {
@@ -274,6 +316,27 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
         const auto bytes = elf.bytes_at(s.address, s.file_size);
         if (s.file_size && bytes.empty()) fatal("the program's segment at %08x isn't in the file", static_cast<uint32_t>(s.address));
         std::memcpy(memory + s.address, bytes.data(), bytes.size());
+    }
+    g_draw_distance_live.store(false, std::memory_order_relaxed);
+    g_draw_distance_addresses = {};
+    for (size_t i = 0; i < kCameraDistances.size(); ++i) {
+        const auto stock_word = [&](uint32_t address, uint32_t expected) {
+            return elf.bytes_at(address, 4).size() == 4 && load32(address) == expected;
+        };
+        if (!std::ranges::all_of(kCameraAspects[i], [&](uint32_t a) { return stock_word(a, kAspect16By9); }) ||
+            !std::ranges::all_of(kCameraDistances[i], [&](uint32_t a) { return stock_word(a, kStockDistance); })) continue;
+        g_draw_distance_addresses = kCameraDistances[i];
+        break;
+    }
+    const auto draw_distance = g_draw_distance_patch.load(std::memory_order_acquire);
+    if (draw_distance > 1) {
+        if (g_draw_distance_addresses[0]) {
+            // Keep the startup setting for executables using code generated by an older lifter.
+            const float depth = 10000.0f * static_cast<float>(draw_distance);
+            for (const uint32_t address : g_draw_distance_addresses) store32(address, std::bit_cast<uint32_t>(depth));
+            log("draw distance: %ux (depth limit %.0f)", draw_distance, static_cast<double>(depth));
+        } else
+            log("draw distance: using the original setting for this build");
     }
     // Widescreen: the 16:9 the game's cameras are made with: the race's views (fn_000CBD08, fn_000CC078) and a view's
     // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,

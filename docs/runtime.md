@@ -268,3 +268,7 @@ What found it: registers at the fault (`--registers`), the game's run-time table
 - v0.12.0, on the owner's PC: with 40 imports and 39 system calls provided, the game runs through its start-up to `_cellGcmInitBody`, printing its force-feedback library's version on the way.
 - v0.13.0, on the owner's PC: with 67 imports and 40 system calls provided, the game runs to `cellSpursInitialize`. The host layer's tests pass there (a Vulkan 1.3 device, an offscreen frame read back, a virtual controller).
 - `ridgeracer7_machine` is compiled in CI on all six configurations; the executable itself needs the game and is built only on the owner's PC.
+
+## Draw distance
+
+The **Draw distance** option scales the camera far plane and scene depth limit from 1× to 16× in the USA and Japanese 01.02 builds. The camera picks up changes when play resumes. The scene depth limit is read when a race loads. Executables built with an older lifter apply the setting at the next game start.

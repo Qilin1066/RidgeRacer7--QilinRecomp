@@ -26,13 +26,14 @@ namespace {
 // (GitHub issue 10) is a program of its own, built apart (its code 1,136 bytes longer, every function moved): lifted
 // whole and played from start-up to a race, in English and in Japanese, December 2026.
 //
-// Then, taken unchecked (a release not pinned, left to the recompiler's own checks): another version of either, and any
-// other release whose PARAM.SFO names the game (an empty title id: Europe's, Asia's, a reprint's). A pinned build
-// comes after these, as the last build that fits is the one taken.
+// Other versions of these discs match their title IDs. An unknown title ID still needs the game's name in PARAM.SFO.
+// The pinned versions follow the fallbacks so the last matching entry keeps its executable checks.
 constexpr SupportedBuild kBuilds[] = {
     {"Ridge Racer 7", "", "", "", "", "Ridge Racer 7"},
     {"Ridge Racer 7 (USA)", "BLUS30001", "", "", "", "Ridge Racer 7"},
     {"Ridge Racer 7 (Japan)", "BLJS10001", "", "", "", "Ridge Racer 7"},
+    {"Ridge Racer 7 (Asia)", "BCAS20001", "", "", "", "Ridge Racer 7"},
+    {"Ridge Racer 7 (Europe)", "BCES00009", "", "", "", "Ridge Racer 7"},
     {"Ridge Racer 7 (USA)", "BLUS30001", "01.02", "095ed6cb8e90538309b57662fb19da1ba2c4bdbac5fd40dc0be6122e76d4c0db",
      "1e074ef0fcd7282bf6662e37feb799c766b62fd9f67cd7491c3ecd566874fdfc", "Ridge Racer 7"},
     {"Ridge Racer 7 (Japan)", "BLJS10001", "01.02", "8aaf2a0ff5f42a68c17270726a9d4f3cf497c09c590e1e2833f3a2e7887bf3e6",

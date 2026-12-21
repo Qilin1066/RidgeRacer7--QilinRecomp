@@ -512,6 +512,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(s.hud_inset_y, 0, 25)) return false;
             } else if (name == "render_resolution") {
                 if (!number(s.render_resolution, 1, 4)) return false;
+            } else if (name == "draw_distance") {
+                unsigned multiplier = 1;
+                if (!number(multiplier, 1, 16)) return false;
+                if (multiplier & (multiplier - 1)) return fail("draw_distance is 1, 2, 4, 8 or 16");
+                s.draw_distance = multiplier;
             } else if (name == "anisotropy") {
                 unsigned a = 0;  // (not stored until it is known good: a refused 3 mustn't stay)
                 if (!number(a, 1, 16)) return false;
@@ -557,7 +562,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -707,6 +712,8 @@ std::string settings_text(const Settings& s) {
         "# start. anisotropy: texture filtering at least 1 (the game's own), 2, 4, 8 or 16: sharper ground and walls at a slant.\n"
         "render_resolution = " + std::to_string(s.render_resolution) + "\n"
         "anisotropy = " + std::to_string(s.anisotropy) + "\n"  // (under its comment: it was four settings and two comments on)
+        "# draw_distance: 1 (original), 2, 4, 8 or 16. The camera updates on resume and scene depth when a race loads.\n"
+        "draw_distance = " + std::to_string(s.draw_distance) + "\n"
         "# aspect_ratio: 16:9 (the game's), 21:9 (ultrawide, 64:27) or 32:9 (super ultrawide) for a wider monitor, or\n"
         "# auto (the screen's own shape, at least 16:9): the race seen wider, not stretched. From the next start.\n"
         "aspect_ratio = " + s.aspect_ratio + "\n"

@@ -1051,11 +1051,37 @@ int cmd_lift(const Args& a) {
     std::string declarations, stubs, table;
     // What each function may read and write of the registers (lift.hpp), for its callers' calls: not with --registers,
     // whose reports want every register in the Cpu.
+    // The two 01.02 executables have the same projection routine and distance loads, shifted by 0xa4.
+    const auto word_at = [&](uint32_t address) {
+        const auto bytes = elf.bytes_at(address, 4);
+        return bytes.size() == 4 ? read_be32(bytes.data()) : 0u;
+    };
+    struct DistanceLoad { uint32_t address, instruction; };
+    constexpr DistanceLoad kDistanceLoads[] = {
+        {0x000CBCC0u, 0xC1BE8064u}, {0x000CDA1Cu, 0xC05E8064u}, {0x000CE28Cu, 0xC03E8064u},
+        {0x000CF68Cu, 0xC05E8064u}, {0x000CFEE4u, 0xC13E802Cu}, {0x000CFF6Cu, 0xC13E802Cu},
+    };
+    std::optional<uint32_t> camera_shift;
+    for (const uint32_t shift : {0u, 0xA4u}) {
+        const uint32_t projection = 0x000D038Cu + shift;
+        if (word_at(projection) != 0xF821FF41u || word_at(projection + 0x10) != 0x88C30100u ||
+            word_at(projection + 0x2E0) != 0xC3FF019Cu) continue;
+        if (!std::ranges::all_of(kDistanceLoads, [&](auto load) { return word_at(load.address + shift) == load.instruction; }))
+            continue;
+        camera_shift = shift;
+        break;
+    }
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
-        inputs.push_back(lift_input(*cfg, f));
-        inputs.back().keep_pc = a.keep_pc;
-        inputs.back().keep_registers = a.keep_registers;
+        auto& input = inputs.emplace_back(lift_input(*cfg, f));
+        input.keep_pc = a.keep_pc;
+        input.keep_registers = a.keep_registers;
+        if (!camera_shift) continue;
+        input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
+        for (const auto& load : kDistanceLoads) {
+            const uint32_t pc = load.address + *camera_shift;
+            if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
+        }
     }
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
     size_t narrowed = 0, calls_known = 0;

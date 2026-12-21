@@ -50,6 +50,8 @@ struct LiftInput {
     // The program's functions' effects (register_effects): a call to one of them writes back and reads again only what
     // it may read or write. Without (or with keep_registers), every call syncs every register.
     const EffectsTable* effects = nullptr;
+    bool rr7_camera_update = false;
+    std::vector<uint32_t> rr7_distance_loads;
 };
 
 struct Lifted {

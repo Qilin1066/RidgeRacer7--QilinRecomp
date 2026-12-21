@@ -412,6 +412,20 @@ int main(int argc, char** argv) {
         const Identity other = identify(game, any);
         CHECK(other.code == 3 && has(other.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or another release of Ridge Racer 7."));
     }
+    // An unpinned version of a known regional disc can use a different display title.
+    {
+        for (const auto& [serial, name] : {std::pair{"BCAS20001", "Ridge Racer 7 (Asia)"},
+                                          std::pair{"BCES00009", "Ridge Racer 7 (Europe)"}}) {
+            make_game(game, elf, serial, "02.00", true, true);
+            write(game / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "Localized display title"}, {"TITLE_ID", serial}, {"VERSION", "02.00"}}));
+            for (const std::string_view want : {std::string_view("Ridge Racer 7"), std::string_view(name)}) {
+                const IdentifyOptions regional{.want = want, .builds = supported_builds(), .flash = flash_in_game, .make_program = nullptr};
+                const Identity alternate = identify(game, regional);
+                CHECK(alternate.ok && alternate.title == name && alternate.id == serial && alternate.version == "02.00");
+                CHECK(has(alternate.message, "hasn't been checked"));
+            }
+        }
+    }
     // The disc's data files: one missing, one split in parts as on a FAT32 drive, one empty (GitHub issue 2).
     {
         const fs::path usrdir = game / "PS3_GAME" / "USRDIR";

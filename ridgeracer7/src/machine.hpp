@@ -191,6 +191,8 @@ void set_audio_volume(unsigned percent, bool muted);
 // Widescreen (renderer_set_widescreen): the game's cameras given an aspect `wide` times its 16:9, so that its projection
 // (and what it culls) sees that much wider, the height kept. Before run.
 void set_aspect_patch(float wide);
+void set_draw_distance_patch(unsigned multiplier);
+bool draw_distance_live();
 // Whether this program's cameras' 16:9 is where widescreen looks for it (each known build's place: the USA's and Japan's
 // 01.02, Asia's being Japan's program). Another build is played at 16:9 rather than stopped.
 bool camera_aspect_known(const qilin::Elf& elf);

@@ -25,9 +25,29 @@
 
 namespace qilin::host::cache_file {
 
+namespace {
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+#endif
+
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
 // Road Rage's checked replacement: a unique sibling temporary, synced and
 // closed before replacing the last complete cache. No game data belongs here.
-bool write(const std::filesystem::path& path, std::string_view bytes) {
+template <typename Write>
+bool replace(const std::filesystem::path& path, Write write_contents) {
+    if (!valid_path(path)) return false;
+    std::error_code ec;
+    const auto destination = std::filesystem::absolute(path, ec);
+    if (ec) return false;
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -37,8 +57,7 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
     std::filesystem::path temporary;
     std::FILE* file = nullptr;
     for (unsigned attempt = 0; attempt < 32 && !file; ++attempt) {
-        temporary = path;
-        temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        temporary = destination.parent_path() / (".qilin.tmp.cache." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1)));
 #ifdef _WIN32
         file = _wfopen(temporary.c_str(), L"wbx");
 #else
@@ -47,24 +66,42 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
-    bool ok = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size()) && std::fflush(file) == 0;
+    bool ok;
+    try {
+        ok = write_contents(file) && std::fflush(file) == 0;
+    } catch (...) {
+        std::fclose(file);
+        std::filesystem::remove(temporary, ec);
+        throw;
+    }
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
 #else
-    if (ok) ok = fsync(fileno(file)) == 0;
+    if (ok) ok = sync_descriptor(fileno(file));
 #endif
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
-        ok = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
+        // replaces is held: by another writer's rename to the same name (two at once fail this way on
+        // some volumes every time), a virus scanner or the search indexer reading the new file. Tried
+        // again for up to a second, not for a folder in its place. (One such moment failed the write.)
+        for (int tries = 0;; ++tries) {
+            ok = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            if (ok || tries == 100) break;
+            const DWORD error = GetLastError();
+            const DWORD attributes = GetFileAttributesW(destination.c_str());
+            if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+                (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
+                break;
+            Sleep(10);
+        }
 #else
-        std::error_code ec;
-        std::filesystem::rename(temporary, path, ec);
+        std::filesystem::rename(temporary, destination, ec);
         ok = !ec;
         if (ok) {
-            const auto parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-            const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-            if (directory >= 0) { (void)fsync(directory); close(directory); }
+            const int directory = open(destination.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);  // (not inherited by a program started meanwhile)
+            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif
     }
@@ -75,32 +112,47 @@ bool write(const std::filesystem::path& path, std::string_view bytes) {
     return ok;
 }
 
+bool put(std::FILE* file, std::string_view bytes) {
+    return bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+}
+}  // namespace
+
+bool write(const std::filesystem::path& path, std::string_view bytes) {
+    return replace(path, [&](std::FILE* file) { return put(file, bytes); });
+}
+
+bool write_stream(const std::filesystem::path& path, const std::function<bool(std::FILE*)>& emit) {
+    return emit && replace(path, emit);
+}
+
 // Keep a key journal whole on failure, so the producer can retry every byte
 // without appending a duplicate prefix or a second header after a short write.
 // The renderer's saver serializes journal updates.
 bool append(const std::filesystem::path& path, std::string_view bytes) {
+    if (!valid_path(path)) return false;
     if (bytes.empty()) return true;
     std::error_code ec;
-    const bool exists = std::filesystem::exists(path, ec);
+    const auto destination = std::filesystem::absolute(path, ec);
     if (ec) return false;
-    std::string combined;
-    if (exists) {
-        if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
-        std::ifstream input(path, std::ios::binary);
+    const bool exists = std::filesystem::exists(destination, ec);
+    if (ec) return false;
+    if (!exists) return write(destination, bytes);
+    if (!std::filesystem::is_regular_file(destination, ec) || ec) return false;
+    return replace(destination, [&](std::FILE* file) {
+        std::ifstream input(destination, std::ios::binary);
         if (!input) return false;
         std::array<char, 65536> block;
         for (;;) {
             input.read(block.data(), static_cast<std::streamsize>(block.size()));
-            combined.append(block.data(), static_cast<size_t>(input.gcount()));
-            if (input.bad() || (input.fail() && !input.eof())) return false;
+            if (input.bad() || (input.fail() && !input.eof()) ||
+                !put(file, {block.data(), static_cast<size_t>(input.gcount())})) return false;
             if (input.eof()) break;
         }
+        // Close the original before replacing it on Windows.
         input.clear();
         input.close();
-        if (input.fail()) return false;
-    }
-    combined.append(bytes);
-    return write(path, combined);
+        return !input.fail() && put(file, bytes);
+    });
 }
 
 }  // namespace qilin::host::cache_file

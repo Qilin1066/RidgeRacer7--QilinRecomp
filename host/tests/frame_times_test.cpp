@@ -3,6 +3,7 @@
 #include "qilin/host/audio.hpp"
 
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 
@@ -20,6 +21,13 @@ static bool near(double a, double b) { return std::fabs(a - b) < 1e-3; }
 int main() {
     FrameTimes t;
     check(t.summary().frames == 0 && t.summary().fps == 0, "empty");
+    t.add(std::nan(""));
+    t.add(0);
+    t.add(-1);
+    t.add(std::numeric_limits<double>::denorm_min());
+    t.add(std::numeric_limits<double>::infinity());
+    t.add(std::numeric_limits<double>::max());
+    check(t.size() == 0, "invalid frame times cannot poison the summary");
 
     // 990 frames at 16 ms and 10 at 50 ms: the 1% low is exactly the 50 ms frames.
     for (int i = 0; i < 990; ++i) t.add(16.0);
@@ -30,6 +38,9 @@ int main() {
     check(near(s.low1_fps, 20.0), "1% low");
     check(near(s.low01_fps, 20.0), "0.1% low");
     check(near(s.worst_ms, 50.0), "worst");
+    check(t.summary().worst_ms == s.worst_ms, "a redraw sees the same summary");
+    t.add(54.0);
+    check(t.summary().frames == 1001 && t.summary().worst_ms == 54.0, "a new picture refreshes a cached summary");
 
     // The window rolls: after 1200 more even frames the slow ones are gone.
     for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
@@ -39,6 +50,7 @@ int main() {
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
+    check(t.summary().frames == 0 && t.summary().worst_ms == 0, "clearing a history clears its cached statistics");
     for (int i = 0; i < 9; ++i) t.add(10.0);
     t.add(40.0);
     s = t.summary();
@@ -47,6 +59,29 @@ int main() {
     const auto r = t.recent(3);
     check(r.size() == 3 && r[0] == 10.0f && r[2] == 40.0f, "recent, oldest first");
     check(t.recent(100).size() == 10, "recent clamps");
+
+    t.clear();
+    for (size_t i = 1; i <= FrameTimes::kWindow + 1; ++i) t.add(static_cast<double>(i));
+    std::array<float, 3> sample_buffer{};
+    const auto wrapped = t.recent(sample_buffer);
+    check(wrapped.size() == 3 && wrapped[0] == 1199.0f && wrapped[1] == 1200.0f && wrapped[2] == 1201.0f,
+          "recent copies both sides of the frame history wrap in order");
+
+    {
+        using namespace std::chrono_literals;
+        using qilin::host::SlowestSecond;
+        const SlowestSecond::Clock::time_point start{};
+        SlowestSecond flips;
+        flips.add(start);
+        flips.add(start + 1ms);
+        flips.add(start + 1200ms);
+        check(flips.take() == 0, "a stall contains a full second without a flip");
+        flips.add(start + 2100ms);
+        flips.add(start + 2200ms);
+        flips.add(start + 2200ms);
+        check(flips.take() == 3, "a window includes all flips at its right edge");
+        check(flips.take() == 0, "a report consumes the window it just counted");
+    }
 
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.

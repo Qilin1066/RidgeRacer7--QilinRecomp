@@ -22,22 +22,30 @@
 // the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE, and FFmpeg's planes, in the stream's
 // block order L, R, C, Ls, Rs, LFE (*the blocks' meaning a stated reading*), are put in that order.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <expected>
 #include <optional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
+#include "render_formats.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -59,9 +67,11 @@ void put64(uint32_t at, uint64_t v) { store32(at, static_cast<uint32_t>(v >> 32)
 // end: its bytes, then that many zeroes.
 class Unit {
 public:
-    Unit(const uint8_t* bytes, size_t size) {
+    Unit(const uint8_t* bytes, size_t size) { assign(bytes, size); }
+    void assign(const uint8_t* bytes, size_t size) {
+        bytes_.clear();
         bytes_.reserve(size + AV_INPUT_BUFFER_PADDING_SIZE);
-        bytes_.insert(bytes_.end(), bytes, bytes + size);
+        if (size) bytes_.insert(bytes_.end(), bytes, bytes + size);
         bytes_.resize(size + AV_INPUT_BUFFER_PADDING_SIZE);  // (zeroes)
     }
     uint8_t* data() { return bytes_.data(); }
@@ -82,13 +92,34 @@ void callback(Cpu& c, uint32_t function, A... arguments) {
 // ---------------------------------------------------------------- cellPamf
 
 // The stream types (the game's switch on them: 0 AVC, 1 MPEG-2, 2 ATRAC3plus, 3 LPCM, 4 AC3) and the PAMF codings.
-constexpr uint8_t kTypeMpeg2 = 1, kTypeAtrac3plus = 2;
+constexpr uint8_t kTypeMpeg2 = 1, kTypeAtrac3plus = 2, kUnknownCoding = 255;
+constexpr uint64_t kPamfNotFound = 0x80610501, kPamfInvalid = 0x80610502, kPamfArgument = 0x80610503,
+                   kPamfType = 0x80610504, kPamfVersion = 0x80610505, kPamfStream = 0x80610506;
+constexpr uint32_t kPamfTable = 0x88, kPamfEntrySize = 0x30;
+
+bool guest_field(uint32_t address, uint64_t bytes) {
+    return address && bytes <= (uint64_t{1} << 32) - address;
+}
+
+bool film_type(uint32_t address, uint32_t supported) {
+    return guest_field(address, 4) && load32(address) == supported;
+}
+
+bool film_callback(uint32_t record) {
+    if (!guest_field(record, 8)) return false;
+    const auto descriptor = load32(record);
+    return guest_field(descriptor, 8) && load32(descriptor) != 0;
+}
+
 uint8_t type_of_coding(uint8_t coding) {
     switch (coding) {
     case 0x1b: return 0;
     case 0x02: return kTypeMpeg2;
     case 0xdc: return kTypeAtrac3plus;
-    default: fatal("a film's stream of coding %#x, which this runtime doesn't know", coding);
+    case 0x80: return 3;
+    case 0x81: return 4;
+    case 0xdd: return 5;
+    default: return kUnknownCoding;
     }
 }
 
@@ -97,58 +128,75 @@ uint8_t type_of_coding(uint8_t coding) {
 bool of_type(uint8_t coding, uint8_t type) {
     const uint8_t t = type_of_coding(coding);
     if (type == 20) return t <= kTypeMpeg2;
-    if (type == 21) return t >= kTypeAtrac3plus;
+    if (type == 21) return t >= kTypeAtrac3plus && t <= 4;
     return t == type;
 }
 
 struct Reader {
     uint32_t header = 0;  // the PAMF header, in guest memory
+    uint32_t count = 0;
     int current = -1;     // the stream chosen
 };
 std::mutex g_mutex;  // the readers, demultiplexers and decoders' maps
 std::map<uint32_t, Reader> g_readers;  // by the game's CellPamfReader
 
-uint32_t streams(uint32_t header) { return be16(guest_memory() + header + 0x86); }
-const uint8_t* entry(uint32_t header, uint32_t i) { return guest_memory() + header + 0x88 + 0x30 * i; }
-void check_header(uint32_t header) {
-    if (std::memcmp(guest_memory() + header, "PAMF", 4) != 0) fatal("the game reads a film's header at %08x, which isn't one", header);
+const uint8_t* entry(uint32_t header, uint32_t i) { return guest_memory() + header + kPamfTable + kPamfEntrySize * i; }
+
+uint64_t pamf_sizes(uint32_t header, uint64_t file, uint64_t& offset, uint64_t& size) {
+    if (!guest_field(header, 16)) return kPamfArgument;
+    if (file && file < 16) return kPamfInvalid;
+    const auto* bytes = guest_memory() + header;
+    if (std::memcmp(bytes, "PAMF", 4) != 0) return kPamfType;
+    if (std::memcmp(bytes + 4, "0040", 4) != 0 && std::memcmp(bytes + 4, "0041", 4) != 0) return kPamfVersion;
+    offset = uint64_t{load32(header + 8)} * 2048;
+    size = uint64_t{load32(header + 12)} * 2048;
+    if (!offset || (file && file != offset + size)) return kPamfInvalid;
+    return kOk;
 }
 
 // cellPamfGetHeaderSize(header, file size, uint64_t* size)
 void cellPamfGetHeaderSize(Cpu& c) {
-    const uint32_t header = static_cast<uint32_t>(c.r[3]);
-    check_header(header);
-    put64(static_cast<uint32_t>(c.r[5]), uint64_t{load32(header + 8)} * 2048);
-    c.r[3] = kOk;
+    const auto out = static_cast<uint32_t>(c.r[5]);
+    if (out && !guest_field(out, 8)) { c.r[3] = kPamfArgument; return; }
+    uint64_t offset = 0, size = 0;
+    c.r[3] = pamf_sizes(static_cast<uint32_t>(c.r[3]), c.r[4], offset, size);
+    if (c.r[3] == kOk && out) put64(out, offset);
 }
 // cellPamfGetStreamOffsetAndSize(header, file size, uint64_t* offset, uint64_t* size)
 void cellPamfGetStreamOffsetAndSize(Cpu& c) {
-    const uint32_t header = static_cast<uint32_t>(c.r[3]);
-    check_header(header);
-    put64(static_cast<uint32_t>(c.r[5]), uint64_t{load32(header + 8)} * 2048);
-    put64(static_cast<uint32_t>(c.r[6]), uint64_t{load32(header + 12)} * 2048);
-    c.r[3] = kOk;
+    const auto out = static_cast<uint32_t>(c.r[5]), length = static_cast<uint32_t>(c.r[6]);
+    if ((out && !guest_field(out, 8)) || (length && !guest_field(length, 8))) { c.r[3] = kPamfArgument; return; }
+    uint64_t offset = 0, size = 0;
+    c.r[3] = pamf_sizes(static_cast<uint32_t>(c.r[3]), c.r[4], offset, size);
+    if (c.r[3] != kOk) return;
+    if (out) put64(out, offset);
+    if (length) put64(length, size);
 }
 // cellPamfReaderInitialize(CellPamfReader* reader, header, file size, attribute)
 void cellPamfReaderInitialize(Cpu& c) {
     const uint32_t reader = static_cast<uint32_t>(c.r[3]), header = static_cast<uint32_t>(c.r[4]);
-    check_header(header);
-    if (c.r[6] != 0) fatal("cellPamfReaderInitialize with attribute %llx", static_cast<unsigned long long>(c.r[6]));
+    if (!reader || (c.r[6] & ~uint64_t{3}) || !guest_field(header, kPamfTable)) { c.r[3] = kPamfArgument; return; }
+    uint64_t offset = 0, size = 0;
+    c.r[3] = pamf_sizes(header, c.r[5], offset, size);
+    if (c.r[3] != kOk) return;
+    const auto count = uint32_t{be16(guest_memory() + header + 0x86)};
+    const uint32_t table_end = kPamfTable + kPamfEntrySize * count;
+    if (table_end > offset || !guest_field(header, table_end)) { c.r[3] = kPamfInvalid; return; }
     const std::lock_guard lock(g_mutex);
-    g_readers[reader] = Reader{header, -1};
+    g_readers[reader] = Reader{header, count, count ? 0 : -1};
     c.r[3] = kOk;
 }
-Reader& reader_at(uint32_t address) {
+Reader* reader_at(uint32_t address) {
     const auto it = g_readers.find(address);
-    if (it == g_readers.end()) fatal("a PAMF reader at %08x that was never made", address);
-    return it->second;
+    return it == g_readers.end() ? nullptr : &it->second;
 }
 // The film's first and last presentation times: cellPamfReaderGetPresentationStartTime / EndTime(reader, CellCodecTimeStamp*)
 void presentation_time(Cpu& c, uint32_t offset) {
     const std::lock_guard lock(g_mutex);
-    const Reader& r = reader_at(static_cast<uint32_t>(c.r[3]));
-    const uint8_t* p = guest_memory() + r.header + offset;  // 48 bits
+    const Reader* r = reader_at(static_cast<uint32_t>(c.r[3]));
     const uint32_t at = static_cast<uint32_t>(c.r[4]);
+    if (!r || !guest_field(at, 8)) { c.r[3] = kPamfArgument; return; }
+    const uint8_t* p = guest_memory() + r->header + offset;
     store32(at, be16(p)), store32(at + 4, be32(p + 2));
     c.r[3] = kOk;
 }
@@ -158,11 +206,11 @@ void cellPamfReaderGetPresentationEndTime(Cpu& c) { presentation_time(c, 0x5c); 
 // cellPamfReaderGetNumberOfSpecificStreams(reader, type)
 void cellPamfReaderGetNumberOfSpecificStreams(Cpu& c) {
     const uint8_t type = static_cast<uint8_t>(c.r[4]);
-    if (type > 4 && type != 20 && type != 21) fatal("cellPamfReaderGetNumberOfSpecificStreams for type %u, which this runtime doesn't take yet", type);
     const std::lock_guard lock(g_mutex);
-    const Reader& r = reader_at(static_cast<uint32_t>(c.r[3]));
+    const Reader* r = reader_at(static_cast<uint32_t>(c.r[3]));
+    if (!r || (type > 5 && type != 20 && type != 21)) { c.r[3] = kPamfArgument; return; }
     uint32_t n = 0;
-    for (uint32_t i = 0; i < streams(r.header); ++i) n += of_type(entry(r.header, i)[0], type);
+    for (uint32_t i = 0; i < r->count; ++i) n += of_type(entry(r->header, i)[0], type);
     c.r[3] = n;
 }
 // cellPamfReaderSetStreamWithTypeAndIndex(reader, type, index): the stream's number among all.
@@ -170,29 +218,28 @@ void cellPamfReaderSetStreamWithTypeAndIndex(Cpu& c) {
     const uint8_t type = static_cast<uint8_t>(c.r[4]);
     const uint32_t index = static_cast<uint32_t>(c.r[5]);
     const std::lock_guard lock(g_mutex);
-    Reader& r = reader_at(static_cast<uint32_t>(c.r[3]));
-    for (uint32_t i = 0, k = 0; i < streams(r.header); ++i)
-        if (of_type(entry(r.header, i)[0], type) && k++ == index) {
-            r.current = static_cast<int>(i);
+    Reader* r = reader_at(static_cast<uint32_t>(c.r[3]));
+    if (!r || index >= r->count || (type > 5 && type != 20 && type != 21)) { c.r[3] = kPamfArgument; return; }
+    for (uint32_t i = 0, k = 0; i < r->count; ++i)
+        if (of_type(entry(r->header, i)[0], type) && k++ == index) {
+            r->current = static_cast<int>(i);
             c.r[3] = i;
             return;
         }
-    fatal("cellPamfReaderSetStreamWithTypeAndIndex: no stream %u of type %u", index, type);
-}
-// The chosen stream's channel: its place among the streams of its type.
-uint32_t channel_of(const Reader& r) {
-    const uint8_t type = type_of_coding(entry(r.header, static_cast<uint32_t>(r.current))[0]);
-    uint32_t k = 0;
-    for (int i = 0; i < r.current; ++i) k += type_of_coding(entry(r.header, static_cast<uint32_t>(i))[0]) == type;
-    return k;
+    c.r[3] = kPamfNotFound;
 }
 // cellPamfReaderGetStreamTypeAndChannel(reader, uint8_t* type, uint8_t* channel)
 void cellPamfReaderGetStreamTypeAndChannel(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const Reader& r = reader_at(static_cast<uint32_t>(c.r[3]));
-    if (r.current < 0) fatal("cellPamfReaderGetStreamTypeAndChannel with no stream chosen");
-    guest_memory()[static_cast<uint32_t>(c.r[4])] = type_of_coding(entry(r.header, static_cast<uint32_t>(r.current))[0]);
-    guest_memory()[static_cast<uint32_t>(c.r[5])] = static_cast<uint8_t>(channel_of(r));
+    const Reader* r = reader_at(static_cast<uint32_t>(c.r[3]));
+    if (!r) { c.r[3] = kPamfArgument; return; }
+    if (r->current < 0) { c.r[3] = kPamfNotFound; return; }
+    const auto* stream = entry(r->header, static_cast<uint32_t>(r->current));
+    const uint8_t type = type_of_coding(stream[0]);
+    if (type == kUnknownCoding) { c.r[3] = kPamfStream; return; }
+    const auto out_type = static_cast<uint32_t>(c.r[4]), out_channel = static_cast<uint32_t>(c.r[5]);
+    if (out_type) guest_memory()[out_type] = type;
+    if (out_channel) guest_memory()[out_channel] = stream[type <= kTypeMpeg2 ? 4 : 5] & 15;
     c.r[3] = kOk;
 }
 // cellPamfStreamTypeToEsFilterId(type, channel, CellCodecEsFilterId*): four words, this runtime's own (above): the program
@@ -200,42 +247,53 @@ void cellPamfReaderGetStreamTypeAndChannel(Cpu& c) {
 void cellPamfStreamTypeToEsFilterId(Cpu& c) {
     const uint8_t type = static_cast<uint8_t>(c.r[3]), channel = static_cast<uint8_t>(c.r[4]);
     const uint32_t at = static_cast<uint32_t>(c.r[5]);
-    uint32_t id = 0, sub = 0;
-    if (type == kTypeMpeg2) id = 0xe0u + channel;
+    if (channel >= 16 || !guest_field(at, 16)) { c.r[3] = kPamfArgument; return; }
+    uint32_t id = 0, sub = 0, coding = 0;
+    if (type <= kTypeMpeg2) id = 0xe0u + channel, coding = type == 0;
     else if (type == kTypeAtrac3plus) id = 0xbd, sub = channel;
-    else fatal("cellPamfStreamTypeToEsFilterId for type %u, which this runtime doesn't take yet", type);
-    store32(at, id), store32(at + 4, sub), store32(at + 8, 0), store32(at + 12, 0);
+    else if (type == 3) id = 0xbd, sub = 0x40u + channel;
+    else if (type == 4) id = 0xbd, sub = 0x30u + channel;
+    else if (type == 5) id = 0xbd, sub = 0x20u + channel;
+    else { c.r[3] = kPamfArgument; return; }
+    store32(at, id), store32(at + 4, sub), store32(at + 8, coding), store32(at + 12, 0);
     c.r[3] = kOk;
 }
 // cellPamfReaderGetStreamInfo(reader, info, size)
 void cellPamfReaderGetStreamInfo(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]);
     const std::lock_guard lock(g_mutex);
-    const Reader& r = reader_at(static_cast<uint32_t>(c.r[3]));
-    if (r.current < 0) fatal("cellPamfReaderGetStreamInfo with no stream chosen");
-    const uint8_t* e = entry(r.header, static_cast<uint32_t>(r.current));
-    std::memset(guest_memory() + info, 0, size);
+    const Reader* r = reader_at(static_cast<uint32_t>(c.r[3]));
+    if (!r) { c.r[3] = kPamfArgument; return; }
+    if (r->current < 0) { c.r[3] = kPamfNotFound; return; }
+    const uint8_t* e = entry(r->header, static_cast<uint32_t>(r->current));
     switch (type_of_coding(e[0])) {
     case kTypeMpeg2: {
-        if (size < 14) fatal("cellPamfReaderGetStreamInfo: %u bytes for an MPEG-2 stream's info", size);
+        const uint32_t written = std::min(size, 24u);
+        if (written < 14 || !guest_field(info, written)) { c.r[3] = kPamfArgument; return; }
         uint8_t level;
         switch (e[0x10]) {  // MPEG-2's profile and level
         case 0x48: level = 1; break;
         case 0x46: level = 2; break;
         case 0x44: level = 3; break;
-        default: fatal("a film's MPEG-2 stream of profile and level %#x", e[0x10]);
+        default: level = 255; break;
         }
+        std::memset(guest_memory() + info, 0, written);
         guest_memory()[info] = level;
+        guest_memory()[info + 1] = (e[0x12] >> 7) & 1;
+        guest_memory()[info + 2] = (e[0x12] >> 6) & 1;
         guest_memory()[info + 3] = e[0x12] & 0xf;
         store16(info + 10, be16(e + 0x1c)), store16(info + 12, be16(e + 0x1e));
         break;
     }
-    case kTypeAtrac3plus:
-        if (size < 5) fatal("cellPamfReaderGetStreamInfo: %u bytes for an ATRAC3plus stream's info", size);
+    case kTypeAtrac3plus: {
+        const uint32_t written = std::min(size, 8u);
+        if (written < 5 || !guest_field(info, written)) { c.r[3] = kPamfArgument; return; }
+        std::memset(guest_memory() + info, 0, written);
         store32(info, 48000);  // *the films' sound is taken to be at the music's rate*
         guest_memory()[info + 4] = e[0x12];  // channels (docs/data-files.md)
         break;
-    default: fatal("cellPamfReaderGetStreamInfo for a stream of coding %#x", e[0]);
+    }
+    default: c.r[3] = kPamfStream; return;
     }
     c.r[3] = kOk;
 }
@@ -243,6 +301,9 @@ void cellPamfReaderGetStreamInfo(Cpu& c) {
 // ---------------------------------------------------------------- cellDmux
 
 constexpr uint64_t kVdecEmpty = 0x80610104u;
+constexpr uint64_t kVdecArgument = 0x80610101u, kVdecSequence = 0x80610102u, kVdecAu = 0x80610105u;
+constexpr uint64_t kVdecBusy = 0x80610103u;
+constexpr uint64_t kVdecFatal = 0x80610180u;
 // The demultiplexer's argument error (*as recalled*): what a stream call on a handle never given gets. The game's film
 // player resets and disables both its stream slots when a film ends, the sound one too when it was never enabled, and
 // doesn't look at the answer.
@@ -250,18 +311,23 @@ constexpr uint64_t kDmuxArgument = 0x80610201u;
 // "Empty": no access unit found yet (*by libdmux's codes' order, argument 1, sequence 2, busy 3, empty 4, as libvdec's
 // empty is 0x80610104: to be confirmed against RPCS3*).
 constexpr uint64_t kDmuxEmpty = 0x80610204u;
+constexpr uint64_t kDmuxSequence = 0x80610202u, kDmuxFatal = 0x80610205u;
+constexpr uint64_t kDmuxBusy = 0x80610203u;
+constexpr size_t kInfoSlots = 64;
 
-struct Au {
-    uint32_t address = 0, size = 0;  // in the stream's memory
-    uint32_t info = 0;               // its CellDmuxAuInfo, in guest memory
-};
+static_assert(std::has_single_bit(kInfoSlots));
+
+struct Demuxer;
 struct Es {
-    uint32_t handle = 0, demuxer = 0;
+    uint32_t handle = 0;
+    Demuxer* demuxer = nullptr;  // valid while the stream is registered under g_mutex
     uint32_t id = 0, sub = 0;          // the filter: program stream id and sub-id
     uint32_t memory = 0, memory_size = 0, used_from = 0, used_to = 0;  // a ring of access units in the game's memory
     uint32_t callback = 0, argument = 0, message = 0;
-    std::deque<Au> ready, taken;       // found and not yet got; got and not yet released
-    std::vector<uint8_t> pending;      // the elementary stream not yet cut
+    std::array<uint32_t, kInfoSlots> unit_addresses{};
+    uint32_t ready = 0, taken = 0;     // awaiting delivery and awaiting release
+    std::vector<uint8_t> pending;      // buffered audio, with a consumed prefix retained until compaction
+    size_t pending_from = 0;
     AVCodecParserContext* parser = nullptr;
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
@@ -278,11 +344,14 @@ struct Es {
 };
 struct Demuxer {
     uint32_t handle = 0, callback = 0, argument = 0, message = 0;
-    std::map<uint32_t, std::shared_ptr<Es>> es;  // by handle
-    std::deque<std::pair<uint32_t, uint32_t>> chunks;  // address, size
+    std::vector<std::shared_ptr<Es>> es;  // in handle order
+    struct Chunk { uint32_t address, size; uint64_t user; };
+    std::deque<Chunk> chunks;
+    uint64_t user = 0;  // supplemental information for the chunk in progress
     bool closing = false;
     std::condition_variable changed;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
+    std::thread::id worker;
 };
 std::map<uint32_t, std::shared_ptr<Demuxer>> g_demuxers;
 std::map<uint32_t, std::shared_ptr<Es>> g_es;
@@ -290,7 +359,9 @@ uint32_t g_next_handle = 0x0d000001u;
 
 // Room for an access unit of `size` bytes in the stream's ring, or 0.
 uint32_t ring_room(Es& e, uint32_t size) {
-    if (e.ready.empty() && e.taken.empty()) e.used_from = e.used_to = 0;
+    const uint32_t occupied = e.ready + e.taken;
+    if (occupied >= kInfoSlots) return 0;
+    if (!occupied) e.used_from = e.used_to = 0;
     if (e.used_to >= e.used_from) {
         if (e.memory_size - e.used_to >= size) return e.memory + e.used_to;
         if (e.used_from > size) return e.memory;  // wrap
@@ -299,148 +370,220 @@ uint32_t ring_room(Es& e, uint32_t size) {
     return e.used_from - e.used_to > size ? e.memory + e.used_to : 0;
 }
 
-// One access unit cut from the stream: into the ring (waiting for room), announced to the game.
-void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
-    if (size + 16 > e.memory_size) fatal("a film's access unit of %u bytes, larger than its stream's memory (%u)", size, e.memory_size);
+// One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
+// if the stream resets while waiting, and copy it under the lock before running the guest callback.
+bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
+    if (e.memory_size < 16 || size > e.memory_size - 16) {
+        qilin::rt::log("(film) an access unit of %u bytes exceeds its stream's buffer (%u)", size, e.memory_size);
+        return false;
+    }
     uint32_t at = 0;
-    d.changed.wait(lock, [&] { return d.closing || (at = ring_room(e, size)) != 0; });
-    if (d.closing) return;
+    const uint32_t reset = e.resets;
+    d.changed.wait(lock, [&] { return d.closing || e.disabled || reset != e.resets || (at = ring_room(e, size)) != 0; });
+    if (d.closing || e.disabled || reset != e.resets) return true;
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
-    Au au{at, size, e.info_slots + 32 * (e.next_slot++ % 64)};
-    std::memset(guest_memory() + au.info, 0, 32);
-    store32(au.info, at), store32(au.info + 4, size);
-    e.ready.push_back(au);
+    const auto slot = e.next_slot++ % kInfoSlots;
+    const uint32_t info = e.info_slots + 32 * static_cast<uint32_t>(slot);
+    std::memset(guest_memory() + info, 0, 32);
+    store32(info, at), store32(info + 4, size);
+    e.unit_addresses[slot] = at;
+    ++e.ready;
     store32(e.message, 0);  // an access unit found
+    put64(e.message + 8, d.user);
     lock.unlock();
     callback(cpu, e.callback, d.handle, e.handle, e.message, e.argument);
     lock.lock();
+    return true;
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
-void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock) {
+bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
+    input.assign(data, size);
+    data = input.data();
+    const uint32_t reset = e.resets;
     while (size > 0 || end) {
         uint8_t* out = nullptr;
         int out_size = 0;
         const int used = av_parser_parse2(e.parser, e.parser_context, &out, &out_size, data, static_cast<int>(size), AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-        if (used < 0) fatal("FFmpeg's MPEG video parser fails on a film's stream");
+        if (used < 0 || static_cast<size_t>(used) > size || (!end && !used && !out_size)) {
+            qilin::rt::log("(film) FFmpeg's MPEG video parser could not consume a film's stream");
+            return false;
+        }
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
-            const std::vector<uint8_t> unit(out, out + out_size);  // (the parser's buffer is its own)
-            found(cpu, d, e, unit.data(), static_cast<uint32_t>(unit.size()), lock);
-            if (d.closing || e.disabled) return;
+            if (!found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock)) return false;
+            if (d.closing || e.disabled || e.resets != reset) return true;
         }
         if (end && size == 0 && out_size == 0) break;
     }
+    return true;
 }
 
 // The sound stream's new bytes, cut into frames with their headers.
-void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
+bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
+    if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
+        e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
+        e.pending_from = 0;
+    }
     e.pending.insert(e.pending.end(), data, data + size);
     const uint32_t resets = e.resets;
-    size_t at = 0;
+    size_t at = e.pending_from;
     while (e.pending.size() - at >= 8) {
         const uint8_t* f = e.pending.data() + at;
-        if (f[0] != 0x0f || f[1] != 0xd0) fatal("a film's sound stream has no frame header where one should be");
+        if (f[0] != 0x0f || f[1] != 0xd0) {
+            qilin::rt::log("(film) the audio stream is missing its frame header");
+            e.pending.clear();
+            e.pending_from = 0;
+            return false;
+        }
         const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
         if (e.pending.size() - at < bytes) break;
-        const std::vector<uint8_t> unit(f, f + bytes);  // (found lets go of the lock: the game may reset the stream meanwhile)
-        found(cpu, d, e, unit.data(), bytes, lock);
+        if (!found(cpu, d, e, f, bytes, lock)) {
+            e.pending.clear();
+            e.pending_from = 0;
+            return false;
+        }
         // (Reset meanwhile: what was pending is gone, and `at` is past its end.)
-        if (d.closing || e.disabled || e.resets != resets) return;
+        if (d.closing || e.disabled || e.resets != resets) return true;
         at += bytes;
     }
-    e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(at));
+    if (at == e.pending.size()) {
+        e.pending.clear();
+        at = 0;
+    }
+    e.pending_from = at;
+    return true;
 }
 
-// A chunk of the program stream: its packs, and the packets of the streams enabled.
-void demux_chunk(Cpu& cpu, Demuxer& d, const uint8_t* p, uint32_t size, std::unique_lock<std::mutex>& lock) {
-    std::vector<std::shared_ptr<Es>> streams;  // (kept from packet to packet: its room is used again)
-    uint32_t i = 0;
-    while (i + 4 <= size) {
-        if (be32(p + i) >> 8 != 1) fatal("a film's program stream has no start code at %u of a chunk", i);
-        const uint8_t code = p[i + 3];
+struct ProgramPacket {
+    uint8_t code;
+    std::span<const uint8_t> payload;
+};
+
+// A valid chunk is dispatched only after every packet has been checked.
+std::expected<void, const char*> program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
+    packets.clear();
+    while (input.size() >= 4) {
+        if (be32(input.data()) >> 8 != 1) return std::unexpected("missing start code");
+        const uint8_t code = input[3];
         if (code == 0xba) {  // pack header (MPEG-2): 14 bytes and its stuffing
-            i += 14 + (p[i + 13] & 7);
+            if (input.size() < 14) return std::unexpected("incomplete pack header");
+            const size_t bytes = 14u + (input[13] & 7);
+            if (bytes > input.size()) return std::unexpected("incomplete pack stuffing");
+            input = input.subspan(bytes);
             continue;
         }
-        // (The streams as they are now, held: the game may disable one while its callback runs.)
-        streams.clear();
-        for (const auto& [handle, e] : d.es) streams.push_back(e);
         if (code == 0xb9) {  // the program's end: what the parsers hold is the last access unit
-            for (const auto& e : streams)
-                if (e->parser && !e->disabled) cut(cpu, d, *e, nullptr, 0, true, lock);
-            i += 4;
+            packets.push_back({code, {}});
+            input = input.subspan(4);
             continue;
         }
-        const uint32_t length = be16(p + i + 4);
-        if (i + 6 + length > size) fatal("a film's packet runs past the end of the chunk the game gave (a packet across chunks isn't taken yet)");
+        if (input.size() < 6) return std::unexpected("incomplete packet length");
+        const size_t length = be16(input.data() + 4);
+        if (length > input.size() - 6) return std::unexpected("packet crosses a chunk boundary");
         if (code == 0xe0 + (code & 0xf) || code == 0xbd) {
-            const uint8_t* packet = p + i + 6;
-            const uint32_t payload_at = 3 + packet[2];  // MPEG-2 PES header
-            if (code == 0xbd) {
-                // PAMF's private stream: a sub-stream id, a reserved byte, the offset of the first frame begun here; then frames.
-                const uint8_t* payload = packet + payload_at;
-                for (const auto& e : streams)
-                    if (!e->disabled && e->id == 0xbd && e->sub == payload[0]) cut_sound(cpu, d, *e, payload + 4, length - payload_at - 4, lock);
-            } else {
-                for (const auto& e : streams)
-                    if (!e->disabled && e->id == code) cut(cpu, d, *e, packet + payload_at, length - payload_at, false, lock);
+            const auto packet = input.subspan(6, length);
+            if (length < 3 || packet[2] > length - 3) return std::unexpected("incomplete PES header");
+            const auto payload = packet.subspan(3u + packet[2]);
+            if (code == 0xbd && payload.size() < 4) return std::unexpected("incomplete private audio prefix");
+            packets.push_back({code, payload});
+        }
+        input = input.subspan(6 + length);
+    }
+    if (std::ranges::any_of(input, [](uint8_t byte) { return byte != 0; }))
+        return std::unexpected("incomplete start code");
+    return {};
+}
+
+bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::unique_lock<std::mutex>& lock,
+                 std::vector<ProgramPacket>& packets, std::vector<std::shared_ptr<Es>>& streams, Unit& parser_input) {
+    const auto parsed = program_packets(input, packets);
+    if (!parsed) {
+        qilin::rt::log("film: %s", parsed.error());
+        return false;
+    }
+    for (const auto& [code, payload] : packets) {
+        if (d.closing) break;
+        // Hold the matching streams while guest callbacks can disable them or change the stream list.
+        for (const auto& e : d.es) {
+            const bool matches = code == 0xb9 ? e->parser != nullptr : e->id == code && (code != 0xbd || e->sub == payload[0]);
+            if (matches) streams.push_back(e);
+        }
+        for (const auto& e : streams) {
+            if (d.closing) break;
+            if (e->disabled) continue;
+            const bool ok = code == 0xbd ? cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock)
+                                        : cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input);
+            if (!ok) {
+                streams.clear();
+                return false;
             }
         }
-        i += 6 + length;  // (system header 0xbb, padding 0xbe, private 2 0xbf and streams not enabled: passed over)
+        streams.clear();
     }
+    return true;
 }
+
+// Gives a film thread's guest stack back as it returns (leave_guest_thread), after its lock on g_mutex is let go.
+struct LeaveOnReturn {
+    LeaveOnReturn() = default;
+    LeaveOnReturn(const LeaveOnReturn&) = delete;
+    LeaveOnReturn& operator=(const LeaveOnReturn&) = delete;
+    ~LeaveOnReturn() { leave_guest_thread(); }
+};
 
 void demuxer_thread(std::shared_ptr<Demuxer> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     std::unique_lock lock(g_mutex);
+    d->worker = std::this_thread::get_id();
+    std::vector<ProgramPacket> packets;
+    std::vector<std::shared_ptr<Es>> streams;
+    Unit parser_input(nullptr, 0);
     for (;;) {
         d->changed.wait(lock, [&] { return d->closing || !d->chunks.empty(); });
         if (d->closing) return;
-        const auto [address, size] = d->chunks.front();
-        demux_chunk(cpu, *d, guest_memory() + address, size, lock);
+        const auto [address, size, user] = d->chunks.front();
+        d->user = user;
+        const bool decoded = demux_chunk(cpu, *d, {guest_memory() + address, size}, lock, packets, streams, parser_input);
         if (d->closing) return;
         d->chunks.pop_front();
-        store32(d->message, 0);  // the chunk is done
+        store32(d->message, decoded ? 0 : 1);  // done or fatal input error
+        put64(d->message + 8, user);
         lock.unlock();
         callback(cpu, d->callback, d->handle, d->message, d->argument);
         lock.lock();
     }
 }
 
-std::shared_ptr<Demuxer> demuxer_of(uint32_t handle) {
-    const auto it = g_demuxers.find(handle);
-    if (it == g_demuxers.end()) fatal("a demultiplexer %08x that was never opened", handle);
-    return it->second;
-}
-std::shared_ptr<Es> es_of(uint32_t handle) {
-    const auto it = g_es.find(handle);
-    if (it == g_es.end()) fatal("a demultiplexer's stream %08x that was never enabled", handle);
-    return it->second;
-}
-
 // cellDmuxQueryAttr(CellDmuxType*, CellDmuxAttr* {memory size, version upper, lower}): this demultiplexer keeps nothing
 // in the game's memory but a few messages.
 void cellDmuxQueryAttr(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
-    if (load32(type) != 1) fatal("cellDmuxQueryAttr for stream type %u (only PAMF, 1, is taken)", load32(type));
+    if (!film_type(type, 1) || !guest_field(attr, 12)) { c.r[3] = kDmuxArgument; return; }
     store32(attr, 0x10000), store32(attr + 4, 0), store32(attr + 8, 0);
     c.r[3] = kOk;
 }
 // cellDmuxOpen(CellDmuxType*, CellDmuxResource* {memory, size, ...}, CellDmuxCb* {function, argument}, uint32_t* handle)
 void cellDmuxOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), resource = static_cast<uint32_t>(c.r[4]), cb = static_cast<uint32_t>(c.r[5]);
-    if (load32(type) != 1) fatal("cellDmuxOpen for stream type %u (only PAMF, 1, is taken)", load32(type));
+    const uint32_t result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, 1) || !guest_field(resource, 4) || !film_callback(cb) || !guest_field(result, 4)) {
+        c.r[3] = kDmuxArgument;
+        return;
+    }
+    const uint32_t message = load32(resource);
+    if (!guest_field(message, 16)) { c.r[3] = kDmuxArgument; return; }
     auto d = std::make_shared<Demuxer>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
-    d->message = load32(resource);  // (16 bytes of the memory the game gave)
+    d->message = message;
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_demuxers[d->handle] = d;
     d->thread = GuestThread([d] { demuxer_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellDmuxClose(handle)
@@ -448,7 +591,10 @@ void cellDmuxClose(Cpu& c) {
     std::shared_ptr<Demuxer> d;
     {
         const std::lock_guard lock(g_mutex);
-        d = demuxer_of(static_cast<uint32_t>(c.r[3]));
+        const auto it = g_demuxers.find(static_cast<uint32_t>(c.r[3]));
+        if (it == g_demuxers.end()) { c.r[3] = kDmuxArgument; return; }
+        d = it->second;
+        if (d->closing || d->worker == std::this_thread::get_id()) { c.r[3] = kDmuxSequence; return; }
         d->closing = true;
         d->changed.notify_all();
     }
@@ -457,9 +603,9 @@ void cellDmuxClose(Cpu& c) {
         d->thread.join();
     }
     const std::lock_guard lock(g_mutex);
-    for (auto& [handle, e] : d->es) {
+    for (const auto& e : d->es) {
         e->disabled = true;
-        g_es.erase(handle);
+        g_es.erase(e->handle);
     }
     g_demuxers.erase(d->handle);
     c.r[3] = kOk;
@@ -467,140 +613,219 @@ void cellDmuxClose(Cpu& c) {
 // cellDmuxSetStream(handle, address, size, discontinuity, user data): demultiplexed on the demultiplexer's thread.
 void cellDmuxSetStream(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const auto d = demuxer_of(static_cast<uint32_t>(c.r[3]));
-    d->chunks.emplace_back(static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]));
+    const auto it = g_demuxers.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_demuxers.end()) { c.r[3] = kDmuxArgument; return; }
+    const auto& d = it->second;
+    if (d->closing) { c.r[3] = kDmuxSequence; return; }
+    const auto address = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]);
+    if (!address || !size || uint64_t{address} + size > (uint64_t{1} << 32)) { c.r[3] = kDmuxArgument; return; }
+    if (!d->chunks.empty()) { c.r[3] = kDmuxBusy; return; }
+    d->chunks.push_back({address, size, c.r[7]});
     d->changed.notify_all();
     c.r[3] = kOk;
 }
 // cellDmuxQueryEsAttr(type, filter, specific info, CellDmuxEsAttr* {memory size}): room for a few pictures.
 void cellDmuxQueryEsAttr(Cpu& c) {
-    store32(static_cast<uint32_t>(c.r[6]), 4u << 20);
+    const uint32_t attr = static_cast<uint32_t>(c.r[6]);
+    if (!guest_field(attr, 4)) { c.r[3] = kDmuxArgument; return; }
+    store32(attr, 4u << 20);
     c.r[3] = kOk;
 }
 // cellDmuxEnableEs(handle, filter, CellDmuxEsResource* {memory, size}, CellDmuxEsCb* {function, argument}, specific info, uint32_t* es handle)
 void cellDmuxEnableEs(Cpu& c) {
     const uint32_t filter = static_cast<uint32_t>(c.r[4]), resource = static_cast<uint32_t>(c.r[5]), cb = static_cast<uint32_t>(c.r[6]);
+    const uint32_t result = static_cast<uint32_t>(c.r[8]);
+    if (!guest_field(filter, 16) || !guest_field(resource, 8) || !film_callback(cb) || !guest_field(result, 4)) {
+        c.r[3] = kDmuxArgument;
+        return;
+    }
     auto e = std::make_shared<Es>();
     e->id = load32(filter), e->sub = load32(filter + 4);
-    if (e->id != 0xbd && (e->id & 0xf0) != 0xe0) fatal("cellDmuxEnableEs with filter %08x %08x, which isn't one of cellPamfStreamTypeToEsFilterId's", e->id, e->sub);
+    const bool mpeg2 = e->id >= 0xe0 && e->id <= 0xef && load32(filter + 8) == 0;
+    const bool atrac = e->id == 0xbd && e->sub < 16;
+    if (!mpeg2 && !atrac) { c.r[3] = kDmuxArgument; return; }
     e->memory = load32(resource), e->memory_size = load32(resource + 4);
+    if (!e->memory || e->memory_size <= 16 || uint64_t{e->memory} + e->memory_size > (uint64_t{1} << 32)) {
+        c.r[3] = kDmuxArgument;
+        return;
+    }
     e->callback = load32(cb), e->argument = load32(cb + 4);
+    const std::lock_guard lock(g_mutex);
+    const auto it = g_demuxers.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_demuxers.end()) { c.r[3] = kDmuxArgument; return; }
+    const auto& d = it->second;
+    if (d->closing) { c.r[3] = kDmuxSequence; return; }
     // The stream's own records: its message and 64 access units' infos, from the runtime's memory.
-    e->message = allocate(16 + 64 * 32, 16);
+    e->message = allocate(16 + static_cast<uint32_t>(kInfoSlots) * 32, 16);
     e->info_slots = e->message + 16;
     if (e->id != 0xbd) {
         e->parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
         e->parser_context = avcodec_alloc_context3(nullptr);
         if (!e->parser || !e->parser_context) fatal("FFmpeg's MPEG video parser can't be made");
     }
-    const std::lock_guard lock(g_mutex);
-    const auto d = demuxer_of(static_cast<uint32_t>(c.r[3]));
     e->handle = g_next_handle++;
-    e->demuxer = d->handle;
-    d->es[e->handle] = e;
+    e->demuxer = d.get();
+    const auto position = std::ranges::lower_bound(d->es, e->handle, {}, &Es::handle);
+    if (position != d->es.end() && (*position)->handle == e->handle) *position = e;
+    else d->es.insert(position, e);
     g_es[e->handle] = e;
-    store32(static_cast<uint32_t>(c.r[8]), e->handle);
+    store32(result, e->handle);
     c.r[3] = kOk;
 }
 // cellDmuxDisableEs(es), cellDmuxResetEs(es): its access units dropped (and with Disable, the stream).
 void cellDmuxResetEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    e->dropped += static_cast<uint32_t>(e->taken.size());
-    e->ready.clear(), e->taken.clear(), e->pending.clear();
-    ++e->resets;
+    const auto& e = it->second;
     if (e->parser) {
+        auto* parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
+        if (!parser) { c.r[3] = kDmuxFatal; return; }
         av_parser_close(e->parser);
-        e->parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
+        e->parser = parser;
     }
-    demuxer_of(e->demuxer)->changed.notify_all();
+    e->dropped += e->taken;
+    e->ready = e->taken = 0;
+    e->pending.clear();
+    e->pending_from = 0;
+    ++e->resets;
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 void cellDmuxDisableEs(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_es.contains(static_cast<uint32_t>(c.r[3]))) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) {
         c.r[3] = kDmuxArgument;
         return;
     }
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    const auto d = demuxer_of(e->demuxer);
+    const auto& e = it->second;
+    Demuxer& d = *e->demuxer;
     e->disabled = true;
-    d->es.erase(e->handle);
-    g_es.erase(e->handle);
-    d->changed.notify_all();
+    std::erase(d.es, e);
+    g_es.erase(it);
+    d.changed.notify_all();
     c.r[3] = kOk;
 }
 // cellDmuxGetAu(es, CellDmuxAuInfo** info, void** specific info): the next access unit found, now the game's.
 void cellDmuxGetAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    const auto info = static_cast<uint32_t>(c.r[4]), specific = static_cast<uint32_t>(c.r[5]);
+    if (it == g_es.end() || !info || info > UINT32_MAX - 3 || specific > UINT32_MAX - 3) { c.r[3] = kDmuxArgument; return; }
+    const auto& e = it->second;
     // None found (yet, or no longer: the game resets the stream when a film is skipped, and may ask once more): empty, as
     // the library answers. (This stopped the game here once, in one run of four, as a film was skipped.)
-    if (e->ready.empty()) {
+    if (!e->ready) {
         c.r[3] = kDmuxEmpty;
         return;
     }
-    const Au au = e->ready.front();
-    e->ready.pop_front();
-    e->taken.push_back(au);
-    store32(static_cast<uint32_t>(c.r[4]), au.info);
-    if (c.r[5]) store32(static_cast<uint32_t>(c.r[5]), 0);
+    const uint32_t slot = (e->next_slot - e->ready) % kInfoSlots;
+    --e->ready;
+    ++e->taken;
+    store32(info, e->info_slots + 32 * slot);
+    if (specific) store32(specific, 0);
     c.r[3] = kOk;
 }
 // cellDmuxReleaseAu(es): the oldest access unit got is done with; its room in the ring is free.
 void cellDmuxReleaseAu(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const auto e = es_of(static_cast<uint32_t>(c.r[3]));
-    if (e->taken.empty()) {
+    const auto it = g_es.find(static_cast<uint32_t>(c.r[3]));
+    if (it == g_es.end()) { c.r[3] = kDmuxArgument; return; }
+    const auto& e = it->second;
+    if (!e->taken) {
         // One the game got before it reset the stream, which dropped it: its room is free already. (The game's player can
         // reset as it skips a film while its decoding thread still holds a unit: seen once in a scripted run through the
         // menus, which stopped here.) Only when none got since is outstanding: taking the count first would, if the game
         // ever let a dropped unit go unreleased, swallow a later unit's release and leave the ring full for good, where
         // this way at worst one unit got after the reset is freed a release early.
-        if (!e->dropped) fatal("cellDmuxReleaseAu with no access unit got");
+        if (!e->dropped) { c.r[3] = kDmuxSequence; return; }
         --e->dropped;
         c.r[3] = kOk;
         return;
     }
-    e->taken.pop_front();
-    const Au* next = !e->taken.empty() ? &e->taken.front() : !e->ready.empty() ? &e->ready.front() : nullptr;
-    e->used_from = next ? next->address - e->memory : e->used_to;
-    demuxer_of(e->demuxer)->changed.notify_all();
+    --e->taken;
+    const uint32_t occupied = e->taken + e->ready;
+    e->used_from = occupied ? e->unit_addresses[(e->next_slot - occupied) % kInfoSlots] - e->memory : e->used_to;
+    e->demuxer->changed.notify_all();
     c.r[3] = kOk;
 }
 
 // ---------------------------------------------------------------- libvdec
 
-struct Picture {
-    uint32_t width = 0, height = 0;
-    std::vector<uint8_t> y, u, v;  // 4:2:0, rows packed
+struct FreeFrame {
+    void operator()(AVFrame* frame) const { av_frame_free(&frame); }
 };
+using Picture = std::unique_ptr<AVFrame, FreeFrame>;
+
+bool plane_has_rows(const AVFrame& frame, unsigned index, uint32_t width) {
+    const auto stride = static_cast<std::ptrdiff_t>(frame.linesize[index]);
+    return frame.data[index] && (stride < 0 ? -stride : stride) >= std::ptrdiff_t{width};
+}
+const uint8_t* picture_row(const AVFrame& frame, unsigned plane, uint32_t row) {
+    return frame.data[plane] + std::ptrdiff_t{row} * frame.linesize[plane];
+}
+uint64_t picture_yuv_bytes(uint32_t width, uint32_t height) {
+    return uint64_t{width} * height + 2 * uint64_t{(width + 1) / 2} * ((height + 1) / 2);
+}
+void copy_picture_plane(const AVFrame& frame, unsigned plane, uint32_t width, size_t bytes, uint8_t* out) {
+    if (frame.linesize[plane] == static_cast<int>(width)) {
+        std::memcpy(out, frame.data[plane], bytes);
+        return;
+    }
+    for (uint32_t row = 0; bytes; ++row) {
+        const size_t copy = std::min<size_t>(width, bytes);
+        std::memcpy(out, picture_row(frame, plane, row), copy);
+        out += copy, bytes -= copy;
+    }
+}
 struct Decoder {
     uint32_t handle = 0, callback = 0, argument = 0;
     uint32_t item = 0;  // the CellVdecPicItem and its CellVdecMpeg2Info, in the runtime's memory
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;  // access units to decode
+    uint32_t pending_units = 0;  // includes the unit currently being decoded
+    std::optional<Unit> spare_unit;
     std::deque<Picture> pictures;
+    std::vector<Picture> spare_pictures;
     bool closing = false;
     bool ending = false;  // cellVdecEndSeq: once the units queued are decoded, the rest drained and "sequence done" sent
     std::condition_variable changed;
+    std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
+constexpr uint32_t kVideoCommandDepth = 4;
+constexpr size_t kLargestRecycledVideoUnit = 2u << 20;
+
+Picture take_picture_buffer(Decoder& d) {
+    {
+        const std::lock_guard lock(g_mutex);
+        if (!d.spare_pictures.empty()) {
+            Picture p = std::move(d.spare_pictures.back());
+            d.spare_pictures.pop_back();
+            return p;
+        }
+    }
+    return Picture(av_frame_alloc());
+}
 
 void decoder_thread(std::shared_ptr<Decoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
+    if (!packet || !frame) fatal("FFmpeg could not allocate the film picture decoder's buffers");
     std::unique_lock lock(g_mutex);
+    d->worker = std::this_thread::get_id();
+    std::vector<Picture> out;
     for (;;) {
         d->changed.wait(lock, [&] {
             return d->closing || (!d->units.empty() && d->pictures.size() < kMostPictures) || (d->ending && d->units.empty());
@@ -614,26 +839,47 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             d->units.pop_front();
         }
         lock.unlock();
-        if (draining) {
-            if (avcodec_send_packet(d->context, nullptr) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's end");
-        } else {
+        if (!draining) {
             packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
-            if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's access unit");
         }
-        std::vector<Picture> out;
-        while (avcodec_receive_frame(d->context, frame) == 0) {
-            if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
-            Picture p{static_cast<uint32_t>(frame->width), static_cast<uint32_t>(frame->height), {}, {}, {}};
-            const auto plane = [&](int k, uint32_t w, uint32_t h, std::vector<uint8_t>& to) {
-                to.resize(size_t{w} * h);
-                for (uint32_t row = 0; row < h; ++row) std::memcpy(to.data() + size_t{row} * w, frame->data[k] + size_t{row} * static_cast<size_t>(frame->linesize[k]), w);
-            };
-            plane(0, p.width, p.height, p.y);
-            plane(1, (p.width + 1) / 2, (p.height + 1) / 2, p.u);
-            plane(2, (p.width + 1) / 2, (p.height + 1) / 2, p.v);
+        const int sent = avcodec_send_packet(d->context, draining ? nullptr : packet);
+        int received = 0;
+        while (sent >= 0 && (received = avcodec_receive_frame(d->context, frame)) == 0) {
+            if (frame->format != AV_PIX_FMT_YUV420P || frame->width <= 0 || frame->height <= 0) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
+            const uint32_t width = static_cast<uint32_t>(frame->width), chroma_width = (width + 1) / 2;
+            if (!plane_has_rows(*frame, 0, width) || !plane_has_rows(*frame, 1, chroma_width) ||
+                !plane_has_rows(*frame, 2, chroma_width)) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
+            Picture p = take_picture_buffer(*d);
+            if (!p) {
+                received = AVERROR(ENOMEM);
+                break;
+            }
+            // Preserve the decoder's reference-counted planes until the guest consumes this picture.
+            av_frame_move_ref(p.get(), frame);
             out.push_back(std::move(p));
         }
-        if (!draining) callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (!draining) {
+            {
+                const std::lock_guard storage_lock(g_mutex);
+                if (!d->spare_unit && unit->size() <= kLargestRecycledVideoUnit) d->spare_unit.emplace(std::move(*unit));
+                --d->pending_units;
+            }
+            callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        }
+        if ((sent < 0 && !(draining && sent == AVERROR_EOF)) ||
+            (sent >= 0 && received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
+            qilin::rt::log("(film) MPEG-2 could not decode a video access unit or drain (%d)", sent < 0 ? sent : received);
+            out.clear();
+            av_frame_unref(frame);
+            if (!draining) avcodec_flush_buffers(d->context);
+            callback(cpu, d->callback, d->handle, 3, kVdecFatal, d->argument);
+        }
         for (Picture& p : out) {
             {
                 const std::lock_guard picture_lock(g_mutex);
@@ -641,6 +887,7 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             }
             callback(cpu, d->callback, d->handle, 1, 0, d->argument);  // a picture out
         }
+        out.clear();
         if (draining) {
             avcodec_flush_buffers(d->context);  // (ready for another sequence)
             {
@@ -656,26 +903,27 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
 }
 
 std::shared_ptr<Decoder> decoder_of(uint32_t handle) {
+    // (None: the library's argument error, as the demultiplexer's calls answer. A handle closed already, or never opened,
+    // stopped the game, and two closes at once joined its thread twice.)
     const auto it = g_decoders.find(handle);
-    if (it == g_decoders.end()) fatal("a picture decoder %08x that was never opened", handle);
+    if (it == g_decoders.end()) {
+        qilin::rt::log("(film) a picture decoder %08x that isn't open: the game is told so", handle);
+        return nullptr;
+    }
     return it->second;
 }
 
-// The codec types (the SDK's, *as recalled*: 0 MPEG-2): only MPEG-2 is taken, and anything else stops the game by number.
-void check_codec(uint32_t type) {
-    if (load32(type) != 0) fatal("the game opens a picture decoder for codec type %u (only MPEG-2, taken to be 0, is provided)", load32(type));
-}
 // cellVdecQueryAttr(CellVdecType* {codec, profile and level}, CellVdecAttr* {memory size, command depth, version upper, lower})
 void cellVdecQueryAttr(Cpu& c) {
-    check_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t attr = static_cast<uint32_t>(c.r[4]);
-    store32(attr, 0x10000), store32(attr + 4, 4), store32(attr + 8, 0), store32(attr + 12, 0);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
+    if (!film_type(type, 0) || !guest_field(attr, 16)) { c.r[3] = kVdecArgument; return; }
+    store32(attr, 0x10000), store32(attr + 4, kVideoCommandDepth), store32(attr + 8, 0), store32(attr + 12, 0);
     c.r[3] = kOk;
 }
 // cellVdecOpen(type, CellVdecResource*, CellVdecCb* {function, argument}, uint32_t* handle)
 void cellVdecOpen(Cpu& c) {
-    check_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t cb = static_cast<uint32_t>(c.r[5]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, 0) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kVdecArgument; return; }
     auto d = std::make_shared<Decoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(256, 16);
@@ -686,20 +934,23 @@ void cellVdecOpen(Cpu& c) {
     d->handle = g_next_handle++;
     g_decoders[d->handle] = d;
     d->thread = GuestThread([d] { decoder_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellVdecStartSeq(handle)
 void cellVdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    decoder_of(static_cast<uint32_t>(c.r[3]));
-    c.r[3] = kOk;
+    const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
+    c.r[3] = (d->closing || d->ending) ? kVdecSequence : kOk;
 }
 // cellVdecEndSeq(handle): the sequence ends once what was given is decoded; the callback then gets "sequence done" (2).
 // (The European disc's film player calls it; the others close the decoder straight away.)
 void cellVdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -710,6 +961,9 @@ void cellVdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = decoder_of(static_cast<uint32_t>(c.r[3]));
+        if (!d || d->closing) { c.r[3] = kVdecArgument; return; }
+        // A callback runs on this worker. Joining it here would wait for the callback itself.
+        if (d->worker == std::this_thread::get_id()) { c.r[3] = kVdecSequence; return; }
         d->closing = true;
         d->changed.notify_all();
     }
@@ -725,97 +979,152 @@ void cellVdecClose(Cpu& c) {
 // cellVdecDecodeAu(handle, mode, CellVdecAuInfo* {address, size, ...}): copied now (the game releases it once done).
 void cellVdecDecodeAu(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[5]);
-    if (c.r[4] != 0) fatal("cellVdecDecodeAu in mode %llu (only normal decoding, 0, is taken)", static_cast<unsigned long long>(c.r[4]));
+    if (c.r[4] != 0 || !guest_field(info, 8)) { c.r[3] = kVdecArgument; return; }
     const uint32_t address = load32(info), size = load32(info + 4);
+    if (!size || size > INT32_MAX || !guest_field(address, size)) { c.r[3] = kVdecAu; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
-    d->units.emplace_back(guest_memory() + address, size);
+    if (!d) { c.r[3] = kVdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
+    if (d->pending_units >= kVideoCommandDepth) { c.r[3] = kVdecBusy; return; }
+    if (d->spare_unit && size <= kLargestRecycledVideoUnit) {
+        d->spare_unit->assign(guest_memory() + address, size);
+        d->units.push_back(std::move(*d->spare_unit));
+        d->spare_unit.reset();
+    } else {
+        d->units.emplace_back(guest_memory() + address, size);
+    }
+    ++d->pending_units;
     d->changed.notify_all();
     c.r[3] = kOk;
 }
 // cellVdecGetPicItem(handle, const CellVdecPicItem** item): the next picture's item.
 void cellVdecGetPicItem(Cpu& c) {
     const std::lock_guard lock(g_mutex);
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!guest_field(out, 4)) { c.r[3] = kVdecArgument; return; }
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kVdecArgument; return; }
     if (d->pictures.empty()) {
         c.r[3] = kVdecEmpty;
         return;
     }
-    const Picture& p = d->pictures.front();
+    const AVFrame& p = *d->pictures.front();
     const uint32_t item = d->item, info = d->item + 128;
     std::memset(guest_memory() + item, 0, 256);
-    store32(item + 8, p.width * p.height * 3 / 2);  // its size as 4:2:0
+    store32(item + 8, static_cast<uint32_t>(picture_yuv_bytes(static_cast<uint32_t>(p.width), static_cast<uint32_t>(p.height))));
     store32(item + 12, 1);                          // from one access unit
     store32(item + 72, info);
     store16(info, static_cast<uint16_t>(p.width)), store16(info + 2, static_cast<uint16_t>(p.height));
-    store32(static_cast<uint32_t>(c.r[4]), item);
+    store32(out, item);
     c.r[3] = kOk;
 }
 // A picture as A, R, G, B bytes, rows packed: YUV taken as limited range, in fixed point with 16 bits of fraction, BT.601
-// (matrix 0) or BT.709 (1); chroma from the nearest sample (*a stated choice, for speed*). A row at a time, each pixel
-// stored as one word (the same bytes as the pixel-by-pixel loop before it, checked on random pictures and every Y, U, V).
-void to_argb(const Picture& p, uint32_t matrix, uint8_t alpha, uint8_t* to) {
-    const int32_t ry = 76309, rv = matrix ? 117489 : 104597, gu = matrix ? -13975 : -25675, gv = matrix ? -34925 : -53279, bu = matrix ? 138438 : 132201;
+// (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
+void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
+    constexpr int32_t ry = 76309;
+    struct ChromaTerms { int32_t color, green; };
+    struct ChromaMatrix { std::array<ChromaTerms, 256> u, v; };
+    static constexpr auto matrices = [] {
+        std::array<ChromaMatrix, 2> tables{};
+        for (int32_t byte = 0; byte < 256; ++byte) {
+            const int32_t offset = byte - 128;
+            const auto i = static_cast<size_t>(byte);
+            tables[0].u[i] = {132201 * offset, -25675 * offset};
+            tables[0].v[i] = {104597 * offset, -53279 * offset};
+            tables[1].u[i] = {138438 * offset, -13975 * offset};
+            tables[1].v[i] = {117489 * offset, -34925 * offset};
+        }
+        return tables;
+    }();
+    const ChromaMatrix& terms = matrices[matrix != 0];
     const auto clamp = [](int32_t v) { return static_cast<uint32_t>(std::clamp(v, 0, 255)); };
-    const uint32_t cw = (p.width + 1) / 2;
-    // (A pixel's four bytes as one word in the host's order.)
+    const uint32_t width = static_cast<uint32_t>(p.width);
     constexpr bool kLittle = std::endian::native == std::endian::little;
     const auto word = [](uint32_t a, uint32_t r, uint32_t g, uint32_t b) {
         return kLittle ? a | r << 8 | g << 16 | b << 24 : a << 24 | r << 16 | g << 8 | b;
     };
-    for (uint32_t y = 0; y < p.height; ++y) {
-        const uint8_t* const luma = p.y.data() + size_t{y} * p.width;
-        const uint8_t* const u = p.u.data() + size_t{y / 2} * cw;
-        const uint8_t* const v = p.v.data() + size_t{y / 2} * cw;
-        uint8_t* const row = to + size_t{y} * p.width * 4;
-        for (uint32_t x = 0; x < p.width; ++x) {
-            const int32_t Y = (luma[x] - 16) * ry, U = u[x / 2] - 128, V = v[x / 2] - 128;
-            const uint32_t q = word(alpha, clamp((Y + rv * V + 32768) >> 16), clamp((Y + gu * U + gv * V + 32768) >> 16), clamp((Y + bu * U + 32768) >> 16));
-            std::memcpy(row + size_t{x} * 4, &q, 4);
+    // In 4:2:0 both luma rows use the same chroma coefficients.
+    const auto convert = [&]<unsigned Rows>(uint32_t y) {
+        std::array<const uint8_t*, Rows> luma;
+        std::array<uint8_t*, Rows> output;
+        for (unsigned i = 0; i < Rows; ++i) {
+            luma[i] = picture_row(p, 0, y + i);
+            output[i] = to + size_t{y + i} * width * 4;
         }
-    }
+        const uint8_t* const u = picture_row(p, 1, y / 2);
+        const uint8_t* const v = picture_row(p, 2, y / 2);
+        uint32_t x = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i y_scale_low = _mm_set1_epi32(ry - (1 << 16));
+        const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
+        const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
+        for (; x + 3 < width; x += 4) {
+            const auto u0 = terms.u[u[x / 2]], u1 = terms.u[u[x / 2 + 1]];
+            const auto v0 = terms.v[v[x / 2]], v1 = terms.v[v[x / 2 + 1]];
+            const auto coefficients = [](int32_t first, int32_t second) {
+                return _mm_set_epi32(second, second, first, first);
+            };
+            const __m128i red_uv = coefficients(v0.color, v1.color);
+            const __m128i green_uv = coefficients(u0.green + v0.green, u1.green + v1.green);
+            const __m128i blue_uv = coefficients(u0.color, u1.color);
+            for (unsigned i = 0; i < Rows; ++i) {
+                int32_t packed_y;
+                std::memcpy(&packed_y, luma[i] + x, 4);
+                const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
+                const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
+                // The scale is 65536 plus a signed 16-bit factor, and each y32 high halfword is zero.
+                const __m128i y_term = _mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_scale_low));
+                const __m128i y_round = _mm_add_epi32(y_term, y_offset);
+                const auto channel = [&](const __m128i chroma) {
+                    return _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
+                };
+                const __m128i red_green = _mm_packus_epi16(_mm_packs_epi32(channel(red_uv), channel(green_uv)), zero);
+                const __m128i blues = _mm_packus_epi16(_mm_packs_epi32(channel(blue_uv), zero), zero);
+                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, red_green),
+                                                       _mm_unpacklo_epi8(_mm_srli_si128(red_green, 4), blues));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(output[i] + size_t{x} * 4), argb);
+            }
+        }
+#endif
+        for (; x < width; ++x) {
+            const auto U = terms.u[u[x / 2]], V = terms.v[v[x / 2]];
+            const int32_t red = V.color + 32768, green = U.green + V.green + 32768, blue = U.color + 32768;
+            for (unsigned i = 0; i < Rows; ++i) {
+                const int32_t Y = (luma[i][x] - 16) * ry;
+                const uint32_t q = word(alpha, clamp((Y + red) >> 16), clamp((Y + green) >> 16), clamp((Y + blue) >> 16));
+                std::memcpy(output[i] + size_t{x} * 4, &q, 4);
+            }
+        }
+    };
+    uint32_t row = 0;
+    for (; row + 1 < rows; row += 2) convert.template operator()<2>(row);
+    if (row < rows) convert.template operator()<1>(row);
 }
 
-// cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.
-// YUV is taken as limited range; chroma is taken from the nearest sample (*a stated choice, for speed*).
-void cellVdecGetPicture(Cpu& c) {
-    const uint32_t format = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
-    Picture p;
-    {
-        const std::lock_guard lock(g_mutex);
-        const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
-        if (d->pictures.empty()) {
-            c.r[3] = kVdecEmpty;
-            return;
-        }
-        p = std::move(d->pictures.front());
-        d->pictures.pop_front();
-        d->changed.notify_all();  // (room for the next)
-    }
-    c.r[3] = kOk;
-    if (!out) return;  // dropped
-    const uint32_t type = load32(format), matrix = load32(format + 4);
-    const uint8_t alpha = guest_memory()[format + 8];
-    if (type != 0 && type != 3) fatal("cellVdecGetPicture in format %u into a buffer (ARGB, 0, and YUV 4:2:0 planar, 3, are taken)", type);
-    if (type == 0 && matrix > 1) fatal("cellVdecGetPicture with colour matrix %u", matrix);  // (planar YUV has none: the game leaves it unset)
+void write_picture(const AVFrame& p, uint32_t type, uint32_t matrix, uint8_t alpha, uint32_t out) {
     // The picture is written by the host, not the game: one larger than the game's block (in the heap) would run past it,
     // into memory not the game's, and stop it there (once, in one run of four, as a film started; why is not yet known).
     // Written only as far as the block goes, and told.
-    uint64_t bytes = type == 3 ? p.y.size() + p.u.size() + p.v.size() : uint64_t{p.width} * p.height * 4;
-    if (const uint64_t room = heap_room(out); room < bytes) {
+    const uint32_t width = static_cast<uint32_t>(p.width), height = static_cast<uint32_t>(p.height);
+    const uint64_t luma_bytes = uint64_t{width} * height;
+    uint32_t rows = height;
+    uint64_t bytes = type == 3 ? picture_yuv_bytes(width, height) : luma_bytes * 4;
+    if (const uint64_t room = std::min(heap_room(out), (uint64_t{1} << 32) - out); room < bytes) {
         static std::atomic<int> told{0};
         if (told.fetch_add(1) < 8)
             qilin::rt::log("(film) cellVdecGetPicture: a %ux%u picture (%llu bytes, format %u) into %08x, %llu bytes before its block ends: cut short",
                            p.width, p.height, static_cast<unsigned long long>(bytes), type, out, static_cast<unsigned long long>(room));
         if (type == 3) {
-            bytes = std::min<uint64_t>(room, p.y.size());
+            bytes = std::min(room, luma_bytes);
             if (bytes == 0) return;
             const RendererGuestWrite write(out, bytes);
-            std::memcpy(guest_memory() + out, p.y.data(), bytes);
+            copy_picture_plane(p, 0, width, static_cast<size_t>(bytes), guest_memory() + out);
             return;
         }
-        p.height = static_cast<uint32_t>(room / (uint64_t{p.width} * 4));
-        bytes = uint64_t{p.width} * p.height * 4;
+        rows = static_cast<uint32_t>(room / (uint64_t{width} * 4));
+        bytes = uint64_t{width} * rows * 4;
     }
     // Video frames are also textures. Prepare the entire destination before a
     // native copy/conversion, and keep it writable until finished: it may be
@@ -826,18 +1135,63 @@ void cellVdecGetPicture(Cpu& c) {
     if (type == 3) {
         // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
         uint8_t* to = guest_memory() + out;
-        std::memcpy(to, p.y.data(), p.y.size());
-        std::memcpy(to + p.y.size(), p.u.data(), p.u.size());
-        std::memcpy(to + p.y.size() + p.u.size(), p.v.data(), p.v.size());
+        const uint32_t chroma_width = (width + 1) / 2;
+        const size_t chroma_bytes = size_t{chroma_width} * ((height + 1) / 2);
+        const auto y_bytes = static_cast<size_t>(luma_bytes);
+        copy_picture_plane(p, 0, width, y_bytes, to);
+        copy_picture_plane(p, 1, chroma_width, chroma_bytes, to + y_bytes);
+        copy_picture_plane(p, 2, chroma_width, chroma_bytes, to + y_bytes + chroma_bytes);
         return;
     }
-    to_argb(p, matrix, alpha, guest_memory() + out);
+    to_argb(p, rows, matrix, alpha, guest_memory() + out);
+}
+
+// cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.
+// YUV is taken as limited range; chroma is taken from the nearest sample (*a stated choice, for speed*).
+void cellVdecGetPicture(Cpu& c) {
+    const uint32_t format = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
+    std::shared_ptr<Decoder> d;
+    Picture p;
+    uint32_t type = 0, matrix = 0;
+    uint8_t alpha = 0;
+    {
+        const std::lock_guard lock(g_mutex);
+        d = decoder_of(static_cast<uint32_t>(c.r[3]));
+        if (!d) { c.r[3] = kVdecArgument; return; }
+        if (d->pictures.empty()) {
+            c.r[3] = kVdecEmpty;
+            return;
+        }
+        if (out) {
+            if (!guest_field(format, 9)) { c.r[3] = kVdecArgument; return; }
+            type = load32(format);
+            matrix = load32(format + 4);
+            alpha = guest_memory()[format + 8];
+            // Planar YUV has no colour matrix. The game leaves that field unset.
+            if ((type != 0 && type != 3) || (type == 0 && matrix > 1)) { c.r[3] = kVdecArgument; return; }
+        }
+        p = std::move(d->pictures.front());
+        d->pictures.pop_front();
+        d->changed.notify_all();  // (room for the next)
+    }
+    c.r[3] = kOk;
+    if (out) write_picture(*p, type, matrix, alpha, out);
+    if (!p) return;
+    // Free the plane references outside the decoder lock and keep the frame descriptor for the next picture.
+    av_frame_unref(p.get());
+    const std::lock_guard lock(g_mutex);
+    if (!d->closing && d->spare_pictures.size() < kMostPictures) d->spare_pictures.push_back(std::move(p));
 }
 
 // ---------------------------------------------------------------- cellAdec
 
 constexpr uint64_t kAdecEmpty = 0x80610005u;
+constexpr uint64_t kAdecFatal = 0x80610001u;
+constexpr uint64_t kAdecArgument = 0x80610003u;
+constexpr uint64_t kAdecSequence = 0x80610002u;
+constexpr uint64_t kAdecBusy = 0x80610004u;
 constexpr uint32_t kAtracX = 3;  // the codec type the game opens for its films' sound, with ATRACX's parameters
+constexpr size_t kSoundQueueDepth = 8;
 
 struct Pcm {
     std::vector<uint8_t> bytes;  // interleaved big-endian floats
@@ -849,84 +1203,187 @@ struct SoundDecoder {
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;
     std::deque<Pcm> pcm;
+    std::vector<Pcm> spare_pcm;
     bool closing = false;
     bool ending = false;  // cellAdecEndSeq, as the picture decoder's
     std::condition_variable changed;
+    std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
 };
 std::map<uint32_t, std::shared_ptr<SoundDecoder>> g_sound;
 
+Pcm take_pcm_buffer(SoundDecoder& d) {
+    const std::lock_guard lock(g_mutex);
+    if (d.spare_pcm.empty()) return {};
+    Pcm pcm = std::move(d.spare_pcm.back());
+    d.spare_pcm.pop_back();
+    return pcm;
+}
+
 // The decoder, made at the first frame (its size and channels come from the frame's header).
-void open_atrac(SoundDecoder& d, const uint8_t* header) {
+int open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
     static constexpr int kRates[8] = {32000, 44100, 48000, 0, 0, 0, 0, 0};
     static constexpr int kChannels[8] = {0, 1, 2, 3, 4, 6, 7, 8};
     const int rate = kRates[header[2] >> 5], channels = kChannels[(header[2] >> 2) & 7];
-    if (!rate || !channels) fatal("a film's ATRAC3plus frame with rate code %u and channel configuration %u", header[2] >> 5, (header[2] >> 2) & 7);
+    if (!rate || (channels != 1 && channels != 2 && channels != 6) || static_cast<uint32_t>(channels) != channels_out)
+        return AVERROR_INVALIDDATA;
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
     d.context = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!d.context) fatal("FFmpeg's ATRAC3plus decoder can't be made");
+    if (!d.context) return AVERROR(ENOMEM);
     d.context->sample_rate = rate;
     av_channel_layout_default(&d.context->ch_layout, channels);
     d.context->block_align = static_cast<int>(((((header[2] & 3u) << 8) | header[3]) + 1) * 8);
-    if (avcodec_open2(d.context, codec, nullptr) < 0) fatal("FFmpeg's ATRAC3plus decoder can't be opened");
-    if (static_cast<uint32_t>(channels) != d.channels_out)
-        fatal("a film's sound of %d channels, which the game wants as %u (downmixing isn't provided yet)", channels, d.channels_out);
+    const int result = avcodec_open2(d.context, codec, nullptr);
+    if (result < 0) avcodec_free_context(&d.context);
+    return result;
+}
+
+// From FFmpeg's planar float channels to the console's interleaved, big-endian words.
+template <size_t Channels, bool shuffle>
+void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t* out) {
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    const auto to_guest = [](__m128i words) {
+#if defined(RR7_RENDER_SSSE3)
+        if constexpr (shuffle) {
+            const auto reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+            return _mm_shuffle_epi8(words, reverse);
+        } else
+#endif
+        {
+            return swap_words(words);
+        }
+    };
+    if constexpr (Channels == 1) {
+        for (; samples - i >= 4; i += 4) {
+            const auto words = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), to_guest(words));
+        }
+    } else if constexpr (Channels == 2) {
+        for (; samples - i >= 4; i += 4) {
+            const auto left = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
+            const auto right = _mm_castps_si128(_mm_loadu_ps(planes[1] + i));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), to_guest(_mm_unpacklo_epi32(left, right)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), to_guest(_mm_unpackhi_epi32(left, right)));
+        }
+    } else if constexpr (Channels == 6) {
+        for (; samples - i >= 2; i += 2) {
+            const auto pair = [&](unsigned channel) {
+                const auto first = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel] + i));
+                const auto second = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel + 1] + i));
+                return _mm_unpacklo_epi32(first, second);
+            };
+            const auto first = pair(0), middle = pair(2), last = pair(4);
+            uint8_t* dest = out + 24 * i;
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), to_guest(_mm_unpacklo_epi64(first, middle)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 16), to_guest(_mm_unpacklo_epi64(last, _mm_srli_si128(first, 8))));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 32), to_guest(_mm_unpackhi_epi64(middle, last)));
+        }
+    }
+#endif
+    for (; i < samples; ++i)
+        for (size_t channel = 0; channel < Channels; ++channel) {
+            const uint32_t v = std::bit_cast<uint32_t>(planes[channel][i]);
+            uint8_t* q = out + (i * Channels + channel) * 4;
+            q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16);
+            q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
+        }
+}
+
+template <bool shuffle>
+void pack_film_pcm_impl(const float* const* planes, int channels, size_t samples, uint8_t* out) {
+    if (channels == 1) pack_film_pcm_channels<1, shuffle>(planes, samples, out);
+    else if (channels == 2) pack_film_pcm_channels<2, shuffle>(planes, samples, out);
+    else pack_film_pcm_channels<6, shuffle>(planes, samples, out);
+}
+
+void pack_film_pcm(const float* const* planes, int channels, size_t samples, uint8_t* out) {
+#if defined(RR7_RENDER_SSSE3)
+    if (can_shuffle_guest_words()) return pack_film_pcm_impl<true>(planes, channels, samples, out);
+#endif
+    pack_film_pcm_impl<false>(planes, channels, samples, out);
 }
 
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
+    const LeaveOnReturn leave;  // (its stack given back for the next film's, however this ends)
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
+    if (!packet || !frame) fatal("FFmpeg could not allocate the film sound decoder's buffers");
     std::unique_lock lock(g_mutex);
+    d->worker = std::this_thread::get_id();
+    std::vector<Pcm> out;
     for (;;) {
-        d->changed.wait(lock, [&] { return d->closing || !d->units.empty() || d->ending; });
+        d->changed.wait(lock, [&] {
+            return d->closing || (!d->units.empty() && d->pcm.size() < kSoundQueueDepth) || (d->ending && d->units.empty());
+        });
         if (d->closing) break;
         if (d->units.empty()) {
             // The sequence's end (cellAdecEndSeq): ATRAC3plus keeps nothing back, so only "sequence done", which is 3 here
             // (the sound decoder's messages: unit done 0, PCM out 1, error 2, sequence done 3; the picture decoder's has
             // sequence done 2 and error 3. Sent as 2, the European disc's film player took it for an error and stopped.)
-            d->ending = false;
             lock.unlock();
-            if (d->context) avcodec_flush_buffers(d->context);
+            // The next sequence may have a different ATS rate, channel layout or frame size.
+            avcodec_free_context(&d->context);
+            {
+                const std::lock_guard end_lock(g_mutex);
+                d->ending = false;
+            }
             callback(cpu, d->callback, d->handle, 3, 0, d->argument);
             lock.lock();
             continue;
         }
         Unit unit = std::move(d->units.front());
         d->units.pop_front();
+        const uint32_t channels_out = d->channels_out;
         lock.unlock();
-        if (unit.size() < 8 || unit.data()[0] != 0x0f || unit.data()[1] != 0xd0) fatal("a film's sound access unit without its ATS header");
-        if (!d->context) open_atrac(*d, unit.data());
-        packet->data = unit.data() + 8, packet->size = static_cast<int>(unit.size() - 8);
-        if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's ATRAC3plus decoder refuses a film's frame");
-        std::vector<Pcm> out;
-        while (avcodec_receive_frame(d->context, frame) == 0) {
-            if (frame->format != AV_SAMPLE_FMT_FLTP) fatal("FFmpeg's ATRAC3plus decoder gives sample format %d", frame->format);
+        int sent = AVERROR_INVALIDDATA;
+        if (unit.size() >= 8 && unit.data()[0] == 0x0f && unit.data()[1] == 0xd0) {
+            sent = d->context ? 0 : open_atrac(*d, unit.data(), channels_out);
+            if (sent >= 0) {
+                packet->data = unit.data() + 8, packet->size = static_cast<int>(unit.size() - 8);
+                sent = avcodec_send_packet(d->context, packet);
+            }
+        }
+        int received = 0;
+        while (sent >= 0 && (received = avcodec_receive_frame(d->context, frame)) == 0) {
             const int channels = frame->ch_layout.nb_channels;
             // FFmpeg's planes in the stream's order to the system's (above): for six, L R C Ls Rs LFE to L C R Ls Rs LFE.
-            int from[8];
-            for (int k = 0; k < channels; ++k) from[k] = k;
+            if (frame->format != AV_SAMPLE_FMT_FLTP || frame->nb_samples <= 0 ||
+                (channels != 1 && channels != 2 && channels != 6)) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
+            int from[6] = {0,1,2,3,4,5};
             if (channels == 6) from[1] = 2, from[2] = 1;
-            else if (channels > 2) fatal("a film's sound of %d channels, whose order isn't known here", channels);
-            Pcm p;
+            const float* planes[6];
+            for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
+            Pcm p = take_pcm_buffer(*d);
             p.bytes.resize(size_t{4} * static_cast<size_t>(channels) * static_cast<size_t>(frame->nb_samples));
-            for (int i = 0; i < frame->nb_samples; ++i)
-                for (int k = 0; k < channels; ++k) {
-                    const uint32_t v = std::bit_cast<uint32_t>(reinterpret_cast<const float*>(frame->extended_data[from[k]])[i]);
-                    uint8_t* q = p.bytes.data() + (size_t{static_cast<uint32_t>(i)} * static_cast<size_t>(channels) + static_cast<size_t>(k)) * 4;
-                    q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16), q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
-                }
+            pack_film_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
             out.push_back(std::move(p));
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (sent < 0 || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
+            qilin::rt::log("(film) ATRAC3plus could not decode an audio access unit (%d)", sent < 0 ? sent : received);
+            out.clear();
+            av_frame_unref(frame);
+            if (d->context) avcodec_flush_buffers(d->context);
+            callback(cpu, d->callback, d->handle, 2, kAdecFatal, d->argument);
+            lock.lock();
+            continue;
+        }
         for (Pcm& p : out) {
             {
-                const std::lock_guard pcm_lock(g_mutex);
+                std::unique_lock pcm_lock(g_mutex);
+                d->changed.wait(pcm_lock, [&] { return d->closing || d->pcm.size() < kSoundQueueDepth; });
+                if (d->closing) break;
                 d->pcm.push_back(std::move(p));
             }
             callback(cpu, d->callback, d->handle, 1, 0, d->argument);  // PCM out
         }
+        out.clear();
         lock.lock();
     }
     av_frame_free(&frame);
@@ -934,24 +1391,25 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
 }
 
 std::shared_ptr<SoundDecoder> sound_of(uint32_t handle) {
+    // (As decoder_of: none is the library's argument error.)
     const auto it = g_sound.find(handle);
-    if (it == g_sound.end()) fatal("a sound decoder %08x that was never opened", handle);
+    if (it == g_sound.end()) {
+        qilin::rt::log("(film) a sound decoder %08x that isn't open: the game is told so", handle);
+        return nullptr;
+    }
     return it->second;
-}
-void check_sound_codec(uint32_t type) {
-    if (load32(type) != kAtracX) fatal("the game opens a sound decoder for codec type %u (only ATRAC3plus, %u, is provided)", load32(type), kAtracX);
 }
 // cellAdecQueryAttr(CellAdecType* {codec}, CellAdecAttr* {memory size, version upper, lower})
 void cellAdecQueryAttr(Cpu& c) {
-    check_sound_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t attr = static_cast<uint32_t>(c.r[4]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
+    if (!film_type(type, kAtracX) || !guest_field(attr, 12)) { c.r[3] = kAdecArgument; return; }
     store32(attr, 0x10000), store32(attr + 4, 0), store32(attr + 8, 0);
     c.r[3] = kOk;
 }
 // cellAdecOpen(type, CellAdecResource*, CellAdecCb* {function, argument}, uint32_t* handle)
 void cellAdecOpen(Cpu& c) {
-    check_sound_codec(static_cast<uint32_t>(c.r[3]));
-    const uint32_t cb = static_cast<uint32_t>(c.r[5]);
+    const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
+    if (!film_type(type, kAtracX) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kAdecArgument; return; }
     auto d = std::make_shared<SoundDecoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(128, 16);
@@ -959,24 +1417,29 @@ void cellAdecOpen(Cpu& c) {
     d->handle = g_next_handle++;
     g_sound[d->handle] = d;
     d->thread = GuestThread([d] { sound_thread(d); });
-    store32(static_cast<uint32_t>(c.r[6]), d->handle);
+    store32(result, d->handle);
     c.r[3] = kOk;
 }
 // cellAdecStartSeq(handle, CellAdecParamAtracX*)
 void cellAdecStartSeq(Cpu& c) {
     const uint32_t param = static_cast<uint32_t>(c.r[4]);
+    if (!guest_field(param, 26)) { c.r[3] = kAdecArgument; return; }
     const uint32_t channels = load32(param + 8), word = load32(param + 20);
     const uint8_t downmix = guest_memory()[param + 24], ats = guest_memory()[param + 25];
-    if (word != 0x84 || downmix != 0 || ats != 1)
-        fatal("cellAdecStartSeq for ATRAC3plus with sample format %#x, downmix %u, ATS headers %u (only floats, none, present are taken)", word, downmix, ats);
+    if (word != 0x84 || downmix != 0 || ats != 1) { c.r[3] = kAdecArgument; return; }
     const std::lock_guard lock(g_mutex);
-    sound_of(static_cast<uint32_t>(c.r[3]))->channels_out = channels;
+    const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
+    d->channels_out = channels;
     c.r[3] = kOk;
 }
 // cellAdecEndSeq(handle): as cellVdecEndSeq.
 void cellAdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -987,6 +1450,8 @@ void cellAdecClose(Cpu& c) {
     {
         const std::lock_guard lock(g_mutex);
         d = sound_of(static_cast<uint32_t>(c.r[3]));
+        if (!d || d->closing) { c.r[3] = kAdecArgument; return; }
+        if (d->worker == std::this_thread::get_id()) { c.r[3] = kAdecSequence; return; }
         d->closing = true;
         d->changed.notify_all();
     }
@@ -1002,41 +1467,64 @@ void cellAdecClose(Cpu& c) {
 // cellAdecDecodeAu(handle, CellAdecAuInfo* {address, size, ...}): copied now.
 void cellAdecDecodeAu(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[4]);
+    if (!guest_field(info, 8)) { c.r[3] = kAdecArgument; return; }
     const uint32_t address = load32(info), size = load32(info + 4);
+    if (size < 16 || size > 8200 || !guest_field(address, size)) { c.r[3] = kAdecArgument; return; }
+    const auto* frame = guest_memory() + address;
+    const uint32_t framed = 8u + ((((frame[2] & 3u) << 8) | frame[3]) + 1u) * 8u;
+    if (frame[0] != 0x0f || frame[1] != 0xd0 || size != framed) { c.r[3] = kAdecArgument; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
-    d->units.emplace_back(guest_memory() + address, size);
+    if (!d) { c.r[3] = kAdecArgument; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
+    if (d->units.size() >= kSoundQueueDepth) { c.r[3] = kAdecBusy; return; }
+    d->units.emplace_back(frame, size);
     d->changed.notify_all();
     c.r[3] = kOk;
 }
 // cellAdecGetPcmItem(handle, const CellAdecPcmItem** item): the next PCM's item; its size at +12.
 void cellAdecGetPcmItem(Cpu& c) {
     const std::lock_guard lock(g_mutex);
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!guest_field(out, 4)) { c.r[3] = kAdecArgument; return; }
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+    if (!d) { c.r[3] = kAdecArgument; return; }
     if (d->pcm.empty()) {
         c.r[3] = kAdecEmpty;
         return;
     }
     std::memset(guest_memory() + d->item, 0, 128);
     store32(d->item + 12, static_cast<uint32_t>(d->pcm.front().bytes.size()));
-    store32(static_cast<uint32_t>(c.r[4]), d->item);
+    store32(out, d->item);
     c.r[3] = kOk;
 }
 // cellAdecGetPcm(handle, buffer): the next PCM, into the buffer (or dropped, with none).
 void cellAdecGetPcm(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    std::shared_ptr<SoundDecoder> d;
     Pcm p;
     {
         const std::lock_guard lock(g_mutex);
-        const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
+        d = sound_of(static_cast<uint32_t>(c.r[3]));
+        if (!d) { c.r[3] = kAdecArgument; return; }
         if (d->pcm.empty()) {
             c.r[3] = kAdecEmpty;
             return;
         }
+        const size_t bytes = d->pcm.front().bytes.size();
+        if (out && (!guest_field(out, bytes) || heap_room(out) < bytes)) { c.r[3] = kAdecArgument; return; }
         p = std::move(d->pcm.front());
         d->pcm.pop_front();
+        d->changed.notify_all();
     }
-    if (out) std::memcpy(guest_memory() + out, p.bytes.data(), p.bytes.size());
+    if (out && !p.bytes.empty()) {
+        const RendererGuestWrite write(out, p.bytes.size());
+        std::memcpy(guest_memory() + out, p.bytes.data(), p.bytes.size());
+    }
+    {
+        const std::lock_guard lock(g_mutex);
+        if (!d->closing && !p.bytes.empty() && d->spare_pcm.size() < kSoundQueueDepth) d->spare_pcm.push_back(std::move(p));
+    }
     c.r[3] = kOk;
 }
 

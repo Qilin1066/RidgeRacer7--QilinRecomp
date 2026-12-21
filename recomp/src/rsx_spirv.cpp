@@ -497,6 +497,7 @@ public:
                 if (it->second == 0x42d) cubes_ |= 1u << in.tex_unit;
             }
         }
+        if (variant_.cube_textures) cubes_ = *variant_.cube_textures & textures_;
         if (no_perspective & perspective) refuse(std::format("inputs {:#x} are read with and without perspective", no_perspective & perspective));
         check_views();
 
@@ -800,6 +801,7 @@ std::expected<Translation, std::string> translate(const CgProgram& program, cons
     try {
         if (program.vertex) {
             if (variant.flat || variant.two_sided) refuse("a flat or two-sided form of a vertex program");
+            if (variant.cube_textures) refuse("a texture dimension override of a vertex program");
             if (variant.motion && variant.clip) refuse("a motion form of a vertex program with clip distances");
             return VertexTranslator(program, variant).run();
         }

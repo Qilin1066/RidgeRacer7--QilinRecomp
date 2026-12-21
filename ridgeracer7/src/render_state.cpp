@@ -1,7 +1,9 @@
 #include "render_state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <cstring>
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -11,15 +13,31 @@
 #define RR7_INDICES_NEON 1
 #endif
 
+#if defined(__SSE4_1__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <smmintrin.h>
+#define RR7_INDICES_SSE41 1
+#if !defined(__SSE4_1__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7 {
+
+template <class Index>
+static Index load_guest_index(const uint8_t* from) {
+    Index value;
+    std::memcpy(&value, from, sizeof value);
+    if constexpr (std::endian::native == std::endian::little) return std::byteswap(value);
+    return value;
+}
 
 IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     static_assert(kRestart == UINT32_MAX);
     IndexRange r;
     uint32_t restarts = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t v = sixteen ? uint32_t{from[2 * i]} << 8 | from[2 * i + 1]
-                                   : uint32_t{from[4 * i]} << 24 | uint32_t{from[4 * i + 1]} << 16 | uint32_t{from[4 * i + 2]} << 8 | from[4 * i + 3];
+        const uint32_t v = sixteen ? load_guest_index<uint16_t>(from + 2 * size_t{i})
+                                   : load_guest_index<uint32_t>(from + 4 * size_t{i});
         const uint32_t is = restart && v == restart_index ? UINT32_MAX : 0;  // (all ones where it is a restart: kRestart)
         out[i] = v | is;
         r.lowest = std::min(r.lowest, v | is), r.highest = std::max(r.highest, v & ~is), restarts |= is;
@@ -28,12 +46,144 @@ IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count
     return r;
 }
 
+#if RR7_INDICES_SSE2
+template <bool Restart>
+static IndexRange read_indices16(uint32_t* out, const uint8_t* from, uint32_t count, uint32_t restart_index) {
+    if (count < 8) return read_indices_plain(out, from, count, true, Restart, restart_index);
+    const __m128i flip = _mm_set1_epi16(INT16_MIN);
+    const __m128i restart_value = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
+    const __m128i zero = _mm_setzero_si128();
+    __m128i low = _mm_set1_epi16(INT16_MAX), high = flip, restarts = zero;
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
+        const __m128i words = _mm_or_si128(_mm_slli_epi16(packed, 8), _mm_srli_epi16(packed, 8));
+        const __m128i is = Restart ? _mm_cmpeq_epi16(words, restart_value) : zero;
+        const __m128i marked = _mm_or_si128(words, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
+        // Flipping the sign bit lets signed 16-bit min/max keep the original unsigned order.
+        low = _mm_min_epi16(low, _mm_xor_si128(marked, flip));
+        high = _mm_max_epi16(high, _mm_xor_si128(_mm_andnot_si128(is, words), flip));
+        restarts = _mm_or_si128(restarts, is);
+    }
+    IndexRange range = read_indices_plain(out + i, from + 2 * size_t{i}, count - i, true, Restart, restart_index);
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 8));
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 4));
+    low = _mm_min_epi16(low, _mm_srli_si128(low, 2));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 8));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 4));
+    high = _mm_max_epi16(high, _mm_srli_si128(high, 2));
+    const uint32_t lowest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(low, flip), 0));
+    const uint32_t highest = static_cast<uint32_t>(_mm_extract_epi16(_mm_xor_si128(high, flip), 0));
+    if constexpr (Restart) {
+        // UINT16_MAX also serves as the lowest lane's sentinel. A valid index of that value appears in the maximum.
+        if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    } else {
+        range.lowest = std::min(range.lowest, lowest);
+    }
+    range.highest = std::max(range.highest, highest);
+    range.restarts = range.restarts || _mm_movemask_epi8(restarts) != 0;
+    return range;
+}
+#endif
+
+#if defined(RR7_INDICES_SSE41)
+static bool can_use_unsigned_index_minmax() {
+#if defined(__SSE4_1__)
+    return true;
+#else
+    static const bool supported = [] {
+        int features[4]{};
+        __cpuid(features, 1);
+        constexpr int required = (1 << 19) | (1 << 9);  // SSE4.1 min/max and SSSE3 byte shuffle
+        return (features[2] & required) == required;
+    }();
+    return supported;
+#endif
+}
+
+template <bool Restart>
+static IndexRange read_indices16_sse41(uint32_t* out, const uint8_t* from, uint32_t count, uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+    const auto marker = _mm_set1_epi16(std::bit_cast<int16_t>(static_cast<uint16_t>(restart_index)));
+    const auto zero = _mm_setzero_si128(), ones = _mm_set1_epi16(-1);
+    __m128i low = ones, high = zero, found = zero;
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 2));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = Restart ? _mm_cmpeq_epi16(v, marker) : zero;
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), _mm_unpacklo_epi16(marked, is));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i + 4), _mm_unpackhi_epi16(marked, is));
+        low = _mm_min_epu16(low, marked);
+        high = _mm_max_epu16(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    const uint32_t lowest = _mm_extract_epi16(_mm_minpos_epu16(low), 0);
+    const uint32_t highest = UINT16_MAX - _mm_extract_epi16(_mm_minpos_epu16(_mm_xor_si128(high, ones)), 0);
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 2, count - i, true, Restart, restart_index);
+    if constexpr (Restart) {
+        // The all-marker minimum and a genuine 0xffff coincide, so consult the maximum too.
+        if (lowest != UINT16_MAX || highest == UINT16_MAX) range.lowest = std::min(range.lowest, lowest);
+    } else {
+        range.lowest = std::min(range.lowest, lowest);
+    }
+    range.highest = std::max(range.highest, highest);
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+
+static IndexRange read_indices32_sse41(uint32_t* out, const uint8_t* from, uint32_t count, bool restart,
+                                       uint32_t restart_index) {
+    const auto swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const auto marker = _mm_set1_epi32(std::bit_cast<int32_t>(restart_index));
+    const auto restart_on = _mm_set1_epi32(restart ? -1 : 0);
+    __m128i low = _mm_set1_epi32(-1), high = _mm_setzero_si128(), found = _mm_setzero_si128();
+    uint32_t i = 0;
+    for (; count - i >= 4; i += 4) {
+        const auto packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + size_t{i} * 4));
+        const auto v = _mm_shuffle_epi8(packed, swap);
+        const auto is = _mm_and_si128(_mm_cmpeq_epi32(v, marker), restart_on);
+        const auto marked = _mm_or_si128(v, is);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + i), marked);
+        low = _mm_min_epu32(low, marked);
+        high = _mm_max_epu32(high, _mm_andnot_si128(is, v));
+        found = _mm_or_si128(found, is);
+    }
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0x4e));
+    low = _mm_min_epu32(low, _mm_shuffle_epi32(low, 0xb1));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0x4e));
+    high = _mm_max_epu32(high, _mm_shuffle_epi32(high, 0xb1));
+    IndexRange range = read_indices_plain(out + i, from + size_t{i} * 4, count - i, false, restart, restart_index);
+    range.lowest = std::min(range.lowest, static_cast<uint32_t>(_mm_cvtsi128_si32(low)));
+    range.highest = std::max(range.highest, static_cast<uint32_t>(_mm_cvtsi128_si32(high)));
+    range.restarts = range.restarts || _mm_movemask_epi8(found) != 0;
+    return range;
+}
+#endif
+
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
     // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)
     uint32_t i = 0;
     IndexRange r;
 #if RR7_INDICES_SSE2
+    if (sixteen) {
+#if defined(RR7_INDICES_SSE41)
+        if (count >= 64 && can_use_unsigned_index_minmax()) {
+            if (restart && restart_index <= UINT16_MAX) return read_indices16_sse41<true>(out, from, count, restart_index);
+            return read_indices16_sse41<false>(out, from, count, restart_index);
+        }
+#endif
+        if (restart && restart_index <= UINT16_MAX) return read_indices16<true>(out, from, count, restart_index);
+        return read_indices16<false>(out, from, count, restart_index);
+    }
+#if defined(RR7_INDICES_SSE41)
+    if (count >= 16 && can_use_unsigned_index_minmax())
+        return read_indices32_sse41(out, from, count, restart, restart_index);
+#endif
     // (SSE2 has no unsigned 32-bit minimum or maximum: the lanes are compared as signed with their top bits flipped.)
     const __m128i flip = _mm_set1_epi32(INT32_MIN), restart_value = _mm_set1_epi32(static_cast<int32_t>(restart_index));
     const __m128i restart_on = restart ? _mm_set1_epi32(-1) : _mm_setzero_si128();
@@ -49,29 +199,18 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
         restarts = _mm_or_si128(restarts, is);
         i += 4;
     };
-    if (sixteen) {
-        while (i + 8 <= count) {
-            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 2 * size_t{i}));
-            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
-            const __m128i upper = _mm_unpackhi_epi16(w, _mm_setzero_si128());
-            four(_mm_unpacklo_epi16(w, _mm_setzero_si128()));
-            four(upper);
-        }
-    } else {
-        while (i + 4 <= count) {
-            __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * size_t{i}));
-            w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
-            four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
-        }
+    while (count - i >= 4) {
+        __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * size_t{i}));
+        w = _mm_or_si128(_mm_slli_epi16(w, 8), _mm_srli_epi16(w, 8));
+        four(_mm_shufflehi_epi16(_mm_shufflelo_epi16(w, 0xb1), 0xb1));
     }
-    alignas(16) uint32_t lows[4], highs[4], any[4];
+    alignas(16) uint32_t lows[4], highs[4];
     _mm_store_si128(reinterpret_cast<__m128i*>(lows), low), _mm_store_si128(reinterpret_cast<__m128i*>(highs), high);
-    _mm_store_si128(reinterpret_cast<__m128i*>(any), restarts);
     for (unsigned k = 0; k < 4; ++k) {
         r.lowest = std::min(r.lowest, lows[k] ^ 0x80000000u);
         r.highest = std::max(r.highest, highs[k] ^ 0x80000000u);
-        r.restarts = r.restarts || any[k] != 0;
     }
+    r.restarts = _mm_movemask_epi8(restarts) != 0;
 #elif RR7_INDICES_NEON
     const uint32x4_t restart_value = vdupq_n_u32(restart_index), restart_on = vdupq_n_u32(restart ? UINT32_MAX : 0);
     uint32x4_t low = vdupq_n_u32(UINT32_MAX), high = vdupq_n_u32(0), restarts = vdupq_n_u32(0);
@@ -98,6 +237,42 @@ IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool
     return r;
 }
 
+void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index) {
+    for (uint32_t& index : indices) {
+        if (index == kRestart) {
+            const uint32_t original = uint32_t{from[0]} << 24 | uint32_t{from[1]} << 16 | uint32_t{from[2]} << 8 | from[3];
+            if (original != restart_index) index = original - lowest;
+        } else {
+            index -= lowest;
+        }
+        from += 4;
+    }
+}
+
+uint64_t shader_program_key(std::span<const uint8_t> microcode, bool vertex) {
+    constexpr uint64_t prime = 0x100000001b3ull;
+    constexpr uint64_t zero_block = [] {
+        uint64_t factor = 1;
+        for (unsigned i = 0; i < 16; ++i) factor *= prime;
+        return factor;
+    }();
+    uint64_t key = 0xcbf29ce484222325ull;
+    if (!vertex) {
+        while (microcode.size() >= 16) {
+            const bool constant = fragment_has_inline_constant(microcode.data());
+            for (const uint8_t byte : microcode.first<16>()) key = (key ^ byte) * prime;
+            microcode = microcode.subspan(16);
+            // A constant is hashed as 16 zero bytes, each of which multiplies the key by the prime.
+            if (constant && microcode.size() >= 16) {
+                key *= zero_block;
+                microcode = microcode.subspan(16);
+            }
+        }
+    }
+    for (const uint8_t byte : microcode) key = (key ^ byte) * prime;
+    return key;
+}
+
 namespace {
 
 std::string what(const char* format, uint32_t value) {
@@ -111,15 +286,40 @@ std::string what(const char* format, uint32_t value) {
 // takes a fan triangle's last, its first-vertex convention the triangle's second; a polygon's is always its first.)
 void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provoking, std::vector<uint32_t>& out) {
     const size_t m = s.size();
-    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
-    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { out.insert(out.end(), {a, b, c}); };
+    if (primitive == 1) {
+        out.insert(out.end(), s.begin(), s.end());
+        return;
+    }
+
+    size_t count;
     switch (primitive) {
-    case 1: out.insert(out.end(), s.begin(), s.end()); break;
+    case 2: count = m / 2 * 2; break;
+    case 3: count = m >= 2 ? m * 2 : 0; break;
+    case 4: count = m >= 2 ? (m - 1) * 2 : 0; break;
+    case 5: count = m / 3 * 3; break;
+    case 6:
+    case 7:
+    case 10: count = m >= 3 ? (m - 2) * 3 : 0; break;
+    case 8: count = m / 4 * 6; break;
+    case 9: count = m >= 4 ? (m / 2 - 1) * 6 : 0; break;
+    default: return;
+    }
+    if (!count) return;
+
+    const size_t begin = out.size();
+    out.resize(begin + count);
+    uint32_t* next = out.data() + begin;
+    const auto line = [&](uint32_t a, uint32_t b) { *next++ = a; *next++ = b; };
+    const bool last = provoking == Provoking::last, first = provoking == Provoking::first;
+    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) { *next++ = a; *next++ = b; *next++ = c; };
+    switch (primitive) {
     case 2:
-        for (size_t v = 0; v + 2 <= m; v += 2) last ? out.insert(out.end(), {s[v + 1], s[v]}) : out.insert(out.end(), {s[v], s[v + 1]});
+        for (size_t v = 0; v + 2 <= m; v += 2) last ? line(s[v + 1], s[v]) : line(s[v], s[v + 1]);
         break;
+    case 3:  // Line loop: the strip plus a segment from the last vertex back to the first.
     case 4:
-        for (size_t v = 1; v < m; ++v) last ? out.insert(out.end(), {s[v], s[v - 1]}) : out.insert(out.end(), {s[v - 1], s[v]});
+        for (size_t v = 1; v < m; ++v) last ? line(s[v], s[v - 1]) : line(s[v - 1], s[v]);
+        if (primitive == 3 && m >= 2) last ? line(s.front(), s.back()) : line(s.back(), s.front());
         break;
     case 5:
         for (size_t v = 0; v + 3 <= m; v += 3) last ? tri(s[v + 2], s[v], s[v + 1]) : tri(s[v], s[v + 1], s[v + 2]);
@@ -154,15 +354,15 @@ void list_of(uint32_t primitive, std::span<const uint32_t> s, Provoking provokin
     }
 }
 
-Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::points : primitive == 2 || primitive == 4 ? Topology::lines : Topology::triangles; }
+Topology list_topology(uint32_t primitive) { return primitive == 1 ? Topology::points : primitive < 5 ? Topology::lines : Topology::triangles; }
 
 }  // namespace
 
 std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<const uint32_t> order, bool given_indexed, Provoking provoking,
-                                              std::vector<uint32_t>& indices, bool may_restart) {
+                                              std::vector<uint32_t>& indices, std::optional<bool> has_restart) {
     indices.clear();
-    if (primitive < 1 || primitive > 10 || primitive == 3) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
-    const bool restart = given_indexed && may_restart && std::ranges::find(order, kRestart) != order.end();  // (0, 1, 2... has none)
+    if (primitive < 1 || primitive > 10) return std::unexpected(what("a draw of primitive %u, which the renderer doesn't take yet", primitive));
+    const bool restart = given_indexed && (has_restart ? *has_restart : std::ranges::find(order, kRestart) != order.end());
     if (!restart && provoking == Provoking::any) {
         switch (primitive) {
         case 1: return Assembly{Topology::points, given_indexed, false};
@@ -170,7 +370,7 @@ std::expected<Assembly, std::string> assemble(uint32_t primitive, std::span<cons
         case 4: return Assembly{Topology::line_strip, given_indexed, false};
         case 5: return Assembly{Topology::triangles, given_indexed, false};
         case 6: return Assembly{Topology::triangle_strip, given_indexed, false};
-        default: break;  // fans, quads, quad strips and polygons: made into triangles
+        default: break;  // loops, fans, quads, quad strips and polygons: expanded into lists
         }
     }
     // (Strips restart in Vulkan as on the RSX: most of the game's scenery is drawn so, and made into lists it was a tenth of

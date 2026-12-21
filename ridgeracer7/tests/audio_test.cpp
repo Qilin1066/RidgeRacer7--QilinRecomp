@@ -295,6 +295,44 @@ void restart() {
     pacer.taken(4 * kMs, false, 1500.0);
     const auto late = pacer.take_stats();
     check(late.late_wakes == 1 && late.max_late_ns == 3 * kMs && late.waits == 1 && late.max_wait_ns == 1 * kMs, "lateness and waiting are counted");
+
+    pacer.reset(0);
+    pacer.step(0, true);
+    pacer.taken(20'000, false, 1500.0);
+    check(pacer.take_stats().waits == 0, "time spent consuming a ready block is not attributed to the guest");
+
+    pacer.reset(0);
+    const int64_t stalled = 1000 * kMs;
+    pacer.step(stalled, true);
+    check(pacer.taken(stalled, false, std::nullopt), "a long stall restarts pacing");
+    check(pacer.step(stalled + 1, true).until == stalled + kPeriod, "a restart waits a full period after taking the overdue block");
+
+    pacer.reset(-100 * kMs);
+    pacer.step(-100 * kMs, false);
+    const auto deadline = pacer.step(-100 * kMs + config.answer_wait_ns, false);
+    check(deadline.kind == qilin::host::AudioPacer::Step::Kind::take && deadline.forced,
+          "waiting has a fixed deadline on a clock whose epoch is in the future");
+    pacer.taken(deadline.until, true, 2000.0);
+    check(pacer.period_ratio() > 1.0, "a larger queue slows the producer");
+    pacer.reset(0);
+    check(pacer.period_ratio() == 1, "restarting clears the previous rate adjustment");
+    pacer.set_target_frames(std::numeric_limits<double>::quiet_NaN());
+    pacer.taken(0, false, std::numeric_limits<double>::infinity());
+    check(pacer.period_ratio() == 1 && pacer.due() == kPeriod && pacer.take_stats().queue_readings == 1,
+          "invalid queue targets and readings never corrupt the schedule");
+
+    pacer.reset(0);
+    pacer.taken(0, false, 4000.0);
+    check(pacer.period_ratio() > 1.0, "a high queue raises the period before disconnect");
+    pacer.taken(kPeriod, false, std::nullopt);
+    pacer.taken(2 * kPeriod, false, config.target_frames);
+    check(pacer.period_ratio() == 1.0, "a reconnected queue does not inherit the old device's fill level");
+
+    config.block_frames = 0;
+    qilin::host::AudioPacer unconfigured(config);
+    unconfigured.taken(0, false, config.target_frames);
+    check(unconfigured.period_ratio() == 1 && unconfigured.due() == kPeriod,
+          "queue trimming starts only when a block size is known");
 }
 
 void blocks() {
@@ -302,6 +340,8 @@ void blocks() {
     std::vector<uint8_t> block(audio::block_bytes(8));
     audio::mark_unwritten(block.data(), block.size());
     check(!audio::written(block.data(), block.size()), "a marked block is unwritten");
+    check(std::isnan(audio::guest_float(block.data())), "the sentinel is a NaN in the guest's byte order");
+    check(!audio::written(nullptr, 4), "no data is unwritten even when the block has a valid size");
     std::memset(block.data(), 0, block.size() / 2);
     check(!audio::written(block.data(), block.size()), "a block half copied over is unwritten");
     audio::mark_unwritten(block.data(), block.size());
@@ -309,6 +349,11 @@ void blocks() {
     check(!audio::written(block.data(), block.size()), "a block half copied over from its end is unwritten");
     std::memset(block.data(), 0, block.size());
     check(audio::written(block.data(), block.size()), "a block of silence copied over is written");
+    check(!audio::written(nullptr, 0) && !audio::written(block.data(), 3), "an incomplete word cannot be a written block");
+    audio::mark_unwritten(block.data(), 12);
+    std::fill_n(block.data(), 4, uint8_t{0});
+    std::fill_n(block.data() + 8, 4, uint8_t{0});
+    check(!audio::written(block.data(), 12), "the middle marker is checked on a word boundary");
 
     // The down-mix: front left 0.5, centre 0.5, surround right 0.25, back left 0.25 (big-endian floats).
     const auto put = [&](uint32_t frame, uint32_t channel, float v) {
@@ -318,10 +363,47 @@ void blocks() {
     };
     std::memset(block.data(), 0, block.size());
     put(0, 0, 0.5f), put(0, 2, 0.5f), put(0, 5, 0.25f), put(0, 6, 0.25f), put(0, 3, 1.0f);  // (the bass is left out)
-    std::array<float, 512> mix{};
+    std::array<double, 512> mix{};
     audio::mix_block(block.data(), 8, 1.0f, mix.data());
     const float h = 0.70710678f;
     check(std::fabs(mix[0] - (0.5f + 0.5f * h + 0.25f * h)) < 1e-6f && std::fabs(mix[1] - (0.5f * h + 0.25f * h)) < 1e-6f, "the 8-channel down-mix");
+    put(0, 2, std::numeric_limits<float>::quiet_NaN());
+    put(0, 5, std::numeric_limits<float>::infinity());
+    mix.fill(0.25f);
+    audio::mix_block(block.data(), 8, 1.0f, mix.data());
+    check(std::fabs(mix[0] - (0.75f + 0.25f * h)) < 1e-6f && mix[1] == 0.25f,
+          "bad channels do not mute finite channels or other ports");
+    audio::mix_block(nullptr, 0, 1.0f, mix.data());
+    check(mix[1] == 0.25f, "a clock-only input does not affect the mix");
+
+    std::memset(block.data(), 0, block.size());
+    // The first four words are two stereo frames.
+    put(0, 0, -0.75f), put(0, 1, std::numeric_limits<float>::quiet_NaN());
+    put(0, 2, -std::numeric_limits<float>::infinity()), put(0, 3, 0.5f);
+    mix.fill(0.25);
+    audio::mix_block(block.data(), 2, 0.5f, mix.data());
+    check(mix[0] == -0.125 && mix[1] == 0.25 && mix[2] == 0.25 && mix[3] == 0.5 && mix[4] == 0.25,
+          "stereo mixing preserves channel order, gain, and prior port audio");
+
+    put(0, 4, -0.0f);
+    for (uint32_t channels : {2u, 8u}) {
+        std::array<double, 512> zeroed{};
+        audio::mix_block(block.data(), channels, 0.5f, zeroed.data());
+        mix.fill(0.25);
+        audio::mix_block<false>(block.data(), channels, 0.5f, mix.data());
+        check(std::memcmp(mix.data(), zeroed.data(), sizeof mix) == 0, "the first port writes the same samples as a zeroed mix");
+    }
+
+    mix.fill(0.0);
+    std::memset(block.data(), 0, block.size());
+    const float largest = std::numeric_limits<float>::max();
+    const float quiet = std::numeric_limits<float>::min();
+    put(0, 0, largest), put(0, 4, largest), put(0, 6, largest);
+    audio::mix_block(block.data(), 8, quiet, mix.data());
+    check(std::isfinite(mix[0]) && mix[0] > 9.0 && mix[0] < 10.0, "a surround sum remains finite through a quiet port gain");
+    put(0, 0, -largest), put(0, 4, -largest), put(0, 6, -largest);
+    audio::mix_block(block.data(), 8, quiet, mix.data());
+    check(mix[0] == 0.0, "opposite large ports cancel before clipping");
 
     std::array<int16_t, 512> out{};
     mix.fill(0.5f);
@@ -338,12 +420,22 @@ void blocks() {
     bool same = true;
     for (int i = -32767; i < 32767; ++i) {
         const auto in = ties((float(i) + 0.5f) / 32767.0f);
-        const float pair[] = {in[0], in[1], in[2], -in[2]};
+        const double pair[] = {in[0], in[1], in[2], -in[2]};
         int16_t got[4]{};
         audio::to_s16(pair, got, 2);
-        for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(pair[j] * 32767.0f);
+        for (unsigned j = 0; j < 4; ++j) same &= got[j] == std::lround(static_cast<float>(pair[j]) * 32767.0f);
     }
     check(same, "PCM rounding agrees on ties and adjacent values");
+
+    const double tail[]{0, 0.5, -0.5, 1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()};
+    std::array<int16_t, 7> odd{};
+    odd.back() = 42;
+    check(audio::to_s16(tail, odd.data(), 3) == 2 && odd == (std::array<int16_t, 7>{0, 16384, -16384, 32767, 32767, 0, 42}),
+          "PCM conversion handles an odd frame count and leaves the next sample untouched");
+    check(audio::to_s16(tail, odd.data(), 3, 1) == 2 && odd == (std::array<int16_t, 7>{0, 5461, -10922, 21845, 32767, 0, 42}),
+          "an odd fade in reaches full gain at its last frame");
+    check(audio::to_s16(tail, odd.data(), 3, -1) == 2 && odd == (std::array<int16_t, 7>{0, 10922, -5461, 10922, 0, 0, 42}),
+          "an odd fade out reaches silence at its last frame");
 }
 
 }  // namespace

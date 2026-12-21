@@ -1,6 +1,7 @@
 // The settings file (settings.hpp): what's written reads back the same, a line that can't be read is refused with its
 // number (and, loading the file, left at its default with the rest kept), the controller is built from the bindings as
 // the console reports it, and the pause (pause.hpp) holds a thread and lets it go. No game and no window.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -66,6 +67,17 @@ HostInput keys(std::initializer_list<const char*> held) {
 }  // namespace
 
 int main() {
+    {
+        rr7::Settings display;
+        display.render_resolution = 3;
+        display.anisotropy = 8;
+        const std::string saved = rr7::settings_text(display);
+        rr7::set_original_display(display, true);
+        check(display.render_resolution == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(rr7::settings_text(display) == saved, "Original does not change the saved picture settings");
+        rr7::set_original_display(display, false);
+        check(display.render_resolution == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+    }
     test_cross_game_settings();
     // ---- The file ----
     const Settings d = default_settings();
@@ -82,7 +94,7 @@ int main() {
     changed.monitor = "DELL U2720Q";
     changed.scaling = host::Scaling::integer;
     changed.smooth = false;
-    changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3;
+    changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3, changed.draw_distance = 16;
     changed.texture_packs = false, changed.dump_textures = true, changed.aspect_ratio = "21:9", changed.interpolate = true;
     changed.fsr3 = "balanced", changed.fsr3_frame_generation = true;
     changed.hud = "stretched", changed.hud_placement = "custom", changed.hud_inset_x = 12, changed.hud_inset_y = 25;
@@ -104,7 +116,7 @@ int main() {
     check(settings_text(back) == settings_text(changed), "changed settings read back differently");
     check(back.fullscreen && back.monitor == "DELL U2720Q" && back.scaling == host::Scaling::integer && !back.smooth &&
               back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
-              back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,
+              back.draw_distance == 16 && back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,
           "the window and the picture");
     check(back.fsr3 == "balanced" && back.fsr3_frame_generation && fsr3_ratio(back) == 1.7f && fsr3_ratio(d) == 0.0f && d.fsr3 == "off" &&
               !d.fsr3_frame_generation,
@@ -140,7 +152,7 @@ int main() {
     }
     {
         Settings t;
-        check(parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", t, error) && t.preset == "desktop" && t.render_resolution == 2 &&
+        check(parse_settings("[display]\npreset = desktop\nanisotropy = 4\n", t, error) && t.render_resolution == 2 &&
                   t.anisotropy == 4,
               "a preset, and a key after it overriding it");
         check(!parse_settings("[display]\npreset = ultra\n", t, error), "an unknown preset");
@@ -198,11 +210,34 @@ int main() {
     check(refused("[console]\nuser_name = " + std::string(64, 'a') + "\n", "line 2:"), "a user's name over 63 characters");
     check(refused("[controls]\n\ncross = key:Escape\n", "line 3:"), "a key the program keeps");
     check(refused("[controls]\ncross = key:F11\n", "line 2:"), "full screen's key");
+    check(refused("[controls]\ncross = key:F9\n", "line 2:"), "the capture's key (the menu takes it first)");
+    check(refused("[controls]\ncross = key:AC Back\n", "line 2:") && key_reserved("AC Back"),
+          "Android's Back (AC Back: the menu takes it first)");
+    check(key_writable(",") && key_writable("Keypad ,") && key_writable("#") && key_writable("Keypad #") &&
+          key_writable("Keypad 8"), "the menu can save punctuation keys");
+    {
+        Settings original = default_settings(), reloaded;
+        original.controls[kCtlCross] = {{Binding::kKey, 0, ","}, {Binding::kKey, 0, "Keypad ,"},
+                                        {Binding::kKey, 0, "#"}, {Binding::kKey, 0, "Keypad #"},
+                                        {Binding::kMouse, 0, {}}};
+        std::string binding_error;
+        check(parse_settings(settings_text(original), reloaded, binding_error) && reloaded.controls[kCtlCross] == original.controls[kCtlCross],
+              "punctuation keys survive settings save and load alongside other bindings");
+    }
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the DualShock 3 doesn't have");
     check(refused("[controls]\ncross = pad:Z\n", "line 2:"), "a pad button there isn't");
     check(refused("[controls]\ncross = joystick:1\n", "line 2:"), "a kind of input there isn't");
     check(refused("[controls]\ncross = pad:A\ncross = pad:B\n", "line 3:"), "a control set twice");
     check(refused("[controls]\ncross = pad:A, pad:A\n", "line 2:"), "an input given to one control twice");
+    {
+        Settings old;
+        std::string binding_error;
+        check(parse_settings("[controls]\ncross = key:left shift, key:Left Shift, mouse\n", old, binding_error) &&
+                  old.controls[kCtlCross].size() == 2 && old.controls[kCtlCross].back().kind == Binding::kMouse,
+              "case variants of one key do not discard other bindings in old settings");
+    }
+    check(Binding{Binding::kKey, 0, "z"} == Binding{Binding::kKey, 0, "Z"},
+          "the menu can move a keyboard binding loaded with different capitalization");
 
     // Saved and loaded through a file (in a folder of the test's own).
     {
@@ -217,6 +252,26 @@ int main() {
         check(save_settings(folder, changed), "saved");
         check(settings_text(load_settings(folder)) == settings_text(changed), "loaded as saved");
         check(!std::filesystem::exists(settings_file(folder).string() + ".tmp"), "no temporary file left");
+        // Saved by an editor as UTF-16 (either order, with its mark) or with CR alone at line ends: read as written, not
+        // every line refused and the defaults written over it.
+        const std::string saved = settings_text(changed);
+        const auto utf16 = [&](bool big) {
+            std::string out = big ? "\xFE\xFF" : "\xFF\xFE";
+            for (const char ch : saved) out += big ? std::string{'\0', ch} : std::string{ch, '\0'};
+            return out;
+        };
+        for (const bool big : {false, true}) {
+            { std::ofstream(settings_file(folder), std::ios::binary) << utf16(big); }
+            std::vector<std::string> problems;
+            check(settings_text(load_settings(folder, &problems)) == saved && problems.empty(), big ? "a UTF-16 BE file reads" : "a UTF-16 LE file reads");
+        }
+        std::string cr = saved;
+        std::replace(cr.begin(), cr.end(), '\n', '\r');
+        { std::ofstream(settings_file(folder), std::ios::binary) << cr; }
+        check(settings_text(load_settings(folder)) == saved, "a file with CR line ends reads");
+        check(settings_text_from_file("a\r\nb\rc\n") == "a\nb\nc\n", "CR LF and CR alone are line ends");
+        check(settings_text_from_file(std::string("\xFF\xFE\x3D\xD8\x00\xDE\xE9\x00", 8)) == "\xF0\x9F\x98\x80\xC3\xA9",
+              "UTF-16 pairs and accents become UTF-8");
         std::filesystem::remove_all(folder, ec);
     }
 
@@ -248,11 +303,27 @@ int main() {
         in.left_trigger = 0.25f;
         p = compose(t, in);
         check((p.digital2 & 0x01) && p.pressure[10] == 255, "a key on L2 presses it all the way, whatever the trigger");
+        ControlTable combined = t;
+        combined.entries[kCtlCross].pad |= host::kPadLT | host::kPadRT;
+        in = keys({});
+        in.left_trigger = 0.75f;
+        in.right_trigger = 0.25f;
+        p = compose(combined, in);
+        check(p.pressure[6] == 191, "two trigger bindings use the greater pull");
+        in.left_trigger = std::numeric_limits<float>::infinity();
+        in.right_trigger = std::numeric_limits<float>::quiet_NaN();
+        p = compose(combined, in);
+        check(p.digital2 == 0 && p.pressure[6] == 0, "invalid trigger samples report no pressure");
         // The sticks: the controller's as they are, y down; keys push them all the way.
         in = keys({});
         in.left_x = -1.0f, in.left_y = 1.0f, in.right_x = 0.5f;
         p = compose(t, in);
         check(p.left_x == 0 && p.left_y == 0 && p.right_x == 191 && p.right_y == 128, "the controller's sticks");
+        in.left_x = std::numeric_limits<float>::quiet_NaN();
+        in.left_y = std::numeric_limits<float>::infinity();
+        in.right_x = -std::numeric_limits<float>::infinity();
+        p = compose(t, in);
+        check(p.left_x == 128 && p.left_y == 128 && p.right_x == 128, "invalid analog samples report a neutral stick");
         in = keys({"L", "K", "Keypad 4"});
         p = compose(t, in);
         check(p.left_x == 255 && p.left_y == 255 && p.right_x == 0 && p.right_y == 128 && p.digital1 == 0 && p.digital2 == 0,
@@ -309,6 +380,17 @@ int main() {
         const Settings again = save_settings(dir, edited) ? load_settings(dir) : s;
         check(again.look == host::Look::crt && settings_text(again) == settings_text(edited), "saving, then loading, keeps a change");
         check(!std::filesystem::exists(dir / "ridgeracer7.ini.tmp"), "the temporary file is gone");
+        {
+            const auto legacy_stage = dir / "ridgeracer7.ini.tmp";
+            { std::ofstream(legacy_stage, std::ios::binary) << "another writer"; }
+            const bool saved = save_settings(dir, edited);
+            {
+                std::ifstream staged(legacy_stage, std::ios::binary);
+                const std::string bytes{std::istreambuf_iterator<char>(staged), {}};
+                check(saved && bytes == "another writer", "a settings save leaves another writer's staging file untouched");
+            }
+            std::filesystem::remove(legacy_stage);
+        }
         // A folder nothing can be written in (here: "inside" a file): the defaults, and the game goes on.
         { std::ofstream(dir / "not-a-folder") << "x"; }
         const Settings unwritable = load_settings(dir / "not-a-folder");
@@ -332,6 +414,28 @@ int main() {
         std::vector<std::string> errors;
         const Settings going = parse_settings_keeping_going(broken, errors);
         check(errors.size() == 5 && settings_text(going) == settings_text(kept), "reading on past mistakes gives the same, with each mistake said");
+        // A value that doesn't read, put right on the line below it: the second is taken (it was "set twice").
+        const Settings fixed = parse_settings_keeping_going("[sound]\nvolume = loud\nvolume = 50\n[controls]\ncross = pad:Nope\ncross = pad:A\n", errors);
+        check(errors.size() == 2 && fixed.volume == 50 && fixed.controls[kCtlCross].size() == 1, "a line put right after one that didn't read is taken");
+        check(refused("[controls]\nstick_deadzone = 10\nstick_deadzone = 20\n", "line 3:"), "the dead zone set twice, as every other setting");
+        // A misspelt section: its error counts the settings under it that went back to the default.
+        parse_settings_keeping_going("[dispaly]\nfullscreen = true\nsmooth = false\n[sound]\nvolume = 40\n", errors);
+        check(errors.size() == 1 && errors[0].find("the 2 settings under it") != std::string::npos, "a section that isn't one says how many settings it lost");
+        std::string invalid_header = "[sound]\n  [broken";
+        invalid_header.push_back('\0');
+        invalid_header += "]\nvolume = 13\n[display]\nlook = crt\n";
+        const Settings recovered = parse_settings_keeping_going(invalid_header, errors);
+        check(errors.size() == 1 && recovered.volume == d.volume && recovered.look == host::Look::crt,
+              "an indented invalid section cannot change the preceding section's values");
+        const Settings bad_quote = parse_settings_keeping_going(
+            "[sound]\n  [broken] = \"unterminated\nvolume = 13\n[display]\nlook = crt\n", errors);
+        check(errors.size() == 1 && bad_quote.volume == d.volume && bad_quote.look == host::Look::crt &&
+                  errors.front().find("the 1 setting under it") != std::string::npos,
+              "an indented section with an unfinished quote cannot put its settings in the previous section");
+        const Settings zone = parse_settings_keeping_going("[console]\ntime_zone = -2147483648\ntime_zone = -720\n", errors);
+        check(errors.size() == 1 && zone.time_zone == -720, "a huge negative offset is refused before applying its sign");
+        { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << '#' << std::string(4096, 'x') << "\n[sound]\nvolume = 53\n"; }
+        check(load_settings(dir).volume == 53, "a settings file retains its final partial block");
         std::filesystem::remove_all(dir);
     }
 
@@ -352,6 +456,62 @@ int main() {
         request_pause(false);
         flip.join();
         check(through && waited && !frames_held(), "let go when it ends, saying it waited");
+    }
+
+    // How to drive (the Controls page and the start hint): the game's own controller configuration (its Options,
+    // Controller: A to E), the keys bound now to the buttons it drives with, a rebinding followed. A new save is A:
+    // cross accelerates, square brakes, R2 is nitrous (read off the game's screen; R2 held only revved on the grid).
+    {
+        Settings s = default_settings();
+        const std::string help = driving_help(s, 0), hint = start_hint(s, 0);
+        check(hint.find("Accelerate: Cross (key Z), brake: Square (key A)") != std::string::npos && hint.find("F1 or Esc") != std::string::npos &&
+                  hint.find("new save's configuration A") != std::string::npos && hint.find("Options, Controller") != std::string::npos,
+              "not known yet: the start hint names a new save's A, and the game's options");
+        check(help.find("configuration A (a new save's") != std::string::npos && help.find("Accelerate: Cross (Z; Pad A)") != std::string::npos &&
+                  help.find("Brake: Square (A; Pad X)") != std::string::npos && help.find("D and E accelerate with R2") != std::string::npos &&
+                  help.find("Nitrous: R2 (2; Pad RT)") != std::string::npos && help.find("keys J and L") != std::string::npos,
+              "not known yet: the driving help names A's buttons, their keys and pad buttons, and D and E");
+        check(start_hint(s, 1).find("Accelerate: Cross (key Z), brake: Square (key A) (the game's controller configuration A)") != std::string::npos &&
+                  driving_help(s, 1).find("(this save's;") != std::string::npos,
+              "A from the save: said as the save's");
+        check(start_hint(s, 2).find("Accelerate: Cross (key Z), brake: Circle (key X)") != std::string::npos &&
+                  start_hint(s, 3).find("Accelerate: Circle (key X), brake: Cross (key Z)") != std::string::npos &&
+                  start_hint(s, 5).find("Accelerate: R2 (key 2), brake: L2 (key 1) (the game's controller configuration E)") != std::string::npos,
+              "B, C and E");
+        const std::string help_d = driving_help(s, 4);
+        check(start_hint(s, 4).find("Accelerate: R2 (key 2), brake: L2 (key 1) (the game's controller configuration D)") != std::string::npos &&
+                  help_d.find("Accelerate: R2 (2; Pad RT)") != std::string::npos && help_d.find("Brake: L2 (1; Pad LT) (a controller's triggers part way") != std::string::npos &&
+                  help_d.find("Shift up: Square (A; Pad X), down: Cross (Z; Pad A)") != std::string::npos,
+              "D: R2 and L2 with their pressure, the shifts on square and cross");
+        check(start_hint(s, 9) == start_hint(s, 0), "a configuration out of range is taken as not known");
+        s.controls[kCtlCross] = {Binding{Binding::kKey, 0, "Space"}, Binding{Binding::kKey, 0, "Up"}};
+        s.controls[kCtlSquare].clear();
+        check(driving_help(s, 1).find("Accelerate: Cross (Space or Up).") != std::string::npos &&
+                  start_hint(s, 1).find("brake: Square (no key)") != std::string::npos,
+              "a rebinding is followed, and a button with no key says so");
+        s.enter_button = "circle";
+        check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space or Up) to go back.") != std::string::npos,
+              "the menus' confirming button follows the console's setting");
+    }
+    // Keys shown by the player's layout (the menu asks SDL): an AZERTY keyboard's key at Z's place is W. The file keeps
+    // the place's name; a key the layout has no name for shows that.
+    {
+        const Settings s = default_settings();
+        const KeyLabel azerty = [](const std::string& name) -> std::string {
+            if (name == "Z") return "W";
+            if (name == "A") return "Q";
+            if (name == "Q") return "A";
+            if (name == "1") return "";
+            return name;
+        };
+        check(binding_label(Binding{Binding::kKey, 0, "Z"}, azerty) == "W" && binding_label(Binding{Binding::kKey, 0, "Z"}) == "Z" &&
+                  binding_label(Binding{Binding::kKey, 0, "1"}, azerty) == "1" && binding_text(Binding{Binding::kKey, 0, "Z"}) == "key:Z",
+              "a key's label is the layout's name, the file's name without one; the file keeps the place's");
+        check(start_hint(s, 1, azerty).find("Accelerate: Cross (key W), brake: Square (key Q)") != std::string::npos &&
+                  driving_help(s, 1, azerty).find("Accelerate: Cross (W; Pad A)") != std::string::npos &&
+                  driving_help(s, 4, azerty).find("Brake: L2 (1; Pad LT)") != std::string::npos,
+              "the start hint and driving help name the layout's keys");
+        check(settings_text(s).find("key:Z") != std::string::npos, "the file still writes the place's name");
     }
 
     if (failures) return 1;

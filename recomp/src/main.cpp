@@ -13,14 +13,15 @@
 //   qilin id      <name>                     the id a system function of that name has
 //   qilin archive <game> [--files]           RR7.DAT's directory, read from the program: its packs, and every file
 //   qilin data    <game>                     the game's own files, and the headers of its sound banks and films
-//   qilin shaders <game>                     the compiled shader programs the program carries
+//   qilin shaders <game> [--disasm] [--out folder]
+//                                            the compiled shader programs the program carries; their SPIR-V translation
 //   qilin spu     <game>                     the SPU programs the program carries
 //   qilin cfg     <game>                     the control-flow pass: functions, switches, system calls, coverage
 //   qilin spu-cfg     <game>                 the SPU programs' control flow: functions, coverage, channels
 //   qilin spu-insns   <game>                 every word of the SPU programs' code
 //   qilin spu-profile <game>                 how often the SPU programs use each instruction
 //   qilin spu-disasm  <file> [--base address] [--ignore-reserved]   a file of raw SPU words
-//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K]
+//   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]
 //                                            lift the PPU code to C++: how many functions the lifter covers, and why not the
 //                                            rest; with --out, at most N functions to a file (256 if not given), and a new
 //                                            file once one holds K KiB of code (a larger function has a file to itself):
@@ -45,6 +46,7 @@
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -52,6 +54,7 @@
 #include <fstream>
 #include <optional>
 #include <print>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -63,10 +66,12 @@
 #include "content.hpp"
 #include "elf.hpp"
 #include "identify.hpp"
+#include "json_text.hpp"
 #include "import_names.hpp"
 #include "lift.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/shaders.hpp"
 #include "media.hpp"
 #include "ppu.hpp"
 #include "self.hpp"
@@ -93,8 +98,8 @@ struct Failure {
     std::string message;
 };
 
-int usage() {
-    std::print(stderr,
+int usage(std::FILE* to = stderr) {
+    std::print(to,
                "qilin " QILIN_VERSION "\n"
                "usage (<game>: the disc's folder, EBOOT.BIN, or the decrypted EBOOT.elf):\n"
                "  qilin info    <game> [--json out.json]\n"
@@ -104,14 +109,14 @@ int usage() {
                "  qilin id      <function name>\n"
                "  qilin archive <game> [--files]\n"
                "  qilin data    <game>\n"
-               "  qilin shaders <game>\n"
+               "  qilin shaders <game> [--disasm] [--out folder]\n"
                "  qilin spu     <game>\n"
                "  qilin cfg     <game>\n"
                "  qilin spu-cfg     <game>\n"
                "  qilin spu-insns   <game>\n"
                "  qilin spu-profile <game>\n"
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
-               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K]\n"
+               "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
                "  qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]\n"
@@ -119,7 +124,7 @@ int usage() {
                "  qilin profile <game>\n"
                "  qilin disasm  <file of big-endian words> [--base address]\n"
                "  qilin --version\n");
-    return 2;
+    return to == stderr ? 2 : 0;
 }
 
 struct Args {
@@ -141,12 +146,32 @@ uint32_t parse_address(std::string_view text) {
     return value;
 }
 
+// The options each command reads (any other is refused: taken and ignored, `imports --json x.json` wrote nothing and
+// said nothing).
+bool takes(std::string_view command, std::string_view option) {
+    if (option == "--json") return command == "info";
+    if (option == "--out") return command == "lift" || command == "shaders";
+    if (option == "--base") return command == "disasm" || command == "spu-disasm";
+    if (option == "--files") return command == "archive";
+    if (option == "--per-file" || option == "--file-kb" || option == "--pc" || option == "--registers") return command == "lift";
+    if (option == "--disasm") return command == "shaders";
+    if (option == "--ignore-reserved") return command == "spu-disasm";
+    return true;  // (not an option: said below)
+}
+
+bool has_option_value(std::span<char*> argv, size_t option) {
+    return option + 1 < argv.size() && !std::string_view(argv[option + 1]).starts_with("--");
+}
+
 Args parse_args(std::span<char*> argv) {
     Args a;
     a.command = argv[1];
     a.input = argv[2];
     for (size_t i = 3; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
+        if (!takes(a.command, arg)) throw Failure{std::format("{} {}: `qilin {}` doesn't take it", a.command, arg, a.command)};
+        if ((arg == "--json" || arg == "--out" || arg == "--base" || arg == "--per-file" || arg == "--file-kb") && !has_option_value(argv, i))
+            throw Failure{std::format("{} needs a value after it", arg)};
         if (arg == "--json" && i + 1 < argv.size()) a.json = argv[++i];
         else if (arg == "--out" && i + 1 < argv.size()) a.out = argv[++i];
         else if (arg == "--base" && i + 1 < argv.size()) a.base = parse_address(argv[++i]);
@@ -224,24 +249,14 @@ void print_layout(const ElfLayout& l, const std::vector<SelfSegment>* stored) {
     }
 }
 
-std::string json_text(std::string_view s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        if (c == '"' || c == '\\') out += std::format("\\{}", c);
-        else if (static_cast<unsigned char>(c) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned>(c));
-        else out += c;
-    }
-    return out + "\"";
-}
-
 void write_json(const std::string& path, const std::optional<Sfo>& sfo, const std::optional<Self>& self, const Elf* elf) {
     std::string j = "{\n";
-    j += std::format("  \"qilin\": {}", json_text(QILIN_VERSION));
+    j += std::format("  \"qilin\": {}", json_string(QILIN_VERSION));
     if (sfo) {
         j += ",\n  \"sfo\": {";
         for (size_t i = 0; i < sfo->entries.size(); ++i) {
             const SfoEntry& e = sfo->entries[i];
-            j += std::format("{}\n    {}: {}", i ? "," : "", json_text(e.key), e.integer ? std::to_string(e.number) : json_text(e.text));
+            j += std::format("{}\n    {}: {}", i ? "," : "", json_string(e.key), e.integer ? std::to_string(e.number) : json_string(e.text));
         }
         j += "\n  }";
     }
@@ -256,24 +271,24 @@ void write_json(const std::string& path, const std::optional<Sfo>& sfo, const st
         for (size_t i = 0; i < l.sections.size(); ++i) {
             const ElfSection& c = l.sections[i];
             s += std::format("{}\n      {{\"name\": {}, \"type\": {}, \"flags\": {}, \"address\": {}, \"size\": {}}}", i ? "," : "",
-                             json_text(c.name), c.type, c.flags, c.address, c.size);
+                             json_string(c.name), c.type, c.flags, c.address, c.size);
         }
         return s + "]";
     };
     if (self) {
         j += std::format(",\n  \"self\": {{\n    \"sha256\": {}, \"size\": {}, \"key_revision\": {}, \"type\": {},\n    ",
-                         json_text(self->sha256), self->file_size, self->key_revision, self->self_type);
+                         json_string(self->sha256), self->file_size, self->key_revision, self->self_type);
         j += layout(self->elf) + ",\n    \"libraries\": [";
         for (size_t i = 0; i < self->libraries.size(); ++i) {
             const SdkLibrary& l = self->libraries[i];
-            j += std::format("{}\n      {{\"name\": {}, \"version\": {}, \"objects\": {}}}", i ? "," : "", json_text(l.name),
-                             json_text(l.version), l.objects);
+            j += std::format("{}\n      {{\"name\": {}, \"version\": {}, \"objects\": {}}}", i ? "," : "", json_string(l.name),
+                             json_string(l.version), l.objects);
         }
         j += "]\n  }";
     }
     if (elf) {
         j += std::format(",\n  \"elf\": {{\n    \"sha256\": {}, \"size\": {}, \"entry_code\": {}, \"toc\": {},\n    ",
-                         json_text(elf->sha256()), elf->file_size(), elf->entry_code(), elf->entry_toc());
+                         json_string(elf->sha256()), elf->file_size(), elf->entry_code(), elf->entry_toc());
         j += layout(elf->layout());
         if (const auto& p = elf->process_param())
             j += std::format(",\n    \"process\": {{\"sdk_version\": {}, \"priority\": {}, \"stack_size\": {}, \"malloc_page_size\": {}}}",
@@ -281,7 +296,7 @@ void write_json(const std::string& path, const std::optional<Sfo>& sfo, const st
         j += ",\n    \"imports\": [";
         for (size_t i = 0; i < elf->imports().size(); ++i) {
             const ImportLibrary& l = elf->imports()[i];
-            j += std::format("{}\n      {{\"library\": {}, \"functions\": [", i ? "," : "", json_text(l.name));
+            j += std::format("{}\n      {{\"library\": {}, \"functions\": [", i ? "," : "", json_string(l.name));
             for (size_t k = 0; k < l.functions.size(); ++k)
                 j += std::format("{}{{\"id\": {}, \"slot\": {}, \"stub\": {}}}", k ? ", " : "", l.functions[k].id, l.functions[k].slot,
                                  l.functions[k].stub ? l.functions[k].initial : 0);
@@ -535,9 +550,14 @@ int cmd_profile(const Args& a) {
 int cmd_data(const Args& a) {
     const GameFiles files = files_of(a);
     if (files.usrdir.empty()) throw Failure{std::format("{} is one file: give the disc's folder", a.input)};
+    // (An unreadable folder or entry said with its path, where it was an "internal error".)
     std::vector<fs::path> paths;
-    for (const fs::directory_entry& e : fs::directory_iterator(files.usrdir))
-        if (e.is_regular_file()) paths.push_back(e.path());
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(files.usrdir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code entry_error;
+        if (it->is_regular_file(entry_error)) paths.push_back(it->path());
+    }
+    if (ec) throw Failure{std::format("{} can't be listed: {}", utf8_path(files.usrdir), ec.message())};
     std::ranges::sort(paths);
     const auto lower = [](std::string s) {
         for (char& c : s) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
@@ -545,7 +565,9 @@ int cmd_data(const Args& a) {
     };
     for (const fs::path& path : paths) {
         const std::string name = utf8_path(path.filename()), kind = lower(utf8_path(path.extension()));
-        std::println("{:20} {:13} bytes", name, fs::file_size(path));
+        const std::uintmax_t size = fs::file_size(path, ec);
+        if (ec) throw Failure{std::format("{} can't be read: {}", utf8_path(path), ec.message())};
+        std::println("{:20} {:13} bytes", name, size);
         if (kind == ".nub") {
             const auto bank = NubBank::load(path);
             if (!bank) throw Failure{bank.error()};
@@ -645,13 +667,16 @@ int cmd_archive(const Args& a) {
                  archive.packs.size() - compressed, plain);
     std::println("{} files are in no pack", loose);
     std::println("the archive is {} bytes by its directory", archive.size());
+    // RR7.DAT beside the program, if it is there: a program given on its own (an EBOOT.elf in Downloads) has none, which
+    // stopped the command before --files listed anything. A size that differs still fails it, after the listing.
+    std::string wrong_size;
     if (!files.usrdir.empty()) {
         std::error_code ec;
         const fs::path dat = files.usrdir / "RR7.DAT";
         const uint64_t size = fs::file_size(dat, ec);
-        if (ec) throw Failure{std::format("{} isn't there", utf8_path(dat))};
-        if (size != archive.size()) throw Failure{std::format("{} is {} bytes, and the program's directory describes {}", utf8_path(dat), size, archive.size())};
-        std::println("{} is that size", utf8_path(dat));
+        if (ec) std::println("{} can't be checked: {}", utf8_path(dat), ec.message());
+        else if (size != archive.size()) wrong_size = std::format("{} is {} bytes, and the program's directory describes {}", utf8_path(dat), size, archive.size());
+        else std::println("{} is that size", utf8_path(dat));
     }
     if (a.list_files) {
         for (const ArchivePack& p : archive.packs) {
@@ -660,8 +685,10 @@ int cmd_archive(const Args& a) {
             for (uint32_t i = p.first_file; i < p.first_file + p.files; ++i)
                 std::println("  {:#10x} {:9}  {}", archive.files[i].offset, archive.files[i].size, archive.files[i].name);
         }
+        if (!wrong_size.empty()) throw Failure{wrong_size};
         return 0;
     }
+    if (!wrong_size.empty()) throw Failure{wrong_size};
     // The files by name: how many of each, and their bytes.
     struct Kind {
         std::string name;
@@ -762,70 +789,109 @@ int cmd_shaders(const Args& a) {
     };
     // (A two-sided form is of use only if some vertex program writes a back colour, BFC0 or BFC1: outputs 3 and 4.)
     bool back_colours = false;
+    std::set<uint64_t> shader_keys;
     for (const ShaderProgram& s : *programs) {
         const auto p = rsx::parse_cg(elf.bytes_at(s.address, s.size), s.address);
-        if (p && p->vertex)
+        if (!p) throw Failure{p.error()};
+        shader_keys.insert(rsx::program_key(*p));
+        if (p->vertex)
             if (const auto t = rsx::translate(*p); t && (t->outputs & 0x18)) back_colours = true;
     }
-    for (const ShaderProgram& s : *programs) {
-        const auto p = rsx::parse_cg(elf.bytes_at(s.address, s.size), s.address);
-        const auto t = rsx::translate(*p);
-        if (!t) {
-            std::string why = t.error();
-            why = why.substr(why.find(": ") + 2);
-            if (const size_t n = why.find("instruction "); n == 0) why = why.substr(why.find(": ") + 2);
-            ++refusals[why];
-            if (a.disasm) std::println("REFUSED {}", t.error());
-            continue;
-        }
-        ++translated;
+    const auto emit = [&](const rsx::CgProgram& p, const rsx::Translation& t, uint64_t key, std::optional<uint32_t> cubes) {
         // The forms it needs: a fragment program that reads a colour, a flat one, and two-sided ones where a vertex program
         // writes a back colour; a vertex program that writes a clip plane's distance, a clip one, and a 3D one (four
         // constants or more: a matrix to place things by), a motion one (FSR 3's motion vectors).
         std::array<std::string, rsx::kVariants> variant_names{std::format("kSpirv{}", modules.size())};
         std::string variant_text;
         for (unsigned n = 1; n < rsx::kVariants; ++n) {
-            const rsx::Variant v = rsx::variant_of(p->vertex, n);
+            rsx::Variant v = rsx::variant_of(p.vertex, n);
+            v.cube_textures = cubes;
             // (A number whose form isn't defined yet comes back as another's.)
             const bool wanted = rsx::variant_number(v) == n &&
-                                (p->vertex ? (v.clip && t->clip_planes) || (v.motion && t->constants_end >= t->constants_first + 4)
-                                           : (t->inputs & 6) && (!v.two_sided || back_colours));
+                                (p.vertex ? (v.clip && t.clip_planes) || (v.motion && t.constants_end >= t.constants_first + 4)
+                                          : (t.inputs & 6) && (!v.two_sided || back_colours));
             if (!wanted) continue;
-            const auto form = rsx::translate(*p, v);
+            const auto form = rsx::translate(p, v);
             if (!form) throw Failure{std::format("{} (its form {})", form.error(), n)};
             variant_names[n] = std::format("kSpirv{}v{}", modules.size(), n);
             variant_text += std::format("const uint32_t {}[] = {{{}\n}};\n", variant_names[n], words_of(form->spirv));
-            ++variants;
+            if (!cubes) ++variants;
         }
         if (a.out) {
-            modules.push_back(std::format("const uint32_t kSpirv{}[] = {{{}\n}};\n", modules.size(), words_of(t->spirv)) + variant_text);
+            modules.push_back(std::format("const uint32_t kSpirv{}[] = {{{}\n}};\n", modules.size(), words_of(t.spirv)) + variant_text);
             std::string slots;
-            for (const uint32_t o : t->constant_slots) slots += std::format("{}, ", o);
+            for (const uint32_t o : t.constant_slots) slots += std::format("{}, ", o);
             if (!slots.empty()) modules.back() += std::format("const uint32_t kSlots{}[] = {{{}}};\n", modules.size() - 1, slots);
             std::string forms, sizes;
             for (unsigned n = 0; n < rsx::kVariants; ++n) {
                 forms += std::format("{}{}", n ? ", " : "", variant_names[n].empty() ? "nullptr" : variant_names[n]);
                 sizes += std::format("{}{}", n ? ", " : "", variant_names[n].empty() ? "0" : std::format("std::size({})", variant_names[n]));
             }
-            table += std::format("    {{0x{:016x}ull, {}, 0x{:08x}u, kSpirv{}, std::size(kSpirv{}), 0x{:x}u, 0x{:x}u, 0x{:x}u, 0x{:x}u, {}, {}, {{{}}}, {{{}}}, 0x{:x}u, {}u, {}u}},\n",
-                                 rsx::program_key(*p), p->vertex ? "true" : "false", s.address, modules.size() - 1, modules.size() - 1, t->inputs, t->outputs, t->textures,
-                                 t->cube_textures, slots.empty() ? "nullptr" : std::format("kSlots{}", modules.size() - 1), t->constant_slots.size(), forms, sizes,
-                                 t->clip_planes, t->constants_first, t->constants_end);
+            const std::string source_key = cubes ? std::format(", 0x{:016x}ull", rsx::program_key(p)) : "";
+            table += std::format("    {{0x{:016x}ull, {}, 0x{:08x}u, kSpirv{}, std::size(kSpirv{}), 0x{:x}u, 0x{:x}u, 0x{:x}u, 0x{:x}u, {}, {}, {{{}}}, {{{}}}, 0x{:x}u, {}u, {}u{}}},\n",
+                                 key, p.vertex ? "true" : "false", p.address, modules.size() - 1, modules.size() - 1, t.inputs, t.outputs, t.textures,
+                                 t.cube_textures, slots.empty() ? "nullptr" : std::format("kSlots{}", modules.size() - 1), t.constant_slots.size(), forms, sizes,
+                                 t.clip_planes, t.constants_first, t.constants_end, source_key);
+        }
+    };
+    std::set<std::pair<uint64_t, uint32_t>> texture_forms;
+    size_t texture_variants = 0;
+    for (const ShaderProgram& s : *programs) {
+        const auto p = rsx::parse_cg(elf.bytes_at(s.address, s.size), s.address);
+        const auto t = rsx::translate(*p);
+        if (!t) {
+            std::string why = t.error();
+            // (A reason with no ": " is kept whole: npos + 2 cut its first letter.)
+            if (const size_t n = why.find(": "); n != std::string::npos) why = why.substr(n + 2);
+            if (why.starts_with("instruction ")) {
+                if (const size_t n = why.find(": "); n != std::string::npos) why = why.substr(n + 2);
+            }
+            ++refusals[why];
+            if (a.disasm) std::println("REFUSED {}", t.error());
+            continue;
+        }
+        ++translated;
+        const uint64_t key = rsx::program_key(*p);
+        emit(*p, *t, key, std::nullopt);
+        if (!a.out || p->vertex) continue;
+        // The RSX takes sampler dimensions from texture state. Prepare forms for a sampled unit whose dimension
+        // differs from the Cg declaration. A combination that reads an invalid register view is not emitted.
+        for (uint32_t units = t->textures; units; units &= units - 1) {
+            const uint32_t cubes = t->cube_textures ^ (1u << std::countr_zero(units));
+            if (texture_forms.contains({key, cubes})) continue;
+            const auto alternate = rsx::translate(*p, rsx::Variant{.cube_textures = cubes});
+            if (!alternate) continue;
+            const uint64_t alternate_key = rt::fragment_texture_key(key, cubes);
+            if (!shader_keys.insert(alternate_key).second)
+                throw Failure{std::format("fragment texture form at {:#x} has a duplicate shader key", p->address)};
+            emit(*p, *alternate, alternate_key, cubes);
+            texture_forms.emplace(key, cubes);
+            ++texture_variants;
         }
     }
     std::println("translated to SPIR-V: {} of {}, with {} other forms for draw state", translated, programs->size(), variants);
+    if (a.out) std::println("translated {} fragment forms for alternate texture dimensions", texture_variants);
     for (const auto& [why, n] : refusals) std::println("  {:4}  refused: {}", n, why);
     if (a.out) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
+        if (ec) throw Failure{std::format("cannot make {}: {}", utf8_path(folder), ec.message())};
         std::string text = "// Translated from the game's shaders by qilin: do not share.\n#include <iterator>\n#include \"qilin/rt/shaders.hpp\"\n\nnamespace {\n";
         for (const std::string& m : modules) text += m;
         text += "}  // namespace\n\nnamespace qilin::rt {\nconst TranslatedShader kTranslatedShaders[] = {\n" + table + "};\nconst size_t kTranslatedShaderCount = std::size(kTranslatedShaders);\n}  // namespace qilin::rt\n";
-        std::ofstream f(folder / "shaders.cpp", std::ios::binary);
-        f << text;
-        if (!f) throw Failure{"cannot write shaders.cpp"};
-        std::println("written to {}", utf8_path(folder / "shaders.cpp"));
+        // A file that already says the same is left alone, as lift's are: rewritten every time, the build compiled it (a
+        // large file) and linked the game again at every update, with nothing changed.
+        if (const auto old = read_file(folder / "shaders.cpp");
+            old && std::string_view(reinterpret_cast<const char*>(old->data()), old->size()) == text) {
+            std::println("{} is up to date", utf8_path(folder / "shaders.cpp"));
+        } else {
+            std::ofstream f(folder / "shaders.cpp", std::ios::binary);
+            f << text;
+            f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
+            if (!f) throw Failure{std::format("cannot write {}: the disk may be full", utf8_path(folder / "shaders.cpp"))};
+            std::println("written to {}", utf8_path(folder / "shaders.cpp"));
+        }
     }
     if (translated != programs->size()) return 1;
     std::println("what the programs use, in how many:");
@@ -985,11 +1051,37 @@ int cmd_lift(const Args& a) {
     std::string declarations, stubs, table;
     // What each function may read and write of the registers (lift.hpp), for its callers' calls: not with --registers,
     // whose reports want every register in the Cpu.
+    // The two 01.02 executables have the same projection routine and distance loads, shifted by 0xa4.
+    const auto word_at = [&](uint32_t address) {
+        const auto bytes = elf.bytes_at(address, 4);
+        return bytes.size() == 4 ? read_be32(bytes.data()) : 0u;
+    };
+    struct DistanceLoad { uint32_t address, instruction; };
+    constexpr DistanceLoad kDistanceLoads[] = {
+        {0x000CBCC0u, 0xC1BE8064u}, {0x000CDA1Cu, 0xC05E8064u}, {0x000CE28Cu, 0xC03E8064u},
+        {0x000CF68Cu, 0xC05E8064u}, {0x000CFEE4u, 0xC13E802Cu}, {0x000CFF6Cu, 0xC13E802Cu},
+    };
+    std::optional<uint32_t> camera_shift;
+    for (const uint32_t shift : {0u, 0xA4u}) {
+        const uint32_t projection = 0x000D038Cu + shift;
+        if (word_at(projection) != 0xF821FF41u || word_at(projection + 0x10) != 0x88C30100u ||
+            word_at(projection + 0x2E0) != 0xC3FF019Cu) continue;
+        if (!std::ranges::all_of(kDistanceLoads, [&](auto load) { return word_at(load.address + shift) == load.instruction; }))
+            continue;
+        camera_shift = shift;
+        break;
+    }
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
-        inputs.push_back(lift_input(*cfg, f));
-        inputs.back().keep_pc = a.keep_pc;
-        inputs.back().keep_registers = a.keep_registers;
+        auto& input = inputs.emplace_back(lift_input(*cfg, f));
+        input.keep_pc = a.keep_pc;
+        input.keep_registers = a.keep_registers;
+        if (!camera_shift) continue;
+        input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
+        for (const auto& load : kDistanceLoads) {
+            const uint32_t pc = load.address + *camera_shift;
+            if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
+        }
     }
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
     size_t narrowed = 0, calls_known = 0;
@@ -1093,6 +1185,8 @@ int cmd_lift(const Args& a) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
+        // (Said: it failed later with "cannot write .../functions.hpp", the reason lost.)
+        if (ec) throw Failure{std::format("cannot make {}: {}", utf8_path(folder), ec.message())};
         // A file that already says the same is left alone, so that a build compiles only what changed.
         size_t rewritten = 0;
         const auto write = [&](const fs::path& path, const std::string& text) {
@@ -1124,11 +1218,15 @@ int cmd_lift(const Args& a) {
         std::error_code listing;
         for (fs::directory_iterator it(folder, listing), end; !listing && it != end; it.increment(listing)) {
             const std::string name = utf8_path(it->path().filename());
-            if (!name.starts_with("lifted_") || !name.ends_with(".cpp")) continue;
-            const std::string_view digits = std::string_view(name).substr(7, name.size() - 11);
+            // (An SPU program's file past this lift's last too: spu_pNN.cpp, left by a lift that found more of them.)
+            const bool ppu = name.starts_with("lifted_"), spu = name.starts_with("spu_p");
+            if ((!ppu && !spu) || !name.ends_with(".cpp")) continue;
+            const size_t prefix = ppu ? 7 : 5;
+            const std::string_view digits = std::string_view(name).substr(prefix, name.size() - prefix - 4);
             size_t n = 0;
             const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
-            if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= files) stale.push_back(it->path());
+            if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= (ppu ? files : images->size()))
+                stale.push_back(it->path());
         }
         if (listing) throw Failure{std::format("cannot list {}: {}", utf8_path(folder), listing.message())};
         for (const fs::path& old : stale) {
@@ -1158,17 +1256,23 @@ int cmd_lift(const Args& a) {
 // answer: a failure of the tool itself is an unreadable folder (exit 2), its reason on standard error.
 int cmd_identify(std::span<char*> argv) {
     bool json = false;
-    std::string build;
-    for (size_t i = 3; i < argv.size(); ++i) {
+    std::string build, wrong;
+    for (size_t i = 3; i < argv.size(); ++i) json |= std::string_view(argv[i]) == "--json";
+    for (size_t i = 3; i < argv.size() && wrong.empty(); ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--json") json = true;
-        else if (arg == "--build" && i + 1 < argv.size()) build = argv[++i];
-        else {
-            std::println(stderr, "qilin identify: unknown argument {}", arg);
-            return usage();
-        }
+        if (arg == "--json") continue;
+        else if (arg == "--build" && has_option_value(argv, i)) build = argv[++i];
+        else if (arg == "--build") wrong = "--build needs a name after it";
+        else wrong = std::format("unknown argument {}", arg);
     }
     Identity id;
+    if (!wrong.empty()) {
+        // (The launcher's answer even so: with --json it had nothing on standard output to read.)
+        std::println(stderr, "qilin identify: {}", wrong);
+        if (!json) return usage();
+        std::println("{}", to_json(Identity{2, false, "", "", "", "qilin identify was run wrongly: " + wrong + "."}));
+        return 2;
+    }
     try {
         id = identify(native_path(argv[2]), {.want = build});
     } catch (const std::exception& e) {
@@ -1187,7 +1291,10 @@ int cmd_dlc(std::span<char*> argv) {
         const std::string_view arg = argv[i];
         if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
         else if (arg == "--to" && i + 1 < argv.size()) o.hdd = native_path(argv[++i]);
-        else {
+        else if (arg == "--rpcs3" || arg == "--to") {
+            std::println(stderr, "qilin dlc: {} needs a folder after it", arg);  // (it said "unknown argument")
+            return 2;
+        } else {
             std::println(stderr, "qilin dlc: unknown argument {}", arg);
             return usage();
         }
@@ -1202,13 +1309,19 @@ int cmd_dlc(std::span<char*> argv) {
 }
 
 int cmd_decrypt(std::span<char*> argv) {
-    if (argv.size() < 4) return usage();
+    if (argv.size() < 4) {
+        std::println(stderr, "qilin decrypt: needs <game folder> <RPCS3 folder>");  // (the usage alone said nothing of why)
+        return usage();
+    }
     ContentOptions o;
     o.rpcs3 = native_path(argv[3]);
     for (size_t i = 4; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
-        else {
+        else if (arg == "--rpcs3") {
+            std::println(stderr, "qilin decrypt: --rpcs3 needs a program after it");
+            return 2;
+        } else {
             std::println(stderr, "qilin decrypt: unknown argument {}", arg);
             return usage();
         }
@@ -1234,12 +1347,22 @@ int main(int argc, char** argv) {
         std::println("qilin " QILIN_VERSION);
         return 0;
     }
+    // (Asked for, the usage is no error: it went to standard error with exit 2.)
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) return usage(stdout);
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "decrypt") return cmd_decrypt(std::span(argv, static_cast<size_t>(argc)));
+    // A command run wrongly (an option it doesn't take, one missing its value or with a value that doesn't read) is a
+    // usage error, 2, as for identify, dlc and decrypt and as with no command; it was 1, a missing file's.
+    Args a;
     try {
-        const Args a = parse_args(std::span(argv, static_cast<size_t>(argc)));
+        a = parse_args(std::span(argv, static_cast<size_t>(argc)));
+    } catch (const Failure& f) {
+        std::println(stderr, "qilin: {}", f.message);
+        return 2;
+    }
+    try {
         if (a.command == "info") return cmd_info(a);
         if (a.command == "imports") return cmd_imports(a);
         if (a.command == "exports") return cmd_exports(a);

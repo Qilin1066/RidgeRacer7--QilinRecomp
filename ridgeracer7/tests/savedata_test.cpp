@@ -1,0 +1,446 @@
+// The save data utility's list and fixed forms (savedata.cpp), as the game's replays use them: a replay saved through
+// cellSaveDataListSave lands in a new save the game names while there is room and over the oldest when the list is
+// full, cellSaveDataListLoad loads the latest, cellSaveDataFixedSave writes the save the game names, and
+// cellSaveDataDelete backs out. (Each stopped the game: "which this runtime doesn't provide yet".) The game's own
+// functions are played here by native ones that read and answer the structures at the offsets the game's do (USA
+// 01.02: 00018b7c, 00018a6c, 00019fdc; savedata.cpp). Also: a save whose PARAM.SFO can't be read is new to the game
+// rather than stopping it. No game.
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "kernel.hpp"
+#include "renderer.hpp"
+#include "save_files.hpp"
+
+namespace stdfs = std::filesystem;
+
+namespace {
+
+std::array<uint8_t, 0x20000> memory{};
+stdfs::path hdd;
+int failures = 0;
+
+void check(bool ok, const char* what) {
+    if (ok) return;
+    std::fprintf(stderr, "savedata_test: %s\n", what);
+    ++failures;
+}
+
+uint32_t get32(uint32_t a) { return rr7::load32(a); }
+void put32(uint32_t a, uint32_t v) {
+    for (uint32_t i = 0; i < 4; ++i) memory.at(a + i) = static_cast<uint8_t>(v >> (24 - i * 8));
+}
+void put_text(uint32_t a, std::string_view s) {
+    std::memcpy(memory.data() + a, s.data(), s.size());
+    memory[a + s.size()] = 0;
+}
+
+// Where the test's structures are.
+constexpr uint32_t kOpds = 0x100;                       // the game's functions' descriptors, 8 bytes each
+constexpr uint32_t kSetList = 0x200, kSetBuf = 0x220;   // CellSaveDataSetList, CellSaveDataSetBuf
+constexpr uint32_t kPrefix = 0x260, kNewName = 0x280, kNewData = 0x2a0, kFixedName = 0x2c0, kParam = 0x400;
+constexpr uint32_t kBuffer = 0x1000;                    // the list's and the files' buffer (99 * 48 bytes)
+constexpr uint32_t kFileData = 0x3000;                  // what is written and read
+enum Function : uint32_t { kList = 1, kLoadList, kFixed, kStatus, kFile, kLoadFile };
+
+// What the game's functions are asked to do, and what they saw.
+int file_calls = 0;
+uint32_t listed_seen = 0, list_count_seen = 0;
+uint32_t save_size_seen = 0, system_size_seen = 0, file_count_seen = 0;
+uint32_t files_listed_seen = 0, file_list_seen = 0;
+std::vector<std::pair<uint32_t, uint64_t>> guarded_writes;
+uint32_t guard_address = 0;
+uint64_t guard_bytes = 0;
+std::string payload = "replay one", read_back;
+std::string written_name = "DATA.BIN";  // the file the game's file function writes
+uint32_t status_answer = 0;             // the status function's answer: 0 go on, 1 that's all (OK_LAST)
+uint32_t fixed_answer = 0;
+uint32_t status_description = kParam;
+uint32_t shown_override = 0;
+uint32_t file_answer = 1;
+uint32_t recreate_mode = 0, write_room = 0x1000;
+bool try_nested_load = false;
+uint64_t nested_result = 0;
+
+uint64_t call(std::string_view name, std::initializer_list<uint64_t> args);
+uint32_t opd(Function f);
+
+void game_function(rr7::Cpu& c, uint32_t target) {
+    check(!guard_bytes, "the renderer write guard is released before the guest callback");
+    const uint32_t result = static_cast<uint32_t>(c.r[3]), get = static_cast<uint32_t>(c.r[4]), set = static_cast<uint32_t>(c.r[5]);
+    put32(result, 0);
+    switch (target) {
+    case kList: {  // as 00018b7c: everything listed shown, a new save while there's room, else the oldest
+        list_count_seen = get32(get + 0), listed_seen = get32(get + 4);
+        put32(set + 8, get32(get + 4));
+        put32(set + 12, get32(get + 8));
+        put32(set + 4, 0);
+        if (get32(get + 4) > 2) {
+            put32(set + 0, 4);  // the oldest
+            put32(set + 16, 0);
+        } else {
+            put32(set + 0, 5);  // the new save
+            put32(set + 16, kNewData);
+            put32(kNewData + 4, kNewName);
+        }
+        break;
+    }
+    case kLoadList:  // as 00019fdc: no data (-4) if there's none, else the latest
+        list_count_seen = get32(get + 0), listed_seen = get32(get + 4);
+        if (get32(get + 4) == 0) {
+            put32(result, static_cast<uint32_t>(-4));
+            break;
+        }
+        put32(set + 8, get32(get + 4));
+        put32(set + 12, shown_override ? shown_override : get32(get + 8));
+        put32(set + 0, 3);
+        put32(set + 16, 0);
+        break;
+    case kFixed:  // as 00018a6c: the name it keeps
+        put32(set + 0, kFixedName);
+        put32(result, fixed_answer);
+        break;
+    case kStatus:  // the description; no recreating
+        if (try_nested_load) {
+            try_nested_load = false;
+            nested_result = call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0});
+        }
+        save_size_seen = get32(get + 1620);
+        system_size_seen = get32(get + 1624);
+        file_count_seen = get32(get + 1628);
+        files_listed_seen = get32(get + 1632);
+        file_list_seen = get32(get + 1636);
+        put32(set + 0, status_description);
+        put32(set + 4, recreate_mode);
+        put32(result, status_answer);
+        file_calls = 0;
+        break;
+    case kFile:  // one file written, then done
+        if (file_calls++ == 1) {
+            put32(result, file_answer);
+            break;
+        }
+        put32(set + 0, 1);  // written, emptied first
+        put32(set + 8, 1);  // a normal file
+        put32(set + 28, 0x2e0);
+        put_text(0x2e0, written_name);
+        put32(set + 32, 0);
+        put32(set + 36, static_cast<uint32_t>(payload.size()));
+        put32(set + 40, write_room);
+        put32(set + 44, kFileData);
+        std::memcpy(memory.data() + kFileData, payload.data(), payload.size());
+        break;
+    case kLoadFile:  // the file read back, then done
+        if (file_calls++ == 1) {
+            read_back = std::string(reinterpret_cast<const char*>(memory.data() + kFileData), get32(get + 0));
+            put32(result, 1);
+            break;
+        }
+        put32(set + 0, 0);
+        put32(set + 8, 1);
+        put32(set + 28, 0x2e0);
+        put_text(0x2e0, "DATA.BIN");
+        put32(set + 32, 0);
+        put32(set + 36, 0x100);
+        put32(set + 40, 0x1000);
+        put32(set + 44, kFileData);
+        std::memset(memory.data() + kFileData, 0, 0x100);
+        break;
+    default: check(false, "a call to an unknown function");
+    }
+}
+
+uint64_t call(std::string_view name, std::initializer_list<uint64_t> args) {
+    static const qilin::rt::CpuHooks hooks{game_function, nullptr, nullptr, nullptr, nullptr};
+    rr7::Cpu cpu;
+    cpu.hooks = &hooks;
+    std::copy(args.begin(), args.end(), cpu.r + 3);
+    for (const auto& import : rr7::savedata_imports())
+        if (name == import.name) {
+            import.handler(cpu);
+            return cpu.r[3];
+        }
+    check(false, "missing save data import");
+    return ~0ull;
+}
+
+uint32_t opd(Function f) { return kOpds + 8 * f; }
+uint64_t list_save() { return call("cellSaveDataListSave", {0, kSetList, kSetBuf, opd(kList), opd(kStatus), opd(kFile), 0}); }
+uint64_t list_load() { return call("cellSaveDataListLoad", {0, kSetList, kSetBuf, opd(kLoadList), opd(kStatus), opd(kLoadFile), 0}); }
+
+stdfs::path saves() { return hdd / "home" / "00000001" / "savedata"; }
+std::string file(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+}  // namespace
+
+namespace rr7 {
+uint8_t* guest_memory() { return memory.data(); }
+uint32_t load32(uint32_t address) {
+    uint32_t value = 0;
+    for (uint32_t i = 0; i < 4; ++i) value = (value << 8) | memory.at(address + i);
+    return value;
+}
+void store32(uint32_t address, uint32_t value) {
+    if (address >= 0x10000 && address < 0x11000)
+        check(guard_bytes && address >= guard_address && uint64_t{address} + 4 <= guard_address + guard_bytes,
+              "the runtime writes callback fields under the renderer guard");
+    put32(address, value);
+}
+void store64(uint32_t address, uint64_t value) {
+    store32(address, static_cast<uint32_t>(value >> 32));
+    store32(address + 4, static_cast<uint32_t>(value));
+}
+uint32_t allocate(uint32_t size, uint32_t) {
+    if (size > 0x10000) std::abort();
+    return 0x10000;
+}
+void renderer_guest_access(uint32_t, uint64_t) {}
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    check(!guard_bytes, "the runtime cannot acquire nested renderer write guards");
+    guard_address = address;
+    guard_bytes = bytes;
+    guarded_writes.emplace_back(address, bytes);
+}
+RendererGuestWrite::~RendererGuestWrite() { guard_bytes = 0; }
+const GameInfo& game() {
+    static const GameInfo info{"BLUS30001", 7, {}, {}, hdd};
+    return info;
+}
+}  // namespace rr7
+
+int main() {
+    hdd = stdfs::temp_directory_path() / ("rr7_savedata_test_" + std::to_string(std::random_device{}())) / "dev_hdd0";
+    stdfs::create_directories(hdd);
+    for (uint32_t f = kList; f <= kLoadFile; ++f) put32(kOpds + 8 * f, f);
+    put_text(kPrefix, "BLUS30001REPLAY");
+    put32(kSetList + 0, 0), put32(kSetList + 4, 0), put32(kSetList + 8, kPrefix);
+    put32(kSetBuf + 0, 99), put32(kSetBuf + 4, 4), put32(kSetBuf + 32, 99 * 48), put32(kSetBuf + 36, kBuffer);
+    put_text(kParam, "RIDGE RACER 7");
+
+    // Loading with nothing saved: the game's answer (no data) is the utility's error, and nothing stops.
+    check(list_load() == 0x8002b401u, "a list load with no saves gives the game's own error");
+
+    // Three replays saved as new saves; the fourth, the list holding three ("full" here), goes over the oldest.
+    const char* names[] = {"BLUS30001REPLAY00", "BLUS30001REPLAY01", "BLUS30001REPLAY02"};
+    for (int i = 0; i < 3; ++i) {
+        put_text(kNewName, names[i]);
+        payload = "replay " + std::to_string(i);
+        check(list_save() == 0, "a list save is written");
+        check(file(saves() / names[i] / "DATA.BIN") == payload, "the new save holds what the game wrote");
+        check(stdfs::exists(saves() / names[i] / "PARAM.SFO"), "the new save is described");
+        // (Distinct times to sort by, on file systems with coarse ones.)
+        stdfs::last_write_time(saves() / names[i] / "PARAM.SFO", stdfs::file_time_type::clock::now() - std::chrono::hours(10 - i));
+    }
+    check(list_count_seen == 2 && listed_seen == 2, "the game is shown the saves already there");
+    // A save of another prefix isn't listed.
+    stdfs::create_directories(saves() / "BLUS30001GAME");
+    std::ofstream(saves() / "BLUS30001GAME" / "PARAM.SFO", std::ios::binary) << "not a description";
+    payload = "replay 3";
+    check(list_save() == 0 && listed_seen == 3 && list_count_seen == 3, "only the game's prefix is listed");
+    check(file(saves() / names[0] / "DATA.BIN") == "replay 3", "a full list's save goes over the oldest");
+    check(file(saves() / names[1] / "DATA.BIN") == "replay 1", "the others are left alone");
+
+    // Loading takes the latest: the one just written over.
+    read_back.clear();
+    check(list_load() == 0 && read_back == "replay 3", "a list load reads the latest save");
+
+    // Status counts the files the guest can open and rounds each contribution separately.
+    const auto existing_save = saves() / names[0];
+    std::ofstream(existing_save / "EXTRA.BIN", std::ios::binary) << std::string(1025, 'x');
+    std::ofstream(existing_save / "notes from another system.txt", std::ios::binary) << "this is not a guest file";
+    stdfs::create_directory(existing_save / "IGNORED");
+#ifdef _WIN32
+    const std::wstring unmatched(1, static_cast<wchar_t>(0xd800));
+    stdfs::create_directory(saves() / unmatched);
+    { std::ofstream extra(existing_save / (unmatched + L".BIN"), std::ios::binary); extra << "also not a guest file"; }
+    check(stdfs::is_regular_file(existing_save / (unmatched + L".BIN")), "create a file with a name outside the Unicode character set");
+#endif
+    check(list_load() == 0 && file_count_seen == 2 && save_size_seen == system_size_seen + 3,
+          "save status counts guest files and rounds their sizes in KiB");
+    check(files_listed_seen == 2 && file_list_seen == kBuffer, "save status returns the populated file list");
+    const std::array media{"ICON0.PNG", "ICON1.PAM", "PIC1.PNG", "SND0.AT3"};
+    for (const char* name : media) std::ofstream(existing_save / name) << "preview";
+    put32(kSetBuf + 4, 6);
+    guarded_writes.clear();
+    check(list_load() == 0 && files_listed_seen == 6, "save status includes its four preview files");
+    for (uint32_t i = 0; i < media.size(); ++i) {
+        check(get32(kBuffer + (i + 2) * 56) == i + 2, "save status reports the corresponding media type");
+        stdfs::remove(existing_save / media[i]);
+    }
+    const auto guarded = [](uint32_t at, uint64_t bytes) {
+        return std::ranges::find(guarded_writes, std::pair{at, bytes}) != guarded_writes.end();
+    };
+    check(guarded(kBuffer, 3 * 48) && guarded(kBuffer + 56, 56) && guarded(kFileData, read_back.size()),
+          "the save directory list, file list and loaded bytes are written under renderer guards");
+    put32(kSetBuf + 4, 4);
+
+    put32(kSetBuf + 36, UINT32_MAX);
+    check(list_load() == 0x8002b401u && list_count_seen == 3 && listed_seen == 0,
+          "directory entries that cannot fit in guest memory are omitted");
+    put_text(kFixedName, names[0]);
+    status_answer = 1;
+    check(call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0 &&
+              file_count_seen == 2 && files_listed_seen == 0 && file_list_seen == 0,
+          "file entries that cannot fit in guest memory are omitted");
+    status_answer = 0;
+    put32(kSetBuf + 36, kBuffer);
+    shown_override = UINT32_MAX;
+    check(list_load() == 0x8002b404u, "a selection callback must supply a complete list in guest memory");
+    shown_override = 0;
+    check(call("cellSaveDataAutoLoad", {0, kFixedName, 0, UINT32_MAX, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b404u &&
+              call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, UINT32_MAX, opd(kLoadFile), 0}) == 0x8002b404u &&
+              call("cellSaveDataListLoad", {0, UINT32_MAX, kSetBuf, opd(kLoadList), opd(kStatus), opd(kLoadFile), 0}) == 0x8002b404u,
+          "save operations require complete argument records and callback descriptors");
+
+    // The fixed form writes the save the game names.
+    put_text(kFixedName, "BLUS30001REPLAY09");
+    payload = "fixed";
+    fixed_answer = 3;
+    check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0x8002b404u &&
+              !stdfs::exists(saves() / "BLUS30001REPLAY09"),
+          "an invalid selection result cannot write a save");
+    fixed_answer = 0;
+    try_nested_load = true;
+    check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0, "a fixed save is written");
+    check(nested_result == 0x8002b408u, "a save callback calling the utility again receives busy and the outer save can finish");
+    check(file(saves() / "BLUS30001REPLAY09" / "DATA.BIN") == "fixed", "the fixed save holds what the game wrote");
+    {
+        const auto fixed_save = [] { return call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}); };
+        payload = "unpublished";
+        status_answer = 3;
+        check(fixed_save() == 0x8002b404u && file_calls == 0, "an invalid status result stops before the file callback");
+        status_answer = 0;
+        status_description = UINT32_MAX;
+        check(fixed_save() == 0x8002b404u && file_calls == 0, "an incomplete description stops before the file callback");
+        status_description = kParam;
+        file_answer = 3;
+        check(fixed_save() == 0x8002b404u, "an invalid file result aborts the staged write");
+        file_answer = 1;
+        recreate_mode = 0xff;
+        check(fixed_save() == 0x8002b404u && file_calls == 0, "an unknown recreate mode stops before the file callback");
+        recreate_mode = 0;
+        write_room = 1;
+        check(fixed_save() == 0x8002b404u, "a write larger than its buffer returns an error");
+        write_room = 0x1000;
+        const auto description = saves() / "BLUS30001REPLAY09" / "PARAM.SFO";
+        const std::string saved_description = file(description);
+        status_description = 0;
+        for (const char* name : {"PARAM.SFO", "PARAM.PFD", "DATA.BIN."}) {
+            written_name = name;
+            check(fixed_save() == 0x8002b404u, "a normal save file cannot use a metadata or trailing-dot name");
+        }
+        check(file(description) == saved_description, "a file callback cannot overwrite the save description");
+        status_description = kParam;
+        written_name = "DATA.BIN";
+        check(file(saves() / "BLUS30001REPLAY09" / "DATA.BIN") == "fixed", "rejected callbacks preserve the saved file");
+    }
+    put_text(kFixedName, "../ESCAPE");
+    check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0x8002b404u,
+          "a fixed save's name outside the save folder is refused");
+
+    // A broken description: the save is new to the game (it stopped the game), and saving over it works.
+    put_text(kFixedName, "BLUS30001GAME");
+    payload = "fresh";
+    check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0,
+          "a save whose PARAM.SFO can't be read is written anew");
+    check(file(saves() / "BLUS30001GAME" / "DATA.BIN") == "fresh", "the broken save is replaced");
+
+    {
+        const auto fixed_save = [] { return call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}); };
+        const auto folder = saves() / "BLUS30001GAME";
+        std::ofstream(folder / "KEEP.BIN") << "keep";
+        recreate_mode = 1;
+        payload = "updated";
+        check(fixed_save() == 0 && file(folder / "DATA.BIN") == "updated" && file(folder / "KEEP.BIN") == "keep",
+              "NO_NOBROKEN updates existing saves while preserving their other files");
+        recreate_mode = 0;
+        status_description = 0;
+        put_text(kFixedName, "BLUS30001NODESC");
+        check(fixed_save() == 0x8002b404u && file_calls == 0 && !stdfs::exists(saves() / "BLUS30001NODESC"),
+              "a new save needs a description before it can write its first file");
+        status_answer = 1;
+        check(fixed_save() == 0 && !stdfs::exists(saves() / "BLUS30001NODESC"),
+              "a status callback can finish without creating a save");
+        status_answer = 0;
+        status_description = kParam;
+    }
+
+    // The game's controller configuration (its options), from its own save's GAME at 0x109: 1 to 5 for A to E.
+    {
+        std::string game(0x200, '\0');
+        check(rr7::game_controller_config() == 0, "no configuration known before the save is read");
+        game[0x109] = 1;
+        check(rr7::controller_config_in_save(reinterpret_cast<const uint8_t*>(game.data()), game.size()) == 1, "a new save's A");
+        check(rr7::controller_config_in_save(reinterpret_cast<const uint8_t*>(game.data()), 0x109) == 0, "a file too short says nothing");
+        game[0x109] = 6;
+        check(rr7::controller_config_in_save(reinterpret_cast<const uint8_t*>(game.data()), game.size()) == 0, "6 isn't a configuration");
+        game[0x109] = 4;
+        payload = game;
+        written_name = "GAME";
+        put_text(kFixedName, "BLUS30001GAME");
+        check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0 &&
+                  rr7::game_controller_config() == 0,
+              "another save's GAME is left alone");
+        put_text(kFixedName, "BLJS10001GAME");
+        file_answer = static_cast<uint32_t>(-1);
+        check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0x8002b401u &&
+                  rr7::game_controller_config() == 0 && !stdfs::exists(saves() / "BLJS10001GAME"),
+              "an aborted first write leaves the controller configuration unchanged and creates no save directory");
+        file_answer = 1;
+        check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0 &&
+                  rr7::game_controller_config() == 4,
+              "the game's own save written with D: D known");
+        written_name = "DATA.BIN";
+    }
+
+    // The console's screen for deleting saves: there is none; the game is told the player backed out.
+    check(call("cellSaveDataDelete", {0}) == 1, "deleting saves backs out");
+    check(stdfs::exists(saves() / names[1]), "nothing is deleted");
+
+    // The status function's "that's all" (OK_LAST): its file function isn't called. Loading a save that isn't there with
+    // it is no error (it stopped the game), and saving writes the description only.
+    {
+        status_answer = 1;
+        file_calls = 0;
+        put_text(kFixedName, "BLUS30001REPLAY77");
+        check(call("cellSaveDataFixedSave", {0, kSetList, kSetBuf, opd(kFixed), opd(kStatus), opd(kFile), 0}) == 0 && file_calls == 0,
+              "a save answered OK_LAST calls no file function");
+        check(stdfs::exists(saves() / "BLUS30001REPLAY77" / "PARAM.SFO") && !stdfs::exists(saves() / "BLUS30001REPLAY77" / "DATA.BIN"),
+              "a save answered OK_LAST is described, with no files");
+        put_text(kFixedName, "BLUS30001NOTHERE");
+        check(call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0 && file_calls == 0,
+              "loading a save that isn't there, answered OK_LAST, reads nothing and goes on");
+        status_answer = 0;
+        check(call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b40bu && file_calls == 0,
+              "continuing a load for an absent save returns no data");
+    }
+
+    // A save cut short: its PARAM.SFO there, the file the game reads not. The game is told it can't be read (it stopped
+    // the game, at every start).
+    {
+        std::error_code gone;
+        stdfs::remove(saves() / "BLUS30001REPLAY09" / "DATA.BIN", gone);
+        put_text(kFixedName, "BLUS30001REPLAY09");
+        check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
+              "a save missing the file the game reads is an access error, not the end of the game");
+    }
+
+    std::error_code ignored;
+    stdfs::remove_all(hdd.parent_path(), ignored);
+    if (failures) return 1;
+    std::puts("savedata_test: ok");
+    return 0;
+}

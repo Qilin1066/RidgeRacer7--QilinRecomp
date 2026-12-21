@@ -14,11 +14,17 @@
 
 namespace qilin {
 
+struct SfoArray {
+    std::string bytes;
+    uint32_t capacity = 0;
+};
+
 struct SfoEntry {
     std::string key;
     bool integer = false;
     uint32_t number = 0;  // if integer
-    std::string text;     // otherwise
+    std::string text;     // the text value or the prefix of a byte array before its first zero
+    std::optional<SfoArray> array = std::nullopt;  // the complete value of a byte array
 };
 
 struct Sfo {
@@ -28,6 +34,7 @@ struct Sfo {
     static std::expected<Sfo, std::string> load(const std::filesystem::path& path);
 
     // The file's bytes for these entries, in their order (a console's are in the keys' order).
+    // An empty vector means the keys or total size cannot be encoded as a valid SFO.
     std::vector<uint8_t> bytes() const;
 
     std::optional<std::string> text(std::string_view key) const;

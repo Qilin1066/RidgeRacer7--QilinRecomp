@@ -4,11 +4,20 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <random>
 #include <string>
 
 #include "save_files.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 using rr7::SaveChanges;
 namespace stdfs = std::filesystem;
@@ -40,6 +49,13 @@ int main() {
         check(text(changes.read("DATA")) == std::string("hello\0\0\0!", 9), "the gap past the end reads as zeros");
         check(changes.write("DATA", 1, u8("E"), 1, false), "a write inside it");
         check(text(changes.read("DATA")) == std::string("hEllo\0\0\0!", 9), "a write inside it reads back");
+        check(text(changes.read("DATA", 1, 2)) == "El" && text(changes.read("DATA", 30, 1)).empty(),
+              "reads use the requested range of the staged data");
+        check(!changes.write("DATA", std::numeric_limits<uint64_t>::max(), u8("x"), 1, false),
+              "an overflowing range is rejected");
+        check(!changes.write("DATA", 0, nullptr, 1, false), "nonempty writes require a buffer");
+        check(changes.write("DATA", 100, nullptr, 0, false) &&
+              text(changes.read("DATA")) == std::string("hEllo\0\0\0!", 9), "an empty write does not extend the file");
         changes.describe("sfo 1");
         check(!stdfs::exists(folder / "DATA") && !stdfs::exists(folder / "PARAM.SFO"), "nothing written before the commit");
         check(changes.commit(history), "the first commit");
@@ -61,8 +77,11 @@ int main() {
     }
     {
         SaveChanges changes(folder);
+        check(text(changes.read("DATA", 1, 10)) == "b" && text(changes.read("DATA", 10, 1)).empty() &&
+                  text(changes.read("DATA", 0, 0)).empty() && !changes.read("MISSING", 0, 0),
+              "on-disk ranged reads stop at EOF and distinguish missing files from empty reads");
         changes.remove("OTHER");
-        check(!changes.read("OTHER"), "a deleted file reads as not there");
+        check(!changes.read("OTHER") && !changes.read("OTHER", 0, 1), "a deleted file reads as not there");
         check(changes.commit(history), "a commit that deletes");
         check(!stdfs::exists(folder / "OTHER"), "the deleted file is gone");
         check(stdfs::exists(history / "1" / "OTHER") && stdfs::exists(history / "2" / "DATA"), "the history moved down one");
@@ -79,17 +98,102 @@ int main() {
     check(text(rr7::read_whole_file(history / "5" / "DATA")) == "save 0", "history 5 is the oldest kept");
     check(!stdfs::exists(history / "6") && !stdfs::exists(history / "new"), "no sixth copy and nothing half made");
 
+    {
+        const auto blocked = root / "blocked-description", blocked_history = root / "blocked-history";
+        stdfs::create_directories(blocked / "PARAM.SFO");
+        { std::ofstream data(blocked / "DATA"); data << "old"; }
+        SaveChanges changes(blocked);
+        check(changes.write("DATA", 0, u8("new"), 3, true), "queue a write beside the blocked description");
+        changes.describe("new description");
+        std::string why;
+        check(!changes.commit(blocked_history, &why) && why.find("PARAM.SFO") != std::string::npos, "an invalid description destination stops the save");
+        check(!stdfs::exists(blocked_history) && text(rr7::read_whole_file(blocked / "DATA")) == "old" && stdfs::is_directory(blocked / "PARAM.SFO"),
+              "a blocked description leaves the previous save and its history intact");
+    }
+
     // A temporary a crash left (cache_file's name) is not one of the save's files, and isn't kept.
     {
         std::FILE* f = std::fopen((folder / "DATA.tmp.123.0").string().c_str(), "wb");
         check(f != nullptr, "a stale temporary made");
         if (f) std::fclose(f);
-        check(SaveChanges::temporary("DATA.tmp.123.0") && !SaveChanges::temporary("DATA"), "a temporary told by its name");
+        { std::ofstream genuine(folder / "DATA.tmp.notes"); genuine << "notes"; }
+        check(SaveChanges::temporary("DATA.tmp.123.0") && !SaveChanges::temporary("DATA.tmp.notes"),
+              "only the temporary writer's exact suffix is reserved");
+        check(SaveChanges::temporary(".qilin.tmp.cache.123.0") && !SaveChanges::temporary(".qilin.tmp.cache.notes"),
+              "cache_file's own staging name is a temporary too");
         SaveChanges changes(folder);
         check(changes.write("DATA", 0, u8("z"), 1, true), "a save beside a temporary");
         check(changes.commit(history), "a commit beside a temporary");
         check(!stdfs::exists(history / "1" / "DATA.tmp.123.0"), "the temporary isn't kept in the history");
+        check(text(rr7::read_whole_file(history / "1" / "DATA.tmp.notes")) == "notes",
+              "a genuine save name that contains .tmp. stays in history");
     }
+    {
+        // A history slot that isn't a folder stops the save, saying which (every host).
+        const stdfs::path other = root / "save-history" / "OTHER";
+        stdfs::create_directories(other);
+        { std::ofstream slot(other / "2"); slot << "not a folder"; }
+        std::string why;
+        check(!rr7::keep_save_history(folder, other, 5, &why) && why.find("is not a folder") != std::string::npos &&
+                  why.find("OTHER") != std::string::npos, "a history slot that is a file is named as the reason");
+        check(!rr7::keep_save_history(folder, other, 0, &why) && !why.empty(), "no copies to keep is a reason too");
+    }
+#ifdef _WIN32
+    {
+        const auto native_file = std::wstring(1, static_cast<wchar_t>(0xd800)) + L".BIN";
+        { std::ofstream extra(folder / native_file, std::ios::binary); extra << "archive this by its native filename"; }
+        const auto native_history = root / "native-history";
+        check(rr7::keep_save_history(folder, native_history, 1) &&
+                  text(rr7::read_whole_file(native_history / "1" / native_file)) == "archive this by its native filename",
+              "a history copy preserves files whose native names cannot be encoded as UTF-8");
+        const HANDLE held = CreateFileW((folder / native_file).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the native file open without sharing");
+        if (held != INVALID_HANDLE_VALUE) {
+            std::string why;
+            bool refused = false;
+            try { refused = !rr7::keep_save_history(folder, native_history, 1, &why); }
+            catch (const std::system_error&) {}
+            CloseHandle(held);
+            check(refused && why.find("can't read") != std::string::npos &&
+                      text(rr7::read_whole_file(native_history / "1" / native_file)) == "archive this by its native filename",
+                  "a failed read of a native filename preserves the previous history and reports an error");
+        }
+        stdfs::remove(folder / native_file);
+    }
+    {
+        std::vector<std::optional<std::string>> prior;
+        for (int i = 1; i <= 5; ++i) prior.push_back(rr7::read_whole_file(history / std::to_string(i) / "DATA"));
+        const HANDLE held = CreateFileW((history / "3").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "lock one middle history directory");
+        if (held != INVALID_HANDLE_VALUE) {
+            std::string why;
+            check(!rr7::keep_save_history(folder, history, 5, &why), "a locked history slot stops rotation");
+            check(why.find("save-history") != std::string::npos, "a stopped rotation says which history it was");
+            CloseHandle(held);
+            for (int i = 1; i <= 5; ++i)
+                check(rr7::read_whole_file(history / std::to_string(i) / "DATA") == prior[static_cast<size_t>(i - 1)],
+                      "rollback restores each of the five original history slots");
+        }
+
+        { std::ofstream initial(folder / "Z_LOCK"); initial << "old locked"; }
+        SaveChanges changes(folder);
+        check(changes.write("DATA", 0, u8("new first"), 9, true) &&
+              changes.write("Z_LOCK", 0, u8("new second"), 10, true), "queue two files for one save");
+        const HANDLE locked_file = CreateFileW((folder / "Z_LOCK").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                              OPEN_EXISTING, 0, nullptr);
+        check(locked_file != INVALID_HANDLE_VALUE, "lock the second destination");
+        if (locked_file != INVALID_HANDLE_VALUE) {
+            std::string why;
+            check(!changes.commit(history, &why), "a failed later file makes the save fail");
+            check(why.find("Z_LOCK") != std::string::npos, "a failed save names the file that refused");
+            CloseHandle(locked_file);
+            check(text(rr7::read_whole_file(folder / "DATA")) == "z" &&
+                  text(rr7::read_whole_file(folder / "Z_LOCK")) == "old locked", "commit failure restores already published files");
+        }
+    }
+#endif
     // A commit leaves no temporaries of its own.
     for (const auto& e : stdfs::directory_iterator(folder))
         if (e.path().filename() != "DATA.tmp.123.0") check(!SaveChanges::temporary(e.path().filename()), "no temporary left by a commit");

@@ -6,6 +6,12 @@
 // Needs a window: skips (exit 77) where there's no display or no Vulkan 1.3
 // (with QILIN_REQUIRE_GRAPHICS set, as in CI under Xvfb and Mesa, that is a
 // failure instead).
+// Runs headless by default: SDL's offscreen video driver (a window that is
+// never shown, on a Vulkan headless surface), its keyboard focus given as a
+// video driver gives it, so a plain ctest shows nothing and takes no focus;
+// where Vulkan has no VK_EXT_headless_surface (most Windows drivers) it skips
+// (77). A real window only with QILIN_WINDOW_TESTS=1 or QILIN_REQUIRE_GRAPHICS
+// (CI, which has no desktop to disturb, sets them). Billy Hatcher's convention.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
@@ -13,10 +19,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "qilin/host/display.hpp"
+#include "qilin/host/vulkan.hpp"
 
 namespace {
+// Whether the Vulkan loader SDL loaded offers an instance extension.
+bool has_instance_extension(const char* name) {
+    const auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    const auto list = get ? reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(get(nullptr, "vkEnumerateInstanceExtensionProperties")) : nullptr;
+    uint32_t n = 0;
+    if (!list || list(nullptr, &n, nullptr) != VK_SUCCESS) return false;
+    std::vector<VkExtensionProperties> extensions(n);
+    if (list(nullptr, &n, extensions.data()) != VK_SUCCESS) return false;
+    for (uint32_t i = 0; i < n; ++i)
+        if (std::strcmp(extensions[i].extensionName, name) == 0) return true;
+    return false;
+}
 int g_failures = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
@@ -51,6 +71,10 @@ SDL_JoystickID attach_pad(const char* name, Rumble* rumble = nullptr) {
     return SDL_AttachVirtualJoystick(&desc);
 }
 
+// A virtual pad's trigger is a whole axis that SDL maps onto the trigger's half: resting is SDL_JOYSTICK_AXIS_MIN, and
+// `travel` (0..32767, as SDL_GetGamepadAxis reads it) is this raw value.
+Sint16 trigger(int travel) { return Sint16(travel * 2 - 32768); }
+
 // Poll until the buttons are `want` (events take a pass or two to arrive).
 bool reaches(qilin::host::Display& d, uint32_t want) {
     for (int i = 0; i < 50; ++i) {
@@ -63,6 +87,10 @@ bool reaches(qilin::host::Display& d, uint32_t want) {
 }  // namespace
 
 int main() {
+    // A real window only where that is asked for; otherwise the offscreen driver: nothing is shown
+    // on somebody's desktop and no focus is taken from it.
+    const bool headless = !std::getenv("QILIN_WINDOW_TESTS") && !std::getenv("QILIN_REQUIRE_GRAPHICS");
+    if (headless) SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE);
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) {
         std::printf("padtest: no display here (%s): skipped\n", SDL_GetError());
         return skipped();
@@ -72,6 +100,14 @@ int main() {
     if (!SDL_Vulkan_LoadLibrary(nullptr)) {
         std::printf("padtest: no Vulkan here (%s): skipped\n", SDL_GetError());
         return skipped();
+    }
+    // The offscreen window's surface is VK_EXT_headless_surface, which Mesa's drivers have and most
+    // Windows drivers don't: without it Display couldn't make its window (a fatal stop), so a skip.
+    if (headless && !has_instance_extension("VK_EXT_headless_surface")) {
+        std::puts("padtest: this Vulkan has no headless surface (VK_EXT_headless_surface): skipped "
+                  "(QILIN_WINDOW_TESTS=1 uses a real window)");
+        SDL_Vulkan_UnloadLibrary();
+        return 77;
     }
     SDL_Vulkan_UnloadLibrary();
     const SDL_JoystickID first = attach_pad("Virtual Xbox controller");
@@ -108,8 +144,31 @@ int main() {
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767);
     check(reaches(d, h::kPadLeft | h::kPadRT), "the left stick as the D-pad, the trigger as a button");
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFTX, 0);
-    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 0);
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(0));
     check(reaches(d, 0), "let go");
+    // Near half travel the trigger presses and lets go a little lower (analog.hpp), not at one line: a trigger resting
+    // there doesn't chatter.
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(17500));
+    check(reaches(d, h::kPadRT), "a trigger past half travel presses");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(15500));
+    bool kept = true;
+    for (int i = 0; i < 10; ++i) {
+        d.poll();
+        kept = kept && (d.buttons() & h::kPadRT);
+        SDL_Delay(5);
+    }
+    check(kept, "a held trigger dipping just below half travel stays held");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(12000));
+    check(reaches(d, 0), "and lets go further down");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(15500));
+    bool idle = true;
+    for (int i = 0; i < 10; ++i) {
+        d.poll();
+        idle = idle && !(d.buttons() & h::kPadRT);
+        SDL_Delay(5);
+    }
+    check(idle, "a released trigger just below half travel doesn't press again");
+    SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger(0));
 
     // A second controller beside the first, which is idle (a wheel's base, a virtual pad): it is read too.
     const SDL_JoystickID other = attach_pad("Other virtual controller");
@@ -138,10 +197,13 @@ int main() {
     SDL_DetachVirtualJoystick(other);
     d.poll();
 
-    // Unplugged, then another plugged in: it takes over.
+    // Unplugged with a button held: the button lets go (a held throttle must not stay on), then another plugged in
+    // takes over.
+    SDL_SetJoystickVirtualButton(j, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    check(reaches(d, h::kPadA), "A held before the controller is unplugged");
     SDL_CloseJoystick(j);
     SDL_DetachVirtualJoystick(first);
-    d.poll();
+    check(reaches(d, 0), "a button held while its controller is unplugged lets go");
     Rumble rumble;
     const SDL_JoystickID second = attach_pad("Second virtual controller", &rumble);
     SDL_Joystick* j2 = SDL_OpenJoystick(second);

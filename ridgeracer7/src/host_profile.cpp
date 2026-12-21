@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -50,10 +52,20 @@ uint64_t g_first = 0, g_last = UINT64_MAX;  // the flips sampled between (RR7_PR
 bool asked() {
     static const bool on = [] {
         const char* const v = std::getenv("RR7_PROFILE");
-        if (!v) return false;
-        unsigned long long a = 0, b = 0;
-        if (std::sscanf(v, "%llu-%llu", &a, &b) == 2 && b > a) g_first = a, g_last = b;
-        return true;
+        // (Unset, empty or 0: off; 0 turned it on.)
+        if (!v || !*v || std::strcmp(v, "0") == 0) return false;
+        if (std::strcmp(v, "1") == 0) return true;
+        const std::string_view range(v);
+        const auto dash = range.find('-');
+        const auto parse = [](std::string_view text, uint64_t& n) {
+            const auto end = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), end, n);
+            return result.ec == std::errc{} && result.ptr == end;
+        };
+        if (dash != range.npos && parse(range.substr(0, dash), g_first) && parse(range.substr(dash + 1), g_last) && g_first <= g_last)
+            return true;
+        std::fprintf(stderr, "RR7_PROFILE=%s: use 1 or <first>-<last> with the first flip no greater than the last. Profiling is disabled.\n", v);
+        return false;
     }();
     return on;
 }

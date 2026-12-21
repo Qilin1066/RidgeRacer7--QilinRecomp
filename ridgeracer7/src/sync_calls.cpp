@@ -1,5 +1,5 @@
 // Synchronisation by system call: mutexes (100-104), condition variables
-// (105-108), semaphores (90-94, 114); and sleeping and the clock (141, 142,
+// (105-109), semaphores (90-94, 114); and sleeping and the clock (141, 142,
 // 145, 147).
 //
 // Each object is a host object found by its id, with its waiters in the
@@ -25,12 +25,13 @@ namespace {
 
 constexpr uint32_t kRecursive = 0x10, kNotRecursive = 0x20;
 
-// The waking order an object's attribute asks for (SYS_SYNC_FIFO, _PRIORITY or _PRIORITY_INHERIT); anything else stops
-// the game, naming it.
-WakeOrder order_for(uint32_t protocol, const char* what) {
-    WakeOrder order{};
-    if (protocol == kSyncRetry || !wake_order(protocol, order)) qilin::rt::fatal("%s with protocol %u, which this runtime doesn't know", what, protocol);
-    return order;
+bool guest_span(uint32_t address, uint32_t bytes) {
+    return address && uint64_t{address} + bytes <= (uint64_t{1} << 32);
+}
+
+// The standard mutex and semaphore do not support the lightweight mutex's retry protocol.
+bool order_for(uint32_t protocol, WakeOrder& order) {
+    return protocol != kSyncRetry && wake_order(protocol, order);
 }
 
 // ---------------------------------------------------------------- mutexes
@@ -39,7 +40,7 @@ struct Mutex {
     std::mutex mutex;
     WaitQueue waiters;  // each waiter's data[0]: how many times it will hold it
     uint32_t owner = 0, count = 0;
-    bool recursive = false;
+    bool recursive = false, destroyed = false;
     uint32_t conditions = 0;  // condition variables made on it
 };
 ObjectTable<Mutex> g_mutexes(0x85000001u);
@@ -61,20 +62,22 @@ void hand_on(Mutex& m) {
 // The attribute begins with the waking order and whether it is recursive.
 void sys_mutex_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]), attribute = static_cast<uint32_t>(c.r[4]);
-    if (!out || !attribute) {
+    if (!guest_span(out, 4) || !guest_span(attribute, 8)) {
         c.r[3] = kEfault;
         return;
     }
     const uint32_t recursive = load32(attribute + 4);
-    if (recursive != kRecursive && recursive != kNotRecursive) {
+    WakeOrder order{};
+    if ((recursive != kRecursive && recursive != kNotRecursive) || !order_for(load32(attribute), order)) {
         c.r[3] = kEinval;
         return;
     }
     auto object = std::make_shared<Mutex>();
-    object->waiters = WaitQueue(order_for(load32(attribute), "sys_mutex_create"));
+    object->waiters.set_order(order);
     object->recursive = recursive == kRecursive;
-    store32(out, g_mutexes.add(std::move(object)));
-    c.r[3] = kOk;
+    const auto id = g_mutexes.add(std::move(object));
+    if (id) store32(out, id);
+    c.r[3] = id ? kOk : kEagain;
 }
 
 // sys_mutex_destroy(id): busy while it is held or a condition variable is made on it.
@@ -87,10 +90,12 @@ void sys_mutex_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(object->mutex);
+        if (object->destroyed) { c.r[3] = kEsrch; return; }
         if (object->owner || object->conditions) {
             c.r[3] = kEbusy;
             return;
         }
+        object->destroyed = true;
     }
     g_mutexes.remove(id);
     c.r[3] = kOk;
@@ -106,6 +111,7 @@ void mutex_lock(Cpu& c, bool waiting) {
     const uint32_t me = current_thread();
     Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
     std::unique_lock lock(object->mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (object->owner == me) {
         if (!object->recursive) {
             c.r[3] = kEdeadlk;
@@ -148,6 +154,7 @@ void sys_mutex_unlock(Cpu& c) {
         return;
     }
     const std::lock_guard lock(object->mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (object->owner != current_thread()) {
         c.r[3] = kEperm;
         return;
@@ -164,12 +171,14 @@ void sys_mutex_unlock(Cpu& c) {
 struct Condition {
     std::shared_ptr<Mutex> mutex;  // the one it was made on, whose host lock guards these too
     WaitQueue waiters;             // each waiter's data[0]: how many times it held the mutex
+    bool destroyed = false;
 };
 ObjectTable<Condition> g_conditions(0x86000001u);
 
 // sys_cond_create(sys_cond_t* id, mutex, const sys_cond_attribute_t* attribute)
 void sys_cond_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]);
+    if (!guest_span(out, 4) || !static_cast<uint32_t>(c.r[5])) { c.r[3] = kEfault; return; }
     const auto mutex = g_mutexes.find(static_cast<uint32_t>(c.r[4]));
     if (!mutex) {
         c.r[3] = kEsrch;
@@ -177,12 +186,16 @@ void sys_cond_create(Cpu& c) {
     }
     auto object = std::make_shared<Condition>();
     object->mutex = mutex;
+    uint32_t id;
     {
         const std::lock_guard lock(mutex->mutex);
-        object->waiters = WaitQueue(mutex->waiters.order());
+        if (mutex->destroyed) { c.r[3] = kEsrch; return; }
+        object->waiters.set_order(mutex->waiters.order());
+        id = g_conditions.add(std::move(object));
+        if (!id) { c.r[3] = kEagain; return; }
         ++mutex->conditions;
     }
-    store32(out, g_conditions.add(std::move(object)));
+    store32(out, id);
     c.r[3] = kOk;
 }
 
@@ -196,10 +209,12 @@ void sys_cond_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(object->mutex->mutex);
+        if (object->destroyed) { c.r[3] = kEsrch; return; }
         if (!object->waiters.empty()) {
             c.r[3] = kEbusy;
             return;
         }
+        object->destroyed = true;
         --object->mutex->conditions;
     }
     g_conditions.remove(id);
@@ -217,6 +232,7 @@ void sys_cond_wait(Cpu& c) {
     const uint32_t me = current_thread();
     Blocking blocking;
     std::unique_lock lock(mutex.mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (mutex.owner != me) {
         c.r[3] = kEperm;
         return;
@@ -243,8 +259,7 @@ void sys_cond_wait(Cpu& c) {
     c.r[3] = signalled ? kOk : kEtimedout;
 }
 
-// sys_cond_signal(id): wakes one waiter, if there is one.
-void sys_cond_signal(Cpu& c) {
+void signal_condition(Cpu& c, bool all) {
     const auto object = g_conditions.find(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
@@ -252,7 +267,8 @@ void sys_cond_signal(Cpu& c) {
     }
     Mutex& mutex = *object->mutex;
     const std::lock_guard lock(mutex.mutex);
-    if (Waiter* const w = object->waiters.pop()) {
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
+    while (Waiter* const w = object->waiters.pop()) {
         if (mutex.owner == 0) {
             mutex.owner = w->thread;
             mutex.count = static_cast<uint32_t>(w->data[0]);
@@ -260,9 +276,12 @@ void sys_cond_signal(Cpu& c) {
         } else {
             mutex.waiters.push(*w);
         }
+        if (!all) break;
     }
     c.r[3] = kOk;
 }
+void sys_cond_signal(Cpu& c) { signal_condition(c, false); }
+void sys_cond_signal_all(Cpu& c) { signal_condition(c, true); }
 
 // ---------------------------------------------------------------- semaphores
 
@@ -270,6 +289,7 @@ struct Semaphore {
     std::mutex mutex;
     WaitQueue waiters;
     int32_t value = 0, maximum = 0;  // (a count left over means nobody waits: a post goes to a waiter first)
+    bool destroyed = false;
 };
 ObjectTable<Semaphore> g_semaphores(0x96000001u);
 
@@ -278,20 +298,22 @@ ObjectTable<Semaphore> g_semaphores(0x96000001u);
 void sys_semaphore_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]), attribute = static_cast<uint32_t>(c.r[4]);
     const int32_t initial = static_cast<int32_t>(c.r[5]), maximum = static_cast<int32_t>(c.r[6]);
-    if (!out || !attribute) {
+    if (!guest_span(out, 4) || !guest_span(attribute, 4)) {
         c.r[3] = kEfault;
         return;
     }
-    if (maximum <= 0 || initial < 0 || initial > maximum) {
+    WakeOrder order{};
+    if (maximum <= 0 || initial < 0 || initial > maximum || !order_for(load32(attribute), order)) {
         c.r[3] = kEinval;
         return;
     }
     auto object = std::make_shared<Semaphore>();
-    object->waiters = WaitQueue(order_for(load32(attribute), "sys_semaphore_create"));
+    object->waiters.set_order(order);
     object->value = initial;
     object->maximum = maximum;
-    store32(out, g_semaphores.add(std::move(object)));
-    c.r[3] = kOk;
+    const auto id = g_semaphores.add(std::move(object));
+    if (id) store32(out, id);
+    c.r[3] = id ? kOk : kEagain;
 }
 
 // sys_semaphore_destroy(id): busy while anyone waits on it.
@@ -304,10 +326,12 @@ void sys_semaphore_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(object->mutex);
+        if (object->destroyed) { c.r[3] = kEsrch; return; }
         if (!object->waiters.empty()) {
             c.r[3] = kEbusy;
             return;
         }
+        object->destroyed = true;
     }
     g_semaphores.remove(id);
     c.r[3] = kOk;
@@ -322,6 +346,7 @@ void semaphore_wait(Cpu& c, bool waiting) {
     }
     Blocking blocking;
     std::unique_lock lock(object->mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (object->value > 0) {
         --object->value;
         c.r[3] = kOk;
@@ -353,12 +378,15 @@ void sys_semaphore_post(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    if (count < 0) {
+    if (count <= 0) {
         c.r[3] = kEinval;
         return;
     }
     const std::lock_guard lock(object->mutex);
-    if (count > object->maximum - object->value + static_cast<int32_t>(object->waiters.size())) {
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
+    const auto posted = static_cast<size_t>(count);
+    const auto reserved = std::min(posted, object->waiters.size());
+    if (posted - reserved > static_cast<size_t>(object->maximum - object->value)) {
         c.r[3] = kEbusy;
         return;
     }
@@ -378,8 +406,11 @@ void sys_semaphore_get_value(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!guest_span(out, 4)) { c.r[3] = kEfault; return; }
     const std::lock_guard lock(object->mutex);
-    store32(static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(object->value));
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
+    store32(out, static_cast<uint32_t>(object->value));
     c.r[3] = kOk;
 }
 
@@ -403,10 +434,15 @@ void sys_timer_sleep(Cpu& c) {
 
 // sys_time_get_current_time(seconds*, nanoseconds*): the calendar's time, as two 64-bit numbers.
 void sys_time_get_current_time(Cpu& c) {
+    const uint32_t seconds_out = static_cast<uint32_t>(c.r[3]), nanos_out = static_cast<uint32_t>(c.r[4]);
+    if (!guest_span(seconds_out, 8) || !guest_span(nanos_out, 8)) {
+        c.r[3] = kEfault;
+        return;
+    }
     const auto now = std::chrono::system_clock::now().time_since_epoch();
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now);
-    store64(static_cast<uint32_t>(c.r[3]), static_cast<uint64_t>(seconds.count()));
-    store64(static_cast<uint32_t>(c.r[4]), static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds).count()));
+    const auto seconds = std::chrono::floor<std::chrono::seconds>(now);
+    store64(seconds_out, static_cast<uint64_t>(seconds.count()));
+    store64(nanos_out, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - seconds).count()));
     c.r[3] = kOk;
 }
 
@@ -416,7 +452,8 @@ void sys_time_get_timebase_frequency(Cpu& c) { c.r[3] = 79800000; }
 constexpr NativeSystemCall kCalls[] = {
     {90, sys_semaphore_create},  {91, sys_semaphore_destroy}, {92, sys_semaphore_wait}, {93, sys_semaphore_trywait}, {94, sys_semaphore_post},
     {100, sys_mutex_create},     {101, sys_mutex_destroy},    {102, sys_mutex_lock},    {103, sys_mutex_trylock},    {104, sys_mutex_unlock},
-    {105, sys_cond_create},      {106, sys_cond_destroy},     {107, sys_cond_wait},     {108, sys_cond_signal},      {114, sys_semaphore_get_value},
+    {105, sys_cond_create},      {106, sys_cond_destroy},     {107, sys_cond_wait},     {108, sys_cond_signal},      {109, sys_cond_signal_all},
+    {114, sys_semaphore_get_value},
     {141, sys_timer_usleep},     {142, sys_timer_sleep},      {145, sys_time_get_current_time},
     {147, sys_time_get_timebase_frequency},
 };

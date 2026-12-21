@@ -21,13 +21,32 @@
 // kept first in the save history (save-history/<name>/1 to 5, beside the hard
 // disk folder, the newest first), then each file replaced whole, PARAM.SFO
 // last. A save the game gives up part way changes nothing.
+//
+// The list and fixed forms (cellSaveDataListSave/ListLoad, cellSaveDataFixedSave:
+// the game's replays, "REPLAY..." folders) first list the saves whose names start
+// with the game's prefix and hand the list to a third function of the game's,
+// which answers which to show and where the cursor starts (list) or names the
+// save itself (fixed). A console then waits for the player to pick; this port has
+// no such screen, so it takes the one the cursor starts on (the game's own choice:
+// a new save while there is room, else the oldest; the latest to load), as a
+// player pressing the button at once would. The layouts are the SDK's, checked
+// against the game's functions (USA 01.02: the list function at 00018b7c, the
+// fixed one at 00018a6c, the load list's at 00019fdc): the list it is given
+// (CellSaveDataListGet: count, count listed, the list, 48 bytes an entry: the
+// name, then the list parameter at 32), its answer (CellSaveDataListSet: the
+// cursor at 0, the name it is on at 4, the entries to show at 8 and 12, the new
+// save at 16, whose name is at 4) and the fixed one's (the name at 0).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -46,7 +65,8 @@ using qilin::rt::fatal;
 namespace stdfs = std::filesystem;
 
 // The utility's errors (the SDK's CELL_SAVEDATA_ERROR_...: *as recalled, to be confirmed*).
-constexpr uint64_t kErrorCallbackResult = 0x8002b401u, kErrorAccess = 0x8002b402u, kErrorParam = 0x8002b404u;
+constexpr uint64_t kErrorCallbackResult = 0x8002b401u, kErrorAccess = 0x8002b402u, kErrorParam = 0x8002b404u,
+                   kErrorBusy = 0x8002b408u, kErrorNoData = 0x8002b40bu;
 constexpr uint32_t kUser = 1;  // the console's user: the first
 // What the game is told about a save (CellSaveDataStatGet), and what it asks (CellSaveDataStatSet, CellSaveDataFileGet and Set).
 constexpr uint32_t kGetFree = 0, kGetIsNew = 4, kGetDirName = 32, kGetParam = 64, kGetBind = 1616, kGetSizeKb = 1620, kGetSysSizeKb = 1624,
@@ -54,20 +74,68 @@ constexpr uint32_t kGetFree = 0, kGetIsNew = 4, kGetDirName = 32, kGetParam = 64
 constexpr uint32_t kParamTitle = 0, kParamSubTitle = 128, kParamDetail = 256, kParamAttribute = 1280, kParamParental = 1284, kParamList = 1288;
 constexpr uint32_t kFileEntry = 56;
 constexpr uint32_t kFileOperation = 0, kFileType = 8, kFileName = 28, kFileOffset = 32, kFileSize = 36, kFileBufferSize = 40, kFileBuffer = 44;
+// File types 2 through 5 have fixed names. For types 0 and 1 the game supplies the name.
+constexpr std::string_view kContentNames[] = {"ICON0.PNG", "ICON1.PAM", "PIC1.PNG", "SND0.AT3"};
 constexpr int32_t kResultNext = 0, kResultLast = 1, kResultLastNoConfirm = 2;
+constexpr uint32_t kRecreateNoNoBroken = 1;
+constexpr uint64_t kReturnCancel = 1;  // CELL_SAVEDATA_RET_CANCEL: the player backed out
+// The list (CellSaveDataSetList: sort type, order, name prefix), its entries (CellSaveDataDirList) and the answers.
+constexpr uint32_t kListSortType = 0, kListSortOrder = 4, kListPrefix = 8;
+constexpr uint32_t kDirEntry = 48, kDirName = 0, kDirListParam = 32;
+constexpr uint32_t kListGetNum = 0, kListGetListNum = 4, kListGetList = 8;
+constexpr uint32_t kListSetFocus = 0, kListSetFocusName = 4, kListSetShownNum = 8, kListSetShown = 12, kListSetNew = 16, kNewDataName = 4;
+constexpr uint32_t kFixedSetName = 0;
+// Where the cursor starts (CELL_SAVEDATA_FOCUSPOS_...).
+constexpr uint32_t kFocusName = 0, kFocusHead = 1, kFocusTail = 2, kFocusLatest = 3, kFocusOldest = 4, kFocusNew = 5;
+// The block the utility's structures are made in, from g_block: the result (32), the status (2048), its answer (32),
+// the file's (128, then 64), the list (128) and the list's answer (32).
+constexpr uint32_t kBlockResult = 0, kBlockGet = 32, kBlockSet = kBlockGet + 2048, kBlockFileGet = kBlockSet + 32,
+                   kBlockFileSet = kBlockFileGet + 128, kBlockListGet = kBlockFileSet + 64, kBlockListSet = kBlockListGet + 128,
+                   kBlockSize = kBlockListSet + 32;
 
-std::mutex g_mutex;  // one at a time, as the utility is
+// A callback can enter the utility again on the same thread. The acquisition attempt must be safe in that case.
+class SaveGate {
+public:
+    bool try_lock() { return !held_.test_and_set(std::memory_order_acquire); }
+    void unlock() { held_.clear(std::memory_order_release); }
+
+private:
+    std::atomic_flag held_{};
+};
+SaveGate g_save_gate;
 uint32_t g_block = 0;
+
+// The game's controller configuration as its save last held it (game_controller_config), 0 not known.
+std::atomic<int> g_controller_config{0};
+// The game's own save (the USA's and Japan's program keep it under Japan's name) and its file whose byte at 0x109 is
+// Controller 1's configuration: 1 to 5 for A to E. Read off saves the game made: a new one holds 1 (A); D chosen in its
+// options and saved, 4. Another release's save is left alone (not checked).
+constexpr std::string_view kGameSave = "BLJS10001GAME", kGameFile = "GAME";
+constexpr size_t kControllerConfigAt = 0x109;
+constexpr uint64_t kGuestAddressSpace = uint64_t{1} << 32;
+
+bool guest_span(uint32_t address, uint32_t bytes) {
+    return address && uint64_t{address} + bytes <= kGuestAddressSpace;
+}
+
+void note_controller_config(int config) {
+    if (!config || g_controller_config.exchange(config) == config) return;
+    qilin::rt::log("the game's controller configuration (its options) is %c: accelerate with %s, brake with %s", "ABCDE"[config - 1],
+                   config <= 2 ? "cross" : config == 3 ? "circle" : "R2", config == 1 ? "square" : config == 2 ? "circle" : config == 3 ? "cross" : "L2");
+}
 
 std::string guest_string(uint32_t address, size_t most) {
     if (!address) return {};
+    const auto limit = std::min(most, static_cast<size_t>(kGuestAddressSpace - address));
     const char* const p = reinterpret_cast<const char*>(guest_memory() + address);
-    return std::string(p, strnlen(p, most));
+    const auto length = strnlen(p, limit);
+    if (length == limit && limit < most) return {};
+    return std::string(p, length);
 }
 void put_string(uint32_t address, const std::string& text, size_t room) {
-    const size_t n = std::min(text.size(), room - 1);
-    std::memcpy(guest_memory() + address, text.data(), n);
-    guest_memory()[address + n] = 0;
+    const auto prefix = utf8_prefix(text, room - 1);
+    std::memcpy(guest_memory() + address, prefix.data(), prefix.size());
+    guest_memory()[address + prefix.size()] = 0;
 }
 
 // The game's function: (CellSaveDataCBResult* result, get, set). Returns the result it gives.
@@ -85,76 +153,272 @@ bool good_name(const std::string& name) {
     return !name.empty() && name.size() < 32 && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == name.npos;
 }
 bool good_file_name(const std::string& name) {
-    return !name.empty() && name.size() <= 12 && name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == name.npos;
+    // Metadata is managed by the utility. A trailing dot can also alias an existing filename on the host.
+    return !name.empty() && !name.ends_with('.') && name.size() <= 12 && name != "PARAM.SFO" && name != "PARAM.PFD" &&
+           name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.") == name.npos;
 }
 
-uint32_t kilobytes(uintmax_t bytes) { return static_cast<uint32_t>((bytes + 1023) / 1024); }
+std::string guest_filename(const stdfs::path& path) {
+    const auto basename = path.filename();
+    std::string ascii;
+    for (auto c : basename.native()) {
+        if (static_cast<uint32_t>(c) >= 128) return {};
+        ascii += static_cast<char>(c);
+    }
+    return ascii;
+}
 
-// One automatic load or save: `saving` says which.
-void auto_load_or_save(Cpu& c, bool saving) {
-    const uint32_t name_at = static_cast<uint32_t>(c.r[4]), buffer = static_cast<uint32_t>(c.r[6]), status = static_cast<uint32_t>(c.r[7]),
-                   file_function = static_cast<uint32_t>(c.r[8]);
-    if (!name_at || !buffer || !status || !file_function) {
-        c.r[3] = kErrorParam;
-        return;
-    }
-    const std::string name = guest_string(name_at, 32);
-    if (!good_name(name)) {
-        c.r[3] = kErrorParam;
-        return;
-    }
-    if (game().hdd.empty()) fatal("the game uses its save (%s), and this run has no hard disk folder", name.c_str());
+uint32_t list_capacity(uint32_t buffer, uint32_t declared_count, uint32_t buffer_size, uint32_t entry_size) {
+    if (!buffer) return 0;
+    const auto address_space_left = static_cast<uint32_t>(kGuestAddressSpace - buffer);
+    return std::min({declared_count, buffer_size / entry_size, address_space_left / entry_size});
+}
+
+constexpr uint32_t kMaxSizeKb = std::numeric_limits<int32_t>::max();
+
+constexpr uint32_t clamp_kilobytes(uintmax_t size) {
+    return static_cast<uint32_t>(std::min<uintmax_t>(size, kMaxSizeKb));
+}
+
+constexpr uint32_t kilobytes(uintmax_t bytes) {
+    return clamp_kilobytes(bytes / 1024 + (bytes % 1024 != 0));
+}
+static_assert(kilobytes(1025) == 2);
+static_assert(kilobytes(std::numeric_limits<uintmax_t>::max()) == kMaxSizeKb);
+
+// The hard disk's folder of saves (the console's first user's).
+stdfs::path savedata_folder() {
     char user[16];
     std::snprintf(user, sizeof user, "%08u", kUser);
-    const stdfs::path folder = game().hdd / "home" / user / "savedata" / name;
-    std::error_code error;
-    const bool exists = stdfs::is_regular_file(folder / "PARAM.SFO", error);
+    return game().hdd / "home" / user / "savedata";
+}
 
-    const std::lock_guard lock(g_mutex);
-    if (!g_block) g_block = allocate(32 + 2048 + 32 + 128 + 64, 16);
-    const uint32_t result = g_block, get = g_block + 32, set = get + 2048, file_get = set + 32, file_set = file_get + 128;
-    std::memset(guest_memory() + g_block, 0, 32 + 2048 + 32 + 128 + 64);
+// The block, cleared, for one call of the utility.
+void clear_block() {
+    if (!g_block) g_block = allocate(kBlockSize, 16);
+    const RendererGuestWrite write(g_block, kBlockSize);
+    std::memset(guest_memory() + g_block, 0, kBlockSize);
+}
+
+// A save the list shows: its name, its list parameter and subtitle (from PARAM.SFO), and when it was last written.
+struct Listed {
+    std::string name, list_param, subtitle;
+    stdfs::file_time_type written;
+};
+
+// The saves whose names start with one of `prefixes` ('|' between them, as the SDK takes several), sorted as the game
+// asks (type 0 by when written, 1 by subtitle; order 0 descending, 1 ascending). A save whose PARAM.SFO is missing
+// or can't be read isn't listed (a console shows it as broken; the game can't use it either way).
+std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, uint32_t sort_order) {
+    std::vector<std::string_view> wanted;
+    for (std::string_view rest = prefixes;;) {
+        const size_t bar = rest.find('|');
+        if (!rest.substr(0, bar).empty()) wanted.push_back(rest.substr(0, bar));
+        if (bar == rest.npos) break;
+        rest.remove_prefix(bar + 1);
+    }
+    std::vector<Listed> saves;
+    std::error_code error;
+    for (stdfs::directory_iterator it(savedata_folder(), error), end; !error && it != end; it.increment(error)) {
+        std::error_code entry_error;
+        if (!it->is_directory(entry_error)) continue;
+        const std::string name = guest_filename(it->path());
+        if (!good_name(name)) continue;
+        if (!wanted.empty() && std::ranges::none_of(wanted, [&](std::string_view p) { return name.starts_with(p); })) continue;
+        const stdfs::path sfo_path = it->path() / "PARAM.SFO";
+        const auto written = stdfs::last_write_time(sfo_path, entry_error);
+        if (entry_error) continue;
+        const auto sfo = qilin::Sfo::load(sfo_path);
+        if (!sfo) {
+            qilin::rt::log("save data %s: not listed: %s", name.c_str(), sfo.error().c_str());
+            continue;
+        }
+        saves.push_back({name, sfo->text("SAVEDATA_LIST_PARAM").value_or(""), sfo->text("SUB_TITLE").value_or(""), written});
+    }
+    const bool ascending = sort_order == 1;
+    std::ranges::stable_sort(saves, [&](const Listed& a, const Listed& b) {
+        if (sort_type == 1 && a.subtitle != b.subtitle) return ascending ? a.subtitle < b.subtitle : a.subtitle > b.subtitle;
+        if (a.written != b.written) return ascending ? a.written < b.written : a.written > b.written;
+        return a.name < b.name;
+    });
+    return saves;
+}
+
+// The list or fixed forms' first step: the saves listed for the game's function `choose` (its list function, or with
+// `fixed` its fixed one), whose answer names the save to load or write. Nothing if there is none to take (c.r[3] then
+// holds what the utility returns).
+std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t set_list, uint32_t set_buf, uint32_t choose) {
+    const uint32_t result = g_block + kBlockResult, list_get = g_block + kBlockListGet, list_set = g_block + kBlockListSet;
+    const std::string prefixes = guest_string(load32(set_list + kListPrefix), 256);
+    const auto saves = list_saves(prefixes, load32(set_list + kListSortType), load32(set_list + kListSortOrder));
+    // The list goes in the game's buffer (CellSaveDataSetBuf: dirListMax at 0, bufSize at 32, buf at 36).
+    const uint32_t buffer = load32(set_buf + 36);
+    const uint32_t room = list_capacity(buffer, load32(set_buf), load32(set_buf + 32), kDirEntry);
+    const uint32_t listed = static_cast<uint32_t>(std::min<size_t>(saves.size(), room));
+    {
+        const RendererGuestWrite write(buffer, listed * kDirEntry);
+        for (uint32_t i = 0; i < listed; ++i) {
+            const uint32_t entry = buffer + i * kDirEntry;
+            std::memset(guest_memory() + entry, 0, kDirEntry);
+            put_string(entry + kDirName, saves[i].name, 32);
+            put_string(entry + kDirListParam, saves[i].list_param, 8);
+        }
+    }
+    {
+        const RendererGuestWrite write(list_get, kListGetList + 4);
+        store32(list_get + kListGetNum, static_cast<uint32_t>(saves.size()));
+        store32(list_get + kListGetListNum, listed);
+        store32(list_get + kListGetList, listed ? buffer : 0);
+    }
+    const int32_t answer = call_game(c, choose, result, list_get, list_set);
+    qilin::rt::log("save data (%s, %s): %zu saves listed; the game answers %d", prefixes.c_str(), fixed ? "fixed" : saving ? "saving" : "loading",
+                   saves.size(), answer);
+    if (answer < 0) {
+        c.r[3] = kErrorCallbackResult;  // (no data, a full disk...: the game knows why from its own answer)
+        return std::nullopt;
+    }
+    if (answer == kResultLast || answer == kResultLastNoConfirm) {
+        c.r[3] = kOk;  // nothing more to do
+        return std::nullopt;
+    }
+    if (answer != kResultNext) {
+        c.r[3] = kErrorParam;
+        return std::nullopt;
+    }
+    if (fixed) {
+        const std::string name = guest_string(load32(list_set + kFixedSetName), 32);
+        if (!good_name(name)) {
+            c.r[3] = kErrorParam;
+            return std::nullopt;
+        }
+        return name;
+    }
+    // The entries the game shows (some or all of those listed), and the new save it offers if any.
+    std::vector<const Listed*> shown;
+    const uint32_t shown_count = load32(list_set + kListSetShownNum), shown_at = load32(list_set + kListSetShown);
+    const uint32_t shown_size = std::min(shown_count, 4096u);
+    const uint32_t new_data = load32(list_set + kListSetNew);
+    if ((shown_size && !guest_span(shown_at, shown_size * kDirEntry)) ||
+        (saving && new_data && !guest_span(new_data, kNewDataName + 4))) {
+        c.r[3] = kErrorParam;
+        return std::nullopt;
+    }
+    for (uint32_t i = 0; i < shown_size; ++i) {
+        const std::string name = guest_string(shown_at + i * kDirEntry + kDirName, 32);
+        const auto it = std::ranges::find(saves, name, &Listed::name);
+        if (it != saves.end()) shown.push_back(&*it);
+    }
+    const std::string new_name = saving && new_data ? guest_string(load32(new_data + kNewDataName), 32) : std::string();
+    // Where the cursor starts is what is taken.
+    const uint32_t focus = load32(list_set + kListSetFocus);
+    const Listed* pick = nullptr;
+    const auto by_time = [](const Listed* a, const Listed* b) { return a->written < b->written; };
+    switch (focus) {
+    case kFocusName: {
+        const std::string name = guest_string(load32(list_set + kListSetFocusName), 32);
+        if (const auto it = std::ranges::find(shown, name, &Listed::name); it != shown.end()) pick = *it;
+        else if (saving && good_name(name) && name == new_name) return name;
+        break;
+    }
+    case kFocusHead: if (!shown.empty()) pick = shown.front(); break;
+    case kFocusTail: if (!shown.empty()) pick = shown.back(); break;
+    case kFocusLatest: if (!shown.empty()) pick = *std::ranges::max_element(shown, by_time); break;
+    case kFocusOldest: if (!shown.empty()) pick = *std::ranges::min_element(shown, by_time); break;
+    case kFocusNew: break;
+    default: qilin::rt::log("save data (%s): the cursor starts at %u, which isn't known: on the new save or the first", prefixes.c_str(), focus);
+    }
+    if (pick) return pick->name;
+    if (good_name(new_name)) return new_name;
+    if (!shown.empty()) return shown.front()->name;
+    qilin::rt::log("save data (%s): nothing to %s: as if the player backed out", prefixes.c_str(), saving ? "write over" : "load");
+    c.r[3] = kReturnCancel;
+    return std::nullopt;
+}
+
+// One load or save of the save `name`, whose status function (`status`) and file function (`file_function`) are the
+// game's: `saving` says which. `buffer` is the game's CellSaveDataSetBuf. The utility's lock is held and the block
+// cleared but for the list's step.
+void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer, uint32_t status, uint32_t file_function) {
+    const stdfs::path folder = savedata_folder() / name;
+    std::error_code error;
+    bool exists = stdfs::is_regular_file(folder / "PARAM.SFO", error);
+    std::optional<qilin::Sfo> described;
+    if (exists) {
+        // A description that can't be read (a broken save) is a save that isn't there: the game makes a new one, and
+        // the broken files are kept in the save's history when it does. (It stopped the game.)
+        auto loaded = qilin::Sfo::load(folder / "PARAM.SFO");
+        if (loaded) described = std::move(*loaded);
+        else {
+            qilin::rt::log("save data %s: its PARAM.SFO can't be read (%s): the game is told it isn't there", name.c_str(), loaded.error().c_str());
+            exists = false;
+        }
+    }
+
+    const uint32_t result = g_block + kBlockResult, get = g_block + kBlockGet, set = g_block + kBlockSet, file_get = g_block + kBlockFileGet,
+                   file_set = g_block + kBlockFileSet;
+    {
+        const RendererGuestWrite write(result, kBlockListGet - kBlockResult);
+        std::memset(guest_memory() + result, 0, kBlockListGet - kBlockResult);
+    }
 
     // What is there: the space free, whether the save is new, its name, its description, its files.
     const stdfs::space_info space = stdfs::space(game().hdd, error);
-    store32(get + kGetFree, static_cast<uint32_t>(std::min<uintmax_t>(error ? 0 : space.available / 1024, 0x7fffffffu)));
-    store32(get + kGetIsNew, exists ? 0 : 1);
-    std::memcpy(guest_memory() + get + kGetDirName, name.data(), name.size());
-    const uint32_t list = load32(buffer + 36), list_room = load32(buffer + 4);  // CellSaveDataSetBuf: fileListMax at 4, buf at 36
+    const bool space_known = !error && space.available != std::numeric_limits<uintmax_t>::max();
+    // CellSaveDataSetBuf: fileListMax at 4, bufSize at 32, buf at 36. The list is kept within the buffer the game gave as
+    // well as its count (entries past bufSize were written over whatever the game keeps after its buffer).
+    const uint32_t list = load32(buffer + 36);
+    const uint32_t list_room = list_capacity(list, load32(buffer + 4), load32(buffer + 32), kFileEntry);
     uint32_t files = 0, listed = 0, size_kb = 0, system_kb = 0;
     if (exists) {
-        const auto sfo = qilin::Sfo::load(folder / "PARAM.SFO");
-        if (!sfo) fatal("%s", sfo.error().c_str());
-        const uint32_t param = get + kGetParam;
-        put_string(param + kParamTitle, sfo->text("TITLE").value_or(""), 128);
-        put_string(param + kParamSubTitle, sfo->text("SUB_TITLE").value_or(""), 128);
-        put_string(param + kParamDetail, sfo->text("DETAIL").value_or(""), 1024);
-        store32(param + kParamAttribute, sfo->number("ATTRIBUTE").value_or(0));
-        store32(param + kParamParental, sfo->number("PARENTAL_LEVEL").value_or(0));
-        put_string(param + kParamList, sfo->text("SAVEDATA_LIST_PARAM").value_or(""), 8);
-        system_kb = kilobytes(stdfs::file_size(folder / "PARAM.SFO", error));
-        std::vector<stdfs::directory_entry> entries;
-        for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
-            if (it->is_regular_file(error) && it->path().filename() != "PARAM.SFO" && !SaveChanges::temporary(it->path().filename()))
-                entries.push_back(*it);
-        std::ranges::sort(entries, {}, [](const stdfs::directory_entry& e) { return e.path().filename().u8string(); });
-        for (const stdfs::directory_entry& e : entries) {
-            const uintmax_t bytes = e.file_size(error);
-            size_kb += kilobytes(bytes);
+        const uintmax_t system_bytes = stdfs::file_size(folder / "PARAM.SFO", error);
+        if (!error) system_kb = kilobytes(system_bytes);
+        struct SaveFile { std::string name; stdfs::directory_entry entry; };
+        std::vector<SaveFile> entries;
+        for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            std::error_code entry_error;
+            if (!stdfs::is_regular_file(it->symlink_status(entry_error))) continue;
+            std::string filename = guest_filename(it->path());
+            if (good_file_name(filename)) entries.push_back({std::move(filename), *it});
+        }
+        std::ranges::sort(entries, {}, &SaveFile::name);
+        for (const auto& [filename, dir_entry] : entries) {
+            std::error_code entry_error;
+            const uintmax_t bytes = dir_entry.file_size(entry_error);
+            if (entry_error) continue;
+            size_kb = clamp_kilobytes(static_cast<uintmax_t>(size_kb) + kilobytes(bytes));
             ++files;
-            if (listed < list_room && list) {
+            if (listed < list_room) {
                 const uint32_t entry = list + listed * kFileEntry;
+                const auto content = std::ranges::find(kContentNames, std::string_view(filename));
+                const uint32_t type = content == std::end(kContentNames) ? 0 : static_cast<uint32_t>(content - std::begin(kContentNames)) + 2;
+                const RendererGuestWrite write(entry, kFileEntry);
                 std::memset(guest_memory() + entry, 0, kFileEntry);
-                store32(entry, 0);  // a secure file
+                store32(entry, type);
                 store64(entry + 8, bytes);
-                put_string(entry + 40, qilin::utf8_path(e.path().filename()), 13);
+                put_string(entry + 40, filename, 13);
                 ++listed;
             }
         }
     }
-    store32(get + kGetBind, 0);
-    store32(get + kGetSizeKb, size_kb + system_kb), store32(get + kGetSysSizeKb, system_kb);
-    store32(get + kGetFileNum, files), store32(get + kGetFileListNum, listed), store32(get + kGetFileList, list);
+    {
+        const RendererGuestWrite write(get, kGetFileList + 4);
+        store32(get + kGetFree, space_known ? clamp_kilobytes(space.available / 1024) : 0);
+        store32(get + kGetIsNew, exists ? 0 : 1);
+        std::memcpy(guest_memory() + get + kGetDirName, name.data(), name.size());
+        if (described) {
+            const uint32_t param = get + kGetParam;
+            put_string(param + kParamTitle, described->text("TITLE").value_or(""), 128);
+            put_string(param + kParamSubTitle, described->text("SUB_TITLE").value_or(""), 128);
+            put_string(param + kParamDetail, described->text("DETAIL").value_or(""), 1024);
+            store32(param + kParamAttribute, described->number("ATTRIBUTE").value_or(0));
+            store32(param + kParamParental, described->number("PARENTAL_LEVEL").value_or(0));
+            put_string(param + kParamList, described->text("SAVEDATA_LIST_PARAM").value_or(""), 8);
+        }
+        store32(get + kGetBind, 0);
+        store32(get + kGetSizeKb, clamp_kilobytes(static_cast<uintmax_t>(size_kb) + system_kb));
+        store32(get + kGetSysSizeKb, system_kb);
+        store32(get + kGetFileNum, files), store32(get + kGetFileListNum, listed), store32(get + kGetFileList, listed ? list : 0);
+    }
 
     const int32_t answer = call_game(c, status, result, get, set);
     qilin::rt::log("save data %s: %s; %s, the game answers %d", name.c_str(), exists ? "there" : "not there", saving ? "saving" : "loading", answer);
@@ -162,68 +426,104 @@ void auto_load_or_save(Cpu& c, bool saving) {
         c.r[3] = kErrorCallbackResult;  // the game knows why from its own answer
         return;
     }
-    if (!saving && !exists) fatal("the game goes on to load save data %s, which isn't there: the utility's answer to that isn't known here", name.c_str());
+    if (answer > kResultLastNoConfirm) {
+        c.r[3] = kErrorParam;
+        return;
+    }
+    // The game's "that's all" (OK_LAST): its file function isn't called. Loading, there is nothing to read, there or not (a
+    // save not there with this answer stopped the game below); saving, only the description is written.
+    const bool last = answer == kResultLast || answer == kResultLastNoConfirm;
+    if (!saving && last) {
+        c.r[3] = kOk;  // nothing to read
+        return;
+    }
+    if (!saving && !exists) {
+        c.r[3] = kErrorNoData;
+        return;
+    }
     const uint32_t description = load32(set);  // CellSaveDataStatSet: setParam at 0, reCreateMode at 4, indicator at 8
     const uint32_t recreate = load32(set + 4);
     if (saving) {
-        if (recreate & 0xff) fatal("the game saves %s with recreate mode %u, which isn't provided yet", name.c_str(), recreate);
-        stdfs::create_directories(folder, error);
-        if (error) {
-            c.r[3] = kErrorAccess;
+        if ((recreate & 0xff) > kRecreateNoNoBroken || (!last && !exists && !description) ||
+            (description && !guest_span(description, kParamList + 8))) {
+            c.r[3] = kErrorParam;
             return;
         }
-    } else if (answer == kResultLast || answer == kResultLastNoConfirm) {
-        c.r[3] = kOk;  // nothing to read
-        return;
     }
 
     // The files, one call at a time, until the game says it is done.
     SaveChanges changes(folder);
-    for (unsigned calls = 0; answer >= 0; ++calls) {
-        if (calls > 1000) fatal("save data %s: the game's file function never says it is done", name.c_str());
-        std::memset(guest_memory() + file_set, 0, 64);
+    bool controller_file_changed = false;
+    for (unsigned calls = 0; !last; ++calls) {
+        if (calls > 1000) {
+            c.r[3] = kErrorCallbackResult;
+            return;
+        }
+        {
+            const RendererGuestWrite write(file_set, 64);
+            std::memset(guest_memory() + file_set, 0, 64);
+        }
         const int32_t r = call_game(c, file_function, result, file_get, file_set);
         if (r < 0) {
             c.r[3] = kErrorCallbackResult;
             return;
         }
         if (r == kResultLast || r == kResultLastNoConfirm) break;
-        if (r != kResultNext) fatal("save data %s: the file function answers %d", name.c_str(), r);
         const uint32_t operation = load32(file_set + kFileOperation), type = load32(file_set + kFileType);
-        // Types 2 to 5 are the save's pictures, film and sound, whose names are fixed (*the SDK's: as recalled*); 0 and 1 are named by the game.
-        static constexpr const char* kContentNames[] = {"ICON0.PNG", "ICON1.PAM", "PIC1.PNG", "SND0.AT3"};
+        if (r != kResultNext || operation > 3 || type > 5) {
+            c.r[3] = kErrorParam;
+            return;
+        }
         const std::string file = type >= 2 && type <= 5 ? std::string(kContentNames[type - 2]) : guest_string(load32(file_set + kFileName), 13);
         const uint32_t offset = load32(file_set + kFileOffset), size = load32(file_set + kFileSize), room = load32(file_set + kFileBufferSize),
                        data = load32(file_set + kFileBuffer);
-        if (type > 5) fatal("save data %s: a file of type %u", name.c_str(), type);
-        if (!good_file_name(file)) fatal("save data %s: a file named \"%s\"", name.c_str(), file.c_str());
+        const bool invalid_buffer = size > room || (size && !guest_span(data, size));
+        if (!good_file_name(file) || (operation != 2 && invalid_buffer)) {
+            c.r[3] = kErrorParam;
+            return;
+        }
+        const bool controller_file = name == kGameSave && file == kGameFile;
         uint32_t done = 0;
         switch (operation) {
         case 0: {  // read
-            if (size > room) fatal("save data %s: reading %u bytes of %s into %u", name.c_str(), size, file.c_str(), room);
-            const auto bytes = changes.read(file);
-            if (!bytes) fatal("save data %s: %s isn't there to read", name.c_str(), file.c_str());
-            renderer_guest_access(data, size);
-            done = offset < bytes->size() ? static_cast<uint32_t>(std::min<size_t>(size, bytes->size() - offset)) : 0;
-            if (done) std::memcpy(guest_memory() + data, bytes->data() + offset, done);
+            const auto bytes = changes.read(file, offset, size);
+            if (!bytes) {
+                // A save cut short (its PARAM.SFO there, a file of it not: a copy that stopped part way, a file moved away)
+                // is an error the game is given, as a write that fails is: it stopped the game at every start, with no way
+                // past it but finding the save folder by hand.
+                qilin::rt::log("save data %s: %s isn't there to read: the save is incomplete, and the game is told it can't be read "
+                               "(moving %s away lets the game make a new one)", name.c_str(), file.c_str(), qilin::utf8_path(folder).c_str());
+                c.r[3] = kErrorAccess;
+                return;
+            }
+            done = static_cast<uint32_t>(bytes->size());
+            if (done) {
+                const RendererGuestWrite write(data, done);
+                std::memcpy(guest_memory() + data, bytes->data(), done);
+            }
+            if (controller_file && !controller_file_changed && !offset && done)
+                note_controller_config(controller_config_in_save(reinterpret_cast<const uint8_t*>(bytes->data()), done));
             break;
         }
         case 1: case 3: {  // write, emptying the file first (1) or not (3)
-            if (size > room) fatal("save data %s: writing %u bytes of %s from %u", name.c_str(), size, file.c_str(), room);
             renderer_guest_access(data, size);
             if (!changes.write(file, offset, guest_memory() + data, size, operation == 1)) {
                 c.r[3] = kErrorAccess;
                 return;
             }
             done = size;
+            controller_file_changed |= controller_file;
             break;
         }
         case 2:  // delete
             changes.remove(file);
+            controller_file_changed |= controller_file;
             break;
-        default: fatal("save data %s: file operation %u", name.c_str(), operation);
         }
-        store32(file_get, done);  // CellSaveDataFileGet: excSize, what the operation did
+        {
+            const RendererGuestWrite write(file_get, 4);
+            store32(file_get, done);  // CellSaveDataFileGet: excSize, what the operation did
+        }
         qilin::rt::log("save data %s: %s %s, %u bytes", name.c_str(), operation == 0 ? "read" : operation == 2 ? "deleted" : "wrote", file.c_str(), done);
     }
     // Saving: the description, as the console keeps it beside the files.
@@ -241,16 +541,26 @@ void auto_load_or_save(Cpu& c, bool saving) {
         sfo.entries.push_back({"SUB_TITLE", false, 0, guest_string(description + kParamSubTitle, 128)});
         sfo.entries.push_back({"TITLE", false, 0, guest_string(description + kParamTitle, 128)});
         const std::vector<uint8_t> bytes = sfo.bytes();
+        if (bytes.empty()) { c.r[3] = kErrorParam; return; }
         changes.describe(std::string(bytes.begin(), bytes.end()));
         qilin::rt::log("save data %s: described as \"%s\"", name.c_str(), guest_string(description + kParamTitle, 128).c_str());
     }
     // Now to the disk, whole: the save as it was into its history, then the files.
     if (!changes.empty()) {
-        const auto from = std::chrono::steady_clock::now();
-        if (!changes.commit(game().hdd.parent_path() / "save-history" / name)) {
-            qilin::rt::log("save data %s: couldn't be written whole (the save history or a file refused): the game is told so", name.c_str());
+        stdfs::create_directories(folder, error);
+        if (error) {
             c.r[3] = kErrorAccess;
             return;
+        }
+        const auto from = std::chrono::steady_clock::now();
+        if (std::string why; !changes.commit(game().hdd.parent_path() / "save-history" / name, &why)) {
+            qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
+            c.r[3] = kErrorAccess;
+            return;
+        }
+        if (controller_file_changed) {
+            const auto bytes = changes.read(std::string(kGameFile));
+            if (bytes) note_controller_config(controller_config_in_save(reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size()));
         }
         qilin::rt::log("save data %s: written (with its history) in %.1f ms", name.c_str(),
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
@@ -258,18 +568,79 @@ void auto_load_or_save(Cpu& c, bool saving) {
     c.r[3] = kOk;
 }
 
+// One automatic load or save: `saving` says which.
 // cellSaveDataAutoLoad / cellSaveDataAutoSave(version, const char* folder name, error dialogs, CellSaveDataSetBuf* buffer, status function,
 // file function, container)
+void auto_load_or_save(Cpu& c, bool saving) {
+    const uint32_t name_at = static_cast<uint32_t>(c.r[4]), buffer = static_cast<uint32_t>(c.r[6]), status = static_cast<uint32_t>(c.r[7]),
+                   file_function = static_cast<uint32_t>(c.r[8]);
+    if (!name_at || !guest_span(buffer, 40) || !guest_span(status, 8) || !guest_span(file_function, 8)) {
+        c.r[3] = kErrorParam;
+        return;
+    }
+    const std::string name = guest_string(name_at, 32);
+    if (!good_name(name)) {
+        c.r[3] = kErrorParam;
+        return;
+    }
+    if (game().hdd.empty()) fatal("the game uses its save (%s), and this run has no hard disk folder", name.c_str());
+    const std::unique_lock lock(g_save_gate, std::try_to_lock);
+    if (!lock) { c.r[3] = kErrorBusy; return; }
+    clear_block();
+    load_or_save(c, saving, name, buffer, status, file_function);
+}
 void cellSaveDataAutoLoad(Cpu& c) { auto_load_or_save(c, false); }
 void cellSaveDataAutoSave(Cpu& c) { auto_load_or_save(c, true); }
+
+// The list and fixed forms (the replays): the save chosen from those listed, then loaded or written as an automatic
+// one is. cellSaveDataListLoad / ListSave / FixedSave(version, CellSaveDataSetList*, CellSaveDataSetBuf*, list (or fixed)
+// function, status function, file function, container)
+void chosen_load_or_save(Cpu& c, bool saving, bool fixed) {
+    const uint32_t set_list = static_cast<uint32_t>(c.r[4]), buffer = static_cast<uint32_t>(c.r[5]), choose = static_cast<uint32_t>(c.r[6]),
+                   status = static_cast<uint32_t>(c.r[7]), file_function = static_cast<uint32_t>(c.r[8]);
+    if (!guest_span(set_list, kListPrefix + 4) || !guest_span(buffer, 40) ||
+        !guest_span(choose, 8) || !guest_span(status, 8) || !guest_span(file_function, 8)) {
+        c.r[3] = kErrorParam;
+        return;
+    }
+    if (game().hdd.empty()) fatal("the game uses its saves, and this run has no hard disk folder");
+    const std::unique_lock lock(g_save_gate, std::try_to_lock);
+    if (!lock) { c.r[3] = kErrorBusy; return; }
+    clear_block();
+    const auto name = choose_save(c, saving, fixed, set_list, buffer, choose);
+    if (!name) return;
+    qilin::rt::log("save data %s: taken from the list (this port has no screen to pick one on)", name->c_str());
+    load_or_save(c, saving, *name, buffer, status, file_function);
+}
+void cellSaveDataListLoad(Cpu& c) { chosen_load_or_save(c, false, false); }
+void cellSaveDataListSave(Cpu& c) { chosen_load_or_save(c, true, false); }
+void cellSaveDataFixedSave(Cpu& c) { chosen_load_or_save(c, true, true); }
+// cellSaveDataDelete(container): the console's own screen for deleting the game's saves. There is none here (a save is
+// deleted by removing its folder from the data folder's dev_hdd0/home/00000001/savedata): the player backs out.
+void cellSaveDataDelete(Cpu& c) {
+    qilin::rt::log("save data: the game opens the console's screen for deleting saves, which this port doesn't have: nothing is deleted");
+    c.r[3] = kReturnCancel;
+}
 
 constexpr NativeImport kImports[] = {
     {"cellSysutil", "cellSaveDataAutoLoad", cellSaveDataAutoLoad},
     {"cellSysutil", "cellSaveDataAutoSave", cellSaveDataAutoSave},
+    {"cellSysutil", "cellSaveDataListLoad", cellSaveDataListLoad},
+    {"cellSysutil", "cellSaveDataListSave", cellSaveDataListSave},
+    {"cellSysutil", "cellSaveDataFixedSave", cellSaveDataFixedSave},
+    {"cellSysutil", "cellSaveDataDelete", cellSaveDataDelete},
 };
 
 }  // namespace
 
 std::span<const NativeImport> savedata_imports() { return kImports; }
+
+int game_controller_config() { return g_controller_config.load(); }
+
+int controller_config_in_save(const uint8_t* game, size_t size) {
+    if (!game || size <= kControllerConfigAt) return 0;
+    const uint8_t config = game[kControllerConfigAt];
+    return config >= 1 && config <= 5 ? config : 0;
+}
 
 }  // namespace rr7

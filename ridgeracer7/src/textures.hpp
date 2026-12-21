@@ -18,6 +18,7 @@ struct TextureUnit {
     uint32_t address = 0;  // the texels' address in guest memory (from the offset and the format word's location)
     uint32_t offset = 0, format = 0, wrap = 0, control0 = 0, remap = 0, filter = 0, rect = 0, border = 0, control3 = 0;
     bool enabled() const { return control0 >> 31; }
+    bool cube() const { return (format >> 2) & 1; }
 };
 
 // A texture's texels as RGBA8, or native-endian scalar float32 for X32_FLOAT (the image view applies its remap),
@@ -39,6 +40,8 @@ bool texture_is_plain_argb(const TextureUnit& t);
 // The same for a cube map: 6 if each of its faces is such a surface's pixels (linear A8R8G8B8, one level, the remap as
 // stored), the faces `face_bytes` apart in guest memory; 1 for a 2D texture texture_is_plain_argb takes; else 0.
 uint32_t texture_surface_faces(const TextureUnit& t, size_t* face_bytes = nullptr);
+// For a descriptor that has already passed texture_extent.
+uint32_t texture_surface_faces_validated(const TextureUnit& t, size_t* face_bytes);
 
 // Reads a texture's texels from `memory` (guest memory); or what isn't taken, and the texture is not read.
 std::expected<Texels, std::string> decode_texture(const TextureUnit& t, const uint8_t* memory);
@@ -66,6 +69,8 @@ struct TextureLayout {
     std::array<uint8_t, 4> pick{};
 };
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);
+// Reuse a successful texture_extent result for the same descriptor. Still validates the channel remap.
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes);
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out);
 
 // The sampler's fields, decoded: filters (0 nearest, 1 linear), the mip mode (0 none, 1 nearest, 2 linear), the three wrap

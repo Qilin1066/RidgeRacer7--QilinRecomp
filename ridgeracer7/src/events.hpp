@@ -12,6 +12,9 @@ struct Event {
 
 // Puts an event on a queue. Returns the system's code: 0, "no such queue", or "busy" if it is full.
 uint64_t send_event(uint32_t queue_id, const Event& event);
+bool event_queue_exists(uint32_t queue_id);
+inline constexpr uint32_t kEventQueuePpu = 1, kEventQueueSpu = 2;
+uint32_t event_queue_type(uint32_t queue_id);  // Zero if the queue does not exist.
 
 // Takes the next event from a queue, waiting for one. Returns the system's code: 0, "no such queue", or "cancelled" if the queue was destroyed.
 uint64_t receive_event(uint32_t queue_id, Event& event);

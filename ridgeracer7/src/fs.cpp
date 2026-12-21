@@ -22,14 +22,26 @@
 // openers, 0x1afdc, 0xfc90c and 0x3854d8). Here such an open reads the copy
 // RPCS3 decrypted, X.edat.unedat, and a folder lists that copy as X.edat.
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
+#include <fcntl.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "kernel.hpp"
 #include "machine.hpp"
@@ -46,8 +58,10 @@ using qilin::rt::fatal;
 namespace stdfs = std::filesystem;
 
 // The file system's errors (the SDK's CELL_FS_E...).
-constexpr uint64_t kEisdir = 0x80010012u, kEexist = 0x80010014u, kErofs = 0x80010026u, kEbadf = 0x8001002Au, kEmfile = 0x8001002Bu, kEnotdir = 0x8001002Eu,
-                   kEnotmounted = 0x8001003Au;
+constexpr uint64_t kEisdir = 0x80010012u, kEnospc = 0x80010023u, kErofs = 0x80010026u, kEacces = 0x80010029u,
+                   kEbadf = 0x8001002Au, kEio = 0x8001002Bu, kEmfile = 0x8001002Cu, kEnotdir = 0x8001002Eu,
+                   kEnametoolong = 0x80010034u, kEnotmounted = 0x8001003Au;
+constexpr size_t kPathLimit = 1056;  // the most of a path read from the game (a longer one is too long)
 // cellFsOpen's flags.
 constexpr uint32_t kAccessMode = 3, kWriteOnly = 1, kReadWrite = 2, kCreate = 0100, kExclusive = 0200, kTruncate = 01000, kAppend = 02000;
 constexpr uint32_t kKnownFlags = kAccessMode | kCreate | kExclusive | kTruncate | kAppend;
@@ -63,76 +77,93 @@ struct Handle {
     std::vector<std::string> names;  // as the game is shown them (title.hpp's content_listing), one for each entry
     size_t next = 0;
     stdfs::path path;
-    bool writable = false, append = false;
+    bool readable = true, writable = false, read_only = true;
 };
 // A development aid: with RR7_FILES in the environment, every file opened and every read is logged.
 const bool g_trace = std::getenv("RR7_FILES") != nullptr;
 std::mutex g_mutex;
+std::set<std::string> g_unreadable;  // the read-only mounts' paths the game failed to open, each logged once (g_mutex)
 std::vector<Handle> g_handles(256);  // by descriptor; 0 to 2 are never given (the console's own)
 
 struct Resolved {
     stdfs::path host;
     bool read_only = true;
     uint64_t error = 0;  // if the path isn't under a mount point
+    bool requires_directory = false;
 };
 
 Resolved resolve(const std::string& path) {
-    struct Mount {
-        const char* name;
-        stdfs::path host;
-        bool read_only;
-    };
-    const stdfs::path& usrdir = game().usrdir;
-    const Mount mounts[] = {
-        {"dev_bdvd", usrdir.empty() ? stdfs::path() : usrdir.parent_path().parent_path(), true},
-        {"app_home", usrdir, true},
-        {"dev_hdd0", game().hdd, false},
-        {"dev_flash", game().flash, true},
-    };
+    // A path guest_path cut at its limit (no end found): the system's "name too long", not the file the cut name happens to be.
+    if (path.size() >= kPathLimit) {
+        Resolved too_long;
+        too_long.error = kEnametoolong;
+        return too_long;
+    }
     Resolved out;
     // The path's parts; `.` is nothing and `..` goes up, but not past the mount point.
-    std::vector<std::string> parts;
+    const std::string_view names = path;
+    std::array<std::string_view, 8> parts;
+    size_t count = 0;
+    std::vector<std::string_view> extra;
     for (size_t at = 0; at < path.size();) {
         const size_t end = std::min(path.find('/', at), path.size());
-        const std::string part = path.substr(at, end - at);
+        const std::string_view part = names.substr(at, end - at);
         at = end + 1;
         if (part.empty() || part == ".") continue;
         if (part == "..") {
-            if (parts.size() > 1) parts.pop_back();
+            if (!extra.empty()) extra.pop_back();
+            else if (count > 1) --count;
             continue;
         }
-        parts.push_back(part);
+        if (count < parts.size()) parts[count++] = part;
+        else extra.push_back(part);
     }
-    if (path.empty() || path[0] != '/' || parts.empty()) {
+    if (path.empty() || path[0] != '/' || count == 0) {
         out.error = kEnoent;
         return out;
     }
-    for (const Mount& mount : mounts) {
-        if (parts[0] != mount.name) continue;
-        if (mount.host.empty()) {
-            out.error = kEnotmounted;
-            return out;
-        }
-        out.host = mount.host;
-        for (size_t i = 1; i < parts.size(); ++i) {
-            // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
-            if (parts[i].find_first_of("\\:") != std::string::npos) {
-                out.error = kEnoent;
-                return out;
-            }
-            out.host /= stdfs::path(std::u8string(parts[i].begin(), parts[i].end()));  // the name is UTF-8, as the console's are
-        }
-        out.read_only = mount.read_only;
+    const auto& data = game();
+    if (parts[0] == "dev_bdvd") {
+        if (!data.usrdir.empty()) out.host = data.usrdir.parent_path().parent_path();
+    } else if (parts[0] == "app_home") {
+        out.host = data.usrdir;
+    } else if (parts[0] == "dev_hdd0") {
+        out.host = data.hdd;
+    } else if (parts[0] == "dev_flash") {
+        out.host = data.flash;
+    } else {
+        qilin::rt::log("the game names %s, which is under no mount point this runtime has", path.c_str());
+    }
+    if (out.host.empty()) {
+        out.error = kEnotmounted;
         return out;
     }
-    qilin::rt::log("the game names %s, which is under no mount point this runtime has", path.c_str());
-    out.error = kEnotmounted;
+    for (size_t i = 1; i < count + extra.size(); ++i) {
+        const auto component = i < count ? parts[i] : extra[i - count];
+        // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
+        if (component.find_first_of("\\:") != std::string_view::npos) {
+            out.error = kEnoent;
+            return out;
+        }
+        try {
+            out.host /= stdfs::path(std::u8string(component.begin(), component.end()));  // UTF-8 on the console
+        } catch (const std::system_error&) {
+            out.error = kEinval;
+            return out;
+        }
+    }
+    out.read_only = parts[0] != "dev_hdd0";
+    out.requires_directory = names.ends_with('/') || names.ends_with("/.");
     return out;
 }
 
-std::string guest_path(uint32_t address) {
+std::optional<std::string> guest_path(uint32_t address) {
+    if (!address) return std::nullopt;
+    const size_t length = static_cast<size_t>(std::min<uint64_t>(kPathLimit, (uint64_t{1} << 32) - address));
     const char* const p = reinterpret_cast<const char*>(guest_memory() + address);
-    return std::string(p, strnlen(p, 1056));
+    const size_t used = strnlen(p, length);
+    if (used == length && length < kPathLimit) return std::nullopt;
+    return std::string(p, used);
 }
 
 std::FILE* open_host(const stdfs::path& path, const char* mode) {
@@ -159,7 +190,69 @@ int64_t tell_host(std::FILE* file) {
 #endif
 }
 
+uint64_t file_error(int error) {
+    switch (error) {
+    case EACCES: return kEacces;
+    case EPERM: return kEperm;
+    case ENOENT: return kEnoent;
+    case EEXIST: return kEexist;
+    case EINVAL: return kEinval;
+    case EISDIR: return kEisdir;
+    case ENOTDIR: return kEnotdir;
+    case ENOSPC: return kEnospc;
+    case EROFS: return kErofs;
+    case EMFILE: return kEmfile;
+    case ENAMETOOLONG: return kEnametoolong;
+    default: return kEio;
+    }
+}
+
+uint64_t path_status_error(const std::error_code& error) {
+    if (!error || error == std::errc::no_such_file_or_directory) return kEnoent;
+    if (error == std::errc::permission_denied) return kEacces;
+    if (error == std::errc::not_a_directory) return kEnotdir;
+    return kEio;
+}
+
+std::FILE* open_regular(const stdfs::path& path, uint32_t flags) {
+    const uint32_t access = flags & kAccessMode;
+    int native = access == kReadWrite ? O_RDWR : access == kWriteOnly ? O_WRONLY : O_RDONLY;
+    if (flags & kCreate) native |= O_CREAT;
+    if ((flags & (kCreate | kExclusive)) == (kCreate | kExclusive)) native |= O_EXCL;
+    if (flags & kTruncate) native |= O_TRUNC;
+    if (flags & kAppend) native |= O_APPEND;
+    const char* mode = access == kReadWrite ? "r+b" : access == kWriteOnly ? "wb" : "rb";
+#ifdef _WIN32
+    const int fd = _wopen(path.c_str(), native | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    if (fd < 0) return nullptr;
+    if (auto* file = _fdopen(fd, mode)) return file;
+    const int error = errno;
+    _close(fd);
+#else
+    const int fd = open(path.c_str(), native | O_CLOEXEC, 0666);
+    if (fd < 0) return nullptr;
+    if (auto* file = fdopen(fd, mode)) return file;
+    const int error = errno;
+    close(fd);
+#endif
+    errno = error;
+    return nullptr;
+}
+
+int64_t length_host(std::FILE* file) {
+#ifdef _WIN32
+    return _filelengthi64(_fileno(file));
+#else
+    struct stat status{};
+    return fstat(fileno(file), &status) == 0 ? static_cast<int64_t>(status.st_size) : -1;
+#endif
+}
+
 // A free descriptor, or 0.
+// The `bytes` the game's pointer at `address` points to, inside the guest's 4 GiB (a pointer near its end was written past
+// it, where EFAULT is the answer).
+bool fits(uint32_t address, uint64_t bytes) { return address && bytes <= (uint64_t{1} << 32) - address; }
+
 uint32_t free_descriptor() {
     for (uint32_t fd = 3; fd < g_handles.size(); ++fd)
         if (!g_handles[fd].file && !g_handles[fd].directory) return fd;
@@ -173,10 +266,8 @@ Handle* handle(uint64_t fd, bool directory) {
 }
 
 // CellFsStat: mode, uid, gid (words), then access, modification and change times and the size and block size (8 bytes each), packed.
-void store_stat(uint32_t out, const stdfs::path& path, bool read_only) {
-    std::error_code error;
-    const bool directory = stdfs::is_directory(path, error);
-    const uint64_t size = directory ? 4096 : stdfs::file_size(path, error);
+void store_stat(uint32_t out, bool directory, uint64_t size, bool read_only) {
+    const RendererGuestWrite write(out, 52);
     std::memset(guest_memory() + out, 0, 52);
     store32(out, (directory ? kDirectory : kRegular) | (read_only ? (directory ? 0555u : 0444u) : (directory ? 0777u : 0666u)));
     // The times are left at 0: the host's file clock is not the calendar's on every host, and the game has not been seen to read them.
@@ -200,7 +291,11 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         return;
     }
     std::FILE* file = open_host(content.plain, "rb");
-    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), qilin::utf8_path(content.plain).c_str());
+    if (!file) {
+        const int failed = errno;  // (before anything else can change it)
+        fatal("cellFsOpen(%s): the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
+              path.c_str(), qilin::utf8_path(content.plain).c_str(), std::strerror(failed));
+    }
     Handle& h = g_handles[fd];
     h = Handle{};
     h.file = file;
@@ -212,10 +307,13 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
 
 // cellFsOpen(path, flags, int* descriptor, argument, its size)
 void cellFsOpen(Cpu& c) {
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!fits(static_cast<uint32_t>(c.r[5]), 4)) { c.r[3] = kEfault; return; }
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const std::string& path = *guest_name;
     const uint32_t flags = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]), argument = static_cast<uint32_t>(c.r[6]);
     const uint64_t argument_size = c.r[7];
-    if (flags & ~kKnownFlags) fatal("cellFsOpen(%s): flags %#o, some of which this runtime doesn't know", path.c_str(), flags);
+    if (flags & ~kKnownFlags) { c.r[3] = kEinval; return; }
     if (argument_size || argument) {
         if (argument_size != kContentArgumentSize || !argument || load64(argument) != kContentArgument)
             fatal("cellFsOpen(%s): an argument of %llu bytes at %08x, which this runtime doesn't know (only an EDAT's, 8 bytes holding 2)",
@@ -231,7 +329,7 @@ void cellFsOpen(Cpu& c) {
     }
     const uint32_t access = flags & kAccessMode;
     const bool writing = access == kWriteOnly || access == kReadWrite;
-    if (access == 3) {
+    if (access == 3 || (!writing && (flags & (kTruncate | kAppend)))) {
         c.r[3] = kEinval;
         return;
     }
@@ -239,18 +337,15 @@ void cellFsOpen(Cpu& c) {
         c.r[3] = kErofs;
         return;
     }
+    const ScopedBlocking blocking;
     std::error_code error;
-    const bool exists = stdfs::exists(where.host, error);
-    if (exists && stdfs::is_directory(where.host, error)) {
+    const auto status = stdfs::status(where.host, error);
+    if (stdfs::is_directory(status)) {
         c.r[3] = kEisdir;
         return;
     }
-    if (!exists && !(flags & kCreate)) {
-        c.r[3] = kEnoent;
-        return;
-    }
-    if (exists && (flags & kCreate) && (flags & kExclusive)) {
-        c.r[3] = kEexist;
+    if (where.requires_directory) {
+        c.r[3] = !error && stdfs::exists(status) ? kEnotdir : path_status_error(error);
         return;
     }
     // Reserve a descriptor before any creation/truncation: a failed open
@@ -261,27 +356,24 @@ void cellFsOpen(Cpu& c) {
         c.r[3] = kEmfile;
         return;
     }
-    // The host's mode: reading alone; or writing, on a file made or emptied first if that was asked.
-    const char* mode = "rb";
-    if (writing) {
-        if (!exists || (flags & kTruncate)) {
-            std::FILE* made = open_host(where.host, "wb");
-            if (!made) {
-                c.r[3] = kEnoent;  // (its folder isn't there)
-                return;
-            }
-            std::fclose(made);
-        }
-        mode = "r+b";
+    std::FILE* file = open_regular(where.host, flags);
+    if (!file) {
+        const int failed = errno;
+        // The disc's files are always there on a console: one missing or unreadable here (an incomplete copy, a file a
+        // cloud drive hasn't downloaded) leaves the game asking for it again and again behind a black window, with nothing
+        // else in the log (GitHub issue 2). Said once a file.
+        if (where.read_only && g_unreadable.insert(path).second)
+            qilin::rt::log("the game can't open %s (%s): %s", path.c_str(), qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+        c.r[3] = file_error(failed);
+        return;
     }
-    std::FILE* file = open_host(where.host, mode);
-    if (!file) fatal("cellFsOpen(%s): the host won't open %s", path.c_str(), qilin::utf8_path(where.host).c_str());
     Handle& h = g_handles[fd];
     h = Handle{};
     h.file = file;
     h.path = where.host;
+    h.readable = access != kWriteOnly;
     h.writable = writing;
-    h.append = (flags & kAppend) != 0;
+    h.read_only = where.read_only;
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s -> %u", path.c_str(), fd);
     c.r[3] = kOk;
@@ -289,47 +381,69 @@ void cellFsOpen(Cpu& c) {
 
 // cellFsClose(descriptor)
 void cellFsClose(Cpu& c) {
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) {
         c.r[3] = kEbadf;
         return;
     }
-    std::fclose(h->file);
+    const int closed = std::fclose(h->file);
+    const auto result = closed ? file_error(errno) : kOk;
     *h = Handle{};
-    c.r[3] = kOk;
+    c.r[3] = result;
 }
 
 // cellFsRead(descriptor, buffer, bytes, uint64_t* read)
 void cellFsRead(Cpu& c) {
     const uint32_t buffer = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[6]);
     const uint64_t bytes = c.r[5];
+    if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host reads: before the lock, so taken back after it)
     // Keep the handle alive through the read, as write and seek do. Another
     // guest thread may close it while this thread waits for renderer access.
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
-    if (!h) {
+    if (!h || !h->readable) {
         c.r[3] = kEbadf;
         return;
     }
     std::FILE* const file = h->file;
-    if (bytes > (uint64_t{1} << 32) - buffer) {
+    if ((bytes && !buffer) || bytes > (uint64_t{1} << 32) - buffer || bytes > SIZE_MAX) {
         c.r[3] = kEfault;
         return;
     }
     const int64_t from = g_trace ? tell_host(file) : 0;
-    renderer_guest_access(buffer, bytes);
-    const size_t got = std::fread(guest_memory() + buffer, 1, static_cast<size_t>(bytes), file);
+    // Read from disk without holding the renderer's lock. Fence earlier draws and hold the lock only
+    // while publishing the bytes that were actually read into guest memory.
+    std::array<uint8_t, 64 * 1024> staging;
+    size_t got = 0;
+    uint64_t result = kOk;
+    do {
+        const size_t wanted = std::min(staging.size(), static_cast<size_t>(bytes) - got);
+        const size_t read = std::fread(staging.data(), 1, wanted, file);
+        if (std::ferror(file)) {
+            result = file_error(errno);
+            std::clearerr(file);
+        }
+        if (read) {
+            const uint32_t address = buffer + static_cast<uint32_t>(got);
+            const RendererGuestWrite write(address, read);
+            std::memcpy(guest_memory() + address, staging.data(), read);
+            got += read;
+        }
+        if (read < wanted || result != kOk) break;
+    } while (got < bytes);
     if (g_trace) qilin::rt::log("(files) thread %08x read %u: %llu bytes at %lld to %08x, got %zu", current_thread(), static_cast<uint32_t>(c.r[3]), static_cast<unsigned long long>(bytes), static_cast<long long>(from), buffer, got);
     if (out) store64(out, got);
-    c.r[3] = kOk;
+    c.r[3] = result;
 }
 
 // cellFsWrite(descriptor, buffer, bytes, uint64_t* written)
 void cellFsWrite(Cpu& c) {
     const uint32_t buffer = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[6]);
     const uint64_t bytes = c.r[5];
+    if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host writes)
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
@@ -337,23 +451,32 @@ void cellFsWrite(Cpu& c) {
         c.r[3] = kEbadf;
         return;
     }
-    if (bytes > (uint64_t{1} << 32) - buffer) {
+    if ((bytes && !buffer) || bytes > (uint64_t{1} << 32) - buffer || bytes > SIZE_MAX) {
         c.r[3] = kEfault;
         return;
     }
-    if (h->append) seek_host(h->file, 0, SEEK_END);
     renderer_guest_access(buffer, bytes);
+    // A descriptor open for reading too may have read last: C's streams need a seek between a read and a write (each
+    // write is flushed, which covers the other way). Without one, Windows' C library writes nothing (a read of two bytes
+    // of a read-write file and a write of two after it left the file as it was) and the game was told of an I/O error.
+    if (h->readable && !seek_host(h->file, 0, SEEK_CUR)) {
+        c.r[3] = file_error(errno);
+        return;
+    }
     const size_t put = std::fwrite(guest_memory() + buffer, 1, static_cast<size_t>(bytes), h->file);
-    std::fflush(h->file);
-    if (put != bytes) fatal("the host wrote %zu of %llu bytes to %s", put, static_cast<unsigned long long>(bytes), qilin::utf8_path(h->path).c_str());
+    const bool complete = put == bytes && std::fflush(h->file) == 0;
+    const auto result = complete ? kOk : file_error(errno);
+    if (!complete) std::clearerr(h->file);
     if (out) store64(out, put);
-    c.r[3] = kOk;
+    c.r[3] = result;
 }
 
 // cellFsLseek(descriptor, offset, whence, uint64_t* position)
 void cellFsLseek(Cpu& c) {
     const int64_t offset = static_cast<int64_t>(c.r[4]);
     const uint32_t whence = static_cast<uint32_t>(c.r[5]), out = static_cast<uint32_t>(c.r[6]);
+    if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) {
@@ -364,12 +487,17 @@ void cellFsLseek(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
-    if (out) store64(out, static_cast<uint64_t>(tell_host(h->file)));
+    const auto position = tell_host(h->file);
+    if (position < 0) { c.r[3] = file_error(errno); return; }
+    if (out) store64(out, static_cast<uint64_t>(position));
     c.r[3] = kOk;
 }
 
 // cellFsFstat(descriptor, CellFsStat* status)
 void cellFsFstat(Cpu& c) {
+    const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    if (!fits(out, 52)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) h = handle(c.r[3], true);
@@ -377,52 +505,71 @@ void cellFsFstat(Cpu& c) {
         c.r[3] = kEbadf;
         return;
     }
-    if (h->file) std::fflush(h->file);
-    store_stat(static_cast<uint32_t>(c.r[4]), h->path, !h->writable);
+    if (h->writable && h->file && std::fflush(h->file) != 0) { c.r[3] = file_error(errno); return; }
+    const auto size = h->directory ? int64_t{4096} : length_host(h->file);
+    if (size < 0) { c.r[3] = file_error(errno); return; }
+    store_stat(out, h->directory, static_cast<uint64_t>(size), h->read_only);
     c.r[3] = kOk;
 }
 
 // cellFsOpendir(path, int* descriptor)
 void cellFsOpendir(Cpu& c) {
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!fits(static_cast<uint32_t>(c.r[4]), 4)) { c.r[3] = kEfault; return; }
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const std::string& path = *guest_name;
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    const ScopedBlocking blocking;
     const Resolved where = resolve(path);
     if (where.error) {
         c.r[3] = where.error;
         return;
     }
     std::error_code error;
-    if (!stdfs::exists(where.host, error)) {
-        c.r[3] = kEnoent;
+    const auto status = stdfs::status(where.host, error);
+    if (error || !stdfs::exists(status)) {
+        c.r[3] = path_status_error(error);
         return;
     }
-    if (!stdfs::is_directory(where.host, error)) {
+    if (!stdfs::is_directory(status)) {
         c.r[3] = kEnotdir;
         return;
     }
+    Handle h;
+    h.directory = true;
+    h.path = where.host;
+    h.read_only = where.read_only;
+    std::vector<stdfs::directory_entry> found;
+    std::vector<std::string> names;
+    for (stdfs::directory_iterator it(where.host, error), end; !error && it != end; it.increment(error)) {
+        std::u8string name8;
+        try {
+            name8 = it->path().filename().u8string();
+        } catch (const std::system_error&) {
+            continue;  // A host filename without a UTF-8 spelling cannot be returned to the guest.
+        }
+        found.push_back(*it);
+        names.emplace_back(name8.begin(), name8.end());
+    }
+    if (error) { c.r[3] = error == std::errc::permission_denied ? kEacces : kEio; return; }
+    // In the names' order: a host's own order is no console's, and this one is at least the same everywhere. A
+    // decrypted copy of downloadable content is listed by its EDAT's name.
+    std::string content;  // the downloadable content listed (title.hpp), for the log: what the game's DLC menus can offer
+    size_t contents = 0;
+    for (const qilin::ListedName& listed : qilin::content_listing(names)) {
+        h.entries.push_back(found[listed.index]);
+        h.names.push_back(listed.shown);
+        if (qilin::is_edat_name(listed.shown) && ++contents <= 8) content += (contents > 1 ? ", " : "") + listed.shown;
+    }
+    if (contents)
+        qilin::rt::log("the game lists %s: %zu downloadable content file(s): %s%s", path.c_str(), contents, content.c_str(), contents > 8 ? ", ..." : "");
     const std::lock_guard lock(g_mutex);
     const uint32_t fd = free_descriptor();
     if (!fd) {
         c.r[3] = kEmfile;
         return;
     }
-    Handle& h = g_handles[fd];
-    h = Handle{};
-    h.directory = true;
-    h.path = where.host;
-    std::vector<stdfs::directory_entry> found;
-    std::vector<std::string> names;
-    for (stdfs::directory_iterator it(where.host, error), end; !error && it != end; it.increment(error)) {
-        found.push_back(*it);
-        const auto name8 = it->path().filename().u8string();
-        names.emplace_back(name8.begin(), name8.end());
-    }
-    // In the names' order: a host's own order is no console's, and this one is at least the same everywhere. A
-    // decrypted copy of downloadable content is listed by its EDAT's name.
-    for (const qilin::ListedName& listed : qilin::content_listing(names)) {
-        h.entries.push_back(found[listed.index]);
-        h.names.push_back(listed.shown);
-    }
+    g_handles[fd] = std::move(h);
     store32(out, fd);
     c.r[3] = kOk;
 }
@@ -431,6 +578,9 @@ void cellFsOpendir(Cpu& c) {
 // name's length; its name), and 258, the entry's size; or 0 read at the end.
 void cellFsReaddir(Cpu& c) {
     const uint32_t entry = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
+    // (The entry's 258 bytes inside the guest's 4 GiB, as every other call's pointers are checked.)
+    if (!fits(entry, 258) || !fits(out, 8)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], true);
     if (!h) {
@@ -438,18 +588,24 @@ void cellFsReaddir(Cpu& c) {
         return;
     }
     if (h->next == h->entries.size()) {
+        const RendererGuestWrite write(out, 8);
         store64(out, 0);
         c.r[3] = kOk;
         return;
     }
     const stdfs::directory_entry& e = h->entries[h->next];
     const std::string& name = h->names[h->next++];
-    if (name.size() > 255) fatal("a file's name in %s is longer than a console's can be", qilin::utf8_path(h->path).c_str());
+    if (name.size() > 255) { c.r[3] = kEnametoolong; return; }
     std::error_code error;
-    std::memset(guest_memory() + entry, 0, 258);
-    guest_memory()[entry] = e.is_directory(error) ? 1 : 2;
-    guest_memory()[entry + 1] = static_cast<uint8_t>(name.size());
-    std::memcpy(guest_memory() + entry + 2, name.data(), name.size());
+    const uint8_t type = e.is_directory(error) ? 1 : 2;
+    {
+        const RendererGuestWrite write(entry, 258);
+        std::memset(guest_memory() + entry, 0, 258);
+        guest_memory()[entry] = type;
+        guest_memory()[entry + 1] = static_cast<uint8_t>(name.size());
+        std::memcpy(guest_memory() + entry + 2, name.data(), name.size());
+    }
+    const RendererGuestWrite write(out, 8);
     store64(out, 258);
     c.r[3] = kOk;
 }
@@ -468,8 +624,9 @@ void cellFsClosedir(Cpu& c) {
 
 // cellFsUnlink(path)
 void cellFsUnlink(Cpu& c) {
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
-    const Resolved where = resolve(path);
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const Resolved where = resolve(*guest_name);
     if (where.error) {
         c.r[3] = where.error;
         return;
@@ -479,16 +636,22 @@ void cellFsUnlink(Cpu& c) {
         return;
     }
     std::error_code error;
-    if (!stdfs::exists(where.host, error)) {
-        c.r[3] = kEnoent;
+    const auto status = stdfs::symlink_status(where.host, error);
+    if (error || !stdfs::exists(status)) {
+        c.r[3] = path_status_error(error);
         return;
     }
-    if (stdfs::is_directory(where.host, error)) {
+    if (stdfs::is_directory(status)) {
         c.r[3] = kEisdir;
         return;
     }
-    if (!stdfs::remove(where.host, error)) fatal("cellFsUnlink(%s): the host won't remove %s", path.c_str(), qilin::utf8_path(where.host).c_str());
-    c.r[3] = kOk;
+    if (where.requires_directory) {
+        c.r[3] = kEnotdir;
+        return;
+    }
+    if (stdfs::remove(where.host, error)) c.r[3] = kOk;
+    else if (!error || error == std::errc::no_such_file_or_directory) c.r[3] = kEnoent;
+    else c.r[3] = error == std::errc::permission_denied ? kEacces : kEio;
 }
 
 constexpr NativeImport kImports[] = {
@@ -524,7 +687,11 @@ ContentFile find_content(const std::string& path) {
     // Only the file itself: decrypted already under its own name (no EDAT header), or not yet.
     uint8_t head[4] = {};
     std::FILE* file = open_host(where.host, "rb");
-    if (!file) fatal("the host won't open %s", qilin::utf8_path(where.host).c_str());
+    if (!file) {
+        const int failed = errno;  // (before anything else can change it)
+        fatal("the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
+              qilin::utf8_path(where.host).c_str(), std::strerror(failed));
+    }
     const size_t got = std::fread(head, 1, sizeof head, file);
     std::fclose(file);
     if (got == sizeof head && qilin::is_encrypted_edat(head)) fatal("%s", qilin::how_to_decrypt_content(where.host).c_str());

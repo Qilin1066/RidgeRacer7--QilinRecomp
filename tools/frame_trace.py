@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reads the trace.bin RR7_TRACE writes (ridgeracer7/src/trace.hpp) and says, flip by flip, where each thread's time went.
 
-    python tools/frame_trace.py trace.bin [--slow MS] [--csv out.csv] [--threads N]
+    python tools/frame_trace.py trace.bin [--slow MS] [--csv out.csv] [--top N]
 
 For every interval between two flips (the RSX's thread handing a flip on): each guest thread's time running the game's
 code (holding a core token, in no call), waiting for a token (and who held the tokens meanwhile), and in each call into
@@ -12,7 +12,10 @@ first: what grows in the slow ones. Also the flips a second in the slowest one-s
 import argparse
 import bisect
 import collections
+import csv
 import heapq
+import math
+from pathlib import Path
 import struct
 import sys
 
@@ -28,36 +31,58 @@ for i, step in enumerate(("setup", "surfaces", "room in the batch", "textures' u
 RSX_WHAT = {1: "commands (put)", 2: "a label (semaphore acquire)", 3: "a jump", 4: "the last flip shown", 5: "the flip", 6: "clears"}
 RSX = 0xFFFF0001
 IMPORT = 0x80000000
+HEADER = struct.Struct("<8sIIQQ")
+NAME = struct.Struct("<III")
+EVENT = struct.Struct("<QIIIHH")
 
 
 def read(path):
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:8] != b"RR7TRACE":
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        sys.exit(f"{path}: {exc.strerror}")
+    if len(data) < HEADER.size:
+        sys.exit(f"{path}: truncated trace header")
+    magic, version, nnames, count, lost = HEADER.unpack_from(data)
+    if magic != b"RR7TRACE":
         sys.exit(f"{path}: not an RR7_TRACE file")
-    version, nnames, count, lost = struct.unpack_from("<IIQQ", data, 8)
     if version != 1:
         sys.exit(f"{path}: version {version}, this reads 1")
-    at = 32
+    at = HEADER.size
+    event_start = len(data) - count * EVENT.size
+    if event_start < at or nnames > (event_start - at) // NAME.size:
+        sys.exit(f"{path}: truncated event or name table")
     calls, names = {}, {}
     for _ in range(nnames):
-        space, key, n = struct.unpack_from("<III", data, at)
-        at += 12
+        if at + NAME.size > event_start:
+            sys.exit(f"{path}: truncated name table")
+        space, key, n = NAME.unpack_from(data, at)
+        at += NAME.size
+        if n > event_start - at:
+            sys.exit(f"{path}: truncated name")
         text = data[at:at + n].decode("utf-8", "replace")
         at += n
         (calls if space == 0 else names)[key] = text
-    body = memoryview(data)[at:at + 24 * count]
+    if at != event_start:
+        sys.exit(f"{path}: unexpected bytes between the name and event tables")
+    body = memoryview(data)[at:]
+    latest, skew = 0, 0
+    for timestamp, *_ in EVENT.iter_unpack(body):
+        latest = max(latest, timestamp)
+        skew = max(skew, latest - timestamp)
 
     def events():
-        # In time order: the buffer is in the order events took their places, each a moment after its clock read, so a
-        # thread put off between the two lands late. Held back 20 ms and merged.
+        # Reservations and clock reads can happen in different orders. Keep enough events to cover the observed skew.
         held = []
-        for e in struct.iter_unpack("<QIIIHH", body):
-            heapq.heappush(held, e)
-            while held and held[0][0] < e[0] - 20_000_000:
-                yield heapq.heappop(held)
+        latest = 0
+        for i, e in enumerate(EVENT.iter_unpack(body)):
+            latest = max(latest, e[0])
+            heapq.heappush(held, (e[0], i, e))
+            while held and held[0][0] <= latest - skew:
+                yield heapq.heappop(held)[2]
         while held:
-            yield heapq.heappop(held)
+            yield heapq.heappop(held)[2]
     return events, count, calls, names, lost
 
 
@@ -81,9 +106,9 @@ class Frames:
                 break
             i += 1
 
-    def put(self, part, t, amount):
-        """An amount of the frame the flip just before `t` handed on (the interval that flip ends)."""
-        i = bisect.bisect_right(self.flips, t) - 2
+    def put(self, part, flip_index, amount):
+        """An amount for the interval ending at the flip that emitted it."""
+        i = flip_index - 1
         if 0 <= i < len(self.sums):
             self.sums[i][part] += amount
 
@@ -100,15 +125,19 @@ def main():
     ap.add_argument("--csv", help="every flip's parts, one row each")
     ap.add_argument("--top", type=int, default=40, help="how many parts to list")
     args = ap.parse_args()
+    if not math.isfinite(args.slow) or args.slow < 0:
+        ap.error("--slow must be a finite nonnegative number")
+    if args.top < 0:
+        ap.error("--top must be nonnegative")
     events, count, calls, names, lost = read(args.trace)
     print(f"{count} events ({lost} lost to a full buffer)")
     flips, flip_numbers = [], []
     for e in events():
         if e[4] == 9 and e[1] == RSX:
             flips.append(e[0])
-            flip_numbers.append(e[3])
-    if len(flips) < 3:
-        sys.exit("fewer than three flips in the trace")
+            flip_numbers.append((e[2] << 32) | e[3])
+    if len(flips) < 2:
+        sys.exit("fewer than two flips in the trace")
     fr = Frames(flips)
     start, end = flips[0], flips[-1]
 
@@ -126,6 +155,7 @@ def main():
     task_open = {}
     spu_busy = {}
     waits_by_object = collections.Counter()
+    flip_index = -1
 
     def thread_label(t):
         if t == RSX:
@@ -147,6 +177,27 @@ def main():
         elif t in holding:
             fr.add(f"{thread_label(t)} running the game's code", since, now)
 
+    def release_token(thread, now):
+        since = holding.pop(thread, None)
+        if since is not None:
+            for waiter, waited_since in waiting.items():
+                overlap = min(now, end) - max(since, waited_since, start)
+                if overlap > 0:
+                    holders_time[(waiter, thread)] += overlap
+
+    def finish_wait(thread, since, now, lent=False):
+        fr.add(f"{thread_label(thread)} waiting for a token" + (" (then lent)" if lent else ""), since, now)
+        for holder, held_since in holding.items():
+            overlap = min(now, end) - max(since, held_since, start)
+            if overlap > 0:
+                holders_time[(thread, holder)] += overlap
+
+    def count_call(thread, entry, leave):
+        key, arg, since = entry
+        elapsed = min(leave, end) - max(since, start)
+        if elapsed > 0:
+            waits_by_object[(thread, call_name(key), arg)] += elapsed
+
     for (tm, thread, key, arg, kind, flags) in events():
         k = KINDS.get(kind)
         if k == "Thread":
@@ -164,25 +215,24 @@ def main():
             if at is None and key == 0 and stack:  # (a trace from before Leave carried its key: the innermost call)
                 at = len(stack) - 1
             if at is not None:
-                key0, arg0, since = stack[at]
+                entry = stack[at]
                 del stack[at:]
                 if not stack:
-                    waits_by_object[(thread, call_name(key0), arg0)] += tm - since
+                    count_call(thread, entry, tm)
         elif k == "TokenTake":
+            release_token(thread, tm)
             holding[thread] = tm
         elif k == "TokenWait":
+            release_token(thread, tm)
             waiting[thread] = tm
-            holding.pop(thread, None)
         elif k == "TokenGot":
             since = waiting.pop(thread, None)
             if since is not None:
-                fr.add(f"{thread_label(thread)} waiting for a token" + (" (then lent)" if flags else ""), since, tm)
-                for h, hs in holding.items():
-                    holders_time[(thread, h)] += tm - max(since, hs)
+                finish_wait(thread, since, tm, bool(flags))
             holding[thread] = tm
             last[thread] = tm
         elif k == "TokenGive":
-            holding.pop(thread, None)
+            release_token(thread, tm)
         elif k == "RsxWait":
             rsx_open[key] = tm
         elif k == "RsxDone":
@@ -202,26 +252,44 @@ def main():
             since = spu_busy.pop(thread, None)
             if since is not None:
                 fr.add(f"SPU thread {thread:08x} busy", since, tm)
-        elif k == "Part":
+        elif k == "Flip" and thread == RSX:
+            flip_index += 1
+        elif k == "Part" and thread == RSX:
             name = PARTS.get(key, f"part {key}")
-            fr.put(f"RSX frame: {name}", tm, arg)
+            fr.put(f"RSX frame: {name}", flip_index, arg)
         elif k == "CatchUp":
             fr.add(f"{thread_label(thread)} waiting for the RSX to go on from a hold", tm - arg, tm)
+
+    for thread in tuple(last):
+        close_running(thread, end)
+    for thread, stack in depth.items():
+        if stack:
+            count_call(thread, stack[0], end)
+    for thread, since in waiting.items():
+        finish_wait(thread, since, end)
+    for key, since in rsx_open.items():
+        fr.add(f"RSX {RSX_WHAT.get(key, key)}", since, end)
+    for key, since in task_open.values():
+        fr.add(f"task {names.get(key, key)}", since, end)
+        fr.count(f"task {names.get(key, key)} runs", since)
+    for thread, since in spu_busy.items():
+        fr.add(f"SPU thread {thread:08x} busy", since, end)
 
     intervals = [(flips[i + 1] - flips[i]) / 1e6 for i in range(len(flips) - 1)]
     # The RSX's thread busy: the interval less its waits (for commands, a label, a jump, a flip to be shown).
     waits = [f"RSX {RSX_WHAT[k]}" for k in (1, 2, 3, 4)]
     for i, sums in enumerate(fr.sums):
         sums["RSX busy"] = max(flips[i + 1] - flips[i] - sum(sums[w] for w in waits), 0)
-    # The slowest one-second window.
+    # Count the flips in (begin, begin + 1s]. A full window reaches its
+    # minimum when a flip leaves it, so each flip is a candidate beginning.
     worst = None
     j = 0
-    for i in range(len(flips)):
-        while j < len(flips) and flips[j] < flips[i] + 1e9:
-            j += 1
-        if flips[i] + 1e9 > end:
+    for i, begin in enumerate(flips):
+        cutoff = begin + 1_000_000_000
+        if cutoff > end:
             break
-        n = j - i
+        j = bisect.bisect_right(flips, cutoff, max(i + 1, j))
+        n = j - bisect.bisect_right(flips, begin, i + 1, j)
         if worst is None or n < worst[0]:
             worst = (n, flip_numbers[i])
     if worst:
@@ -242,10 +310,10 @@ def main():
     def mean(idx, part):
         return sum(fr.sums[i][part] for i in idx) / max(len(idx), 1) / (1 if unscaled(part) else 1e6)
 
-    rows = sorted(parts, key=lambda p: -(abs(mean(slow, p) - mean(fast, p))))
+    rows = [(p, mean(slow, p), mean(fast, p)) for p in parts]
+    rows.sort(key=lambda row: (-abs(row[1] - row[2]), row[0]))
     print(f"\n{'part, per flip':<78} {'slow':>8} {'fast':>8} {'diff':>8}")
-    for p in rows[:args.top]:
-        a, b = mean(slow, p), mean(fast, p)
+    for p, a, b in rows[:args.top]:
         unit = "" if unscaled(p) else " ms"
         print(f"{p:<78} {a:8.3f} {b:8.3f} {a - b:+8.3f}{unit}")
 
@@ -259,11 +327,19 @@ def main():
 
     if args.csv:
         cols = sorted(parts)
-        with open(args.csv, "w") as f:
-            f.write("flip,interval_ms," + ",".join(f'"{c}"' for c in cols) + "\n")
-            for i, s in enumerate(fr.sums):
-                f.write(f"{flip_numbers[i]},{intervals[i]:.3f}," + ",".join(f"{s[c] / (1 if unscaled(c) else 1e6):.3f}" for c in cols) + "\n")
+        destination = Path(args.csv)
+        try:
+            if destination.exists() and destination.samefile(args.trace):
+                sys.exit(f"{destination}: CSV output would overwrite the input trace")
+            with destination.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(("flip", "interval_ms", *cols))
+                for i, s in enumerate(fr.sums):
+                    writer.writerow((flip_numbers[i], f"{intervals[i]:.3f}", *(f"{s[c] / (1 if unscaled(c) else 1e6):.3f}" for c in cols)))
+        except OSError as exc:
+            sys.exit(f"{destination}: {exc.strerror}")
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

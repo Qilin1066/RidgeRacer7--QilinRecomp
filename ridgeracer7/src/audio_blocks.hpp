@@ -16,26 +16,43 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
+#if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
+#include <tmmintrin.h>
+#define RR7_AUDIO_SSSE3 1
+#if !defined(__SSSE3__)
+#include <intrin.h>
+#endif
+#endif
+
 namespace rr7::audio {
 
 constexpr uint32_t kBlockSamples = 256;
-constexpr uint32_t kUnwritten = 0x7FA5A5A5u;  // (written and compared as the host's word: its byte order doesn't matter)
+constexpr double kMinus3dB = 0.70710678;
+constexpr uint32_t kUnwritten = std::endian::native == std::endian::little ? std::byteswap(0x7FA5A5A5u) : 0x7FA5A5A5u;
 
 constexpr size_t block_bytes(uint32_t channels) { return size_t{kBlockSamples} * channels * 4; }
 
 inline void mark_unwritten(uint8_t* block, size_t bytes) {
-    for (size_t i = 0; i + 4 <= bytes; i += 4) std::memcpy(block + i, &kUnwritten, 4);
+    constexpr uint32_t markers[] = {kUnwritten, kUnwritten, kUnwritten, kUnwritten};
+    size_t i = 0;
+    for (; bytes - i >= sizeof markers; i += sizeof markers) std::memcpy(block + i, markers, sizeof markers);
+    for (; bytes - i >= 4; i += 4) std::memcpy(block + i, &kUnwritten, 4);
 }
 
 // Whether the game has written the block since it was marked: its first, middle and last words have all changed (a
 // copy in progress, front to back or back to front, has changed one end but not the other).
 inline bool written(const uint8_t* block, size_t bytes) {
+    if (!block || bytes < 4 || bytes % 4) return false;
     const auto word = [&](size_t at) {
         uint32_t v;
         std::memcpy(&v, block + at, 4);
         return v;
     };
-    return word(0) != kUnwritten && word(bytes / 2) != kUnwritten && word(bytes - 4) != kUnwritten;
+    return word(0) != kUnwritten && word((bytes / 8) * 4) != kUnwritten && word(bytes - 4) != kUnwritten;
 }
 
 inline float guest_float(const uint8_t* p) {
@@ -48,33 +65,135 @@ inline float guest_float(const uint8_t* p) {
 // Adds a block's samples, at `level`, to `mix` (256 left-right pairs). An 8-channel block (front left and right,
 // centre, bass, surround left and right, back left and right) is mixed down with the centre and surrounds at -3 dB and
 // no bass: *a stated choice (the usual coefficients), to be compared with the console's own down-mixer.*
-inline void mix_block(const uint8_t* block, uint32_t channels, float level, float* mix) {
-    const auto sample = [&](uint32_t frame, uint32_t channel) { return guest_float(block + (size_t{frame} * channels + channel) * 4); };
+template <uint32_t channels, bool add = true>
+inline void mix_channels(const uint8_t* block, float level, double* mix) {
+    const auto sample = [&](uint32_t frame, uint32_t channel) {
+        const float value = guest_float(block + (size_t{frame} * channels + channel) * 4);
+        return std::isfinite(value) ? static_cast<double>(value) : 0.0;
+    };
     for (uint32_t i = 0; i < kBlockSamples; ++i) {
-        float left, right;
-        if (channels == 2) {
+        double left, right;
+        if constexpr (channels == 2) {
             left = sample(i, 0), right = sample(i, 1);
         } else {
-            constexpr float kMinus3dB = 0.70710678f;
-            const float centre = sample(i, 2) * kMinus3dB;
+            const double centre = sample(i, 2) * kMinus3dB;
             left = sample(i, 0) + centre + (sample(i, 4) + sample(i, 6)) * kMinus3dB;
             right = sample(i, 1) + centre + (sample(i, 5) + sample(i, 7)) * kMinus3dB;
         }
-        mix[2 * i] += left * level;
-        mix[2 * i + 1] += right * level;
+        mix[2 * i] = (add ? mix[2 * i] : 0.0) + left * level;
+        mix[2 * i + 1] = (add ? mix[2 * i + 1] : 0.0) + right * level;
+    }
+}
+
+#if defined(__SSE2__) || defined(_M_X64)
+template <bool shuffle>
+inline __m128 read_audio_samples(const uint8_t* block, __m128i exponent) {
+    const __m128i words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(block));
+    __m128i native;
+#if defined(RR7_AUDIO_SSSE3)
+    if constexpr (shuffle) {
+        const auto reverse_words = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        native = _mm_shuffle_epi8(words, reverse_words);
+    } else
+#endif
+    {
+        const __m128i halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
+        native = _mm_shufflehi_epi16(_mm_shufflelo_epi16(halves, 0xb1), 0xb1);
+    }
+    const __m128i nonfinite = _mm_cmpeq_epi32(_mm_and_si128(native, exponent), exponent);
+    return _mm_castsi128_ps(_mm_andnot_si128(nonfinite, native));
+}
+
+template <bool add>
+inline void store_mix_pair(double* mix, __m128d samples) {
+    const auto previous = add ? _mm_loadu_pd(mix) : _mm_setzero_pd();
+    _mm_storeu_pd(mix, _mm_add_pd(previous, samples));
+}
+
+template <bool scale, bool add, bool shuffle>
+inline void mix_stereo(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level);
+    for (uint32_t i = 0; i < 2 * kBlockSamples; i += 4) {
+        const __m128 samples = read_audio_samples<shuffle>(block + size_t{i} * 4, exponent);
+        __m128d low = _mm_cvtps_pd(samples), high = _mm_cvtps_pd(_mm_movehl_ps(samples, samples));
+        if constexpr (scale) low = _mm_mul_pd(low, gain), high = _mm_mul_pd(high, gain);
+        store_mix_pair<add>(mix + i, low);
+        store_mix_pair<add>(mix + i + 2, high);
+    }
+}
+
+template <bool scale, bool add, bool shuffle>
+inline void mix_surround(const uint8_t* block, float level, double* mix) {
+    const __m128i exponent = _mm_set1_epi32(0x7f800000);
+    const __m128d gain = _mm_set1_pd(level), attenuation = _mm_set1_pd(kMinus3dB);
+    for (uint32_t i = 0; i < kBlockSamples; ++i) {
+        const uint8_t* frame = block + size_t{i} * 32;
+        const __m128 front = read_audio_samples<shuffle>(frame, exponent);
+        const __m128 surround = read_audio_samples<shuffle>(frame + 16, exponent);
+        const __m128d centre = _mm_mul_pd(_mm_cvtps_pd(_mm_shuffle_ps(front, front, _MM_SHUFFLE(2, 2, 2, 2))), attenuation);
+        const __m128d sides = _mm_mul_pd(_mm_add_pd(_mm_cvtps_pd(surround), _mm_cvtps_pd(_mm_movehl_ps(surround, surround))), attenuation);
+        const __m128d stereo = _mm_add_pd(_mm_add_pd(_mm_cvtps_pd(front), centre), sides);
+        const __m128d samples = scale ? _mm_mul_pd(stereo, gain) : stereo;
+        store_mix_pair<add>(mix + 2 * i, samples);
+    }
+}
+template <bool add, bool shuffle>
+inline void mix_packed(const uint8_t* block, uint32_t channels, float level, double* mix) {
+    if (level == 1.0f) {
+        if (channels == 2) mix_stereo<false, add, shuffle>(block, level, mix);
+        else if (channels == 8) mix_surround<false, add, shuffle>(block, level, mix);
+    } else {
+        if (channels == 2) mix_stereo<true, add, shuffle>(block, level, mix);
+        else if (channels == 8) mix_surround<true, add, shuffle>(block, level, mix);
+    }
+}
+#endif
+
+// The first audible port can write every sample before later ports add to the mix.
+template <bool add = true>
+inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
+#if defined(__SSSE3__)
+    mix_packed<add, true>(block, channels, level, mix);
+#elif defined(RR7_AUDIO_SSSE3)
+    static const bool have_shuffle = [] {
+        int registers[4];
+        __cpuid(registers, 1);
+        return (registers[2] & (1 << 9)) != 0;
+    }();
+    if (have_shuffle) mix_packed<add, true>(block, channels, level, mix);
+    else mix_packed<add, false>(block, channels, level, mix);
+#elif defined(__SSE2__) || defined(_M_X64)
+    mix_packed<add, false>(block, channels, level, mix);
+#else
+    if (channels == 2) mix_channels<2, add>(block, level, mix);
+    else if (channels == 8) mix_channels<8, add>(block, level, mix);
+#endif
+}
+
+#undef RR7_AUDIO_SSSE3
+
+template <int ramp>
+inline float fade_gain(size_t frame, size_t frames) {
+    if constexpr (ramp == 0) {
+        return 1.0f;
+    } else {
+        const float progress = float(frame + 1) / float(frames);
+        return ramp > 0 ? progress : 1.0f - progress;
     }
 }
 
 // To 16 bits; returns how many samples were beyond full scale (clipped). `ramp`: -1 fades out across the block, 1 fades
 // in (after a pause or the port's start, so that the sound's first step doesn't click), 0 neither.
-inline uint32_t to_s16(const float* mix, int16_t* out, size_t frames, int ramp = 0) {
+template <int ramp>
+inline uint32_t convert_s16(const double* mix, int16_t* out, size_t frames) {
     uint32_t clipped = 0;
     for (size_t i = 0; i < frames; ++i) {
-        const float k = ramp == 0 ? 1.0f : ramp > 0 ? float(i + 1) / float(frames) : 1.0f - float(i + 1) / float(frames);
+        const float k = fade_gain<ramp>(i, frames);
         for (size_t j = 0; j < 2; ++j) {
-            const float v = mix[2 * i + j] * k;
+            const double v = mix[2 * i + j] * k;
             if (!(std::fabs(v) <= 1.0f)) ++clipped;  // (a NaN counts, and becomes 0)
-            const float c = v == v ? std::clamp(v, -1.0f, 1.0f) : 0.0f;
+            const float c = std::isnan(v) ? 0.0f : static_cast<float>(std::clamp(v, -1.0, 1.0));
             const float scaled = c * 32767.0f;
             // The clamped result fits in int16_t. Round ties away from zero
             // with a double offset so values just below a tie stay below it.
@@ -83,6 +202,56 @@ inline uint32_t to_s16(const float* mix, int16_t* out, size_t frames, int ramp =
         }
     }
     return clipped;
+}
+#if defined(__SSE2__) || defined(_M_X64)
+template <int ramp, bool full_block = false>
+inline uint32_t convert_s16_sse2(const double* mix, int16_t* out, size_t frames) {
+    if constexpr (full_block) frames = kBlockSamples;
+    const __m128d one = _mm_set1_pd(1.0), sign = _mm_set1_pd(-0.0);
+    const __m128d minus_one = _mm_set1_pd(-1.0);
+    const __m128 scale = _mm_set1_ps(32767.0f);
+    uint32_t clipped = 0;
+    const auto limited = [&](size_t at) {
+        __m128d samples = _mm_loadu_pd(mix + 2 * at);
+        if constexpr (ramp != 0) samples = _mm_mul_pd(samples, _mm_set1_pd(fade_gain<ramp>(at, frames)));
+        const __m128d ordered = _mm_cmpord_pd(samples, samples);
+        const __m128d samples_or_zero = _mm_and_pd(samples, ordered);
+        const auto over = _mm_cmpgt_pd(_mm_andnot_pd(sign, samples_or_zero), one);
+        const unsigned clipped_mask = unsigned(_mm_movemask_pd(over)) | (3u ^ unsigned(_mm_movemask_pd(ordered)));
+        clipped += (clipped_mask & 1u) + (clipped_mask >> 1);
+        return _mm_cvtpd_ps(_mm_min_pd(one, _mm_max_pd(minus_one, samples_or_zero)));
+    };
+    size_t frame = 0;
+    for (; frame + 1 < frames; frame += 2) {
+        const __m128 first = limited(frame);
+        const __m128 second = limited(frame + 1);
+        const __m128 scaled = _mm_mul_ps(_mm_movelh_ps(first, second), scale);
+        const __m128i truncated = _mm_cvttps_epi32(scaled);
+        // Truncation leaves an exactly representable fraction. Test it directly so values below half stay below it.
+        const __m128 fraction = _mm_sub_ps(scaled, _mm_cvtepi32_ps(truncated));
+        const __m128i round = _mm_castps_si128(_mm_cmpge_ps(_mm_andnot_ps(_mm_set1_ps(-0.0f), fraction), _mm_set1_ps(0.5f)));
+        const __m128i step = _mm_or_si128(_mm_srai_epi32(_mm_castps_si128(scaled), 31), _mm_set1_epi32(1));
+        const __m128i pcm = _mm_add_epi32(truncated, _mm_and_si128(round, step));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out + 2 * frame), _mm_packs_epi32(pcm, _mm_setzero_si128()));
+    }
+    // The final frame uses the endpoint gain, also reached by a one-frame ramp.
+    if (frame < frames) clipped += convert_s16<ramp>(mix + 2 * frame, out + 2 * frame, 1);
+    return clipped;
+}
+#endif
+
+inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
+#if defined(__SSE2__) || defined(_M_X64)
+    if (ramp == 0) return convert_s16_sse2<0>(mix, out, frames);
+    if (frames == kBlockSamples)
+        return ramp > 0 ? convert_s16_sse2<1, true>(mix, out, frames) : convert_s16_sse2<-1, true>(mix, out, frames);
+    if (ramp > 0) return convert_s16_sse2<1>(mix, out, frames);
+    return convert_s16_sse2<-1>(mix, out, frames);
+#else
+    if (ramp == 0) return convert_s16<0>(mix, out, frames);
+    if (ramp > 0) return convert_s16<1>(mix, out, frames);
+    return convert_s16<-1>(mix, out, frames);
+#endif
 }
 
 }  // namespace rr7::audio

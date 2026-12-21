@@ -3,34 +3,49 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <iterator>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace {
 using namespace std::chrono_literals;
 using rr7::Cpu;
 std::vector<uint8_t> memory(1u << 20);
+std::vector<std::string> tty_messages;
 rr7::GameInfo info;
 thread_local uint32_t thread_id = rr7::kFirstThreadId;
+thread_local const Cpu* active_cpu = nullptr;
 std::mutex gate_mutex;
 std::condition_variable gate_changed;
 bool entered = false, released = false;
 std::atomic<bool> block_read{false};
 std::atomic<bool> measure_stack{false};  // the "stack" case: the guest thread measures and uses its host stack
 std::atomic<size_t> guest_stack{0}, stack_used{0};
+uint32_t watched_output = 0;
+uint64_t prepared_bytes = 0;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -92,11 +107,11 @@ void full_table() {
         check(open_file("probe.bin", 0, fd) == rr7::kOk, "fill descriptor table");
         descriptors.push_back(fd);
     }
-    check(open_file("probe.bin", 1 | 01000, fd) == 0x8001002Bu, "full table must reject truncation");
+    check(open_file("probe.bin", 1 | 01000, fd) == 0x8001002Cu, "full table must report too many files before truncating");
     std::ifstream input(info.hdd / "probe.bin", std::ios::binary);
     const std::string bytes((std::istreambuf_iterator<char>(input)), {});
     check(bytes == "hello", "failed open truncated the existing file");
-    check(open_file("new.bin", 1 | 0100, fd) == 0x8001002Bu, "full table must reject creation");
+    check(open_file("new.bin", 1 | 0100, fd) == 0x8001002Cu, "full table must report too many files before creating");
     check(!std::filesystem::exists(info.hdd / "new.bin"), "failed open created a file");
     for (uint32_t descriptor : descriptors) close_file(descriptor);
 }
@@ -112,6 +127,8 @@ void read_close() {
         check(cpu.r[3] == rr7::kOk, "read failed");
     });
     wait_entered();
+    check(std::memcmp(memory.data() + 0x3000, "\0\0\0\0\0", 5) == 0,
+          "file data is not published before the renderer write guard is available");
     std::promise<void> started;
     auto ready = started.get_future();
     auto closer = std::async(std::launch::async, [fd, &started] {
@@ -127,15 +144,247 @@ void read_close() {
     block_read = false;
     check(rr7::load64(0x4000) == 5 && std::memcmp(memory.data() + 0x3000, "hello", 5) == 0, "read data changed");
 }
-uint32_t create_thread(bool joinable) {
-    reset_gate();
+void file_semantics() {
+    const auto call = [](const char* name, std::initializer_list<uint64_t> args) {
+        Cpu cpu{};
+        std::copy(args.begin(), args.end(), cpu.r + 3);
+        file_call(name)(cpu);
+        return cpu.r[3];
+    };
+    const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
+    constexpr uint32_t kResult = 0x4000, kBuffer = 0x3000;
+    uint32_t fd = 0;
+    check(open_file("created.bin", 0100, fd) == rr7::kOk, "create a file with a read-only descriptor");
+    watched_output = kResult;
+    check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 0,
+          "the new file is empty");
+    check(prepared_bytes == 52, "fstat synchronizes the guest's output record before writing it");
+    watched_output = 0;
+    check((rr7::load32(kResult) & 0777) == 0666, "file permissions follow the mount, independent of the descriptor's access");
+    check(call("cellFsWrite", {fd, kBuffer, 1, kResult}) == 0x8001002Au, "read-only descriptor rejects a write");
+    close_file(fd);
+    load_path("/dev_hdd0");
+    check(call("cellFsOpendir", {0x1000, kResult}) == rr7::kOk, "open the test directory");
+    const uint32_t directory_fd = rr7::load32(kResult);
+    watched_output = kBuffer;
+    check(call("cellFsReaddir", {directory_fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 258 &&
+          prepared_bytes == 258, "readdir synchronizes the guest's directory entry before writing it");
+    watched_output = 0;
+    check(call("cellFsClosedir", {directory_fd}) == rr7::kOk, "close the test directory");
+    check(open_file("probe.bin", 1 | 0100 | 0200, fd) == 0x80010014u, "exclusive creation preserves the existing file");
+    check(open_file("probe.bin", 1 | 02000, fd) == rr7::kOk, "open a write-only append descriptor");
+    check(call("cellFsRead", {fd, kBuffer, 1, kResult}) == 0x8001002Au, "write-only descriptor rejects a read");
+    check(call("cellFsLseek", {fd, 0, 0, kResult}) == rr7::kOk, "seek before appending");
+    std::memcpy(memory.data() + kBuffer, "++", 2);
+    check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "append writes at the end");
+    check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 7, "descriptor gives the updated size");
+    check(call("cellFsFstat", {fd, 0}) == rr7::kEfault, "fstat checks its output pointer");
+    check(call("cellFsFstat", {fd, 0xFFFFFFF0u}) == rr7::kEfault && call("cellFsLseek", {fd, 0, 0, 0xFFFFFFFCu}) == rr7::kEfault,
+          "fstat and lseek refuse an output running off the end of memory");
+    close_file(fd);
+    std::ifstream input(info.hdd / "probe.bin", std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    input.close();
+    check(bytes == "hello++", "access and append leave the original bytes intact");
+    load_path("/dev_hdd0/probe.bin");
+    check(call("cellFsOpendir", {0x1000, kResult}) == 0x8001002Eu, "opening a regular file as a directory reports ENOTDIR");
+    load_path("/dev_hdd0/probe.bin/");
+    const auto trailing_open = call("cellFsOpen", {0x1000, 0, kResult, 0, 0});
+    check(trailing_open == 0x8001002Eu, "opening a regular file with a trailing slash reports ENOTDIR");
+    if (trailing_open == rr7::kOk) close_file(rr7::load32(kResult));
+    {
+        const auto disposable = info.hdd / "trailing.bin";
+        { std::ofstream file(disposable); file << "preserve this file"; }
+        load_path("/dev_hdd0/trailing.bin/.");
+        check(call("cellFsUnlink", {0x1000}) == 0x8001002Eu && std::filesystem::is_regular_file(disposable),
+              "unlinking a path ending in slash-dot requires a directory and preserves the file");
+        load_path("/dev_hdd0/missing.bin/");
+        const auto trailing_create = call("cellFsOpen", {0x1000, 1 | 0100, kResult, 0, 0});
+        check(trailing_create != rr7::kOk && !std::filesystem::exists(info.hdd / "missing.bin"),
+              "creating a regular file with a trailing slash fails without creating anything");
+        if (trailing_create == rr7::kOk) close_file(rr7::load32(kResult));
+    }
+    // A read-write descriptor read from and then written to with no seek between (C's streams need one: Windows' wrote
+    // nothing): the write lands where the read ended.
+    check(open_file("probe.bin", 2, fd) == rr7::kOk, "open a read-write descriptor");
+    check(call("cellFsRead", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "read the first two bytes");
+    std::memcpy(memory.data() + kBuffer, "XY", 2);
+    check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "a write straight after a read");
+    check(call("cellFsRead", {fd, kBuffer, 3, kResult}) == rr7::kOk && rr7::load64(kResult) == 3 &&
+              std::memcmp(memory.data() + kBuffer, "o++", 3) == 0,
+          "a read straight after that write goes on after it");
+    close_file(fd);
+    {
+        std::ifstream reread(info.hdd / "probe.bin", std::ios::binary);
+        const std::string now((std::istreambuf_iterator<char>(reread)), {});
+        check(now == "heXYo++", "the write after a read reaches the file at the read's end");
+    }
+    {
+        constexpr uint32_t destination = 0x10000;
+        std::vector<uint8_t> large(64 * 1024 + 19);
+        for (size_t i = 0; i < large.size(); ++i) large[i] = static_cast<uint8_t>(i * 37 + 11);
+        {
+            std::ofstream file(info.hdd / "staged-read.bin", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(large.data()), static_cast<std::streamsize>(large.size()));
+            check(file.good(), "write the multichunk file fixture");
+        }
+        memory[destination + large.size()] = 0x7e;
+        check(open_file("staged-read.bin", 0, fd) == rr7::kOk, "open the multichunk file fixture");
+        check(call("cellFsRead", {fd, destination, large.size() + 1, kResult}) == rr7::kOk &&
+              rr7::load64(kResult) == large.size() &&
+              std::memcmp(memory.data() + destination, large.data(), large.size()) == 0 &&
+              memory[destination + large.size()] == 0x7e,
+              "a multichunk read publishes only the bytes before EOF");
+        close_file(fd);
+    }
+    const auto nested = "a/b/c/d/e/f/g/h/i/j/../../../../../../../../../../probe.bin";
+    check(open_file(nested, 0, fd) == rr7::kOk, "a deep guest path can pop overflow and inline parent components");
+    close_file(fd);
+    check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
+    check(call("cellFsOpen", {0x1000, 0, 0xFFFFFFFEu, 0, 0}) == rr7::kEfault, "open refuses a descriptor output running off the end of memory");
+    {
+        const auto target = info.hdd / "link-target";
+        const auto link = info.hdd / "link";
+        std::filesystem::create_directory(target);
+        load_path("/dev_hdd0/link-target");
+        check(call("cellFsUnlink", {0x1000}) == 0x80010012u, "unlink refuses an actual directory");
+        // Windows can require a privilege for symlink creation.
+        std::error_code link_error;
+        std::filesystem::create_directory_symlink(target, link, link_error);
+        if (!link_error) {
+            load_path("/dev_hdd0/link");
+            check(call("cellFsUnlink", {0x1000}) == rr7::kOk && std::filesystem::is_directory(target),
+                  "unlink removes a directory symlink without removing its target");
+            std::filesystem::create_symlink(info.hdd / "missing-file", link, link_error);
+            check(!link_error, "create a dangling symlink");
+            check(call("cellFsUnlink", {0x1000}) == rr7::kOk, "unlink removes a dangling symlink");
+        }
+    }
+#ifdef _WIN32  // (Windows alone: a host sharing failure, and a name too long for cellFs)
+    check(open_file("bad-\xFF.bin", 0, fd) == rr7::kEinval, "unconvertible guest filenames return an error");
+    {
+        const auto folder = info.hdd / "mixed-names";
+        std::filesystem::create_directory(folder);
+        std::ofstream(folder / "visible.bin").put('x');
+        const auto invalid = folder / std::wstring(1, static_cast<wchar_t>(0xd800));
+        const HANDLE fixture = CreateFileW(invalid.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (fixture != INVALID_HANDLE_VALUE) {
+            CloseHandle(fixture);
+            load_path("/dev_hdd0/mixed-names");
+            check(call("cellFsOpendir", {0x1000, kResult}) == rr7::kOk, "one host filename without a UTF-8 spelling cannot abort directory open");
+            const uint32_t dir = rr7::load32(kResult);
+            check(call("cellFsReaddir", {dir, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 258 &&
+                  std::memcmp(memory.data() + kBuffer + 2, "visible.bin", 12) == 0 &&
+                  call("cellFsReaddir", {dir, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0,
+                  "the guest can still list the directory's representable name");
+            check(call("cellFsClosedir", {dir}) == rr7::kOk, "close the mixed-name directory");
+        }
+    }
+    const HANDLE locked = CreateFileW((info.hdd / "probe.bin").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(locked != INVALID_HANDLE_VALUE, "lock the fixture");
+    check(open_file("probe.bin", 0, fd) == 0x80010029u, "a host sharing failure returns an access error");
+    load_path("/dev_hdd0/probe.bin");
+    check(call("cellFsUnlink", {0x1000}) == 0x80010029u, "an unlink refused by the host returns immediately");
+    CloseHandle(locked);
+    // A name past cellFs's 255 bytes: only Windows holds one (90 UTF-16 units, 270 UTF-8 bytes); Linux and macOS
+    // refuse a name over 255 bytes, so a game there never meets one.
+    const auto directory = info.hdd / "large-name";
+    std::filesystem::create_directory(directory);
+    std::u8string name;
+    for (int i = 0; i < 90; ++i) name += u8"\u4fdd";
+    { std::ofstream output(directory / std::filesystem::path(name)); check(bool(output), "create a long UTF-8 name"); }
+    load_path("/dev_hdd0/large-name");
+    check(call("cellFsOpendir", {0x1000, 0x2000}) == rr7::kOk, "open the long-name directory");
+    fd = rr7::load32(0x2000);
+    check(call("cellFsReaddir", {fd, 0, kResult}) == rr7::kEfault, "directory reads check the result pointer");
+    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
+    check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
+    check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
+#endif
+}
+// Downloadable content as the game meets it (GitHub issue 9; docs/runtime.md, "Downloadable content"). Read off the game
+// (0x1b3f8 to 0x1ba80): at start-up it lists /dev_hdd0/game/BLJS10001/USRDIR/ once and marks music track NN of DISC 2:
+// Net DISC as there for each file (type 2) named BGM00000000000 and two digits; DISC 2's track list is built from those
+// marks alone (0x1b1130), so the listing is what makes it selectable. sceNpDrmIsAvailable (0 to go on) and cellFsOpen
+// with an EDAT's argument come only when a track is played. `qilin dlc` leaves RPCS3's decrypted X.edat.unedat (and an
+// X.edat when it was already decrypted): each must be listed once, as X.edat, and read as the plain copy.
+void content() {
+    const auto call = [](std::span<const rr7::NativeImport> table, const char* name, std::initializer_list<uint64_t> args) {
+        Cpu cpu{};
+        std::copy(args.begin(), args.end(), cpu.r + 3);
+        for (const auto& entry : table)
+            if (std::strcmp(entry.name, name) == 0) {
+                entry.handler(cpu);
+                return cpu.r[3];
+            }
+        check(false, "missing content import");
+        return uint64_t{0};
+    };
+    const auto put = [](uint32_t at, const std::string& text) { std::memcpy(memory.data() + at, text.c_str(), text.size() + 1); };
+    const auto usrdir = info.hdd / "game" / "BLJS10001" / "USRDIR";
+    std::filesystem::create_directories(usrdir);
+    const auto write = [&](const char* name, const std::string& bytes) {
+        std::ofstream output(usrdir / name, std::ios::binary);
+        output << bytes;
+        check(bool(output), "write a content fixture");
+    };
+    write("BGM0000000000000.nub.edat.unedat", "track 0");             // decrypted by `qilin dlc`, the EDAT removed
+    write("BGM0000000000019.nub.edat", std::string("NPD\0", 4) + "x");  // the encrypted EDAT left beside its copy
+    write("BGM0000000000019.nub.edat.unedat", "track 19");
+    write("STICKER000000007.edat.unedat", "sticker 7");
+    write("readme.txt", "not content");
+    constexpr uint32_t kPath = 0x1000, kFd = 0x2000, kEntry = 0x3000, kRead = 0x4000, kArgument = 0x4100, kKey = 0x4200, kBuffer = 0x4400;
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/");  // as the game's lister names it, with the slash
+    check(call(rr7::fs_imports(), "cellFsOpendir", {kPath, kFd}) == rr7::kOk, "open the content folder");
+    const uint32_t dir = rr7::load32(kFd);
+    std::vector<std::string> listed;
+    std::vector<int> tracks;
+    for (;;) {
+        check(call(rr7::fs_imports(), "cellFsReaddir", {dir, kEntry, kRead}) == rr7::kOk, "read the content folder");
+        if (rr7::load64(kRead) == 0) break;
+        const std::string name(reinterpret_cast<const char*>(memory.data() + kEntry + 2), memory[kEntry + 1]);
+        check(memory[kEntry] == 2, "content is listed as files (the game takes only type 2)");
+        listed.push_back(name);
+        // The game's own test: the prefix, then two digits giving the track (0 to 19).
+        if (name.size() >= 16 && name.starts_with("BGM00000000000"))
+            tracks.push_back((name[14] - '0') * 10 + (name[15] - '0'));
+    }
+    check(call(rr7::fs_imports(), "cellFsClosedir", {dir}) == rr7::kOk, "close the content folder");
+    check(listed == std::vector<std::string>{"BGM0000000000000.nub.edat", "BGM0000000000019.nub.edat", "STICKER000000007.edat", "readme.txt"},
+          "each piece of content is listed once, by its EDAT's name");
+    check(tracks == std::vector<int>{0, 19}, "the music the listing marks for DISC 2");
+
+    std::memset(memory.data() + kKey, 0x5a, 16);  // the music's key: the game passes one, which RPCS3's licence stands for here
+    for (const char* name : {"BGM0000000000000.nub.edat", "BGM0000000000019.nub.edat"}) {
+        put(kPath, std::string("/dev_hdd0/game/BLJS10001/USRDIR/") + name);
+        check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) == rr7::kOk, "a decrypted track is available");
+    }
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
+    check(call(rr7::np_imports(), "sceNpDrmIsAvailable", {kKey, kPath}) != rr7::kOk, "a track that isn't installed is not available");
+
+    rr7::store64(kArgument, 2);  // cellFsOpen's argument for an EDAT: 8 bytes holding 2
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000019.nub.edat");
+    check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kOk, "open a track as an EDAT");
+    const uint32_t fd = rr7::load32(kFd);
+    check(call(rr7::fs_imports(), "cellFsRead", {fd, kBuffer, 64, kRead}) == rr7::kOk && rr7::load64(kRead) == 8 &&
+              std::memcmp(memory.data() + kBuffer, "track 19", 8) == 0,
+          "an EDAT's open reads RPCS3's decrypted copy, not the encrypted file");
+    close_file(fd);
+    put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
+    check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kEnoent, "a missing track can't be opened");
+}
+uint64_t request_thread(bool joinable, uint64_t stack_size) {
     rr7::store32(0x5000, 0x1234);
     rr7::store32(0x5004, 0);
     Cpu cpu;
-    cpu.r[3] = 0x5100; cpu.r[4] = 0x5000; cpu.r[6] = 1000; cpu.r[7] = 0x10000; cpu.r[8] = joinable ? 1 : 0;
+    cpu.r[3] = 0x5100; cpu.r[4] = 0x5000; cpu.r[6] = 1000; cpu.r[7] = stack_size; cpu.r[8] = joinable ? 1 : 0;
     for (const auto& entry : rr7::thread_imports())
         if (std::strcmp(entry.name, "sys_ppu_thread_create") == 0) entry.handler(cpu);
-    check(cpu.r[3] == rr7::kOk, "thread creation failed");
+    return cpu.r[3];
+}
+uint32_t create_thread(bool joinable, uint64_t stack_size = 0x10000) {
+    reset_gate();
+    check(request_thread(joinable, stack_size) == rr7::kOk, "thread creation failed");
     wait_entered();
     return static_cast<uint32_t>(rr7::load64(0x5100));
 }
@@ -162,6 +411,10 @@ size_t use_stack(size_t frames, volatile uint8_t* above) {
 // A guest thread's host stack is kGuestStackBytes on every system (guest_thread.hpp), not the system's default (512 KB
 // for a secondary thread on macOS, 1 MB with MSVC), and 6 MB of it can be used.
 void stack() {
+    rr7::store64(0x5100, 0x12345);
+    check(request_thread(true, uint64_t{1} << 32) == rr7::kEnomem &&
+          request_thread(true, UINT64_MAX) == rr7::kEnomem && rr7::load64(0x5100) == 0x12345,
+          "oversized stack requests are refused without changing the output ID");
     measure_stack = true;
     const uint32_t id = create_thread(true);
     release();
@@ -172,8 +425,72 @@ void stack() {
     std::fprintf(stderr, "a guest thread's host stack: %zu bytes, %zu of them used\n", guest_stack.load(), stack_used.load());
     check(guest_stack >= rr7::kGuestStackBytes, "a guest thread's host stack is smaller than kGuestStackBytes");
     check(stack_used >= (size_t{6} << 20), "6 MB of a guest thread's host stack were not used");
+    measure_stack = false;
+    const uint32_t last = create_thread(true, 0xE0000000u - 0xD0220000u);
+    check(request_thread(true, 0x20000) == rr7::kEnomem, "a stack cannot start above the stack area");
+    release();
+    cpu.r[3] = last; cpu.r[4] = 0x5300;
+    thread_call(44)(cpu);
+    check(cpu.r[3] == rr7::kOk, "join the thread that used the end of the stack area");
+    const uint32_t reused = create_thread(true, 0x20000);
+    release();
+    cpu.r[3] = reused; cpu.r[4] = 0x5300;
+    thread_call(44)(cpu);
+    check(cpu.r[3] == rr7::kOk, "a smaller thread can use the free space in a larger stack slot");
+    const uint32_t larger = create_thread(true, 0xE0000000u - 0xD0220000u);
+    release();
+    cpu.r[3] = larger; cpu.r[4] = 0x5300;
+    thread_call(44)(cpu);
+    check(cpu.r[3] == rr7::kOk, "the reused slot keeps its full capacity on return");
+}
+
+void tty() {
+    const auto write = [](uint32_t channel, std::string_view input) {
+        std::memcpy(memory.data() + 0x100, input.data(), input.size());
+        Cpu c;
+        c.r[3] = channel, c.r[4] = 0x100, c.r[5] = input.size(), c.r[6] = 0x200;
+        for (const auto& call : rr7::tty_system_calls())
+            if (call.number == 403) call.handler(c);
+        check(c.r[3] == rr7::kOk && rr7::load32(0x200) == input.size(), "TTY accepts all bytes");
+    };
+    write(0, "partial");
+    write(1, "error\n");
+    write(16, "invalid channel\n");
+    write(0, std::string_view("\0 end\n", 6));
+    check(tty_messages == std::vector<std::string>{"error", "partial\\0 end"}, "TTY reports whole lines from each channel and keeps text after NUL");
+    tty_messages.clear();
+    const std::string full(4096, 'x');
+    write(2, full);
+    check(tty_messages == std::vector<std::string>{full}, "full chunks reach the log immediately");
+    write(2, "\n");
+    check(tty_messages == std::vector<std::string>{full}, "a newline at the chunk boundary does not produce a second empty log line");
+    write(2, "\n");
+    check(tty_messages == std::vector<std::string>{full, ""}, "an intentional empty line is still logged");
+
+    const auto syscall = [](unsigned number, uint32_t buffer, uint32_t length, uint32_t count) {
+        Cpu c;
+        c.r[3] = 0, c.r[4] = buffer, c.r[5] = length, c.r[6] = count;
+        for (const auto& call : rr7::tty_system_calls())
+            if (call.number == number) call.handler(c);
+        return c.r[3];
+    };
+    rr7::store32(0x200, 0xfeed);
+    check(syscall(403, 0, 1, 0x200) == rr7::kEfault && rr7::load32(0x200) == 0xfeed,
+          "TTY rejects a null nonempty input before recording bytes written");
+    check(syscall(403, 0, 0, 0) == rr7::kEfault && syscall(402, 0x100, 1, 0) == rr7::kEfault,
+          "TTY requires a result count pointer even for empty transfers");
+    check(syscall(403, 0xfffffff0, 32, 0x200) == rr7::kEfault &&
+          syscall(403, 0, 0, 0xffffffff) == rr7::kEfault && syscall(402, 0x100, 1, 0xffffffff) == rr7::kEfault,
+          "TTY rejects guest ranges that wrap around the address space");
+    check(syscall(402, 0x100, 1, 0x200) == rr7::kOk && rr7::load32(0x200) == 0 &&
+          syscall(403, 0, 0, 0x200) == rr7::kOk && rr7::load32(0x200) == 0, "empty TTY transfers report zero bytes");
 }
 void threads() {
+    Cpu callback;
+    rr7::become_guest_thread(callback, 0x10000, 1000);
+    check(active_cpu == &callback && thread_id != 0, "a callback registers its CPU and thread");
+    rr7::leave_guest_thread();
+    check(active_cpu == nullptr && thread_id == 0, "a callback clears its CPU and thread when it leaves");
     uint32_t id = create_thread(true);
     Cpu cpu;
     cpu.r[3] = id;
@@ -199,10 +516,15 @@ uint32_t load32(uint32_t address) { uint32_t value; std::memcpy(&value, memory.d
 uint64_t load64(uint32_t address) { uint64_t value; std::memcpy(&value, memory.data() + address, 8); return std::byteswap(value); }
 void store32(uint32_t address, uint32_t value) { value = std::byteswap(value); std::memcpy(memory.data() + address, &value, 4); }
 void store64(uint32_t address, uint64_t value) { value = std::byteswap(value); std::memcpy(memory.data() + address, &value, 8); }
-void renderer_guest_access(uint32_t, uint64_t) { if (block_read) park(); }
+void renderer_guest_access(uint32_t, uint64_t) {}
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    if (address == watched_output) prepared_bytes = bytes;
+    if (block_read) park();
+}
+RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
 void set_current_thread(uint32_t id) { thread_id = id; }
-void set_current_cpu(const Cpu*) {}
+void set_current_cpu(const Cpu* cpu) { active_cpu = cpu; }
 const qilin::rt::CpuHooks& guest_hooks() { static const qilin::rt::CpuHooks hooks{}; return hooks; }
 TlsImage tls_image() { return {}; }
 uint32_t allocate(uint32_t size, uint32_t alignment) {
@@ -224,12 +546,18 @@ void call_guest(Cpu& cpu, uint32_t) {
 }  // namespace rr7
 
 namespace qilin::rt {
-void log(const char*, ...) {}
+void log(const char* format, ...) {
+    if (std::string_view(format) != "[the game] %s") return;
+    std::va_list args;
+    va_start(args, format);
+    tty_messages.emplace_back(va_arg(args, const char*));
+    va_end(args);
+}
 [[noreturn]] void fatal(const char* format, ...) { std::fprintf(stderr, "unexpected fatal: %s\n", format); std::abort(); }
 }  // namespace qilin::rt
 
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close, threads or stack");
+    check(argc == 2, "select open, read-close, files, content, threads, stack or tty");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -237,8 +565,11 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     if (mode == "open") full_table();
     else if (mode == "read-close") read_close();
+    else if (mode == "files") file_semantics();
+    else if (mode == "content") content();
     else if (mode == "threads") threads();
     else if (mode == "stack") stack();
+    else if (mode == "tty") tty();
     else check(false, "unknown test case");
     std::filesystem::remove_all(info.hdd);
     std::puts("runtime I/O regression passed");

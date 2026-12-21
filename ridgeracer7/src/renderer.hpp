@@ -17,6 +17,7 @@
 #include <functional>
 #include <mutex>
 #include <string>
+#include <memory>
 #include <vector>
 
 #include "textures.hpp"
@@ -50,7 +51,7 @@ struct Draw {
     std::array<uint32_t, 16> attribute_format{}, attribute_address{};
     const float* vertex_constants = nullptr;  // 468 vec4
     uint64_t constants_version = 0;           // changes whenever any of them does (rsx.cpp)
-    std::vector<uint8_t> vertex_program;      // its microcode, big-endian, from its first instruction to its last
+    std::shared_ptr<const std::vector<uint8_t>> vertex_program;  // immutable big-endian microcode, shared by queued draws
     std::vector<uint8_t> fragment_program;    // likewise, as the RSX reads it (halves exchanged), with its constants
     // The viewport: the RSX's scale and offset, its clip rectangle, the window's height and origin.
     std::array<float, 4> viewport_scale{}, viewport_offset{};
@@ -72,7 +73,8 @@ struct Draw {
     uint32_t clip_planes = 0;
     bool line_stipple = false;  // SET_LINE_STIPPLE: refused where lines are drawn
     // The alpha test, for the fragment program (rsx_spirv.cpp): {reference, scale, -, -}, {less, equal, greater, -} passing.
-    std::array<float, 8> alpha_test{0, 0, 0, 0, 1, 1, 1, 0};
+    static constexpr std::array<float, 8> kAlphaTestOff{0, 0, 0, 0, 1, 1, 1, 0};
+    std::array<float, 8> alpha_test = kAlphaTestOff;
     std::array<TextureUnit, 16> textures{};
     // The depth test: on or off, its function (OpenGL's NEVER 0x200 to ALWAYS 0x207), whether depth is written, and the
     // depth-stencil surface (format 2: Z24S8, a big-endian word of depth in the top 24 bits and stencil in the low 8).
@@ -98,16 +100,6 @@ struct Draw {
     uint32_t depth_func = 0;
     Surface depth;
     bool logged = false;  // RR7_DRAWLOG: the renderer logs the fragment program's inline constants too
-
-    // Back to a new draw's state, its vectors emptied but keeping their storage: the RSX's thread reuses one Draw for
-    // every draw rather than allocate three vectors a draw.
-    void reset() {
-        std::vector<uint32_t> kept_indices = std::move(indices);
-        std::vector<uint8_t> kept_vertex = std::move(vertex_program), kept_fragment = std::move(fragment_program);
-        *this = Draw{};
-        kept_indices.clear(), kept_vertex.clear(), kept_fragment.clear();
-        indices = std::move(kept_indices), vertex_program = std::move(kept_vertex), fragment_program = std::move(kept_fragment);
-    }
 };
 
 // The device to draw with, and the lock every use of its queue takes (the window's presentation uses the queue too).
@@ -133,11 +125,14 @@ bool renderer_fsr3_available();
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
+void renderer_set_original_display(bool original);
 // Widescreen: pictures `wide` times as wide as the game's (1: none; from the next renderer_start), its display buffers'
 // size (cellGcmSetDisplayBuffer: the surfaces that size are made wider). The game's 3D is widened by its own projection
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
 // over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
 void renderer_set_widescreen(float wide);
+// How much wider than 16:9 the renderer draws, once started: as asked, or 1 where the GPU's images can't be that wide.
+float renderer_widescreen();
 // Where the 2D goes on the display-sized surfaces (any thread, from the next draw). `mode` 0: a group of 2D draws wholly
 // to one side of the picture (outside its middle fifth: the race's HUD, in its corners) is moved out to that edge of a
 // wider picture; 1: all of it in the middle, the game's 16:9; 2: stretched over the whole width, as the game draws it.
@@ -263,14 +258,11 @@ void present_frame(const Frame& frame);
 // memory, which is then copied to a picture of the renderer's own on the GPU and given to the present sink without
 // passing through guest memory; false if guest memory holds it (the caller shows it from there).
 bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height);
-// A picture renderer_flip made: its image (TRANSFER_SRC_OPTIMAL, sampled; its copy submitted to the queue before the
-// flip gave it) and a view of it with alpha 1, for Display::present_image. Kept until two flips later (and the frames
-// between them).
-void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view);
-// Held from renderer_frame_image until the picture is presented: a flip of a new size, which makes its picture's image
-// again, waits for it.
+// Resolve a frame slot to its current sampled image, opaque view, dimensions, display aspect and console raster height.
+void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height, float& aspect, uint32_t& lines);
+// Hold from renderer_frame_image until the picture is presented. A flip changing the slot's image waits for it.
 std::mutex& renderer_frames_mutex();
 // Its pixels, read back (RGBA8, rows packed): a development aid, for pictures saved to files.
-void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba);
+void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height);
 
 }  // namespace rr7

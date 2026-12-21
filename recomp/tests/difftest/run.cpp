@@ -305,6 +305,66 @@ size_t run_rounding() {
     return runs;
 }
 
+// ---- a * c + b rounded once (fp::multiply_add, and fp::soft_multiply_add where the compiler has 128-bit integers) ----
+// Against the reference's integer soft-float, on every build: the software path is the one MinGW and non-glibc
+// builds without FMA take (fp.hpp), but it is checked wherever it compiles. Doubles of any exponent, denormals among
+// them, and the edge the C library of zig's MinGW target got wrong: an addend a power of two (where the gap below is
+// half the gap above) and a product of the other sign, a little under or over half that gap, near the bottom of the
+// range and near overflow as well.
+size_t run_multiply_add() {
+    size_t runs = 0;
+    const auto any = [] {
+        // An exponent field anywhere, often 0 (denormals) or near the top; any fraction.
+        const uint64_t pick = rng() % 8;
+        const uint64_t field = pick == 0 ? 0 : pick == 1 ? 2046 - rng() % 60 : pick == 2 ? 1 + rng() % 60 : 1 + rng() % 2046;
+        return (rng() & 0x800FFFFFFFFFFFFFull) | (field << 52);
+    };
+    const auto check = [&](uint64_t a, uint64_t c, uint64_t b) {
+        const uint64_t reference = ref::soft::fused(a, c, b, false, false);
+        const double x = std::bit_cast<double>(a), y = std::bit_cast<double>(c), z = std::bit_cast<double>(b);
+        const auto agree = [&](double r) { return std::bit_cast<uint64_t>(r) == reference; };  // (finite operands: no NaN)
+        const double host = rt::fp::multiply_add(x, y, z);
+        if (!agree(host) && ++failures <= 20)
+            std::println(stderr, "FAIL multiply_add of {:#018x} {:#018x} {:#018x}: {:#018x}, reference {:#018x}", a, c, b, std::bit_cast<uint64_t>(host), reference);
+#if QILIN_FP_HAS_SOFT_FMA
+        const double soft = rt::fp::soft_multiply_add(x, y, z);
+        if (!agree(soft) && ++failures <= 20)
+            std::println(stderr, "FAIL soft_multiply_add of {:#018x} {:#018x} {:#018x}: {:#018x}, reference {:#018x}", a, c, b, std::bit_cast<uint64_t>(soft), reference);
+#endif
+    };
+    for (int trial = 0; trial < 200000; ++trial, ++runs) {
+        if (trial % 2 == 0) {
+            check(any(), any(), any());
+            continue;
+        }
+        // b = 2^k; a c of the other sign, |a c| = 2^(k - 54 + j) (1 + f) for j in -3..1: around half the gap below b.
+        const uint64_t kb = 1 + rng() % 2046;
+        const uint64_t b = (rng() & 0x8000000000000000ull) | (kb << 52);
+        const int kp = static_cast<int>(kb) - 54 + static_cast<int>(rng() % 5) - 3;  // the product's exponent field
+        const int ka = 1 + static_cast<int>(rng() % 2046);
+        const int kc = kp - ka + 1023;
+        if (kc < 1 || kc > 2046) {
+            check(any(), any(), b);
+            continue;
+        }
+        const uint64_t sign = (b ^ 0x8000000000000000ull) & 0x8000000000000000ull;
+        const uint64_t a = (static_cast<uint64_t>(ka) << 52) | (rng() & 0x000FFFFFFFFFFFFFull);
+        const uint64_t c = sign | (static_cast<uint64_t>(kc) << 52) | (rng() & 0x000FFFFFFFFFFFFFull);
+        check(a, c, b);
+    }
+    // Fixed ones: the five operand sets the zig MinGW build's fmadd and fmsub got one unit off (frA, frC, and frB with
+    // its sign already flipped for fmsub), the largest finite, and denormal products and sums.
+    const uint64_t fixed[][3] = {
+        {0xbeec09e8afffffffull, 0x4184bd57d0000000ull, 0x43e0000000000000ull}, {0xc3cf67bcf12eba29ull, 0xc0bf8ba341e553abull, 0xc7f0000000000000ull},
+        {0x3e1c561e9b7c1e55ull, 0xc058400000000000ull, 0x41e0000000000000ull}, {0xc06cd198d0000000ull, 0x4004000000000000ull, 0x43e0000000000000ull},
+        {0x413efcbbb0000001ull, 0xbb5e0da640000000ull, 0x4000000000000000ull}, {0x7fefffffffffffffull, 0x3ff0000000000001ull, 0xfca0000000000000ull},
+        {0x7fefffffffffffffull, 0x3ff0000000000000ull, 0x7c90000000000000ull}, {0x0000000000000001ull, 0x3fe0000000000000ull, 0x0000000000000000ull},
+        {0x0000000000000003ull, 0x3fe0000000000000ull, 0x8000000000000001ull}, {0x0010000000000001ull, 0x3fefffffffffffffull, 0x8000000000000000ull},
+    };
+    for (const auto& f : fixed) check(f[0], f[1], f[2]), ++runs;
+    return runs;
+}
+
 // ---- relaxed floating point (fp.hpp, vmx.hpp: the game's mode) against the exact mode ----
 // On ordinary finite values (singles and doubles whose results stay normal): the operations the relaxed mode does
 // as the guest does must agree to the bit; the single fused forms, the single operations on doubles that are not
@@ -683,13 +743,14 @@ int main() {
     const size_t unwinding = run_unwinding(space);
     const size_t rounding = run_rounding();
     const RelaxedCounts relaxed = run_relaxed();
+    const size_t multiply_adds = run_multiply_add();
     if (failures || eh_failures) {
         std::println(stderr, "difftest: {} disagreements, {} in the unwinding program", failures, eh_failures);
         return 1;
     }
     std::println("difftest: {} cases, {} runs, all agree ({} branches taken, {} traps fired, {} runs of programs); the unwinding program: {} runs, all agree; "
-                 "rounding once to single: {} operands, all agree",
-                 difftest::kCaseCount, runs, taken, traps, programs, unwinding, rounding);
+                 "rounding once to single: {} operands, all agree; multiply-add rounded once: {} operand sets, all agree",
+                 difftest::kCaseCount, runs, taken, traps, programs, unwinding, rounding, multiply_adds);
     std::println("relaxed floating point: {} operand sets, within bounds; differing from exact: the fused singles {} times (of {}), single "
                  "operations on doubles {} (of {}), vrsqrtefp {} vectors (of {}, by at most {} units); fused singles built to round on a halfway point {} "
                  "(of {})",

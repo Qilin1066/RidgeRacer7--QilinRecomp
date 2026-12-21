@@ -12,6 +12,7 @@
 #include <shellapi.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
@@ -30,14 +31,53 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(widen(utf8)); }
 
 std::string show(const fs::path& path) { return narrow(path.wstring()); }
 
+bool WindowsFilenameLess::operator()(const std::wstring& a, const std::wstring& b) const {
+    const int order = CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE);
+    return order ? order == CSTR_LESS_THAN : a < b;
+}
+
 fs::path long_path(const fs::path& path) {
+    // Some filesystem implementations normalize away the verbatim path prefix.
+    if (path.native().starts_with(L"\\\\?\\")) return path;
     std::error_code ec;
-    const std::wstring text = fs::absolute(path, ec).lexically_normal().make_preferred().wstring();
-    if (ec || text.starts_with(L"\\\\?\\")) return path;  // already prefixed (or can't be made absolute)
+    const auto absolute = fs::absolute(path, ec);
+    if (ec) return path;
+    const std::wstring text = absolute.lexically_normal().make_preferred().wstring();
     // Always prefixed, not only when long: a short folder can still hold a
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
     return fs::path(L"\\\\?\\" + text);
+}
+
+fs::path plain_path(const fs::path& path) {
+    const std::wstring& text = path.native();
+    if (text.starts_with(L"\\\\?\\UNC\\")) return fs::path(L"\\\\" + text.substr(8));
+    // Only a drive's path: \\?\Volume{...}\ and the like have no plain form.
+    if (text.starts_with(L"\\\\?\\") && text.size() >= 7 && text[5] == L':' && text[6] == L'\\' &&
+        ((text[4] >= L'A' && text[4] <= L'Z') || (text[4] >= L'a' && text[4] <= L'z')))
+        return fs::path(text.substr(4));
+    return path;
+}
+
+std::optional<FileStamp> file_stamp(const fs::path& path) {
+    const HANDLE file = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    FILE_BASIC_INFO basic{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool read = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof basic) && GetFileInformationByHandle(file, &info);
+    CloseHandle(file);
+    if (!read || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || basic.ChangeTime.QuadPart == 0)
+        return std::nullopt;
+    const auto number = [](DWORD high, DWORD low) { return std::to_string((static_cast<unsigned long long>(high) << 32) | low); };
+    FileStamp out;
+    out.key = std::to_string(info.dwVolumeSerialNumber) + ":" + number(info.nFileIndexHigh, info.nFileIndexLow) + ":" +
+              number(info.nFileSizeHigh, info.nFileSizeLow) + ":" + std::to_string(basic.LastWriteTime.QuadPart) + ":" +
+              std::to_string(basic.ChangeTime.QuadPart);
+    // FILETIME counts 100 ns from 1601.
+    const long long newest = std::max(basic.LastWriteTime.QuadPart, basic.ChangeTime.QuadPart);
+    out.newest = (newest - 116444736000000000LL) / 10000000LL;
+    return out;
 }
 
 std::string environment(const char* name) {
@@ -51,8 +91,18 @@ std::string environment(const char* name) {
 }
 
 fs::path user_data_base() {
-    const std::string base = environment("LOCALAPPDATA");
-    return base.empty() ? fs::path() : from_utf8(base);
+    if (const std::string local = environment("LOCALAPPDATA"); !local.empty()) return from_utf8(local);
+    if (const std::string profile = environment("USERPROFILE"); !profile.empty())
+        return from_utf8(profile) / "AppData" / "Local";
+    return {};
+}
+
+fs::path system_fonts_folder() {
+    std::wstring buffer(MAX_PATH, L'\0');
+    const UINT n = GetWindowsDirectoryW(buffer.data(), static_cast<UINT>(buffer.size()));
+    if (n == 0 || n >= buffer.size()) return {};
+    buffer.resize(n);
+    return fs::path(buffer) / L"Fonts";
 }
 
 fs::path own_path() {
@@ -61,7 +111,7 @@ fs::path own_path() {
         const DWORD n = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
         if (n < buffer.size()) {
             buffer.resize(n);
-            return buffer;
+            return plain_path(buffer);
         }
         buffer.resize(buffer.size() * 2);
     }
@@ -70,6 +120,14 @@ fs::path own_path() {
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
     if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
     return std::unexpected(system_message(GetLastError()));
+}
+
+std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
+    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ||
+        GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    return std::unexpected(system_message(error));
 }
 
 std::expected<void, std::string> swap_in(const fs::path& target, const fs::path& staged, const fs::path& previous) {
@@ -82,7 +140,13 @@ std::expected<void, std::string> swap_in(const fs::path& target, const fs::path&
                                        nullptr, nullptr) != 0
                         : MoveFileExW(incoming.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
     if (ok) return {};
-    return std::unexpected(system_message(GetLastError()));
+    const DWORD error = GetLastError();
+    // ReplaceFileW can fail halfway: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, the old file already
+    // moved to the backup and the new one left where it was (an antivirus holding it). Put the
+    // old one back, so a failure leaves `target` as it was.
+    if (had && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !fs::exists(destination, ec))
+        MoveFileExW(backup.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    return std::unexpected(system_message(error));
 }
 
 std::string release_asset_suffix() { return "windows-x64.zip"; }
@@ -112,7 +176,14 @@ std::uint64_t available_memory() {
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
 }
 
-void open_with_system(const fs::path& path) { ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+std::expected<void, std::string> open_with_system(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
+    // ShellExecute's own result: above 32 is success, anything else an error code.
+    const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    if (result > 32) return {};
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+}
 
 namespace {
 
@@ -183,7 +254,14 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
                              WINHTTP_NO_HEADER_INDEX))
         return std::unexpected(network_error(GetLastError()));
-    if (status == 403 || status == 429) return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+    if (status == 403 || status == 429) {
+        // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
+        const bool github = host == L"github.com" || host.ends_with(L".github.com") || host.ends_with(L".githubusercontent.com");
+        if (github) return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
+        return std::unexpected("the server turned the request away (" + std::to_string(status) + "): try again later");
+    }
+    if (status == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
+    if (status >= 500 && status < 600) return std::unexpected("the server is having trouble (" + std::to_string(status) + "): try again later");
     if (status != 200) return std::unexpected("the server answered " + std::to_string(status));
 
     std::vector<char> buffer(1 << 16);
@@ -206,19 +284,22 @@ fs::path system_tool(const wchar_t* name) {
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
     std::string body;
+    bool oversized = false;
     const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
-        constexpr std::size_t limit = 64u << 20;
-        if (n > limit - body.size()) return false;
+        oversized = n > kMaxFetchedTextBytes - body.size();
+        if (oversized) return false;
         body.append(p, n);
         return true;
     });
+    if (oversized) return std::unexpected("the server's response exceeds the size limit");
     if (!got) return std::unexpected(got.error());
     return body;
 }
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
                                           const std::atomic<bool>& cancel) {
-    std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    if (cancel.load()) return std::unexpected("stopped");
+    std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
     const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
         if (cancel) return false;
@@ -234,12 +315,21 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     return {};
 }
 
-std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log) {
+std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
+                                        const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load()) return std::unexpected("stopped");
     // Windows' own tar.exe (Windows 10 1803 and later) reads zips.
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
-    const auto code = run(tool(tar, {"-xf", show(archive), "-C", show(into)}, into, log));
+    const fs::path relative = archive.lexically_relative(into);
+    const fs::path& argument = relative.empty() ? archive : relative;
+    // The system tar reads path arguments in the ANSI code page. Open paths that
+    // may lose characters in the launcher and pass the file as standard input.
+    const bool use_input = std::any_of(argument.native().begin(), argument.native().end(), [](wchar_t ch) { return ch > 0x7f; });
+    Command command = tool(tar, {"-xf", use_input ? "-" : show(argument), "-C", "."}, into, log);
+    if (use_input) command.in = archive;
+    const auto code = run(command, cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -249,7 +339,8 @@ std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("This Windows has no tar.exe."));
-    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
+    const auto code = run(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+                                     show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

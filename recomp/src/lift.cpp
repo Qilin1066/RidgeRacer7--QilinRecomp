@@ -146,6 +146,10 @@ public:
         }
         body = expand(body);
         out.code = f_.landing_pads.empty() ? std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(), body) : entered_at_pads(body);
+        if (f_.rr7_camera_update)
+            out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
+        if (!f_.rr7_distance_loads.empty())
+            out.code.insert(0, "namespace rr7 { uint64_t read_draw_distance(const uint8_t*, uint32_t); }\n");
         out.ok = true;
         out.catches = !f_.landing_pads.empty();
         out.eh_returns = eh_returns_;
@@ -303,6 +307,7 @@ private:
 
     std::string prologue() const {
         std::string p;
+        if (f_.rr7_camera_update) p += "    rr7::update_camera_draw_distance(c.mem, static_cast<uint32_t>(c.r[3]));\n";
         if (memory_) p += "    uint8_t* const m = c.mem;\n";
         for (const unsigned n : gprs_) p += std::format("    uint64_t r{0} = c.r[{0}];\n", n);
         for (const unsigned n : crs_) p += std::format("    uint32_t cr{0} = (c.cr >> {1}) & 15u;\n", n, 28 - 4 * n);
@@ -1012,6 +1017,13 @@ private:
         const auto s64 = [&](unsigned n) { return std::format("static_cast<int64_t>({})", R(n)); };
         const auto u32 = [&](unsigned n) { return std::format("static_cast<uint32_t>({})", R(n)); };
 
+        if (in.link_next(pc)) {
+            std::string pre;
+            if (in.op == Op::bc && !(in.rd() & 4)) pre = std::format("{} -= 1ull; ", CTR());
+            line(std::format("{}{} = {};", pre, LR(), hex64(pc + 4)));
+            return true;
+        }
+
         switch (in.op) {
         // ---------------------------------------------------------------- integer arithmetic
         case Op::addi: result(d, a ? R(a) + plus(in.simm()) : imm64(in.simm())); return true;
@@ -1206,7 +1218,10 @@ private:
         case Op::stdbrx: store("write64", ea_x(), false, kSwap64); return true;
 
         // ---------------------------------------------------------------- floating point (cpu.hpp's fp::)
-        case Op::lfs: fload("read32", ea_d(in.simm()), false, "fp::load_single($)"); return true;
+        case Op::lfs:
+            fload(std::ranges::find(f_.rr7_distance_loads, pc) != f_.rr7_distance_loads.end() ? "rr7::read_draw_distance" : "read32",
+                  ea_d(in.simm()), false, "fp::load_single($)");
+            return true;
         case Op::lfsu: fload("read32", ea_d(in.simm()), true, "fp::load_single($)"); return true;
         case Op::lfsx: fload("read32", ea_x(), false, "fp::load_single($)"); return true;
         case Op::lfsux: fload("read32", ea_x(), true, "fp::load_single($)"); return true;

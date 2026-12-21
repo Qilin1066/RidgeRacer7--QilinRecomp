@@ -36,6 +36,7 @@
 // built and removed on its own.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -80,10 +81,20 @@ struct Kit {
     std::vector<std::string> input_extensions;  // a file's: cue, gdi, chd (lower case, no dot); empty: any
     std::string input_noun;    // "disc", "game folder", "ROM set": the player's word for it
     std::string input_hint;    // a sentence: how to choose it
+    // input_inside (input = folder or either): paths the game folder holds, "sys/main.dol": a file
+    // or folder chosen inside it (sys, sys/main.dol) stands for the folder (input_folder_for).
+    std::vector<std::string> input_inside;
+    // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
+    // 8-core PC, half an hour or more on a slower one"), shown while it builds.
+    std::string build_time;
     // dolphin_images (input = folder only): disc images, "wbfs;iso;rvz", that
-    // the player's Dolphin unpacks into discs/<disc ID> to stand for the
+    // the player's Dolphin unpacks into discs/<disc ID>-<image key> to stand for the
     // folder (disc_image.hpp). Empty: folders only.
     std::vector<std::string> disc_images;
+    // native_images (with dolphin_images): those of them the kit's own
+    // recompiler unpacks (`{qilin} extract`), "rvz;wia"; its exit 4 hands one
+    // it can't read to DolphinTool after all.
+    std::vector<std::string> native_images;
     // extract_disc_images (input = either only): a file the player chooses is
     // a disc image the kit's own recompiler unpacks (`{qilin} extract`) into
     // discs/<key>/disc, which is then the input (disc_image.hpp).
@@ -168,9 +179,12 @@ std::filesystem::path own_path();
 std::string show(const std::filesystem::path& path);
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path);
 std::expected<std::string, std::string> read_file(const std::filesystem::path& path, std::size_t limit);
+// A remembered input path, if the saved record can be read.
+std::optional<std::filesystem::path> parse_remembered_disc(std::string_view text);
+std::optional<std::filesystem::path> read_remembered_disc(const Kit& kit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
-std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path);
+std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
 // The last `lines` lines of a text file ("" if it's missing).
 std::string tail(const std::filesystem::path& path, int lines);
 

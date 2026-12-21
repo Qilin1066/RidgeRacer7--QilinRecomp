@@ -51,6 +51,13 @@ std::span<const NativeImport> usbd_imports();     // usbd.cpp
 std::span<const NativeImport> mempool_imports();  // mempool.cpp
 std::span<const NativeImport> gcm_imports();      // gcm.cpp
 std::span<const NativeImport> savedata_imports();  // savedata.cpp
+// The game's own controller configuration (its Options, Controller, Controller 1: A to E, as 1 to 5), as its save
+// (BLJS10001GAME's GAME, the USA's and Japan's program both) held it when the game last read or wrote it; 0 while that
+// isn't known (before the save is read, or another release's save). savedata.cpp. Changed in the game's options, it is
+// known here once the game saves.
+int game_controller_config();
+// The configuration in a GAME file's first `size` bytes (its byte at 0x109, read off saves made with each), or 0.
+int controller_config_in_save(const uint8_t* game, size_t size);
 std::span<const NativeImport> film_imports();  // film.cpp
 std::span<const NativeImport> atrac_imports();  // atrac.cpp
 std::span<const NativeImport> rtc_imports();  // rtc.cpp
@@ -125,6 +132,9 @@ void report_uncaught();
 // or in which of the game's functions) is counted; profile_report logs each thread's commonest places.
 void start_profile();
 void profile_report();
+// Where each guest thread is (inside which system call, or out of which last), one log line a thread, as RR7_WATCH
+// says it: for a start that has shown no picture for a while (main.cpp's watchdog).
+void log_guest_threads();
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
@@ -151,6 +161,7 @@ void guest_protect_writes(uint64_t from, uint64_t to);
 uint8_t* guest_memory();
 // Backs guest memory with zeroed pages; stops the game if the host refuses.
 void commit(uint32_t address, uint32_t size);
+bool try_commit(uint32_t address, uint32_t size);
 // The hooks every guest thread's Cpu is given.
 const qilin::rt::CpuHooks& guest_hooks();
 // Calls the lifted function at a code address; stops the game if there is none.
@@ -162,6 +173,10 @@ uint32_t native_function(void (*handler)(Cpu&));
 // For a host thread of the runtime's that must call the game's functions (a handler the game has
 // registered): makes it a guest thread, with an id, a stack and thread-local storage of its own (threads.cpp).
 void become_guest_thread(Cpu& c, uint32_t stack_size, int32_t priority);
+// Its end, before the host thread's (no more calls of the game's functions): its stack is given back for another thread,
+// and the scheduler and the threads' table forget it. (Without it, each film's three threads kept theirs: some 660 films
+// filled the stacks' room, and the game stopped with "no room for another thread's stack".)
+void leave_guest_thread();
 // Calls the game's function behind a descriptor, with the arguments already in the registers.
 void call_descriptor(Cpu& c, uint32_t descriptor);
 // Tells the game of a system event at its next cellSysutilCheckCallback (sysutil.cpp): 0x0101 is "the player asks to quit".
@@ -176,22 +191,28 @@ void set_audio_volume(unsigned percent, bool muted);
 // Widescreen (renderer_set_widescreen): the game's cameras given an aspect `wide` times its 16:9, so that its projection
 // (and what it culls) sees that much wider, the height kept. Before run.
 void set_aspect_patch(float wide);
+void set_draw_distance_patch(unsigned multiplier);
+bool draw_distance_live();
+// Whether this program's cameras' 16:9 is where widescreen looks for it (each known build's place: the USA's and Japan's
+// 01.02, Asia's being Japan's program). Another build is played at 16:9 rather than stopped.
+bool camera_aspect_known(const qilin::Elf& elf);
 void audio_report();
 // The console's time zone and summer time, in minutes (sysutil.cpp's settings).
 int32_t console_time_zone_minutes();
 int32_t console_summer_time_minutes();
 // The system's message dialog, for the window's thread to show (sysutil.cpp): a dialog that asks the player something, if one
 // is waiting to be shown (its text, and its buttons: 1 yes and no, 2 OK); and the player's answer (1 yes or OK, 2 no, 3 escaped).
-bool take_dialog(std::string& text, uint32_t& buttons);
-void answer_dialog(int32_t button);
+uint64_t take_dialog(std::string& text, uint32_t& buttons);
+void answer_dialog(uint64_t id, int32_t button);
 // The player's controller as the console's first (pad.cpp): the buttons as the console has them (digital1: select 1, L3 2,
 // R3 4, start 8, up 0x10, right 0x20, down 0x40, left 0x80; digital2: L2 1, R2 2, L1 4, R1 8, triangle 0x10, circle 0x20,
 // cross 0x40, square 0x80), the sticks (0 to 255, 128 the middle, y down) and the pressures (right, left, up, down, triangle,
-// circle, cross, square, L1, R1, L2, R2: 0 to 255). Set by the window's thread at each poll.
+// circle, cross, square, L1, R1, L2, R2: 0 to 255). Published by the window's thread when its state changes.
 struct PadState {
     uint16_t digital1 = 0, digital2 = 0;
     uint16_t right_x = 128, right_y = 128, left_x = 128, left_y = 128;
     uint16_t pressure[12] = {};
+    bool operator==(const PadState&) const = default;
 };
 void set_pad_state(const PadState& state);
 // SPURS's tasks (spurs.cpp), run as SPU programs on host threads (spu.cpp), with a SPURS kernel of the runtime's in their
@@ -201,7 +222,7 @@ struct SpuTaskSetup {
     uint32_t spurs = 0, taskset = 0, workload = 0, id = 0;
     std::array<uint32_t, 4> r3{}, r4{};     // as the task is given them
 };
-void start_spu_task(const SpuTaskSetup& setup);
+bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out = 0);
 // What SPURS (spurs.cpp) does for a task, called on the task's own host thread: the queue behind its instance's port, as
 // it is when the task sends (0: none); the task has ended (stop 0x102, or the kernel's call 0); the kernel's call 2,
 // which returns when the task has been signalled.
@@ -230,6 +251,7 @@ uint64_t system_time();
 [[noreturn]] void exit_process(int code);
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);
+uint32_t try_allocate(uint32_t size, uint32_t alignment);
 // The bytes from `address` to the end of the block sys_memory_allocate gave that holds it, or UINT64_MAX if no such block
 // holds it (other memory: the runtime's, the stacks, the RSX's).
 uint64_t heap_room(uint32_t address);

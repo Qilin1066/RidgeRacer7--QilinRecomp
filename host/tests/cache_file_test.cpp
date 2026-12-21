@@ -5,6 +5,7 @@
 #include <string>
 #include <chrono>
 #include <iterator>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -28,12 +29,36 @@ int main() {
     const auto path = root / fs::path(u8"cache-\u00e9-\u4fdd\u5b58.bin"), blocked = root / "blocked";
     check(cache::write(path, "old") && cache::write(path, "new") && read(path) == "new", "replace a cache completely");
     check(cache::append(path, "tail") && read(path) == "newtail", "append a whole key batch");
+    check(!cache::write_stream(path, {}) && read(path) == "newtail", "a missing stream writer preserves the cache");
+    bool threw = false;
+    try {
+        cache::write_stream(path, [](std::FILE* file) -> bool {
+            std::fputs("partial", file);
+            throw std::runtime_error("stream failure");
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    check(threw && read(path) == "newtail", "stream exceptions leave the cache readable");
+    const auto original = fs::current_path();
+    fs::current_path(root);
+    const bool relative_written = cache::write_stream("relative", [&](std::FILE* file) {
+        fs::current_path(original);
+        return std::fputs("relative cache", file) >= 0;
+    });
+    fs::current_path(original);
+    check(relative_written && read(root / "relative") == "relative cache", "a streamed cache keeps its original destination");
+    check(fs::remove(root / "relative"), "remove the relative cache fixture");
     check(fs::create_directory(blocked), "create blocked destination");
     check(!cache::write(blocked, "bad") && !cache::append(blocked, "bad") && fs::is_directory(blocked),
           "failed writes preserve their destination");
     check(!cache::write(root / "missing" / "cache", "bad") && read(path) == "newtail", "missing parent does not alter another cache");
     check(fs::remove(blocked), "remove blocked destination");
     check(cache::append(blocked, "retry") && read(blocked) == "retry", "failed destinations can be retried");
+    std::string journal(2 * 65536 + 31, '\0');
+    for (size_t i = 0; i < journal.size(); ++i) journal[i] = static_cast<char>(i % 251);
+    check(cache::write(path, journal) && cache::append(path, "batch") && read(path) == journal + "batch",
+          "a journal spanning multiple blocks is copied without changing binary data");
     const std::string first(10000, 'a'), second(10000, 'b');
     bool first_ok = false, second_ok = false;
     std::thread a([&] { first_ok = cache::write(path, first); });

@@ -40,6 +40,8 @@ public:
     bool ok() const { return ok_; }
     // Open and showing: the game is paused under it, and is given no input.
     bool is_open() const { return open_; }
+    // The window closed with the menu open: its changes saved, as its own Close saves them.
+    void save_if_open() { if (open_) save(); }
     // Once per pass of the main loop, after the display's poll: opens once
     // the game's frames have stopped, builds the menu's (or the hint's, or
     // the frame times') drawing.
@@ -68,7 +70,7 @@ private:
     void game_page();
     void draw_hint();
     void draw_banner();
-    void take_capture_frame();
+    bool take_capture_frame();
     void finish_capture();
     void draw_frame_times();
     void bind(const Binding& b);
@@ -79,14 +81,14 @@ private:
     std::mutex& queue_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
-    // F9: the frames still wanted, those taken (PNG), when it was pressed (SDL ticks, and the frames shown by then), and
-    // the banner that says where the capture went, until when.
+    // F9: pending frames, captured PNGs, the last capture activity and the result banner.
     std::function<bool(std::vector<uint8_t>&, uint32_t&, uint32_t&)> frame_source_;
     unsigned frames_wanted_ = 0;
     std::vector<std::vector<uint8_t>> frames_;
-    uint64_t capture_asked_ms_ = 0, frames_shown_ = 0, capture_asked_frame_ = 0;
+    uint64_t capture_last_frame_ms_ = 0, frames_shown_ = 0;
     bool capture_stuck_ = false;
     std::string banner_;
     uint64_t banner_until_ = 0;

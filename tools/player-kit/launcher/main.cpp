@@ -30,13 +30,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -94,22 +97,57 @@ bool big_button(const char* label, float width = 0) {
     return pressed;
 }
 
-// Next to the last item if `label`'s button fits on its line, else below it.
-void same_line_if_fits(const char* label) {
+// Next to the last item if `label`'s button fits on its line, else below it
+// (`big`: a big_button's, with its wider padding).
+void same_line_if_fits(const char* label, bool big = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * 2;
+    const float width = ImGui::CalcTextSize(label).x + style.FramePadding.x * (big ? 5.0f : 2.0f);
     const float right = ImGui::GetItemRectMax().x + style.ItemSpacing.x + width;
     // (The cursor is at the next line's start: the region's right edge is where it ends.)
     if (right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
 }
 
-void wrapped(const std::string& text) { ImGui::TextWrapped("%s", text.c_str()); }
+// Text that wraps at the window's edge, between words only. ImGui's own wrap also
+// breaks after '.', ',' and ';', which split ".wbfs" into "(." and "wbfs"; so the
+// lines are broken here, at spaces, and ImGui only splits a word wider than the
+// window (a long path) further.
+void wrapped(const std::string& text) {
+    const float width = ImGui::GetContentRegionAvail().x - 1.0f;  // 1 px for rounding: ImGui mustn't break again
+    std::string out;
+    out.reserve(text.size());
+    std::size_t line = 0;  // where the current line starts in `out`
+    std::size_t at = 0;
+    while (at < text.size()) {
+        const std::size_t end = std::min(text.find_first_of(" \n", at), text.size());
+        const std::string word = text.substr(at, end - at);
+        if (out.size() > line && out.back() == ' ') {
+            const std::string_view joined(out.data() + line, out.size() - line);
+            const float wide = ImGui::CalcTextSize(joined.data(), joined.data() + joined.size()).x +
+                               ImGui::CalcTextSize(word.c_str(), word.c_str() + word.size()).x;
+            if (width > 0 && wide > width) {
+                out.back() = '\n';
+                line = out.size();
+            }
+        }
+        out += word;
+        if (end < text.size()) {
+            out += text[end];
+            if (text[end] == '\n') line = out.size();
+        }
+        at = end + 1;
+    }
+    ImGui::TextWrapped("%s", out.c_str());
+}
 
 void coloured(const ImVec4& colour, const std::string& text) {
     ImGui::PushStyleColor(ImGuiCol_Text, colour);
     wrapped(text);
     ImGui::PopStyleColor();
 }
+
+// A quiet line that wraps at the window's edge (a path or a sentence may be
+// longer than the window is wide).
+void quiet(const std::string& text) { coloured(kQuiet, text); }
 
 // The build's progress bar: its words and how far it is.
 std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress& build) {
@@ -133,12 +171,211 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
     return {"", 0.0f};
 }
 
+// A message on one line of RecompLauncher's protocol: identify's message may hold line breaks,
+// and a second line would reach the frontend as a line of the protocol it doesn't know.
+std::string one_protocol_line(std::string text) {
+    for (char& c : text)
+        if (c == '\n' || c == '\r') c = ' ';
+    return text;
+}
+
+// RecompLauncher invokes these modes with a managed data folder and no GUI.
+int recomplauncher_main(bool prepare, int argc, char** argv) {
+    const auto fail = [](const std::string& message) {
+        std::fprintf(stderr, "%s\n", message.c_str());
+        return 1;
+    };
+    const char* data = SDL_getenv("RECOMPLAUNCHER_DATA");
+    if (!data || !*data || !from_utf8(data).is_absolute())
+        return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
+
+    auto loaded = load_kits(own_path(), plain_path(from_utf8(data)));
+    if (!loaded) return fail(loaded.error());
+    auto& kits = *loaded;
+    const bool several = kits.size() > 1;
+
+    std::string_view wanted;
+    std::string_view save_env_option;
+    std::string_view dolphin_option;  // --dolphin=<path>: recomplauncher.json's optional Dolphin row
+    std::vector<std::pair<std::string_view, std::string_view>> picks;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg.starts_with("--dolphin=")) {
+            if (!dolphin_option.empty()) return fail("Specify --dolphin only once.");
+            dolphin_option = arg.substr(10);  // empty: the row left unset
+            continue;
+        }
+        if (arg.starts_with("--game=")) {
+            if (!wanted.empty()) return fail("Specify --game only once.");
+            wanted = arg.substr(7);
+            if (wanted.empty()) return fail("Expected --game=<game id>.");
+            continue;
+        }
+        if (arg.starts_with("--save-env=")) {
+            if (!save_env_option.empty()) return fail("Specify --save-env only once.");
+            const auto name = arg.substr(11);
+            if (!name.ends_with("_SAVE_DIR") || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string_view::npos)
+                return fail("Invalid save folder environment variable.");
+            save_env_option = name;
+            continue;
+        }
+        if (!arg.starts_with("--disc=")) {
+            // recomplauncher.json says what the frontend passes; a frontend may add
+            // something of its own (macOS's -psn_ process number, a newer frontend's
+            // option), which must not stop the game. A misspelling of one of ours does.
+            for (const std::string_view ours : {"--disc", "--dolphin", "--game", "--save", "--recomplauncher"})
+                if (arg.starts_with(ours)) return fail("Unknown RecompLauncher argument: " + std::string(arg));
+            std::fprintf(stderr, "Ignoring an argument this launcher doesn't use: %s\n", std::string(arg).c_str());
+            continue;
+        }
+        arg.remove_prefix(7);
+        const auto split = arg.find(':');
+        // An empty path is an input the player left unset (a frontend that fills
+        // `{input:toyracer}` with nothing for a game they don't own): that game is
+        // skipped below, as one without a disc, rather than failing the others.
+        if (split == std::string_view::npos || split == 0)
+            return fail("Expected --disc=<input id>:<path>.");
+        auto id = arg.substr(0, split);
+        if (!several && id == kits.front().game) id = "game";
+        if ((several || id != "game") &&
+            std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
+            return fail("This release has no game for input " + std::string(id) + ".");
+        if (std::any_of(picks.begin(), picks.end(), [&](const auto& pick) { return pick.first == id; }))
+            return fail("Specify only one disc for input " + std::string(id) + ".");
+        picks.emplace_back(id, arg.substr(split + 1));
+    }
+
+    if (!wanted.empty()) {
+        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == wanted; }))
+            return fail("This release has no game named " + std::string(wanted) + ".");
+        if (!picks.empty() && std::none_of(picks.begin(), picks.end(), [&](const auto& pick) {
+                return pick.first == (several ? wanted : "game");
+            }))
+            return fail("No disc argument was supplied for the selected game " + std::string(wanted) + ".");
+    } else if (!prepare && several) {
+        return fail("Choose a game in RecompLauncher.");
+    }
+
+    // The Dolphin the player picked in RecompLauncher (for a disc image):
+    // checked here, since RecompLauncher passes it unchecked, and remembered
+    // like one dropped onto the launcher's window.
+    std::optional<DolphinTool> dolphin;
+    if (!dolphin_option.empty() && !kits.front().disc_images.empty()) {
+        dolphin = dolphin_at(plain_path(from_utf8(dolphin_option)));
+        if (!dolphin) {
+            std::printf("wrong-input dolphin That isn't Dolphin: pick Dolphin itself (Dolphin.exe, Dolphin.app or dolphin-emu) or the folder "
+                        "holding it and DolphinTool, from %s.\n",
+                        std::string(kDolphinDownload).c_str());
+            return 1;
+        }
+        (void)remember_dolphin_tool(kits.front(), *dolphin);
+    }
+
+    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const std::string save_env = save_env_option.empty() ? "QILIN_SAVE_DIR" : std::string(save_env_option);
+    bool finished = false;
+    bool built_game = false;
+    for (Kit& kit : kits) {
+        if (!wanted.empty() && wanted != kit.game) continue;
+        kit.work = kit.user / "work";
+        const std::string_view input_id = several ? std::string_view(kit.game) : "game";
+        const auto pick = std::find_if(picks.begin(), picks.end(), [&](const auto& item) { return item.first == input_id; });
+        if (!picks.empty() && pick == picks.end()) continue;
+
+        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(plain_path(from_utf8(pick->second)));
+        if (!disc || disc->empty()) continue;
+        std::error_code ec;
+        fs::path input = fs::absolute(*disc, ec);
+        if (ec) return fail("Couldn't resolve the game input: " + ec.message());
+
+        const auto identity = build_identity(kit);
+        if (!identity) return fail(identity.error());
+        if (!prepare) {
+            if (!fs::exists(long_path(input), ec))
+                return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
+            if (!up_to_date(kit, *identity, input))
+                return fail("Run RecompLauncher setup to build this version of the game from this input.");
+            auto command = game_command(kit, input);
+            if (!command) return fail(command.error());
+#if defined(__APPLE__)
+            command->environment = apple_game_environment(kit);
+#endif
+            std::erase_if(command->environment, [&](const auto& item) { return item.first == save_env; });
+            command->environment.emplace_back(save_env, show(kit.user));
+            const auto result = run(*command);
+            if (!result) return fail("The game didn't start: " + result.error());
+            return static_cast<int>(*result);
+        }
+
+        std::printf("progress 0 Checking %s\n", kit.title.c_str());
+        std::fflush(stdout);
+        // A disc image of another game, region or revision: said at once, before Dolphin unpacks it.
+        if (const auto refused = refused_image({kit}, input)) {
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(refused->message).c_str());
+            return 1;
+        }
+        if (is_disc_image(kit, input) && !kit.extract_disc_images) {
+            const std::string name = show(input.filename());
+            if (!is_native_image(kit, input))
+                std::printf("progress 0.005 %s: %s, a minute or two\n", std::string(kDolphinNote).c_str(), name.c_str());
+            else
+                std::printf("progress 0.005 Reading %s: a minute or two\n", name.c_str());
+            std::fflush(stdout);
+        }
+        const Prepared prepared = prepare_input(kit, input, dolphin, true);
+        if (!prepared.ok || prepared.input.empty()) {
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(prepared.message).c_str());
+            return 1;
+        }
+        input = prepared.input;
+        const auto check = check_input(kit, input);
+        if (!check.ok) {
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(check.message).c_str());
+            return 1;
+        }
+
+        // A different copy can be a different supported region or revision.
+        // Rebuild when the input changes even if the kit itself is unchanged.
+        const std::string input_path = show(input);
+        const bool rebuild = !up_to_date(kit, *identity, input);
+        if (rebuild) {
+            BuildOptions options;
+            options.check_input = false;  // checked above, with the launcher's input error protocol
+#if defined(__APPLE__)
+            const auto apple = check_apple_tools(kit);
+            if (apple.result != AppleToolsCheck::Result::Ready) return fail(apple.message);
+            options.game_environment = apple_game_environment(kit);
+#endif
+            options.game_environment.emplace_back(save_env, show(kit.user));
+            BuildProgress progress;
+            const std::atomic<bool> cancel{false};
+            auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
+            std::pair<std::string, float> last;
+            while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
+                const auto status = build_progress(kit, progress);
+                if (status == last || status.second >= 1.0f) continue;
+                last = status;
+                std::printf("progress %.3f %s\n", static_cast<double>(status.second), one_protocol_line(status.first).c_str());
+                std::fflush(stdout);
+            }
+            if (const auto result = build.get(); !result) return fail(result.error());
+        }
+
+        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) return fail(saved.error());
+        built_game |= rebuild;
+        finished = true;
+    }
+
+    if (!finished) return fail("Choose your game input in RecompLauncher setup first.");
+    std::puts(built_game ? "progress 1 Ready to play" : "progress 1 Already built");
+    return 0;
+}
+
 // One game of the download, and where it is.
 struct Game {
     Kit kit;
     Screen screen = Screen::Starting;
     Screen drawn = Screen::Starting;  // the screen last drawn (a new one gets the keyboard's focus)
-    std::string identity;             // what the game is built from now (build.hpp's build_identity)
     std::optional<fs::path> disc;
     std::string notice;               // what the last disc check or step said
     bool notice_good = false;         // a download of several: shown in green, not as a warning
@@ -169,7 +406,15 @@ public:
         }
         const Kit& first = games_.front().kit;
         SDL_SetWindowTitle(window_, (first.download_title + " QilinRecomp").c_str());
-        if (!claim_folder(first)) {
+        // After an update the old launcher starts this one, then quits: it holds the folder
+        // until it has closed its window, which can take a moment. Asked again for three
+        // seconds (under Windows' five-second "not responding" mark) before giving up.
+        bool claimed = claim_folder(first);
+        for (int attempt = 0; !claimed && attempt < 30; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            claimed = claim_folder(first);
+        }
+        if (!claimed) {
             fail_start("This folder's launcher is already open.");
             return;
         }
@@ -178,11 +423,23 @@ public:
         for (const Game& g : games_) kits.push_back(g.kit);
         // The remembered discs, and whether each game is built from this kit.
         run_task([this, kits] {
-            // What older downloads unpacked over this one left behind.
-            (void)tidy_folder(kits);
+            // What older downloads unpacked over this one left behind. What
+            // couldn't go (a file in use) is tried again next start, and said in
+            // the data folder's tidy.log meanwhile; gone, so is that.
+            {
+                const Tidied tidied = tidy_folder(kits);
+                const fs::path log = kits.front().shared_user() / "tidy.log";
+                if (tidied.problems.empty()) {
+                    std::error_code ec;
+                    fs::remove(long_path(log), ec);
+                } else {
+                    std::string text = "What the launcher couldn't tidy away at its start (it tries again at the next):\n";
+                    for (const std::string& problem : tidied.problems) text += problem + "\n";
+                    (void)write_file(log, text);
+                }
+            }
             struct Found {
-                bool shortcut = false;
-                std::string identity;
+                bool shortcut = false, ready = false;
                 std::optional<fs::path> disc;
                 InputCheck check;
             };
@@ -191,8 +448,7 @@ public:
                 const Kit& kit = kits[i];
                 Found& f = found[i];
                 f.shortcut = has_desktop_shortcut(kit);
-                if (const auto text = read_file(kit.disc_file()))
-                    if (const auto line = trim(*text); !line.empty()) f.disc = from_utf8(line);
+                f.disc = read_remembered_disc(kit);
                 // A game of several that isn't set up needs no identity yet.
                 if (kits.size() == 1 || f.disc) {
                     auto identity = build_identity(kit);
@@ -200,15 +456,16 @@ public:
                         post([this, why = identity.error()] { fail_start(why); });
                         return;
                     }
-                    f.identity = *identity;
+                    if (f.disc) {
+                        f.check = check_input(kit, *f.disc);
+                        if (f.check.ok) f.ready = up_to_date(kit, *identity, *f.disc);
+                    }
                 }
-                if (f.disc) f.check = check_input(kit, *f.disc);
             }
             post([this, found] {
                 for (std::size_t i = 0; i < found.size(); ++i) {
                     Game& g = games_[i];
                     const Found& f = found[i];
-                    g.identity = f.identity;
                     g.shortcut = f.shortcut;
                     if (!f.disc) {
                         g.screen = Screen::NeedDisc;
@@ -221,12 +478,12 @@ public:
                         continue;
                     }
                     g.disc = *f.disc;
-                    if (up_to_date(g.kit, g.identity)) {
+                    if (f.ready) {
                         g.screen = Screen::Ready;
                     } else {
                         // A new folder, an update or another CPU: build again.
                         std::error_code ec;
-                        g.notice = fs::exists(g.kit.game_exe(), ec) ? "This version needs the game built again: a few minutes." : "";
+                        g.notice = fs::exists(long_path(g.kit.game_exe()), ec) ? "This version needs the game built again: a few minutes." : "";
                         g.notice_good = true;
                         request_build(i, true);
                     }
@@ -257,9 +514,10 @@ public:
             next = std::exchange(posted_, nullptr);
             if (scan_chosen_ && !chosen_ && can_take_disc()) scan = std::exchange(scan_chosen_, std::nullopt);
             if (chosen_ && can_take_disc()) chosen = std::exchange(chosen_, std::nullopt);
-            // A download of one game takes a disc only when it can, as it
-            // always did; a list keeps it until the build running ends.
-            else if (chosen_ && (!several() || broken_)) chosen_.reset();
+            // A disc is taken only when it can be; until then it waits.
+            // (One game too: a disc dropped while the download is checked, a build runs or
+            // updates are asked for was dropped without a word; it is taken once it can be.)
+            else if (chosen_ && broken_) chosen_.reset();
             disc_waits_ = chosen_.has_value();
         }
         if (next) {
@@ -269,6 +527,12 @@ public:
         }
         if (chosen) take_disc(chosen->first, chosen->second);
         else if (scan) scan_folder(*scan);
+        if (no_folder_dialog_.exchange(false)) {
+            scan_notice_ = std::string("This desktop has no folder chooser to scan with: choose each game's ") + games_.front().kit.input_noun +
+                           " instead, or type its path.";
+            scan_notice_good_ = false;
+            no_dialog_ = true;
+        }
         if (playing_ >= 0) watch_game();
         if (worker_.joinable() && !busy_) worker_.join();
         // The next build waiting its turn (not while "Play on iPad" builds).
@@ -298,6 +562,9 @@ public:
         // A folder as some dialogs and drops give it, "C:\Games\X\": without the separator.
         if (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
         const std::lock_guard lock(mutex_);
+        // Several files dropped at once (a .cue with its .bin tracks) arrive one by one, before
+        // the next frame takes any: the one this download reads is kept, whichever came last.
+        if (game < 0 && chosen_ && chosen_->second < 0 && readable_input(chosen_->first) && !readable_input(path)) return;
         chosen_ = {std::move(path), game};
     }
 
@@ -335,8 +602,11 @@ private:
     std::atomic<int> dialog_game_{-1};  // whose "Choose" opened the dialog
     std::atomic<bool> dialog_scan_{false};  // the dialog is library_scan's: a folder to scan
     std::optional<fs::path> scan_chosen_;   // (with mutex_) the folder chosen to scan
+    bool fitted_list_ = false;              // several games: the window grown once to show the whole list
     std::string scan_notice_;               // what the last scan found
     bool scan_notice_good_ = true;
+    std::atomic<bool> no_folder_dialog_{false};  // the scan's folder chooser couldn't open (any thread)
+    std::string open_failure_;              // why the last "Show build.log" (or a folder) couldn't be opened
 
     // Several games: one build at a time, the rest waiting in turn.
     std::deque<std::pair<std::size_t, bool>> queue_;  // (game, use the cache)
@@ -363,6 +633,7 @@ private:
     std::optional<std::pair<fs::path, int>> chosen_;
     std::atomic<bool> busy_{false};
     std::atomic<bool> cancel_{false};
+    std::atomic<bool> preparing_{false};  // a chosen disc being hashed or unpacked: Stop (cancel_) is offered
     std::thread worker_;
 #if defined(__APPLE__)
     AppleTools apple_tools_;
@@ -371,12 +642,28 @@ private:
 #endif
 
     bool several() const { return games_.size() > 1; }
+
+    // A path some game of the download reads as its input (by its name, or a folder where one is taken).
+    bool readable_input(const fs::path& path) const {
+        std::error_code ec;
+        const bool folder = fs::is_directory(long_path(path), ec);
+        return std::any_of(games_.begin(), games_.end(), [&](const Game& g) {
+            if (folder) return g.kit.input != InputKind::File;
+            return (g.kit.input != InputKind::Folder && input_name_ok(g.kit, path)) || is_disc_image(g.kit, path);
+        });
+    }
     bool task_running() const { return busy_ && !in_post_; }
 
     int find_game(const std::string& name) const {
         for (std::size_t i = 0; i < games_.size(); ++i)
             if (games_[i].kit.game == name) return static_cast<int>(i);
         return -1;
+    }
+
+    // "Show build.log" and the crash report's folder: what the system says if it can't.
+    void show_file(const fs::path& path) {
+        const auto opened = open_with_system(path);
+        open_failure_ = opened ? std::string() : "Can't open it: " + opened.error() + ".";
     }
 
     void fail_start(std::string why) {
@@ -395,7 +682,11 @@ private:
     }
     void post(std::function<void()> f) {
         const std::lock_guard lock(mutex_);
-        posted_ = std::move(f);
+        // One not yet run (a task that ended in the same frame as the queued build it let start,
+        // which then failed at once) runs first: overwritten, its result was lost and its notice
+        // stayed ("Looking for discs...").
+        if (posted_) posted_ = [earlier = std::move(posted_), later = std::move(f)] { earlier(); later(); };
+        else posted_ = std::move(f);
     }
 
     // (With mutex_ held.)
@@ -411,19 +702,18 @@ private:
 
     void take_disc(const fs::path& disc, int preferred) {
         std::vector<Kit> kits;
-        std::vector<bool> need_identity;
-        for (const Game& g : games_) {
-            kits.push_back(g.kit);
-            need_identity.push_back(g.identity.empty());
-        }
+        for (const Game& g : games_) kits.push_back(g.kit);
         std::vector<Screen> before;
         for (const Game& g : games_) before.push_back(g.screen);
         const Kit& first = games_.front().kit;
-        const std::string checking = !is_disc_image(first, disc) ? "Checking " + show(disc.filename()) + "..."
-                                     : first.extract_disc_images ? "Extracting " + show(disc.filename()) + ": a minute or two..."
-                                                                 : "Unpacking " + show(disc.filename()) + " with Dolphin: a minute or two...";
+        const std::string name = show(disc.filename());
+        const std::string checking = !is_disc_image(first, disc) ? "Checking " + name + "..."
+                                     : first.extract_disc_images ? "Extracting " + name + ": a minute or two..."
+                                     : is_native_image(first, disc) ? "Reading " + name + ": a minute or two..."
+                                                                                   : std::string(kDolphinNote) + ": " + name + ", a minute or two...";
         if (!several()) {
             games_.front().notice = checking;
+            games_.front().notice_good = true;  // (not a warning: the check is under way)
         } else if (preferred >= 0) {
             games_[static_cast<std::size_t>(preferred)].notice = checking;
             games_[static_cast<std::size_t>(preferred)].notice_good = true;
@@ -431,9 +721,16 @@ private:
             list_notice_ = checking;
             list_notice_good_ = true;
         }
-        run_task([this, disc, preferred, kits, need_identity, before] {
-            // A disc image is unpacked by Dolphin first, and its folder is the input.
-            const Prepared prepared = prepare_input(kits.front(), disc);
+        cancel_ = false;
+        preparing_ = true;
+        run_task([this, disc, preferred, kits, before] {
+            // A disc image of none of the games is said at once, before Dolphin
+            // unpacks it; else it is unpacked by Dolphin first, and its folder is the input.
+            // Stop (cancel_) ends the hashing, Dolphin's download or its unpacking; closing the window too.
+            const std::optional<InputCheck> refused = refused_image(kits, disc, preferred);
+            const Prepared prepared =
+                refused ? Prepared{{}, false, false, refused->message} : prepare_input(kits.front(), disc, std::nullopt, false, &cancel_);
+            preparing_ = false;
             const fs::path input = prepared.input;
             Routed routed;
             if (input.empty()) {
@@ -441,12 +738,15 @@ private:
                 routed.check.message = prepared.message;
             } else {
                 routed = identify_input(kits, input, preferred);
-                if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
             }
             std::expected<std::string, std::string> identity = std::string();
-            if (routed.game >= 0 && need_identity[static_cast<std::size_t>(routed.game)])
-                identity = build_identity(kits[static_cast<std::size_t>(routed.game)]);
-            post([this, input, preferred, routed, identity, before] {
+            bool ready = false;
+            if (routed.game >= 0) {
+                const Kit& kit = kits[static_cast<std::size_t>(routed.game)];
+                identity = build_identity(kit);
+                if (identity) ready = up_to_date(kit, *identity, input);
+            }
+            post([this, input, preferred, routed, identity, before, ready] {
                 if (!identity) {
                     fail_start(identity.error());
                     return;
@@ -457,7 +757,10 @@ private:
                         Game& g = games_.front();
                         g.notice = check.message;
                         g.notice_good = check.ok;
-                        if (before.front() != Screen::Ready) g.screen = Screen::NeedDisc;
+                        // The game already built (or failed to build or run) from its own disc keeps
+                        // its screen and buttons: the refused disc changes nothing there.
+                        if (before.front() != Screen::Ready && before.front() != Screen::BuildFailed && before.front() != Screen::GameFailed)
+                            g.screen = Screen::NeedDisc;
                     } else if (preferred >= 0) {
                         Game& g = games_[static_cast<std::size_t>(preferred)];
                         g.notice = check.message;
@@ -470,7 +773,6 @@ private:
                 }
                 const auto index = static_cast<std::size_t>(routed.game);
                 Game& g = games_[index];
-                if (!identity->empty()) g.identity = *identity;
                 if (const auto saved = write_file(g.kit.disc_file(), show(input)); !saved) {
                     g.notice = check.message + " (It can't be remembered: " + saved.error() + ".)";
                 } else {
@@ -485,8 +787,13 @@ private:
                     focus_game_ = routed.game;
                 }
                 g.disc = input;
-                if (up_to_date(g.kit, g.identity)) g.screen = Screen::Ready;
-                else request_build(index, true);
+                if (ready) {
+                    // (Waiting in turn for a build it no longer needs: it would be built again.)
+                    std::erase_if(queue_, [&](const auto& waiting) { return waiting.first == index; });
+                    g.screen = Screen::Ready;
+                } else {
+                    request_build(index, true);
+                }
             });
         });
     }
@@ -533,11 +840,9 @@ private:
             options.game_environment = apple_game_environment(kit);
 #endif
             const auto built = build_game(kit, disc, build_, cancel_, options);
-            auto identity = build_identity(kit);
-            post([this, index, built, identity] {
+            post([this, index, built] {
                 building_ = -1;
                 Game& done = games_[index];
-                if (identity) done.identity = *identity;
                 if (built) {
                     done.screen = Screen::Ready;
                     done.notice = "The game is built.";
@@ -565,7 +870,8 @@ private:
                 fs::remove_all(long_path(p), ec);
                 if (ec && problem.empty()) problem = show(p) + ": " + ec.message();
             }
-            fs::remove(kit.disc_file(), ec);
+            fs::remove(long_path(kit.disc_file()), ec);
+            if (ec && problem.empty()) problem = show(kit.disc_file()) + ": " + ec.message();
             post([this, index, problem] {
                 Game& done = games_[index];
                 done.disc.reset();
@@ -616,7 +922,7 @@ private:
         if (code == 0) {
             // The new build runs: the one kept in case it didn't can go.
             std::error_code ec;
-            fs::remove(fs::path(g.kit.game_exe()).concat(L".previous"), ec);
+            fs::remove(long_path(fs::path(g.kit.game_exe()).concat(L".previous")), ec);
             g.screen = Screen::Ready;
             // Started from the list: back to it. A game's own shortcut (or the
             // only game): done.
@@ -643,13 +949,13 @@ private:
         g.crash_message = "Saving the crash report...";
         run_task([this, index, kit = g.kit, code = *g.exit_code] {
             auto saved = save_crash_report(kit, code);
-            post([this, index, saved = std::move(saved)] {
+            post([this, index, report = std::move(saved)] {
                 Game& done = games_[index];
-                if (saved) {
-                    done.crash_report = *saved;
-                    done.crash_message = "Saved " + show(saved->filename()) + " in " + show(saved->parent_path()) + ".";
+                if (report) {
+                    done.crash_report = *report;
+                    done.crash_message = "Saved " + show(report->filename()) + " in " + show(report->parent_path()) + ".";
                 } else {
-                    done.crash_message = "The crash report couldn't be saved: " + saved.error() + ".";
+                    done.crash_message = "The crash report couldn't be saved: " + report.error() + ".";
                 }
             });
         });
@@ -661,7 +967,7 @@ private:
             if (ImGui::Button("Save crash report")) make_crash_report(index);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Saves the game's logs and its newest capture on this computer, to send with a problem report.");
         } else if (ImGui::Button("Open the report's folder")) {
-            open_with_system(g.crash_report.parent_path());
+            show_file(g.crash_report.parent_path());
         }
         if (!g.crash_message.empty()) wrapped(g.crash_message);
     }
@@ -673,7 +979,7 @@ private:
         std::string start_folder;
         if (const auto saved = read_file(scan_folder_file(), 64 * 1024)) start_folder = std::string(trim(*saved));
         std::error_code ec;
-        if (!start_folder.empty() && !fs::is_directory(from_utf8(start_folder), ec)) start_folder.clear();
+        if (!start_folder.empty() && !fs::is_directory(long_path(from_utf8(start_folder)), ec)) start_folder.clear();
         SDL_ShowOpenFolderDialog(dialog_done, this, window_, start_folder.empty() ? nullptr : start_folder.c_str(), false);
     }
     void scan_folder(const fs::path& folder) {
@@ -682,16 +988,16 @@ private:
         run_task([this, folder, kit = games_.front().kit, remember = scan_folder_file()] {
             auto found = scan_library(kit, folder);
             if (found) (void)write_file(remember, show(folder));
-            post([this, found = std::move(found)] {
-                if (!found) {
-                    scan_notice_ = found.error();
+            post([this, scanned = std::move(found)] {
+                if (!scanned) {
+                    scan_notice_ = scanned.error();
                     scan_notice_good_ = false;
                     return;
                 }
                 int count = 0;
                 for (Game& g : games_) {
                     g.found.clear();
-                    for (const LibraryDisc& disc : *found)
+                    for (const LibraryDisc& disc : *scanned)
                         if (disc.game == g.kit.game) g.found.push_back(disc.path);
                     count += g.found.empty() ? 0 : 1;
                 }
@@ -725,18 +1031,19 @@ private:
         update_ = UpdateState::Installing;
         download_.received = 0;
         download_.total = 0;
+        download_.verifying = false;
         download_.unpacking = false;
         cancel_ = false;
         run_task([this, kit = games_.front().kit, release = *release_] {
             auto installed = install_update(kit, release, download_, cancel_);
-            post([this, installed, top = kit.top] {
+            post([this, installed] {
                 if (!installed) {
                     update_ = UpdateState::Failed;
                     update_message_ = installed.error();
                     return;
                 }
                 // The new launcher sees the new version and builds the games set up again.
-                if (start_detached(*installed, top)) {
+                if (start_detached(*installed)) {
                     quit_ = true;
                 } else {
                     update_ = UpdateState::Known;
@@ -752,6 +1059,8 @@ private:
             if (files && files[0]) {
                 const std::lock_guard lock(app->mutex_);
                 app->scan_chosen_ = path_from_utf8(files[0]);
+            } else if (!files) {
+                app->no_folder_dialog_ = true;  // said in the window (frame()), not from this thread
             }
             return;
         }
@@ -803,7 +1112,16 @@ private:
     void draw_one(bool focus_primary);
     void draw_list();
     void draw_row(std::size_t index);
+    void draw_stop_preparing();
 };
+
+// A disc being prepared (hashed, Dolphin fetched, a Wii disc unpacked: minutes) can be stopped.
+void App::draw_stop_preparing() {
+    if (!preparing_) return;
+    ImGui::BeginDisabled(cancel_);
+    if (ImGui::Button(cancel_ ? "Stopping..." : "Stop")) cancel_ = true;
+    ImGui::EndDisabled();
+}
 
 // No file dialog on this desktop: the path, typed or pasted.
 void App::draw_path_box(const Kit& kit) {
@@ -835,6 +1153,10 @@ void App::draw_disc_prompt(bool focus) {
 }
 
 void App::draw_update() {
+    if (const char* managed = SDL_getenv("RECOMPLAUNCHER"); managed && std::string_view(managed) == "1") {
+        ImGui::TextColored(kQuiet, "RecompLauncher keeps this game up to date.");
+        return;
+    }
     ImGui::Separator();
     const bool idle = !busy_;
     const bool building = building_ >= 0;
@@ -858,9 +1180,19 @@ void App::draw_update() {
             if (download_.unpacking) {
                 ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Unpacking and installing...");
             } else {
-                const std::string text = "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
-                ImGui::ProgressBar(total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total)) : 0.0f, ImVec2(-1, 0),
-                                   text.c_str());
+                // Its size unknown (GitHub gave none): moving, not stuck at nothing.
+                const bool verifying = download_.verifying;
+                const std::string text = verifying ? "Verifying download..." :
+                    "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
+                const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
+                ImGui::ProgressBar(!verifying && total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
+                                         : -1.0f * static_cast<float>(ImGui::GetTime()),
+                                   ImVec2(-stop_width, 0), text.c_str());
+                // The download can be stopped (install_update minds cancel_): nothing is changed then.
+                ImGui::SameLine();
+                ImGui::BeginDisabled(cancel_);
+                if (ImGui::Button("Stop")) cancel_ = true;
+                ImGui::EndDisabled();
             }
             return;
         }
@@ -871,13 +1203,16 @@ void App::draw_update() {
     if (ImGui::Button("Check for updates")) check_updates();
     ImGui::EndDisabled();
     if (!update_message_.empty()) {
-        ImGui::SameLine();
-        ImGui::AlignTextToFramePadding();
         if (update_ == UpdateState::Failed) {
-            ImGui::NewLine();
             coloured(kWarning, update_message_);
         } else {
-            ImGui::TextColored(kQuiet, "%s", update_message_.c_str());
+            // Beside the button where it fits, else wrapped below it.
+            if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + ImGui::CalcTextSize(update_message_.c_str()).x <=
+                ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) {
+                ImGui::SameLine();
+                ImGui::AlignTextToFramePadding();
+            }
+            quiet(update_message_);
         }
     }
 }
@@ -938,7 +1273,10 @@ void App::draw() {
         Game& g = games_.front();
         const bool focus_primary = !busy_ && std::exchange(g.drawn, g.screen) != g.screen;
         draw_one(focus_primary);
+        draw_stop_preparing();
     }
+
+    if (!open_failure_.empty()) coloured(kWarning, open_failure_);
 
     // The update line at the bottom.
     const float line = ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y * 2;
@@ -957,7 +1295,7 @@ void App::draw_one(bool focus_primary) {
         case Screen::Starting: wrapped("Checking the download and your " + kit.input_noun + "..."); break;
         case Screen::NeedDisc:
             if (!g.notice.empty()) {
-                coloured(kWarning, g.notice);
+                coloured(g.notice_good ? kGood : kWarning, g.notice);
                 ImGui::Spacing();
             }
             ImGui::BeginDisabled(busy_);
@@ -969,35 +1307,37 @@ void App::draw_one(bool focus_primary) {
             if (!g.notice.empty()) wrapped(g.notice);
             const auto [label, fraction] = build_progress(kit, build_);
             ImGui::Spacing();
-            wrapped("Building the game from your " + kit.input_noun + ". This happens once (and after an update): a few minutes, up to 15 on a slower PC.");
+            wrapped("Building the game from your " + kit.input_noun + ". This happens once (and after an update): " + kit.build_time + ".");
             ImGui::Spacing();
             ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
             ImGui::Spacing();
-            ImGui::TextColored(kQuiet, "Your game files never leave your PC. Closing this window stops the build.");
+            quiet("Your game files never leave this computer. Closing this window stops the build.");
             break;
         }
         case Screen::BuildFailed:
             coloured(kWarning, g.failure);
+            if (!g.notice.empty() && !g.notice_good) coloured(kWarning, g.notice);  // a disc dropped here and refused
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
             if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (g.disc) {
                 if (big_button("Try again")) request_build(0, true);
-                ImGui::SameLine();
+                same_line_if_fits("Show build.log", true);
             }
-            if (big_button("Show build.log")) open_with_system(kit.build_log());
+            if (big_button("Show build.log")) show_file(kit.build_log());
             ImGui::Spacing();
             draw_disc_prompt();
             ImGui::EndDisabled();
             break;
         case Screen::Ready: {
-            if (!g.notice.empty()) coloured(kGood, g.notice);
+            // (A disc dropped here and refused is a warning; the game stays ready.)
+            if (!g.notice.empty()) coloured(g.notice_good ? kGood : kWarning, g.notice);
             if (const ShaderPreparation shaders = build_.shaders; kit.prepare_shaders && shaders != ShaderPreparation::NotRequested) {
                 ImGui::TextColored(kQuiet, "%s", shaders == ShaderPreparation::Ready ? "Shader preparation finished." : "Shader preparation was skipped.");
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Show build.log")) open_with_system(kit.build_log());
+                if (ImGui::SmallButton("Show build.log")) show_file(kit.build_log());
             }
-            if (g.disc) ImGui::TextColored(kQuiet, "%s: %s", capitalised(kit.input_noun).c_str(), show(*g.disc).c_str());
+            if (g.disc) quiet(capitalised(kit.input_noun) + ": " + show(*g.disc));
             ImGui::Spacing();
             ImGui::BeginDisabled(busy_);
             ImGui::PushFont(nullptr, style.FontSizeBase * 1.4f);
@@ -1006,13 +1346,13 @@ void App::draw_one(bool focus_primary) {
             ImGui::PopFont();
             ImGui::Spacing();
             if (ImGui::Button(another_label(kit).c_str())) choose_disc(0);
-            ImGui::SameLine();
+            same_line_if_fits("Build again from scratch");
             if (ImGui::Button("Build again from scratch")) {
                 g.notice.clear();
                 request_build(0, false);
             }
             if (!g.shortcut && shortcut_label()) {
-                ImGui::SameLine();
+                same_line_if_fits(shortcut_label());
                 if (ImGui::Button(shortcut_label())) {
                     const auto made = make_desktop_shortcut(kit);
                     g.shortcut = made.has_value();
@@ -1021,7 +1361,7 @@ void App::draw_one(bool focus_primary) {
             }
 #if defined(__APPLE__)
             if (g.disc && kit.ios && IosInstall::available(kit)) {
-                ImGui::SameLine();
+                same_line_if_fits("Play on iPad");
                 if (ImGui::Button("Play on iPad")) ios_.open(kit, *g.disc);
             }
 #endif
@@ -1033,6 +1373,7 @@ void App::draw_one(bool focus_primary) {
         case Screen::Playing: break;
         case Screen::GameFailed:
             coloured(kWarning, g.failure);
+            if (!g.notice.empty() && !g.notice_good) coloured(kWarning, g.notice);  // a disc dropped here and refused
             if (!g.errors.empty()) {
                 ImGui::TextColored(kQuiet, "The end of run-errors.log (send it with run.log when reporting a problem):");
                 const float room = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4;
@@ -1044,9 +1385,9 @@ void App::draw_one(bool focus_primary) {
             ImGui::BeginDisabled(busy_);
             if (focus_primary) ImGui::SetKeyboardFocusHere();
             if (big_button("Play again")) play(0);
-            ImGui::SameLine();
+            same_line_if_fits(another_label(kit).c_str(), true);
             if (big_button(another_label(kit).c_str())) choose_disc(0);
-            ImGui::SameLine();
+            same_line_if_fits("Quit", true);
             if (big_button("Quit")) quit_ = true;
             draw_crash_report(g, 0);
             ImGui::EndDisabled();
@@ -1058,19 +1399,16 @@ void App::draw_one(bool focus_primary) {
 void App::draw_list() {
     const ImGuiStyle& style = ImGui::GetStyle();
     const Kit& first = games_.front().kit;
-    if (disc_waits_ && building_ >= 0) coloured(kGood, "Your " + first.input_noun + " is checked when the build running is done.");
+    if (disc_waits_ && building_ >= 0) coloured(kGood, "The " + first.input_noun + " you chose is checked once the current build finishes.");
     else if (!list_notice_.empty()) coloured(list_notice_good_ ? kGood : kWarning, list_notice_);
-    else ImGui::TextColored(kQuiet, "Choose each game's %s, or drag one onto this window: the game it is gets set up.", first.input_noun.c_str());
+    else quiet("Choose each game's " + first.input_noun + ", or drag one onto this window: the game it is gets set up.");
+    draw_stop_preparing();
     if (no_dialog_) draw_path_box(first);
     if (first.library_scan) {
         ImGui::BeginDisabled(busy_ || building_ >= 0 || playing_ >= 0);
         if (ImGui::Button("Scan a folder for discs")) choose_scan_folder();
         ImGui::EndDisabled();
-        if (!scan_notice_.empty()) {
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextColored(scan_notice_good_ ? kQuiet : kWarning, "%s", scan_notice_.c_str());
-        }
+        if (!scan_notice_.empty()) coloured(scan_notice_good_ ? kQuiet : kWarning, scan_notice_);  // a path: wrapped below
     }
     ImGui::Spacing();
     const float line = ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y * 2;
@@ -1084,7 +1422,22 @@ void App::draw_list() {
         }
         draw_row(i);
     }
+    // At the default size a list of games could end below the window (Toy Racer's "Choose your
+    // disc" half hidden): once every game is checked, the window grows to show the whole list,
+    // within the screen's room, one time only (a size the player chooses after that is kept).
+    const float overflow = ImGui::GetCursorPosY() - ImGui::GetWindowHeight();
     ImGui::EndChild();
+    const bool checked = std::none_of(games_.begin(), games_.end(), [](const Game& g) { return g.screen == Screen::Starting; });
+    if (checked && !fitted_list_) {
+        fitted_list_ = true;
+        int w = 0, h = 0;
+        SDL_Rect usable{};
+        if (overflow > 0 && SDL_GetWindowSize(window_, &w, &h) && SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable)) {
+            const int wanted = h + static_cast<int>(overflow + style.ItemSpacing.y * 2 + 0.5f);
+            const int most = usable.h - usable.h / 10;  // the title bar and some margin
+            if (std::min(wanted, most) > h) SDL_SetWindowSize(window_, w, std::min(wanted, most));
+        }
+    }
 }
 
 void App::draw_row(std::size_t index) {
@@ -1129,16 +1482,16 @@ void App::draw_row(std::size_t index) {
     switch (g.screen) {
         case Screen::Starting: break;
         case Screen::NeedDisc:
-            ImGui::TextColored(kQuiet, "%s", ("Built from your own " + kit.input_noun + ": " + kit.wanted() + ".").c_str());
+            quiet("Built from your own " + kit.input_noun + ": " + kit.wanted() + ".");
             if (focus) ImGui::SetKeyboardFocusHere();
             if (ImGui::Button(choose_label(kit).c_str())) choose_disc(index);
             if (const char* folder = folder_label(kit)) {
-                ImGui::SameLine();
+                same_line_if_fits(folder);
                 if (ImGui::Button(folder)) choose_disc(index, true);
             }
             // library_scan: what the scan found for it.
             if (!g.found.empty()) {
-                ImGui::TextColored(kQuiet, "Found: %s", show(g.found.front()).c_str());
+                quiet("Found: " + show(g.found.front()));
                 ImGui::BeginDisabled(!idle);
                 if (ImGui::Button("Use the disc found")) offer_disc(g.found.front(), static_cast<int>(index));
                 ImGui::EndDisabled();
@@ -1158,7 +1511,7 @@ void App::draw_row(std::size_t index) {
             if (!g.notice.empty()) wrapped(g.notice);
             const auto [label, fraction] = build_progress(kit, build_);
             ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
-            ImGui::TextColored(kQuiet, "A few minutes, up to 15 on a slower PC. Your game files never leave your PC. Closing this window stops the build.");
+            quiet(capitalised(kit.build_time) + ". Your game files never leave this computer. Closing this window stops the build.");
             break;
         }
         case Screen::BuildFailed:
@@ -1167,14 +1520,14 @@ void App::draw_row(std::size_t index) {
             ImGui::BeginDisabled(!g.disc || queued);
             if (ImGui::Button("Try again")) request_build(index, true);
             ImGui::EndDisabled();
-            ImGui::SameLine();
-            if (ImGui::Button("Show build.log")) open_with_system(kit.build_log());
+            same_line_if_fits("Show build.log");
+            if (ImGui::Button("Show build.log")) show_file(kit.build_log());
             same_line_if_fits(another_label(kit).c_str());
             if (ImGui::Button(another_label(kit).c_str())) choose_disc(index);
             remove_button();
             break;
         case Screen::Ready: {
-            if (g.disc) ImGui::TextColored(kQuiet, "%s: %s", capitalised(kit.input_noun).c_str(), show(*g.disc).c_str());
+            if (g.disc) quiet(capitalised(kit.input_noun) + ": " + show(*g.disc));
             ImGui::BeginDisabled(!idle);
             if (focus) ImGui::SetKeyboardFocusHere();
             if (big_button("  Play  ")) play(index);
@@ -1245,6 +1598,12 @@ void App::draw_row(std::size_t index) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1) {
+        const std::string_view mode = argv[1];
+        if (mode == "--recomplauncher-prepare" || mode == "--recomplauncher-play")
+            return recomplauncher_main(mode == "--recomplauncher-prepare", argc, argv);
+    }
+
     // `--game <name>`: a game's own shortcut, in a download of several.
     std::string wanted_game;
     for (int i = 1; i + 1 < argc; ++i)
@@ -1301,8 +1660,13 @@ int main(int argc, char** argv) {
     // (Linux, where most desktops have one of them).
     std::vector<std::string> fonts;
 #if defined(_WIN32)
-    for (const char* name : {"SystemRoot", "windir"})  // SDL's lookup minds the case
-        if (const char* windows = SDL_getenv(name)) fonts.push_back(std::string(windows) + "\\Fonts\\segoeui.ttf");
+    // The Windows folder as Windows itself says it: SDL_getenv minds the case, and a launcher started
+    // from Git Bash or MSYS has SYSTEMROOT and WINDIR only, so Segoe UI went unfound and the pixel font
+    // (larger, clipped) was used. The environment (looked up without case) and C:/Windows after it.
+    if (const fs::path folder = system_fonts_folder(); !folder.empty()) fonts.push_back(show(folder / "segoeui.ttf"));
+    for (const char* name : {"SystemRoot", "windir"})
+        if (const std::string windows = environment(name); !windows.empty()) fonts.push_back(windows + "\\Fonts\\segoeui.ttf");
+    fonts.emplace_back("C:\\Windows\\Fonts\\segoeui.ttf");
 #elif defined(__APPLE__)
     fonts = {"/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc", "/Library/Fonts/Arial Unicode.ttf"};
 #else

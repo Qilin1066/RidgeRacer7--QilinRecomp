@@ -106,7 +106,7 @@ void command_buffer_callback(Cpu& c) {
     uint32_t next = ((current - io) / kPiece + 1) * kPiece;
     if (next + kPiece > g.command_size) next = 0;
     const uint32_t begin = next ? next : kKeptBack, end = next + kPiece - 4;
-    if (static_cast<uint32_t>(c.r[4]) * 4 > end - begin) {
+    if (uint64_t{static_cast<uint32_t>(c.r[4])} * 4 > end - begin) {  // (in 64 bits: a count of 2^30 or more wrapped to room)
         c.r[3] = kInvalidValue;
         return;
     }
@@ -228,6 +228,15 @@ void cellGcmSetDisplayBuffer(Cpu& c) {
         c.r[3] = kFailure;
         return;
     }
+    // A picture that isn't in local memory, or whose rows don't hold its width, is refused: the flip read it from there
+    // unchecked (past local memory's end into uncommitted pages), and a 0 by 0 one set a 0 by 0 display.
+    const uint32_t offset = static_cast<uint32_t>(c.r[4]), pitch = static_cast<uint32_t>(c.r[5]);
+    const uint32_t width = static_cast<uint32_t>(c.r[6]), height = static_cast<uint32_t>(c.r[7]);
+    if (!width || !height || uint64_t{pitch} < uint64_t{width} * 4 ||
+        uint64_t{offset} + uint64_t{pitch} * (height - 1) + uint64_t{width} * 4 > kRsxLocalSize) {
+        c.r[3] = kInvalidValue;
+        return;
+    }
     const std::lock_guard lock(g.mutex);
     g.displays[id] = {static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]), true};
     renderer_set_display_size(static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]));
@@ -250,8 +259,18 @@ void cellGcmSetTile(Cpu& c) {
     const uint32_t index = static_cast<uint32_t>(c.r[3]);
     const Tile tile{static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(c.r[5]), static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(c.r[7]),
                     static_cast<uint32_t>(c.r[8]),  static_cast<uint32_t>(c.r[9]), static_cast<uint32_t>(c.r[10]), true};
-    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly.
-    if (index >= kTiles || tile.base >= 800 || tile.bank >= 4 || (tile.offset & 0xffff) || (tile.size & 0xffff) || (tile.pitch & 0xff) || tile.location > 1 || tile.compression > 12)
+    // What the library refuses is not all known here, so anything out of the ordinary stops the game rather than be let through or refused wrongly;
+    // but an index past the tiles is its value error (as cellGcmSetInvalidateTile answers), and an offset, size or pitch off its
+    // alignment its alignment error.
+    if (index >= kTiles) {
+        c.r[3] = kInvalidValue;
+        return;
+    }
+    if ((tile.offset & 0xffff) || (tile.size & 0xffff) || (tile.pitch & 0xff)) {
+        c.r[3] = kInvalidAlignment;
+        return;
+    }
+    if (tile.base >= 800 || tile.bank >= 4 || tile.location > 1 || tile.compression > 12)
         qilin::rt::fatal("cellGcmSetTile(%u, location %u, offset %#x, size %#x, pitch %#x, compression %u, base %u, bank %u): parameters this runtime doesn't know the library's answer to",
                          index, tile.location, tile.offset, tile.size, tile.pitch, tile.compression, tile.base, tile.bank);
     const std::lock_guard lock(g.mutex);
@@ -313,7 +332,27 @@ std::atomic<uint64_t> g_vblanks{0};
 std::once_flag g_vblank_started;
 // The vertical blanks' clock: the nth at origin + n * 1001/60000 s.
 const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::steady_clock::now();
-std::chrono::steady_clock::time_point vblank_time(uint64_t n) { return g_vblank_origin + std::chrono::nanoseconds(n * 1001000000ull / 60); }
+// Three blanks take exactly 50,050,000 ns. Round each timestamp up so the clock reaches it
+// at the same nanosecond that next_vertical_blank() advances past it.
+constexpr int64_t kVblankCycleNs = 50'050'000;
+constexpr int64_t kBlanksPerCycle = 3;
+constexpr int64_t vblank_offset_ns(int64_t n) {
+    const int64_t cycles = n / kBlanksPerCycle;
+    const int64_t remainder = n % kBlanksPerCycle;
+    return cycles * kVblankCycleNs + (remainder * kVblankCycleNs + kBlanksPerCycle - 1) / kBlanksPerCycle;
+}
+constexpr uint64_t blank_after_ns(int64_t elapsed) {
+    const int64_t cycles = elapsed / kVblankCycleNs;
+    const int64_t remainder = elapsed % kVblankCycleNs;
+    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / kVblankCycleNs + 1);
+}
+static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
+static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
+static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);
+
+std::chrono::steady_clock::time_point vblank_time(uint64_t n) {
+    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n)));
+}
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
 std::atomic<uint64_t> g_vblank_count{0}, g_vblank_late_ns{0}, g_vblank_late_max_ns{0}, g_vblank_late_1ms{0};
@@ -355,8 +394,7 @@ void vblank_thread() {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
     // (From the next blank on the shared clock.)
-    const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    for (uint64_t n = static_cast<uint64_t>(since) * 60 / 1001000000ull + 1;; ++n) {
+    for (uint64_t n = next_vertical_blank();; ++n) {
         // Held while the settings menu pauses the game (pause.hpp), then on from the next blank, not catching up.
         if (hold_while_paused(HoldPoint::vertical_blank)) n = next_vertical_blank();
         sleep_until_precisely(vblank_time(n));  // (a plain sleep on Windows is late by up to a millisecond or more)
@@ -418,7 +456,7 @@ uint32_t flip_mode() {
 
 uint64_t next_vertical_blank() {
     const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    return static_cast<uint64_t>(since) * 60 / 1001000000ull + 1;
+    return blank_after_ns(since);
 }
 
 void wait_for_vertical_blank(uint64_t n) {

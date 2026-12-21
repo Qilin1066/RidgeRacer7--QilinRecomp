@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -43,16 +44,23 @@ struct Binding {
     enum Kind { kPad, kKey, kMouse } kind = kPad;
     uint32_t pad = 0;  // kPad: a qilin::host::PadButton bit
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
-    bool operator==(const Binding&) const = default;
+    bool operator==(const Binding&) const;
 };
+// A key as the player's keyboard layout names it, from the name the file keeps (SDL's scancode name, the US
+// layout's: "Z" is the key at that place, which is "W" on an AZERTY keyboard and "Y" on a QWERTZ one). The menu
+// passes one that asks SDL; empty: the file's name as it is (this file doesn't use SDL).
+using KeyLabel = std::function<std::string(const std::string&)>;
 // As the file writes it ("pad:A", "key:Space", "mouse"), and as the menu
-// shows it ("Pad A", "Space", "Mouse").
+// shows it ("Pad A", "Space", "Mouse"; a key by `key_label`).
 std::string binding_text(const Binding& b);
-std::string binding_label(const Binding& b);
+std::string binding_label(const Binding& b, const KeyLabel& key_label = {});
 // The pad buttons that can be bound, by the file's names (null if it isn't one).
 const char* pad_button_name(uint32_t bit);
-// Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F11 (full screen).
+// Keys kept for the program: Escape, F1 and AC Back (Android's Back: the menu), F3 (frame times), F9 (capture), F11
+// (full screen).
 bool key_reserved(const std::string& name);
+// Whether a key's name can be kept in the settings file, including aliases for SDL's punctuation keys.
+bool key_writable(const std::string& name);
 
 // The console languages the game's releases have between them, by the settings file's names, with the SDK's numbers
 // (CELL_SYSUTIL_LANG_). Every disc has English and Japanese; the European one (BCES00009) French, Spanish, German and
@@ -84,12 +92,14 @@ const ConsoleSettings& console_settings();
 
 struct Settings {
     // [display]
-    // A preset sets the enhancements (apply_preset): original, low-end or desktop. Keys after it in the file override it.
-    std::string preset = "original";
-    bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
+    // Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or with match_refresh, where the
+    // desktop's refresh isn't a multiple of 60 Hz, a mode switch to one that is.
+    bool fullscreen = false;
     std::string monitor;              // the display's name (empty: the main one)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
+    unsigned draw_distance = 1;       // game camera and scene depth limit, from the next start
     unsigned anisotropy = 1;          // texture filtering at least: 1 (the game's own), 2, 4, 8 or 16
     unsigned render_resolution = 1;   // the surfaces drawn 1-4 times the game's size each way (from the next start)
     // The picture's shape (from the next start): auto (the screen's, at least 16:9), 16:9 (the game's), 21:9
@@ -141,6 +151,14 @@ struct Settings {
 };
 
 Settings default_settings();
+// How to drive, for the menu's Controls page: nothing in the game or the port said which key accelerates (a player's
+// report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
+// `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a
+// new save's A (cross accelerates, square brakes; D and E put them on R2 and L2) and says the game's options change
+// it. The keys and pad buttons named are the ones `s` binds to those buttons now (keys by `key_label`). The start
+// hint's short form too.
+std::string driving_help(const Settings& s, int game_config, const KeyLabel& key_label = {});
+std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label = {});
 // The picture as the display takes it.
 qilin::host::Picture picture_of(const Settings& s);
 // The console's settings in the SDK's numbers.
@@ -152,9 +170,7 @@ bool parse_settings(const std::string& text, Settings& out, std::string& error);
 // The same, reading on past problems: each bad line said in `errors` and left
 // out (its setting stays the default), every good one kept.
 Settings parse_settings_keeping_going(const std::string& text, std::vector<std::string>& errors);
-// Sets a preset's enhancements, and its name: original (the game's own picture), low-end (the same: a Raspberry Pi
-// 4-class board), desktop (twice the game's resolution, 16x anisotropic filtering). False for an unknown name.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // The file's text for the given settings, with comments explaining each part.
 std::string settings_text(const Settings& s);
 
@@ -172,6 +188,9 @@ void hud_insets(const Settings& s, float& across, float& down);
 // added to `problems` (for the screen) and the log. A file that is there but
 // can't be read at all stops the program, so that it isn't overwritten.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
+// The file's bytes as the text parse_settings reads: UTF-16 (with its byte-order mark, either order, as Notepad's
+// "Unicode" saves it) made UTF-8, and line ends of CR alone (an old Mac editor's) or CR LF made LF. Others as they are.
+std::string settings_text_from_file(const std::string& bytes);
 // Write it back (through a temporary file, flushed to the disk before it
 // takes the old one's place, so a failure leaves the old one); false if it
 // can't be written.

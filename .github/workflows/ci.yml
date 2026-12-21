@@ -7,10 +7,11 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch (or pull request) takes the place of the run before it.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 jobs:
   build:
@@ -65,6 +66,8 @@ jobs:
         run: cmake --build build --config Release --parallel
       - name: Test
         shell: bash
+        env:
+          QILIN_WINDOW_TESTS: 1  # the pads' test in a real window (a desktop's tests stay offscreen); CI has no desktop to disturb
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             # The Vulkan layer's and the pads' tests too: required here, not skipped (Toy Commander's way).

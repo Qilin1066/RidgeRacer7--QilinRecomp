@@ -37,13 +37,16 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <system_error>
 #include <vector>
 
 #include "audio_blocks.hpp"
@@ -58,14 +61,15 @@ namespace rr7 {
 
 namespace {
 
-using qilin::rt::fatal;
 using audio::kBlockSamples;
 
 // The library's errors (the SDK's CELL_AUDIO_ERROR_...).
-constexpr uint64_t kAlreadyInit = 0x80310701u, kNotInit = 0x80310707u, kParam = 0x80310704u, kPortFull = 0x80310705u, kPortAlreadyRun = 0x80310706u,
-                   kPortNotOpen = 0x80310708u, kPortNotRun = 0x8031070bu, kPortOpen = 0x8031070au;
+constexpr uint64_t kAlreadyInit = 0x80310701u, kAudioSystem = 0x80310702u, kNotInit = 0x80310703u, kParam = 0x80310704u,
+                   kPortFull = 0x80310705u, kPortAlreadyRun = 0x80310706u, kPortNotOpen = 0x80310707u,
+                   kPortNotRun = 0x80310708u, kTransferEvent = 0x80310709u, kSharedMemory = 0x8031070bu;
 constexpr uint32_t kPorts = 8, kRate = 48000;
 constexpr uint32_t kReady = 1, kRunning = 2, kClosed = 0x1010;
+constexpr uint64_t kInitialLevel = 0x1000, kNoRoute = 0x100000;
 // The card's queue aimed for: half its request (the queue is a saw-tooth, falling by a request at a time) and this
 // many blocks besides, which is what a late game may use up before the card runs dry (26.7 ms).
 constexpr double kCushionBlocks = 5;
@@ -74,14 +78,22 @@ struct Port {
     uint32_t status = kClosed;
     uint32_t channels = 0, blocks = 0;
     float level = 1.0f;
-    uint32_t buffer = 0, size = 0, read_index = 0;  // guest addresses; the read index is 8 bytes
+    uint32_t buffer = 0, capacity = 0, read_index = 0;
+    bool routed = false;
     bool answering = false;  // the game wrote the last block taken: the next is waited for
+
+    size_t block_size() const { return audio::block_bytes(std::max(1u, channels)); }
+    uint32_t size() const { return static_cast<uint32_t>(blocks * block_size()); }
+    // Open ports have a power-of-two block count.
+    uint32_t wrap_block_index(uint64_t index) const { return static_cast<uint32_t>(index) & (blocks - 1); }
 };
 
 std::mutex g_mutex;
 bool g_initialised = false;
 std::array<Port, kPorts> g_ports;
-std::vector<uint64_t> g_notify;  // the keys of the queues to tell
+uint32_t g_running_ports = 0;  // one bit per running port, maintained under g_mutex
+struct Notification { uint64_t key; uint32_t queue; };
+std::vector<Notification> g_notify;
 std::function<std::unique_ptr<qilin::host::AudioOut>()> g_output;
 // The volume asked for (set_audio_volume): its percent and the muted bit in one word, for the mixer to compare.
 std::atomic<uint32_t> g_volume{100};
@@ -89,15 +101,20 @@ bool g_output_set = false;
 std::once_flag g_started;
 const bool g_verbose = std::getenv("RR7_AUDIO_VERBOSE") != nullptr;
 
-uint8_t* block_of(const Port& port) {
-    const uint64_t index = load64(port.read_index) % port.blocks;
-    return guest_memory() + port.buffer + static_cast<uint32_t>(index * audio::block_bytes(port.channels));
+bool guest_span(uint32_t address, uint32_t size) {
+    return address && uint64_t{address} + size <= (uint64_t{1} << 32);
+}
+
+uint8_t* block_of(const Port& port, uint64_t index) {
+    return guest_memory() + port.buffer + static_cast<uint32_t>(index * port.block_size());
 }
 
 // Whether every running port the game answers has its next block written (under g_mutex).
 bool blocks_ready() {
-    for (const Port& port : g_ports)
-        if (port.status == kRunning && port.answering && !audio::written(block_of(port), audio::block_bytes(port.channels))) return false;
+    for (auto ports = g_running_ports; ports; ports &= ports - 1) {
+        const Port& port = g_ports[std::countr_zero(ports)];
+        if (port.answering && !audio::written(block_of(port, port.wrap_block_index(load64(port.read_index))), port.block_size())) return false;
+    }
     return true;
 }
 
@@ -125,31 +142,37 @@ void log_counts(const char* when, const Counts& c) {
                    ull{c.underruns}, ull{c.short_frames}, ull{c.resyncs}, ull{c.clipped});
 }
 
-// One period: every running port's next block, mixed and marked as taken; then the events (to the queues in
-// `notify`, which is the mixer's own, kept from period to period). Returns how many blocks were taken unwritten from
-// ports whose game had been answering (the game missed its time).
-uint32_t take_blocks(std::array<float, kBlockSamples * 2>& mix, std::vector<uint64_t>& notify) {
-    mix.fill(0.0f);
+struct TakenBlock {
     uint32_t missed = 0;
-    {
-        const std::lock_guard lock(g_mutex);
-        for (Port& port : g_ports) {
-            if (port.status != kRunning) continue;
-            const size_t bytes = audio::block_bytes(port.channels);
-            uint8_t* const block = block_of(port);
-            const bool written = audio::written(block, bytes);
-            if (written) audio::mix_block(block, port.channels, port.level, mix.data());
-            else if (port.answering) ++missed;
-            port.answering = written;
-            audio::mark_unwritten(block, bytes);
-            store64(port.read_index, (load64(port.read_index) + 1) % port.blocks);
+    bool mixed = false;
+};
+
+// One period: take the running ports' next blocks and notify the game. Under g_mutex.
+TakenBlock take_blocks(std::array<double, kBlockSamples * 2>& mix) {
+    TakenBlock taken;
+    if (!g_initialised) return taken;
+    for (auto ports = g_running_ports; ports; ports &= ports - 1) {
+        Port& port = g_ports[std::countr_zero(ports)];
+        const size_t bytes = port.block_size();
+        const uint32_t index = port.wrap_block_index(load64(port.read_index));
+        uint8_t* const block = block_of(port, index);
+        const bool written = port.channels && audio::written(block, bytes);
+        if (written && port.routed && port.level != 0.0f) {
+            if (taken.mixed) audio::mix_block(block, port.channels, port.level, mix.data());
+            else {
+                audio::mix_block<false>(block, port.channels, port.level, mix.data());
+                taken.mixed = true;
+            }
         }
-        notify.assign(g_notify.begin(), g_notify.end());
+        if (!written && port.answering) ++taken.missed;
+        port.answering = written;
+        audio::mark_unwritten(block, bytes);
+        store64(port.read_index, port.wrap_block_index(index + 1));
     }
-    // The event's own words are not known here (the game's sound thread reads none of them: it only wakes).
-    for (const uint64_t key : notify)
-        if (const uint32_t queue = event_queue_by_key(key)) send_event(queue, {0, 0, 0, 0});
-    return missed;
+    // Keep event delivery ordered with quit and unsubscribe. send_event only enqueues or wakes a receiver;
+    // it does not wait on the guest.
+    for (const Notification& entry : g_notify) send_event(entry.queue, {0, 0, 0, 0});
+    return taken;
 }
 
 void mixer() {
@@ -157,7 +180,18 @@ void mixer() {
     const auto now_ns = [] { return int64_t{std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()}; };
     if (!qilin::host::set_audio_thread_priority(qilin::host::AudioThread::mixer))
         qilin::rt::log("sound: the system refused the mixer's thread a higher priority; it runs at the usual one");
-    const std::unique_ptr<qilin::host::AudioOut> out = g_output ? g_output() : nullptr;
+    const auto open = [] {
+        const std::lock_guard lock(g_mutex);
+        return g_output;
+    }();
+    std::unique_ptr<qilin::host::AudioOut> out;
+    if (open) {
+        try {
+            out = open();
+        } catch (const std::exception& error) {
+            qilin::rt::log("sound: could not open host audio: %s", error.what());
+        }
+    }
     const auto target_for = [](size_t frames) { return double(frames) / 2 + kCushionBlocks * kBlockSamples; };
     size_t pull = out ? out->pull_frames() : 0;
     uint32_t volume = g_volume.load(std::memory_order_relaxed);
@@ -179,9 +213,9 @@ void mixer() {
     else
         qilin::rt::log("sound: no output (RR7_QUIET): the ports are taken by the host's clock");
 
-    std::array<float, kBlockSamples * 2> mix{};
+    std::array<double, kBlockSamples * 2> mix{};
     std::array<int16_t, kBlockSamples * 2> samples{};
-    std::vector<uint64_t> notify;
+    static constexpr std::array<int16_t, kBlockSamples * 2> silence{};
     Counts second;
     int64_t next_report = now_ns() + 1'000'000'000;
     bool fade_in = false, prime = true;  // (the card's queue is primed with silence at the start, after a pause or a stall)
@@ -192,33 +226,41 @@ void mixer() {
         // a fade to silence first, and the schedule starts again afterwards, the first block faded in.
         if (pause_requested()) {
             if (out) out->fade_out();
-            if (hold_while_paused(HoldPoint::sound)) {
-                pacer.reset(now_ns());
-                fade_in = prime = true;
-                next_report = now_ns() + 1'000'000'000;
-            }
+            hold_while_paused(HoldPoint::sound);
+            // The fade still ran if the pause was released before this thread could park.
+            const int64_t resumed = now_ns();
+            pacer.reset(resumed);
+            fade_in = prime = true;
+            next_report = resumed + 1'000'000'000;
             continue;
         }
-        bool ready;
-        {
+        const int64_t woke_at = now_ns();
+        TakenBlock taken;
+        const auto step = [&] {
+            if (woke_at < pacer.due()) return pacer.step(woke_at, false);
             const std::lock_guard lock(g_mutex);
-            ready = blocks_ready();
-        }
-        const qilin::host::AudioPacer::Step step = pacer.step(now_ns(), ready);
+            const auto decision = pacer.step(woke_at, blocks_ready());
+            if (decision.kind == qilin::host::AudioPacer::Step::Kind::take) taken = take_blocks(mix);
+            return decision;
+        }();
         if (step.kind == qilin::host::AudioPacer::Step::Kind::wait) {
             qilin::host::sleep_precisely_until(Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(step.until))));
             continue;
         }
         if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
             volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
-        second.missed += take_blocks(mix, notify);
-        second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
+        second.missed += taken.missed;
+        const int16_t* pcm = silence.data();
+        if (taken.mixed) {
+            second.clipped += audio::to_s16(mix.data(), samples.data(), kBlockSamples, fade_in ? 1 : 0);
+            pcm = samples.data();
+        }
         fade_in = false;
         std::optional<double> queued;
         if (out) {
-            out->put(samples.data(), kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
+            out->put(pcm, kBlockSamples, prime ? static_cast<size_t>(config.target_frames) : 0);
             // (With no device playing, the blocks are taken by the host's clock alone, as with no output.)
-            if (out->playing()) queued = static_cast<double>(out->queued_frames());
+            if (const auto frames = out->queue_depth()) queued = static_cast<double>(*frames);
         }
         const int64_t now = now_ns();
         prime = pacer.taken(now, step.forced, queued);
@@ -262,9 +304,15 @@ void cellAudioInit(Cpu& c) {
         c.r[3] = kAlreadyInit;
         return;
     }
-    if (!g_output_set) fatal("the game starts the sound library, and this run has no sound output joined to it");
+    if (!g_output_set) { c.r[3] = kAudioSystem; return; }
+    try {
+        std::call_once(g_started, [] { std::thread(mixer).detach(); });
+    } catch (const std::system_error& error) {
+        qilin::rt::log("sound: could not start the mixer: %s", error.what());
+        c.r[3] = kAudioSystem;
+        return;
+    }
     g_initialised = true;
-    std::call_once(g_started, [] { std::thread(mixer).detach(); });
     c.r[3] = kOk;
 }
 void cellAudioQuit(Cpu& c) {
@@ -274,7 +322,7 @@ void cellAudioQuit(Cpu& c) {
         return;
     }
     for (Port& port : g_ports) port.status = kClosed;
-    g_notify.clear();
+    g_running_ports = 0;
     g_initialised = false;
     c.r[3] = kOk;
 }
@@ -287,30 +335,34 @@ void cellAudioPortOpen(Cpu& c) {
         c.r[3] = kNotInit;
         return;
     }
-    if (!param || !out) {
+    if (!guest_span(param, 32) || !guest_span(out, 4)) {
         c.r[3] = kParam;
         return;
     }
     const uint64_t channels = load64(param), blocks = load64(param + 8), attributes = load64(param + 16);
     const float level = std::bit_cast<float>(load32(param + 24));
-    if ((channels != 2 && channels != 8) || (blocks != 8 && blocks != 16 && blocks != 32))
-        fatal("cellAudioPortOpen: %llu channels in %llu blocks, which this runtime doesn't know the library's answer to", static_cast<unsigned long long>(channels),
-              static_cast<unsigned long long>(blocks));
-    // The attributes: bit 0x1000 says the level given is to be used (otherwise it is 1); others are not known here.
-    constexpr uint64_t kInitialLevel = 0x1000;
-    if (attributes & ~kInitialLevel) fatal("cellAudioPortOpen: attributes %#llx, some of which this runtime doesn't know", static_cast<unsigned long long>(attributes));
+    if ((channels != 0 && channels != 2 && channels != 8) || blocks < 2 || blocks > 32 || !std::has_single_bit(blocks)) {
+        c.r[3] = kParam;
+        return;
+    }
     for (uint32_t i = 0; i < kPorts; ++i) {
         Port& port = g_ports[i];
         if (port.status != kClosed) continue;
+        const auto size = static_cast<uint32_t>(blocks * audio::block_bytes(static_cast<uint32_t>(std::max(uint64_t{1}, channels))));
+        if (port.capacity < size) {
+            const uint32_t buffer = try_allocate(size + (port.read_index ? 0u : 8u), 0x10000);
+            if (!buffer) {
+                c.r[3] = kSharedMemory;
+                return;
+            }
+            port.buffer = buffer;
+            port.capacity = size;
+            if (!port.read_index) port.read_index = buffer + size;
+        }
         port.channels = static_cast<uint32_t>(channels);
         port.blocks = static_cast<uint32_t>(blocks);
-        port.level = (attributes & kInitialLevel) ? level : 1.0f;
-        const uint32_t size = port.blocks * static_cast<uint32_t>(audio::block_bytes(port.channels));
-        if (port.size < size) {  // (a port opened again in a size it had before uses the same memory)
-            port.buffer = allocate(size, 0x10000);
-            port.size = size;
-        }
-        if (!port.read_index) port.read_index = allocate(8, 8);
+        port.routed = (attributes & kNoRoute) == 0;
+        port.level = (attributes & kInitialLevel) && std::isfinite(level) && level >= 0.0f ? level : 1.0f;
         audio::mark_unwritten(guest_memory() + port.buffer, size);  // (no block written yet: audio_blocks.hpp)
         store64(port.read_index, 0);
         port.answering = false;
@@ -343,16 +395,18 @@ Port* open_port(Cpu& c) {
 // cellAudioGetPortConfig(port, CellAudioPortConfig* config): where the read index is, the port's status (1 ready, 2
 // running), its channels and blocks (8 bytes each), its buffer's size and address.
 void cellAudioGetPortConfig(Cpu& c) {
-    const uint32_t config = static_cast<uint32_t>(c.r[4]);
+    const uint32_t number = static_cast<uint32_t>(c.r[3]), config = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
-    const Port* port = open_port(c);
-    if (!port) return;
-    store32(config, port->read_index);
-    store32(config + 4, port->status);
-    store64(config + 8, port->channels);
-    store64(config + 16, port->blocks);
-    store32(config + 24, port->blocks * static_cast<uint32_t>(audio::block_bytes(port->channels)));
-    store32(config + 28, port->buffer);
+    if (!g_initialised) { c.r[3] = kNotInit; return; }
+    if (number >= kPorts || !guest_span(config, 32)) { c.r[3] = kParam; return; }
+    const Port& port = g_ports[number];
+    const bool open = port.status != kClosed;
+    store32(config, open ? port.read_index : 0);
+    store32(config + 4, port.status);
+    store64(config + 8, open ? port.channels : 0);
+    store64(config + 16, open ? port.blocks : 0);
+    store32(config + 24, open ? port.size() : 0);
+    store32(config + 28, open ? port.buffer : 0);
     c.r[3] = kOk;
 }
 
@@ -365,19 +419,24 @@ void cellAudioPortStart(Cpu& c) {
         c.r[3] = kPortAlreadyRun;
         return;
     }
+    audio::mark_unwritten(guest_memory() + port->buffer, port->size());
     port->status = kRunning;
+    g_running_ports |= 1u << (port - g_ports.data());
     port->answering = false;  // (until the game is seen to write a block)
     c.r[3] = kOk;
 }
 void cellAudioPortStop(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    Port* port = open_port(c);
-    if (!port) return;
-    if (port->status != kRunning) {
+    const uint32_t number = static_cast<uint32_t>(c.r[3]);
+    if (!g_initialised) { c.r[3] = kNotInit; return; }
+    if (number >= kPorts) { c.r[3] = kParam; return; }
+    Port& port = g_ports[number];
+    if (port.status != kRunning) {
         c.r[3] = kPortNotRun;
         return;
     }
-    port->status = kReady;
+    port.status = kReady;
+    g_running_ports &= ~(1u << number);
     c.r[3] = kOk;
 }
 void cellAudioPortClose(Cpu& c) {
@@ -385,6 +444,16 @@ void cellAudioPortClose(Cpu& c) {
     Port* port = open_port(c);
     if (!port) return;
     port->status = kClosed;
+    g_running_ports &= ~(1u << (port - g_ports.data()));
+    c.r[3] = kOk;
+}
+
+void cellAudioSetPortLevel(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    Port* port = open_port(c);
+    if (!port) return;
+    const float level = static_cast<float>(c.f[1]);
+    if (std::isfinite(level) && level >= 0.0f) port->level = level;
     c.r[3] = kOk;
 }
 
@@ -396,11 +465,15 @@ void cellAudioSetNotifyEventQueue(Cpu& c) {
         c.r[3] = kNotInit;
         return;
     }
-    if (std::ranges::find(g_notify, c.r[3]) != g_notify.end()) {
-        c.r[3] = kPortOpen;  // (already set: the library's own code for that isn't known here, and this one is not seen by the game)
+    const uint64_t key = c.r[3];
+    const uint32_t queue = event_queue_by_key(key);
+    const auto existing = std::ranges::find(g_notify, key, &Notification::key);
+    if (!queue || (existing != g_notify.end() && existing->queue == queue)) {
+        c.r[3] = kTransferEvent;
         return;
     }
-    g_notify.push_back(c.r[3]);
+    if (existing != g_notify.end()) existing->queue = queue;
+    else g_notify.push_back({key, queue});
     c.r[3] = kOk;
 }
 void cellAudioRemoveNotifyEventQueue(Cpu& c) {
@@ -409,11 +482,12 @@ void cellAudioRemoveNotifyEventQueue(Cpu& c) {
         c.r[3] = kNotInit;
         return;
     }
-    if (std::erase(g_notify, c.r[3]) == 0) {
-        c.r[3] = kParam;
-        return;
-    }
-    c.r[3] = kOk;
+    const uint64_t key = c.r[3];
+    const uint32_t queue = event_queue_by_key(key);
+    const auto existing = std::ranges::find(g_notify, key, &Notification::key);
+    const bool registered = queue && existing != g_notify.end() && existing->queue == queue;
+    if (existing != g_notify.end()) g_notify.erase(existing);
+    c.r[3] = registered ? kOk : kTransferEvent;
 }
 
 constexpr NativeImport kImports[] = {
@@ -424,6 +498,7 @@ constexpr NativeImport kImports[] = {
     {"cellAudio", "cellAudioPortStart", cellAudioPortStart},
     {"cellAudio", "cellAudioPortStop", cellAudioPortStop},
     {"cellAudio", "cellAudioPortClose", cellAudioPortClose},
+    {"cellAudio", "cellAudioSetPortLevel", cellAudioSetPortLevel},
     {"cellAudio", "cellAudioSetNotifyEventQueue", cellAudioSetNotifyEventQueue},
     {"cellAudio", "cellAudioRemoveNotifyEventQueue", cellAudioRemoveNotifyEventQueue},
 };

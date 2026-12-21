@@ -6,9 +6,6 @@
 // Its DRM part answers for downloadable content (title.hpp, fs.cpp): the
 // copy RPCS3 decrypted is the licence.
 //
-// So far only the library's start is here. Each further function stops
-// the game by name when it is first called, to be given its offline answer
-// then.
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -23,7 +20,10 @@ namespace rr7 {
 namespace {
 
 // The library's errors (the SDK's SCE_NP_ERROR_...).
-constexpr uint64_t kNotInitialised = 0x8002aa01u, kAlreadyInitialised = 0x8002aa02u;
+constexpr uint64_t kNotInitialised = 0x8002aa01u, kAlreadyInitialised = 0x8002aa02u,
+                   kInvalidArgument = 0x8002aa03u, kOffline = 0x8002aa0cu,
+                   kInsufficientBuffer = 0x8002aa0fu;
+constexpr uint32_t kMinimumPool = 128 * 1024;
 
 std::mutex g_mutex;
 bool g_initialised = false;
@@ -36,10 +36,17 @@ std::string guest_string(uint32_t address, size_t most) {
 // sceNpInit(the size of a pool of memory for the library, the pool)
 void sceNpInit(Cpu& c) {
     const uint32_t size = static_cast<uint32_t>(c.r[3]), pool = static_cast<uint32_t>(c.r[4]);
-    if (!pool || size < 128 * 1024) qilin::rt::fatal("sceNpInit: a pool of %u bytes at %08x, which the library refuses (its answer isn't known here)", size, pool);
     const std::lock_guard lock(g_mutex);
     if (g_initialised) {
         c.r[3] = kAlreadyInitialised;
+        return;
+    }
+    if (pool == 0 || size == 0 || uint64_t{pool} + size > (uint64_t{1} << 32)) {
+        c.r[3] = kInvalidArgument;
+        return;
+    }
+    if (size < kMinimumPool) {
+        c.r[3] = kInsufficientBuffer;
         return;
     }
     g_initialised = true;
@@ -65,9 +72,21 @@ void sceNpManagerGetStatus(Cpu& c) {
         c.r[3] = kNotInitialised;
         return;
     }
-    if (!out) qilin::rt::fatal("sceNpManagerGetStatus: no place for the status (the library's answer isn't known here)");
+    if (!out || out > UINT32_MAX - 3) {
+        c.r[3] = kInvalidArgument;
+        return;
+    }
     store32(out, static_cast<uint32_t>(-1));
     c.r[3] = kOk;
+}
+
+void offline_account_query(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    if (!g_initialised) {
+        c.r[3] = kNotInitialised;
+        return;
+    }
+    c.r[3] = static_cast<uint32_t>(c.r[3]) == 0 ? kInvalidArgument : kOffline;
 }
 
 // sceNpDrmIsAvailable(const SceNpDrmKey* the content's key, const char* path): whether the EDAT file at `path` can be
@@ -87,6 +106,10 @@ void sceNpDrmIsAvailable(Cpu& c) {
 constexpr NativeImport kImports[] = {
     {"sceNp", "sceNpDrmIsAvailable", sceNpDrmIsAvailable},
     {"sceNp", "sceNpManagerGetStatus", sceNpManagerGetStatus},
+    {"sceNp", "sceNpManagerGetNetworkTime", offline_account_query},
+    {"sceNp", "sceNpManagerGetOnlineId", offline_account_query},
+    {"sceNp", "sceNpManagerGetNpId", offline_account_query},
+    {"sceNp", "sceNpManagerGetPsHandle", offline_account_query},
     {"sceNp", "sceNpInit", sceNpInit},
     {"sceNp", "sceNpTerm", sceNpTerm},
 };

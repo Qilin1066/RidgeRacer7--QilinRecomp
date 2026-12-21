@@ -14,6 +14,9 @@ namespace qilin::rt {
 namespace {
 
 constexpr size_t kSpace = size_t{1} << 32;
+// Reserved past the 4 GiB and never committed: an access that runs off the end of guest memory (a vector or a block of
+// bytes from just below 4 GiB) faults there, rather than reaching whatever of the host's lies beyond it.
+constexpr size_t kGuard = size_t{1} << 16;
 
 size_t page_size() {
 #if defined(_WIN32)
@@ -29,9 +32,9 @@ size_t page_size() {
 
 AddressSpace::AddressSpace() {
 #if defined(_WIN32)
-    base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_NOACCESS));
+    base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace + kGuard, MEM_RESERVE, PAGE_NOACCESS));
 #else
-    void* p = mmap(nullptr, kSpace, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void* p = mmap(nullptr, kSpace + kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
 #endif
 }
@@ -41,7 +44,7 @@ AddressSpace::~AddressSpace() {
 #if defined(_WIN32)
     VirtualFree(base_, 0, MEM_RELEASE);
 #else
-    munmap(base_, kSpace);
+    munmap(base_, kSpace + kGuard);
 #endif
 }
 

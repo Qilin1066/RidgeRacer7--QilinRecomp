@@ -22,10 +22,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +51,11 @@ public:
     std::vector<std::string> take_notes();
     // For the test: the device stops asking for sound, as an unplugged one does.
     void stop_device_for_test();
+    // SDL removed device `which` (its event watch, any thread): if the stream plays on it, the next look opens the
+    // system's default (as Billy Hatcher's).
+    void device_removed(uint32_t which);
+    // For the test: the device the stream plays on (SDL's id, 0 with none).
+    uint32_t stream_device_for_test() const { return static_cast<uint32_t>(device_state_.load(std::memory_order_acquire)); }
     // The playback devices' names now, for a menu to offer.
     static std::vector<std::string> playback_devices();
     // The device in use, by its name ("" when it's the system's default).
@@ -74,6 +82,8 @@ public:
     // queued with them, to make that many (the producer asks for it at its start, after a pause, after a stall).
     void put(const int16_t* left_right, size_t frames, size_t prime_frames = 0);
     size_t queued_frames();
+    // Available only while the queue depth can be read from the playback device.
+    std::optional<size_t> queue_depth();
     // How much the card takes at a time, in this stream's frames: its last request, or its buffer's size until then.
     size_t pull_frames() const;
     // Before a pause: a ramp from the last sample put down to silence (so the stop doesn't click); the card running
@@ -91,7 +101,7 @@ public:
 private:
     bool open();
     bool unavailable(const char* why);
-    void lost(const char* why);
+    void lost(const char* why, bool sdl_failed = true);
     bool ready();
 
     std::string wanted_;  // the device asked for by name ("": the default)
@@ -114,14 +124,21 @@ private:
     unsigned rate_ = 0;
     double smoothed_ms_ = kTargetMs, ratio_ = 1.0;  // the guest thread's own
     std::vector<int16_t> silence_;
-    std::atomic<uint64_t> sum_us_{0};
-    std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000};
+    // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on taking the
+    // sound and dropping it (SDL's zombie device), so its card never stops asking: SDL says so only by an event
+    // (audio.cpp's removal_watch). Bit 32 records removal of the ID in the low word.
+    std::atomic<uint64_t> device_state_{0};
+    std::mutex stats_mutex_;
+    uint64_t sum_us_ = 0;
+    uint32_t max_us_ = 0, pushes_ = 0, empty_ = 0, dropped_ = 0;
+    std::atomic<uint32_t> ratio_ppm_{1000000};
 };
 
 // The playback speed for a queue of `smoothed_ms` against `target_ms`: up to
 // 0.5% faster when over, slower when under; 0.4% per target's worth of error,
 // so 40 ms too much drains in about 10 s.
 inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
+    if (!std::isfinite(smoothed_ms) || !std::isfinite(target_ms) || target_ms <= 0.0) return 1.0;
     const double err = (smoothed_ms - target_ms) / target_ms;
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }

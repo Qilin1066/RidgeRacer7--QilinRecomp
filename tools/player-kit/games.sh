@@ -7,7 +7,7 @@
 game=ridgeracer7
 REPO="Qilin1066/RidgeRacer7--QilinRecomp"
 TITLE="Ridge Racer 7"; PACKAGE="RidgeRacer7--QilinRecomp"; EXE="ridgeracer7.exe"; BOOT="EBOOT.elf"
-# `build` is identify.cpp's downloads' name, which takes both releases (each SupportedBuild's `download`).
+# `build` is identify.cpp's downloads' name, which takes every supported release (each SupportedBuild's `download`).
 BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001, BLJS10001, BCAS20001 or BCES00009"; DISC_VERSION=""
 RELEASE="any region's disc: the USA's (BLUS30001), Japan's (BLJS10001), Asia's (BCAS20001) or Europe's (BCES00009)"
 STUDIO="Namco Bandai Games, PlayStation 3, 2006"
@@ -16,11 +16,39 @@ FULL_TITLE="Ridge Racer 7"
 FILE_KB=2048
 COMPILE_MEMORY_MB=900
 # Fills a template's @NAME@ places with the game's details.
-fill() {
-    sed -e "s|@GAME@|$game|g" -e "s|@FULL_TITLE@|$FULL_TITLE|g" -e "s|@TITLE@|$TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" -e "s|@EXE@|$EXE|g" \
-        -e "s|@BOOT@|$BOOT|g" -e "s|@BUILD_TITLE@|$BUILD_TITLE|g" -e "s|@RELEASE@|$RELEASE|g" -e "s|@STUDIO@|$STUDIO|g" \
-        -e "s|@REPO@|$REPO|g" -e "s|@COMPILE_MEMORY_MB@|$COMPILE_MEMORY_MB|g" "$1"
-}
+fill() (
+    export FILL_GAME="$game"
+    export FILL_FULL_TITLE="$FULL_TITLE"
+    export FILL_TITLE="$TITLE"
+    export FILL_PACKAGE="$PACKAGE"
+    export FILL_EXE="$EXE"
+    export FILL_BOOT="$BOOT"
+    export FILL_BUILD_TITLE="$BUILD_TITLE"
+    export FILL_RELEASE="$RELEASE"
+    export FILL_STUDIO="$STUDIO"
+    export FILL_REPO="$REPO"
+    export FILL_COMPILE_MEMORY_MB="$COMPILE_MEMORY_MB"
+    awk '
+        function subst(line,   out, i, rest, j, name) {
+            out = ""
+            while ((i = index(line, "@")) > 0) {
+                rest = substr(line, i + 1)
+                j = index(rest, "@")
+                if (j == 0) break
+                name = substr(rest, 1, j - 1)
+                if (name ~ /^[A-Z][A-Z0-9_]*$/ && ("FILL_" name) in ENVIRON) {
+                    out = out substr(line, 1, i - 1) ENVIRON["FILL_" name]
+                    line = substr(rest, j + 1)
+                } else {
+                    out = out substr(line, 1, i)
+                    line = rest
+                }
+            }
+            return out line
+        }
+        { print subst($0) }
+    ' "$1"
+)
 # Writes kit/game.txt, one name=value a line:
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the launcher's defaults too, so the file says the
@@ -38,7 +66,7 @@ fill() {
 #
 # compile_memory_mb: measured, not guessed (2026-11-28, zig 0.17.1's Clang 22 on Windows x86-64, the kit's cxxflags and
 # -march=native, zig and its Clang together). qilin lift's own files of 256 functions are up to 11.2 MB of C++, and the
-# largest peaked at 1,115 MB (tools/build-ridgeracer7.ps1 allows MSVC and clang-cl 8 GB a compile). With --file-kb 2048 a file is
+# largest peaked at 1,115 MB (tools/build-ridgeracer7.ps1 allows MSVC 8 GB a compile, clang-cl 3 GB). With --file-kb 2048 a file is
 # closed once it holds 2 MiB (70 PPU files instead of 56): the largest then peak at 447-461 MB, and the largest compile
 # of all is an SPU program's (spu_p41.cpp, 1.4 MB, which no split changes) at 544 MB. 900 leaves about 65% for the other
 # compilers (llvm-mingw's, Apple's), ARM64 and a larger file after a lifter change. The split costs the game almost no

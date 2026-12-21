@@ -23,13 +23,15 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
 
 #include "kernel.hpp"
-#include "qilin/rt/report.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -40,9 +42,14 @@ namespace rr7 {
 
 namespace {
 
-using qilin::rt::fatal;
-
 constexpr uint64_t kAllDecoded = 0x80610331u, kNoData = 0x80610332u;
+constexpr uint64_t kApiFailed = 0x80610301u, kNoDecoder = 0x80610321u,
+                   kUnsetData = 0x80610322u, kDecoderExists = 0x80610323u,
+                   kUnalignedOutput = 0x80610333u, kAllInMemory = 0x80610341u,
+                   kAddTooMuch = 0x80610342u, kNoSecondBuffer = 0x80610351u,
+                   kUnsetLoop = 0x80610361u;
+constexpr uint64_t kReadOverBuffer = 0x80610311u, kUnknownFormat = 0x80610312u,
+                   kReadTooSmall = 0x80610313u, kInvalidRate = 0x80610314u, kInvalidData = 0x80610315u;
 constexpr uint32_t kSamplesPerFrame = 2048;
 
 uint32_t le32(const uint8_t* p) { return p[0] | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24); }
@@ -73,6 +80,7 @@ struct Atrac {
     uint64_t read_at = 0, decode_at = 0;              // file positions: the reader's next, the decoder's next frame
     int32_t read_loops = 0, decode_loops = 0;         // loops still to make, by each side
     bool decode_first_pass = true;
+    int last_error = 0;
     // The decoder, and what each frame goes through on its way in and out: the frame's bytes are followed by the zeroes
     // FFmpeg may read past a packet's end (AV_INPUT_BUFFER_PADDING_SIZE).
     std::unique_ptr<AVCodecContext, FreeContext> context;
@@ -83,165 +91,352 @@ struct Atrac {
 std::mutex g_mutex;
 std::map<uint32_t, Atrac> g_atracs;  // by the game's CellAtracHandle
 
-Atrac& atrac_of(uint32_t handle) {
-    const auto it = g_atracs.find(handle);
-    if (it == g_atracs.end()) fatal("an ATRAC decoder %08x that was never set up", handle);
-    return it->second;
+Atrac* atrac_of(Cpu& c, uint64_t missing = kUnsetData) {
+    const auto it = g_atracs.find(static_cast<uint32_t>(c.r[3]));
+    if (it != g_atracs.end()) return &it->second;
+    c.r[3] = missing;
+    return nullptr;
+}
+
+bool atrac_span(uint32_t address, uint64_t size) {
+    return address != 0 && size <= (uint64_t{1} << 32) - address;
+}
+
+bool atrac_outputs(Cpu& c, std::initializer_list<uint32_t> outputs) {
+    for (uint32_t address : outputs) {
+        if (atrac_span(address, sizeof(uint32_t))) continue;
+        c.r[3] = kInvalidData;
+        return false;
+    }
+    return true;
 }
 
 // The first frame of the loop's start, and the end of the frame holding its last sample, in the file.
 uint64_t loop_restart(const Atrac& a) {
-    const uint32_t frame = (a.delay + a.loop_first) / kSamplesPerFrame;
-    return a.data_offset + uint64_t{frame ? frame - 1 : 0} * a.frame_bytes;  // (one frame before, to prime the decoder)
+    const uint64_t frame = (uint64_t{a.delay} + a.loop_first) / kSamplesPerFrame;
+    return a.data_offset + (frame ? frame - 1 : 0) * a.frame_bytes;  // (one frame before, to prime the decoder)
 }
 uint64_t pass_end(const Atrac& a, int32_t loops_left) {
-    if (a.has_loop && loops_left != 0) return a.data_offset + uint64_t{(a.delay + a.loop_last) / kSamplesPerFrame + 1} * a.frame_bytes;
+    if (a.has_loop && loops_left != 0)
+        return a.data_offset + ((uint64_t{a.delay} + a.loop_last) / kSamplesPerFrame + 1) * a.frame_bytes;
     return a.file_size;
+}
+
+uint32_t writable_stream_bytes(const Atrac& a) {
+    const auto end = pass_end(a, a.read_loops);
+    if (a.on_memory || a.read_at >= end || a.delivered - a.consumed >= a.buffer_size) return 0;
+    const uint64_t contiguous = a.buffer_size - a.delivered % a.buffer_size;
+    const uint64_t room = a.buffer_size - (a.delivered - a.consumed);
+    return static_cast<uint32_t>(std::min({contiguous, room, end - a.read_at}));
+}
+
+void advance_read_loop(Atrac& a) {
+    if (!a.has_loop || a.read_loops == 0 || a.read_at != pass_end(a, a.read_loops)) return;
+    a.read_at = loop_restart(a);
+    if (a.read_loops > 0) --a.read_loops;
+}
+
+void advance_decoded_frame(Atrac& a, uint64_t end) {
+    if (!a.on_memory) a.consumed += a.frame_bytes;
+    a.decode_at += a.frame_bytes;
+    if (a.decode_at != end || !a.has_loop || a.decode_loops == 0) return;
+    a.decode_at = loop_restart(a);
+    a.decode_first_pass = false;
+    if (a.decode_loops > 0) --a.decode_loops;
 }
 
 // cellAtracSetDataAndGetMemSize(handle, buffer, buffer size, bytes read, uint32_t* work memory)
 void cellAtracSetDataAndGetMemSize(Cpu& c) {
     const uint32_t handle = static_cast<uint32_t>(c.r[3]), buffer = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]),
                    read = static_cast<uint32_t>(c.r[6]), work = static_cast<uint32_t>(c.r[7]);
-    if (read > size) fatal("cellAtracSetDataAndGetMemSize: %u bytes read into a buffer of %u", read, size);
-    const uint8_t* p = guest_memory() + buffer;
-    if (read < 12 || std::memcmp(p, "RIFF", 4) != 0 || std::memcmp(p + 8, "WAVE", 4) != 0) fatal("cellAtracSetDataAndGetMemSize: no RIFF/WAVE file at %08x", buffer);
-    Atrac a;
-    a.buffer = buffer, a.buffer_size = size;
-    uint32_t at = 12;
-    bool format = false;
-    while (at + 8 <= read) {
-        const uint8_t* chunk = p + at;
-        const uint32_t length = le32(chunk + 4);
-        if (std::memcmp(chunk, "fmt ", 4) == 0) {
-            if (le16(chunk + 8) != 0xfffe) fatal("an ATRAC file of format %#x (only extensible ATRAC3plus is taken)", le16(chunk + 8));
-            a.channels = le16(chunk + 10), a.rate = le32(chunk + 12), a.frame_bytes = le16(chunk + 20);
-            format = true;
-        } else if (std::memcmp(chunk, "fact", 4) == 0) {
-            a.total = le32(chunk + 8);
-            a.delay = le32(chunk + 8 + length - 4);
-        } else if (std::memcmp(chunk, "smpl", 4) == 0) {
-            if (le32(chunk + 8 + 28) > 1) fatal("an ATRAC file with %u loops", le32(chunk + 8 + 28));
-            if (le32(chunk + 8 + 28) == 1) a.has_loop = true, a.loop_first = le32(chunk + 8 + 36 + 8), a.loop_last = le32(chunk + 8 + 36 + 12);
-        } else if (std::memcmp(chunk, "data", 4) == 0) {
-            a.data_offset = at + 8, a.data_size = length;
-            break;
-        }
-        at += 8 + length + (length & 1);
-    }
-    if (!format || !a.data_offset) {
-        // Not enough read yet to see the whole header: the game reads more and asks again (*the error, "read size too
-        // small", as recalled: the game only looks for one*).
-        c.r[3] = 0x80610313u;
+    if (read > size) {
+        c.r[3] = kReadOverBuffer;
         return;
     }
-    if (!a.frame_bytes || !a.total) fatal("cellAtracSetDataAndGetMemSize: an ATRAC file with no frame size or samples");
+    if (!handle || !atrac_span(buffer, size) || !atrac_span(work, sizeof(uint32_t))) {
+        c.r[3] = kInvalidData;
+        return;
+    }
+    if (read < 12) {
+        c.r[3] = kReadTooSmall;
+        return;
+    }
+    const uint8_t* p = guest_memory() + buffer;
+    if (std::memcmp(p, "RIFF", 4) != 0 || std::memcmp(p + 8, "WAVE", 4) != 0) {
+        c.r[3] = kUnknownFormat;
+        return;
+    }
+    const uint64_t riff_end = uint64_t{le32(p + 4)} + 8;
+    if (riff_end < 12 || riff_end > UINT32_MAX) {
+        c.r[3] = kInvalidData;
+        return;
+    }
+
+    Atrac a;
+    a.buffer = buffer, a.buffer_size = size;
+    bool format = false, fact = false, sampler = false;
+    for (uint64_t at = 12; at + 8 <= std::min<uint64_t>(read, riff_end);) {
+        const auto* chunk = p + at;
+        const auto* payload = chunk + 8;
+        const uint32_t length = le32(chunk + 4);
+        const uint64_t end = at + 8 + length;
+        if (end > riff_end) {
+            c.r[3] = kInvalidData;
+            return;
+        }
+        if (std::memcmp(chunk, "data", 4) == 0) {
+            a.data_offset = static_cast<uint32_t>(at + 8);
+            a.data_size = length;
+            break;
+        }
+        const uint64_t next = end + (length & 1u);
+        if (next > riff_end) {
+            c.r[3] = kInvalidData;
+            return;
+        }
+        if (next > read) break;
+        if (std::memcmp(chunk, "fmt ", 4) == 0) {
+            if (format || length < 16) {
+                c.r[3] = kInvalidData;
+                return;
+            }
+            constexpr uint8_t atrac3_guid[] = {
+                0xbf, 0xaa, 0x23, 0xe9, 0x58, 0xcb, 0x71, 0x44, 0xa1, 0x19, 0xff, 0xfa, 0x01, 0xe4, 0xce, 0x62,
+            };
+            if (le16(payload) != 0xfffe || length < 40 || le16(payload + 16) < 22 ||
+                le16(payload + 16) > length - 18 || std::memcmp(payload + 24, atrac3_guid, sizeof atrac3_guid) != 0) {
+                c.r[3] = kUnknownFormat;
+                return;
+            }
+            a.channels = le16(payload + 2);
+            a.rate = le32(payload + 4);
+            a.frame_bytes = le16(payload + 12);
+            format = true;
+        } else if (std::memcmp(chunk, "fact", 4) == 0) {
+            if (fact || length < 4 || (length % 4) != 0) {
+                c.r[3] = kInvalidData;
+                return;
+            }
+            a.total = le32(payload);
+            a.delay = length >= 8 ? le32(payload + length - 4) : 0;
+            fact = true;
+        } else if (std::memcmp(chunk, "smpl", 4) == 0) {
+            if (sampler || length < 36) {
+                c.r[3] = kInvalidData;
+                return;
+            }
+            const uint32_t loops = le32(payload + 28);
+            if (loops > 1 || (loops && length < 60)) {
+                c.r[3] = kInvalidData;
+                return;
+            }
+            if (loops != 0) {
+                a.has_loop = true;
+                a.loop_first = le32(payload + 44);
+                a.loop_last = le32(payload + 48);
+            }
+            sampler = true;
+        }
+        at = next;
+    }
+    if (!a.data_offset) {
+        c.r[3] = read < riff_end ? kReadTooSmall : kInvalidData;
+        return;
+    }
+    if (!a.rate || a.rate > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+        c.r[3] = format ? kInvalidRate : kInvalidData;
+        return;
+    }
+    if (!fact || !a.total || (a.channels != 1 && a.channels != 2 && a.channels != 6) ||
+        !a.frame_bytes || !a.data_size || a.data_size % a.frame_bytes ||
+        uint64_t{a.total} + a.delay > uint64_t{a.data_size / a.frame_bytes} * kSamplesPerFrame) {
+        c.r[3] = kInvalidData;
+        return;
+    }
+    if (a.has_loop) {
+        // Two tracks in each release include end padding in this marker.
+        a.loop_last = std::min(a.loop_last, a.total - 1);
+        if (a.loop_first > a.loop_last) {
+            c.r[3] = kInvalidData;
+            return;
+        }
+    }
     a.file_size = uint64_t{a.data_offset} + a.data_size;
     a.on_memory = read >= a.file_size;
-    if (!a.on_memory && size < a.frame_bytes) fatal("an ATRAC stream through a buffer of %u bytes, less than a frame of %u", size, a.frame_bytes);
-    a.delivered = a.read_at = read;
+    if (!a.on_memory && size < a.frame_bytes) {
+        c.r[3] = kInvalidData;
+        return;
+    }
+    a.delivered = a.read_at = std::min<uint64_t>(read, a.file_size);
     a.consumed = a.decode_at = a.data_offset;
-    store32(work, 0x10000);
     const std::lock_guard lock(g_mutex);
-    g_atracs.insert_or_assign(handle, std::move(a));  // (a decoder it had before is freed)
+    const auto existing = g_atracs.find(handle);
+    if (existing != g_atracs.end() && existing->second.context) {
+        c.r[3] = kDecoderExists;
+        return;
+    }
+    try {
+        g_atracs.insert_or_assign(handle, std::move(a));
+    } catch (const std::bad_alloc&) {
+        c.r[3] = kApiFailed;
+        return;
+    }
+    store32(work, 0x10000);
     c.r[3] = kOk;
 }
 
 // cellAtracCreateDecoder(handle, work memory, PPU priority, SPU priority)
 void cellAtracCreateDecoder(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
+    auto* const registered = atrac_of(c);
+    if (!registered) return;
+    auto& a = *registered;
+    if (a.context) {
+        c.r[3] = kDecoderExists;
+        return;
+    }
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
-    a.context.reset(codec ? avcodec_alloc_context3(codec) : nullptr);
-    a.packet.reset(av_packet_alloc());
-    a.decoded.reset(av_frame_alloc());
-    if (!a.context || !a.packet || !a.decoded) fatal("FFmpeg's ATRAC3plus decoder can't be made");
-    a.context->sample_rate = static_cast<int>(a.rate);
-    av_channel_layout_default(&a.context->ch_layout, static_cast<int>(a.channels));
-    a.context->block_align = static_cast<int>(a.frame_bytes);
-    if (avcodec_open2(a.context.get(), codec, nullptr) < 0) fatal("FFmpeg's ATRAC3plus decoder can't be opened");
-    a.frame.assign(size_t{a.frame_bytes} + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    std::unique_ptr<AVCodecContext, FreeContext> context(codec ? avcodec_alloc_context3(codec) : nullptr);
+    std::unique_ptr<AVPacket, FreePacket> packet(av_packet_alloc());
+    std::unique_ptr<AVFrame, FreeFrame> decoded(av_frame_alloc());
+    if (!context || !packet || !decoded) {
+        c.r[3] = kApiFailed;
+        return;
+    }
+    context->sample_rate = static_cast<int>(a.rate);
+    av_channel_layout_default(&context->ch_layout, static_cast<int>(a.channels));
+    context->block_align = static_cast<int>(a.frame_bytes);
+    a.last_error = avcodec_open2(context.get(), codec, nullptr);
+    if (a.last_error < 0) {
+        c.r[3] = kApiFailed;
+        return;
+    }
+    try {
+        a.frame.assign(size_t{a.frame_bytes} + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+    } catch (const std::bad_alloc&) {
+        c.r[3] = kApiFailed;
+        return;
+    }
+    a.context = std::move(context);
+    a.packet = std::move(packet);
+    a.decoded = std::move(decoded);
     c.r[3] = kOk;
 }
 // cellAtracDeleteDecoder(handle)
 void cellAtracDeleteDecoder(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    atrac_of(static_cast<uint32_t>(c.r[3]));
+    const auto* a = atrac_of(c, kNoDecoder);
+    if (!a) return;
+    if (!a->context) {
+        c.r[3] = kNoDecoder;
+        return;
+    }
     g_atracs.erase(static_cast<uint32_t>(c.r[3]));  // (its decoder with it)
     c.r[3] = kOk;
 }
 
 void cellAtracGetChannel(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    store32(static_cast<uint32_t>(c.r[4]), atrac_of(static_cast<uint32_t>(c.r[3])).channels);
+    const auto* a = atrac_of(c);
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!a || !atrac_outputs(c, {out})) return;
+    store32(out, a->channels);
     c.r[3] = kOk;
 }
 void cellAtracGetMaxSample(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    atrac_of(static_cast<uint32_t>(c.r[3]));
-    store32(static_cast<uint32_t>(c.r[4]), kSamplesPerFrame);
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!atrac_of(c) || !atrac_outputs(c, {out})) return;
+    store32(out, kSamplesPerFrame);
     c.r[3] = kOk;
 }
 // cellAtracIsSecondBufferNeeded(handle): never (above).
 void cellAtracIsSecondBufferNeeded(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    atrac_of(static_cast<uint32_t>(c.r[3]));
-    c.r[3] = 0;
+    if (atrac_of(c)) c.r[3] = 0;
 }
-void cellAtracGetSecondBufferInfo(Cpu&) { fatal("cellAtracGetSecondBufferInfo, though no second buffer is needed"); }
-void cellAtracSetSecondBuffer(Cpu&) { fatal("cellAtracSetSecondBuffer, though no second buffer is needed"); }
+void cellAtracNoSecondBuffer(Cpu& c) {
+    const std::lock_guard lock(g_mutex);
+    if (atrac_of(c)) c.r[3] = kNoSecondBuffer;
+}
 // cellAtracGetLoopInfo(handle, int* loop count, uint32_t* status): the count set, and 1 if the file has a loop (the game
 // then sets the count).
 void cellAtracGetLoopInfo(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
-    store32(static_cast<uint32_t>(c.r[4]), static_cast<uint32_t>(a.loop_num));
-    store32(static_cast<uint32_t>(c.r[5]), a.has_loop ? 1 : 0);
+    const auto* a = atrac_of(c);
+    const auto loop = static_cast<uint32_t>(c.r[4]), active = static_cast<uint32_t>(c.r[5]);
+    if (!a || !atrac_outputs(c, {loop, active})) return;
+    store32(loop, static_cast<uint32_t>(a->loop_num));
+    store32(active, a->has_loop ? 1 : 0);
     c.r[3] = kOk;
 }
 // cellAtracSetLoopNum(handle, count): -1 for ever.
 void cellAtracSetLoopNum(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
-    a.loop_num = static_cast<int32_t>(c.r[4]);
+    auto* const registered = atrac_of(c);
+    if (!registered) return;
+    auto& a = *registered;
+    const auto count = static_cast<int32_t>(c.r[4]);
+    if (count < -1 || (count != 0 && !a.has_loop)) {
+        c.r[3] = kUnsetLoop;
+        return;
+    }
+    const auto next_end = pass_end(a, count);
+    if (count != 0 && a.decode_at >= next_end) {
+        c.r[3] = kUnsetLoop;
+        return;
+    }
+    if (!a.on_memory) {
+        // The buffered bytes after the old loop boundary may be from the restart position.
+        // Keep only the common, contiguous part of the old and new playback passes.
+        const auto shared_end = std::min(pass_end(a, a.decode_loops), next_end);
+        const auto retained = std::min(a.delivered - a.consumed, shared_end - a.decode_at);
+        a.delivered = a.consumed + retained;
+        a.read_at = a.decode_at + retained;
+    }
+    a.loop_num = count;
     a.read_loops = a.decode_loops = a.loop_num;
+    if (!a.on_memory) advance_read_loop(a);
     c.r[3] = kOk;
 }
 void cellAtracGetInternalErrorInfo(Cpu& c) {
-    store32(static_cast<uint32_t>(c.r[4]), 0);
+    const std::lock_guard lock(g_mutex);
+    const auto* a = atrac_of(c);
+    const auto out = static_cast<uint32_t>(c.r[4]);
+    if (!a || !atrac_outputs(c, {out})) return;
+    store32(out, static_cast<uint32_t>(a->last_error));
     c.r[3] = kOk;
 }
 
 // cellAtracGetStreamDataInfo(handle, uint8_t** where, uint32_t* how much, uint32_t* the file position to read)
 void cellAtracGetStreamDataInfo(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    const Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
-    uint32_t writable = 0;
-    if (!a.on_memory && a.read_at < a.file_size) {
-        const uint64_t contiguous = a.buffer_size - a.delivered % a.buffer_size, room = a.buffer_size - (a.delivered - a.consumed),
-                       pass = pass_end(a, a.read_loops) - a.read_at;
-        writable = static_cast<uint32_t>(std::min({contiguous, room, pass}));
-    }
-    store32(static_cast<uint32_t>(c.r[4]), a.buffer + static_cast<uint32_t>(a.on_memory ? 0 : a.delivered % a.buffer_size));
-    store32(static_cast<uint32_t>(c.r[5]), writable);
-    store32(static_cast<uint32_t>(c.r[6]), static_cast<uint32_t>(a.read_at));
+    const auto* a = atrac_of(c);
+    const auto address = static_cast<uint32_t>(c.r[4]), capacity = static_cast<uint32_t>(c.r[5]),
+               position = static_cast<uint32_t>(c.r[6]);
+    if (!a || !atrac_outputs(c, {address, capacity, position})) return;
+    store32(address, a->buffer + static_cast<uint32_t>(a->on_memory ? 0 : a->delivered % a->buffer_size));
+    store32(capacity, writable_stream_bytes(*a));
+    store32(position, static_cast<uint32_t>(a->read_at));
     c.r[3] = kOk;
 }
 // cellAtracAddStreamData(handle, bytes): the reader has written them where it was told.
 void cellAtracAddStreamData(Cpu& c) {
     const uint32_t bytes = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
-    Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
-    if (a.on_memory) fatal("cellAtracAddStreamData to a decoder whose data is all in memory");
-    if (a.delivered + bytes - a.consumed > a.buffer_size || a.read_at + bytes > pass_end(a, a.read_loops))
-        fatal("cellAtracAddStreamData of %u bytes, more than it was told it could: delivered %llu, decoded to %llu, buffer %u, reading at %llu, the pass ends at %llu, the data at %u",
-              bytes, static_cast<unsigned long long>(a.delivered), static_cast<unsigned long long>(a.consumed), a.buffer_size, static_cast<unsigned long long>(a.read_at),
-              static_cast<unsigned long long>(pass_end(a, a.read_loops)), a.data_offset);
-    a.delivered += bytes, a.read_at += bytes;
-    if (a.read_at == pass_end(a, a.read_loops) && a.has_loop && a.read_loops != 0) {
-        a.read_at = loop_restart(a);
-        if (a.read_loops > 0) --a.read_loops;
+    auto* const registered = atrac_of(c);
+    if (!registered) return;
+    auto& a = *registered;
+    if (a.on_memory) {
+        c.r[3] = kAllInMemory;
+        return;
     }
+    if (bytes > writable_stream_bytes(a)) {
+        c.r[3] = kAddTooMuch;
+        return;
+    }
+    a.delivered += bytes, a.read_at += bytes;
+    if (bytes != 0) advance_read_loop(a);
     c.r[3] = kOk;
 }
 
@@ -250,11 +445,27 @@ void cellAtracDecode(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]), samples_at = static_cast<uint32_t>(c.r[5]), finished_at = static_cast<uint32_t>(c.r[6]),
                    left_at = static_cast<uint32_t>(c.r[7]);
     const std::lock_guard lock(g_mutex);
-    Atrac& a = atrac_of(static_cast<uint32_t>(c.r[3]));
-    if (!a.context) fatal("cellAtracDecode before cellAtracCreateDecoder");
+    auto* const registered = atrac_of(c, kNoDecoder);
+    if (!registered) return;
+    auto& a = *registered;
+    if (!a.context) {
+        c.r[3] = kNoDecoder;
+        return;
+    }
+    if (out % 16u != 0) {
+        c.r[3] = kUnalignedOutput;
+        return;
+    }
+    if (!atrac_span(out, uint64_t{kSamplesPerFrame} * a.channels * sizeof(uint32_t))) {
+        c.r[3] = kInvalidData;
+        return;
+    }
+    if (!atrac_outputs(c, {samples_at, finished_at, left_at})) return;
     store32(samples_at, 0);
+    store32(finished_at, 0);
+    store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
     const uint64_t end = pass_end(a, a.decode_loops);
-    if (a.decode_at >= a.file_size || (a.decode_at >= end && !(a.has_loop && a.decode_loops != 0))) {
+    if (a.decode_at >= end) {
         store32(finished_at, 1);
         c.r[3] = kAllDecoded;
         return;
@@ -274,24 +485,34 @@ void cellAtracDecode(Cpu& c) {
         const uint32_t first_part = std::min(a.frame_bytes, a.buffer_size - at);
         std::memcpy(frame, guest_memory() + a.buffer + at, first_part);
         std::memcpy(frame + first_part, guest_memory() + a.buffer, a.frame_bytes - first_part);
-        a.consumed += a.frame_bytes;
     }
     // The samples this frame holds, in the decoded stream (with the delay), and those this pass keeps.
     const uint64_t first = (a.decode_at - a.data_offset) / a.frame_bytes * kSamplesPerFrame;
-    const uint64_t keep_from = a.delay + (a.decode_first_pass ? 0 : a.loop_first);
+    const uint64_t keep_from = uint64_t{a.delay} + (a.decode_first_pass ? 0 : a.loop_first);
     const uint64_t keep_to = a.delay + ((a.has_loop && a.decode_loops != 0) ? uint64_t{a.loop_last} + 1 : a.total);
     AVPacket* const packet = a.packet.get();
     AVFrame* const decoded = a.decoded.get();
     packet->data = frame, packet->size = static_cast<int>(a.frame_bytes);
-    if (avcodec_send_packet(a.context.get(), packet) < 0) fatal("FFmpeg's ATRAC3plus decoder refuses a frame of the music");
+    a.last_error = avcodec_send_packet(a.context.get(), packet);
+    if (a.last_error < 0) {
+        advance_decoded_frame(a, end);
+        if (!a.on_memory) store32(left_at, static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
+        c.r[3] = kApiFailed;
+        return;
+    }
     uint32_t written = 0;
-    while (avcodec_receive_frame(a.context.get(), decoded) == 0) {
-        if (decoded->format != AV_SAMPLE_FMT_FLTP) fatal("FFmpeg's ATRAC3plus decoder gives sample format %d", decoded->format);
+    int received = 0;
+    bool layout_valid = true;
+    while ((received = avcodec_receive_frame(a.context.get(), decoded)) == 0) {
         const int channels = decoded->ch_layout.nb_channels;
+        if (decoded->format != AV_SAMPLE_FMT_FLTP || channels != static_cast<int>(a.channels) ||
+            decoded->nb_samples < 0 || static_cast<uint32_t>(decoded->nb_samples) > kSamplesPerFrame - written) {
+            layout_valid = false;
+            break;
+        }
         int from[8];
         for (int k = 0; k < channels; ++k) from[k] = k;
         if (channels == 6) from[1] = 2, from[2] = 1;
-        else if (channels > 2) fatal("music of %d channels, whose order isn't known here", channels);
         for (int i = 0; i < decoded->nb_samples; ++i) {
             const uint64_t t = first + static_cast<uint64_t>(i);
             if (t < keep_from || t >= keep_to) continue;
@@ -302,16 +523,14 @@ void cellAtracDecode(Cpu& c) {
             ++written;
         }
     }
-    // On to the next frame: back to the loop's start after its end, while loops are left.
-    a.decode_at += a.frame_bytes;
-    if (a.decode_at == end && a.has_loop && a.decode_loops != 0) {
-        a.decode_at = loop_restart(a);
-        a.decode_first_pass = false;
-        if (a.decode_loops > 0) --a.decode_loops;
+    advance_decoded_frame(a, end);
+    store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
+    if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
+        a.last_error = layout_valid ? received : AVERROR_INVALIDDATA;
+        c.r[3] = kApiFailed;
+        return;
     }
     store32(samples_at, written);
-    store32(finished_at, 0);
-    store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
     c.r[3] = kOk;
 }
 
@@ -322,8 +541,8 @@ constexpr NativeImport kImports[] = {
     {"cellAtrac", "cellAtracGetChannel", cellAtracGetChannel},
     {"cellAtrac", "cellAtracGetMaxSample", cellAtracGetMaxSample},
     {"cellAtrac", "cellAtracIsSecondBufferNeeded", cellAtracIsSecondBufferNeeded},
-    {"cellAtrac", "cellAtracGetSecondBufferInfo", cellAtracGetSecondBufferInfo},
-    {"cellAtrac", "cellAtracSetSecondBuffer", cellAtracSetSecondBuffer},
+    {"cellAtrac", "cellAtracGetSecondBufferInfo", cellAtracNoSecondBuffer},
+    {"cellAtrac", "cellAtracSetSecondBuffer", cellAtracNoSecondBuffer},
     {"cellAtrac", "cellAtracGetLoopInfo", cellAtracGetLoopInfo},
     {"cellAtrac", "cellAtracSetLoopNum", cellAtracSetLoopNum},
     {"cellAtrac", "cellAtracGetInternalErrorInfo", cellAtracGetInternalErrorInfo},

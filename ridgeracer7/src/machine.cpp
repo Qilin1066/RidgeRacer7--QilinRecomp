@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "import_names.hpp"
@@ -51,6 +54,11 @@ Machine* g_machine = nullptr;
 // A development aid: with RR7_ERRORS in the environment, every error code the system hands the game is logged (a game may ignore one).
 bool g_log_errors = false;
 float g_aspect_patch = 1.0f;
+constexpr uint32_t kStockDistance = std::bit_cast<uint32_t>(10000.0f);
+std::atomic<unsigned> g_draw_distance_patch{1};
+std::atomic<bool> g_draw_distance_adjusted{false};
+std::atomic<bool> g_draw_distance_live{false};
+std::array<uint32_t, 2> g_draw_distance_addresses{};
 // Another: with RR7_CALLS=<a thread's id in hex, or "all">, every call that thread makes to the system is logged with its first arguments and its result.
 uint32_t g_trace_thread = 0;
 bool g_trace_all = false;
@@ -148,6 +156,59 @@ extern "C" void __gcov_dump(void);
 #endif
 
 void set_aspect_patch(float wide) { g_aspect_patch = wide; }
+void set_draw_distance_patch(unsigned multiplier) {
+    if (multiplier != 1) g_draw_distance_adjusted.store(true, std::memory_order_relaxed);
+    g_draw_distance_patch.store(multiplier, std::memory_order_release);
+}
+
+bool draw_distance_live() { return g_draw_distance_live.load(std::memory_order_relaxed); }
+
+namespace {
+// The 16:9 the game's cameras are made with (a float), and where each known build keeps it: the race's views' and a view's
+// defaults' (the USA's 01.02 below; Japan's 01.02 has the same functions 0xa4 bytes on, reading it from 004b17b0 and
+// 004b18dc: 000cbe4c, 000cc1b8, 000cff9c).
+constexpr uint32_t kAspect16By9 = 0x3FE38E39u;
+constexpr std::array<std::array<uint32_t, 2>, 2> kCameraAspects{{{0x004B17A8u, 0x004B18D4u}, {0x004B17B0u, 0x004B18DCu}}};
+// The scene depth limit (the race setup and its scene allocator), and the
+// far clip value read at camera construction. Both are 10,000 in these builds.
+constexpr std::array<std::array<uint32_t, 2>, 2> kCameraDistances{{{0x004B1788u, 0x004B18E4u}, {0x004B1790u, 0x004B18ECu}}};
+}  // namespace
+
+// The lifted loads run on the PPU threads. Select the current value at each load without writing shared guest data.
+uint64_t read_draw_distance(const uint8_t* memory, uint32_t address) {
+    if (address && (address == g_draw_distance_addresses[0] || address == g_draw_distance_addresses[1])) {
+        if (!draw_distance_live()) g_draw_distance_live.store(true, std::memory_order_relaxed);
+        return std::bit_cast<uint32_t>(10000.0f * static_cast<float>(g_draw_distance_patch.load(std::memory_order_acquire)));
+    }
+    return qilin::rt::read32(memory, address);
+}
+
+void update_camera_draw_distance(uint8_t* memory, uint32_t camera) {
+    if (!g_draw_distance_addresses[0]) return;
+    if (!draw_distance_live()) g_draw_distance_live.store(true, std::memory_order_relaxed);
+    const auto multiplier = g_draw_distance_patch.load(std::memory_order_acquire);
+    if (multiplier == 1 && !g_draw_distance_adjusted.load(std::memory_order_relaxed)) return;
+
+    // r3 is the camera receiving the projection update. Its far plane is at +0x19c and the projection dirty byte at +0x101.
+    const auto current = qilin::rt::read32(memory, camera + 0x19C);
+    const auto wanted = std::bit_cast<uint32_t>(10000.0f * static_cast<float>(multiplier));
+    if (current == wanted) return;
+    // A stock far plane and the four values produced by this setting all have the same mantissa.
+    // Keep the game's other far planes (for example, special-purpose cameras).
+    if (current < kStockDistance || current > std::bit_cast<uint32_t>(160000.0f) ||
+        ((current - kStockDistance) & 0x007FFFFFu)) return;
+    qilin::rt::write32(memory, camera + 0x19C, wanted);
+    qilin::rt::write8(memory, camera + 0x101, 1);
+}
+
+bool camera_aspect_known(const qilin::Elf& elf) {
+    return std::ranges::any_of(kCameraAspects, [&](const std::array<uint32_t, 2>& places) {
+        return std::ranges::all_of(places, [&](uint32_t at) {
+            const auto bytes = elf.bytes_at(at, 4);
+            return bytes.size() == 4 && (uint32_t{bytes[0]} << 24 | uint32_t{bytes[1]} << 16 | uint32_t{bytes[2]} << 8 | bytes[3]) == kAspect16By9;
+        });
+    });
+}
 
 void exit_process(int code) {
     trace::write();
@@ -207,24 +268,35 @@ uint32_t native_function(void (*handler)(Cpu&)) {
     return descriptor;
 }
 
-void commit(uint32_t address, uint32_t size) {
+bool try_commit(uint32_t address, uint32_t size) {
     // (Committing pages makes them readable again: a surface still to be written back there is written back first, or
     // its pages would be readable while the renderer takes them for unreadable, and a later fault would write the old
     // picture over what the game put there since.)
     renderer_guest_access(address, size);
-    if (!g_machine->space.commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
+    return g_machine->space.commit(address, size);
 }
 
-uint32_t allocate(uint32_t size, uint32_t alignment) {
+void commit(uint32_t address, uint32_t size) {
+    if (!try_commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
+}
+
+uint32_t try_allocate(uint32_t size, uint32_t alignment) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);
-    const uint32_t at = (g_machine->next_allocation + alignment - 1) & ~(alignment - 1);
-    if (size > kRuntimeAreaEnd - at) fatal("the runtime's own area of guest memory is full (%u more bytes wanted)", size);
-    commit(at, size ? size : 1);
+    if (!alignment || (alignment & (alignment - 1))) return 0;
+    const uint64_t aligned = (uint64_t{g_machine->next_allocation} + alignment - 1) & ~(uint64_t{alignment} - 1);
+    const uint32_t commit_size = size ? size : 1;
+    if (aligned >= kRuntimeAreaEnd || commit_size > kRuntimeAreaEnd - aligned) return 0;
+    const auto at = static_cast<uint32_t>(aligned);
+    if (!try_commit(at, commit_size)) return 0;
     g_machine->next_allocation = at + size;
     return at;
 }
 
+uint32_t allocate(uint32_t size, uint32_t alignment) {
+    if (const uint32_t at = try_allocate(size, alignment)) return at;
+    fatal("the runtime could not allocate %u bytes of guest memory with alignment %u", size, alignment);
+}
 int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functions, std::span<const qilin::rt::LiftedSpuProgram> spu_programs, GameInfo info) {
     Machine machine;
     g_machine = &machine;
@@ -245,17 +317,41 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
         if (s.file_size && bytes.empty()) fatal("the program's segment at %08x isn't in the file", static_cast<uint32_t>(s.address));
         std::memcpy(memory + s.address, bytes.data(), bytes.size());
     }
+    g_draw_distance_live.store(false, std::memory_order_relaxed);
+    g_draw_distance_addresses = {};
+    for (size_t i = 0; i < kCameraDistances.size(); ++i) {
+        const auto stock_word = [&](uint32_t address, uint32_t expected) {
+            return elf.bytes_at(address, 4).size() == 4 && load32(address) == expected;
+        };
+        if (!std::ranges::all_of(kCameraAspects[i], [&](uint32_t a) { return stock_word(a, kAspect16By9); }) ||
+            !std::ranges::all_of(kCameraDistances[i], [&](uint32_t a) { return stock_word(a, kStockDistance); })) continue;
+        g_draw_distance_addresses = kCameraDistances[i];
+        break;
+    }
+    const auto draw_distance = g_draw_distance_patch.load(std::memory_order_acquire);
+    if (draw_distance > 1) {
+        if (g_draw_distance_addresses[0]) {
+            // Keep the startup setting for executables using code generated by an older lifter.
+            const float depth = 10000.0f * static_cast<float>(draw_distance);
+            for (const uint32_t address : g_draw_distance_addresses) store32(address, std::bit_cast<uint32_t>(depth));
+            log("draw distance: %ux (depth limit %.0f)", draw_distance, static_cast<double>(depth));
+        } else
+            log("draw distance: using the original setting for this build");
+    }
     // Widescreen: the 16:9 the game's cameras are made with: the race's views (fn_000CBD08, fn_000CC078) and a view's
     // defaults (fn_000CFEB8: its vertical field of view, aspect, near and far). fn_000D038C makes the projection from them,
     // x as cot(fov / 2) / aspect: a wider aspect sees wider, the height kept. Checked to be the game's own first.
+    // (Each build's place, Japan's too: the USA's alone stopped the Japanese disc with widescreen on. main.cpp keeps a build
+    // whose place isn't known at 16:9: camera_aspect_known.)
     if (g_aspect_patch > 1.0f) {
         const float aspect = 16.0f / 9.0f * g_aspect_patch;
         uint32_t bits = 0;
         std::memcpy(&bits, &aspect, 4);
-        for (const uint32_t at : {0x004B17A8u, 0x004B18D4u}) {
-            if (load32(at) != 0x3FE38E39u) fatal("the game's camera aspect isn't at %08x: widescreen can't be had", at);
-            store32(at, bits);
-        }
+        const auto places = std::ranges::find_if(kCameraAspects, [](const std::array<uint32_t, 2>& at) {
+            return std::ranges::all_of(at, [](uint32_t a) { return load32(a) == kAspect16By9; });
+        });
+        if (places == kCameraAspects.end()) fatal("the game's camera aspect isn't where widescreen looks for it: widescreen can't be had");
+        for (const uint32_t at : *places) store32(at, bits);
         qilin::rt::log("widescreen: the game's cameras made with an aspect of %.4f", static_cast<double>(aspect));
     }
 
@@ -322,8 +418,15 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     trace::start();
     g_log_errors = std::getenv("RR7_ERRORS") != nullptr;
     if (const char* const who = std::getenv("RR7_CALLS")) {
-        g_trace_all = std::string(who) == "all";
-        if (!g_trace_all) g_trace_thread = static_cast<uint32_t>(std::strtoul(who, nullptr, 16));
+        std::string_view thread(who);
+        g_trace_all = thread == "all";
+        if (!thread.empty() && !g_trace_all) {
+            if (thread.starts_with("0x") || thread.starts_with("0X")) thread.remove_prefix(2);
+            const auto end = thread.data() + thread.size();
+            const auto parsed = std::from_chars(thread.data(), end, g_trace_thread, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                fatal("RR7_CALLS requires \"all\" or a 32-bit hexadecimal thread ID. Received \"%s\".", who);
+        }
     }
     set_current_cpu(&cpu);
     const qilin::rt::GuestFn entry = find_function(elf.entry_code());

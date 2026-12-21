@@ -4,8 +4,12 @@
 // and plays it to nowhere), so no sound card is needed and nothing is heard.
 #include <SDL3/SDL.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "qilin/host/audio.hpp"
@@ -21,6 +25,19 @@ bool said(const std::vector<std::string>& notes, const char* text) {
         if (note.find(text) != std::string::npos) return true;
     return false;
 }
+// The paced stats since the last read, once the device has asked for samples: SDL's dummy driver asks from its own
+// thread, which a computer busy with builds can keep from a core for far longer than a fixed wait. Waits at least
+// `at_least_ms`, then until a pull, for up to 30 s (a bound on a hang, not a measure).
+qilin::host::AudioOut::PacedStats paced_stats_after(qilin::host::AudioOut& out, Uint32 at_least_ms) {
+    SDL_Delay(at_least_ms);
+    qilin::host::AudioOut::PacedStats sum = out.take_paced_stats();
+    for (const Uint64 until = SDL_GetTicks() + 30'000; sum.pulls == 0 && SDL_GetTicks() < until;) {
+        SDL_Delay(5);
+        const auto more = out.take_paced_stats();
+        sum.pulls += more.pulls, sum.underruns += more.underruns, sum.short_frames += more.short_frames;
+    }
+    return sum;
+}
 }  // namespace
 
 int main() {
@@ -31,7 +48,7 @@ int main() {
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "no-such-driver", SDL_HINT_OVERRIDE);
     {
         AudioOut out(48000);
-        check(!out.playing(), "no sound system: the output is made all the same, silent");
+        check(!out.playing() && !out.queue_depth(), "no sound system: output is silent and has no queue reading");
         check(said(out.take_notes(), "goes on without sound"), "and says so");
         for (int i = 0; i < 20; ++i) out.put(block.data(), kBlock, i == 0 ? kPrime : 0);
         out.set_volume(50);
@@ -50,12 +67,126 @@ int main() {
             out.put(block.data(), kBlock);
             SDL_Delay(5);
         }
-        check(out.take_paced_stats().pulls > 0, "the card takes what is put");
+        check(paced_stats_after(out, 0).pulls > 0, "the card takes what is put");
+        SDL_Event removed{};
+        removed.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        removed.adevice.which = out.stream_device_for_test();
+        check(SDL_PushEvent(&removed), "post a device removal after recovering from startup failure");
+        out.put(block.data(), kBlock);
+        check(said(out.take_notes(), "was disconnected"), "recovery installs the device removal watch");
+    }
+    {
+        AudioOut out(48000);
+        out.put(nullptr, 0, kBlock);
+        for (unsigned i = 0; i < 20; ++i) {
+            out.put(nullptr, 0);
+            SDL_Delay(10);
+        }
+        const auto idle = paced_stats_after(out, 0);
+        check(idle.pulls > 0 && idle.underruns == 0 && idle.short_frames == 0, "idle probes and a silence-only prime do not count underruns");
+        const volatile double zero_target = 0;
+        check(qilin::host::audio_rate_ratio(0, zero_target) == 1.0, "an invalid queue target leaves the nominal rate alone");
     }
     {
         // A device asked for by a name nothing has: the system's default.
         AudioOut out(48000, "A device that isn't there");
         check(out.playing() && out.device().empty(), "a device that isn't connected: the system's default");
+    }
+    {
+        AudioOut out(48000);
+        out.put(block.data(), kBlock);
+        std::atomic<bool> coherent{true}, underrun{false};
+        const auto sample = [&] {
+            const auto stats = out.take_paced_stats();
+            if (stats.underruns > stats.pulls || (stats.underruns == 0) != (stats.short_frames == 0)) coherent = false;
+            if (stats.underruns) underrun = true;
+        };
+        std::jthread reader([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                sample();
+                std::this_thread::yield();
+            }
+        });
+        for (const auto deadline = SDL_GetTicks() + 5'000; !underrun && SDL_GetTicks() < deadline;) {
+            sample();
+            SDL_Delay(1);
+        }
+        reader.request_stop();
+        reader.join();
+        check(underrun && coherent, "each stats reader gets complete pull and underrun counts");
+    }
+    {
+        AudioOut out(48000);
+        out.stop_device_for_test();
+        out.put(block.data(), kBlock);
+        const auto before = out.queued_frames();
+        check(out.queue_depth() == std::optional{before}, "an available stream reports its exact queue depth");
+        out.fade_out();
+        const auto faded = out.queued_frames();
+        out.fade_out();
+        check(faded > before && out.queued_frames() == faded, "a stream fades only once until given new samples");
+        const std::vector<int16_t> silence(kBlock * 2, 0);
+        out.put(silence.data(), kBlock);
+        const auto silent_before = out.queued_frames();
+        out.fade_out();
+        check(out.queued_frames() == silent_before + kBlock, "a silent stream keeps the duration of the fade block");
+    }
+    {
+        AudioOut out(48000);
+        out.stop_device_for_test();
+        out.put(nullptr, 1);
+        out.put(nullptr, 0, std::numeric_limits<size_t>::max());
+        out.push(block.data(), 1, 0);
+        out.push(nullptr, 1, 48000);
+        out.push(block.data(), std::numeric_limits<size_t>::max(), 48000);
+        check(out.queue_depth() == std::optional<size_t>{0} && out.take_notes().size() == 5,
+              "invalid input and priming buffers are rejected before touching SDL");
+        const std::vector<int16_t> previous(12000, 1);
+        out.put(previous.data(), previous.size() / 2);
+        const auto before = out.queued_frames();
+        out.push(block.data(), kBlock, 44100);
+        check(before >= previous.size() / 2 && out.queued_frames() < before,
+              "a new sample rate discards samples queued at the previous rate");
+        SDL_AudioSpec card{};
+        int device_frames = 0;
+        const bool have_format = SDL_GetAudioDeviceFormat(out.stream_device_for_test(), &card, &device_frames);
+        check(have_format && card.freq > 0 && device_frames > 0 &&
+                  out.pull_frames() == static_cast<size_t>(std::llround(double(device_frames) * 44100 / card.freq)),
+              "pending requests are measured in the new input rate before the next device callback");
+    }
+    {
+        AudioOut out(48000);
+        out.stop_device_for_test();
+        const std::vector<int16_t> backlog(2 * 12000, 1000);
+        out.put(backlog.data(), backlog.size() / 2);
+        out.push(block.data(), kBlock, 48000);
+        const auto frames = out.queued_frames();
+        check(out.take_stats().dropped == 1 && frames >= 1919 && frames <= 1920,
+              "dropping a 250 ms backlog leaves a primed 40 ms queue");
+    }
+    {
+        AudioOut out(48000);
+        constexpr uint32_t pushes = 2000;
+        std::atomic<bool> done{false};
+        std::thread producer([&] {
+            for (uint32_t i = 0; i < pushes; ++i) out.push(block.data(), kBlock, 48000);
+            done = true;
+        });
+        uint32_t observed = 0;
+        bool coherent = true;
+        const auto sample = [&] {
+            const auto stats = out.take_stats();
+            observed += stats.pushes;
+            coherent &= stats.average_ms <= stats.max_ms && stats.dropped <= stats.empty && stats.empty <= stats.pushes &&
+                        (stats.pushes != 0 || stats.max_ms == 0);
+        };
+        while (!done.load()) {
+            sample();
+            std::this_thread::yield();
+        }
+        producer.join();
+        sample();
+        check(coherent && observed == pushes, "concurrent stats reads keep samples and their counts in the same batch");
     }
     {
         // A device that stops asking for sound (unplugged) is left for the default, while the game puts on.
@@ -70,18 +201,54 @@ int main() {
         out.stop_device_for_test();
         std::vector<std::string> notes;
         for (int i = 0; i < 800 && notes.empty(); ++i) {
-            out.put(block.data(), kBlock);
+            out.put(nullptr, 0);
             notes = out.take_notes();
             SDL_Delay(5);
         }
         check(said(notes, "stopped taking sound"), "a device that goes silent is noticed within a few seconds");
         check(said(notes, "playing again") && out.playing(), "and another is opened in its place");
         out.take_paced_stats();
-        for (int i = 0; i < 60; ++i) {
-            out.put(block.data(), kBlock);
+        check(paced_stats_after(out, 300).pulls > 0, "the new device asks for samples");
+        out.stop_device_for_test();
+        const auto restored = out.queued_frames();
+        out.fade_out();
+        check(out.queued_frames() == restored, "a replacement device does not fade samples from the old stream");
+    }
+    {
+        // A device that goes on asking for sound once it is gone (SDL's zombie device, which a device chosen by name and
+        // unplugged becomes): only SDL's removal event says so, and it is left for the default all the same.
+        AudioOut out(48000);
+        out.take_notes();
+        for (int i = 0; i < 40; ++i) {
+            out.put(block.data(), kBlock, i == 0 ? kPrime : 0);
             SDL_Delay(5);
         }
-        check(out.take_paced_stats().pulls > 0, "which takes what is put");
+        const uint32_t device = out.stream_device_for_test();
+        check(device != 0, "the stream's device is known");
+        SDL_Event other{};
+        other.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        other.adevice.which = device + 1000;
+        SDL_PushEvent(&other);
+        out.put(block.data(), kBlock);
+        check(out.playing() && out.take_notes().empty(), "another device removed changes nothing");
+        SDL_Event removed{};
+        removed.type = SDL_EVENT_AUDIO_DEVICE_REMOVED;
+        removed.adevice.which = device;
+        SDL_PushEvent(&removed);
+        out.put(block.data(), kBlock);
+        std::vector<std::string> notes = out.take_notes();
+        for (int i = 0; i < 100 && !said(notes, "playing again"); ++i) {
+            SDL_Delay(5);
+            out.put(nullptr, 0);
+            for (std::string& note : out.take_notes()) notes.push_back(std::move(note));
+        }
+        check(said(notes, "was disconnected"), "a device SDL says was removed is noticed at once, though it still asks");
+        check(said(notes, "playing again") && out.playing(), "and another is opened in its place");
+        if (out.stream_device_for_test() != device) {
+            SDL_PushEvent(&removed);
+            out.put(block.data(), kBlock);
+            check(out.playing() && out.take_notes().empty(), "a late removal event leaves the replacement device alone");
+        }
     }
     std::printf("audio_out_test: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;

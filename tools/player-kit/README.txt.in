@@ -98,7 +98,8 @@ A controller works as the PS3's. On the keyboard:
 F1 or Esc (a controller: Back and Start together): the settings menu (the
 game pauses), with the controls (set by pressing them), the picture and
 the console's own settings. Alt+Enter or F11: full screen. F3: frame
-times.
+times. F9: a capture of the next frames, the log and the settings for a
+bug report (in captures, in the folder below).
 
 Settings (ridgeracer7.ini), saves (dev_hdd0) and the shader cache are kept
 in %LOCALAPPDATA%\qilin\@GAME@, with the folder you chose and the build's

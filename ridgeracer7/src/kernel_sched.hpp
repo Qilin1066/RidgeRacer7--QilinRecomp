@@ -36,13 +36,14 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -95,6 +96,10 @@ int32_t current_priority();
 uint64_t lent_tokens();
 // How many times a thread waiting for a token has woken (granted, lent, or only to look again), for tests.
 uint64_t core_wakeups();
+// How long the latest thread lent a token had to wait before it might borrow, by the holders when it was lent: zero (a
+// holder was worse than it), the patience for equals (250 us) or the long one (50 ms); not what the host took to run it
+// then (for tests: the scheduler's decision, which a busy host's timing can't blur).
+std::chrono::microseconds last_lend_patience();
 int32_t free_core_tokens();
 uint32_t threads_waiting_for_core();
 uint64_t waits_begun();
@@ -142,7 +147,6 @@ struct Waiter {
     std::condition_variable cv;
     uint32_t thread = 0;                     // the guest thread waiting (the caller sets it)
     int32_t priority = current_priority();  // the waiting thread's, as it began to wait
-    uint64_t seq = 0;
     bool woken = false;
     uint64_t status = 0;    // what the waker says (0, or the system's code for "cancelled")
     uint64_t data[4] = {};  // what it hands over (an event; a recursion count)
@@ -153,24 +157,34 @@ struct Waiter {
         woken = true;
         cv.notify_one();
     }
+
+private:
+    friend class WaitQueue;
+    // Waiters already live on the guest thread's host stack, so linking one does not allocate.
+    Waiter* next_ = nullptr;
 };
 
 class WaitQueue {
 public:
     explicit WaitQueue(WakeOrder order = WakeOrder::Fifo) : order_(order) {}
+    WaitQueue(const WaitQueue&) = delete;
+    WaitQueue& operator=(const WaitQueue&) = delete;
     WakeOrder order() const { return order_; }
+    void set_order(WakeOrder order) { order_ = order; }
     // `w` joins the queue, last of those waiting (not yet woken).
     void push(Waiter& w);
     // The next to wake (by the queue's order), taken off the queue; null if none waits.
     Waiter* pop();
     // Takes `w` off the queue (a wait that timed out); false if it isn't on it.
     bool remove(Waiter& w);
-    bool empty() const { return waiters_.empty(); }
-    size_t size() const { return waiters_.size(); }
+    bool empty() const { return first_ == nullptr; }
+    size_t size() const { return size_; }
 
 private:
-    std::vector<Waiter*> waiters_;
-    uint64_t seq_ = 0;
+    void unlink(Waiter* previous, Waiter& waiter);
+    Waiter* first_ = nullptr;
+    Waiter* last_ = nullptr;
+    size_t size_ = 0;
     WakeOrder order_;
 };
 
@@ -190,10 +204,33 @@ inline void cpu_relax() {
 #endif
 }
 
-// The shortest a timed wait of the host's takes, measured once at the first use: about half a millisecond on Windows (a
-// high-resolution waitable timer: plain sleeps there are 1 to 15.6 ms), tens of microseconds on Linux (the calling
-// thread's timer slack is made 1 ns) and macOS.
+// How late past its due time a timed wait of the host's wakes, and so how long before the end of a precise wait the timer
+// is left for yields: about half a millisecond on Windows (a high-resolution waitable timer: plain sleeps there are 1 to
+// 15.6 ms), tens of microseconds on Linux (the calling thread's timer slack is made 1 ns) and macOS. Measured at the first
+// use by nine short sleeps, then kept up to date by the precise waits' own timed waits (TimerFloorEstimate), so that a
+// start-up on a busy host (whose sleeps were measured at 82 to 178 ms) costs a few frames of extra yields, not a session of
+// waits that only yield.
 std::chrono::nanoseconds timer_floor();
+
+// How timer_floor() is reckoned, apart from the clock (the tests give it made-up measures). Each measure is how late a
+// timed wait woke past its due time. The floor is the upper quartile of the latest kWindow measures, an eighth more for
+// the timer's jitter: a few waits run late by a busy host move it not at all, and when many are it rises only for as long
+// as they keep coming. It is never below kLeast nor above `ceiling` (the most a working timer of the host's can be late:
+// a floor above a frame's wait would make every frame's wait yields, and the waits that would correct it never come).
+class TimerFloorEstimate {
+public:
+    static constexpr std::size_t kWindow = 16;
+    static constexpr std::chrono::nanoseconds kLeast{20'000};
+    explicit TimerFloorEstimate(std::chrono::nanoseconds ceiling) : ceiling_(ceiling) {}
+    void add(std::chrono::nanoseconds late);
+    std::chrono::nanoseconds floor() const;  // (the ceiling until a measure is added)
+    std::chrono::nanoseconds ceiling() const { return ceiling_; }
+
+private:
+    std::array<std::chrono::nanoseconds, kWindow> late_{};
+    std::size_t count_ = 0, next_ = 0;
+    std::chrono::nanoseconds ceiling_;
+};
 
 // Sleeps until `when`, to within a few microseconds: the host's timer for the part of the wait above timer_floor(), then
 // a few microseconds' spin and the host core yielded in a loop to the end (so a 30 us sleep is 30 us, not the timer's half

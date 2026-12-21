@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -50,11 +51,27 @@ public:
     // sticks and triggers are whichever is pushed furthest). Nothing is held
     // while another window has the keyboard's focus.
     uint32_t buttons() const;
+    // Physical mouse input also remains available to the settings controls.
+    uint32_t buttons_for_menu() const;
     // A key by its SDL name ("X", "Space", "Left Shift"): a code for key_down,
     // or -1 if there's no such key. Whether it's held, as of the last poll
     // (never, headless).
     int key_code(const char* name) const;
     bool key_down(int code) const;
+    class KeyboardState {
+    public:
+        bool down(int code) const {
+            if (code <= 0 || static_cast<std::size_t>(code) >= tapped_.size()) return false;
+            const auto i = static_cast<std::size_t>(code);
+            return tapped_[i] || (i < held_.size() && held_[i] && !consumed_[i]);
+        }
+
+    private:
+        friend class Display;
+        std::span<const bool> tapped_, consumed_, held_;
+    };
+    // A view for several key lookups on the window thread, valid until the next poll.
+    KeyboardState keyboard_state() const;
     // The sticks, -1 to 1 each way (y up), dead zone removed.
     void right_stick(float& x, float& y) const;
     void left_stick(float& x, float& y) const;
@@ -85,10 +102,11 @@ public:
     // `lines`: the console picture's height in its own pixels (whole
     // multiples and the CRT's raster go by it). Black around it.
     void present(uint32_t width, uint32_t height, const uint8_t* rgba, float aspect, uint32_t lines);
-    // Show an image drawn on this display's GPU (in TRANSFER_SRC_OPTIMAL
-    // layout, with sampled usage and a colour view, its work submitted to the
-    // same queue before this call), the same way. It's left as it was given.
-    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines);
+    // Show a sampled colour image with its rendering already submitted to this display's queue.
+    // The caller keeps its image, pixels and layout available through present_again. Call again with new_picture
+    // false to redraw from a refreshed external image without counting it as another game frame.
+    void present_image(VkImage image, VkImageView view, uint32_t width, uint32_t height, float aspect, uint32_t lines,
+                       VkImageLayout source_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bool new_picture = true);
     // Two pictures: the television's, placed as above, and a second (the
     // one) in the window's bottom-right corner over it, at the size
     // set_inset gives (not drawn while that is 0). Uploaded, or drawn on this
@@ -153,7 +171,7 @@ public:
     // the screen's refresh. Without one, the caller locks as it sees fit.
     void set_queue_lock(std::mutex* lock);
     Gpu& gpu();
-    // Headless: the last frame presented, as RGBA8 at the target's size.
+    // Headless: the last frame presented, as RGBA8 at the target's size. Opaque black before the first frame.
     std::vector<uint8_t> read_back();
     const std::string& device_name() const;
 

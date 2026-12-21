@@ -114,7 +114,7 @@ public:
     // (Null where the driver refused to make it: said in the log once, and the draw is to be left out.)
     VkPipeline pipeline(const PipelineKey& key);
     // A texture unit's sampler, made once for each set of fields.
-    VkSampler sampler(uint32_t unit, const SamplerFields& s, uint32_t levels);
+    VkSampler sampler(uint32_t unit, const SamplerFields& s);
     // How an attribute of this format word (SET_VERTEX_DATA_ARRAY_FORMAT) is given to the GPU (render_formats.hpp): in its own
     // format where the GPU reads it (checked at the start: one it can't is converted to floats, and said so once).
     uint8_t vertex_format(uint32_t format_word) const;
@@ -122,6 +122,9 @@ public:
     bool vertex_format_usable(uint8_t f) const { return f == kVertexFloats || f == kVertexConstant || (vertex_format_native(f) && native_[f]); }
     // Whether the pipeline state's depth bounds are dynamic (only where the GPU has the test).
     bool bounds_dynamic() const { return gpu_ && gpu_->depth_bounds; }
+    // Whether a 32-bit float texture (R32_SFLOAT) can be sampled with linear filtering here (not required of a Vulkan device:
+    // where it can't, such a texture is sampled nearest).
+    bool float_linear() const { return float_linear_; }
     // The pipeline cache and the keys to disk, if pipelines were made since they were last written (on the worker thread:
     // `now` false; or before returning). Called by the renderer when the game has made none for a while.
     void save(bool now);
@@ -148,6 +151,7 @@ private:
     const qilin::host::Gpu* gpu_ = nullptr;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
+    bool float_blend_ = false, float_linear_ = false;  // R32_SFLOAT: blended as a colour attachment, filtered when sampled
     VkPipelineCache vk_cache_ = VK_NULL_HANDLE;
     std::filesystem::path folder_;
     std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders_;  // by key
@@ -174,7 +178,7 @@ private:
     std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0}, made_drawing_ns_{0};
 
     std::array<bool, 256> native_{};  // the attributes' own formats the GPU reads, by vertex_format's byte
-    std::unordered_map<std::array<uint32_t, 12>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
+    std::unordered_map<std::array<uint32_t, 6>, VkSampler, WordsHash> samplers_;  // by the fields they're made from
 };
 
 }  // namespace rr7

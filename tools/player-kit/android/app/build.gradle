@@ -1,0 +1,52 @@
+plugins { id 'com.android.application' }
+def deviceBuilder = providers.gradleProperty('qilinDeviceBuilder').getOrElse('device-builder')
+def abiFile = rootProject.file("${deviceBuilder}/abi.txt")
+def stagedAbi = abiFile.isFile() ? abiFile.getText('UTF-8').trim() : null
+def abi = providers.gradleProperty('qilinAbi').getOrElse(stagedAbi ?: 'arm64-v8a')
+if (stagedAbi && abi != stagedAbi) {
+    throw new GradleException("This compiler kit was staged for ${stagedAbi}, but the APK requests ${abi}.")
+}
+android {
+    namespace 'io.github.qilin1066.ridgeracer7'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    ndkVersion '29.0.14206865'
+    if (providers.gradleProperty('qilinNdk').isPresent()) ndkPath providers.gradleProperty('qilinNdk').get()
+    defaultConfig {
+        applicationId 'io.github.qilin1066.ridgeracer7.device'
+        resValue 'string', 'app_name', 'Ridge Racer 7'
+        resValue 'string', 'qilin_game', 'ridgeracer7'
+        minSdk 33
+        targetSdk 35
+        // From the release's version, x.y.z as x*1000000 + y*1000 + z: each release
+        // installs over the one before it.
+        versionCode providers.gradleProperty('qilinVersionCode').getOrElse('2').toInteger()
+        versionName providers.gradleProperty('qilinVersion').getOrElse('development')
+        // arm64-v8a for phones; x86_64 only for CI's self-test APK, which the emulator runs natively
+        ndk { abiFilters abi }
+    }
+    // The release key, the same for every release (and every game), from the
+    // environment CI sets from its secrets; without it the release APK is unsigned.
+    def keystore = System.getenv('QILIN_KEYSTORE')
+    if (keystore) {
+        signingConfigs {
+            release {
+                storeFile file(keystore)
+                storePassword System.getenv('QILIN_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('QILIN_KEY_ALIAS')
+                keyPassword System.getenv('QILIN_KEY_PASSWORD')
+            }
+        }
+        buildTypes.release.signingConfig signingConfigs.release
+    }
+    buildFeatures { buildConfig true }
+    sourceSets.main.assets.srcDir rootProject.file("${deviceBuilder}/assets")
+    sourceSets.main.jniLibs.srcDir rootProject.file("${deviceBuilder}/jniLibs")
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+            keepDebugSymbols += ['**/*.so']
+        }
+    }
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }

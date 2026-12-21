@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <iterator>
+#include <limits>
+#include <set>
+#include <span>
 #include <string>
 #include <system_error>
 #include <unordered_set>
@@ -80,9 +82,18 @@ VkSamplerAddressMode address_mode(uint32_t mode) {
 
 }  // namespace
 
-VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s, uint32_t levels) {
-    const std::array<uint32_t, 12> key{s.mag, s.min, s.mip, s.wrap[0], s.wrap[1], s.wrap[2], std::bit_cast<uint32_t>(s.bias), std::bit_cast<uint32_t>(s.min_lod),
-                                       std::bit_cast<uint32_t>(s.max_lod), s.anisotropy, s.border, levels > 1};
+VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
+    const float bias_limit = gpu_->properties.limits.maxSamplerLodBias;
+    const float bias = std::clamp(s.bias, -bias_limit, bias_limit);
+    const float min_lod = s.mip ? s.min_lod : 0.0f;
+    const float max_lod = s.mip ? std::max(s.min_lod, s.max_lod) : 0.25f;
+    const float anisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
+    // Mip counts belong to the image view. The sampler uses a border colour only in border clamp mode.
+    const uint32_t border = s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4 ? s.border : 0;
+    // Magnification and minification use one bit each, mip mode uses two, and each wrap mode uses three.
+    const uint32_t modes = s.mag | (s.min << 1) | (s.mip << 2) | (s.wrap[0] << 4) | (s.wrap[1] << 7) | (s.wrap[2] << 10);
+    const std::array<uint32_t, 6> key{modes, std::bit_cast<uint32_t>(bias), std::bit_cast<uint32_t>(min_lod),
+                                      std::bit_cast<uint32_t>(max_lod), std::bit_cast<uint32_t>(anisotropy), border};
     VkSampler& made = samplers_[key];
     if (made) return made;
     VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -90,22 +101,35 @@ VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s, uint32_t
     info.minFilter = s.min ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     info.mipmapMode = s.mip == 2 ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     info.addressModeU = address_mode(s.wrap[0]), info.addressModeV = address_mode(s.wrap[1]), info.addressModeW = address_mode(s.wrap[2]);
-    info.mipLodBias = s.bias;
+    info.mipLodBias = bias;
     // With no mipmapping, level 0 alone (Vulkan's way of saying so: a range of a quarter).
-    info.minLod = s.mip ? s.min_lod : 0.0f;
-    info.maxLod = s.mip ? s.max_lod : 0.25f;
-    if (s.anisotropy > 1) {
-        if (gpu_->max_anisotropy < 1.0f) fatal("texture %u is sampled anisotropically, and this GPU can't", unit);
-        info.anisotropyEnable = VK_TRUE;
-        info.maxAnisotropy = std::min(static_cast<float>(s.anisotropy), gpu_->max_anisotropy);
-    }
-    if (s.wrap[0] == 4 || s.wrap[1] == 4 || s.wrap[2] == 4) {
+    info.minLod = min_lod;
+    info.maxLod = max_lod;
+    info.anisotropyEnable = anisotropy > 1.0f;
+    info.maxAnisotropy = anisotropy;
+    // (Every mode drawn with the border, not only BORDER (4): CLAMP and the mirror-once ones are made CLAMP_TO_BORDER too
+    // (address_mode), and were drawn with transparent black whatever the game's border colour.)
+    if (info.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || info.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+        info.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
         // The border colour (A, R, G, B): Vulkan's three standard ones are taken.
         switch (s.border) {
         case 0x00000000u: info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK; break;
         case 0xff000000u: info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK; break;
         case 0xffffffffu: info.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE; break;
-        default: fatal("texture %u's border colour %08x, which the renderer doesn't take yet", unit, s.border);
+        default: {
+            // Another: the nearest of the three (by its alpha, then its brightness), said once for each colour, where
+            // the game ended here.
+            const uint32_t a = s.border >> 24, r = (s.border >> 16) & 0xff, g = (s.border >> 8) & 0xff, b = s.border & 0xff;
+            info.borderColor = a < 0x80 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK
+                             : r * 299 + g * 587 + b * 114 >= 0x80 * 1000 ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
+                                                                           : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+            static std::set<uint32_t> said;
+            if (said.insert(s.border).second)
+                qilin::rt::log("renderer: texture %u's border colour %08x isn't one Vulkan has: drawn with %s", unit, s.border,
+                               info.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK ? "transparent black"
+                               : info.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE   ? "white" : "black");
+            break;
+        }
         }
     }
     host::check(vkCreateSampler(gpu_->device, &info, nullptr, &made), "vkCreateSampler");
@@ -186,9 +210,14 @@ struct KeysHeader {
 };
 
 std::vector<uint8_t> read_file(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return {};
-    return std::vector<uint8_t>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    const std::streamoff size = in.tellg();
+    std::vector<uint8_t> bytes;
+    if (size <= 0 || static_cast<uintmax_t>(size) > bytes.max_size() || size > std::numeric_limits<std::streamsize>::max()) return {};
+    bytes.resize(static_cast<size_t>(size));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size)) || in.peek() != std::char_traits<char>::eof()) return {};
+    return bytes;
 }
 // Written whole or not at all: to a file beside it, then put in its place.
 bool write_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
@@ -219,18 +248,18 @@ void append(std::vector<uint8_t>& out, const T& v) {
 }
 
 bool write_driver_cache(const host::Gpu& gpu, VkPipelineCache cache, const std::filesystem::path& path) {
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> out;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         size_t bytes = 0;
-        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, data.data());
+        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes || bytes > out.max_size() - sizeof(CacheHeader)) return false;
+        out.resize(sizeof(CacheHeader) + bytes);
+        uint8_t* const payload = out.data() + sizeof(CacheHeader);
+        const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, payload);
         if (result == VK_INCOMPLETE) continue;  // another pipeline made the cache grow between calls
-        if (result != VK_SUCCESS || !bytes) return false;
-        data.resize(bytes);
-        std::vector<uint8_t> out;
-        append(out, cache_header(gpu, data.size(), fnv64(data.data(), data.size())));
-        out.insert(out.end(), data.begin(), data.end());
+        if (result != VK_SUCCESS || !bytes || bytes > out.size() - sizeof(CacheHeader)) return false;
+        const CacheHeader header = cache_header(gpu, bytes, fnv64(payload, bytes));
+        std::memcpy(out.data(), &header, sizeof header);
+        out.resize(sizeof header + bytes);
         return write_file(path, out);
     }
     return false;
@@ -296,8 +325,7 @@ DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Ra
         s.depth_write = d.depth_write ? VK_TRUE : VK_FALSE;
         s.depth_compare = compare_op(d.depth_func);
     }
-    if (d.depth_bounds) {
-        if (!gpu_depth_bounds) fatal("a draw with the depth bounds test, which this GPU doesn't have");
+    if (d.depth_bounds && gpu_depth_bounds) {
         // Vulkan takes bounds within [0, 1] only; the depth stored is within it, so clamping them changes no result.
         s.bounds_test = VK_TRUE;
         s.bounds_min = std::clamp(d.bounds_min, 0.0f, 1.0f), s.bounds_max = std::clamp(d.bounds_max, 0.0f, 1.0f);
@@ -346,13 +374,19 @@ void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const Dyna
 PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,
                                VkPrimitiveTopology topology, const Rasterisation& rasterising, const std::array<uint8_t, 16>& vertex_formats) const {
     uint32_t logic = 0;
+    const bool floating_colour = format == VK_FORMAT_R32_SFLOAT;
+    const bool hardware_logic = d.logic && !floating_colour && gpu_->logic_op;
+    // (Blending into a float surface only where the GPU blends that format: R32_SFLOAT's isn't required of a Vulkan device,
+    // and a pipeline that asked for it there was invalid. The RSX itself doesn't blend 32-bit float surfaces.)
+    const bool blend = d.blend && (!d.logic || hardware_logic) && (!floating_colour || float_blend_);
+    bool suppress_writes = false;
     if (d.logic) {
-        // In place of blending, in Vulkan as on the RSX. (Vulkan applies none to a float surface.)
+        // Logic operations replace blending. A zero write mask implements NO_OP
+        // when hardware logic is unavailable. Other operations fall back to a copy.
         const std::optional<uint32_t> op = logic_op(d.logic_op);
         if (!op) fatal("a logic operation %#x, which the renderer doesn't know", d.logic_op);
-        if (!gpu_->logic_op) fatal("a draw with a logic operation, which this GPU can't (logicOp)");
-        if (format == VK_FORMAT_R32_SFLOAT) fatal("a logic operation on a float surface, which Vulkan doesn't apply");
-        logic = *op;
+        if (hardware_logic) logic = *op;
+        else suppress_writes = !floating_colour && *op == VK_LOGIC_OP_NO_OP;
     }
     // The RSX's colour mask is blue bit 0, green 8, red 16, alpha 24.
     constexpr VkColorComponentFlags kR = VK_COLOR_COMPONENT_R_BIT, kG = VK_COLOR_COMPONENT_G_BIT, kB = VK_COLOR_COMPONENT_B_BIT,
@@ -362,11 +396,11 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     PipelineKey k{};
     k[0] = static_cast<uint32_t>(vs.key), k[1] = static_cast<uint32_t>(vs.key >> 32), k[2] = static_cast<uint32_t>(fs.key), k[3] = static_cast<uint32_t>(fs.key >> 32);
     k[4] = forms.vertex | forms.fragment << 8 | topology_class(topology) << 16 | static_cast<uint32_t>(rasterising.mode) << 20 | uint32_t{d.depth_surface} << 24 |
-           uint32_t{d.blend} << 25 | uint32_t{d.logic} << 26;
+           uint32_t{blend} << 25 | uint32_t{hardware_logic} << 26;
     k[5] = forms.vertex == 1 ? d.clip_planes : 0;
     k[6] = static_cast<uint32_t>(format);
-    k[7] = write_mask;
-    if (d.blend) k[8] = d.blend_src, k[9] = d.blend_dst, k[10] = d.blend_equation;
+    k[7] = suppress_writes ? 0u : write_mask;
+    if (blend) k[8] = d.blend_src, k[9] = d.blend_dst, k[10] = d.blend_equation;
     k[11] = logic;
     for (uint32_t a = 0; a < 16; ++a) k[12 + a / 4] |= uint32_t{vertex_formats[a]} << (8 * (a % 4));
     return k;
@@ -390,7 +424,8 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
         // (A key written by an earlier run, perhaps on another device: made only if this one can.)
         if (!vs || !fs || vertex_form > 3 || fragment_form > 3 || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
             (fragment_form && !fs->variant_spirv[fragment_form]) || (logic_on && !gpu_->logic_op) || (mode != PolygonMode::fill && !gpu_->fill_non_solid) ||
-            (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT))
+            (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT) ||
+            (blend_on && k[6] == VK_FORMAT_R32_SFLOAT && !float_blend_))
             return VK_NULL_HANDLE;
         for (uint32_t a = 0; a < 16; ++a)
             if (const uint8_t f = static_cast<uint8_t>(k[12 + a / 4] >> (8 * (a % 4))); f && !vertex_format_usable(f)) return VK_NULL_HANDLE;
@@ -536,6 +571,12 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
         vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &p);
         return (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
     };
+    {
+        VkFormatProperties p{};
+        vkGetPhysicalDeviceFormatProperties(gpu.physical, VK_FORMAT_R32_SFLOAT, &p);
+        float_blend_ = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
+        float_linear_ = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    }
     if (!readable(VK_FORMAT_R32G32B32A32_SFLOAT)) fatal("the GPU reads no vertices of four floats (VK_FORMAT_R32G32B32A32_SFLOAT)");
     static constexpr const char* kTypes[8] = {"", "S1", "F", "SF", "UB", "S32K", "", "UB256"};
     for (uint32_t type = 1; type < 8; ++type)
@@ -546,15 +587,16 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             if (!native_[f]) qilin::rt::log("the GPU reads no vertices of Vulkan format %d: the RSX's %s x%u is given to it as floats", static_cast<int>(vertex_input(f).format), kTypes[type], size);
         }
     // The driver's cache as an earlier run left it, if this device and driver wrote it and it is whole.
-    std::vector<uint8_t> data;
+    std::vector<uint8_t> file;
+    std::span<const uint8_t> data;
     if (!folder_.empty()) {
-        std::vector<uint8_t> file = read_file(folder_ / kCacheFile);
+        file = read_file(folder_ / kCacheFile);
         if (file.size() >= sizeof(CacheHeader)) {
             CacheHeader h;
             std::memcpy(&h, file.data(), sizeof h);
-            const uint64_t bytes = file.size() - sizeof h;
-            const CacheHeader want = cache_header(gpu, bytes, fnv64(file.data() + sizeof h, bytes));
-            if (std::memcmp(&h, &want, sizeof h) == 0) data.assign(file.begin() + sizeof h, file.end());
+            const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
+            const CacheHeader want = cache_header(gpu, body.size(), h.hash);
+            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body;
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }

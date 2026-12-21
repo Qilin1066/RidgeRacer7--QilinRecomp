@@ -18,7 +18,9 @@
 # Optional from the project: a qilin_warnings target (linked to each target)
 # and a qilin_tool(<target>) function (called for each).
 set(QILIN_LAUNCHER_DIR ${CMAKE_CURRENT_LIST_DIR})
-file(READ "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION" QILIN_LAUNCHER_VERSION)
+set(qilin_launcher_version_file "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${qilin_launcher_version_file}")
+file(READ "${qilin_launcher_version_file}" QILIN_LAUNCHER_VERSION)
 string(STRIP "${QILIN_LAUNCHER_VERSION}" QILIN_LAUNCHER_VERSION)
 if(NOT QILIN_LAUNCHER_VERSION MATCHES "^[0-9]+$")
     message(FATAL_ERROR "${QILIN_LAUNCHER_DIR}/LAUNCHER_VERSION must hold a number")
@@ -63,7 +65,8 @@ else()
     set(qilin_launcher_system posix)
 endif()
 add_library(qilin_launcher_core STATIC ${QILIN_LAUNCHER_DIR}/kit.cpp ${QILIN_LAUNCHER_DIR}/input.cpp ${QILIN_LAUNCHER_DIR}/build.cpp
-                                       ${QILIN_LAUNCHER_DIR}/disc_image.cpp ${QILIN_LAUNCHER_DIR}/crash_report.cpp
+                                       ${QILIN_LAUNCHER_DIR}/disc_image.cpp ${QILIN_LAUNCHER_DIR}/dolphin_fetch.cpp
+                                       ${QILIN_LAUNCHER_DIR}/crash_report.cpp
                                        ${QILIN_LAUNCHER_DIR}/update.cpp ${QILIN_LAUNCHER_DIR}/tidy.cpp
                                        ${QILIN_LAUNCHER_DIR}/platform_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/process_${qilin_launcher_system}.cpp
@@ -72,6 +75,27 @@ target_include_directories(qilin_launcher_core PUBLIC ${QILIN_LAUNCHER_DIR})
 target_compile_definitions(qilin_launcher_core PRIVATE QILIN_LAUNCHER_VERSION="${QILIN_LAUNCHER_VERSION}")
 if(WIN32)
     target_link_libraries(qilin_launcher_core PUBLIC winhttp ole32 uuid shell32)
+    # The 7z decoder of the LZMA SDK (public domain: the C folder of 7-Zip
+    # 25.01, fetched and pinned), for Dolphin's Windows release, which
+    # dolphin_fetch.cpp unpacks (Windows 10's tar.exe can't read LZMA2).
+    include(FetchContent)
+    FetchContent_Declare(qilin_7zip
+        URL https://github.com/ip7z/7zip/archive/refs/tags/25.01.tar.gz
+        URL_HASH SHA256=8772e4ef86540c98bf4c23a6d9e13b3a25794d4bb30986ef0b1b9f20075b34c9
+        SOURCE_SUBDIR no-cmake)
+    FetchContent_MakeAvailable(qilin_7zip)
+    set(qilin_7z_dir ${qilin_7zip_SOURCE_DIR}/C)
+    add_library(qilin_7z STATIC)
+    foreach(source IN ITEMS 7zAlloc 7zArcIn 7zBuf 7zCrc 7zCrcOpt 7zDec 7zFile 7zStream Bcj2 Bra Bra86 BraIA64 CpuArch Delta Lzma2Dec LzmaDec)
+        target_sources(qilin_7z PRIVATE ${qilin_7z_dir}/${source}.c)
+    endforeach()
+    target_include_directories(qilin_7z SYSTEM PUBLIC ${qilin_7z_dir})
+    if(MSVC)
+        target_compile_options(qilin_7z PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(qilin_7z PRIVATE -w)
+    endif()
+    target_link_libraries(qilin_launcher_core PRIVATE qilin_7z)
 endif()
 qilin_launcher_target(qilin_launcher_core)
 
@@ -95,7 +119,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME qilin_launcher_build_test
              COMMAND qilin_launcher_build_test "$<TARGET_FILE:qilin_launcher_stub>" "$<TARGET_FILE:${QILIN_LAUNCHER_QILIN}>"
                      "${CMAKE_CURRENT_BINARY_DIR}/launcher-check/$<CONFIG>")
-    set_tests_properties(qilin_launcher_build_test PROPERTIES TIMEOUT 120)
+    # It starts several hundred child processes: a minute or two on CI, eight
+    # minutes or more on a loaded Windows machine (half a second a process
+    # start there). The limit only catches a hang.
+    set_tests_properties(qilin_launcher_build_test PROPERTIES TIMEOUT 1500)
 endif()
 
 # The program, `Play <Title>` (Windows: .exe; macOS: the app's program): Dear

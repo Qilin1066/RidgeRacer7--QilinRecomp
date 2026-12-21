@@ -8,35 +8,47 @@
 // it: a length in halfwords (8 for the buttons and sticks, 20 with the
 // buttons' pressure, 24 with the motion sensors), then the halfwords:
 // [2] and [3] the buttons, [4] to [7] the right and left sticks (0 to 255,
-// 128 the middle, y down), [8] to [19] the pressures. The full data is given
-// at every call (*a console may give a length of 0 when nothing changed;
-// the game takes the data either way*).
-#include <atomic>
+// 128 the middle, y down), [8] to [19] the pressures.
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <mutex>
 
 #include "kernel.hpp"
-#include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
 namespace {
 
 // The library's errors (the SDK's CELL_PAD_ERROR_...).
-constexpr uint64_t kInvalidParameter = 0x80121102u, kAlreadyInitialised = 0x80121103u, kUninitialised = 0x80121104u, kNoDevice = 0x80121107u;
+constexpr uint64_t kInvalidParameter = 0x80121102u, kAlreadyInitialised = 0x80121103u, kUninitialised = 0x80121104u,
+                   kNoDevice = 0x80121107u, kUnsupportedGamepad = 0x80121108u;
 constexpr uint32_t kMostPads = 127;  // the size of the tables in CellPadInfo
+constexpr uint32_t kPorts = 7;
+constexpr uint32_t kPress = 1u << 1, kSensor = 1u << 2;
+constexpr uint32_t kCapability = 1u | kPress | kSensor;
+constexpr uint32_t kPadDataSize = 4 + 2 * 64;
 constexpr uint16_t kVendorSony = 0x054c, kProductDualShock3 = 0x0268;
 
 std::mutex g_mutex;
-bool g_initialised = false;
-uint32_t g_max_connect = 0, g_press_mode = 0, g_sensor_mode = 0;
+uint32_t g_max_connect = 0;
+std::array<uint32_t, kPorts> g_settings;
+bool g_changed_assignment = false;
+bool g_report_again = false;
 PadState g_state;
+std::array<uint16_t, 24> g_last_report;
+uint64_t g_last_sensor_time = 0;
+
+bool output_span(uint32_t address, uint32_t size) {
+    return address != 0 && uint64_t{address} + size <= (uint64_t{1} << 32);
+}
 
 // cellPadInit(the most controllers the game will use)
 void cellPadInit(Cpu& c) {
     const uint32_t max_connect = static_cast<uint32_t>(c.r[3]);
     const std::lock_guard lock(g_mutex);
-    if (g_initialised) {
+    if (g_max_connect) {
         c.r[3] = kAlreadyInitialised;
         return;
     }
@@ -44,19 +56,21 @@ void cellPadInit(Cpu& c) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    g_initialised = true;
     g_max_connect = max_connect;
+    g_settings.fill(0);
+    g_changed_assignment = true;
+    g_report_again = true;
     c.r[3] = kOk;
 }
 
 // cellPadEnd()
 void cellPadEnd(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (!g_initialised) {
+    if (!g_max_connect) {
         c.r[3] = kUninitialised;
         return;
     }
-    g_initialised = false;
+    g_max_connect = 0;
     c.r[3] = kOk;
 }
 
@@ -65,34 +79,63 @@ void cellPadEnd(Cpu& c) {
 void cellPadGetInfo(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[3]);
     const std::lock_guard lock(g_mutex);
-    if (!g_initialised) {
+    if (!g_max_connect) {
         c.r[3] = kUninitialised;
         return;
     }
-    if (!info) {
+    constexpr uint32_t size = (12 + 5 * kMostPads + 3) & ~3u;
+    if (!output_span(info, size)) {
         c.r[3] = kInvalidParameter;
         return;
     }
-    std::memset(guest_memory() + info, 0, 12 + 2 * kMostPads + 2 * kMostPads + kMostPads);
+    const RendererGuestWrite write(info, size);
+    std::memset(guest_memory() + info, 0, size);
     store32(info, g_max_connect);
     store32(info + 4, 1);
     const uint32_t vendors = info + 12, products = vendors + 2 * kMostPads, statuses = products + 2 * kMostPads;
     guest_memory()[vendors] = kVendorSony >> 8, guest_memory()[vendors + 1] = kVendorSony & 0xff;
     guest_memory()[products] = kProductDualShock3 >> 8, guest_memory()[products + 1] = kProductDualShock3 & 0xff;
     guest_memory()[statuses] = 1;
+    g_changed_assignment = false;
+    c.r[3] = kOk;
+}
+
+void cellPadGetInfo2(Cpu& c) {
+    const auto info = static_cast<uint32_t>(c.r[3]);
+    const std::lock_guard lock(g_mutex);
+    constexpr uint32_t stride = 4 * kPorts;
+    constexpr uint32_t size = 12 + 4 * stride;
+    if (!g_max_connect || !output_span(info, size)) {
+        c.r[3] = g_max_connect ? kInvalidParameter : kUninitialised;
+        return;
+    }
+    const RendererGuestWrite write(info, size);
+    std::memset(guest_memory() + info, 0, size);
+    const uint32_t ports = std::min(kPorts, g_max_connect);
+    store32(info, ports);
+    store32(info + 4, 1);
+    store32(info + 12, g_changed_assignment ? 3 : 1);
+    for (uint32_t port = 0; port < ports; ++port) store32(info + 12 + stride + 4 * port, g_settings[port]);
+    store32(info + 12 + 2 * stride, kCapability);
+    g_changed_assignment = false;
     c.r[3] = kOk;
 }
 
 // Whether a port is the connected one; otherwise its error.
-bool connected(Cpu& c, uint32_t port) {
-    if (!g_initialised) {
+bool valid_port(Cpu& c, uint32_t port, bool arguments_valid = true) {
+    if (!g_max_connect) {
         c.r[3] = kUninitialised;
         return false;
     }
-    if (port >= g_max_connect) {
+    if (port >= kMostPads || !arguments_valid) {
         c.r[3] = kInvalidParameter;
         return false;
     }
+    return true;
+}
+
+bool connected(Cpu& c, uint32_t port, bool arguments_valid = true) {
+    if (!valid_port(c, port, arguments_valid)) return false;
     if (port != 0) {
         c.r[3] = kNoDevice;
         return false;
@@ -100,47 +143,111 @@ bool connected(Cpu& c, uint32_t port) {
     return true;
 }
 
+void cellPadGetCapabilityInfo(Cpu& c) {
+    const auto port = static_cast<uint32_t>(c.r[3]), out = static_cast<uint32_t>(c.r[4]);
+    const std::lock_guard lock(g_mutex);
+    constexpr uint32_t size = 32 * 4;
+    if (!connected(c, port, output_span(out, size))) return;
+    const RendererGuestWrite write(out, size);
+    std::memset(guest_memory() + out, 0, size);
+    store32(out, kCapability);
+    c.r[3] = kOk;
+}
+
+void pad_report(uint32_t data) {
+    const uint32_t settings = g_settings[0];
+    const bool sensor = (settings & kSensor) != 0;
+    const uint32_t length = sensor ? 24 : (settings & kPress) ? 20 : 8;
+    std::array<uint16_t, 24> button{};
+    button[1] = static_cast<uint16_t>(0x70u | (length / 2));
+    button[2] = g_state.digital1;
+    button[3] = g_state.digital2;
+    button[4] = g_state.right_x;
+    button[5] = g_state.right_y;
+    button[6] = g_state.left_x;
+    button[7] = g_state.left_y;
+    if (settings & kPress) std::ranges::copy(g_state.pressure, button.begin() + 8);
+    if (sensor) {
+        button[20] = 512;
+        button[21] = 399;
+        button[22] = 512;
+        button[23] = 512;
+    }
+    const uint64_t now = sensor ? system_time() : 0;
+    if (!g_report_again && button == g_last_report && (!sensor || now - g_last_sensor_time < 10000)) {
+        const RendererGuestWrite write(data, 4);
+        store32(data, 0);
+        return;
+    }
+    g_report_again = false;
+    g_last_report = button;
+    g_last_sensor_time = now;
+    const uint32_t fields = sensor ? 24 : 20;
+    const RendererGuestWrite write(data, 4 + 2 * fields);
+    store32(data, length);
+    auto* const output = guest_memory() + data + 4;
+    for (uint32_t i = 0; i < fields; ++i) {
+        output[2 * i] = static_cast<uint8_t>(button[i] >> 8);
+        output[2 * i + 1] = static_cast<uint8_t>(button[i]);
+    }
+}
+
 // cellPadGetData(port, CellPadData* data)
 void cellPadGetData(Cpu& c) {
     const uint32_t port = static_cast<uint32_t>(c.r[3]), data = static_cast<uint32_t>(c.r[4]);
     const std::lock_guard lock(g_mutex);
-    if (!connected(c, port)) return;
-    if (!data) {
-        c.r[3] = kInvalidParameter;
-        return;
-    }
-    uint16_t button[64] = {};
-    button[2] = g_state.digital1;
-    button[3] = g_state.digital2;
-    button[4] = g_state.right_x, button[5] = g_state.right_y, button[6] = g_state.left_x, button[7] = g_state.left_y;
-    for (unsigned i = 0; i < 12; ++i) button[8 + i] = g_state.pressure[i];
-    // The motion sensors, still: 512 is the middle of their 10 bits, and gravity is 399 on the z axis' reading (*a stated reading*).
-    button[20] = 512, button[21] = 399, button[22] = 512, button[23] = 512;
-    const uint32_t length = g_sensor_mode ? 24 : g_press_mode ? 20 : 8;
-    store32(data, length);
-    for (unsigned i = 0; i < 64; ++i) guest_memory()[data + 4 + 2 * i] = static_cast<uint8_t>(button[i] >> 8), guest_memory()[data + 5 + 2 * i] = static_cast<uint8_t>(button[i]);
+    if (!connected(c, port, output_span(data, kPadDataSize))) return;
+    pad_report(data);
     c.r[3] = kOk;
 }
 
-// cellPadClearBuf(port): nothing is buffered here.
+void cellPadGetDataExtra(Cpu& c) {
+    const uint32_t port = static_cast<uint32_t>(c.r[3]), device = static_cast<uint32_t>(c.r[4]), data = static_cast<uint32_t>(c.r[5]);
+    const std::lock_guard lock(g_mutex);
+    if (!connected(c, port, output_span(data, kPadDataSize) && (!device || output_span(device, 4)))) return;
+    pad_report(data);
+    if (device) {
+        const RendererGuestWrite write(device, 4);
+        store32(device, 0);
+    }
+    const uint32_t extra = data + 4 + 2 * 24;
+    const RendererGuestWrite write(extra, 4);
+    store32(extra, 0);
+    c.r[3] = kOk;
+}
+
+// The next successful read reports the current state after a clear.
 void cellPadClearBuf(Cpu& c) {
     const std::lock_guard lock(g_mutex);
-    if (connected(c, static_cast<uint32_t>(c.r[3]))) c.r[3] = kOk;
+    if (!connected(c, static_cast<uint32_t>(c.r[3]))) return;
+    g_report_again = true;
+    c.r[3] = kOk;
+}
+
+void set_port_setting(uint32_t port, uint32_t mode) {
+    if (port == 0 && g_settings[0] != mode) g_report_again = true;
+    g_settings[port] = mode;
+}
+
+void cellPadSetPortSetting(Cpu& c) {
+    const auto port = static_cast<uint32_t>(c.r[3]), setting = static_cast<uint32_t>(c.r[4]);
+    const std::lock_guard lock(g_mutex);
+    if (!valid_port(c, port)) return;
+    if (port < kPorts) set_port_setting(port, setting & (kPress | kSensor));
+    c.r[3] = kOk;
+}
+
+void set_mode(Cpu& c, uint32_t flag) {
+    const auto port = static_cast<uint32_t>(c.r[3]), mode = static_cast<uint32_t>(c.r[4]);
+    const std::lock_guard lock(g_mutex);
+    if (!valid_port(c, port, mode <= 1)) return;
+    if (port == 0) set_port_setting(port, mode ? g_settings[port] | flag : g_settings[port] & ~flag);
+    c.r[3] = port > 0 && port < kPorts ? kUnsupportedGamepad : kOk;
 }
 
 // cellPadSetPressMode(port, mode), cellPadSetSensorMode(port, mode): the buttons' pressures, the motion sensors, on or off.
-void cellPadSetPressMode(Cpu& c) {
-    const std::lock_guard lock(g_mutex);
-    if (!connected(c, static_cast<uint32_t>(c.r[3]))) return;
-    g_press_mode = c.r[4] != 0;
-    c.r[3] = kOk;
-}
-void cellPadSetSensorMode(Cpu& c) {
-    const std::lock_guard lock(g_mutex);
-    if (!connected(c, static_cast<uint32_t>(c.r[3]))) return;
-    g_sensor_mode = c.r[4] != 0;
-    c.r[3] = kOk;
-}
+void cellPadSetPressMode(Cpu& c) { set_mode(c, kPress); }
+void cellPadSetSensorMode(Cpu& c) { set_mode(c, kSensor); }
 // cellPadInfoPressMode(port), cellPadInfoSensorMode(port): whether the controller has them (a DualShock 3 has both).
 void cellPadInfoPressMode(Cpu& c) {
     const std::lock_guard lock(g_mutex);
@@ -155,10 +262,14 @@ constexpr NativeImport kImports[] = {
     {"sys_io", "cellPadInit", cellPadInit},
     {"sys_io", "cellPadEnd", cellPadEnd},
     {"sys_io", "cellPadGetInfo", cellPadGetInfo},
+    {"sys_io", "cellPadGetInfo2", cellPadGetInfo2},
+    {"sys_io", "cellPadGetCapabilityInfo", cellPadGetCapabilityInfo},
     {"sys_io", "cellPadGetData", cellPadGetData},
+    {"sys_io", "cellPadGetDataExtra", cellPadGetDataExtra},
     {"sys_io", "cellPadClearBuf", cellPadClearBuf},
     {"sys_io", "cellPadSetPressMode", cellPadSetPressMode},
     {"sys_io", "cellPadSetSensorMode", cellPadSetSensorMode},
+    {"sys_io", "cellPadSetPortSetting", cellPadSetPortSetting},
     {"sys_io", "cellPadInfoPressMode", cellPadInfoPressMode},
     {"sys_io", "cellPadInfoSensorMode", cellPadInfoSensorMode},
 };

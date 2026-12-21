@@ -14,6 +14,7 @@
 #include <atomic>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -26,15 +27,18 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "gcm.hpp"
 #include "rsx_state.hpp"
+#include "render_formats.hpp"
 #include "renderer.hpp"
 #include "video.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "machine.hpp"
+#include "qilin/host/frame_times.hpp"
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
 
@@ -138,12 +142,14 @@ public:
             const uint32_t format = d.attribute_format[a];
             if (((format >> 4) & 0xf) == 0) continue;
             const uint32_t stride = (format >> 8) & 0xff;
-            note_read(d.attribute_address[a] + stride * d.first, uint64_t{stride} * d.count + 64);
+            const uint64_t first = uint64_t{d.attribute_address[a]} + uint64_t{stride} * d.first;
+            const uint64_t span = vertex_source_span(format, stride, d.count);
+            if (span && first <= UINT32_MAX) note_read(static_cast<uint32_t>(first), span);
         }
         for (const TextureUnit& t : d.textures) {
             if (!t.enabled() || !t.address) continue;
-            const auto layout = texture_layout(t);
-            note_read(t.address, layout ? layout->guest_bytes : uint64_t{16} << 20);
+            const auto extent = texture_extent(t);
+            note_read(t.address, extent ? *extent : uint64_t{16} << 20);
         }
         note_surface(d.color);
         if (d.depth_surface) note_surface(d.depth);
@@ -182,12 +188,12 @@ public:
     // not yet done reads them.
     bool may_write(uint32_t address, uint64_t bytes) {
         if (done_.load(std::memory_order_acquire) == pushed_) clear_reads();
-        const uint64_t end = uint64_t{address} + std::max<uint64_t>(bytes, 1);
+        const uint64_t length = std::max<uint64_t>(bytes, 1);
+        if (length > (uint64_t{1} << 32) - address) return false;
+        const uint64_t end = uint64_t{address} + length;
         for (const auto& [from, to] : surfaces_)
             if (address < to && from < end) return false;
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page)
-            if (read_[page >> 6] & (uint64_t{1} << (page & 63))) return false;
-        return true;
+        return !visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) { return (read_[block] & mask) != 0; });
     }
 
 private:
@@ -265,17 +271,29 @@ private:
             }
         }
     }
+    template <class Visit>
+    static bool visit_page_blocks(uint32_t address, uint64_t end, Visit visit) {
+        const uint32_t first = address >> kPageBits, last = static_cast<uint32_t>((end - 1) >> kPageBits);
+        const uint32_t first_block = first >> 6, last_block = last >> 6;
+        const uint64_t head = UINT64_MAX << (first & 63), tail = UINT64_MAX >> (63 - (last & 63));
+        if (first_block == last_block) return visit(first_block, head & tail);
+        if (visit(first_block, head)) return true;
+        for (uint32_t block = first_block + 1; block < last_block; ++block)
+            if (visit(block, UINT64_MAX)) return true;
+        return visit(last_block, tail);
+    }
     void note_read(uint32_t address, uint64_t bytes) {
         const uint64_t end = std::min<uint64_t>(uint64_t{address} + std::max<uint64_t>(bytes, 1), uint64_t{1} << 32);
-        for (uint64_t page = address >> kPageBits; page <= (end - 1) >> kPageBits; ++page) {
-            uint64_t& word = read_[page >> 6];
-            const uint64_t bit = uint64_t{1} << (page & 63);
-            if (!(word & bit)) word |= bit, read_pages_.push_back(static_cast<uint32_t>(page));
-        }
+        visit_page_blocks(address, end, [&](uint32_t block, uint64_t mask) {
+            uint64_t& word = read_[block];
+            if (!word) read_words_.push_back(block);
+            word |= mask;
+            return false;
+        });
     }
     void clear_reads() {
-        for (const uint32_t page : read_pages_) read_[page >> 6] = 0;
-        read_pages_.clear();
+        for (const uint32_t block : read_words_) read_[block] = 0;
+        read_words_.clear();
     }
     void note_surface(const Surface& sf) {
         const uint64_t from = sf.address, to = from + uint64_t{sf.pitch ? sf.pitch : sf.width * 4} * sf.height;
@@ -299,7 +317,7 @@ private:
     std::deque<Item> items_;
     bool sleeping_ = false;
     std::vector<uint64_t> read_ = std::vector<uint64_t>((uint64_t{1} << (32 - kPageBits)) / 64);  // pages a draw not yet done reads
-    std::vector<uint32_t> read_pages_;
+    std::vector<uint32_t> read_words_;
     std::vector<std::pair<uint64_t, uint64_t>> surfaces_;
 };
 RenderThread g_render;
@@ -309,11 +327,28 @@ RenderThread g_render;
 uint64_t g_flips = 0, g_frame_draws = 0, g_busy_frame = 0;
 bool g_frame_main_memory = false;
 std::map<uint32_t, Surface> g_logged_surfaces;  // the surfaces drawn in the logged frame, written out at its flip
+struct DrawLog {
+    bool enabled = false, busy = false;
+    uint64_t flip = 0;
+};
+const DrawLog& draw_log() {
+    static const DrawLog config = [] {
+        const char* asked = std::getenv("RR7_DRAWLOG");
+        if (!asked || !*asked) return DrawLog{};
+        const std::string_view text(asked);
+        if (text == "busy") return DrawLog{.enabled = true, .busy = true};
+        uint64_t flip = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, flip);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            qilin::rt::fatal("RR7_DRAWLOG is a flip number or busy, not \"%s\"", asked);
+        return DrawLog{.enabled = true, .flip = flip};
+    }();
+    return config;
+}
 bool draw_logged() {
-    static const char* const asked = std::getenv("RR7_DRAWLOG");
-    static const uint64_t which = asked ? std::strtoull(asked, nullptr, 10) : 0;
-    if (asked && std::strcmp(asked, "busy") == 0) return g_busy_frame && g_flips == g_busy_frame;
-    return which && g_flips == which;
+    const auto& log = draw_log();
+    return log.enabled && (log.busy ? g_busy_frame && g_flips == g_busy_frame : g_flips == log.flip);
 }
 
 // A development aid, never a way to play: RR7_FRAME_TIMES=<n> (300 if no number) logs, every n flips, how fast flips came
@@ -327,10 +362,7 @@ struct FrameTimes {
     uint64_t first_flip = 0;
     uint64_t wait_put_ns = 0, wait_label_ns = 0, wait_jump_ns = 0, wait_shown_ns = 0, flip_ns = 0, draw_ns = 0, clear_ns = 0;
     uint64_t gaps[4] = {};  // vertical blanks between one flip and the next shown: 1, 2, 3, more
-    // The flips in the last second (their times), and the fewest any second ending at a flip held since the last report.
-    std::deque<Clock::time_point> last_second;
-    Clock::time_point first_ever{};
-    size_t slowest_second = SIZE_MAX;
+    qilin::host::SlowestSecond slowest_second;
     RendererTimes renderer{};
     void begin(uint64_t flips) {
         start = Clock::now(), first_flip = flips;
@@ -340,13 +372,7 @@ struct FrameTimes {
         take_vblank_times();
     }
     void report(uint64_t flips);
-    void flipped() {
-        const Clock::time_point now = Clock::now();
-        if (last_second.empty()) first_ever = now;
-        last_second.push_back(now);
-        while (now - last_second.front() >= std::chrono::seconds(1)) last_second.pop_front();
-        if (now - first_ever >= std::chrono::seconds(1)) slowest_second = std::min(slowest_second, last_second.size());
-    }
+    void flipped() { slowest_second.add(Clock::now()); }
 };
 FrameTimes g_times;
 uint64_t ns_since(std::chrono::steady_clock::time_point t) {
@@ -386,9 +412,8 @@ void FrameTimes::report(uint64_t flips) {
     using ull = unsigned long long;
     qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each), %llu in the slowest second; vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu",
                    static_cast<ull>(first_flip), static_cast<ull>(flips), count * 1000.0 / wall, wall / count,
-                   static_cast<ull>(slowest_second == SIZE_MAX ? 0 : slowest_second), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
+                   static_cast<ull>(slowest_second.take()), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
                    static_cast<ull>(gaps[2]), static_cast<ull>(gaps[3]));
-    slowest_second = SIZE_MAX;
     qilin::rt::log("frames:   the RSX's thread a flip: busy %.2f ms, waiting %.2f ms (for commands %.2f, a label %.2f, a jump %.2f, the last flip shown %.2f); the flip itself %.2f ms, "
                    "draws gathered %.2f ms, clears %.2f ms",
                    wall / count - per(waits), per(waits), per(wait_put_ns), per(wait_label_ns), per(wait_jump_ns), per(wait_shown_ns), per(flip_ns),
@@ -422,6 +447,7 @@ void FrameTimes::report(uint64_t flips) {
 void trace_parts() {
     static RendererTimes was = renderer_times();
     static uint64_t gathered = 0;
+    static uint64_t report_start = g_times.first_flip;
     const RendererTimes now = renderer_times();
     const auto part = [](uint32_t key, uint64_t amount) { trace::note(trace::Kind::Part, key, static_cast<uint32_t>(std::min<uint64_t>(amount, UINT32_MAX))); };
     part(trace::kPartDraws, now.draws - was.draws);
@@ -443,10 +469,12 @@ void trace_parts() {
     part(trace::kPartCpuNs, cpu - cpu_was);
     cpu_was = cpu;
     // (draws gathered: the RSX's own part of its draws, the renderer's taken out)
-    // (g_times.draw_ns starts again from 0 at each RR7_FRAME_TIMES report)
-    const uint64_t all = g_times.draw_ns >= gathered ? g_times.draw_ns - gathered : g_times.draw_ns, renderer = now.draw_ns - was.draw_ns;
+    // The reporting window resets the counter. Its first frame can still take longer than the previous one.
+    const uint64_t all = g_times.draw_ns - (report_start == g_times.first_flip ? gathered : 0);
+    const uint64_t renderer = now.draw_ns - was.draw_ns;
     part(trace::kPartGatherNs, all > renderer ? all - renderer : 0);
     gathered = g_times.draw_ns;
+    report_start = g_times.first_flip;
     was = now;
 }
 
@@ -835,12 +863,17 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
             if (g_flip_shown_at) before_wait();
             if (g_flip_shown_at) timed(g_times.wait_shown_ns, trace::kRsxShown, [] { wait_for_vertical_blank(g_flip_shown_at); });
             const uint64_t shown_at = next_vertical_blank();
-            if (g_times.every && g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
+            // (The same vertical blank read twice, in one tick of the clock: a gap of 0 counted at index -1.)
+            if (g_times.every && g_flip_shown_at && shown_at > g_flip_shown_at) ++g_times.gaps[std::min<uint64_t>(shown_at - g_flip_shown_at, 4) - 1];
             g_flip_shown_at = shown_at;
+        } else {
+            // WaitFlip applies to this immediate flip, so it must not wait on an earlier one.
+            g_flip_shown_at = 0;
         }
         timed(g_times.flip_ns, trace::kRsxFlip, [&] { flip(argument, at); });
         trace::at_flip(g_flips);
         if (trace::on()) trace_parts();
+        trace::finish_flip(g_flips);
         if (g_times.every) g_times.flipped();
         if (g_times.every && g_flips - g_times.first_flip >= g_times.every) g_times.report(g_flips);
         return;
@@ -878,7 +911,10 @@ struct Acts {
 void serve() {
     profile_host_thread("RSX");
     raise_frame_thread("RSX");
-    const uint32_t control = rsx_setup().control;
+    const RsxSetup setup = rsx_setup();
+    const uint32_t control = setup.control;
+    // GCM installs one contiguous mapping when it starts the RSX.
+    const auto io_bytes = static_cast<uint32_t>(std::min<uint64_t>(setup.io_size, (uint64_t{1} << 32) - setup.io_address));
     r.get = load32(control + 4);
     // The state the system's start-up leaves, which the game relies on without setting: the depth surface in the RSX's own
     // memory. *A stated choice: the game sets its other surfaces' context objects (colour B to D in the RSX's memory) but
@@ -894,11 +930,15 @@ void serve() {
     r.s.state[0x1454 / 4] = 1;
     g_survey = std::getenv("RR7_RSX_SURVEY") != nullptr;
     const char* const split = std::getenv("RR7_RSX_SPLIT");
-    if (split && std::strcmp(split, "1") == 0 && !g_survey && !std::getenv("RR7_DRAWLOG")) g_render.start();
+    if (split && std::strcmp(split, "1") == 0 && !g_survey && !draw_log().enabled) g_render.start();
     else renderer_on_rsx_thread();
     trace::t_thread = trace::kRsxThread;
     if (const char* every = std::getenv("RR7_FRAME_TIMES")) {
-        g_times.every = std::strtoull(every, nullptr, 10);
+        if (*every) {
+            const auto end = every + std::strlen(every);
+            const auto parsed = std::from_chars(every, end, g_times.every);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) fatal("RR7_FRAME_TIMES is a flip interval, not \"%s\"", every);
+        }
         if (!g_times.every) g_times.every = 300;
         g_times.begin(g_flips);
     }
@@ -945,8 +985,9 @@ void serve() {
             continue;
         }
         idle = 0;
-        const uint32_t address = rsx_io_address(r.get);
-        if (!address) fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
+        const uint32_t address = setup.io_address + r.get;
+        if (r.get > io_bytes - 4 || !address)
+            fatal("the RSX's get is at offset %08x, where nothing is mapped (put %08x)", r.get, put);
         const uint32_t header = load32(address);
         if (!may_hold(header, r.get)) rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
         if (g_render.on) g_render.read_on();
@@ -1010,6 +1051,9 @@ void serve() {
             transferred = false;
             const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
             const bool same = (header & 0x40000000u) != 0;  // every argument to the one method
+            // (Its arguments inside the mapping, as its header is: a command at the mapping's end was read on past it.)
+            if (count >= (io_bytes - r.get) / 4)
+                fatal("the RSX is given a command of %u arguments at offset %08x that runs past the mapped memory (put %08x)", count, r.get, put);
             run_command(r.s, method, count, same, guest_memory() + address + 4, r.get, acts);
             next = r.get + 4 + 4 * count;
             ++r.commands;

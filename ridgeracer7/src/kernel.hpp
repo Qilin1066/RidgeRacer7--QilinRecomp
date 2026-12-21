@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "kernel_sched.hpp"  // (the scheduler: ScopedBlocking, for a native call that blocks)
 #include "machine.hpp"
@@ -18,7 +19,8 @@ namespace rr7 {
 inline constexpr uint64_t kOk = 0;
 inline constexpr uint64_t kEagain = 0x80010001u, kEinval = 0x80010002u, kEnosys = 0x80010003u, kEnomem = 0x80010004u, kEsrch = 0x80010005u,
                           kEnoent = 0x80010006u, kEdeadlk = 0x80010008u, kEperm = 0x80010009u, kEbusy = 0x8001000Au, kEtimedout = 0x8001000Bu,
-                          kEfault = 0x8001000Du, kEcanceled = 0x80010013u, kEisconn = 0x80010015u, kEnotconn = 0x80010016u;
+                          kEfault = 0x8001000Du, kEcanceled = 0x80010013u, kEexist = 0x80010014u,
+                          kEisconn = 0x80010015u, kEnotconn = 0x80010016u, kEstat = 0x8001000Fu;
 
 // The id of the guest thread this host thread runs.
 uint32_t current_thread();
@@ -48,10 +50,13 @@ class ObjectTable {
 public:
     explicit ObjectTable(uint32_t first) : next_(first) {}
 
+    // Zero means the table has issued its final ID.
     uint32_t add(std::shared_ptr<T> object) {
         const std::lock_guard lock(mutex_);
-        const uint32_t id = next_++;
+        if (!next_) return 0;
+        const uint32_t id = next_;
         objects_.emplace(id, std::move(object));
+        ++next_;
         return id;
     }
     std::shared_ptr<T> find(uint32_t id) {
@@ -75,5 +80,12 @@ uint32_t load32(uint32_t address);
 void store32(uint32_t address, uint32_t value);
 uint64_t load64(uint32_t address);
 void store64(uint32_t address, uint64_t value);
+
+// The longest UTF-8 prefix that fits in a fixed-width guest field.
+inline std::string_view utf8_prefix(std::string_view text, size_t limit) {
+    if (text.size() <= limit) return text;
+    while (limit && (static_cast<unsigned char>(text[limit]) & 0xc0) == 0x80) --limit;
+    return text.substr(0, limit);
+}
 
 }  // namespace rr7

@@ -14,7 +14,12 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
@@ -109,9 +114,13 @@ constexpr bool is_state(uint32_t method) { return method < 0x10000 && ((kStateBi
 // How many state methods in a row from each method on (0 for one that isn't state): a command's arguments to them are
 // stored in one pass.
 inline constexpr auto kStateRun = [] {
-    std::array<uint16_t, 0x10000 / 4> run{};
-    for (uint32_t word = 0x10000 / 4; word-- > 0;)
-        run[word] = is_state(word * 4) ? static_cast<uint16_t>(word + 1 < run.size() ? run[word + 1] + 1 : 1) : uint16_t{0};
+    std::array<uint8_t, 0x10000 / 4> run{};
+    uint32_t length = 0;
+    for (uint32_t word = 0x10000 / 4; word-- > 0;) {
+        // Longer runs can be copied in successive groups.
+        length = is_state(word * 4) ? std::min(length + 1, 255u) : 0;
+        run[word] = static_cast<uint8_t>(length);
+    }
     return run;
 }();
 static_assert(kStateRun[0x1a00 / 4] == 128 && kStateRun[0x1a04 / 4] == 127 && kStateRun[0x1a00 / 4 + 128] == 0 && kStateRun[0x0100 / 4] == 0);
@@ -134,13 +143,27 @@ inline void load_be32s(uint32_t* to, const uint8_t* from, uint32_t count) {
     for (uint32_t i = 0; i < count; ++i) to[i] = load_be32(from + 4 * i);
 }
 
+// Vertex constants are IEEE words. Swapping in integer lanes preserves all their bits.
+inline void load_be32_floats(float* to, const uint8_t* from, uint32_t count) {
+    uint32_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    for (; count - i >= 4; i += 4) {
+        const auto big = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
+        const auto halves = _mm_or_si128(_mm_slli_epi16(big, 8), _mm_srli_epi16(big, 8));
+        const auto native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+        _mm_storeu_ps(to + i, _mm_castsi128_ps(native));
+    }
+#endif
+    for (; i < count; ++i) to[i] = std::bit_cast<float>(load_be32(from + 4 * i));
+}
+
 struct RsxState {
     std::array<uint32_t, 0x10000 / 4> state{};  // the last argument given to each method
     // The vertex programs' memory (512 instructions of four words) and their constants (468 vec4), and where the next
     // word written to each goes.
     std::array<uint32_t, 512 * 4> program{};
     uint32_t program_at = 0;
-    uint64_t program_version = 0;  // counts uploads to it (gather_draw remakes a draw's program only when this changes)
+    uint64_t program_version = 0;  // changes when an upload touches the cached program
     std::array<float, 468 * 4> constants{};
     uint32_t constant_at = 0;
     uint64_t constants_version = 0;  // counts writes to them: the renderer reuses its copy while this is unchanged
@@ -153,31 +176,52 @@ struct RsxState {
     std::vector<Range> ranges;
     // The vertex program as the last draw had it (gather_draw): from slot `made_start`, at `made_version`, as bytes.
     uint32_t made_start = UINT32_MAX;
+    uint32_t made_end_word = 0;  // exclusive end of the cached instruction span, in words
     uint64_t made_version = 0;
-    std::vector<uint8_t> made_program;
+    std::shared_ptr<const std::vector<uint8_t>> made_program;
+
+    void finish_program_upload(uint32_t words) {
+        const uint32_t end = program_at + words;
+        if (program_at < made_end_word && end > made_start * 4) ++program_version;
+        program_at = end;
+    }
 
     uint32_t operator[](uint32_t method) const { return state[method / 4]; }
     float as_float(uint32_t method) const { return std::bit_cast<float>(state[method / 4]); }
 };
 
-// One method with one argument. `Acts` has what the RSX's thread does itself: draw(first, count, indexed, at) for each
+// A range of DRAW_INDEX_ARRAY or DRAW_ARRAYS within SET_BEGIN_END. A method's range holds at most 256 (its count is a
+// byte), so a longer primitive comes as several ranges in a row, each beginning where the one before ended, and the RSX
+// goes on with the one primitive across them: a strip's or a fan's triangles span the joins. Such a range is the one
+// before made longer, so that the draw is the whole primitive (#14: drawn a range at a time, every 256 indices of a strip
+// lost the two triangles across the join, holes through walls, cliffs and tunnels to the sky behind; a fan's second
+// range was fanned about the wrong vertex). Ranges that don't follow on are drawn as they are, each a primitive of its
+// own, as RPCS3 has them (the game's, counted over a race, all follow on: millions joined, none apart).
+inline void add_range(RsxState& s, uint32_t first, uint32_t count, bool indexed) {
+    if (!s.ranges.empty()) {
+        RsxState::Range& last = s.ranges.back();
+        if (last.indexed == indexed && uint64_t{last.first} + last.count == first) {
+            last.count += count;
+            return;
+        }
+    }
+    s.ranges.push_back({first, count, indexed});
+}
+
+// One non-state method with one argument. `Acts` has what the RSX's thread does itself: draw(first, count, indexed, at) for each
 // range at SET_BEGIN_END's end, inline_word(index, word, at) for NV308A's COLOR words, method(method, argument, at) for
 // every other method.
 template <class Acts>
-void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
+void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
     using qilin::rt::fatal;
-    if (is_state(method)) {
-        s.state[method / 4] = argument;
-        return;
-    }
     if (method >= 0xa400 && method < 0xa600) {  // NV308A COLOR: an inline transfer's words
         acts.inline_word((method - 0xa400) / 4, argument, at);
         return;
     }
     if (method >= 0x0b80 && method < 0x0c00) {  // SET_TRANSFORM_PROGRAM: a word of a vertex program
         if (s.program_at >= s.program.size()) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
-        s.program[s.program_at++] = argument;
-        ++s.program_version;
+        s.program[s.program_at] = argument;
+        s.finish_program_upload(1);
         return;
     }
     if (method >= 0x1f00 && method < 0x1f80) {  // SET_TRANSFORM_CONSTANT: a word of the constants
@@ -202,20 +246,27 @@ void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Ac
             s.ranges.clear();
         } else {
             for (const RsxState::Range& range : s.ranges) acts.draw(range.first, range.count, range.indexed, at);
+            s.primitive = 0;
             s.ranges.clear();
         }
         return;
     case 0x1824:  // DRAW_INDEX_ARRAY: indices [first, first + count) of the index array, count - 1 in the top byte
         if (!s.primitive) fatal("DRAW_INDEX_ARRAY outside SET_BEGIN_END (at offset %08x)", at);
-        s.ranges.push_back({argument & 0xffffffu, (argument >> 24) + 1, true});
+        add_range(s, argument & 0xffffffu, (argument >> 24) + 1, true);
         return;
     case 0x1814:  // DRAW_ARRAYS: vertices [first, first + count) of the arrays, count - 1 in the top byte
         if (!s.primitive) fatal("DRAW_ARRAYS outside SET_BEGIN_END (at offset %08x)", at);
-        s.ranges.push_back({argument & 0xffffffu, (argument >> 24) + 1, false});
+        add_range(s, argument & 0xffffffu, (argument >> 24) + 1, false);
         return;
     default:
         acts.method(method, argument, at);
     }
+}
+
+template <class Acts>
+void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
+    if (is_state(method)) s.state[method / 4] = argument;
+    else run_non_state_method(s, method, argument, at, acts);
 }
 
 // A command's methods: `count` arguments (big-endian, at `args`) from `method` on, or all to `method` (`same`), as
@@ -230,6 +281,10 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             qilin::rt::log("(rsx) %08x: %04x = %08x", at, m, argument);
             run_method(s, m, argument, at, acts);
         }
+        return;
+    }
+    if (count == 1) {
+        run_method(s, method, load_be32(args), at, acts);
         return;
     }
     for (uint32_t i = 0; i < count;) {
@@ -247,8 +302,7 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
         if (m >= 0x1f00 && m < 0x1f80) {  // SET_TRANSFORM_CONSTANT: words of the constants
             const uint32_t n = same ? left : std::min(left, (0x1f80 - m) / 4);
             if (n > s.constants.size() - s.constant_at) fatal("vertex constants written past the 468 (at offset %08x)", at);
-            float* to = s.constants.data() + s.constant_at;
-            for (uint32_t k = 0; k < n; ++k) to[k] = std::bit_cast<float>(load_be32(args + 4 * (i + k)));
+            load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n);
             s.constant_at += n, s.constants_version += n, i += n;
             continue;
         }
@@ -256,10 +310,20 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             const uint32_t n = same ? left : std::min(left, (0x0c00 - m) / 4);
             if (n > s.program.size() - s.program_at) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
             load_be32s(s.program.data() + s.program_at, args + 4 * i, n);
-            s.program_at += n, s.program_version += n, i += n;
+            s.finish_program_upload(n);
+            i += n;
             continue;
         }
-        run_method(s, m, load_be32(args + 4 * i), at, acts);
+        if (same && s.primitive && (m == 0x1814 || m == 0x1824)) {
+            // Repeated DRAW_ARRAYS or DRAW_INDEX_ARRAY in a single primitive.
+            const bool indexed = m == 0x1824;
+            for (; i < count; ++i) {
+                const uint32_t argument = load_be32(args + 4 * i);
+                add_range(s, argument & 0xffffffu, (argument >> 24) + 1, indexed);
+            }
+            return;
+        }
+        run_non_state_method(s, m, load_be32(args + 4 * i), at, acts);
         ++i;
     }
 }

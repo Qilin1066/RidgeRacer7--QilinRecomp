@@ -13,6 +13,8 @@
 //     --expect-ahead  fails unless every pipeline drawn with was made ahead (a second run on the same folder)
 //     --native-write  checks that native output holds off page changes until its guard is released
 //     --float-textures  checks X32_FLOAT image formats, remapped views and exact upload bytes
+//     --depth-bounds or --depth-bounds-fallback  checks draws on GPUs with or without depth bounds
+//     --optional-features or --optional-features-fallback  checks logic operations and sampler limits
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -24,14 +26,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <future>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gcm.hpp"
+#include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/memory.hpp"
 #include "qilin/rt/shaders.hpp"
@@ -45,6 +51,23 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
+bool g_verify_sampler_reuse = false;
+bool g_verify_cube_shader = false;
+unsigned g_cube_draws = 0;
+constexpr uint32_t kCubeSpirv[] = {0x07230203u, 0x200301u};
+std::unordered_set<VkImageView> g_cube_views;
+VkShaderModule g_cube_module = VK_NULL_HANDLE;
+unsigned g_sampler_creations = 0, g_sampler_borders = 0;
+struct TextureUpload { uint32_t width, height; uint64_t digest; };
+std::vector<TextureUpload>* g_texture_pack_uploads = nullptr;
+enum class DepthBoundsCase { none, supported, unavailable };
+DepthBoundsCase g_depth_bounds = DepthBoundsCase::none;
+constexpr float kBoundsMin = 0.25f, kBoundsMax = 0.75f;
+enum class OptionalFeatures { none, supported, unavailable };
+OptionalFeatures g_optional_features = OptionalFeatures::none;
+constexpr std::array<uint32_t, 3> kGuestLogic{0x1503, 0x1505, 0x1506};
+constexpr std::array<VkLogicOp, 3> kVulkanLogic{VK_LOGIC_OP_COPY, VK_LOGIC_OP_NO_OP, VK_LOGIC_OP_XOR};
+bool g_checked_positive_bias = false, g_checked_negative_bias = false;
 uint32_t g_float_images = 0, g_float_views = 0, g_float_remapped_views = 0, g_float_uploads = 0;
 std::unordered_map<VkImage, VkFormat> g_image_formats;
 constexpr uint32_t kIo = 0x20000000u, kIoSize = 16u << 20;  // main memory the RSX reads: the command stream
@@ -259,6 +282,13 @@ void digest_draw(uint32_t vertices) {
     if (!g_digesting) return;
     rr7::renderer_vertices_read();  // (the vertices converted off the RSX's thread: in the arena by the time the GPU reads it)
     const PipelineRecord& p = *g_bound.pipeline;
+    if (g_verify_cube_shader) {
+        const auto& textures = g_sets.at(g_bound.textures);
+        const auto unit = std::ranges::find(textures, 1u, &SetTexture::binding);
+        const bool cube = g_cube_draws++ == 1;
+        if (unit == textures.end() || g_cube_views.contains(unit->view) != cube || (p.modules[1] == g_cube_module) != cube)
+            qilin::rt::fatal("texture unit 1 and its fragment shader disagree with the expected dimension");
+    }
     GpuState s = p.state;
     const GpuState& d = g_bound.dynamic;
     if (p.dynamic & kCull) s.cull = d.cull;
@@ -271,6 +301,23 @@ void digest_draw(uint32_t vertices) {
     if (p.dynamic & kBoundsTest) s.bounds = d.bounds;
     if (p.dynamic & kBounds) s.bounds_min = d.bounds_min, s.bounds_max = d.bounds_max;
     if (p.dynamic & kStencilTest) s.stencil = d.stencil;
+    if (g_depth_bounds != DepthBoundsCase::none) {
+        const bool supported = g_depth_bounds == DepthBoundsCase::supported;
+        const auto bounds_states = p.dynamic & (kBoundsTest | kBounds);
+        const auto expected_states = supported ? kBoundsTest | kBounds : 0u;
+        if (bounds_states != expected_states || s.bounds != (supported ? VK_TRUE : VK_FALSE) ||
+            (supported && (s.bounds_min != kBoundsMin || s.bounds_max != kBoundsMax)) ||
+            !s.depth_test || !s.depth_write || !s.stencil)
+            qilin::rt::fatal("the draw has incorrect depth bounds, depth or stencil state");
+    }
+    if (g_optional_features != OptionalFeatures::none) {
+        const auto op = kVulkanLogic[((g_vk_draws - 1) % kDraws) % kVulkanLogic.size()];
+        if (g_optional_features == OptionalFeatures::supported) {
+            if (!p.logic || p.logic_op != op || p.blend.colorWriteMask != 15u) qilin::rt::fatal("incorrect hardware logic operation");
+        } else if (p.logic || p.blend.blendEnable || p.blend.colorWriteMask != (op == VK_LOGIC_OP_NO_OP ? 0u : 15u)) {
+            qilin::rt::fatal("incorrect logic operation fallback");
+        }
+    }
     if (p.dynamic & kBiasEnable) s.bias = d.bias;
     if (p.dynamic & kBias) s.bias_constant = d.bias_constant, s.bias_clamp = d.bias_clamp, s.bias_slope = d.bias_slope;
     const std::pair<VkStencilOpState*, const VkStencilOpState*> faces[2] = {{&s.stencil_front, &d.stencil_front}, {&s.stencil_back, &d.stencil_back}};
@@ -362,17 +409,35 @@ void stub_vulkan() {
             else if (c.r == VK_COMPONENT_SWIZZLE_ZERO && c.a == VK_COMPONENT_SWIZZLE_ONE) ++g_float_remapped_views;
             else qilin::rt::fatal("X32_FLOAT view lost remap selectors");
         }
-        return *out = fake_handle<VkImageView>(), VK_SUCCESS;
+        *out = fake_handle<VkImageView>();
+        if (g_verify_cube_shader && info->viewType == VK_IMAGE_VIEW_TYPE_CUBE) g_cube_views.insert(*out);
+        return VK_SUCCESS;
     };
     NOP(vkDestroyImage);
     NOP(vkDestroyImageView);
     vkCreateSampler = [](VkDevice, const VkSamplerCreateInfo* info, const VkAllocationCallbacks*, VkSampler* out) {
+        ++g_sampler_creations;
+        if (g_verify_sampler_reuse && info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) {
+            if (info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK) g_sampler_borders |= 1;
+            if (info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE) g_sampler_borders |= 2;
+        }
+        if (g_optional_features != OptionalFeatures::none && info->mipLodBias != 0.0f) {
+            const bool supported = g_optional_features == OptionalFeatures::supported;
+            if ((info->mipLodBias != 2.0f && info->mipLodBias != -2.0f) ||
+                info->minLod != 3.0f || info->maxLod != 3.0f ||
+                info->anisotropyEnable != (supported ? VK_TRUE : VK_FALSE) ||
+                info->maxAnisotropy != (supported ? 4.0f : 1.0f))
+                qilin::rt::fatal("incorrect sampler limits or anisotropy fallback");
+            if (info->mipLodBias > 0.0f) g_checked_positive_bias = true;
+            else g_checked_negative_bias = true;
+        }
         digest_value(info->magFilter), digest_value(info->minFilter), digest_value(info->addressModeU), digest_value(info->maxLod);
         return *out = fake_handle<VkSampler>(), VK_SUCCESS;
     };
     vkCreateShaderModule = [](VkDevice, const VkShaderModuleCreateInfo* info, const VkAllocationCallbacks*, VkShaderModule* out) {
         const std::lock_guard lock(g_pipelines_mutex);
         *out = fake_handle<VkShaderModule>();
+        if (g_verify_cube_shader && info->pCode == kCubeSpirv) g_cube_module = *out;
         uint64_t h = 0xcbf29ce484222325ull;
         for (size_t i = 0; i < info->codeSize; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(info->pCode)[i]) * 0x100000001b3ull;
         g_modules[*out] = h;
@@ -425,14 +490,25 @@ void stub_vulkan() {
         }
         return VK_SUCCESS;
     };
-    vkCreatePipelineCache = [](VkDevice, const VkPipelineCacheCreateInfo*, const VkAllocationCallbacks*, VkPipelineCache* out) {
+    vkCreatePipelineCache = [](VkDevice, const VkPipelineCacheCreateInfo* info, const VkAllocationCallbacks*, VkPipelineCache* out) {
+        if (info->initialDataSize) {
+            if (!info->pInitialData || info->initialDataSize != 32) return VK_ERROR_INITIALIZATION_FAILED;
+            const auto data = std::span(static_cast<const uint8_t*>(info->pInitialData), info->initialDataSize);
+            if (!std::ranges::all_of(data, [](uint8_t byte) { return byte == 0; })) return VK_ERROR_INITIALIZATION_FAILED;
+        }
         return *out = fake_handle<VkPipelineCache>(), VK_SUCCESS;
     };
     vkGetPipelineCacheData = [](VkDevice, VkPipelineCache, size_t* size, void* data) {
-        // (A cache's data as a driver gives it: here 32 bytes of nothing.)
-        if (data) std::memset(data, 0, std::min<size_t>(*size, 32));
-        *size = 32;
-        return VK_SUCCESS;
+        static std::atomic<bool> grew{false};
+        if (!data) {
+            *size = grew.load(std::memory_order_relaxed) ? 32 : 16;
+            return VK_SUCCESS;
+        }
+        // The driver's cache grows once between the size query and the read.
+        grew.store(true, std::memory_order_relaxed);
+        *size = std::min<size_t>(*size, 32);
+        std::memset(data, 0, *size);
+        return *size == 32 ? VK_SUCCESS : VK_INCOMPLETE;
     };
     NOP(vkDestroyPipeline);
     NOP(vkDestroyPipelineCache);
@@ -443,8 +519,14 @@ void stub_vulkan() {
     vkCmdSetDepthTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.depth_test = v; };
     vkCmdSetDepthWriteEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.depth_write = v; };
     vkCmdSetDepthCompareOp = [](VkCommandBuffer, VkCompareOp v) { g_bound.dynamic.depth_compare = v; };
-    vkCmdSetDepthBoundsTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.bounds = v; };
-    vkCmdSetDepthBounds = [](VkCommandBuffer, float lo, float hi) { g_bound.dynamic.bounds_min = lo, g_bound.dynamic.bounds_max = hi; };
+    vkCmdSetDepthBoundsTestEnable = [](VkCommandBuffer, VkBool32 v) {
+        if (g_depth_bounds == DepthBoundsCase::unavailable) qilin::rt::fatal("set depth bounds enable without the feature");
+        g_bound.dynamic.bounds = v;
+    };
+    vkCmdSetDepthBounds = [](VkCommandBuffer, float lo, float hi) {
+        if (g_depth_bounds == DepthBoundsCase::unavailable) qilin::rt::fatal("set depth bounds without the feature");
+        g_bound.dynamic.bounds_min = lo, g_bound.dynamic.bounds_max = hi;
+    };
     vkCmdSetStencilTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.stencil = v; };
     vkCmdSetDepthBiasEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.bias = v; };
     vkCmdSetDepthBias = [](VkCommandBuffer, float constant, float clamp, float slope) {
@@ -600,7 +682,17 @@ void stub_vulkan() {
                     if (bits != 0xc0200000u) qilin::rt::fatal("X32_FLOAT upload changed float bits or included row padding");
                 }
         }
-        for (uint32_t i = 0; i < count; ++i) digest(from->memory + copies[i].bufferOffset, size_t{copies[i].imageExtent.width} * copies[i].imageExtent.height * 4);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& copy = copies[i];
+            const auto* bytes = from->memory + copy.bufferOffset;
+            const size_t size = size_t{copy.imageExtent.width} * copy.imageExtent.height * 4;
+            digest(bytes, size);
+            if (g_texture_pack_uploads) {
+                uint64_t hash = 0xcbf29ce484222325ull;
+                for (size_t j = 0; j < size; ++j) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
+                g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
+            }
+        }
     };
 }
 
@@ -675,13 +767,23 @@ qilin::rt::TranslatedShader make_shader(bool vertex, unsigned program) {
     return s;
 }
 
+qilin::rt::TranslatedShader make_cube_shader() {
+    auto s = make_shader(false, 3);
+    s.cube_textures = 2;
+    s.texture_source_key = s.key;
+    s.key = qilin::rt::fragment_texture_key(s.key, s.cube_textures);
+    s.spirv = kCubeSpirv, s.spirv_words = std::size(kCubeSpirv);
+    return s;
+}
+
 }  // namespace
 
 namespace qilin::rt {
-extern const TranslatedShader kTranslatedShaders[kVertexPrograms + kFragmentPrograms] = {
+extern const TranslatedShader kTranslatedShaders[] = {
     make_shader(true, 0),  make_shader(true, 1),  make_shader(true, 2),  make_shader(true, 3),  make_shader(false, 0), make_shader(false, 1),
-    make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7)};
-extern const size_t kTranslatedShaderCount = kVertexPrograms + kFragmentPrograms;
+    make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7),
+    make_cube_shader()};
+extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 }  // namespace qilin::rt
 
 // ---- What the renderer needs of the machine ----
@@ -742,13 +844,13 @@ void fill_guest() {
             for (uint32_t y = 0; y < 16; ++y)
                 for (uint32_t x = 0; x < 16; ++x) put_be32(m + rr7::kRsxLocal + kTextures + i * 32768 + y * 80 + x * 4, 0xc0200000u);
     for (uint32_t d = 0; d < kDraws; ++d) {
-        const std::vector<uint8_t> program = fragment_microcode(d % kFragmentPrograms, d);
+        const std::vector<uint8_t> program = fragment_microcode(g_verify_cube_shader ? 3 : d % kFragmentPrograms, d);
         std::memcpy(m + rr7::kRsxLocal + kFragment + d * 128, program.data(), program.size());
     }
 }
 
 // One frame's commands: the surfaces and the window set, a clear, 2,000 draws, a flip.
-std::vector<uint32_t> frame_commands() {
+std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
     Stream s;
     s.method(0x0194, {0xFEED0000u, 0xFEED0000u});  // colour A, zeta: the RSX's memory
     s.method(0x0200, {kWidth << 16, kHeight << 16, 8u | 2u << 5 | 1u << 8, kPitch, kColour, kDepth});
@@ -759,6 +861,10 @@ std::vector<uint32_t> frame_commands() {
     s.method(0x1d88, {kHeight | 1u << 12});
     s.method(0x08c0, {kWidth << 16, kHeight << 16});
     s.method(0x0324, {0x01010101u});
+    if (g_depth_bounds != DepthBoundsCase::none) {
+        s.method(0x0328, {1, 0xff, 0x207, 1, 0xff, 0x1e00, 0x1e00, 0x1e00});
+        s.method(0x0380, {1, f(kBoundsMin), f(kBoundsMax)});
+    }
     s.method(0x1454, {1});
     s.method(0x1d8c, {0xffffff00u, 0x00000000u});  // the clear values
     s.method(0x1d98, {0x0fff0000u, 0x0fff0000u});
@@ -767,11 +873,13 @@ std::vector<uint32_t> frame_commands() {
     s.method(0x1740, {2u | 3u << 4 | kVertexStride << 8});
     s.method(0x174c, {4u | 4u << 4 | kVertexStride << 8});
     s.method(0x1760, {2u | 2u << 4 | kVertexStride << 8});
-    for (uint32_t d = 0; d < kDraws; ++d) {
+    for (uint32_t d = 0; d < draw_count; ++d) {
         if (d % 100 == 0) s.method(0x1ea0, {(d / 100 % kVertexPrograms) * 32});  // the vertex program
         if (d % 4 == 0) s.method(0x0a6c, {0x203u + d / 4 % 2, 1, 1});            // depth function, mask, test
         if (d % 10 == 0) s.method(0x0310, {d / 10 % 2, 0x03030302u, 0x03030303u});  // blending
         if (d % 10 == 0) s.method(0x0320, {0x80068006u});
+        if (g_optional_features != OptionalFeatures::none)
+            s.method(0x0374, {1, kGuestLogic[d % kGuestLogic.size()]});
         if (d % 20 == 0) s.method(0x1830, {0x405u, 0x901u});
         if (d % 20 == 0) s.method(0x183c, {d / 20 % 2});
         if (d % 7 == 0) s.method(0x08c0, {(kWidth - d % 64) << 16, kHeight << 16});
@@ -790,12 +898,26 @@ std::vector<uint32_t> frame_commands() {
             }
         }
         // Texture 0 (and 1 for some programs): DXT1 256 by 256, or A8R8G8B8 swizzled 128 by 128.
-        for (uint32_t u = 0; u < (d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
+        for (uint32_t u = 0; u < (g_verify_cube_shader || d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
             const uint32_t which = (d * 7 + u * 13) % kTextureCount;
             const bool dxt = which % 2 == 0;
-            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+            const uint32_t levels = g_verify_sampler_reuse && d == 1 ? 2 : 1;
+            s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | levels << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
             s.method(0x1840 + 4 * u, {1u << 20});
+            if (g_verify_cube_shader && u == 1) {
+                const uint32_t cube = d == 1 ? 1u << 2 : 0;
+                s.method(0x1a00 + 32 * u, {kTextures, 1u | cube | 2u << 4 | 0x86u << 8 | 1u << 16});
+                s.method(0x1a18 + 32 * u, {32u << 16 | 32u});
+            }
+            if (g_verify_sampler_reuse) {
+                s.method(0x1a08 + 32 * u, {d < 2 ? 0x00010101u : 0x00010104u});
+                s.method(0x1a1c + 32 * u, {d % 2 ? 0xffffffffu : 0xff000000u});
+            }
+            if (g_optional_features != OptionalFeatures::none) {
+                s.method(0x1a0c + 32 * u, {0x80000000u | 768u << 19 | 256u << 7 | 7u << 4});
+                s.method(0x1a14 + 32 * u, {0x02060000u | (d % 2 == 0 ? 0x0800u : 0x1800u)});
+            }
             if (g_float_textures) {
                 s.method(0x1a04 + 32 * u, {0x0001bc29u});  // issue #7: X32_FLOAT, linear
                 s.method(0x1a10 + 32 * u, {which % 2 ? 0xa1e4u : 0xaae4u});
@@ -876,12 +998,119 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
     }
 }
 
+bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+    auto root = prefix;
+    root += "-" + std::to_string(Clock::now().time_since_epoch().count());
+    const auto dump = root / "dump";
+    const auto load = root / "load";
+    if (!fs::create_directories(load)) return false;
+    struct Fixture {
+        fs::path root, original, replacement;
+        ~Fixture() {
+            rr7::renderer_set_texture_packs({}, {});
+            g_texture_pack_uploads = nullptr;
+            std::error_code ec;
+            if (!original.empty()) fs::remove(original, ec);
+            if (!replacement.empty()) fs::remove(replacement, ec);
+            fs::remove(root / "dump", ec);
+            fs::remove(root / "load", ec);
+            fs::remove(root, ec);
+        }
+    } fixture{root, {}, {}};
+    Acts drawing;
+    drawing.s = &state;
+    drawing.depth = Depth::draw;
+    std::vector<TextureUpload> uploads;
+    g_texture_pack_uploads = &uploads;
+    rr7::renderer_set_texture_packs({}, dump);
+    run_frame(state, drawing, bytes);
+    if (uploads.size() != 1 || uploads.front().width != 256 || uploads.front().height != 256)
+        return std::fprintf(stderr, "the fixture did not upload the original 256x256 texture\n"), false;
+    const auto original = uploads.front();
+    for (const auto deadline = Clock::now() + 5s; fixture.original.empty() && Clock::now() < deadline;) {
+        for (const auto& entry : fs::directory_iterator(dump))
+            if (entry.path().extension() == ".png") fixture.original = entry.path();
+        if (fixture.original.empty()) std::this_thread::sleep_for(1ms);
+    }
+    if (fixture.original.empty()) return std::fprintf(stderr, "the renderer did not dump the original texture\n"), false;
+    const std::array<uint32_t, 4> alternate{0xffff0000, 0xff00ffff, 0xff00ff00, 0xff0000ff};
+    std::string error;
+    fixture.replacement = load / fixture.original.filename();
+    if (!qilin::host::save_png(fixture.replacement, 2, 2, alternate.data(), error))
+        return std::fprintf(stderr, "cannot write the replacement fixture: %s\n", error.c_str()), false;
+    rr7::renderer_set_texture_packs(load, {});
+    for (const auto deadline = Clock::now() + 5s; Clock::now() < deadline;) {
+        run_frame(state, drawing, bytes);
+        if (uploads.back().width == 2 && uploads.back().height == 2) break;
+        std::this_thread::sleep_for(1ms);
+    }
+    if (uploads.back().width != 2 || uploads.back().height != 2)
+        return std::fprintf(stderr, "the fixture did not upload the 2x2 replacement\n"), false;
+    const size_t replaced = uploads.size();
+    rr7::renderer_set_texture_packs({}, {});
+    run_frame(state, drawing, bytes);
+    if (uploads.size() != replaced + 1 || uploads.back().width != original.width ||
+        uploads.back().height != original.height || uploads.back().digest != original.digest)
+        return std::fprintf(stderr, "disabling the pack did not restore the original texture bytes\n"), false;
+    run_frame(state, drawing, bytes);
+    return uploads.size() == replaced + 1;
+}
+
+bool verify_reused_draw(rr7::RsxState state) {
+    // A plain array draw in a slot previously used for an indexed draw with optional state enabled.
+    state.state[0x0194 / 4] = 0xFEED0000u;
+    state.state[0x0208 / 4] = 0x108;
+    state.state[0x0220 / 4] = 1;
+    state.state[0x08e4 / 4] = kFragment | 1u;
+    state.state[0x1d88 / 4] = kHeight | 1u << 12;
+    rr7::Draw d;
+    d.indexed = d.restarts = d.logged = true;
+    d.indices = {4, rr7::kRestart, 2};
+    d.depth_test = d.depth_write = d.depth_surface = d.stencil_test = d.depth_bounds = true;
+    d.depth = {1, 2, 3, 4, 5};
+    d.depth_func = 0x203;
+    d.bounds_min = d.bounds_max = 0.25f;
+    d.stencil_front.ref = d.stencil_back.ref = 19;
+    d.flat = d.flat_first = d.logic = true;
+    d.logic_op = 0x150a;
+    d.alpha_test.fill(0.25f);
+    d.attribute_address.fill(1);
+    for (auto& texture : d.textures) texture.address = 1;
+    if (!rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d)) return false;
+    const bool cleared = !d.indexed && !d.restarts && !d.logged && d.indices.empty() &&
+           !d.depth_test && !d.depth_write && !d.depth_surface && !d.stencil_test && !d.depth_bounds &&
+           d.depth.address == 0 && d.depth.width == 0 && d.depth_func == 0 &&
+           d.bounds_min == 0.0f && d.bounds_max == 1.0f && d.stencil_front.ref == 0 && d.stencil_back.ref == 0 &&
+           !d.flat && !d.flat_first && !d.logic && d.logic_op == 0 && d.alpha_test == rr7::Draw::kAlphaTestOff &&
+           std::ranges::all_of(d.attribute_address, [](uint32_t address) { return address == 0; }) &&
+           std::ranges::all_of(d.textures, [](const rr7::TextureUnit& t) { return t.address == 0; });
+    if (!cleared || state.made_end_word >= state.program.size()) return false;
+
+    const auto program = d.vertex_program;
+    const auto original = *program;
+    // An upload immediately after the terminal instruction preserves the cached bytes.
+    state.program_at = state.made_end_word;
+    state.program[state.program_at] ^= 0x80000000;
+    state.finish_program_upload(1);
+    if (!rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d) || d.vertex_program != program) return false;
+
+    // An upload to the program's last word replaces its snapshot while the previous draw retains its bytes.
+    state.program_at = state.made_end_word - 1;
+    state.program[state.program_at] ^= 0x80000000;
+    state.finish_program_upload(1);
+    return rr7::gather_draw(state, {rr7::guest_memory(), io_address}, 0, 3, false, 0, d) &&
+           d.vertex_program != program && *d.vertex_program != original && *program == original;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     uint32_t frames = 30;
-    bool touch = false, expect_ahead = false, native_write = false;
+    bool touch = false, expect_ahead = false, native_write = false, flip_readback = false;
     std::string pipelines;
+    std::filesystem::path pack_toggle;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -893,16 +1122,27 @@ int main(int argc, char** argv) {
         else if (a == "--lazy") g_lazy = true;
         else if (a == "--touch") g_lazy = touch = true;
         else if (a == "--pipelines" && i + 1 < argc) pipelines = argv[++i];
+        else if (a == "--texture-pack-toggle" && i + 1 < argc) pack_toggle = argv[++i];
+        else if (a == "--sampler-reuse") g_verify_sampler_reuse = true;
+        else if (a == "--cube-shader") g_verify_cube_shader = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
+        else if (a == "--flip-readback") g_lazy = flip_readback = true;
+        else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
+        else if (a == "--depth-bounds-fallback") g_depth_bounds = DepthBoundsCase::unavailable;
+        else if (a == "--optional-features") g_optional_features = OptionalFeatures::supported;
+        else if (a == "--optional-features-fallback") g_optional_features = OptionalFeatures::unavailable;
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
-        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--float-textures] [--pipelines FOLDER [--expect-ahead]]\n"), 2;
+        else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
+                                 "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
     if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
-    const std::vector<uint32_t> words = frame_commands();
+    const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1;
+    const std::vector<uint32_t> words = frame_commands(draws);
     for (size_t i = 0; i < words.size(); ++i) put_be32(space.base() + kIo + 4 * i, words[i]);
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
 
@@ -913,7 +1153,11 @@ int main(int argc, char** argv) {
     gpu.properties.limits.minUniformBufferOffsetAlignment = 256, gpu.properties.limits.optimalBufferCopyOffsetAlignment = 16;
     gpu.properties.limits.maxUniformBufferRange = 65536, gpu.properties.limits.timestampPeriod = 1.0f;
     vkGetPhysicalDeviceMemoryProperties(gpu.physical, &gpu.memory);
-    gpu.fill_non_solid = gpu.logic_op = gpu.clip_distance = gpu.depth_bounds = true;
+    gpu.fill_non_solid = gpu.clip_distance = true;
+    gpu.depth_bounds = g_depth_bounds != DepthBoundsCase::unavailable;
+    gpu.logic_op = g_optional_features != OptionalFeatures::unavailable;
+    gpu.max_anisotropy = g_optional_features == OptionalFeatures::supported ? 4.0f : 1.0f;
+    gpu.properties.limits.maxSamplerLodBias = 2.0f;
     static std::mutex queue;
     rr7::renderer_start(gpu, queue, pipelines);
     rr7::renderer_pipelines_wait();
@@ -929,6 +1173,52 @@ int main(int argc, char** argv) {
             for (unsigned i = 0; i < kVertexProgramLength; ++i)
                 for (const uint32_t w : vertex_instruction(p, i)) rr7::run_method(s, 0x0b80, w, 0, upload);
         }
+    }
+    if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
+    if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
+    if (g_verify_cube_shader) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        run_frame(s, drawing, bytes);
+        return g_cube_draws == draws ? 0 : 1;
+    }
+    if (g_verify_sampler_reuse) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        const auto before = g_sampler_creations;
+        run_frame(s, drawing, bytes);
+        const auto made = g_sampler_creations - before;
+        if (made != 3 || g_sampler_borders != 3)
+            return std::fprintf(stderr, "expected one repeat sampler and two border samplers, made %u\n", made), 1;
+        return 0;
+    }
+    if (flip_readback) {
+        Acts drawing;
+        drawing.s = &s;
+        drawing.depth = Depth::draw;
+        run_frame(s, drawing, bytes);
+        rr7::Frame latest;
+        rr7::set_present_sink([&](const rr7::Frame& f) { latest = f; });
+        const uint32_t address = rr7::kRsxLocal + kColour;
+        if (!rr7::renderer_flip(address, kPitch, kWidth, kHeight) || latest.gpu_frame < 0)
+            return std::fprintf(stderr, "full-size flip did not retain a GPU image\n"), 1;
+        const rr7::Frame original = latest;
+        for (unsigned i = 0; i < 3; ++i)
+            if (!rr7::renderer_flip(address, kPitch, kWidth / 2, kHeight / 2))
+                return std::fprintf(stderr, "resized flip did not retain a GPU image\n"), 1;
+        if (latest.gpu_frame != original.gpu_frame || latest.width >= original.width || latest.height >= original.height)
+            return std::fprintf(stderr, "fixture did not reuse the original slot at a smaller size\n"), 1;
+        uint32_t width = original.width, height = original.height;
+        std::vector<uint8_t> pixels;
+        rr7::renderer_frame_pixels(original.gpu_frame, pixels, width, height);
+        if (width != latest.width || height != latest.height || pixels.size() != size_t{width} * height * 4)
+            return std::fprintf(stderr, "readback pixels do not match their live slot dimensions\n"), 1;
+        std::printf("GPU readback slot reused from %ux%u to %ux%u, %zu RGBA bytes\n",
+                    original.width, original.height, width, height, pixels.size());
+        rr7::set_present_sink({});
+        return 0;
     }
     std::printf("a frame: %u command words, %u draws; %u frames each, %s write-back%s\n", bytes / 4, kDraws, frames, g_lazy ? "lazy" : "eager",
                 touch ? ", surfaces touched after each frame" : "");
@@ -1068,6 +1358,8 @@ int main(int argc, char** argv) {
     }
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
     if (g_vk_draws != uint64_t{kDraws} * (uint64_t{frames} + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
+    if (g_optional_features != OptionalFeatures::none && (!g_checked_positive_bias || !g_checked_negative_bias))
+        return std::fprintf(stderr, "both sampler LOD bias limits must be exercised\n"), 1;
     if (g_float_textures) {
         if (!g_float_images || !g_float_views || !g_float_remapped_views || !g_float_uploads)
             return std::fprintf(stderr, "float texture path was not exercised completely\n"), 1;

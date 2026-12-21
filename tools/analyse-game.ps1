@@ -20,6 +20,8 @@ param(
     [switch]$Pull
 )
 $ErrorActionPreference = "Stop"
+# qilin writes UTF-8: read as the OEM code page, the Japanese disc's title and any path with accents came out garbled.
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
 trap {   # any failure: say what in one red line, and end with an error code
     Write-Host ""
     Write-Host "Stopped: $_" -ForegroundColor Red
@@ -38,12 +40,15 @@ function Invoke-Step([string]$what, [string]$exe, [string[]]$arguments) {
 }
 
 # qilin's output to a file and to the screen. Its messages (stderr) stay on the screen.
-function Save-Output([string]$what, [string]$exe, [string[]]$arguments, [string]$file, [switch]$Show) {
+# -Warn: an exit code of 1 is said, not stopped at (shaders: 1 when a program is refused, and the steps after it still run).
+function Save-Output([string]$what, [string]$exe, [string[]]$arguments, [string]$file, [switch]$Show, [switch]$Warn) {
     Write-Host "== $what" -ForegroundColor Cyan
     $lines = & $exe @arguments
     $code = $LASTEXITCODE
-    if ($lines) { Set-Content -Path $file -Value $lines -Encoding UTF8 }
+    # (Written even when empty: a step that printed nothing left the last run's file there, looking current.)
+    if ($lines) { Set-Content -LiteralPath $file -Value $lines -Encoding UTF8 } else { Set-Content -LiteralPath $file -Value @() -Encoding UTF8 }
     if ($Show -and $lines) { $lines | ForEach-Object { Write-Host $_ } }
+    if ($Warn -and $code -eq 1) { Write-Host "$what said some of it can't be done yet (exit code 1): $file has the details" -ForegroundColor Yellow; return }
     if ($code -ne 0) { throw "$what stopped (exit code $code): the message above says why" }
 }
 
@@ -78,9 +83,11 @@ if ($Pull) {
     if ($LASTEXITCODE -ne 0) { throw "git pull failed (exit code $LASTEXITCODE). If you changed files in the project folder, that's why." }
 }
 
-# Your copy of the game: the one used last, else ask.
-if (-not $Game -and -not $ChooseGame -and (Test-Path $gameFile)) { $Game = (Get-Content $gameFile -Raw).Trim() }
-if (-not $Game -or -not (Test-Path $Game)) {
+# Your copy of the game: the one used last, else ask. (Paths are taken literally, -LiteralPath: a disc's folder is often
+# named with its product code in brackets, "Ridge Racer 7 [BLUS30001]", which -Path reads as a wildcard that matches
+# nothing, so the copy was asked for again on every run.)
+if (-not $Game -and -not $ChooseGame -and (Test-Path -LiteralPath $gameFile -PathType Leaf)) { $Game = ([string](Get-Content -LiteralPath $gameFile -Raw)).Trim() }
+if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     if ($Game) { Write-Host "$Game isn't there any more: choose your copy again." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give your copy of the game with -Game <path>" }
     Add-Type -AssemblyName System.Windows.Forms
@@ -92,13 +99,13 @@ if (-not $Game -or -not (Test-Path $Game)) {
 }
 
 $configure = @("-S", $root, "-B", $build)
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 Invoke-Step "Configuring" "cmake" $configure
-Set-Content -Path $gameFile -Value $Game -Encoding UTF8
+Set-Content -LiteralPath $gameFile -Value $Game -Encoding UTF8
 Invoke-Step "Building the qilin tool" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $exe = if ($onWindows) { ".exe" } else { "" }
-$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+$qilin = @((Join-Path $build "Release/qilin$exe"), (Join-Path $build "qilin$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }
 
 New-Item -ItemType Directory -Force -Path $out | Out-Null
@@ -110,7 +117,7 @@ Save-Output "The program" $qilin @("info", $Game, "--json", (Join-Path $out "inf
 Save-Output "Its imports" $qilin @("imports", $Game) (Join-Path $out "imports.txt")
 Save-Output "Its exports" $qilin @("exports", $Game) (Join-Path $out "exports.txt")
 Save-Output "Its SPU programs" $qilin @("spu", $Game) (Join-Path $out "spu.txt") -Show
-Save-Output "Its shaders" $qilin @("shaders", $Game) (Join-Path $out "shaders.txt")
+Save-Output "Its shaders" $qilin @("shaders", $Game) (Join-Path $out "shaders.txt") -Warn
 Save-Output "The archive's directory" $qilin @("archive", $Game, "--files") (Join-Path $out "archive.txt")
 Save-Output "Its control flow" $qilin @("cfg", $Game) (Join-Path $out "cfg.txt")
 Save-Output "Its SPU programs' control flow" $qilin @("spu-cfg", $Game) (Join-Path $out "spu-cfg.txt")

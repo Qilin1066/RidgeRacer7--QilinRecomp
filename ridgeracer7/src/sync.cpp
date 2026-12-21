@@ -29,7 +29,7 @@ struct LwMutex {
     WaitQueue waiters;
     uint32_t owner = 0;  // a thread id, or 0
     uint32_t count = 0;  // how many times the owner has it
-    bool recursive = false;
+    bool recursive = false, destroyed = false;
 };
 ObjectTable<LwMutex> g_lwmutexes(0x95000001u);
 
@@ -50,9 +50,10 @@ void sys_lwmutex_create(Cpu& c) {
     auto object = std::make_shared<LwMutex>();
     WakeOrder order{};
     wake_order(protocol, order);  // (a lightweight mutex's SYS_SYNC_RETRY is first come, first woken: a stated reading)
-    object->waiters = WaitQueue(order);
+    object->waiters.set_order(order);
     object->recursive = recursive == kRecursive;
     const uint32_t id = g_lwmutexes.add(std::move(object));
+    if (!id) { c.r[3] = kEagain; return; }
     store32(lwmutex + kOwner, kFree);
     store32(lwmutex + kWaiter, 0);
     store32(lwmutex + kAttribute, protocol | recursive);
@@ -64,6 +65,7 @@ void sys_lwmutex_create(Cpu& c) {
 // sys_lwmutex_destroy(sys_lwmutex_t* lwmutex): busy if someone holds it.
 void sys_lwmutex_destroy(Cpu& c) {
     const uint32_t lwmutex = static_cast<uint32_t>(c.r[3]);
+    if (!lwmutex) { c.r[3] = kEfault; return; }
     const uint32_t id = load32(lwmutex + kSleepQueue);
     const auto object = g_lwmutexes.find(id);
     if (!object) {
@@ -72,10 +74,12 @@ void sys_lwmutex_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(object->mutex);
+        if (object->destroyed) { c.r[3] = kEsrch; return; }
         if (object->owner) {
             c.r[3] = kEbusy;
             return;
         }
+        object->destroyed = true;
     }
     g_lwmutexes.remove(id);
     c.r[3] = kOk;
@@ -85,6 +89,7 @@ void sys_lwmutex_destroy(Cpu& c) {
 // sys_lwmutex_trylock(sys_lwmutex_t* lwmutex)
 void lock(Cpu& c, bool wait) {
     const uint32_t lwmutex = static_cast<uint32_t>(c.r[3]);
+    if (!lwmutex) { c.r[3] = kEfault; return; }
     const uint64_t timeout = wait ? c.r[4] : 0;
     const auto object = g_lwmutexes.find(load32(lwmutex + kSleepQueue));
     if (!object) {
@@ -94,6 +99,7 @@ void lock(Cpu& c, bool wait) {
     const uint32_t me = current_thread();
     Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
     std::unique_lock lock(object->mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (object->owner == me) {
         if (!object->recursive) {
             c.r[3] = kEdeadlk;
@@ -111,9 +117,11 @@ void lock(Cpu& c, bool wait) {
         Waiter self;
         self.thread = me;
         object->waiters.push(self);
+        store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
         blocking.release();
         if (!self.wait(lock, timeout)) {
             object->waiters.remove(self);
+            store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
             c.r[3] = kEtimedout;
             return;
         }
@@ -132,12 +140,14 @@ void sys_lwmutex_trylock(Cpu& c) { lock(c, false); }
 // sys_lwmutex_unlock(sys_lwmutex_t* lwmutex): only its owner may.
 void sys_lwmutex_unlock(Cpu& c) {
     const uint32_t lwmutex = static_cast<uint32_t>(c.r[3]);
+    if (!lwmutex) { c.r[3] = kEfault; return; }
     const auto object = g_lwmutexes.find(load32(lwmutex + kSleepQueue));
     if (!object) {
         c.r[3] = kEsrch;
         return;
     }
     const std::lock_guard lock(object->mutex);
+    if (object->destroyed) { c.r[3] = kEsrch; return; }
     if (object->owner != current_thread()) {
         c.r[3] = kEperm;
         return;
@@ -148,6 +158,7 @@ void sys_lwmutex_unlock(Cpu& c) {
         return;
     }
     if (Waiter* const w = object->waiters.pop()) {  // handed to the next waiter
+        store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
         object->owner = w->thread;
         object->count = 1;
         store32(lwmutex + kOwner, w->thread);

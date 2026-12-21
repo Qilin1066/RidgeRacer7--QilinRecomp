@@ -4,12 +4,141 @@
 // QILIN_REQUIRE_GRAPHICS set (CI under Xvfb and Mesa) that is a failure.
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
+#include "../src/swapchain.hpp"
+#include "../src/vulkan_list.hpp"
 
 namespace {
+VkImage counted_image = VK_NULL_HANDLE;
+unsigned counted_transitions = 0;
+PFN_vkCmdPipelineBarrier2 forward_barrier = nullptr;
+unsigned readback_allocations = 0;
+uint32_t readback_memory_type = UINT32_MAX;
+PFN_vkAllocateMemory forward_allocate = nullptr;
+unsigned readback_copies = 0;
+PFN_vkCmdCopyImageToBuffer forward_readback_copy = nullptr;
+unsigned early_readbacks = 0;
+PFN_vkCmdDispatch forward_dispatch = nullptr;
+unsigned dispatched = 0;
+VKAPI_ATTR void VKAPI_CALL count_dispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
+    ++dispatched;
+    forward_dispatch(cmd, x, y, z);
+}
+
+PFN_vkUpdateDescriptorSets forward_descriptor_update = nullptr;
+unsigned descriptor_writes = 0, descriptor_calls = 0;
+
+VKAPI_ATTR void VKAPI_CALL count_descriptor_update(VkDevice device, uint32_t write_count, const VkWriteDescriptorSet* writes,
+                                                    uint32_t copy_count, const VkCopyDescriptorSet* copies) {
+    descriptor_writes += write_count;
+    ++descriptor_calls;
+    forward_descriptor_update(device, write_count, writes, copy_count, copies);
+}
+
+VKAPI_ATTR void VKAPI_CALL count_barrier(VkCommandBuffer cmd, const VkDependencyInfo* info) {
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const auto& image = info->pImageMemoryBarriers[i];
+        if (image.image == counted_image && image.oldLayout != image.newLayout) ++counted_transitions;
+    }
+    forward_barrier(cmd, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL count_allocation(VkDevice device, const VkMemoryAllocateInfo* info,
+                                               const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+    ++readback_allocations;
+    readback_memory_type = info->memoryTypeIndex;
+    return forward_allocate(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR void VKAPI_CALL count_early_readback(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*) {
+    ++early_readbacks;
+}
+
+VKAPI_ATTR void VKAPI_CALL count_readback_copy(VkCommandBuffer cmd, VkImage image, VkImageLayout layout,
+                                              VkBuffer buffer, uint32_t count, const VkBufferImageCopy* regions) {
+    ++readback_copies;
+    forward_readback_copy(cmd, image, layout, buffer, count, regions);
+}
+
+bool cached_readback_available(const qilin::host::Gpu& gpu, VkDeviceSize bytes) {
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bytes;
+    info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VkBuffer probe = VK_NULL_HANDLE;
+    qilin::host::check(vkCreateBuffer(gpu.device, &info, nullptr, &probe), "readback test buffer");
+    VkMemoryRequirements requirements;
+    vkGetBufferMemoryRequirements(gpu.device, probe, &requirements);
+    vkDestroyBuffer(gpu.device, probe, nullptr);
+    constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < gpu.memory.memoryTypeCount; ++i)
+        if ((requirements.memoryTypeBits & (1u << i)) && (gpu.memory.memoryTypes[i].propertyFlags & cached) == cached) return true;
+    return false;
+}
+
+bool swapchain_capabilities() {
+    using namespace qilin::host::detail;
+    VkSurfaceCapabilitiesKHR caps{};
+    caps.currentExtent = {UINT32_MAX, UINT32_MAX};
+    caps.minImageExtent = {32, 48};
+    caps.maxImageExtent = {1000, 1200};
+    const auto clamped = swapchain_extent(caps, 10, 1500);
+    if (clamped.width != 32 || clamped.height != 1200 || swapchain_extent(caps, -1, 600).width != 0 ||
+        swapchain_extent(caps, 800, 0).height != 0) return false;
+    caps.currentExtent = {640, 480};
+    const auto fixed = swapchain_extent(caps, 10, 1500);
+    if (fixed.width != 640 || fixed.height != 480) return false;
+    caps.minImageCount = 12;
+    if (swapchain_image_count(caps) != 13) return false;
+    caps.maxImageCount = 12;
+    if (swapchain_image_count(caps) != 12) return false;
+    caps.maxImageCount = 0;
+    caps.minImageCount = UINT32_MAX;
+    if (swapchain_image_count(caps) != UINT32_MAX) return false;
+    if (swapchain_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
+        swapchain_alpha(VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) return false;
+    const VkSurfaceFormatKHR formats[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+                                          {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (swapchain_format(formats, VK_FORMAT_UNDEFINED).format != VK_FORMAT_R8G8B8A8_UNORM ||
+        swapchain_format(formats, VK_FORMAT_B8G8R8A8_UNORM).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    const VkSurfaceFormatKHR mixed[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT},
+                                        {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    const auto display = swapchain_format(mixed, VK_FORMAT_B8G8R8A8_UNORM);
+    if (display.format != VK_FORMAT_R8G8B8A8_UNORM || display.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return false;
+    // A driver that lists UNDEFINED (any format): a real one is chosen, also the first time (current UNDEFINED).
+    const VkSurfaceFormatKHR any[] = {{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (swapchain_format(any, VK_FORMAT_UNDEFINED).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    unsigned attempts = 0;
+    if (!swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUCCESS, attempts) ||
+        swapchain_needs_refresh(VK_SUCCESS, VK_SUCCESS, attempts) ||
+        !swapchain_needs_refresh(VK_SUCCESS, VK_SUBOPTIMAL_KHR, attempts) ||
+        !swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUBOPTIMAL_KHR, attempts) ||
+        swapchain_needs_refresh(VK_SUCCESS, VK_SUBOPTIMAL_KHR, attempts) ||
+        !swapchain_needs_refresh(VK_SUCCESS, VK_ERROR_OUT_OF_DATE_KHR, attempts)) return false;
+    std::vector<int> items{99};
+    unsigned calls = 0;
+    const auto list = [&](uint32_t* count, int* values) {
+        if (!values) {
+            *count = ++calls;
+            return VK_SUCCESS;
+        }
+        values[0] = 1;
+        if (*count == 1) return VK_INCOMPLETE;
+        values[1] = 2;
+        return VK_SUCCESS;
+    };
+    if (vulkan_list(items, list) != VK_SUCCESS || items != std::vector<int>{1, 2}) return false;
+    const auto lost = [](uint32_t* count, int* values) {
+        *count = 1;
+        return values ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+    };
+    return vulkan_list(items, lost) == VK_ERROR_SURFACE_LOST_KHR && items == std::vector<int>{1, 2};
+}
+
 bool vulkan_13_device() {
     if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -35,6 +164,10 @@ bool vulkan_13_device() {
 }  // namespace
 
 int main() {
+    if (!swapchain_capabilities()) {
+        std::fputs("vktest: swapchain capability selection failed\n", stderr);
+        return 1;
+    }
     if (!vulkan_13_device()) {
         std::puts("vktest: no Vulkan 1.3 device here: skipped");
         return std::getenv("QILIN_REQUIRE_GRAPHICS") ? 1 : 77;  // CI under Xvfb and Mesa: a skip is a failure
@@ -44,12 +177,48 @@ int main() {
     o.width = 64;
     o.height = 36;
     qilin::host::Display d(o);
+    const auto forward_copy = vkCmdCopyImageToBuffer;
+    vkCmdCopyImageToBuffer = count_early_readback;
+    const auto blank = d.read_back();
+    vkCmdCopyImageToBuffer = forward_copy;
+    if (early_readbacks || blank.size() != 64 * 36 * 4 || d.frame_times().size() != 0) {
+        std::printf("vktest: capture before presentation read an uninitialized image (%u GPU copies) or created a frame sample\n", early_readbacks);
+        return 1;
+    }
+    for (size_t i = 0; i < blank.size(); ++i)
+        if (blank[i] != (i % 4 == 3 ? 255 : 0)) {
+            std::puts("vktest: capture before presentation is not opaque black");
+            return 1;
+        }
+    d.present_again();  // the black bootstrap is a redraw, not a game frame
     std::vector<uint8_t> frame(8 * 4 * 4);
     for (size_t i = 0; i < frame.size(); i += 4) frame[i] = 255, frame[i + 1] = 0, frame[i + 2] = 0, frame[i + 3] = 255;  // red
     d.present(8, 4, frame.data(), 2.0f, 4);  // 64x32 inside 64x36: bars of 2 rows
+    if (d.frame_times().size() != 0) {
+        std::puts("vktest: the black bootstrap polluted the first frame interval");
+        return 1;
+    }
+    forward_allocate = vkAllocateMemory;
+    forward_readback_copy = vkCmdCopyImageToBuffer;
+    vkAllocateMemory = count_allocation;
+    vkCmdCopyImageToBuffer = count_readback_copy;
     const std::vector<uint8_t> px = d.read_back();
+    const auto repeated_px = d.read_back();
+    vkCmdCopyImageToBuffer = forward_readback_copy;
+    vkAllocateMemory = forward_allocate;
     auto at = [&](int x, int y) { return &px[static_cast<size_t>(y * 64 + x) * 4]; };
     int failures = 0;
+    if (readback_allocations != 1 || readback_copies != 1 || repeated_px != px) {
+        std::printf("vktest: two headless readbacks used %u allocations and %u GPU copies or changed the pixels\n",
+                    readback_allocations, readback_copies);
+        ++failures;
+    }
+    if (cached_readback_available(d.gpu(), px.size()) &&
+        (readback_memory_type >= d.gpu().memory.memoryTypeCount ||
+         !(d.gpu().memory.memoryTypes[readback_memory_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))) {
+        std::printf("vktest: readback chose uncached memory type %u despite an available cached type\n", readback_memory_type);
+        ++failures;
+    }
     auto expect = [&](int x, int y, uint8_t r, const char* what) {
         if (at(x, y)[0] != r || at(x, y)[1] != 0 || at(x, y)[2] != 0) {
             std::printf("vktest: %s at (%d,%d) is %u,%u,%u\n", what, x, y, at(x, y)[0], at(x, y)[1], at(x, y)[2]);
@@ -117,6 +286,15 @@ int main() {
     const qilin::host::Display::Frame tv{8, 4, frame.data(), 2.0f, 4}, pad{4, 4, green.data(), 854.0f / 480.0f, 480};
     d.set_inset(0.5f);
     d.present_pair(tv, pad);
+    const auto count_writes = [&](auto present) {
+        forward_descriptor_update = vkUpdateDescriptorSets;
+        descriptor_writes = descriptor_calls = 0;
+        vkUpdateDescriptorSets = count_descriptor_update;
+        present();
+        vkUpdateDescriptorSets = forward_descriptor_update;
+        return descriptor_writes;
+    };
+    const auto repeat_writes = [&] { return count_writes([&] { d.present_again(); }); };
     for (int pass = 0; pass < 2; ++pass) {  // presented, then shown again (present_again)
         const std::vector<uint8_t> s = d.read_back();
         auto px2 = [&](int x, int y) { return &s[static_cast<size_t>(y * 64 + x) * 4]; };
@@ -127,13 +305,201 @@ int main() {
                         px2(32, 18)[0], px2(32, 18)[1], px2(62, 34)[0], px2(62, 34)[1]);
             ++failures;
         }
-        d.present_again();
+        if (const unsigned writes = repeat_writes(); writes != 0) {
+            std::printf("vktest: unchanged repeated picture wrote %u descriptors\n", writes);
+            ++failures;
+        }
     }
+    pic.smooth = !pic.smooth;
+    d.set_picture(pic);
+    if (repeat_writes() != 2 || repeat_writes() != 0) {
+        std::puts("vktest: a changed picture sampler did not refresh the repeated pair once");
+        ++failures;
+    }
+    pic.smaa = true;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    const auto antialiased = d.read_back();
+    if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != antialiased) {
+        std::printf("vktest: repeating SMAA wrote %u descriptors or changed the output\n", writes);
+        ++failures;
+    }
+    auto green_frame = frame;
+    for (size_t i = 0; i < green_frame.size(); i += 4) std::swap(green_frame[i], green_frame[i + 1]);
+    if (count_writes([&] { d.present(8, 4, green_frame.data(), 2.0f, 4); }) != 0 || descriptor_calls != 0 || d.read_back() == antialiased) {
+        std::puts("vktest: a same-size SMAA upload did not retain descriptors and refresh its pixels");
+        ++failures;
+    }
+    const std::vector<uint8_t> smaller_frame(4 * 4 * 4, 64);
+    if (count_writes([&] { d.present(4, 4, smaller_frame.data(), 1.0f, 4); }) != 10 || descriptor_calls != 2) {
+        std::puts("vktest: resizing an uploaded source did not update its SMAA descriptors");
+        ++failures;
+    }
+    d.present(8, 4, frame.data(), 2.0f, 4);
+    pic.smaa = false;
+    if (d.fsr_available()) {
+        pic.fsr = true;
+        d.set_picture(pic);
+        d.present(8, 4, frame.data(), 2.0f, 4);
+        const auto upscaled = d.read_back();
+        if (const unsigned writes = repeat_writes(); writes != 0 || d.read_back() != upscaled) {
+            std::printf("vktest: repeating FSR wrote %u descriptors or changed the output\n", writes);
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::fit;
+        d.set_picture(pic);
+        if (repeat_writes() != 5 || descriptor_calls != 2 || d.read_back() == upscaled || repeat_writes() != 0) {
+            std::puts("vktest: a resized FSR target did not refresh its bindings once");
+            ++failures;
+        }
+        pic.smaa = true;
+        d.set_picture(pic);
+        if (repeat_writes() != 1 || descriptor_calls != 1 || repeat_writes() != 0) {
+            std::puts("vktest: enabling SMAA did not refresh the FSR input bindings once");
+            ++failures;
+        }
+        pic.scaling = qilin::host::Scaling::stretch;
+        pic.smaa = pic.fsr = false;
+    }
+    d.set_picture(pic);
     d.set_inset(0);
     d.present_pair(tv, pad);
     if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 0) {
         std::puts("vktest: the inset is drawn while it's set to 0");
         ++failures;
+    }
+    d.set_inset(0.5f);
+    if (repeat_writes() != 2) {
+        std::puts("vktest: showing the second picture did not refresh the repeated pair");
+        ++failures;
+    }
+    if (d.read_back()[(30 * 64 + 50) * 4 + 1] != 255) {
+        std::puts("vktest: showing the inset again lost the last second picture");
+        ++failures;
+    }
+    d.set_inset(std::numeric_limits<float>::quiet_NaN());
+    d.present_pair(tv, pad);
+    const auto main_only = d.read_back();
+    if (main_only[(30 * 64 + 50) * 4 + 1] != 0) {
+        std::puts("vktest: a nonfinite inset setting did not disable the inset");
+        ++failures;
+    }
+    d.set_inset(0.5f);
+    d.present_pair(tv, {4, 4, nullptr, 1.0f, 4});
+    if (d.read_back() != main_only) {
+        std::puts("vktest: malformed inset altered the main frame");
+        ++failures;
+    }
+    d.present(0, 4, green.data(), 1.0f, 4);
+    d.present(UINT32_MAX, 4, green.data(), 1.0f, 4);
+    d.present(4, 4, nullptr, 1.0f, 4);
+    d.present_image(VK_NULL_HANDLE, VK_NULL_HANDLE, 4, 4, 1.0f, 4);
+    d.present_again();
+    if (d.read_back() != main_only) {
+        std::puts("vktest: malformed frames replaced the last good frame");
+        ++failures;
+    }
+    {
+        using namespace qilin::host;
+        const Gpu& gpu = d.gpu();
+        Image ready = Image::create(gpu, 8, 4, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pool_info.queueFamilyIndex = gpu.family;
+        check(vkCreateCommandPool(gpu.device, &pool_info, nullptr, &pool), "vkCreateCommandPool");
+        VkCommandBuffer upload = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool = pool;
+        allocation.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(gpu.device, &allocation, &upload), "vkAllocateCommandBuffers");
+        const VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        check(vkBeginCommandBuffer(upload, &begin), "vkBeginCommandBuffer");
+        transition(upload, ready.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        const VkImageSubresourceRange color{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkClearColorValue red{{1.0f, 0.0f, 0.0f, 1.0f}};
+        vkCmdClearColorImage(upload, ready.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &color);
+        transition(upload, ready.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        check(vkEndCommandBuffer(upload), "vkEndCommandBuffer");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &upload;
+        check(vkQueueSubmit(gpu.queue, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit");
+
+        counted_image = ready.image;
+        counted_transitions = 0;
+        forward_barrier = vkCmdPipelineBarrier2;
+        vkCmdPipelineBarrier2 = count_barrier;
+        d.present_image(ready.image, ready.view, 8, 4, 2.0f, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        const auto first = d.read_back();
+        d.present_again();
+        const auto repeated = d.read_back();
+        const size_t frame_samples = d.frame_times().size();
+        d.present_image(ready.image, ready.view, 8, 4, 2.0f, 4, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+        const auto refreshed = d.read_back();
+        if (refreshed != first || d.frame_times().size() != frame_samples) {
+            std::puts("vktest: refreshing an external image changed output or counted a new game frame");
+            ++failures;
+        }
+        vkCmdPipelineBarrier2 = forward_barrier;
+        if (counted_transitions != 0) {
+            std::puts("vktest: display changed an already shader-readable layout");
+            ++failures;
+        }
+        if (first != main_only || repeated != first) {
+            std::puts("vktest: a shader-readable source changed on presentation or repeat");
+            ++failures;
+        }
+        d.present(8, 4, frame.data(), 2.0f, 4);  // drop the display's reference to the external image
+        check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");
+        vkDestroyCommandPool(gpu.device, pool, nullptr);
+        ready.destroy(gpu);
+    }
+    pic.scaling = qilin::host::Scaling::fit;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), std::numeric_limits<float>::quiet_NaN(), 4);
+    if (d.read_back() != px) {
+        std::puts("vktest: invalid aspect did not fall back to the frame dimensions");
+        ++failures;
+    }
+    pic.scaling = qilin::host::Scaling::integer;
+    d.set_picture(pic);
+    d.present(8, 4, frame.data(), std::numeric_limits<float>::max(), UINT32_MAX);
+    const auto thin = d.read_back();
+    if (thin[(17 * 64 + 32) * 4] != 255 || thin[(16 * 64 + 32) * 4] != 0 || thin[(18 * 64 + 32) * 4] != 0) {
+        std::puts("vktest: an extreme aspect did not fit a drawable row");
+        ++failures;
+    }
+    if (d.fsr_available()) {
+        pic = {};
+        pic.scaling = qilin::host::Scaling::stretch;
+        pic.smooth = false;
+        for (const auto& [w, h] : {std::pair{32u, 48u}, {96u, 24u}, {32u, 36u}}) {
+            std::vector<uint8_t> stripes(size_t{w} * h * 4);
+            for (size_t i = 0; i < size_t{w} * h; ++i) {
+                stripes[4 * i] = (i / w) % 2 ? 255 : 0;
+                stripes[4 * i + 1] = (i % w) % 2 ? 255 : 0;
+                stripes[4 * i + 3] = 255;
+            }
+            pic.fsr = false;
+            d.set_picture(pic);
+            d.present(w, h, stripes.data(), 16.0f / 9.0f, h);
+            const auto plain = d.read_back();
+            pic.fsr = true;
+            d.set_picture(pic);
+            dispatched = 0;
+            forward_dispatch = vkCmdDispatch;
+            vkCmdDispatch = count_dispatch;
+            d.present_again();
+            vkCmdDispatch = forward_dispatch;
+            const bool downscales = w > 64 || h > 36;
+            const auto scaled = d.read_back();
+            if ((downscales && (dispatched != 0 || scaled != plain)) ||
+                (!downscales && (dispatched != 2 || scaled == plain))) {
+                std::printf("vktest: FSR scaling %ux%u to 64x36 used %u dispatches, pixels %s plain\n",
+                            w, h, dispatched, scaled == plain ? "match" : "differ from");
+                ++failures;
+            }
+        }
     }
     std::printf("vktest: %s on %s\n", failures ? "FAILED" : "passed", d.device_name().c_str());
     return failures ? 1 : 0;

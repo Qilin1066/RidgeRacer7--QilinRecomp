@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +57,15 @@ void reset_where(Where& w, uint32_t id) {
     w.ended.store(false, std::memory_order_relaxed);
 }
 
+// Called with g_where_mutex held.
+void retire_where() {
+    if (!t_where) return;
+    t_where->cpu.store(nullptr, std::memory_order_relaxed);
+    t_where->ended.store(true, std::memory_order_relaxed);
+    g_spare.push_back(t_where);
+    t_where = nullptr;
+}
+
 }  // namespace
 
 // Marks the thread's Where as the host thread ends, and clears its registers from it before its stack (which holds
@@ -72,6 +82,10 @@ void set_current_thread(uint32_t id) {
     trace::t_thread = id;
     static_cast<void>(&t_end_on_exit);  // (made, so that it is destroyed with the thread)
     const std::lock_guard lock(g_where_mutex);
+    if (!id) {
+        retire_where();
+        return;
+    }
     // A host thread that becomes another guest thread (a SPURS task's kept host thread) keeps its record; a new one
     // takes an ended thread's if there is one. Only the thread itself writes its record outside the lock.
     if (!t_where) {
@@ -87,11 +101,7 @@ void set_current_thread(uint32_t id) {
 
 EndOnExit::~EndOnExit() {
     const std::lock_guard lock(g_where_mutex);
-    if (!t_where) return;
-    t_where->cpu.store(nullptr, std::memory_order_relaxed);
-    t_where->ended.store(true, std::memory_order_relaxed);
-    g_spare.push_back(t_where);
-    t_where = nullptr;
+    retire_where();
 }
 
 void thread_enters(const char* what, uint32_t number, uint32_t from) {
@@ -129,17 +139,26 @@ void thread_leaves() {
     if (--t_native_depth == 0) switch_point();
 }
 
+void log_guest_threads() {
+    const std::lock_guard lock(g_where_mutex);
+    for (const Where& w : g_where) {
+        const char* const what = w.what.load();
+        qilin::rt::log("watch: thread %08x, %llu calls to the system; %s%s (%u), called from %08x", w.thread, static_cast<unsigned long long>(w.calls.load()),
+                       what ? "inside " : "in the game's own code, last out of ", what ? what : "its last call", w.number.load(), w.from.load());
+    }
+}
+
 void start_watch() {
     const char* const seconds = std::getenv("RR7_WATCH");
     if (!seconds) return;
-    std::thread([wait = std::atoi(seconds)] {
+    // (Digits only: read by atoi, a value that isn't a number was 0 seconds, and the run stopped at once.)
+    char* end = nullptr;
+    const long asked = std::strtol(seconds, &end, 10);
+    if (!std::isdigit(static_cast<unsigned char>(*seconds)) || *end || asked <= 0 || asked > 86400)
+        qilin::rt::fatal("RR7_WATCH is a number of seconds from 1 to 86400, not \"%s\"", seconds);
+    std::thread([wait = static_cast<int>(asked)] {
         std::this_thread::sleep_for(std::chrono::seconds(wait));
-        const std::lock_guard lock(g_where_mutex);
-        for (const Where& w : g_where) {
-            const char* const what = w.what.load();
-            qilin::rt::log("watch: thread %08x, %llu calls to the system; %s%s (%u), called from %08x", w.thread, static_cast<unsigned long long>(w.calls.load()),
-                           what ? "inside " : "in the game's own code, last out of ", what ? what : "its last call", w.number.load(), w.from.load());
-        }
+        log_guest_threads();
         qilin::rt::fatal("the watch's %d seconds are over", wait);
     }).detach();
 }

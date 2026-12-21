@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -99,13 +101,28 @@ fs::path kit_folder() {
     return fs::is_directory("../kit", ec) ? fs::path("../kit") : fs::path("../../kit");
 }
 
+void delay_build_stage(std::string_view stage) {
+    const char* delayed = std::getenv("QILIN_STUB_DELAY_STAGE");
+    if (!delayed || stage != delayed) return;
+    std::ofstream("stage-ready") << stage;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!fs::exists("stage-release") && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+}
+
 // qilin identify's contract (ADOPTING.md), answered from the input's text (a
 // folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3),
 // "for:<build>" (right for `--build <build>`, else that build, which isn't
 // the one wanted), or anything else (unreadable).
 int identify(const fs::path& input, const std::string& build) {
     std::error_code ec;
-    const std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    const auto identity = fs::is_directory(input, ec) ? input / "identity.txt" : input;
+    std::string text = read_all(identity);
+    // A sheet, `FILE "<track>" BINARY`: answered from its track's text, as a disc is read from its tracks.
+    if (text.starts_with("FILE \"")) {
+        const std::size_t end = text.find('"', 6);
+        if (end != std::string::npos) text = read_all(identity.parent_path() / text.substr(6, end - 6));
+    }
     if (text.starts_with("for:")) {
         std::string is = text.substr(4);
         while (!is.empty() && (is.back() == '\n' || is.back() == '\r')) is.pop_back();
@@ -118,9 +135,38 @@ int identify(const fs::path& input, const std::string& build) {
                     is.c_str(), is.c_str(), build.c_str());
         return 3;
     }
+    if (text == "identify trailing") {
+        std::printf("{\"ok\":true,\"title\":\"Wrong\"}\nfinished\n");
+        return 0;
+    }
+    if (text == "identify invalid field") {
+        std::printf("{\"ok\":true,\"title\":12}\n");
+        return 0;
+    }
+    if (text == "identify invalid exit") {
+        std::printf("{\"ok\":true,\"title\":\"Unverified\"}\n");
+        return 3;
+    }
+    if (text == "identify oversized") {
+        std::string padding((1 << 20) + 1, ' ');
+        std::printf("%s{\"ok\":true}\n", padding.c_str());
+        return 0;
+    }
+    if (text == "identify external requirement")
+        text = fs::is_regular_file(input.parent_path() / "optional-fonts.ready", ec) ? "right" : "wrong";
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
+        if (text == "right delayed") {
+            std::fflush(stdout);
+            const auto folder = input.parent_path();
+            std::ofstream(folder / "identify-ready") << "ready";
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!fs::exists(folder / "identify-resume")) {
+                if (std::chrono::steady_clock::now() >= deadline) return 2;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+        }
         return 0;
     }
     if (text.starts_with("wrong")) {
@@ -137,6 +183,8 @@ int identify(const fs::path& input, const std::string& build) {
     return 2;
 }
 
+void write_synthetic_disc(const fs::path& data, bool whole);
+
 // Stands in for Dolphin's DolphinTool: `extract -i <image> -o <out> -p DATA
 // -q` makes <out>/DATA, a synthetic disc of two files (no game data), from
 // what the image file says: "wiiimage" whole, "short" one file missing
@@ -148,7 +196,19 @@ int extract(const fs::path& image, const fs::path& out) {
         std::fprintf(stderr, "Error: Unable to open disc image\n");
         return 1;
     }
-    const fs::path data = out / "DATA";
+    if (text == "wiiimage slow") std::this_thread::sleep_for(std::chrono::seconds(60));  // (the launcher's Stop ends it)
+    write_synthetic_disc(out / "DATA", text.starts_with("wiiimage"));
+    if (text == "wiiimage mutate") {
+        const auto time = fs::last_write_time(image);
+        std::ofstream(image, std::ios::binary | std::ios::trunc) << "wiiimage change";
+        fs::last_write_time(image, time);
+    }
+    return 0;
+}
+
+// The synthetic disc both extractors make: sys (boot.bin naming FXTE01,
+// main.dol, fst.bin), files/a.bin and (`whole`) files/d/b.bin.
+void write_synthetic_disc(const fs::path& data, bool whole) {
     fs::create_directories(data / "sys");
     fs::create_directories(data / "files" / "d");
     std::ofstream(data / "sys" / "boot.bin", std::ios::binary) << "FXTE01 synthetic";
@@ -159,8 +219,7 @@ int extract(const fs::path& image, const fs::path& out) {
                                  0, 'a', '.', 'b', 'i', 'n', 0, 'd', 0, 'b', '.', 'b', 'i', 'n', 0};
     std::ofstream(data / "sys" / "fst.bin", std::ios::binary).write(reinterpret_cast<const char*>(fst), sizeof fst);
     std::ofstream(data / "files" / "a.bin", std::ios::binary) << "abc";
-    if (text.starts_with("wiiimage")) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
-    return 0;
+    if (whole) std::ofstream(data / "files" / "d" / "b.bin", std::ios::binary) << "bbbbb";
 }
 
 // Stands in for the kit's own extractor (extract_disc_images): `extract
@@ -168,7 +227,18 @@ int extract(const fs::path& image, const fs::path& out) {
 // "right", default.xbe) from an image saying "xboximage"; anything else is
 // an error.
 int kit_extract(const fs::path& image, const fs::path& out) {
-    if (!read_all(image).starts_with("xboximage")) {
+    const std::string text = read_all(image);
+    // native_images: "nativeimage" read as the synthetic disc, "wiiimage"
+    // (encrypted) declined with exit 4, for DolphinTool.
+    if (text.starts_with("nativeimage")) {
+        write_synthetic_disc(out, true);
+        return 0;
+    }
+    if (text.starts_with("wiiimage")) {
+        std::fprintf(stderr, "stub: an encrypted Wii disc image: Dolphin's disc tool reads it\n");
+        return 4;
+    }
+    if (!text.starts_with("xboximage")) {
         std::fprintf(stderr, "stub: not a disc image\n");
         return 1;
     }
@@ -202,6 +272,13 @@ int library(const fs::path& folder) {
     if (!fs::is_directory(folder, ec)) {
         std::printf("{\"message\": \"That folder can't be read.\", \"discs\": []}\n");
         return 2;
+    }
+    if (fs::exists(folder / "delay-scan")) {
+        std::ofstream(folder / "scan-ready") << "ready";
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!fs::exists(folder / "scan-release") && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (!fs::exists(folder / "scan-release")) return 2;
     }
     std::vector<std::pair<std::string, std::string>> found;
     for (const auto& entry : fs::directory_iterator(folder))
@@ -239,18 +316,33 @@ int main(int argc, char** argv) {
         return 2;  // emulate a runner that cannot prepare shaders
     }
     if (n == 2 && args[1] == "--version") {
+        delay_build_stage("version");
         // The test changes the "compiler" by changing what it says it is.
         const char* version = std::getenv("QILIN_STUB_COMPILER");
         std::printf("stub clang version %s\n", version ? version : "1");
+        return 0;
+    }
+    if (n == 2 && args[1] == "--test-output") {
+        std::fputs("stdout\n", stdout);
+        std::fflush(stdout);
+        std::fputs("stderr\n", stderr);
         return 0;
     }
     if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
         return extract(native(args[3]), native(args[5]));
     if (n == 5 && args[1] == "extract" && args[3] == "--out") return kit_extract(native(args[2]), native(args[4]));
     if (n == 4 && args[1] == "library" && args[3] == "--json") return library(native(args[2]));
-    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
+    if (n >= 4 && args[1] == "identify" && args[3] == "--json") {
+        delay_build_stage("identify");
+        return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
+    }
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
+        delay_build_stage("lift");
+        if (std::getenv("QILIN_STUB_MUTATE_LIFT_INPUT")) {
+            std::ofstream changed(native(args[2]), std::ios::binary | std::ios::app);
+            if (!(changed << " changed during lift")) return 7;
+        }
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
         lifted(dir / "fixture.cpp", "// fixture\n");
@@ -282,14 +374,24 @@ int main(int argc, char** argv) {
         else if (arg.ends_with(".o")) objects.push_back(arg);
     }
     if (!output.empty()) {
+        delay_build_stage(compile ? "compile" : "link");
         if (!record(compile ? "compile" : "link")) return 6;
         const fs::path target = native(output);
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
+            if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
+            if (std::getenv("QILIN_STUB_DISK_FULL")) {  // as clang says it when the drive fills up mid-build
+                std::fprintf(stderr, "error: unable to open output file '%s': 'No space left on device'\n", output.c_str());
+                return 1;
+            }
             std::ifstream header(kit_folder() / "include" / "stub.hpp", std::ios::binary);
             object << header.rdbuf();
             return object ? 0 : 3;
+        }
+        if (std::getenv("QILIN_STUB_EMPTY_LINK")) {
+            std::ofstream empty(target, std::ios::binary);
+            return 0;
         }
         fs::copy_file(native(self), target, fs::copy_options::overwrite_existing);
         std::error_code runnable;

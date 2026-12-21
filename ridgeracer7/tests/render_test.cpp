@@ -18,6 +18,7 @@
 
 #include "render_formats.hpp"
 #include "render_state.hpp"
+#include "rsx_state.hpp"
 #include "render_pool.hpp"
 #include "textures.hpp"
 
@@ -204,6 +205,44 @@ void test_sixteen_bits() {
         CHECK(texel(decode(unit(kA4R4G4B4 | kLinear, 1, 1, 2, kIdentity), memory), 0, 0) == (Rgba{0x22, 0x33, 0x44, 0x11}));
         // And through the remap, as A8R8G8B8 is: output R from input B.
         CHECK(texel(decode(unit(kA4R4G4B4 | kLinear, 1, 1, 2, remap_one(1, 3)), memory), 0, 0) == (Rgba{0x44, 0x33, 0x44, 0x11}));
+        std::vector<uint8_t> tile{0x12,0x34, 0x23,0x45, 0x34,0x56, 0x45,0x67,
+                                  0x56,0x78, 0x67,0x89, 0x78,0x9a, 0x89,0xab};
+        const std::vector<uint8_t> line{0x12,0x34, 0x23,0x45, 0x34,0x56, 0x45,0x67, 0x56,0x78, 0xff};
+        const auto padded_line = decode(unit(kA4R4G4B4 | kLinear, 5, 1, 11, remap_one(1, 3)), line);
+        for (unsigned x = 0; x < 5; ++x) {
+            const auto base = static_cast<uint8_t>(x * 17);
+            CHECK(texel(padded_line, x, 0) ==
+                  (Rgba{uint8_t(base + 0x44), uint8_t(base + 0x33), uint8_t(base + 0x44), uint8_t(base + 0x11)}));
+        }
+        const auto width_four = decode(unit(kA4R4G4B4, 4, 2, 0, remap_one(1, 3)), tile);
+        constexpr std::array<unsigned, 8> morton{0, 1, 4, 5, 2, 3, 6, 7};
+        for (unsigned i = 0; i < morton.size(); ++i) {
+            const auto base = static_cast<uint8_t>(morton[i] * 17);
+            CHECK(texel(width_four, i % 4, i / 4) ==
+                  (Rgba{uint8_t(base + 0x44), uint8_t(base + 0x33), uint8_t(base + 0x44), uint8_t(base + 0x11)}));
+        }
+    }
+}
+
+void test_packed_16bit_words() {
+    // Exercise every source word, including the alpha bit and both widths of the green channel.
+    constexpr unsigned side = 256;
+    std::vector<uint8_t> guest(side * side * 2);
+    for (unsigned word = 0; word < side * side; ++word) {
+        guest[word * 2] = static_cast<uint8_t>(word >> 8);
+        guest[word * 2 + 1] = static_cast<uint8_t>(word);
+    }
+    for (const bool opaque : {false, true}) {
+        const auto format = opaque ? kR5G6B5 : kA1R5G5B5;
+        const auto t = decode(unit(format | kLinear, side, side, side * 2, kIdentity), guest);
+        const auto five = [](unsigned value) { return static_cast<uint8_t>((value << 3) | (value >> 2)); };
+        for (unsigned word = 0; word < side * side; ++word) {
+            const auto r = five((word >> (opaque ? 11 : 10)) & 31);
+            const auto g = opaque ? static_cast<uint8_t>(((word >> 5) & 63) * 4 + ((word >> 9) & 3))
+                                  : five((word >> 5) & 31);
+            const uint8_t a = opaque || (word & 0x8000) ? 255 : 0;
+            CHECK(texel(t, word % side, word / side) == (Rgba{r, g, five(word & 31), a}));
+        }
     }
 }
 
@@ -214,6 +253,29 @@ void test_b8() {
     CHECK(texel(all, 0, 0) == (Rgba{0x5a, 0x5a, 0x5a, 0x5a}));
     CHECK(texel(all, 1, 0) == (Rgba{0xc3, 0xc3, 0xc3, 0xc3}));
     CHECK(texel(decode(unit(kB8 | kLinear, 2, 1, 2, 0xa9ff), memory), 1, 0) == (Rgba{0xc3, 0xc3, 0xc3, 0xff}));
+    const std::vector<uint8_t> morton{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80};
+    const auto tiled = decode(unit(kB8, 4, 2, 0, 0xa5ff), morton);
+    constexpr std::array<uint8_t, 8> raster{0x10, 0x20, 0x50, 0x60, 0x30, 0x40, 0x70, 0x80};
+    for (unsigned i = 0; i < raster.size(); ++i)
+        CHECK(texel(tiled, i % 4, i / 4) == (Rgba{0xff, raster[i], raster[i], 0xff}));
+    for (const bool vertical : {false, true}) {
+        const auto strip = decode(unit(kB8, vertical ? 1 : 8, vertical ? 8 : 1, 0, 0xa5ff), morton);
+        for (unsigned i = 0; i < morton.size(); ++i)
+            CHECK(texel(strip, vertical ? 0 : i, vertical ? i : 0) == (Rgba{0xff, morton[i], morton[i], 0xff}));
+    }
+    const std::vector<uint8_t> padded{1,2,3,4,5,6,7,255,255, 8,9,10,11,12,13,14,255,255};
+    const auto linear = decode(unit(kB8 | kLinear, 7, 2, 9, 0xa5ff), padded);
+    for (unsigned i = 0; i < 14; ++i) {
+        const auto value = static_cast<uint8_t>(i + 1);
+        CHECK(texel(linear, i % 7, i / 7) == (Rgba{0xff, value, value, 0xff}));
+    }
+    std::vector<uint8_t> wide_guest(72, 255);
+    for (unsigned i = 0; i < 66; ++i) wide_guest[36 * (i / 33) + i % 33] = static_cast<uint8_t>(i);
+    const auto wide = decode(unit(kB8 | kLinear, 33, 2, 36, 0xa5ff), wide_guest);
+    for (unsigned i = 0; i < 66; ++i) {
+        const auto value = static_cast<uint8_t>(i);
+        CHECK(texel(wide, i % 33, i / 33) == (Rgba{0xff, value, value, 0xff}));
+    }
     // A remap that reads another input of it is refused (Mesa's driver reads only B: what the others hold isn't known here).
     CHECK(!rr7::decode_texture(unit(kB8 | kLinear, 2, 1, 2, kIdentity), memory.data()));
 }
@@ -229,12 +291,53 @@ void test_dxt() {
         CHECK(texel(t, 3, 0) == (Rgba{0x55, 0x00, 0xaa, 0xff}));
         CHECK(texel(t, 0, 1) == (Rgba{0xff, 0x00, 0x00, 0xff}));
     }
+    {
+        constexpr std::array<Rgba, 4> colors{Rgba{0xff, 0, 0, 0xff}, Rgba{0, 0, 0xff, 0xff},
+                                            Rgba{0xaa, 0, 0x55, 0xff}, Rgba{0x55, 0, 0xaa, 0xff}};
+        std::vector<uint8_t> block{0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0};
+        for (unsigned indices = 0; indices < 256; ++indices) {
+            for (unsigned y = 0; y < 4; ++y) block[4 + y] = static_cast<uint8_t>(indices ^ (y * 0x55u));
+            const auto t = decode(unit(kDxt1, 4, 4, 0, kIdentity), block);
+            for (unsigned y = 0; y < 4; ++y)
+                for (unsigned x = 0; x < 4; ++x)
+                    CHECK(texel(t, x, y) == colors[(block[4 + y] >> (2 * x)) & 3]);
+        }
+    }
+    for (const bool red_first : {false, true}) {
+        std::vector<uint8_t> block{0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0};
+        if (!red_first) {
+            std::swap(block[0], block[2]);
+            std::swap(block[1], block[3]);
+        }
+        const auto t = decode(unit(kDxt1, 4, 4, 0, kIdentity), block);
+        const auto colour = red_first ? Rgba{255, 0, 0, 255} : Rgba{0, 0, 255, 255};
+        for (unsigned i = 0; i < 16; ++i) CHECK(texel(t, i % 4, i / 4) == colour);
+    }
     // With the first endpoint not above the second: three colours and transparent black.
     {
         const std::vector<uint8_t> memory{0x1f, 0x00, 0x00, 0xf8, 0xe4, 0x00, 0x00, 0x00};
         const Texels t = decode(unit(kDxt1, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 2, 0) == (Rgba{0x7f, 0x00, 0x7f, 0xff}));
+        const auto remapped = decode(unit(kDxt1, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 2, 0) == (Rgba{0xff, 0x00, 0x7f, 0xff}));
+        CHECK(texel(remapped, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
         CHECK(texel(t, 3, 0) == (Rgba{0x00, 0x00, 0x00, 0x00}));
+    }
+    // A clipped remapped row must not write the unused texels into the next row.
+    for (const unsigned width : {5u, 6u, 7u}) {
+        const auto layout = rr7::texture_layout(unit(kDxt1 | kLinear, width, 3, 16, remap_one(1, 3)));
+        CHECK(layout && layout->bytes == width * 3 * 4);
+        if (!layout) continue;
+        const std::array<uint8_t, 16> blocks{0, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0};
+        std::vector<uint8_t> out(layout->bytes + 2, 0xcc);
+        rr7::decode_texels(*layout, blocks.data(), out.data() + 1);
+        for (unsigned y = 0; y < 3; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const auto* pixel = out.data() + 1 + (y * width + x) * 4;
+                const uint8_t rb = x >= 4 ? 255 : 0;
+                CHECK(pixel[0] == rb && pixel[1] == 0 && pixel[2] == rb && pixel[3] == 255);
+            }
+        CHECK(out.front() == 0xcc && out.back() == 0xcc);
     }
     // DXT3: sixteen 4-bit alphas first, texel 0 the low nibble; then a colour block (white).
     {
@@ -242,7 +345,21 @@ void test_dxt() {
         const Texels t = decode(unit(kDxt23, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 0, 0) == (Rgba{0xff, 0xff, 0xff, 0xff}));
         CHECK(texel(t, 1, 0) == (Rgba{0xff, 0xff, 0xff, 0x22}));
+        const auto remapped = decode(unit(kDxt23, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 1, 0) == (Rgba{0x22, 0xff, 0xff, 0x22}));
         CHECK(texel(t, 2, 0) == (Rgba{0xff, 0xff, 0xff, 0x00}));
+    }
+    {
+        std::vector<uint8_t> block(16, 0);
+        block[8] = block[9] = 0xff;
+        for (unsigned packed = 0; packed < 256; ++packed) {
+            for (unsigned i = 0; i < 8; ++i) block[i] = static_cast<uint8_t>(packed ^ (i * 17));
+            const auto t = decode(unit(kDxt23, 4, 4, 0, kIdentity), block);
+            for (unsigned i = 0; i < 16; ++i) {
+                const auto alpha = static_cast<uint8_t>(((block[i / 2] >> (4 * (i % 2))) & 15) * 17);
+                CHECK(texel(t, i % 4, i / 4) == (Rgba{0xff, 0xff, 0xff, alpha}));
+            }
+        }
     }
     // DXT5: two alpha endpoints, then 3-bit indices little-endian (texel 0 code 0, texel 1 code 1, texel 2 code 2).
     {
@@ -250,6 +367,8 @@ void test_dxt() {
         const Texels t = decode(unit(kDxt45, 4, 4, 0, kIdentity), memory);
         CHECK(texel(t, 0, 0)[3] == 0xff && texel(t, 1, 0)[3] == 0x00 && texel(t, 2, 0)[3] == (6 * 255) / 7);
         CHECK(texel(t, 2, 0)[0] == 0xff);
+        const auto remapped = decode(unit(kDxt45, 4, 4, 0, remap_one(1, 0)), memory);
+        CHECK(texel(remapped, 2, 0) == (Rgba{(6 * 255) / 7, 0xff, 0xff, (6 * 255) / 7}));
     }
 }
 
@@ -271,10 +390,106 @@ void test_float_texture() {
         CHECK(texel(preview,0,1) == (Rgba{255,255,255,255}));
         CHECK(texel(preview,1,1) == (Rgba{0,0,0,0}));
     }
+    constexpr std::array<uint32_t, 10> wide_words{
+        0x80000000, 0x3f000000, 0x40100000, 0x7fc12345, 0xff800000,
+        0x00000001, 0x007fffff, 0x7fa01234, 0x12345678, 0xabcd0123};
+    const auto wide = rr7::texture_layout(unit(0x9c | kLinear, 5, 2, 23, kIdentity));
+    CHECK(wide && wide->bytes == wide_words.size() * 4 && wide->guest_bytes == 46);
+    if (wide) {
+        std::array<uint8_t, 47> source{};
+        std::array<uint8_t, 42> output{};
+        output.fill(0xcc);
+        for (size_t i = 0; i < wide_words.size(); ++i)
+            for (unsigned byte = 0; byte < 4; ++byte)
+                source[1 + i / 5 * 23 + i % 5 * 4 + byte] = static_cast<uint8_t>(wide_words[i] >> (24 - byte * 8));
+        rr7::decode_texels(*wide, source.data() + 1, output.data() + 1);
+        std::array<uint32_t, 10> actual{};
+        std::memcpy(actual.data(), output.data() + 1, wide->bytes);
+        CHECK(actual == wide_words && output.front() == 0xcc && output.back() == 0xcc);
+    }
+
+    for (const auto& [w, h] : {std::pair{4u, 8u}, {8u, 4u}, {1u, 8u}, {8u, 1u}}) {
+        const auto swizzled = rr7::texture_layout(unit(0x9c, w, h, 0, kIdentity));
+        CHECK(swizzled && swizzled->bytes == w * h * 4);
+        if (!swizzled) continue;
+        std::array<uint8_t, 129> source{};
+        std::array<uint32_t, 32> decoded{};
+        for (unsigned i = 0; i < w * h; ++i) {
+            source[1 + i * 4] = 0x7f;
+            source[2 + i * 4] = 0xc0;
+            source[3 + i * 4] = static_cast<uint8_t>(0x70 - i);
+            source[4 + i * 4] = static_cast<uint8_t>(i);
+        }
+        rr7::decode_texels(*swizzled, source.data() + 1, reinterpret_cast<uint8_t*>(decoded.data()));
+        for (unsigned y = 0; y < h; ++y) {
+            for (unsigned x = 0; x < w; ++x) {
+                const unsigned i = w == 1 ? y : h == 1 ? x :
+                    (x & 1u) | ((y & 1u) << 1) | ((x & 2u) << 1) |
+                    ((y & 2u) << 2) | ((x | y) & 4u) << 2;
+                CHECK(decoded[y * w + x] == (0x7fc00000u | ((0x70 - i) << 8) | i));
+            }
+        }
+    }
+
     // The descriptor that stopped the reporter's race must be a recognized layout.
     auto reported = unit(0x9c | kLinear, 16, 16, 64, kIdentity);
     reported.format = 0x0001bc29;
     CHECK(rr7::texture_layout(reported).has_value());
+}
+
+void test_constant_texture_remap() {
+    auto t = unit(kA8R8G8B8, 8, 8, 0, 0x1100);
+    t.format |= 4 | (2u << 16);  // cube faces and three levels
+    const auto layout = rr7::texture_layout(t);
+    CHECK(layout && layout->faces == 6 && layout->levels == 3);
+    if (!layout) return;
+    std::vector<uint8_t> out(layout->bytes + 2, 0xcc);
+    rr7::decode_texels(*layout, nullptr, out.data() + 1);
+    constexpr Rgba green{0, 255, 0, 255};
+    for (size_t i = 0; i < layout->bytes; i += 4)
+        CHECK(std::equal(green.begin(), green.end(), out.data() + 1 + i));
+    CHECK(out.front() == 0xcc && out.back() == 0xcc);
+}
+void test_remapped_argb_pairs() {
+    const auto test = [](bool linear, unsigned width, unsigned height) {
+        const unsigned pitch = linear ? width * 4 + 4 : 0;
+        std::vector<uint8_t> memory((linear ? pitch : width * 4) * height, 0xcc);
+        const auto argb = [](unsigned x, unsigned y) {
+            const auto base = static_cast<uint8_t>(16 * y + 4 * x + 40);
+            return std::array<uint8_t, 6>{base, uint8_t(base + 1), uint8_t(base + 2), uint8_t(base + 3), 0, 255};
+        };
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                // 4 × 2 Morton tiles are pairs in x, pairs in y, then the next pair in x.
+                const unsigned at = linear ? y * pitch + x * 4 : (width == 1 ? y : ((x & 1) + 2 * y + 4 * (x >> 1))) * 4;
+                const auto pixel = argb(x, y);
+                std::copy_n(pixel.begin(), 4, memory.begin() + at);
+            }
+        for (unsigned pattern = 0; pattern < 6 * 6 * 6 * 6; ++pattern) {
+            unsigned digits = pattern, remap = 0;
+            std::array<unsigned, 4> pick{};
+            for (unsigned output = 0; output < 4; ++output) {
+                const unsigned choice = digits % 6;
+                digits /= 6;
+                pick[(output + 3) % 4] = choice;
+                const unsigned kind = choice < 4 ? 2 : choice - 4;
+                remap |= kind << (8 + 2 * output);
+                if (kind == 2) remap |= choice << (2 * output);
+            }
+            const auto texture = decode(unit(kA8R8G8B8 | (linear ? kLinear : 0), width, height, pitch, remap), memory);
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x) {
+                    const auto pixel = argb(x, y);
+                    CHECK(texel(texture, x, y) == (Rgba{pixel[pick[0]], pixel[pick[1]], pixel[pick[2]], pixel[pick[3]]}));
+                }
+        }
+    };
+    test(true, 3, 3);
+    test(true, 7, 3);
+    test(false, 4, 2);
+    test(false, 8, 2);
+    test(false, 1, 4);
+    test(false, 1, 16);
 }
 
 void test_swizzled() {
@@ -310,9 +525,27 @@ void test_texture_layout() {
     cube.format |= 4;  // a cube map: six faces of one level
     const auto faces = rr7::texture_layout(cube);
     CHECK(faces && faces->faces == 6 && faces->bytes == 6 * 4 * 4 * 4 && faces->level_offset[5] == 5 * 4 * 4 * 4);
+    TextureUnit compressed_cube = unit(kDxt1, 16, 16, 0, kIdentity);
+    compressed_cube.format = (compressed_cube.format & 0xffffu) | (4u << 16) | 4;
+    constexpr size_t cube_bytes = 5 * 256 + 176;
+    CHECK(rr7::texture_extent(compressed_cube) == cube_bytes);
+    compressed_cube.address = UINT32_MAX - static_cast<uint32_t>(cube_bytes) + 1;
+    CHECK(rr7::texture_extent(compressed_cube) == cube_bytes);
+    ++compressed_cube.address;
+    CHECK(!rr7::texture_extent(compressed_cube));
     TextureUnit deep = unit(kA8R8G8B8, 4, 4, 0, kIdentity);
     deep.format = (deep.format & 0xffffu) | (17u << 16);
     CHECK(!rr7::texture_layout(deep));
+    TextureUnit past_terminal = unit(kDxt1, 4, 2, 0, kIdentity);
+    past_terminal.format = (past_terminal.format & 0xffffu) | (3u << 16);
+    CHECK(rr7::texture_layout(past_terminal));
+    past_terminal.format += 1u << 16;
+    CHECK(!rr7::texture_layout(past_terminal));
+    CHECK(rr7::texture_extent(unit(kDxt1, 4096, 1, 0, kIdentity)));
+    CHECK(!rr7::texture_extent(unit(kDxt1, 4097, 1, 0, kIdentity)));
+    CHECK(!rr7::texture_extent(unit(kDxt1, 1, 4097, 0, kIdentity)));
+    CHECK(!rr7::decode_texture(t, nullptr));
+    CHECK(!rr7::decode_texture_preview(t, nullptr));
 }
 
 // The texture pool's room in a block: aligned places, pieces given back joining their neighbours, a full block refusing.
@@ -322,7 +555,14 @@ void test_block_space() {
     CHECK(x && *x == 0 && y && *y == 256 && z && *z == 384);
     CHECK(!b.take(200, 64));                    // (free: 100 to 256, 356 to 384, 984 to 1024: none holds 200 at 64)
     CHECK(b.free_bytes() == 1024 - 800);
+    b.give(95, 10);  // overlaps the free piece after it
+    b.give(255, 4);  // overlaps the free piece before it
+    b.give(1000, 50);
+    b.give(0, 0);
+    CHECK(b.free_bytes() == 1024 - 800);
     b.give(*y, 100);
+    b.give(*y, 100);
+    CHECK(b.free_bytes() == 1024 - 700);
     const auto again = b.take(128, 128);        // (256 is free again: 128 bytes at 256)
     CHECK(again && *again == 128);
     b.give(*again, 128), b.give(*x, 100), b.give(*z, 600);
@@ -352,6 +592,17 @@ void test_surfaces_as_textures() {
     CHECK(v == 1.0f);
     rr7::pixels_to_guest(13, f.data(), f_back.data(), 1);
     CHECK(f_back == one);
+    // Four vector pixels and a scalar tail at an unaligned row offset, with untouched surrounding bytes.
+    const std::vector<uint8_t> odd_row{0xab, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0xab};
+    const std::vector<uint8_t> odd_rgba{0xab, 2, 3, 4, 1, 6, 7, 8, 5, 10, 11, 12, 9, 14, 15, 16, 13, 18, 19, 20, 17, 0xab};
+    const std::vector<uint8_t> odd_float{0xab, 4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 16, 15, 14, 13, 20, 19, 18, 17, 0xab};
+    std::vector<uint8_t> odd_host(odd_row.size(), 0xab), odd_back(odd_row.size(), 0xab);
+    for (const unsigned format : {8u, 13u}) {
+        rr7::pixels_to_host(format, odd_row.data() + 1, odd_host.data() + 1, 5);
+        CHECK(odd_host == (format == 8 ? odd_rgba : odd_float));
+        rr7::pixels_to_guest(format, odd_host.data() + 1, odd_back.data() + 1, 5);
+        CHECK(odd_back == odd_row);
+    }
     // Which textures take that path: only the remap as stored, linear, one level.
     CHECK(rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)));
     CHECK(!rr7::texture_is_plain_argb(unit(kA8R8G8B8 | kLinear, 16, 1, 64, 0xaa6c)));
@@ -371,6 +622,13 @@ void test_surfaces_as_textures() {
     CHECK(rr7::texture_surface_faces(odd, &face_bytes) == 6 && face_bytes == 128u && rr7::texture_extent(odd) == 5u * 128u + 100u);
     CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8 | kLinear, 16, 1, 64, kIdentity)) == 1);
     CHECK(rr7::texture_surface_faces(unit(kA8R8G8B8, 16, 1, 64, kIdentity)) == 0);
+    TextureUnit invalid_surface = unit(kA8R8G8B8 | kLinear, 4, 4, 16, kIdentity);
+    invalid_surface.address = UINT32_MAX - 15;
+    face_bytes = 42;
+    CHECK(!rr7::texture_surface_faces(invalid_surface, &face_bytes) && face_bytes == 42);
+    invalid_surface.address = 0;
+    invalid_surface.format &= ~3u;
+    CHECK(!rr7::texture_surface_faces(invalid_surface, &face_bytes) && face_bytes == 42);
 }
 
 void test_format_word() {
@@ -405,16 +663,34 @@ void test_attributes() {
     CHECK(out[0] == 1.0f && out[1] == -1.0f);
     // CMP (6) is not taken.
     CHECK(!rr7::decode_attributes(6 | (1 << 4), ub, 4, 1, out));
+    // Formats with more than four components leave even a padded destination untouched.
+    const uint8_t oversized[] = {11, 22, 33, 44, 55};
+    std::array<float, 8> padded;
+    padded.fill(3.0f);
+    CHECK(!rr7::decode_attributes(7 | (5 << 4), oversized, 5, 1, padded.data()));
+    CHECK(std::all_of(padded.begin(), padded.end(), [](float value) { return value == 3.0f; }));
+    CHECK(rr7::vertex_source_span(2 | (3 << 4), 20, 2) == 32);  // trailing padding is outside the read
+    CHECK(rr7::vertex_source_span(1 | (4 << 4), 0, 9) == 8);    // repeated vertex still reads its components
+    CHECK(rr7::vertex_source_span(4 | (4 << 4), 2, 3) == 8);    // overlapping vertices cover the last component
+    CHECK(rr7::vertex_source_span(2 | (3 << 4), 20, 0) == 0);
     // Halves.
     const uint8_t h[][2] = {{0x3c, 0x00}, {0xc0, 0x00}, {0x00, 0x01}, {0x7c, 0x00}, {0x7b, 0xff}};
     CHECK(rr7::half_float(h[0]) == 1.0f && rr7::half_float(h[1]) == -2.0f && rr7::half_float(h[2]) == std::ldexp(1.0f, -24));
     CHECK(std::isinf(rr7::half_float(h[3])) && rr7::half_float(h[4]) == 65504.0f);
+    const uint8_t tiny_negative[]{0x80, 0x01}, negative_zero[]{0x80, 0x00};
+    CHECK(rr7::half_float(tiny_negative) == -0x1p-24f);
+    CHECK(rr7::half_float(negative_zero) == 0.0f && std::signbit(rr7::half_float(negative_zero)));
 }
 
 // An attribute in its own format (encode_attributes), read as the GPU reads its format (Vulkan's conversions: SNORM
 // max(c / 32767, -1), UNORM c / 255, SCALED the number itself, floats as they are; components a format lacks 0, 0, 0, 1),
 // must be the four floats decode_attributes makes of it, bit for bit, for every type and size.
 void test_native_attributes() {
+    const uint8_t colors[]{1, 2, 3, 4, 5, 6, 7, 8};
+    std::array<uint8_t, 9> packed_colors{};
+    packed_colors.back() = 99;
+    rr7::encode_attributes(4 | (4 << 4), colors, 4, 2, packed_colors.data());
+    CHECK(std::equal(std::begin(colors), std::end(colors), packed_colors.begin()) && packed_colors.back() == 99);
     constexpr uint32_t kVertices = 7, kStride = 20;
     uint8_t guest[kVertices * kStride];
     uint32_t seed = 12345;
@@ -430,6 +706,13 @@ void test_native_attributes() {
             CHECK(stride % 4 == 0 && stride >= bytes * given && stride < bytes * given + 4);
             std::vector<uint8_t> native(size_t{kVertices} * stride);
             rr7::encode_attributes(f, guest, kStride, kVertices, native.data());
+            if (given == size && stride == bytes * size) {
+                std::vector<uint8_t> packed(native.size()), packed_native(native.size());
+                for (uint32_t v = 0; v < kVertices; ++v)
+                    std::memcpy(packed.data() + size_t{v} * stride, guest + size_t{v} * kStride, stride);
+                rr7::encode_attributes(f, packed.data(), stride, kVertices, packed_native.data());
+                CHECK(packed_native == native);
+            }
             float floats[kVertices * 4];
             CHECK(rr7::decode_attributes(type | size << 4, guest, kStride, kVertices, floats));
             for (uint32_t v = 0; v < kVertices; ++v) {
@@ -468,6 +751,25 @@ void test_depth() {
     CHECK(all);
     CHECK(rr7::depth_to_guest(rr7::depth_to_host(0xffffff, false), false) == 0xffffff);
     CHECK(rr7::depth_to_host(0x123456, true) == 0x123456 && rr7::depth_to_guest(0xab123456u, true) == 0x123456);
+    const uint8_t guest[]{0xee, 0,0,0,0x12, 0x12,0x34,0x56,0x23, 0xff,0xff,0xff,0x34, 0,0,1,0x45, 0x80,0,0,0x56};
+    constexpr std::array<uint32_t, 5> expected_depth{0, 0x123456, 0xffffff, 1, 0x800000};
+    for (const bool unorm : {false, true}) {
+        std::array<uint32_t, 6> depth{};
+        std::array<uint8_t, 6> stencil{};
+        depth.back() = 0xa5a5a5a5;
+        stencil.back() = 0xa5;
+        rr7::depth_row_to_host(guest + 1, depth.data(), stencil.data(), expected_depth.size(), unorm);
+        for (size_t i = 0; i < expected_depth.size(); ++i) {
+            CHECK(depth[i] == rr7::depth_to_host(expected_depth[i], unorm));
+            CHECK(stencil[i] == guest[4 * (i + 1)]);
+        }
+        CHECK(depth.back() == 0xa5a5a5a5 && stencil.back() == 0xa5);
+        std::array<uint8_t, sizeof guest + 1> roundtrip;
+        roundtrip.fill(0xa5);
+        rr7::depth_row_to_guest(depth.data(), stencil.data(), roundtrip.data() + 1, expected_depth.size(), unorm);
+        CHECK(std::equal(std::begin(guest) + 1, std::end(guest), roundtrip.begin() + 1));
+        CHECK(roundtrip.front() == 0xa5 && roundtrip.back() == 0xa5);
+    }
 }
 
 
@@ -502,6 +804,8 @@ void test_assembly() {
     {
         const Indices order{0, 1, 2, 3, kRestart, 4, 5, 6};
         const auto a = assemble(6, order, true, Provoking::any, made);
+        const auto with_known_restart = assemble(6, order, true, Provoking::any, made, true);
+        CHECK(with_known_restart && with_known_restart->restart && !with_known_restart->made);
         CHECK(a && a->topology == Topology::triangle_strip && !a->made && a->restart && made.empty());
         const auto flat = assemble(6, order, true, Provoking::first, made);
         CHECK(flat && flat->topology == Topology::triangles && flat->made && !flat->restart && made == (Indices{0, 1, 2, 1, 3, 2, 4, 5, 6}));
@@ -522,8 +826,16 @@ void test_assembly() {
         const auto strip = assemble(6, iota(5), true, Provoking::any, made, false);
         CHECK(strip && strip->topology == Topology::triangle_strip && !strip->made);
     }
-    // Line loops (3) and numbers past polygons aren't taken.
-    CHECK(!assemble(3, iota(4), false, Provoking::any, made));
+    // A loop closes each run of vertices, and the closing edge uses the same flat-shading rule.
+    {
+        const auto loop = assemble(3, iota(4), false, Provoking::any, made);
+        CHECK(loop && loop->topology == Topology::lines && loop->indexed && loop->made && !loop->restart);
+        CHECK(made == (Indices{0, 1, 1, 2, 2, 3, 3, 0}));
+        const Indices split{8, 13, 21, kRestart, 34, kRestart, kRestart, 55, 89, kRestart};
+        CHECK(assemble(3, split, true, Provoking::first, made) && made == (Indices{8, 13, 13, 21, 21, 8, 55, 89, 89, 55}));
+        CHECK(assemble(3, split, true, Provoking::last, made) && made == (Indices{13, 8, 21, 13, 8, 21, 89, 55, 55, 89}));
+        CHECK(assemble(3, iota(1), false, Provoking::any, made) && made.empty());
+    }
     CHECK(!assemble(11, iota(4), false, Provoking::any, made));
 }
 
@@ -676,16 +988,138 @@ void test_read_indices() {
     CHECK(r.lowest == 2 && r.highest == 0x100 && r.restarts && out == (std::array<uint32_t, 4>{5, rr7::kRestart, 2, 0x100}));
     const rr7::IndexRange none = rr7::read_indices(out.data(), sample + 2, 1, true, true, 0xffff);
     CHECK(none.lowest > none.highest);
+    std::array<uint8_t, 16> end_indices;
+    end_indices.fill(0xff);
+    std::array<uint32_t, 8> end_out{};
+    const auto all_max = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT32_MAX);
+    CHECK(all_max.lowest == UINT16_MAX && all_max.highest == UINT16_MAX && !all_max.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == UINT16_MAX; }));
+    const auto all_restart = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(all_restart.lowest > all_restart.highest && all_restart.restarts);
+    CHECK(std::ranges::all_of(end_out, [](uint32_t v) { return v == rr7::kRestart; }));
+    end_indices[0] = 0x90;
+    const auto mixed = rr7::read_indices(end_out.data(), end_indices.data(), 8, true, true, UINT16_MAX);
+    CHECK(mixed.lowest == 0x90ff && mixed.highest == 0x90ff && mixed.restarts);
+    constexpr std::array<uint8_t, 16> wide_indices{0xff,0xff,0xff,0xfc, 0xff,0xff,0xff,0xff, 0,0,0,7, 0xff,0xff,0xff,0xfd};
+    std::array<uint32_t, 4> rebased{};
+    const auto wide = rr7::read_indices(rebased.data(), wide_indices.data(), 4, false, true, 7);
+    CHECK(wide.restarts && wide.lowest == 0xfffffffcu && wide.highest == UINT32_MAX);
+    rr7::rebase_indices_with_max(rebased, wide_indices.data(), wide.lowest, 7);
+    CHECK(rebased == (std::array<uint32_t, 4>{0, 3, rr7::kRestart, 1}));
+}
+
+void test_shader_program_key() {
+    std::array<uint8_t, 83> program{};
+    for (size_t i = 0; i < program.size(); ++i) program[i] = static_cast<uint8_t>(37 * i);
+    program[5] = 2;                         // inline constant at [16, 32)
+    program[32 + 5] = 2;
+    program[32 + 10] = 0x80;                // a branch, which does not consume a constant
+    program[48 + 9] = 2;                    // inline constant at [64, 80)
+    const auto reference = [](std::span<const uint8_t> bytes) {
+        uint64_t key = 0xcbf29ce484222325ull;
+        for (const uint8_t byte : bytes) key = (key ^ byte) * 0x100000001b3ull;
+        return key;
+    };
+    CHECK(rr7::shader_program_key(program, true) == reference(program));
+    auto masked = program;
+    std::fill_n(masked.begin() + 16, 16, uint8_t{0});
+    CHECK(rr7::shader_program_key(std::span(program).first(70), false) == reference(std::span(masked).first(70)));
+    std::fill_n(masked.begin() + 64, 16, uint8_t{0});
+    CHECK(rr7::shader_program_key(program, false) == reference(masked));
+}
+
+void test_vertex_constant_packets() {
+    struct Acts {
+        bool trace = false;
+        void draw(uint32_t, uint32_t, bool, uint32_t) {}
+        void inline_word(uint32_t, uint32_t, uint32_t) {}
+        void method(uint32_t, uint32_t, uint32_t) {}
+    } acts;
+    constexpr std::array<uint32_t, 7> words{
+        0x80000000u, 0x7f800000u, 0x7fc01234u, 0xffc04321u, 0x00000001u, 0x3f800000u, 0x80000001u,
+    };
+    std::array<uint8_t, 1 + words.size() * 4> packed{};
+    for (size_t i = 0; i < words.size(); ++i)
+        for (unsigned j = 0; j < 4; ++j)
+            packed[1 + 4 * i + j] = static_cast<uint8_t>(words[i] >> (24 - 8 * j));
+    for (const bool same : {false, true}) {
+        rr7::RsxState s;
+        s.constants.fill(2.0f);
+        s.constant_at = 3;
+        rr7::run_command(s, 0x1f00, static_cast<uint32_t>(words.size()), same, packed.data() + 1, 0, acts);
+        CHECK(s.constant_at == 3 + words.size() && s.constants_version == words.size());
+        CHECK(s.constants[2] == 2.0f && s.constants[3 + words.size()] == 2.0f);
+        for (size_t i = 0; i < words.size(); ++i)
+            CHECK(std::bit_cast<uint32_t>(s.constants[3 + i]) == words[i]);
+    }
+}
+
+// SET_BEGIN_END's ranges (#14): a primitive longer than a method's 256 comes as ranges that follow on, one draw of them all
+// (a strip drawn a range at a time lost the two triangles across each join: holes in the scenery); ranges that don't follow
+// on, or that switch between indices and arrays, stay draws of their own.
+void test_draw_ranges() {
+    struct Drawn {
+        uint32_t first, count;
+        bool indexed;
+        bool operator==(const Drawn&) const = default;
+    };
+    struct Acts {
+        bool trace = false;
+        std::vector<Drawn> drawn;
+        void draw(uint32_t first, uint32_t count, bool indexed, uint32_t) { drawn.push_back({first, count, indexed}); }
+        void inline_word(uint32_t, uint32_t, uint32_t) {}
+        void method(uint32_t, uint32_t, uint32_t) {}
+    };
+    const auto range = [](uint32_t first, uint32_t count) { return ((count - 1) << 24) | first; };
+    // A command's arguments, as the RSX reads them (big-endian), all to one method.
+    const auto command = [](rr7::RsxState& s, Acts& acts, uint32_t method, std::initializer_list<uint32_t> args) {
+        std::vector<uint8_t> bytes;
+        for (const uint32_t a : args) bytes.insert(bytes.end(), {static_cast<uint8_t>(a >> 24), static_cast<uint8_t>(a >> 16), static_cast<uint8_t>(a >> 8), static_cast<uint8_t>(a)});
+        rr7::run_command(s, method, static_cast<uint32_t>(args.size()), true, bytes.data(), 0, acts);
+    };
+    {  // a strip of 600 indices from 10: 256, 256 and 88, in one command as libgcm writes them
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 6, 0, acts);
+        command(s, acts, 0x1824, {range(10, 256), range(266, 256), range(522, 88)});
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{10, 600, true}}));
+        CHECK(s.primitive == 0 && s.ranges.empty());
+    }
+    {  // the same of arrays, one method at a time; then the next primitive begins afresh
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 5, 0, acts);
+        for (const uint32_t r : {range(0, 256), range(256, 256), range(512, 1)}) rr7::run_method(s, 0x1814, r, 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        rr7::run_method(s, 0x1808, 5, 0, acts);
+        rr7::run_method(s, 0x1814, range(513, 3), 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{0, 513, false}, {513, 3, false}}));
+    }
+    {  // ranges apart, or arrays after indices: draws of their own
+        rr7::RsxState s;
+        Acts acts;
+        rr7::run_method(s, 0x1808, 6, 0, acts);
+        command(s, acts, 0x1824, {range(0, 4), range(8, 4), range(12, 4)});
+        rr7::run_method(s, 0x1814, range(16, 4), 0, acts);
+        rr7::run_method(s, 0x1808, 0, 0, acts);
+        CHECK(acts.drawn == (std::vector<Drawn>{{0, 4, true}, {8, 8, true}, {16, 4, false}}));
+    }
 }
 
 }  // namespace
 
 int main() {
     test_float_texture();
+    test_constant_texture_remap();
+    test_remapped_argb_pairs();
     test_read_indices();
+    test_shader_program_key();
     test_a8r8g8b8();
     test_x32_float();
     test_sixteen_bits();
+    test_packed_16bit_words();
     test_b8();
     test_dxt();
     test_swizzled();
@@ -701,6 +1135,8 @@ int main() {
     test_window();
     test_logic_op();
     test_provoking();
+    test_vertex_constant_packets();
+    test_draw_ranges();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

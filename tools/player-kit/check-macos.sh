@@ -9,16 +9,26 @@
 # /usr/bin/clang++ (tools/player-kit/link_check.cpp, the lifted code's
 # stand-in, linked with the kit's library), then runs it.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 dmg=$1
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"
+. "$here/smoke-flags.sh"
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
 
 mnt=$(mktemp -d)
+scratch=
+attached=false
+cleanup() {
+    if $attached; then hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; fi
+    rmdir "$mnt" 2>/dev/null || true
+    if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+}
+trap cleanup EXIT
 scratch=$(mktemp -d)
 hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
-trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true; rm -rf "$scratch"' EXIT
+attached=true
 app="$mnt/$TITLE.app"
 contents="$app/Contents"
 kit="$contents/Resources/kit"
@@ -86,26 +96,26 @@ cat "$scratch/identify.json"
 
 # The game's build, as the launcher does it (build.cpp): from work/, the
 # flags with $kit for the kit's folder, this Mac's own `<name>.<arch>`.
-arch=x86_64
-[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] && arch=arm64
+# The compiler follows this process architecture, including under Rosetta.
+arch=$(uname -m)
+case $arch in arm64|x86_64) ;; *) fail "unsupported macOS architecture: $arch" ;; esac
+flags_file="$kit/build-flags.txt"
 flags() {
-    for key in "$1" "$1.$arch"; do
-        sed -n "s/^$key = //p" "$kit/build-flags.txt"
-    done
+    smoke_flag_value "$1" "$flags_file" || true
+    smoke_flag_value "$1.$arch" "$flags_file" || true
 }
+native_flags=$(smoke_flag_value "native.$arch" "$flags_file") ||
+    native_flags=$(smoke_flag_value native "$flags_file") ||
+    native_flags=-march=native
+compile_flags="$(flags cxxflags) $native_flags"
+link_flags=$(flags ldflags)
+link_libs=$(flags libs)
 # Arguments one by one, $kit made the kit's path after splitting (paths have spaces).
-set --
-for f in $(flags cxxflags) $(flags native); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-[ $# -gt 3 ] || fail "build-flags.txt has no cxxflags or native.$arch"
+[ -n "$(flags cxxflags)" ] || fail "build-flags.txt has no cxxflags"
 cp "$here/link_check.cpp" "$scratch/stand_in.cpp"
-echo "> /usr/bin/clang++ $* -c stand_in.cpp"
-(cd "$scratch" && /usr/bin/clang++ "$@" -c stand_in.cpp -o stand_in.o)
-set --
-for f in $(flags ldflags); do set -- "$@" "$f"; done
-set -- "$@" -o "$EXE" stand_in.o
-for f in $(flags libs); do set -- "$@" "$(printf '%s' "$f" | sed "s|\\\$kit|$kit|g")"; done
-echo "> /usr/bin/clang++ $*"
-(cd "$scratch" && /usr/bin/clang++ "$@")
+echo "> /usr/bin/clang++ $compile_flags -c stand_in.cpp"
+(cd "$scratch" && smoke_build "$kit" "$game" "$compile_flags" '' /usr/bin/clang++ '' -c stand_in.cpp -o stand_in.o)
+(cd "$scratch" && smoke_build "$kit" "$game" "$link_flags" "$link_libs" /usr/bin/clang++ '' -o "$EXE" stand_in.o)
 file "$scratch/$EXE"
 lipo -archs "$scratch/$EXE" | grep -qx "$arch" || fail "the game isn't built for $arch only"
 otool -L "$scratch/$EXE"

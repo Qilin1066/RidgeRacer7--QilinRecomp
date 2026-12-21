@@ -14,10 +14,12 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 
 #include "gcm.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
@@ -29,7 +31,19 @@ constexpr uint64_t kPage1M = 0x400, kPage64K = 0x200;                 // the fla
 constexpr uint64_t kEalign = 0x80010010u;
 
 std::mutex g_mutex;
-std::map<uint32_t, uint32_t> g_blocks;  // address -> size, of what is allocated
+struct Block {
+    uint32_t size, container;
+};
+struct Container {
+    uint32_t size, used = 0;
+};
+std::map<uint32_t, Block> g_blocks;
+std::map<uint32_t, Container> g_containers;
+uint32_t g_next_container = 0x3F000001u;
+
+bool output_span(uint32_t address, uint32_t size) {
+    return address && uint64_t{address} + size <= (uint64_t{1} << 32);
+}
 
 // A development aid: a block given or freed over the memory the RSX reads its commands from is logged (its commands
 // were once found zeroed).
@@ -41,10 +55,7 @@ void note_io_overlap(const char* what, uint32_t at, uint64_t size) {
 }
 uint32_t g_used = 0;
 
-// sys_memory_allocate(size, flags, uint32_t* address)
-void sys_memory_allocate(Cpu& c) {
-    const uint64_t size = c.r[3], flags = c.r[4];
-    const uint32_t out = static_cast<uint32_t>(c.r[5]);
+void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool from_container, uint32_t cid) {
     if (flags != kPage1M && flags != kPage64K && flags != 0) {
         c.r[3] = kEinval;
         return;
@@ -54,8 +65,23 @@ void sys_memory_allocate(Cpu& c) {
         c.r[3] = kEalign;
         return;
     }
+    if (!output_span(out, sizeof(uint32_t))) {
+        c.r[3] = kEfault;
+        return;
+    }
     const std::lock_guard lock(g_mutex);
-    if (size > kUserMemory - g_used) {
+    uint32_t* used = &g_used;
+    uint32_t total = kUserMemory;
+    if (from_container) {
+        const auto container = g_containers.find(cid);
+        if (container == g_containers.end()) {
+            c.r[3] = kEsrch;
+            return;
+        }
+        used = &container->second.used;
+        total = container->second.size;
+    }
+    if (size > total - *used) {
         c.r[3] = kEnomem;
         return;
     }
@@ -63,29 +89,54 @@ void sys_memory_allocate(Cpu& c) {
     // larger page than that block's: such a block is no gap's end, and is stepped over. Leaving that out once gave
     // two of the game's packs the same memory.)
     uint32_t at = kHeapStart;
-    for (const auto& [address, length] : g_blocks) {
+    for (const auto& [address, block] : g_blocks) {
         if (address >= at && address - at >= size) break;
-        at = std::max(at, (address + length + page - 1) & ~(page - 1));
+        at = std::max(at, (address + block.size + page - 1) & ~(page - 1));
     }
     if (at >= kHeapEnd || size > kHeapEnd - at) {
         c.r[3] = kEnomem;
         return;
     }
-    note_io_overlap("is given", at, size);
-    commit(at, static_cast<uint32_t>(size));
-    std::memset(guest_memory() + at, 0, size);  // (a block given again was used before)
-    g_blocks.emplace(at, static_cast<uint32_t>(size));
-    g_used += static_cast<uint32_t>(size);
+    const auto bytes = static_cast<uint32_t>(size);
+    try {
+        auto block = g_blocks.emplace(at, Block{bytes, from_container ? cid : 0}).first;
+        if (!try_commit(at, bytes)) {
+            g_blocks.erase(block);
+            c.r[3] = kEnomem;
+            return;
+        }
+    } catch (const std::bad_alloc&) {
+        g_blocks.erase(at);
+        c.r[3] = kEnomem;
+        return;
+    }
+    note_io_overlap("is given", at, bytes);
+    {
+        const RendererGuestWrite write(at, bytes);
+        std::memset(guest_memory() + at, 0, bytes);  // (a block given again was used before)
+    }
+    *used += bytes;
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, at);
     c.r[3] = kOk;
 }
 
+// sys_memory_allocate(size, flags, uint32_t* address)
+void sys_memory_allocate(Cpu& c) {
+    allocate_memory(c, c.r[3], c.r[4], static_cast<uint32_t>(c.r[5]), false, 0);
+}
+
+void sys_memory_allocate_from_container(Cpu& c) {
+    allocate_memory(c, c.r[3], c.r[5], static_cast<uint32_t>(c.r[6]), true, static_cast<uint32_t>(c.r[4]));
+}
+
 uint64_t heap_room_locked(uint32_t address) {
+    if (address < kHeapStart || address >= kHeapEnd) return UINT64_MAX;
     auto it = g_blocks.upper_bound(address);
-    if (it == g_blocks.begin()) return UINT64_MAX;
+    if (it == g_blocks.begin()) return 0;
     --it;
-    if (address - it->first >= it->second) return UINT64_MAX;
-    return it->first + it->second - address;
+    if (address - it->first >= it->second.size) return 0;
+    return it->first + it->second.size - address;
 }
 
 // sys_memory_free(address): of a block sys_memory_allocate gave.
@@ -96,8 +147,10 @@ void sys_memory_free(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
-    note_io_overlap("frees", it->first, it->second);
-    g_used -= it->second;
+    const auto [size, container] = it->second;
+    note_io_overlap("frees", it->first, size);
+    if (container) g_containers.at(container).used -= size;
+    else g_used -= size;
     g_blocks.erase(it);
     c.r[3] = kOk;
 }
@@ -105,7 +158,12 @@ void sys_memory_free(Cpu& c) {
 // sys_memory_get_user_memory_size(sys_memory_info_t* info): the total, and what is left.
 void sys_memory_get_user_memory_size(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[3]);
+    if (!output_span(info, 8)) {
+        c.r[3] = kEfault;
+        return;
+    }
     const std::lock_guard lock(g_mutex);
+    const RendererGuestWrite write(info, 8);
     store32(info, kUserMemory);
     store32(info + 4, kUserMemory - g_used);
     c.r[3] = kOk;
@@ -115,14 +173,11 @@ void sys_memory_get_user_memory_size(Cpu& c) {
 // game then lends to one of the system's utilities (a save dialog, say) to do its work in. Setting it
 // aside takes it out of what sys_memory_allocate can give; nothing is committed for it until it is used.
 // (The game makes one of 3 MiB and passes its id on: read off the code around the call.)
-std::map<uint32_t, uint32_t> g_containers;  // id -> size
-uint32_t g_next_container = 0x3F000001u;
-
 // sys_memory_container_create(sys_memory_container_t* id, size)
 void sys_memory_container_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]);
     const uint64_t size = c.r[4] & ~uint64_t{0xfffff};  // whole megabytes
-    if (!out) {
+    if (!output_span(out, sizeof(uint32_t))) {
         c.r[3] = kEfault;
         return;
     }
@@ -131,9 +186,20 @@ void sys_memory_container_create(Cpu& c) {
         c.r[3] = kEnomem;
         return;
     }
+    if (!g_next_container) {
+        c.r[3] = kEagain;
+        return;
+    }
+    const uint32_t id = g_next_container;
+    try {
+        g_containers.emplace(id, Container{static_cast<uint32_t>(size)});
+    } catch (const std::bad_alloc&) {
+        c.r[3] = kEagain;
+        return;
+    }
+    ++g_next_container;
     g_used += static_cast<uint32_t>(size);
-    const uint32_t id = g_next_container++;
-    g_containers.emplace(id, static_cast<uint32_t>(size));
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, id);
     c.r[3] = kOk;
 }
@@ -146,16 +212,42 @@ void sys_memory_container_destroy(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    g_used -= it->second;
+    if (it->second.used != 0) {
+        c.r[3] = kEbusy;
+        return;
+    }
+    g_used -= it->second.size;
     g_containers.erase(it);
     c.r[3] = kOk;
 }
 
+void sys_memory_container_get_size(Cpu& c) {
+    const auto out = static_cast<uint32_t>(c.r[3]), id = static_cast<uint32_t>(c.r[4]);
+    const std::lock_guard lock(g_mutex);
+    const auto container = g_containers.find(id);
+    if (container == g_containers.end()) {
+        c.r[3] = kEsrch;
+        return;
+    }
+    if (!output_span(out, 8)) {
+        c.r[3] = kEfault;
+        return;
+    }
+    const RendererGuestWrite write(out, 8);
+    store32(out, container->second.size);
+    store32(out + 4, container->second.size - container->second.used);
+    c.r[3] = kOk;
+}
+
 constexpr NativeSystemCall kCalls[] = {
+    {324, sys_memory_container_create},
+    {325, sys_memory_container_destroy},
     {341, sys_memory_container_create},
     {342, sys_memory_container_destroy},
+    {343, sys_memory_container_get_size},
     {348, sys_memory_allocate},
     {349, sys_memory_free},
+    {350, sys_memory_allocate_from_container},
     {352, sys_memory_get_user_memory_size},
 };
 

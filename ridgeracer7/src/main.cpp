@@ -11,10 +11,13 @@
 // that the program it is given is the one it was lifted from. The program's
 // data is read from your copy each time; nothing of the game is in this
 // repository.
+#include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
+#include <iterator>
 #include <cmath>
 #include <tuple>
 #include <atomic>
@@ -24,7 +27,10 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <span>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -36,6 +42,7 @@
 #include "pause.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/capture.hpp"
 #include <SDL3/SDL.h>
 
 #include "qilin/host/display.hpp"
@@ -49,69 +56,144 @@
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
+#if defined(__ANDROID__)
+#include <SDL3/SDL_main.h>
+#endif
+
 #if defined(QILIN_IOS)
 #include <exception>
 #include "qilin/host/ios.hpp"
 #include "qilin/rt/memory.hpp"
 #endif
 
+std::optional<uint64_t> unsigned_number(std::string_view text) {
+    uint64_t value = 0;
+    const char* const end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+    return value;
+}
+
 // Flip numbers from the environment variable `variable`, separated by commas (RR7_SAVE_FRAME, RR7_SAVE_SHOWN).
 std::set<uint64_t> flips_asked(const char* variable) {
     std::set<uint64_t> s;
-    for (const char* p = std::getenv(variable); p && *p;) {
-        char* end = nullptr;
-        s.insert(std::strtoull(p, &end, 10));
-        if (end == p || (*end && *end != ',')) qilin::rt::fatal("%s: flip numbers separated by commas, not \"%s\"", variable, p);
-        p = *end == ',' ? end + 1 : end;
+    const char* text = std::getenv(variable);
+    if (!text) return s;
+    std::string_view remaining(text);
+    while (!remaining.empty()) {
+        const size_t comma = remaining.find(',');
+        const auto flip = unsigned_number(remaining.substr(0, comma));
+        if (!flip) qilin::rt::fatal("%s: invalid flip number in \"%s\"", variable, text);
+        s.insert(*flip);
+        if (comma == remaining.npos) break;
+        remaining.remove_prefix(comma + 1);
     }
     return s;
 }
 
+// A whole number from the environment variable `variable` (RR7_SECONDS, RR7_CAPTURE), or `otherwise` if it isn't set. A
+// value that isn't one stops the run, naming it: read as 0, RR7_SECONDS's run ended at once and RR7_CAPTURE's never came.
+uint64_t number_asked(const char* variable, uint64_t otherwise) {
+    const char* text = std::getenv(variable);
+    if (!text) return otherwise;
+    const auto n = unsigned_number(text);
+    if (!n) qilin::rt::fatal("%s is a whole number, not \"%s\"", variable, text);
+    return *n;
+}
+
 // A picture as a 32-bit BMP (bottom row first, B, G, R, A), as <what>-<n>.bmp.
-void write_bmp(uint64_t n, const uint8_t* rgba, uint32_t width, uint32_t height, const char* what = "frame") {
+void write_bmp(uint64_t n, std::span<const uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
     char name[64];
     std::snprintf(name, sizeof name, "%s-%llu.bmp", what, static_cast<unsigned long long>(n));
-    std::FILE* f = std::fopen(name, "wb");
-    if (!f) return;
-    const uint32_t image = width * height * 4, file = 54 + image;
-    uint8_t header[54] = {'B', 'M'};
+    const uint64_t pixels = uint64_t{width} * height;
+    constexpr uint32_t kHeader = 54;
+    if (!pixels || pixels > (UINT32_MAX - kHeader) / 4 || rgba.size() != pixels * 4) {
+        qilin::rt::log("flip %llu can't be written to %s: no complete picture", static_cast<unsigned long long>(n), name);
+        return;
+    }
+    const auto image = static_cast<uint32_t>(rgba.size());
+    uint8_t header[kHeader] = {'B', 'M'};
     const auto put = [&](size_t at, uint32_t v) { for (unsigned i = 0; i < 4; ++i) header[at + i] = static_cast<uint8_t>(v >> (8 * i)); };
-    put(2, file), put(10, 54), put(14, 40), put(18, width), put(22, height);
+    put(2, kHeader + image), put(10, kHeader), put(14, 40), put(18, width), put(22, height);
     header[26] = 1, header[28] = 32;
     put(34, image);
-    std::fwrite(header, 1, sizeof header, f);
     std::vector<uint8_t> row(size_t{width} * 4);
-    for (uint32_t y = height; y-- > 0;) {
-        const uint8_t* p = rgba + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) row[4 * x] = p[4 * x + 2], row[4 * x + 1] = p[4 * x + 1], row[4 * x + 2] = p[4 * x], row[4 * x + 3] = p[4 * x + 3];
-        std::fwrite(row.data(), 1, row.size(), f);
+    const bool written = qilin::host::replace_capture(name, [&](std::FILE* f) {
+        if (std::fwrite(header, 1, sizeof header, f) != sizeof header) return false;
+        for (uint32_t y = height; y-- > 0;) {
+            const uint8_t* p = rgba.data() + size_t{y} * row.size();
+            for (size_t x = 0; x < row.size(); x += 4) {
+                row[x] = p[x + 2], row[x + 1] = p[x + 1], row[x + 2] = p[x], row[x + 3] = p[x + 3];
+            }
+            if (std::fwrite(row.data(), 1, row.size(), f) != row.size()) return false;
+        }
+        return true;
+    });
+    if (!written) {
+        qilin::rt::log("flip %llu can't be written to %s", static_cast<unsigned long long>(n), name);
+        return;
     }
-    std::fclose(f);
     qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name);
 }
 
+// Whether a file can be made in `folder` (written, then deleted): empty if so, else why not.
+std::string writable(const std::filesystem::path& folder) {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        const auto probe = folder / ("write-check-" + std::to_string(tick) + "-" + std::to_string(attempt) + ".tmp");
+        std::FILE* f = qilin::open_file(probe, "wbx");
+        if (!f) {
+            if (errno == EEXIST) continue;
+            return std::strerror(errno);
+        }
+        const bool written = std::fputc('1', f) != EOF;
+        const bool closed = std::fclose(f) == 0;
+        std::error_code ec;
+        std::filesystem::remove(probe, ec);
+        return written && closed ? std::string() : std::string("a write to it failed: a full disk?");
+    }
+    return std::strerror(EEXIST);
+}
+
+// The file a start leaves in the data folder until the game's first picture (main, below).
+std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
+
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
 // buttons a test asks for (RR7_PRESS).
-rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, uint16_t pressed1, uint16_t pressed2) {
+rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed) {
     rr7::HostInput in;
     in.buttons = display.buttons();
-    in.key_down = [&](int code) { return display.key_down(code); };
+    const auto keyboard = display.keyboard_state();
+    in.key_down = [&](int code) { return keyboard.down(code); };
     display.left_stick(in.left_x, in.left_y);
     display.right_stick(in.right_x, in.right_y);
     display.triggers(in.left_trigger, in.right_trigger);
     rr7::PadState pad = rr7::compose(controls, in);
-    pad.digital1 |= pressed1, pad.digital2 |= pressed2;
+    if (pressed.digital1 || pressed.digital2) {
+        pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
+        for (size_t i = 0; i < std::size(pad.pressure); ++i) pad.pressure[i] = std::max(pad.pressure[i], pressed.pressure[i]);
+    }
     return pad;
 }
 
-// The bindings' table for the window's keys. A key the window system doesn't know by the name the settings give stops the
-// game, naming it, rather than leaving the control silently dead.
-rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::Settings& settings, const std::filesystem::path& folder) {
+// The bindings' table for the window's keys. A key the window system doesn't know by the name the settings give (a typo in
+// the file) is left out, its control keeping its other inputs, and named in the log and in `problems` (shown over the
+// game with the settings file's other problems), rather than leaving the control silently dead. (It stopped the game
+// before, where every other line of the file that doesn't read only goes back to its default.)
+rr7::ControlTable control_table(const qilin::host::Display& display, const rr7::Settings& settings, const std::filesystem::path& folder,
+                                std::vector<std::string>* problems = nullptr) {
     std::vector<std::string> unknown;
     rr7::ControlTable t = rr7::control_table(settings, [&](const std::string& name) { return display.key_code(name.c_str()); }, unknown);
-    if (!unknown.empty())
-        qilin::rt::fatal("%s: [controls] names a key the window system doesn't know: \"%s\" (SDL's key names: A, 1, Return, Left Shift, Keypad 8...)",
-                         qilin::utf8_path(rr7::settings_file(folder)).c_str(), unknown.front().c_str());
+    if (!unknown.empty()) {
+        std::string names;
+        for (const std::string& key : unknown) names += (names.empty() ? "\"" : ", \"") + key + "\"";
+        qilin::rt::log("%s: [controls] names keys the window system doesn't know, left out: %s (SDL's key names: A, 1, Return, Left Shift, Keypad 8...)",
+                       qilin::utf8_path(rr7::settings_file(folder)).c_str(), names.c_str());
+        if (problems) {
+            problems->push_back("ridgeracer7.ini: [controls] names keys the window system doesn't know, left out: " + names + ".");
+            problems->push_back("  Set those controls again in the settings menu (F1, Controls).");
+        }
+    }
     return t;
 }
 
@@ -121,31 +203,35 @@ struct Press {
     uint64_t flip, last;  // held from flip to last, both counted (<button>@<flip>: six flips)
     bool second;
     uint16_t bit;
+    int pressure;  // its place among the pressures (machine.hpp's PadState), or -1
 };
 std::vector<Press> presses_asked() {
     std::vector<Press> out;
     const char* list = std::getenv("RR7_PRESS");
     if (!list) return out;
+    // (Each with its pressure, as a controller pressing it all the way gives: a DualShock 3 reports one for each of its
+    // pressure-sensitive buttons, the game's accelerator among them.)
     struct Name {
         const char* name;
         bool second;
         uint16_t bit;
+        int pressure;
     };
     static constexpr Name kNames[] = {
-        {"select", false, 0x01},
-        {"start", false, 0x08},
-        {"up", false, 0x10},
-        {"right", false, 0x20},
-        {"down", false, 0x40},
-        {"left", false, 0x80},
-        {"l2", true, 0x01},
-        {"r2", true, 0x02},
-        {"l1", true, 0x04},
-        {"r1", true, 0x08},
-        {"triangle", true, 0x10},
-        {"circle", true, 0x20},
-        {"cross", true, 0x40},
-        {"square", true, 0x80},
+        {"select", false, 0x01, -1},
+        {"start", false, 0x08, -1},
+        {"up", false, 0x10, 2},
+        {"right", false, 0x20, 0},
+        {"down", false, 0x40, 3},
+        {"left", false, 0x80, 1},
+        {"l2", true, 0x01, 10},
+        {"r2", true, 0x02, 11},
+        {"l1", true, 0x04, 8},
+        {"r1", true, 0x08, 9},
+        {"triangle", true, 0x10, 4},
+        {"circle", true, 0x20, 5},
+        {"cross", true, 0x40, 6},
+        {"square", true, 0x80, 7},
     };
     std::string text = list;
     for (size_t at = 0; at < text.size();) {
@@ -156,11 +242,15 @@ std::vector<Press> presses_asked() {
         bool found = false;
         for (const Name& n : kNames)
             if (mark != std::string::npos && item.substr(0, mark) == n.name) {
-                char* end_of_first = nullptr;
-                const uint64_t first = std::strtoull(item.c_str() + mark + 1, &end_of_first, 10);
-                const uint64_t last = *end_of_first == '-' ? std::strtoull(end_of_first + 1, nullptr, 10) : first + 5;
-                if (last < first) qilin::rt::fatal("RR7_PRESS: \"%s\" ends before it starts", item.c_str());
-                out.push_back({first, last, n.second, n.bit});
+                const std::string_view range = std::string_view(item).substr(mark + 1);
+                const size_t dash = range.find('-');
+                const auto first = unsigned_number(range.substr(0, dash));
+                if (!first) break;
+                const auto last = dash == range.npos ? std::optional(*first + std::min<uint64_t>(5, UINT64_MAX - *first))
+                                                     : unsigned_number(range.substr(dash + 1));
+                if (!last) break;
+                if (*last < *first) qilin::rt::fatal("RR7_PRESS: \"%s\" ends before it starts", item.c_str());
+                out.push_back({*first, *last, n.second, n.bit, n.pressure});
                 found = true;
             }
         if (!found) qilin::rt::fatal("RR7_PRESS: \"%s\" is not <button>@<flip> or <button>@<first>-<last>", item.c_str());
@@ -196,19 +286,55 @@ static int run_game(int argc, char** argv) {
 int main(int argc, char** argv) {
 #endif
     using qilin::rt::fatal;
+#if !defined(QILIN_IOS)  // (on the iPad, main below has said it)
+    qilin::rt::set_build("Ridge Racer 7", RIDGERACER7_VERSION);  // the log's first line: which build this is
+#endif
     rr7::report_uncaught();  // (an exception nothing catches: said, in the log too)
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
     // Japanese, or one with accents the code page lacks).
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
-    if (argc != 2 && !(argc == 4 && std::strcmp(argv[2], "--flash") == 0)) {
-        std::fprintf(stderr, "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n");
+    // <game> and --flash <dev_flash>, in either order. (--help was taken for the game's folder, and an option it doesn't
+    // know or --flash at the end got the usage with nothing said of what was wrong.)
+    static constexpr const char* kUsage =
+        "usage: ridgeracer7 <game> [--flash <dev_flash>]   (<game>: the disc's folder, the one holding PS3_GAME, or the decrypted EBOOT.elf)\n";
+    const char* game_arg = nullptr;
+    const char* flash_arg = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            std::fputs(kUsage, stdout);
+            return 0;
+        }
+        if (arg == "--version") {
+            std::printf("Ridge Racer 7 QilinRecomp %s\n", RIDGERACER7_VERSION);
+            return 0;
+        }
+        const char* problem = nullptr;
+        if (arg == "--flash") {
+            if (i + 1 == argc) problem = "--flash needs the dev_flash folder after it";
+            else if (flash_arg) problem = "--flash is given twice";
+            else flash_arg = argv[++i];
+        } else if (arg.starts_with("--")) {
+            problem = "an option it doesn't know";
+        } else if (game_arg) {
+            problem = "a second game";
+        } else {
+            game_arg = argv[i];
+        }
+        if (problem) {
+            std::fprintf(stderr, "ridgeracer7: %s (%s)\n%s", problem, argv[i], kUsage);
+            return 2;
+        }
+    }
+    if (!game_arg) {
+        std::fputs(kUsage, stderr);
         return 2;
     }
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
-    const auto files = qilin::find_game(qilin::native_path(argv[1]));
+    const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
     if (!elf) fatal("%s", elf.error().c_str());
@@ -230,12 +356,19 @@ int main(int argc, char** argv) {
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
-    if (argc == 4) {
-        info.flash = qilin::native_path(argv[3]);
-        if (!std::filesystem::is_directory(info.flash / "data" / "font")) fatal("%s holds no data/font folder: it is not a PS3's system software", argv[3]);
+    if (flash_arg) {
+        info.flash = qilin::native_path(flash_arg);
+        // (The fonts the game opens, as the launcher's check looks for them: a data/font folder without them passed, and the
+        // game stopped later, once its window was up.)
+        if (!qilin::holds_game_fonts(info.flash))
+            fatal("%s doesn't hold the PS3's fonts (data/font/SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF). %s", flash_arg, qilin::how_to_get_fonts().c_str());
     } else {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
         info.flash = qilin::find_flash(*files);
+#if !defined(QILIN_IOS)  // (the iPad waits for them: wait_for_fonts)
+        // (Said now, how to get them: the game stopped at its first text, pointing to docs/runtime.md, which a download hasn't.)
+        if (info.flash.empty()) fatal("%s", qilin::how_to_get_fonts().c_str());
+#endif
     }
 #if !defined(QILIN_IOS)  // (an iPad runs one copy of an app, in a folder of its own)
     // One copy of the game to a data folder (paths.hpp; Billy Hatcher's), taken before the log is turned over. (Test runs
@@ -262,12 +395,55 @@ int main(int argc, char** argv) {
         const std::filesystem::path log = data_folder / "ridgeracer7.log";
         std::error_code ec;
         std::filesystem::rename(log, data_folder / "ridgeracer7.old.log", ec);
+        const bool append = ec && ec != std::errc::no_such_file_or_directory;
+        if (append) {
+            std::fprintf(stderr, "ridgeracer7: can't rotate %s (%s), appending this session\n",
+                         qilin::utf8_path(log).c_str(), ec.message().c_str());
+        }
         // (By its wide name on Windows: a narrow one is read in the code page, and a user's folder may be outside it.)
-        if (std::FILE* f = qilin::open_file(log, "w")) qilin::rt::set_log_file(f);  // open until the process ends
-        else std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
+        if (std::FILE* f = qilin::open_file(log, append ? "a" : "w")) {
+            if (append) std::fputc('\n', f);
+            qilin::rt::set_log_file(f);  // open until the process ends
+        } else {
+            std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
+        }
     }
+    // The host layer's notes (a wait for the GPU that goes on and on) into the log too.
+    qilin::host::set_log_handler([](const char* line) { qilin::rt::log("%s", line); });
     rr7::run_above_background();  // (Windows: above the machine's other programs; RR7_PRIORITY=normal leaves it)
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
+    // A data folder that can't be written (full, read-only, or kept from the game by a virus scanner's folder guard) keeps
+    // nothing past this run: saves, settings, the log, the pipelines made (so each start makes them again). It was only
+    // logged where each file failed: said on screen too.
+    if (const std::string why = writable(data_folder); !why.empty()) {
+        qilin::rt::log("the data folder %s can't be written (%s): this run's saves, settings, log and pipelines won't be kept",
+                       qilin::utf8_path(data_folder).c_str(), why.c_str());
+        settings_problems.push_back("The data folder " + qilin::utf8_path(data_folder) + " can't be written (" + why + "):");
+        settings_problems.push_back("  nothing of this run is kept (saves, settings, the pipelines made). Free some space, or make sure the");
+        settings_problems.push_back("  folder isn't read-only or blocked by a virus scanner (Windows: Controlled folder access).");
+    }
+    // A start that never shows the game's first picture leaves ridgeracer7.starting in the data folder (it goes at the
+    // first flip). The start after one leaves other programs' Vulkan overlays out of the game, as QILIN_VULKAN_LAYERS=off
+    // always does (=on: never): an implicit layer that misbehaves (an overlay, a recorder, a shader cache; GitHub issue
+    // 2's log had Steam's in it) can keep a window black with nothing said.
+    std::string layers_note;
+    {
+        const char* asked = std::getenv("QILIN_VULKAN_LAYERS");
+        if (asked && std::strcmp(asked, "on") != 0 && std::strcmp(asked, "off") != 0) fatal("QILIN_VULKAN_LAYERS is on or off, not \"%s\"", asked);
+        std::error_code ec;
+        if (asked && std::strcmp(asked, "off") == 0) {
+            qilin::host::Gpu::leave_out_overlays();
+            layers_note = "QILIN_VULKAN_LAYERS=off";
+        } else if (!asked && std::filesystem::exists(starting_file(data_folder), ec)) {
+            qilin::host::Gpu::leave_out_overlays();
+            layers_note = "the last start didn't get as far as the game's first picture";
+        }
+        if (std::FILE* f = qilin::open_file(starting_file(data_folder), "w")) {
+            std::fputs("Ridge Racer 7 started and hasn't shown its first picture yet (or it never did: then the next start leaves other "
+                       "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n", f);
+            std::fclose(f);
+        }
+    }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
@@ -276,7 +452,7 @@ int main(int argc, char** argv) {
         std::error_code ec;  // (where texture packs go, made for the player to find)
         std::filesystem::create_directories(data_folder / "textures" / "load", ec);
     }
-    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", argv[1]);
+    if (files->sfo.empty()) fatal("%s: no PARAM.SFO was found for this copy (give the disc's folder, the one holding PS3_GAME)", game_arg);
     const auto sfo = qilin::Sfo::load(files->sfo);
     if (!sfo) fatal("%s", sfo.error().c_str());
     info.title_id = sfo->text("TITLE_ID").value_or("");
@@ -290,7 +466,8 @@ int main(int argc, char** argv) {
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
-    rr7::set_audio_volume(settings.volume, false);
+    std::pair published_volume{settings.volume, false};
+    rr7::set_audio_volume(published_volume.first, published_volume.second);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
     host::Display::Options o;
@@ -299,9 +476,12 @@ int main(int argc, char** argv) {
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
     if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
-        unsigned w = 0, h = 0;
-        if (std::sscanf(size, "%ux%u", &w, &h) != 2 || !w || !h || w > 8192 || h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
-        o.width = w, o.height = h;
+        const std::string_view dims(size);
+        const auto split = dims.find('x');
+        const auto w = unsigned_number(dims.substr(0, split));
+        const auto h = split == dims.npos ? std::nullopt : unsigned_number(dims.substr(split + 1));
+        if (!w || !h || !*w || !*h || *w > 8192 || *h > 8192) fatal("RR7_SHOWN_SIZE is <width>x<height>, not \"%s\"", size);
+        o.width = static_cast<int>(*w), o.height = static_cast<int>(*h);
     }
     o.headless = quiet;
     o.fullscreen = settings.fullscreen && !quiet;
@@ -311,15 +491,36 @@ int main(int argc, char** argv) {
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     {
+        // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
+        const host::Gpu& gpu = display.gpu();
+        qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
+        std::string offered;
+        for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
+        qilin::rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
+        for (const char* variable : {"VK_INSTANCE_LAYERS", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_DISABLE"})
+            if (const char* value = std::getenv(variable); value && *value) qilin::rt::log("Vulkan: %s=%s", variable, value);
+        if (host::Gpu::overlays_left_out()) {
+            qilin::rt::log("Vulkan: other programs' overlay layers (Steam's, OBS's, RivaTuner's...) are left out of this run: %s", layers_note.c_str());
+            if (layers_note != "QILIN_VULKAN_LAYERS=off")
+                settings_problems.push_back("The last start didn't get as far as the game's first picture, so this one leaves other programs' overlays "
+                                            "(Steam's, OBS's, RivaTuner's...) out of the game. If this start works, one of those was the cause.");
+        }
+    }
+    {
         // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
         // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
         float screen = static_cast<float>(o.width) / static_cast<float>(o.height);
         if (SDL_Window* window = static_cast<SDL_Window*>(display.sdl_window()))
             if (const SDL_DisplayMode* mode = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(window)); mode && mode->w > 0 && mode->h > 0)
                 screen = static_cast<float>(mode->w) / static_cast<float>(mode->h);
-        const float wide = rr7::widescreen_factor(settings, screen);
+        float wide = rr7::widescreen_factor(settings, screen);
+        if (wide > 1.0f && !rr7::camera_aspect_known(*elf)) {
+            // (Another build than those whose cameras are known: played at 16:9 rather than stopped, as it was.)
+            qilin::rt::log("widescreen: this copy's program keeps its cameras' shape where this port doesn't know: the picture stays 16:9 (aspect_ratio %s)",
+                           settings.aspect_ratio.c_str());
+            wide = 1.0f;
+        }
         rr7::renderer_set_widescreen(wide);
-        rr7::set_aspect_patch(wide);
         if (wide > 1.0f) qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", wide, settings.aspect_ratio.c_str());
     }
     static std::mutex queue;  // the GPU's queue: the renderer's draws and the window's presentation take turns on it
@@ -328,14 +529,24 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    const auto configure_texture_packs = [&](bool load, bool dump) {
+        rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
+                                       dump ? data_folder / "textures" / "dump" : std::filesystem::path{});
+    };
+    auto texture_pack_settings = std::pair{settings.texture_packs, settings.dump_textures};
+    configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
+    // The cameras as wide as the renderer draws: as asked, or 16:9 where the GPU's images can't be that wide (the cameras
+    // were widened regardless: the 3D squeezed into a 16:9 picture).
+    rr7::set_aspect_patch(rr7::renderer_widescreen());
+    rr7::set_draw_distance_patch(settings.draw_distance);
     // The settings menu (F1 or Esc), over the game; none headless.
     rr7::Menu menu(display, settings, data_folder, queue);
+    rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder, &settings_problems);
     if (!settings_problems.empty()) {
         std::string text;
         for (const std::string& line : settings_problems) text += (text.empty() ? "" : "\n") + line;
         menu.notify(text);
     }
-    rr7::ControlTable controls = quiet ? rr7::ControlTable{} : control_table(display, settings, data_folder);
     // Each flip's picture, kept for the window until it is shown.
     static std::mutex frame_mutex;
     static std::vector<uint8_t> frame;
@@ -344,9 +555,12 @@ int main(int argc, char** argv) {
     // F9's pictures: the game's last, as RR7_SAVE_FRAME writes it.
     menu.set_frame_source([](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
         const std::lock_guard lock(frame_mutex);
-        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba);
-        else rgba = frame;
-        width = frame_width, height = frame_height;
+        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba, width, height);
+        else {
+            rgba = frame;
+            width = frame_width;
+            height = frame_height;
+        }
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
@@ -372,8 +586,9 @@ int main(int argc, char** argv) {
                 ++pictures, between_at = now;
                 if (save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
-                    rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                    write_bmp(flips + 1, pixels.data(), f.width, f.height, "between");
+                    uint32_t width = 0, height = 0;
+                    rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                    write_bmp(flips + 1, pixels, width, height, "between");
                 }
                 return;
             }
@@ -381,9 +596,13 @@ int main(int argc, char** argv) {
             if (last_flip != std::chrono::steady_clock::time_point{})
                 flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
             last_flip = now;
-            if (!f.rgba && now - between_at < flip_period) {
-                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = between_at + flip_period / 2;
+            const auto preceding_between = std::exchange(between_at, std::chrono::steady_clock::time_point{});
+            const auto due = preceding_between + flip_period / 2;
+            if (!f.rgba && preceding_between != std::chrono::steady_clock::time_point{} && now < due) {
+                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = due;
             } else {
+                // A newer real frame supersedes any frame the window has yet to show.
+                held_frame = -1;
                 // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
@@ -393,10 +612,18 @@ int main(int argc, char** argv) {
             }
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
+            if (n == 1) {
+                std::error_code ec;  // (this start got as far as a picture)
+                std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+            }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
-                if (!f.rgba) rr7::renderer_frame_pixels(f.gpu_frame, pixels);
-                write_bmp(n, f.rgba ? f.rgba : pixels.data(), f.width, f.height);
+                uint32_t width = f.width, height = f.height;
+                if (f.rgba) write_bmp(n, std::span(f.rgba, size_t{width} * height * 4), width, height);
+                else {
+                    rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                    write_bmp(n, pixels, width, height);
+                }
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -411,14 +638,27 @@ int main(int argc, char** argv) {
     // Until the game's first flip, black.
     const uint8_t black[4] = {0, 0, 0, 255};
     display.present(1, 1, black, 16.0f / 9.0f, 1080);
+    display.pause_frame_times();
     uint64_t shown = 0;
+    int shown_gpu_frame = -1;
+    const auto present_gpu_frame = [&](bool new_picture) {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t image_width = 0, image_height = 0, lines = 0;
+        const std::lock_guard frames(rr7::renderer_frames_mutex());
+        float aspect = 16.0f / 9.0f;
+        rr7::renderer_frame_image(shown_gpu_frame, image, view, image_width, image_height, aspect, lines);
+        display.present_image(image, view, image_width, image_height, aspect, lines,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, new_picture);
+    };
     std::vector<uint8_t> picture;
     const std::vector<Press> presses = presses_asked();
     uint32_t width = 0, height = 0;
     // A development aid: RR7_SECONDS=<n> ends the run after n seconds, writing the last flip's picture (frame-0.bmp) and
     // where the renderer's time went.
     const char* seconds = std::getenv("RR7_SECONDS");
-    const auto ends = std::chrono::steady_clock::now() + std::chrono::seconds(seconds ? std::strtoull(seconds, nullptr, 10) : 0);
+    const uint64_t duration = number_asked("RR7_SECONDS", 0);
+    const auto run_started = std::chrono::steady_clock::now();
     // (Headless, the pictures are shown only while some are still to be written: RR7_SAVE_SHOWN, above.)
     std::set<uint64_t> save_shown = flips_asked("RR7_SAVE_SHOWN");
     // A thread that only watches, as the other recomps have: it says in the log when the game shows no new frame for
@@ -426,11 +666,27 @@ int main(int argc, char** argv) {
     // when each goes again. It changes nothing: the log is for working out what happened.
     static std::atomic<uint64_t> main_passes{0};
     static std::atomic<bool> in_dialog{false};  // (a dialog of the system's holds this loop and the game: not stuck)
+    // No picture yet 20 s after the start (not paused, no dialog open): said in the log with where each of the game's
+    // threads is, and on screen, which stayed black with nothing said (GitHub issue 2). A dialog of the system's left
+    // unanswered for 20 s is said in the log too: it is a window of its own, which another may hide.
+    static std::atomic<bool> no_picture{false};
     std::thread([] {
         uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
-        unsigned game_still = 0, main_still = 0;
+        unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (in_dialog.load()) {
+                if (++dialog_open == 20)
+                    qilin::rt::log("watchdog: the system's dialog has waited 20 s for an answer (a message box of its own: if it can't be seen, "
+                                   "another window may be over it; Alt+Tab finds it)");
+            } else {
+                dialog_open = 0;
+            }
+            if (flips.load() == 0 && !rr7::pause_requested() && !in_dialog.load() && ++waiting == 20) {
+                qilin::rt::log("watchdog: no picture from the game 20 s after its start; where its threads are:");
+                rr7::log_guest_threads();
+                no_picture = true;
+            }
             const bool held = rr7::pause_requested() || in_dialog.load();
             if (const uint64_t f = flips.load(); f != seen_flips || held) {
                 if (game_still >= 10) qilin::rt::log("watchdog: the game shows frames again, after %u s without a new one", game_still);
@@ -446,6 +702,7 @@ int main(int argc, char** argv) {
             }
         }
     }).detach();
+    rr7::PadState published_pad;
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
@@ -454,6 +711,21 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
+        {
+            // (The watchdog's word, above: shown until the first picture comes.)
+            static bool told = false;
+            if (no_picture && !told) {
+                told = true;
+                menu.notify("Ridge Racer 7 has shown no picture in the 20 s since it started. What it is doing is written to ridgeracer7.log in\n" +
+                                qilin::utf8_path(data_folder) +
+                                ".\nIf it stays black, close it and start it again: the next start leaves out other programs' overlays (Steam's, OBS's,\n"
+                                "RivaTuner's...), which can stop a game starting. If that doesn't help, please report it with that log.",
+                            600000);
+            } else if (told && flips > 0) {
+                told = false, no_picture = false;
+                menu.notify("", 0);
+            }
+        }
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
@@ -467,9 +739,14 @@ int main(int argc, char** argv) {
             if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
-        rr7::set_audio_volume(settings.volume, settings.mute_unfocused && !display.focused());
+        const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};
+        if (volume != published_volume) {
+            rr7::set_audio_volume(volume.first, volume.second);
+            published_volume = volume;
+        }
         display.set_stick_deadzone(settings.stick_deadzone);
-        rr7::renderer_set_anisotropy(settings.anisotropy);  // (a preset chosen in the menu changes it too)
+        rr7::renderer_set_anisotropy(settings.anisotropy);
+        rr7::renderer_set_original_display(bool(settings.enhanced_display));
         rr7::renderer_set_interpolation(settings.interpolate);
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
         {
@@ -477,12 +754,17 @@ int main(int argc, char** argv) {
             rr7::hud_insets(settings, across, down);
             rr7::renderer_set_hud(settings.hud == "middle" ? 1u : settings.hud == "stretched" ? 2u : 0u, across, down);
         }
-        rr7::renderer_set_texture_packs(settings.texture_packs ? data_folder / "textures" / "load" : std::filesystem::path{},
-                                        settings.dump_textures ? data_folder / "textures" / "dump" : std::filesystem::path{});
-        if (seconds && std::chrono::steady_clock::now() > ends) {
+        const auto requested_packs = std::pair{settings.texture_packs, settings.dump_textures};
+        if (requested_packs != texture_pack_settings) {
+            configure_texture_packs(requested_packs.first, requested_packs.second);
+            texture_pack_settings = requested_packs;
+        }
+        if (seconds && static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - run_started).count()) >= duration) {
             const std::lock_guard lock(frame_mutex);
-            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame);
-            if (!frame.empty()) write_bmp(0, frame.data(), frame_width, frame_height);
+            uint32_t saved_width = frame_width, saved_height = frame_height;
+            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame, saved_width, saved_height);
+            if (!frame.empty()) write_bmp(0, frame, saved_width, saved_height);
             rr7::renderer_report();
             rr7::profile_report();
             rr7::spu_report();
@@ -493,16 +775,18 @@ int main(int argc, char** argv) {
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
         }
         {
-            uint16_t pressed1 = 0, pressed2 = 0;
+            rr7::PadState pressed;
             const uint64_t now = flips;
             for (const Press& p : presses)
-                if (now >= p.flip && now <= p.last) (p.second ? pressed2 : pressed1) |= p.bit;
-            if (quiet || menu.is_open()) {  // (the menu's input isn't the game's)
-                rr7::PadState pad;
-                pad.digital1 = pressed1, pad.digital2 = pressed2;
-                rr7::set_pad_state(pad);
-            } else {
-                rr7::set_pad_state(read_pad(display, controls, pressed1, pressed2));
+                if (now >= p.flip && now <= p.last) {
+                    (p.second ? pressed.digital2 : pressed.digital1) |= p.bit;
+                    if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
+                }
+            // The menu's input does not reach the game.
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed);
+            if (current != published_pad) {
+                rr7::set_pad_state(current);
+                published_pad = current;
             }
         }
         // A dialog of the system's that asks the player something: a message box of the host's, over the window.
@@ -510,10 +794,16 @@ int main(int argc, char** argv) {
             std::string text;
             uint32_t buttons = 0;
             // A development aid: RR7_ANSWER=<1 yes or OK, 2 no, 3 back> answers the system's dialogs without showing them.
-            static const char* const answer = std::getenv("RR7_ANSWER");
-            if (answer && rr7::take_dialog(text, buttons)) {
-                rr7::answer_dialog(std::atoi(answer));
-            } else if (!answer && rr7::take_dialog(text, buttons)) {
+            static const char* const answer = [] {
+                const char* const a = std::getenv("RR7_ANSWER");
+                // (Read by atoi, anything else answered with button 0, which none of its dialogs offers.)
+                if (a && !(a[0] >= '1' && a[0] <= '3' && !a[1])) qilin::rt::fatal("RR7_ANSWER is 1 (yes or OK), 2 (no) or 3 (back), not \"%s\"", a);
+                return a;
+            }();
+            const uint64_t dialog = rr7::take_dialog(text, buttons);
+            if (dialog && answer) {
+                rr7::answer_dialog(dialog, answer[0] - '0');
+            } else if (dialog) {
                 const SDL_MessageBoxButtonData yes_no[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Yes"}, {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 2, "No"}};
                 const SDL_MessageBoxButtonData ok[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 1, "OK"}};
                 SDL_MessageBoxData box{};
@@ -524,15 +814,22 @@ int main(int argc, char** argv) {
                 box.numbuttons = buttons == 1 ? 2 : 1;
                 box.buttons = buttons == 1 ? yes_no : ok;
                 int chosen = -1;
+                // (Over the game's window, which comes forward for it; and flashed in the taskbar while another program
+                // has the focus, so that a box behind it is found.)
+                if (box.window) {
+                    SDL_RaiseWindow(box.window);
+                    if (!display.focused()) SDL_FlashWindow(box.window, SDL_FLASH_UNTIL_FOCUSED);
+                }
+                qilin::rt::log("the system's dialog is shown in a message box of its own over the window");
                 in_dialog = true;
                 const bool shown_box = SDL_ShowMessageBox(&box, &chosen);
                 in_dialog = false;
                 if (!shown_box) qilin::rt::fatal("the host can't show the system's dialog: %s", SDL_GetError());
-                rr7::answer_dialog(chosen < 0 ? 3 : chosen);
+                rr7::answer_dialog(dialog, chosen < 0 ? 3 : chosen);
             }
         }
         // A development aid: RR7_CAPTURE=<n> captures as F9 does from the nth flip (headless too: its frames as they come).
-        static const uint64_t capture_at = [] { const char* v = std::getenv("RR7_CAPTURE"); return v ? std::strtoull(v, nullptr, 10) : 0; }();
+        static const uint64_t capture_at = number_asked("RR7_CAPTURE", 0);
         static bool captured = false;
         if (capture_at && !captured && flips >= capture_at) captured = true, menu.request_capture();
         if (quiet && save_shown.empty()) {
@@ -557,27 +854,29 @@ int main(int argc, char** argv) {
                 width = frame_width, height = frame_height;
                 shown = pictures;
             }
-            if (on_gpu >= 0) {
-                VkImage image = VK_NULL_HANDLE;
-                VkImageView view = VK_NULL_HANDLE;
-                const std::lock_guard frames(rr7::renderer_frames_mutex());
-                rr7::renderer_frame_image(on_gpu, image, view);
-                display.present_image(image, view, width, height, 16.0f / 9.0f, height);
+            shown_gpu_frame = on_gpu;
+            if (shown_gpu_frame >= 0) {
+                present_gpu_frame(true);
             } else {
                 display.present(width, height, picture.data(), 16.0f / 9.0f, height);
             }
             menu.frame_shown();  // (F9: a capture takes it)
             // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
-            if (quiet && !save_shown.empty() && shown >= *save_shown.begin()) {
+            // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
+            if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
                 const std::vector<uint8_t> pixels = display.read_back();
-                write_bmp(*save_shown.begin(), pixels.data(), o.width, o.height, "shown");
+                write_bmp(*save_shown.begin(), pixels, o.width, o.height, "shown");
                 save_shown.erase(save_shown.begin());
             }
+        } else if (shown_gpu_frame >= 0) {
+            // The renderer may have replaced the image stored for this frame slot.
+            present_gpu_frame(false);
         } else {
             display.present_again();
         }
     }
     qilin::rt::log("the window was closed");
+    menu.save_if_open();
     rr7::exit_process(0);
 }
 
@@ -670,6 +969,7 @@ char* g_args[3];
 }  // namespace
 
 int main(int argc, char** argv) {
+    qilin::rt::set_build("Ridge Racer 7", RIDGERACER7_VERSION);  // the log's first line: which build this is
     ios::start();
     qilin::rt::set_fatal_hook(ios::show_fatal);
     const bool space = address_space_granted(ios::self_test());

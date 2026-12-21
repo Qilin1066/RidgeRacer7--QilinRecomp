@@ -7,7 +7,7 @@
 //
 // Built only with the lifted code (-DQILIN_GEN_DIR), as the shaders are
 // derived from the game. Exit 0 if all were taken, 1 otherwise, 77 if
-// there is no Vulkan 1.3 device.
+// there is no Vulkan 1.3 device (checked before one is made).
 #include <array>
 #include <cstdio>
 #include <vector>
@@ -29,21 +29,52 @@ VkShaderModule module_of(const host::Gpu& gpu, const rt::TranslatedShader& s, un
     return m;
 }
 
+// Whether a Vulkan 1.3 device is here: a loader of 1.3 with none (a machine with no GPU, a runner with no driver) made
+// Gpu::create end the program with its error code, 70, where the check is skipped (77).
+bool vulkan_13_device() {
+    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) return false;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    VkInstance inst;
+    if (vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS) return false;
+    volkLoadInstance(inst);
+    uint32_t n = 0;
+    std::vector<VkPhysicalDevice> devs;
+    if (vkEnumeratePhysicalDevices(inst, &n, nullptr) == VK_SUCCESS) {
+        devs.resize(n);
+        if (vkEnumeratePhysicalDevices(inst, &n, devs.data()) < VK_SUCCESS) n = 0;
+        devs.resize(n);
+    }
+    bool ok = false;
+    for (VkPhysicalDevice d : devs) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(d, &p);
+        ok |= p.apiVersion >= VK_API_VERSION_1_3;
+    }
+    vkDestroyInstance(inst, nullptr);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
-    if (volkInitialize() != VK_SUCCESS || volkGetInstanceVersion() < VK_API_VERSION_1_3) {
-        std::puts("shader check: no Vulkan 1.3 here: skipped");
+    if (!vulkan_13_device()) {
+        std::puts("shader check: no Vulkan 1.3 device here: skipped");
         return 77;
     }
     host::Gpu gpu = host::Gpu::create({}, false);
     std::printf("shader check on %s\n", gpu.name.c_str());
 
-    // The layout every translated program fits: set 0 the two constant blocks, set 1 sixteen textures, 32 bytes of push constants.
+    // The layout every translated program fits, as the renderer makes it (renderer.cpp): set 0 the two constant blocks
+    // (dynamic), set 1 sixteen textures, 32 bytes of push constants for each stage (the fragment programs' at 32: without
+    // them a fragment program that reads its push constants didn't fit the layout, and a driver could refuse it here
+    // where the game's own pipeline is taken).
     VkDescriptorSetLayoutBinding constants[2] = {};
     for (uint32_t i = 0; i < 2; ++i) {
         constants[i].binding = i;
-        constants[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        constants[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         constants[i].descriptorCount = 1;
         constants[i].stageFlags = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
     }
@@ -60,9 +91,9 @@ int main() {
     host::check(vkCreateDescriptorSetLayout(gpu.device, &set_info, nullptr, &sets[0]), "vkCreateDescriptorSetLayout");
     set_info.bindingCount = 16, set_info.pBindings = textures;
     host::check(vkCreateDescriptorSetLayout(gpu.device, &set_info, nullptr, &sets[1]), "vkCreateDescriptorSetLayout");
-    VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, 32};
+    const VkPushConstantRange push[] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 32}, {VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32}};
     VkPipelineLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layout_info.setLayoutCount = 2, layout_info.pSetLayouts = sets, layout_info.pushConstantRangeCount = 1, layout_info.pPushConstantRanges = &push;
+    layout_info.setLayoutCount = 2, layout_info.pSetLayouts = sets, layout_info.pushConstantRangeCount = 2, layout_info.pPushConstantRanges = push;
     VkPipelineLayout layout;
     host::check(vkCreatePipelineLayout(gpu.device, &layout_info, nullptr, &layout), "vkCreatePipelineLayout");
 

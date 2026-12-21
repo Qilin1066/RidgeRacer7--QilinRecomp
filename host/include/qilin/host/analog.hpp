@@ -17,7 +17,13 @@ inline bool axis_pressed(int value, unsigned threshold, bool held) {
 // axis: a diagonal isn't pulled towards an axis). Past the edge: the edge.
 inline void stick_deadzone(float& x, float& y, unsigned deadzone) {
     const float zone = float(std::min(deadzone, 95u)) / 100.0f;
-    const float r = std::sqrt(x * x + y * y);
+    const float radius_squared = x * x + y * y;
+    // Keep the original rounded-radius test at the boundary.
+    if (radius_squared < zone * zone) {
+        x = y = 0.0f;
+        return;
+    }
+    const float r = std::sqrt(radius_squared);
     if (r <= zone || r <= 0.0f) {
         x = y = 0.0f;
         return;

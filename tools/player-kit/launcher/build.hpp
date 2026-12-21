@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -52,13 +54,40 @@ struct BuildOptions {
 // SHA-256 of everything the build reads from the kit (and of this launcher).
 // A different one at start-up means the build is out of date.
 std::expected<std::string, std::string> build_identity(const Kit& kit);
+// The SHA-256 of the player's files (the input, the game's program),
+// remembered in a file by each file's path and file_stamp: checking whether
+// the game is up to date then reads only what changed, not gigabytes of disc
+// at every start and every Play. An edit that keeps the size and sets the
+// write time back still changes the file's change time, so it is read again.
+// A digest is remembered only for a file last changed more than two seconds
+// before it was read (the change time's resolution: an edit in the same tick
+// as the reading can't hide), and never where file_stamp knows nothing.
+// Builds don't use it: they read everything.
+class FileDigests {
+public:
+    explicit FileDigests(std::filesystem::path file);
+    std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
+    // Writes the entries used since loading, and those loaded for other
+    // files that are still there, if that differs from what was loaded.
+    void save() const;
+
+private:
+    std::filesystem::path file_;
+    std::map<std::string, std::string, std::less<>> known_, used_;  // "path|stamp" -> digest
+};
+
+// The selected input and its contents, including tracks named by a disc
+// descriptor. `digests`: remembered digests used where they still hold.
+std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
+                                                             const std::atomic<bool>* cancel = nullptr,
+                                                             FileDigests* digests = nullptr);
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
-// Whether the game's .exe is there and was built from this kit.
-bool up_to_date(const Kit& kit, const std::string& identity);
+// Whether the recorded executable still matches the kit and, when supplied, the input.
+bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
 
 // Builds; the error is a plain message for the player (pointing to
-// build.log where there's more). `cancel` stops it between steps.
+// build.log where there's more). `cancel` stops it between steps and during input hashing.
 std::expected<void, std::string> build_game(const Kit& kit, const std::filesystem::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options = {});
 
@@ -73,7 +102,9 @@ std::string show_bytes(std::uintmax_t bytes);
 // tool printed, one tool after another. Safe from several threads.
 class BuildLog {
 public:
-    explicit BuildLog(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
+    explicit BuildLog(const std::filesystem::path& path);
+    // Whether the log could be made (a full or read-only drive: no).
+    bool ok() const { return file_.is_open() && file_.good(); }
     void line(std::string_view text);
     // A tool's command and output (its own log file, then removed).
     void tool(const Command& command, const std::filesystem::path& output, std::string_view result);
@@ -101,6 +132,12 @@ struct CompileJob {
     // for this computer's game, another target's name for another's.
     std::string target;
     std::filesystem::path include;           // the kit's headers, which every object depends on
+    // The toolchain's own folder (its headers, the compiler, its libraries), in
+    // each cache key by every file's path, size and time: a new toolchain whose
+    // `--version` says the same (patched headers, a rebuilt compiler) mustn't
+    // reuse objects made by the old one. Empty: only the compiler file itself
+    // (one outside the kit, such as Apple's).
+    std::filesystem::path toolchain;
     bool use_cache = true;
     unsigned jobs = 0;                       // 0: one per core (no more than memory allows)
     std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb)

@@ -21,7 +21,10 @@ namespace {
 // reaches a thread-local variable at r13 - 0x7000 + its offset).
 void sys_initialize_tls(Cpu& c) {
     const uint32_t image = static_cast<uint32_t>(c.r[4]), file_size = static_cast<uint32_t>(c.r[5]), memory_size = static_cast<uint32_t>(c.r[6]);
-    if (c.r[13] != 0) return;  // already set up (the start-up code calls it once for the first thread)
+    if (c.r[13] != 0) {  // already set up (the start-up code calls it once for the first thread)
+        c.r[3] = kOk;    // (r3 was left as the thread id, which reads as an error)
+        return;
+    }
     if (file_size > memory_size) qilin::rt::fatal("sys_initialize_tls: an image of %u bytes for %u bytes of thread-local storage", file_size, memory_size);
     const uint32_t block = allocate(memory_size, 16);
     std::memcpy(guest_memory() + block, guest_memory() + image, file_size);
@@ -34,12 +37,22 @@ void sys_time_get_system_time(Cpu& c) { c.r[3] = system_time(); }
 
 // sys_ppu_thread_get_id(sys_ppu_thread_t* id): the calling thread's.
 void sys_ppu_thread_get_id(Cpu& c) {
+    if (!static_cast<uint32_t>(c.r[3])) {  // (written at guest address 0: a fault)
+        c.r[3] = kEfault;
+        return;
+    }
     store64(static_cast<uint32_t>(c.r[3]), current_thread());
     c.r[3] = kOk;
 }
 
 // sys_process_exit(status): the process ends.
 void sys_process_exit(Cpu& c) { exit_process(static_cast<int>(c.r[3])); }
+
+// sys_prx_exitspawn_with_level(level): the libraries' (PRX modules') end before the process's, which the game's exit() calls
+// first (000103c8, from its exit at 000103f0) and then goes on to end the process. The system's libraries are the
+// runtime's own here and there are no modules of the game's to end: nothing to do. (It stopped the game as it ended,
+// with "doesn't provide yet" in place of the game's own exit.)
+void sys_prx_exitspawn_with_level(Cpu& c) { c.r[3] = kOk; }
 
 // cellSysmoduleLoadModule(id), cellSysmoduleUnloadModule(id)
 // On a console these load one of the system's libraries into the process. Here every system
@@ -61,6 +74,7 @@ constexpr NativeImport kImports[] = {
     {"sysPrxForUser", "sys_time_get_system_time", sys_time_get_system_time},
     {"sysPrxForUser", "sys_ppu_thread_get_id", sys_ppu_thread_get_id},
     {"sysPrxForUser", "sys_process_exit", sys_process_exit},
+    {"sysPrxForUser", "sys_prx_exitspawn_with_level", sys_prx_exitspawn_with_level},
 };
 
 }  // namespace

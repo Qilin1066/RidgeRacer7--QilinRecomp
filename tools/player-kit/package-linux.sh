@@ -24,6 +24,7 @@
 #   BUILD_DIR      where to build (default build-player-kit-linux)
 #   CMAKE_EXTRA    more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_IMGUI=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)
@@ -33,15 +34,19 @@ root=$(cd "$here/../.." && pwd)
 zig_dir=$(cd "${ZIG_DIR:?set ZIG_DIR to the unpacked zig release}" && pwd)
 build=${BUILD_DIR:-$root/build-player-kit-linux}
 stage=$(mktemp -d)
+trap 'rm -rf "$stage"; if [ -n "${archive_stage:-}" ]; then rm -rf "$archive_stage"; fi' EXIT
 pkg="$stage/$PACKAGE"
 exe=${EXE%.exe}   # ridgeracer7: no .exe on Linux
 
 # zig as CMake's compilers and archiver, through wrappers (CMake wants one
 # program per tool).
+mkdir -p "$build"
+build=$(cd "$build" && pwd -P)
 tools="$build/zig-tools"
 mkdir -p "$tools"
+zig_program=$(printf '%s' "$zig_dir/zig" | sed "s/'/'\\\\''/g")
 wrap() {
-    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_dir/zig'" "$2" > "$tools/$1"
+    printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
 wrap zig-cc "cc -mcpu=baseline"
@@ -58,6 +63,7 @@ cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7
 cmake --install "$build" --component "$game" --prefix "$pkg"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
+cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"
 chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin"
 
 # zig, without the C libraries and headers of systems it won't compile for
@@ -81,7 +87,9 @@ case $(uname -m) in
 aarch64|arm64) arm_note=$(cat "$here/README-linux-arm64.txt") ;;
 *) arm_note=$(cat "$here/README-linux-x86_64.txt") ;;
 esac
-fill "$here/README-linux.txt.in" | sed "s|@EXE_LINUX@|$exe|g" | awk -v note="$arm_note" '{ if ($0 == "@ARM_NOTE@") print note; else print }' > "$pkg/README.txt"
+# (Filled to a file first: sh has no pipefail, and a template that couldn't be read shipped an empty README.)
+fill "$here/README-linux.txt.in" > "$pkg/README.filled"
+sed "s|@EXE_LINUX@|$exe|g" "$pkg/README.filled" | awk -v note="$arm_note" '{ if ($0 == "@ARM_NOTE@") print note; else print }' > "$pkg/README.txt" && rm "$pkg/README.filled"
 printf '%s\n' "$version" > "$pkg/kit/VERSION"
 python3 "$here/launcher/make_icon.py" --png "$pkg/kit/icon.png"   # the menu entry's
 
@@ -93,11 +101,12 @@ mkdir -p "$lic/zig"
 # zig's (MIT) and those of what it bundles, as zig ships them, at their
 # places in its folder: libc++, libc++abi and libunwind (the LLVM
 # licence), glibc's and musl's notices for their headers and stubs.
-(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \) | LC_ALL=C sort) |
+(cd "$z" && find . -type f \( -iname 'LICENSE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \)) > "$stage/zig-licenses.raw"
+LC_ALL=C sort "$stage/zig-licenses.raw" > "$stage/zig-licenses.txt"
 while read -r f; do
     mkdir -p "$lic/zig/$(dirname "$f")"
     cp "$z/$f" "$lic/zig/$f"
-done
+done < "$stage/zig-licenses.txt"
 [ -s "$lic/zig/LICENSE" ] && [ -s "$lic/zig/lib/libcxx/LICENSE.TXT" ] || { echo "zig's licences weren't found" >&2; exit 1; }
 cat > "$lic/zig/README.txt" <<'EOF'
 zig (kit/toolchain/zig) is under the MIT licence: LICENSE.
@@ -112,11 +121,16 @@ EOF
 # Every file the release holds (itself too): the launcher removes anything
 # else from kit/ and LICENSES/, which an older version unpacked over this
 # one left behind (tools/player-kit/launcher/tidy.hpp).
-(cd "$pkg" && { find . -type f | sed 's|^\./||'; echo kit/files.txt; } | LC_ALL=C sort -u > kit/files.txt)
+# Build the manifest only after a complete file scan.
+(cd "$pkg" && find . -type f) > "$stage/files.raw"
+printf '%s\n' './kit/files.txt' >> "$stage/files.raw"
+LC_ALL=C sort -u "$stage/files.raw" > "$stage/files.sorted"
+sed -e 's|^\./||' "$stage/files.sorted" > "$pkg/kit/files.txt"
 
 # Readable by everyone, writable by the owner; programs stay runnable.
 chmod -R u+rwX,go+rX,go-w "$pkg"
-rm -f "$out"
-(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -cf - "$PACKAGE" | gzip -9 > "$out")
-rm -rf "$stage"
+# Let tar check creation and compressor status before replacing the previous archive.
+archive_stage=$(mktemp -d "$(dirname "$out")/.qilin-package.XXXXXXXX")
+(cd "$stage" && tar --owner=0 --group=0 --numeric-owner -I 'gzip -9' -cf "$archive_stage/package.tar.gz" "$PACKAGE")
+mv -fT "$archive_stage/package.tar.gz" "$out"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

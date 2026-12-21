@@ -155,11 +155,18 @@ int test_command_line(const fs::path& qilin_exe) {
     if (failures) std::println(stderr, "  qilin identify said: {}", json);
     // A name that isn't there is told apart (so the case above did find the folder).
     CHECK(run_program(qilin_exe, {"identify", game / u8"\u4fdd", "--json"}, out) == 2);
+    CHECK(run_program(qilin_exe, {"identify", game, "--build", "--json"}, out) == 2);
+    CHECK(has(file_text(out), "--build needs a name after it"));
 
     // A file read and one written (--json), both named by arguments.
     const fs::path info = root / u8"info \u4fdd\u5b58 \u00e9.json";
     CHECK(run_program(qilin_exe, {"info", game / "PS3_GAME" / "PARAM.SFO", "--json", info}, root / "info.txt") == 0);
     CHECK(has(file_text(info), "\"TITLE_ID\": \"BLUS30001\""));
+    const fs::path malformed = root / "malformed" / "PARAM.SFO";
+    write(malformed, make_sfo({{"TITLE", "Ridge \xff"}, {"TITLE_ID", "BLUS30001"}}));
+    CHECK(run_program(qilin_exe, {"info", malformed, "--json", info}, root / "info.txt") == 0);
+    CHECK(has(file_text(info), "\"TITLE\": \"Ridge \\ufffd\""));
+    CHECK(run_program(qilin_exe, {"info", game / "absent.sfo", "--json", "--files"}, root / "info.txt") == 2);
     if (failures) std::println(stderr, "  qilin info said: {}", file_text(root / "info.txt"));
 
     // lift's output folder (--out), the program found in the game folder.
@@ -204,6 +211,19 @@ int main(int argc, char** argv) {
         const std::string json = to_json(i);
         CHECK(has(json, "\"ok\": true") && has(json, "\"id\": \"BLUS30001\""));
     }
+    {
+        const auto canonical = game / "PS3_GAME" / "USRDIR" / "EBOOT.elf";
+        const auto alternate = canonical.parent_path() / "eboot.ELF";
+        if (!fs::exists(alternate)) {  // case-sensitive filesystem
+            fs::rename(canonical, alternate);
+            const auto alternate_only = find_game(game);
+            CHECK(alternate_only && alternate_only->elf == alternate);
+            write(canonical, elf);
+            const auto preferred = find_game(game);
+            CHECK(preferred && preferred->elf == canonical);
+            fs::remove(alternate);
+        }
+    }
     // The program's hash is of its segments: what lies outside them (the zeros RPCS3 writes there) doesn't count.
     {
         Bytes changed = elf;
@@ -217,6 +237,65 @@ int main(int argc, char** argv) {
         const Identity i = identify(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLUS30001");
         CHECK(has(i.message, "EBOOT.elf") && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "PS3_GAME/USRDIR"));
+        CHECK(!has(i.message, "fonts weren't found"));
+    }
+    // Neither: both said at once (with RPCS3 beside the game, which does both), not the fonts only after EBOOT.elf is made.
+    make_game(game, elf, "BLUS30001", "01.02", false, false);
+    {
+        const Identity i = identify(game, options);
+        CHECK(i.code == 3 && has(i.message, "Decrypt PS3 Binaries") && has(i.message, "The PS3's fonts weren't found either") &&
+              has(i.message, "Install Firmware") && has(i.message, "named RPCS3"));
+    }
+    // The folder above the game's: the one game folder in it is used; with two, it says to choose one.
+    {
+        const fs::path above = game.parent_path() / "games";
+        make_game(above / "Ridge Racer 7 (USA)", elf, "BLUS30001", "01.02", true, true);
+        const Identity one = identify(above, options);
+        CHECK(one.code == 0 && one.ok && one.id == "BLUS30001");
+        make_game(above / "Another copy", elf, "BLUS30001", "01.02", true, true);
+        const Identity two = identify(above, options);
+        CHECK(two.code == 2 && has(two.message, "more than one game folder (Another copy, Ridge Racer 7 (USA))"));
+        std::error_code ec;
+        fs::remove_all(above, ec);
+    }
+    // The same in a folder whose own name has a parenthesis: the names, not part of the path (it read "(PS3) itself, ...").
+    {
+        const fs::path above = game.parent_path() / "Games (PS3)";
+        make_game(above / "A", elf, "BLUS30001", "01.02", true, true);
+        make_game(above / "B", elf, "BLUS30001", "01.02", true, true);
+        const Identity two = identify(above, options);
+        CHECK(two.code == 2 && has(two.message, "more than one game folder (A, B): choose"));
+        std::error_code ec;
+        fs::remove_all(above, ec);
+    }
+    // PS3_GAME without USRDIR (a copy cut short): said so, not "give the folder holding PS3_GAME".
+    {
+        const fs::path cut = game.parent_path() / "cut short";
+        write(cut / "PS3_GAME" / "PARAM.SFO", Bytes{1});
+        const Identity i = identify(cut, options);
+        CHECK(i.code == 2 && has(i.message, "no USRDIR folder") && has(i.message, "incomplete"));
+        const auto found = find_game(cut);
+        CHECK(!found && has(found.error(), "has no USRDIR folder"));
+        std::error_code ec;
+        fs::remove_all(cut, ec);
+    }
+    // A name with no folder in it, from the current folder: EBOOT.BIN, and USRDIR as "." (EBOOT.elf and PARAM.SFO were not
+    // found beside them: their folder was taken to be "").
+    make_game(game, elf, "BLUS30001", "01.02", true, true);
+    {
+        std::error_code ec;
+        const fs::path was = fs::current_path(ec);
+        fs::current_path(game / "PS3_GAME" / "USRDIR", ec);
+        if (!ec) {
+            const auto by_name = find_game("EBOOT.BIN");
+            CHECK(by_name && !by_name->elf.empty() && !by_name->sfo.empty());
+            const auto here = find_game(".");
+            CHECK(here && !here->self.empty() && !here->sfo.empty());
+            const Identity dot = identify(".", options);
+            if (dot.code != 0) std::println(stderr, "identify(.): {}", dot.message);
+            CHECK(dot.code == 0);
+            fs::current_path(was, ec);
+        }
     }
     // No fonts: how to install the system software.
     make_game(game, elf, "BLUS30001", "01.02", true, false);
@@ -230,7 +309,7 @@ int main(int argc, char** argv) {
     {
         const Identity i = identify(game, options);
         CHECK(i.code == 3 && !i.ok && i.id == "BLES00001" && i.version == "01.00");
-        CHECK(has(i.message, "BLES00001") && has(i.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02."));
+        CHECK(has(i.message, "BLES00001, Europe, version 01.00") && has(i.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02."));
     }
     make_game(game, elf, "BLUS30001", "01.00", true, true);
     CHECK(identify(game, options).code == 3);
@@ -253,6 +332,11 @@ int main(int argc, char** argv) {
         CHECK(identify(root / "nothing", options).code == 2);
         write(root / "two bytes.bin", Bytes{9, 0});
         CHECK(identify(root / "two bytes.bin", options).code == 2);
+        CHECK(has(identify(root / "two bytes.bin", options).message, "That's a file, not a game folder."));
+        write(root / "Ridge Racer 7.ISO", Bytes{9, 0});
+        const Identity image = identify(root / "Ridge Racer 7.ISO", options);
+        CHECK(image.code == 2 && has(image.message, "disc image (.iso)") && has(image.message, "PS3_GAME"));
+        CHECK(has(identify(root / "nothing", options).message, "That isn't a game folder."));
         fs::create_directories(root / "empty");
         const Identity i = identify(root / "empty", options);
         CHECK(i.code == 2 && !i.ok && has(i.message, "PS3_GAME"));
@@ -328,6 +412,20 @@ int main(int argc, char** argv) {
         const Identity other = identify(game, any);
         CHECK(other.code == 3 && has(other.message, "This download is for Ridge Racer 7 (USA), BLUS30001 version 01.02 or another release of Ridge Racer 7."));
     }
+    // An unpinned version of a known regional disc can use a different display title.
+    {
+        for (const auto& [serial, name] : {std::pair{"BCAS20001", "Ridge Racer 7 (Asia)"},
+                                          std::pair{"BCES00009", "Ridge Racer 7 (Europe)"}}) {
+            make_game(game, elf, serial, "02.00", true, true);
+            write(game / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "Localized display title"}, {"TITLE_ID", serial}, {"VERSION", "02.00"}}));
+            for (const std::string_view want : {std::string_view("Ridge Racer 7"), std::string_view(name)}) {
+                const IdentifyOptions regional{.want = want, .builds = supported_builds(), .flash = flash_in_game, .make_program = nullptr};
+                const Identity alternate = identify(game, regional);
+                CHECK(alternate.ok && alternate.title == name && alternate.id == serial && alternate.version == "02.00");
+                CHECK(has(alternate.message, "hasn't been checked"));
+            }
+        }
+    }
     // The disc's data files: one missing, one split in parts as on a FAT32 drive, one empty (GitHub issue 2).
     {
         const fs::path usrdir = game / "PS3_GAME" / "USRDIR";
@@ -357,6 +455,9 @@ int main(int argc, char** argv) {
         CHECK(files && !flash_candidates(*files).empty());
     }
     // A JSON string keeps quotes, backslashes and control characters escaped.
+    CHECK(has(to_json(Identity{0, true, "valid \xc3\xa9 wrong \xed\xa0\x80", "", "", "truncated \xe2\x82"}),
+              "valid \xc3\xa9 wrong \\ufffd\\ufffd\\ufffd"));
+    CHECK(has(to_json(Identity{0, true, "", "", "", "truncated \xe2\x82"}), "truncated \\ufffd\\ufffd"));
     CHECK(to_json(Identity{2, false, "a \"b\"\\", "", "", "x\ny"}) ==
           "{\"ok\": false, \"title\": \"a \\\"b\\\"\\\\\", \"id\": \"\", \"version\": \"\", \"message\": \"x\\ny\"}");
     std::error_code ec;

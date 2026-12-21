@@ -291,60 +291,77 @@ QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL exact_lanes(HostVector res
 // as the whole numbers' (the differential test runs it in the `exact` way), at a few dozen vector instructions where
 // the whole numbers took a few hundred: a race meets about a million such lanes a second (SPU_Sound_r.elf most).
 QILIN_SPU_INLINE void count_redone(int lanes) {
-    g_lanes_redone += static_cast<uint64_t>(std::popcount(static_cast<unsigned>(lanes)));
+    const unsigned mask = static_cast<unsigned>(lanes);
+#if QILIN_SPU_SSE2
+    // A movemask has four bits. Sum each pair, then the two pair counts.
+    const unsigned pairs = (mask & 5u) + ((mask >> 1) & 5u);
+    g_lanes_redone += (pairs & 3u) + (pairs >> 2);
+#else
+    g_lanes_redone += static_cast<uint64_t>(std::popcount(mask));
+#endif
 }
 #if QILIN_SPU_SSE2
 QILIN_SPU_INLINE __m128 f32(const SpuReg& x) { return _mm_castsi128_ps(x.v); }
-QILIN_SPU_INLINE __m128i exponents(__m128i v) { return _mm_and_si128(_mm_srli_epi32(v, 23), _mm_set1_epi32(0xff)); }
-QILIN_SPU_INLINE __m128i top_exponent(const SpuReg& v) { return _mm_cmpeq_epi32(exponents(v.v), _mm_set1_epi32(0xff)); }
+QILIN_SPU_INLINE __m128i exponents(__m128i v) { return _mm_and_si128(v, _mm_set1_epi32(0x7f800000)); }
+QILIN_SPU_INLINE __m128i top_exponent(const SpuReg& v) { return _mm_cmpeq_epi32(exponents(v.v), _mm_set1_epi32(0x7f800000)); }
 QILIN_SPU_INLINE __m128i either(__m128i x, __m128i y) { return _mm_or_si128(x, y); }
 QILIN_SPU_INLINE __m128 host_add(__m128 x, __m128 y) { return _mm_add_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_subtract(__m128 x, __m128 y) { return _mm_sub_ps(x, y); }
 QILIN_SPU_INLINE __m128 host_multiply(__m128 x, __m128 y) { return _mm_mul_ps(x, y); }
-// Four SPU singles as doubles (words 0 and 1 in `low`): a zero exponent 0, the largest one a number (taken one binade
-// down, as a float, then doubled).
+// Four SPU singles as doubles (words 0 and 1 in `low`). Their sign stays in the top bit, and the exponent bias
+// changes from 127 to 1023. A zero exponent is flushed before use, and exponent 255 stays finite.
 struct Wide {
     __m128d low, high;
 };
 QILIN_SPU_INLINE Wide widen(__m128i w) {
-    const __m128i e = exponents(w);
-    const __m128i top = _mm_and_si128(_mm_cmpeq_epi32(e, _mm_set1_epi32(0xff)), _mm_set1_epi32(0x00800000));
-    const __m128 v = _mm_castsi128_ps(_mm_sub_epi32(_mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), w), top));
-    const __m128 scale = _mm_castsi128_ps(_mm_add_epi32(_mm_set1_epi32(0x3f800000), top));  // 1, or 2 for the largest exponent
-    return {_mm_mul_pd(_mm_cvtps_pd(v), _mm_cvtps_pd(scale)), _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(v, v)), _mm_cvtps_pd(_mm_movehl_ps(scale, scale)))};
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i sign = _mm_set1_epi64x(INT64_MIN);
+    const __m128i exponent_bias = _mm_set1_epi64x(int64_t{1023 - 127} << 52);
+    const __m128i flush = _mm_cmpeq_epi32(_mm_and_si128(w, _mm_set1_epi32(0x7f800000)), zero);
+    const auto half = [=](__m128i words, __m128i mask) {
+        const __m128i magnitude = _mm_srli_epi64(_mm_andnot_si128(sign, words), 3);
+        const __m128i normal = _mm_or_si128(_mm_add_epi64(magnitude, exponent_bias), _mm_and_si128(sign, words));
+        return _mm_castsi128_pd(_mm_andnot_si128(mask, normal));
+    };
+    return {half(_mm_unpacklo_epi32(zero, w), _mm_unpacklo_epi32(flush, flush)),
+            half(_mm_unpackhi_epi32(zero, w), _mm_unpackhi_epi32(flush, flush))};
 }
-// Four doubles back as SPU singles, truncated: below 2^128 as floats are (too small: +0), from 2^128 halved as a float
-// and its exponent put up by one (from 2^129 halving reaches the float's largest, 0x7F7FFFFF: one up, the saturation).
+// Four finite doubles back as SPU singles. Drop the low fraction bits to truncate, keep exponent 255, and clamp
+// magnitudes outside the SPU's range. The operands from widen and their sums and products are finite in double precision.
 QILIN_SPU_INLINE __m128i narrow(const Wide& r) {
-    const __m128 f = _mm_movelh_ps(_mm_cvtpd_ps(r.low), _mm_cvtpd_ps(r.high));
-    const __m128d half = _mm_set1_pd(0.5);
-    const __m128i g = _mm_castps_si128(_mm_movelh_ps(_mm_cvtpd_ps(_mm_mul_pd(r.low, half)), _mm_cvtpd_ps(_mm_mul_pd(r.high, half))));
-    const __m128i big = _mm_cmpgt_epi32(_mm_and_si128(g, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7effffff));
-    const __m128i small = _mm_castps_si128(_mm_and_ps(f, _mm_cmpneq_ps(f, _mm_setzero_ps())));
-    return _mm_or_si128(_mm_and_si128(big, _mm_add_epi32(g, _mm_set1_epi32(0x00800000))), _mm_andnot_si128(big, small));
+    const __m128i low = _mm_castpd_si128(r.low), high = _mm_castpd_si128(r.high);
+    // SHUFPS can gather the same word of each 64-bit lane from both halves.
+    const __m128i upper_words = _mm_castps_si128(
+        _mm_shuffle_ps(_mm_castsi128_ps(low), _mm_castsi128_ps(high), _MM_SHUFFLE(3, 1, 3, 1)));
+    const __m128i kept_bits = _mm_castps_si128(
+        _mm_shuffle_ps(_mm_castsi128_ps(_mm_srli_epi64(low, 29)), _mm_castsi128_ps(_mm_srli_epi64(high, 29)), _MM_SHUFFLE(2, 0, 2, 0)));
+    const __m128i exponent = _mm_and_si128(upper_words, _mm_set1_epi32(0x7ff00000));
+    const __m128i sign = _mm_and_si128(upper_words, _mm_set1_epi32(INT32_MIN));
+    constexpr int exponent_offset = 1023 - 127;
+    const __m128i normal = _mm_sub_epi32(kept_bits, _mm_set1_epi32(std::bit_cast<int32_t>(static_cast<uint32_t>(exponent_offset) << 23)));
+    const __m128i too_small = _mm_cmpgt_epi32(_mm_set1_epi32((exponent_offset + 1) << 20), exponent);
+    const __m128i too_large = _mm_cmpgt_epi32(exponent, _mm_set1_epi32((exponent_offset + 255) << 20));
+    const __m128i magnitude = _mm_and_si128(_mm_or_si128(too_large, normal), _mm_set1_epi32(INT32_MAX));
+    return _mm_andnot_si128(too_small, _mm_or_si128(magnitude, sign));
 }
 QILIN_SPU_COLD inline HostVector QILIN_SPU_VECTORCALL wide_lanes(HostVector x, HostVector y, HostVector z, int lanes, HostOp op) {
     count_redone(lanes);
     const Wide a = widen(x), b = widen(y);
-    const auto one = [op](__m128d p, __m128d q, __m128d r) {
-        switch (op) {
-        case HostOp::Add: return _mm_add_pd(p, q);
-        case HostOp::Subtract: return _mm_sub_pd(p, q);
-        case HostOp::Multiply: return _mm_mul_pd(p, q);
-        case HostOp::Fused: return _mm_add_pd(_mm_mul_pd(p, q), r);
-        case HostOp::FusedNegateProduct: return _mm_sub_pd(r, _mm_mul_pd(p, q));
-        case HostOp::FusedNegateAddend: return _mm_sub_pd(_mm_mul_pd(p, q), r);
-        }
-        return p;
-    };
-    const Wide c = op == HostOp::Add || op == HostOp::Subtract || op == HostOp::Multiply ? a : widen(z);
-    const __m128i out = narrow({one(a.low, b.low, c.low), one(a.high, b.high, c.high)});
-    return out;
+    switch (op) {
+    case HostOp::Add: return narrow({_mm_add_pd(a.low, b.low), _mm_add_pd(a.high, b.high)});
+    case HostOp::Subtract: return narrow({_mm_sub_pd(a.low, b.low), _mm_sub_pd(a.high, b.high)});
+    case HostOp::Multiply: return narrow({_mm_mul_pd(a.low, b.low), _mm_mul_pd(a.high, b.high)});
+    default: break;
+    }
+    const Wide c = widen(z), product{_mm_mul_pd(a.low, b.low), _mm_mul_pd(a.high, b.high)};
+    if (op == HostOp::FusedNegateProduct) return narrow({_mm_sub_pd(c.low, product.low), _mm_sub_pd(c.high, product.high)});
+    if (op == HostOp::FusedNegateAddend) return narrow({_mm_sub_pd(product.low, c.low), _mm_sub_pd(product.high, c.high)});
+    return narrow({_mm_add_pd(product.low, c.low), _mm_add_pd(product.high, c.high)});
 }
 QILIN_SPU_INLINE SpuReg host_result(__m128 result, __m128i bad_operands, HostOp op, const SpuReg& a, const SpuReg& b, const SpuReg& c) {
     const __m128i r = _mm_castps_si128(result);
     const __m128i e = exponents(r);
-    const __m128i bad = _mm_or_si128(bad_operands, _mm_cmpgt_epi32(e, _mm_set1_epi32(253)));
+    const __m128i bad = _mm_or_si128(bad_operands, _mm_cmpgt_epi32(e, _mm_set1_epi32(253 << 23)));
     const __m128i out = _mm_andnot_si128(_mm_cmpeq_epi32(e, _mm_setzero_si128()), r);
     if (const int lanes = _mm_movemask_ps(_mm_castsi128_ps(bad))) return vec(wide_lanes(a.v, b.v, c.v, lanes, op));
     return vec(out);
@@ -525,6 +542,11 @@ QILIN_SPU_INLINE __m128i vec_bits(__m128 r) { return _mm_castps_si128(r); }
 struct RunCheck {
     __m128i most = _mm_setzero_si128();
     QILIN_SPU_INLINE void note(__m128i result) { most = _mm_max_epu8(most, _mm_add_epi32(result, result)); }
+    QILIN_SPU_INLINE void note_pair(__m128i product, __m128i result) {
+        // Combine the two exponents before updating the running maximum, so the run has one dependent max per fused operation.
+        const __m128i pair = _mm_max_epu8(_mm_add_epi32(product, product), _mm_add_epi32(result, result));
+        most = _mm_max_epu8(most, pair);
+    }
     QILIN_SPU_INLINE bool any() const {
         const __m128i top = _mm_cmpeq_epi8(_mm_max_epu8(most, _mm_set1_epi8(static_cast<char>(0xfe))), most);  // (bytes of 254 or more)
         return (_mm_movemask_epi8(top) & 0x8888) != 0;
@@ -539,11 +561,12 @@ QILIN_SPU_INLINE SpuReg checked(__m128 result, __m128i check, RunCheck& run, Any
     return vec(_mm_castps_si128(result));
 }
 template <bool negate_product, bool negate_addend, typename... Zero>
-QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero... zero) {
+QILIN_SPU_INLINE SpuReg fused(const SpuReg& a, const SpuReg& b, const SpuReg& c, RunCheck& run, Zero...) {
     const __m128 product = _mm_mul_ps(f32(a), f32(b));
     const __m128 r = negate_product ? _mm_sub_ps(f32(c), product) : negate_addend ? _mm_sub_ps(product, f32(c)) : _mm_add_ps(product, f32(c));
-    run.note(_mm_castps_si128(product));  // (the product and the sum each: an or of the two can look 254 when neither is)
-    return checked(r, _mm_castps_si128(r), run, zero...);
+    run.note_pair(_mm_castps_si128(product), _mm_castps_si128(r));
+    if constexpr (sizeof...(Zero) == 0) return plus_zero(r);
+    else return vec(_mm_castps_si128(r));
 }
 #else
 QILIN_SPU_INLINE uint32x4_t vec_bits(float32x4_t r) { return vreinterpretq_u32_f32(r); }

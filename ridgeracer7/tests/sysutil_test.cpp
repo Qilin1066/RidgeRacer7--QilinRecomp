@@ -6,15 +6,19 @@
 #include <initializer_list>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "kernel.hpp"
+#include "renderer.hpp"
 #include "settings.hpp"
 
 namespace {
 std::array<uint8_t, 2048> memory{};
 uint64_t now = 0;
 bool enqueue_from_callback = false;
+std::pair<uint32_t, uint64_t> last_write{};
+rr7::ConsoleSettings console{2, 0, -60, "Test PS3", "Driver"};
 using Registers = std::array<uint64_t, 5>;
 std::vector<Registers> callbacks;
 
@@ -59,8 +63,7 @@ const GameInfo& game() {
     return info;
 }
 const ConsoleSettings& console_settings() {
-    static const ConsoleSettings settings{2, 0, -60, "Test PS3", "Driver"};
-    return settings;
+    return console;
 }
 uint32_t load32(uint32_t address) {
     uint32_t value = 0;
@@ -70,6 +73,8 @@ uint32_t load32(uint32_t address) {
 void store32(uint32_t address, uint32_t value) {
     for (uint32_t i = 0; i < 4; ++i) memory.at(address + i) = static_cast<uint8_t>(value >> (24 - i * 8));
 }
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) { last_write = {address, bytes}; }
+RendererGuestWrite::~RendererGuestWrite() = default;
 }
 
 int main() {
@@ -82,6 +87,7 @@ int main() {
     constexpr auto close = "cellMsgDialogClose";
 
     check(call(get_int, {0x111, 4}) == 0 && rr7::load32(4) == 2, "language");
+    check(last_write == std::pair<uint32_t, uint64_t>{4, 4}, "system integer query guards its output");
     check(call(get_int, {0x116, 4}) == 0 && rr7::load32(4) == uint32_t(-60), "time zone");
     check(call(get_int, {0x123, 4}) == 0 && rr7::load32(4) == 0, "parental restrictions");
     check(call(get_int, {0x141, 4}) == 0 && rr7::load32(4) == 0, "offline account flag");
@@ -93,9 +99,14 @@ int main() {
           "invalid string queries");
     check(call(get_text, {0x113, 16, 128}) == 0 &&
           std::memcmp(memory.data() + 16, "Test PS3", 9) == 0 && memory[143] == 0 && memory[144] == 0xcc, "nickname bounds");
+    check(last_write == std::pair<uint32_t, uint64_t>{16, 128}, "system string query guards its entire output buffer");
     check(call(get_text, {0x131, 16, 64}) == 0 && std::memcmp(memory.data() + 16, "Driver", 7) == 0, "user name");
+    console.user_name = std::string(61, 'x') + "\xe4\xbf\x9d";
+    check(call(get_text, {0x131, 16, 64}) == 0 && memory[76] == 'x' && memory[77] == 0 && memory[79] == 0,
+          "a UTF-8 character that crosses the end of the output field is omitted whole");
     check(call(disc, {0}) == 0x8002bd03 && call(disc, {UINT32_MAX}) == 0x8002bd03, "invalid disc destination");
     check(call(disc, {160}) == 0 && rr7::load32(172) == 7 && std::memcmp(memory.data() + 160, "BLUS30001", 10) == 0, "disc info");
+    check(last_write == std::pair<uint32_t, uint64_t>{160, 32}, "disc query guards its entire output structure");
 
     rr7::store32(200, 1000);
     rr7::store32(204, 1100);

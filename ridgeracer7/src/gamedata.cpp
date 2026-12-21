@@ -16,6 +16,7 @@
 // 4,844 (version), 4,852 (parental level) and 4,856 (attribute), and the
 // system's own size at 5,120.
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -26,8 +27,15 @@
 #include <system_error>
 #include <vector>
 
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 #include "bytes.hpp"
 #include "kernel.hpp"
+#include "renderer.hpp"
 #include "qilin/host/cache_file.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -59,9 +67,9 @@ std::string guest_string(uint32_t address, size_t most) {
     return std::string(p, strnlen(p, most));
 }
 void put_string(uint32_t address, const std::string& text, size_t room) {
-    const size_t n = std::min(text.size(), room - 1);
-    std::memcpy(guest_memory() + address, text.data(), n);
-    guest_memory()[address + n] = 0;
+    const auto prefix = utf8_prefix(text, room - 1);
+    std::memcpy(guest_memory() + address, prefix.data(), prefix.size());
+    guest_memory()[address + prefix.size()] = 0;
 }
 
 // Kilobytes of the files under a folder, each rounded up.
@@ -70,13 +78,30 @@ uint32_t folder_kb(const std::filesystem::path& folder) {
     std::error_code error;
     // (A file that can't be looked at, one a sync client holds, is left out of the count: it ended the count, and the game
     // was told -1 kilobytes.)
-    for (std::filesystem::recursive_directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+    for (std::filesystem::recursive_directory_iterator it(folder, std::filesystem::directory_options::skip_permission_denied, error), end;
+         !error && it != end; it.increment(error)) {
         std::error_code entry_error;
         if (!std::filesystem::is_regular_file(it->symlink_status(entry_error))) continue;
         const auto bytes = it->file_size(entry_error);
         if (!entry_error) kb = std::min<uint64_t>(0x7fffffffu, kb + bytes / 1024 + (bytes % 1024 != 0));
     }
     return static_cast<uint32_t>(kb);
+}
+
+bool publish_game_data(const std::filesystem::path& stage, const std::filesystem::path& target) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned no_replace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, stage.c_str(), AT_FDCWD, target.c_str(), no_replace) == 0) return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(stage.c_str(), target.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+#endif
+    // Some filesystems lack exclusive rename. Leave an existing directory or link in place.
+    std::error_code error;
+    if (std::filesystem::symlink_status(target, error).type() != std::filesystem::file_type::not_found) return false;
+    std::filesystem::rename(stage, target, error);
+    return !error;
 }
 
 // Whether the folder's USRDIR holds downloadable content (title.hpp: EDAT files, or RPCS3's decrypted copies of them).
@@ -174,17 +199,10 @@ void cellGameDataCheckCreate2(Cpu& c) {
         c.r[3] = kErrorBroken;
         return;
     }
-    if (!g_block) g_block = allocate(16 + kGetSize + 8, 16);
-    const uint32_t result = g_block, get = g_block + 16, set = get + kGetSize;
-    std::memset(guest_memory() + g_block, 0, 16 + kGetSize + 8);
-
     const std::filesystem::space_info space = std::filesystem::space(game().hdd, error);
-    const uint64_t free_kb = error ? 0 : space.available / 1024;
-    store32(get, static_cast<uint32_t>(std::min<uint64_t>(free_kb, 0x7fffffffu)));
-    store32(get + kGetIsNew, exists ? 0 : 1);
-    put_string(get + kGetContentPath, "/dev_hdd0/game/" + name, kPath);
-    put_string(get + kGetDataPath, "/dev_hdd0/game/" + name + "/USRDIR", kPath);
-    uint64_t system_kb = 0;
+    const uint64_t free_kb = error || space.available == std::uintmax_t(-1) ? 0 : space.available / 1024;
+    uint64_t system_kb = 1;
+    uint32_t size_kb = 0;
     qilin::Sfo metadata;
     if (exists) {
         auto sfo = qilin::Sfo::load(description);
@@ -201,13 +219,28 @@ void cellGameDataCheckCreate2(Cpu& c) {
             c.r[3] = kErrorBroken;
             return;
         }
-        sfo_to(get + kGetParam, metadata);
         const auto bytes = std::filesystem::file_size(description, error);
-        if (!error) system_kb = std::min<uint64_t>(0x7fffffffu, bytes / 1024 + (bytes % 1024 != 0));
-        store32(get + kGetSizeKb, folder_kb(folder));
+        system_kb = error ? 0 : std::min<uint64_t>(0x7fffffffu, bytes / 1024 + (bytes % 1024 != 0));
+        size_kb = folder_kb(folder);
     }
-    // What the system's own files take: here, the description alone (a kilobyte, when it is yet to be written).
-    store32(get + kGetSystemSizeKb, static_cast<uint32_t>(exists ? system_kb : 1));
+
+    const std::string content_path = "/dev_hdd0/game/" + name;
+    const std::string data_path = content_path + "/USRDIR";
+    constexpr uint32_t block_size = 16 + kGetSize + 8;
+    if (!g_block) g_block = allocate(block_size, 16);
+    const uint32_t result = g_block, get = g_block + 16, set = get + kGetSize;
+    {
+        const RendererGuestWrite write(g_block, block_size);
+        std::memset(guest_memory() + g_block, 0, block_size);
+        store32(get, static_cast<uint32_t>(std::min<uint64_t>(free_kb, 0x7fffffffu)));
+        store32(get + kGetIsNew, exists ? 0 : 1);
+        put_string(get + kGetContentPath, content_path, kPath);
+        put_string(get + kGetDataPath, data_path, kPath);
+        if (exists) sfo_to(get + kGetParam, metadata);
+        store32(get + kGetSizeKb, size_kb);
+        // The description is the only system file, and costs one kilobyte when it is yet to be written.
+        store32(get + kGetSystemSizeKb, static_cast<uint32_t>(system_kb));
+    }
 
     // The game's function: (CellGameDataCBResult* result, CellGameDataStatGet* get, CellGameDataStatSet* set).
     {
@@ -246,6 +279,7 @@ void cellGameDataCheckCreate2(Cpu& c) {
     if (param > UINT32_MAX - (kParamSize - 1)) { c.r[3] = kErrorParam; return; }
     update_sfo(metadata, param);
     const auto bytes = metadata.bytes();
+    if (bytes.empty()) { c.r[3] = kErrorAccess; return; }
     const auto path = exists ? folder : folder.parent_path() / (".install-" + std::to_string(std::random_device{}()));
     if (!exists) {
         std::filesystem::create_directories(folder.parent_path(), error);
@@ -254,10 +288,7 @@ void cellGameDataCheckCreate2(Cpu& c) {
     std::filesystem::create_directories(path / "USRDIR", error);
     bool installed = !error && qilin::host::cache_file::write(path / "PARAM.SFO",
         {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-    if (!exists && installed) {
-        std::filesystem::rename(path, folder, error);
-        installed = !error;
-    }
+    if (!exists && installed) installed = publish_game_data(path, folder);
     if (!installed) {
         if (!exists) {
             std::filesystem::remove(path / "PARAM.SFO", error);

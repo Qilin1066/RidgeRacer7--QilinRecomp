@@ -32,7 +32,7 @@ enum class Kind : uint16_t {
     TokenGive,     // one given back
     RsxWait,       // the RSX's thread begins to wait or act (key: what, below)
     RsxDone,       // and is done (key as RsxWait)
-    Flip,          // the RSX's thread hands a flip on (arg: the flip's number)
+    Flip,          // the RSX's thread hands a flip on (key and arg: the high and low words of its number)
     TaskStart,     // a SPURS task begins (key: its program's name, kNames)
     TaskEnd,       // and ends
     SpuWait,       // an SPU thread of a group waits for the game (a mailbox, an event)

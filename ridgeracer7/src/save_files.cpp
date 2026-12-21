@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <string_view>
 #include <system_error>
 #include <vector>
@@ -24,42 +26,68 @@ bool refuse(std::string* why, const std::string& what, const std::error_code& er
     return false;
 }
 
-}  // namespace
-
-std::optional<std::string> read_whole_file(const stdfs::path& path) {
+std::optional<std::string> read_file(const stdfs::path& path, uint32_t offset, size_t size) {
     std::error_code error;
     if (!stdfs::is_regular_file(path, error)) return std::nullopt;
-    std::FILE* f = qilin::open_file(path, "rb");
+    const auto close_file = [](std::FILE* file) { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(close_file)> f(qilin::open_file(path, "rb"), close_file);
     if (!f) return std::nullopt;
+#ifdef _WIN32
+    if (offset && _fseeki64(f.get(), offset, SEEK_SET) != 0) return std::nullopt;
+#else
+    if (offset && fseeko(f.get(), offset, SEEK_SET) != 0) return std::nullopt;
+#endif
     std::string bytes;
     char block[65536];
-    for (size_t n; (n = std::fread(block, 1, sizeof block, f)) > 0;) bytes.append(block, n);
-    const bool ok = !std::ferror(f);
-    if (std::fclose(f) != 0 || !ok) return std::nullopt;
+    while (bytes.size() < size) {
+        const auto request = std::min(sizeof block, size - bytes.size());
+        const size_t n = std::fread(block, 1, request, f.get());
+        bytes.append(block, n);
+        if (n < request) break;
+    }
+    const bool ok = !std::ferror(f.get());
+    if (std::fclose(f.release()) != 0 || !ok) return std::nullopt;
     return bytes;
 }
 
+}  // namespace
+
+std::optional<std::string> read_whole_file(const stdfs::path& path) {
+    return read_file(path, 0, std::numeric_limits<size_t>::max());
+}
+
 bool SaveChanges::temporary(const stdfs::path& name) {
-    const auto text = qilin::utf8_path(name.filename());
-    const auto digits = [](std::string_view value) {
-        return !value.empty() && value.find_first_not_of("0123456789") == value.npos;
+    using Native = std::basic_string_view<stdfs::path::value_type>;
+    const auto filename = name.filename();
+    const Native text = filename.native();
+    const auto digits = [](Native value) {
+        return !value.empty() && std::ranges::all_of(value, [](auto ch) { return ch >= '0' && ch <= '9'; });
     };
     // "<process>.<serial>"
-    const auto numbered = [&](std::string_view suffix) {
+    const auto numbered = [&](Native suffix) {
         const auto dot = suffix.find('.');
         return dot != suffix.npos && digits(suffix.substr(0, dot)) && digits(suffix.substr(dot + 1));
     };
     // cache_file::write's own staging name, ".qilin.tmp.cache.<process>.<serial>" (what a save is written through now).
-    constexpr std::string_view kStaging = ".qilin.tmp.cache.";
-    if (text.starts_with(kStaging)) return numbered(std::string_view(text).substr(kStaging.size()));
+    static const stdfs::path staging = ".qilin.tmp.cache.";
+    if (text.starts_with(staging.native())) return numbered(text.substr(staging.native().size()));
     // The name earlier versions staged under, "<name>.tmp.<process>.<serial>": one a crash left may still be there.
-    const auto marker = text.rfind(".tmp.");
-    return marker != std::string::npos && numbered(std::string_view(text).substr(marker + 5));
+    static const stdfs::path legacy = ".tmp.";
+    const auto marker = text.rfind(legacy.native());
+    return marker != Native::npos && numbered(text.substr(marker + legacy.native().size()));
 }
 
 std::optional<std::string> SaveChanges::read(const std::string& file) const {
     if (const auto it = changed_.find(file); it != changed_.end()) return it->second;
     return read_whole_file(folder_ / file);
+}
+
+std::optional<std::string> SaveChanges::read(const std::string& file, uint32_t offset, uint32_t size) const {
+    if (const auto it = changed_.find(file); it != changed_.end()) {
+        if (!it->second) return std::nullopt;
+        return it->second->substr(std::min<size_t>(offset, it->second->size()), size);
+    }
+    return read_file(folder_ / file, offset, size);
 }
 
 bool SaveChanges::write(const std::string& file, uint64_t offset, const uint8_t* data, size_t size, bool empty_first) {
@@ -122,8 +150,13 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
         const auto bytes = read_whole_file(file);
         if (!bytes || !qilin::host::cache_file::write(made / file.filename(), *bytes)) {
             stdfs::remove_all(stage, error);
-            return refuse(why, bytes ? "can't copy " + qilin::utf8_path(file) + " into the history (a full disk?)"
-                                     : "can't read " + qilin::utf8_path(file));
+            std::string filename;
+            try {
+                filename = qilin::utf8_path(file);
+            } catch (const std::system_error&) {
+                filename = "a save file with a name that cannot be displayed";
+            }
+            return refuse(why, bytes ? "can't copy " + filename + " into the history (a full disk?)" : "can't read " + filename);
         }
     }
     if (present.back()) stdfs::rename(slots.back(), oldest, error);
@@ -155,6 +188,15 @@ bool keep_save_history(const stdfs::path& folder, const stdfs::path& history, in
 
 bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
     if (empty()) return true;
+    const auto description_path = folder_ / "PARAM.SFO";
+    if (description_) {
+        std::error_code error;
+        const auto status = stdfs::symlink_status(description_path, error);
+        if (error && error != std::errc::no_such_file_or_directory)
+            return refuse(why, "can't look at " + qilin::utf8_path(description_path), error);
+        if (stdfs::exists(status) && !stdfs::is_regular_file(status))
+            return refuse(why, qilin::utf8_path(description_path) + " is not a file");
+    }
     using Snapshot = std::pair<stdfs::path, std::optional<std::string>>;
     std::vector<Snapshot> originals;
     originals.reserve(changed_.size());
@@ -183,8 +225,8 @@ bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
         if (!apply(originals[written].first, entry.second)) break;
         ++written;
     }
-    if (written == originals.size() && (!description_ || apply(folder_ / "PARAM.SFO", description_))) return true;
-    std::string reason = "can't write " + qilin::utf8_path(written < originals.size() ? originals[written].first : folder_ / "PARAM.SFO") +
+    if (written == originals.size() && (!description_ || apply(description_path, description_))) return true;
+    std::string reason = "can't write " + qilin::utf8_path(written < originals.size() ? originals[written].first : description_path) +
                          " (a full disk, or another program has it open?)";
     while (written) {
         const auto& [path, contents] = originals[--written];

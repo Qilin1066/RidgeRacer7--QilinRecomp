@@ -49,6 +49,8 @@ int main() {
         check(text(changes.read("DATA")) == std::string("hello\0\0\0!", 9), "the gap past the end reads as zeros");
         check(changes.write("DATA", 1, u8("E"), 1, false), "a write inside it");
         check(text(changes.read("DATA")) == std::string("hEllo\0\0\0!", 9), "a write inside it reads back");
+        check(text(changes.read("DATA", 1, 2)) == "El" && text(changes.read("DATA", 30, 1)).empty(),
+              "reads use the requested range of the staged data");
         check(!changes.write("DATA", std::numeric_limits<uint64_t>::max(), u8("x"), 1, false),
               "an overflowing range is rejected");
         check(!changes.write("DATA", 0, nullptr, 1, false), "nonempty writes require a buffer");
@@ -75,8 +77,11 @@ int main() {
     }
     {
         SaveChanges changes(folder);
+        check(text(changes.read("DATA", 1, 10)) == "b" && text(changes.read("DATA", 10, 1)).empty() &&
+                  text(changes.read("DATA", 0, 0)).empty() && !changes.read("MISSING", 0, 0),
+              "on-disk ranged reads stop at EOF and distinguish missing files from empty reads");
         changes.remove("OTHER");
-        check(!changes.read("OTHER"), "a deleted file reads as not there");
+        check(!changes.read("OTHER") && !changes.read("OTHER", 0, 1), "a deleted file reads as not there");
         check(changes.commit(history), "a commit that deletes");
         check(!stdfs::exists(folder / "OTHER"), "the deleted file is gone");
         check(stdfs::exists(history / "1" / "OTHER") && stdfs::exists(history / "2" / "DATA"), "the history moved down one");
@@ -92,6 +97,19 @@ int main() {
     check(text(rr7::read_whole_file(history / "1" / "DATA")) == "save 4", "history 1 is the one before");
     check(text(rr7::read_whole_file(history / "5" / "DATA")) == "save 0", "history 5 is the oldest kept");
     check(!stdfs::exists(history / "6") && !stdfs::exists(history / "new"), "no sixth copy and nothing half made");
+
+    {
+        const auto blocked = root / "blocked-description", blocked_history = root / "blocked-history";
+        stdfs::create_directories(blocked / "PARAM.SFO");
+        { std::ofstream data(blocked / "DATA"); data << "old"; }
+        SaveChanges changes(blocked);
+        check(changes.write("DATA", 0, u8("new"), 3, true), "queue a write beside the blocked description");
+        changes.describe("new description");
+        std::string why;
+        check(!changes.commit(blocked_history, &why) && why.find("PARAM.SFO") != std::string::npos, "an invalid description destination stops the save");
+        check(!stdfs::exists(blocked_history) && text(rr7::read_whole_file(blocked / "DATA")) == "old" && stdfs::is_directory(blocked / "PARAM.SFO"),
+              "a blocked description leaves the previous save and its history intact");
+    }
 
     // A temporary a crash left (cache_file's name) is not one of the save's files, and isn't kept.
     {
@@ -121,6 +139,28 @@ int main() {
         check(!rr7::keep_save_history(folder, other, 0, &why) && !why.empty(), "no copies to keep is a reason too");
     }
 #ifdef _WIN32
+    {
+        const auto native_file = std::wstring(1, static_cast<wchar_t>(0xd800)) + L".BIN";
+        { std::ofstream extra(folder / native_file, std::ios::binary); extra << "archive this by its native filename"; }
+        const auto native_history = root / "native-history";
+        check(rr7::keep_save_history(folder, native_history, 1) &&
+                  text(rr7::read_whole_file(native_history / "1" / native_file)) == "archive this by its native filename",
+              "a history copy preserves files whose native names cannot be encoded as UTF-8");
+        const HANDLE held = CreateFileW((folder / native_file).c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "hold the native file open without sharing");
+        if (held != INVALID_HANDLE_VALUE) {
+            std::string why;
+            bool refused = false;
+            try { refused = !rr7::keep_save_history(folder, native_history, 1, &why); }
+            catch (const std::system_error&) {}
+            CloseHandle(held);
+            check(refused && why.find("can't read") != std::string::npos &&
+                      text(rr7::read_whole_file(native_history / "1" / native_file)) == "archive this by its native filename",
+                  "a failed read of a native filename preserves the previous history and reports an error");
+        }
+        stdfs::remove(folder / native_file);
+    }
     {
         std::vector<std::optional<std::string>> prior;
         for (int i = 1; i <= 5; ++i) prior.push_back(rr7::read_whole_file(history / std::to_string(i) / "DATA"));

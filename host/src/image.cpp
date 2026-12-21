@@ -8,14 +8,23 @@
 #include <memory>
 #include <optional>
 #include <limits>
+#include <system_error>
 
 namespace qilin::host {
 
 namespace {
 
-std::string utf8(const std::filesystem::path& p) {
-    const std::u8string s = p.u8string();
-    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
+std::optional<std::string> utf8(const std::filesystem::path& path) {
+    try {
+        const auto name = path.u8string();
+        return std::string(name.begin(), name.end());
+    } catch (const std::system_error&) {
+        return std::nullopt;
+    }
 }
 
 }  // namespace
@@ -46,7 +55,7 @@ static bool save_png_impl(const std::filesystem::path& file, uint32_t width, uin
         return encoded;
     };
     const bool ok = create ? write_new_capture(file, encode) : replace_capture(file, encode);
-    if (!ok && error.empty()) error = "Could not publish PNG: " + utf8(file);
+    if (!ok && error.empty()) error = "Could not publish PNG: " + utf8(file).value_or("filename has no UTF-8 spelling");
     return ok;
 }
 
@@ -55,6 +64,10 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
 }
 
 NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+    if (!valid_path(file)) {
+        error = "Invalid PNG path";
+        return NewPng::failed;
+    }
     const auto existing = [&]() -> std::optional<NewPng> {
         std::error_code ec;
         const auto status = std::filesystem::symlink_status(file, ec);
@@ -64,7 +77,7 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
             error.clear();
             return NewPng::kept;
         }
-        error = "PNG destination is not a regular file: " + utf8(file);
+        error = "PNG destination is not a regular file: " + utf8(file).value_or("filename has no UTF-8 spelling");
         return NewPng::failed;
     };
     if (const auto result = existing()) return *result;
@@ -74,10 +87,13 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
 }
 
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
+    if (!valid_path(file)) return error = "Invalid PNG path", false;
+    const auto name = utf8(file);
+    if (!name) return error = "PNG filename has no UTF-8 spelling", false;
     std::error_code file_error;
     if (!std::filesystem::is_regular_file(file, file_error))
-        return error = "Cannot read PNG file: " + utf8(file), false;
-    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(utf8(file).c_str(), "rb"), SDL_CloseIO);
+        return error = "Cannot read PNG file: " + *name, false;
+    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(name->c_str(), "rb"), SDL_CloseIO);
     if (!stream) return error = SDL_GetError(), false;
     const auto size = SDL_GetIOSize(stream.get());
     if (size < 24) return error = "invalid PNG file", false;

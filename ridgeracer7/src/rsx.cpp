@@ -14,6 +14,7 @@
 #include <atomic>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "gcm.hpp"
@@ -36,6 +38,7 @@
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "machine.hpp"
+#include "qilin/host/frame_times.hpp"
 #include "qilin/rt/report.hpp"
 #include "trace.hpp"
 
@@ -324,11 +327,28 @@ RenderThread g_render;
 uint64_t g_flips = 0, g_frame_draws = 0, g_busy_frame = 0;
 bool g_frame_main_memory = false;
 std::map<uint32_t, Surface> g_logged_surfaces;  // the surfaces drawn in the logged frame, written out at its flip
+struct DrawLog {
+    bool enabled = false, busy = false;
+    uint64_t flip = 0;
+};
+const DrawLog& draw_log() {
+    static const DrawLog config = [] {
+        const char* asked = std::getenv("RR7_DRAWLOG");
+        if (!asked || !*asked) return DrawLog{};
+        const std::string_view text(asked);
+        if (text == "busy") return DrawLog{.enabled = true, .busy = true};
+        uint64_t flip = 0;
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, flip);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            qilin::rt::fatal("RR7_DRAWLOG is a flip number or busy, not \"%s\"", asked);
+        return DrawLog{.enabled = true, .flip = flip};
+    }();
+    return config;
+}
 bool draw_logged() {
-    static const char* const asked = std::getenv("RR7_DRAWLOG");
-    static const uint64_t which = asked ? std::strtoull(asked, nullptr, 10) : 0;
-    if (asked && std::strcmp(asked, "busy") == 0) return g_busy_frame && g_flips == g_busy_frame;
-    return which && g_flips == which;
+    const auto& log = draw_log();
+    return log.enabled && (log.busy ? g_busy_frame && g_flips == g_busy_frame : g_flips == log.flip);
 }
 
 // A development aid, never a way to play: RR7_FRAME_TIMES=<n> (300 if no number) logs, every n flips, how fast flips came
@@ -342,10 +362,7 @@ struct FrameTimes {
     uint64_t first_flip = 0;
     uint64_t wait_put_ns = 0, wait_label_ns = 0, wait_jump_ns = 0, wait_shown_ns = 0, flip_ns = 0, draw_ns = 0, clear_ns = 0;
     uint64_t gaps[4] = {};  // vertical blanks between one flip and the next shown: 1, 2, 3, more
-    // The flips in the last second (their times), and the fewest any second ending at a flip held since the last report.
-    std::deque<Clock::time_point> last_second;
-    Clock::time_point first_ever{};
-    size_t slowest_second = SIZE_MAX;
+    qilin::host::SlowestSecond slowest_second;
     RendererTimes renderer{};
     void begin(uint64_t flips) {
         start = Clock::now(), first_flip = flips;
@@ -355,13 +372,7 @@ struct FrameTimes {
         take_vblank_times();
     }
     void report(uint64_t flips);
-    void flipped() {
-        const Clock::time_point now = Clock::now();
-        if (last_second.empty()) first_ever = now;
-        last_second.push_back(now);
-        while (now - last_second.front() >= std::chrono::seconds(1)) last_second.pop_front();
-        if (now - first_ever >= std::chrono::seconds(1)) slowest_second = std::min(slowest_second, last_second.size());
-    }
+    void flipped() { slowest_second.add(Clock::now()); }
 };
 FrameTimes g_times;
 uint64_t ns_since(std::chrono::steady_clock::time_point t) {
@@ -401,9 +412,8 @@ void FrameTimes::report(uint64_t flips) {
     using ull = unsigned long long;
     qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each), %llu in the slowest second; vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu",
                    static_cast<ull>(first_flip), static_cast<ull>(flips), count * 1000.0 / wall, wall / count,
-                   static_cast<ull>(slowest_second == SIZE_MAX ? 0 : slowest_second), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
+                   static_cast<ull>(slowest_second.take()), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
                    static_cast<ull>(gaps[2]), static_cast<ull>(gaps[3]));
-    slowest_second = SIZE_MAX;
     qilin::rt::log("frames:   the RSX's thread a flip: busy %.2f ms, waiting %.2f ms (for commands %.2f, a label %.2f, a jump %.2f, the last flip shown %.2f); the flip itself %.2f ms, "
                    "draws gathered %.2f ms, clears %.2f ms",
                    wall / count - per(waits), per(waits), per(wait_put_ns), per(wait_label_ns), per(wait_jump_ns), per(wait_shown_ns), per(flip_ns),
@@ -437,6 +447,7 @@ void FrameTimes::report(uint64_t flips) {
 void trace_parts() {
     static RendererTimes was = renderer_times();
     static uint64_t gathered = 0;
+    static uint64_t report_start = g_times.first_flip;
     const RendererTimes now = renderer_times();
     const auto part = [](uint32_t key, uint64_t amount) { trace::note(trace::Kind::Part, key, static_cast<uint32_t>(std::min<uint64_t>(amount, UINT32_MAX))); };
     part(trace::kPartDraws, now.draws - was.draws);
@@ -458,10 +469,12 @@ void trace_parts() {
     part(trace::kPartCpuNs, cpu - cpu_was);
     cpu_was = cpu;
     // (draws gathered: the RSX's own part of its draws, the renderer's taken out)
-    // (g_times.draw_ns starts again from 0 at each RR7_FRAME_TIMES report)
-    const uint64_t all = g_times.draw_ns >= gathered ? g_times.draw_ns - gathered : g_times.draw_ns, renderer = now.draw_ns - was.draw_ns;
+    // The reporting window resets the counter. Its first frame can still take longer than the previous one.
+    const uint64_t all = g_times.draw_ns - (report_start == g_times.first_flip ? gathered : 0);
+    const uint64_t renderer = now.draw_ns - was.draw_ns;
     part(trace::kPartGatherNs, all > renderer ? all - renderer : 0);
     gathered = g_times.draw_ns;
+    report_start = g_times.first_flip;
     was = now;
 }
 
@@ -917,11 +930,15 @@ void serve() {
     r.s.state[0x1454 / 4] = 1;
     g_survey = std::getenv("RR7_RSX_SURVEY") != nullptr;
     const char* const split = std::getenv("RR7_RSX_SPLIT");
-    if (split && std::strcmp(split, "1") == 0 && !g_survey && !std::getenv("RR7_DRAWLOG")) g_render.start();
+    if (split && std::strcmp(split, "1") == 0 && !g_survey && !draw_log().enabled) g_render.start();
     else renderer_on_rsx_thread();
     trace::t_thread = trace::kRsxThread;
     if (const char* every = std::getenv("RR7_FRAME_TIMES")) {
-        g_times.every = std::strtoull(every, nullptr, 10);
+        if (*every) {
+            const auto end = every + std::strlen(every);
+            const auto parsed = std::from_chars(every, end, g_times.every);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) fatal("RR7_FRAME_TIMES is a flip interval, not \"%s\"", every);
+        }
         if (!g_times.every) g_times.every = 300;
         g_times.begin(g_flips);
     }

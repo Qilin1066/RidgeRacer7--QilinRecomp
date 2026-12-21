@@ -21,20 +21,27 @@ bool same_nocase(std::string_view a, std::string_view b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) { return lower(x) == lower(y); });
 }
 
-// A file in `folder` by name, whatever its letters' case (a disc's names are
-// upper case; tools that write beside them don't always keep to that).
-fs::path file_in(const fs::path& folder, std::string_view name) {
+// Prefer the disc's spelling when more than one case variant exists.
+// An alternate spelling still works when it is the only match of the right type.
+fs::path entry_in(const fs::path& folder, std::string_view name, bool directory) {
+    fs::path alternate;
     std::error_code ec;
-    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (std::error_code entry_ec; it->is_regular_file(entry_ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
-    return {};
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string actual = utf8_path(it->path().filename());
+        if (!same_nocase(actual, name)) continue;
+        std::error_code entry_ec;
+        const bool right_type = directory ? it->is_directory(entry_ec) : it->is_regular_file(entry_ec);
+        if (!right_type || entry_ec) continue;
+        if (actual == name) return it->path();
+        if (alternate.empty() || it->path() < alternate) alternate = it->path();
+    }
+    return alternate;
 }
 
+fs::path file_in(const fs::path& folder, std::string_view name) { return entry_in(folder, name, false); }
+
 fs::path folder_in(const fs::path& folder, std::string_view name) {
-    std::error_code ec;
-    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
-        if (std::error_code entry_ec; it->is_directory(entry_ec) && same_nocase(utf8_path(it->path().filename()), name)) return it->path();
-    return {};
+    return entry_in(folder, name, true);
 }
 
 // The owner's discs, as they are (docs/elf-analysis.md), and their programs as RPCS3 decrypts them.
@@ -194,6 +201,7 @@ fs::path user_data_folder() {
     const fs::path home = env_path("HOME"), base = home.empty() ? fs::path() : home / "Library" / "Application Support";
 #else
     fs::path base = env_path("XDG_DATA_HOME");
+    if (!base.is_absolute()) base.clear();
     if (const fs::path home = env_path("HOME"); base.empty() && !home.empty()) base = home / ".local" / "share";
 #endif
     return base.empty() ? fs::path() : base / "qilin" / "ridgeracer7";
@@ -216,7 +224,7 @@ std::vector<fs::path> flash_candidates(const GameFiles& files) {
     if (const fs::path home = env_path("HOME"); !home.empty()) out.push_back(home / "Library" / "Application Support" / "rpcs3" / "dev_flash");
 #elif !defined(_WIN32)
     const fs::path home = env_path("HOME");
-    if (const fs::path config = env_path("XDG_CONFIG_HOME"); !config.empty()) out.push_back(config / "rpcs3" / "dev_flash");
+    if (const fs::path config = env_path("XDG_CONFIG_HOME"); config.is_absolute()) out.push_back(config / "rpcs3" / "dev_flash");
     if (!home.empty()) {
         out.push_back(home / ".config" / "rpcs3" / "dev_flash");
         out.push_back(home / ".var" / "app" / "net.rpcs3.RPCS3" / "config" / "rpcs3" / "dev_flash");  // the Flatpak's

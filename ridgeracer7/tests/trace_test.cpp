@@ -26,10 +26,12 @@ int main(int argc, char**) {
     fs::current_path(scratch);
     fs::create_directory("trace.bin");  // First publication must fail without consuming the trace.
 
-    trace::at_flip(1);
+    constexpr uint64_t first = (uint64_t{1} << 32) | 1;
+    constexpr uint64_t last = first + 1;
+    trace::at_flip(first);
     const bool started = trace::on();
     if (started) {
-        trace::at_flip(2);
+        trace::at_flip(last);
         trace::note(trace::Kind::Part, trace::kPartDraws, 42);
         // (std::thread, not std::jthread: macOS's libc++ has no jthread for the 10.15 target.)
         std::array<std::thread, 4> producers;
@@ -39,7 +41,7 @@ int main(int argc, char**) {
             });
         }
         while (trace::g_buffer.next.load() <= trace::g_buffer.capacity) std::this_thread::yield();
-        trace::finish_flip(2);
+        trace::finish_flip(last);
         for (auto& producer : producers) producer.join();
     }
     const bool first_failed_safely = fs::is_directory("trace.bin");
@@ -61,8 +63,8 @@ int main(int argc, char**) {
             read(version) && read(names) && read(count) && read(lost) &&
             version == 1 && names == 0 && count == trace::g_buffer.capacity && count != 0 && lost > 0) {
             trace::Event event{};
-            complete = read(event) && event.kind == trace::Kind::Flip && event.arg == 1 &&
-                       read(event) && event.kind == trace::Kind::Flip && event.arg == 2 &&
+            complete = read(event) && event.kind == trace::Kind::Flip && event.key == 1 && event.arg == 1 &&
+                       read(event) && event.kind == trace::Kind::Flip && event.key == 1 && event.arg == 2 &&
                        read(event) && event.kind == trace::Kind::Part && event.key == trace::kPartDraws && event.arg == 42;
             for (uint64_t i = 3; complete && i < count; ++i)
                 complete = read(event) && event.kind == trace::Kind::Label && event.key == 0x12345678 && event.arg == 0xabcdef;

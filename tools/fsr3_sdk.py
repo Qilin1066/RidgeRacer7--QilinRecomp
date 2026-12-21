@@ -251,24 +251,38 @@ def fetch_dxc(work):
     if system not in DXC:
         sys.exit("no pinned DXC for this OS: pass --dxc")
     url, digest, exe = DXC[system]
-    root = work / f"dxc-{DXC_VERSION}"
-    if not (root / exe).exists():
-        data = download(url)
-        if sha256(data) != digest:
-            sys.exit(f"{url}: SHA-256 mismatch")
+    library = Path(exe).with_name("dxcompiler.dll") if system == "Windows" else Path("lib/libdxcompiler.so")
+    cache = work / f"dxc-{DXC_VERSION}"
+    installed = cache / "installed"
+
+    def complete(folder):
+        return all(path.is_file() and path.stat().st_size > 0 for path in (folder / exe, folder / library))
+
+    for folder in (installed, cache):
+        if complete(folder):
+            return str(folder / exe)
+    data = download(url)
+    if sha256(data) != digest:
+        sys.exit(f"{url}: SHA-256 mismatch")
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache, prefix=".extract-") as scratch:
+        root = Path(scratch) / "dxc"
+        root.mkdir()
         if url.endswith(".zip"):
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for info in z.infolist():
-                    name = info.filename.replace("\\", "/")
-                    if name.endswith("/"):
-                        continue
-                    (root / name).parent.mkdir(parents=True, exist_ok=True)
-                    (root / name).write_bytes(z.read(info))
+                z.extractall(root)
         else:
             with tarfile.open(fileobj=io.BytesIO(data)) as t:
                 t.extractall(root, filter="data")
+        if not complete(root):
+            raise ValueError(f"{url}: the DXC archive lacks the compiler or its library")
         os.chmod(root / exe, 0o755)
-    return str(root / exe)
+        try:
+            root.rename(installed)
+        except OSError:
+            if not complete(installed):
+                raise
+    return str(installed / exe)
 
 
 def compile_pass(dxc, src, hlsl, defines, tmp):

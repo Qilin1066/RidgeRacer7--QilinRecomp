@@ -228,15 +228,18 @@ inline std::string list_extensions(const std::vector<std::string>& extensions) {
     return out;
 }
 
-// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=): its
-// escapes for a backslash and the characters that would end the line.
+// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=).
 inline std::string desktop_entry_value(std::string_view text) {
     std::string out;
-    for (const char c : text) {
+    const auto first = text.find_first_not_of(" \t\r\n");
+    const auto last = text.find_last_not_of(" \t\r\n");
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
         if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
+        else if (c == ' ' && (i < first || i > last)) out += "\\s";
         else out += c;
     }
     return out;

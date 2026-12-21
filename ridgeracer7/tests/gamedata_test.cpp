@@ -10,6 +10,7 @@
 
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 #include "sfo.hpp"
 
 namespace {
@@ -17,8 +18,9 @@ std::vector<uint8_t> memory(1u << 20);
 rr7::GameInfo info;
 int32_t answer = 1;
 bool expected_new = true;
-bool reenter = false, collision = false;
+bool reenter = false, collision = false, collision_has_file = true;
 unsigned callbacks = 0;
+unsigned block_writes = 0, active_writes = 0;
 
 void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); std::exit(1); }
@@ -27,6 +29,7 @@ void check(bool ok, const char* what) {
 uint64_t run_check(uint32_t version = 0);
 
 void callback(rr7::Cpu& c, uint32_t target) {
+    check(block_writes == callbacks + 1 && active_writes == 0, "game-data callback receives a guarded, released guest block");
     check(target == 0x1234 && c.r[2] == 0x5678, "callback descriptor");
     check(rr7::load32(static_cast<uint32_t>(c.r[4]) + 4) == (expected_new ? 1u : 0u), "new/existing data flag");
     // gameDataPath, which the game keeps (0x1a6a0) and lists at start-up for its downloadable content (0x1b3f8).
@@ -40,8 +43,10 @@ void callback(rr7::Cpu& c, uint32_t target) {
     if (collision) {
         const auto folder = info.hdd / "game" / "BLJS10001";
         std::filesystem::create_directories(folder);
-        std::ofstream other(folder / "external.txt");
-        other << "created concurrently";
+        if (collision_has_file) {
+            std::ofstream other(folder / "external.txt");
+            other << "created concurrently";
+        }
     }
     c.lr = 0xdead;
     ++callbacks;
@@ -67,6 +72,12 @@ const GameInfo& game() { return info; }
 uint32_t load32(uint32_t at) { return static_cast<uint32_t>(qilin::rt::read32(memory.data(), at)); }
 void store32(uint32_t at, uint32_t value) { qilin::rt::write32(memory.data(), at, value); }
 uint32_t allocate(uint32_t size, uint32_t) { check(size < 0x8000, "allocation size"); return 0x8000; }
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    check(address == 0x8000 && bytes == 16 + 5192 + 8, "guard the complete game-data callback block");
+    ++block_writes;
+    ++active_writes;
+}
+RendererGuestWrite::~RendererGuestWrite() { --active_writes; }
 }  // namespace rr7
 
 namespace qilin::rt {
@@ -113,12 +124,17 @@ int main() {
         check(bool(out), "fixture metadata write");
     };
     sfo->entries.push_back({"X_EXTENSION", false, 0, "Keep this"});
+    const std::string array_value("abc\0def", 7);
+    sfo->entries.push_back({"X_ARRAY", false, 0, "abc", qilin::SfoArray{array_value, 16}});
     write_sfo(*sfo);
     answer = 0;
     check(run_check() == 0, "existing data update");
     sfo = qilin::Sfo::load(folder / "PARAM.SFO");
     check(sfo && sfo->text("X_EXTENSION") == "Keep this" && sfo->text("TITLE") == "Replacement title",
           "metadata update retains unrelated original keys");
+    const auto array = std::ranges::find(sfo->entries, "X_ARRAY", &qilin::SfoEntry::key);
+    check(array != sfo->entries.end() && array->array && array->array->bytes == array_value && array->array->capacity == 16,
+          "metadata updates preserve byte arrays and their reserved size");
     const auto type = std::ranges::find(sfo->entries, "CATEGORY", &qilin::SfoEntry::key);
     check(type != sfo->entries.end(), "installed category present");
     type->text = "SD";
@@ -143,6 +159,10 @@ int main() {
     collision = true;
     check(run_check() == 0x8002b602u && std::filesystem::exists(folder / "external.txt") &&
           !std::filesystem::exists(folder / "PARAM.SFO"), "failed install preserves a folder created during the callback");
+    std::filesystem::remove(folder / "external.txt");
+    std::filesystem::remove(folder);
+    collision_has_file = false;
+    check(run_check() == 0x8002b602u && std::filesystem::is_empty(folder), "an empty folder created during the callback is also preserved");
     for (const auto& entry : std::filesystem::directory_iterator(folder.parent_path()))
         check(entry.path() == folder, "failed installation leaves no staging folder");
     std::filesystem::remove_all(info.hdd);

@@ -14,6 +14,8 @@ import urllib.request
 
 _ARRAY = re.compile(r"inline constexpr uint32_t (\w+)\[\] = \{([^}]*)\};")
 _WORDS = re.compile(r"(?:\s*0x[0-9a-fA-F]{8}\s*,)+\s*")
+_PROLOGUE = re.compile(r"(?:[ \t]*(?://[^\r\n]*)?\r?\n)*"
+                       r"[ \t]*#pragma once[ \t]*\r?\n[ \t]*#include <cstdint>[ \t]*\r?\n")
 
 
 def checked_words(words, label):
@@ -29,16 +31,26 @@ def checked_words(words, label):
 
 
 def check_generated(text, names, target):
-    arrays = _ARRAY.findall(text)
-    if [name for name, _ in arrays] != names:
+    prologue = _PROLOGUE.match(text)
+    if not prologue:
+        raise ValueError(f"{target}: invalid generated shader header")
+    offset = prologue.end()
+    arrays = list(_ARRAY.finditer(text, offset))
+    if [entry[1] for entry in arrays] != names:
         raise ValueError(f"{target}: generated shader arrays differ from the build list")
     generated = {}
-    for name, body in arrays:
+    for entry in arrays:
+        if text[offset:entry.start()].strip():
+            raise ValueError(f"{target}: unexpected content before {entry[1]}")
+        offset = entry.end()
+        name, body = entry.groups()
         label = f"{target}: {name}"
         if not _WORDS.fullmatch(body):
             raise ValueError(f"{label}: invalid generated shader words")
         words = tuple(int(word, 16) for word in re.findall(r"0x[0-9a-fA-F]{8}", body))
         generated[name] = checked_words(words, label)
+    if text[offset:].strip():
+        raise ValueError(f"{target}: unexpected content after the generated shader arrays")
     return generated
 
 

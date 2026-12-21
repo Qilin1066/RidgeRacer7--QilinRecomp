@@ -50,9 +50,10 @@ void sys_lwmutex_create(Cpu& c) {
     auto object = std::make_shared<LwMutex>();
     WakeOrder order{};
     wake_order(protocol, order);  // (a lightweight mutex's SYS_SYNC_RETRY is first come, first woken: a stated reading)
-    object->waiters = WaitQueue(order);
+    object->waiters.set_order(order);
     object->recursive = recursive == kRecursive;
     const uint32_t id = g_lwmutexes.add(std::move(object));
+    if (!id) { c.r[3] = kEagain; return; }
     store32(lwmutex + kOwner, kFree);
     store32(lwmutex + kWaiter, 0);
     store32(lwmutex + kAttribute, protocol | recursive);
@@ -116,9 +117,11 @@ void lock(Cpu& c, bool wait) {
         Waiter self;
         self.thread = me;
         object->waiters.push(self);
+        store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
         blocking.release();
         if (!self.wait(lock, timeout)) {
             object->waiters.remove(self);
+            store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
             c.r[3] = kEtimedout;
             return;
         }
@@ -155,6 +158,7 @@ void sys_lwmutex_unlock(Cpu& c) {
         return;
     }
     if (Waiter* const w = object->waiters.pop()) {  // handed to the next waiter
+        store32(lwmutex + kWaiter, static_cast<uint32_t>(object->waiters.size()));
         object->owner = w->thread;
         object->count = 1;
         store32(lwmutex + kOwner, w->thread);

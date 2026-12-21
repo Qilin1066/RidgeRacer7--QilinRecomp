@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <mutex>
 #include <set>
 #include <string>
@@ -36,6 +37,7 @@ using rr7::Cpu;
 
 std::vector<uint8_t> memory(1u << 20);
 std::atomic<int> failures{0};
+thread_local std::latch* join_waiting = nullptr;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -176,9 +178,26 @@ void task_program(Spu& s, uint32_t target, uint32_t) {
 
 // The group's thread: takes a word from its mailbox and ends with it plus one, after dirtying its memory: the first time
 // as the thread's exit, the second as the group's.
+struct MailboxTest {
+    unsigned operation;
+    std::latch ready{1};
+};
+std::atomic<MailboxTest*> mailbox_test{nullptr};
+
 void group_program(Spu& s, uint32_t, uint32_t) {
     check(fresh(s), "a group thread's local store holds its program and zeroes");
     check(s.r[3].w[0] == 0 && s.r[3].w[1] == 7 && s.r[6].w[1] == 10, "a group thread's arguments");
+    if (const auto test = mailbox_test.exchange(nullptr)) {
+        test->ready.wait();
+        if (test->operation == 0) {
+            check(s.hooks->channel_count(s, 29, 0x3100) == 4, "the incoming mailbox holds at most four words");
+            check(rdch(s, 29) == 1 && rdch(s, 29) == 2 && rdch(s, 29) == 3, "a full mailbox keeps the three oldest words");
+        } else {
+            if (test->operation == 1) wrch(s, 30, 0);
+            else s.hooks->stop(s, 0x110, 0x3100);
+            check(s.hooks->channel_count(s, 29, 0x3100) == 1, "a busy event operation leaves only its status in the mailbox");
+        }
+    }
     const uint32_t word = rdch(s, 29);
     std::memset(s.ls + 0x10000, 0x55, 0x30000);
     wrch(s, 28, word + 1);
@@ -209,6 +228,13 @@ rr7::SpuTaskSetup setup(uint32_t id) {
 }
 
 void tasks() {
+    rr7::forbid_spu_transfers(kSource + 0x40, 0x10, "fixture state");
+    auto invalid = setup(0);
+    invalid.image = 0x30000;
+    check(!rr7::start_spu_task(invalid), "a task whose executable is missing cannot start");
+    const auto unlifted = make_program("unlifted");
+    std::memcpy(memory.data() + invalid.image, unlifted.data(), unlifted.size());
+    check(!rr7::start_spu_task(invalid), "a task without lifted code cannot start");
     // One after another: each must find its local store fresh, though the last dirtied it.
     for (uint32_t i = 0; i < 40; ++i) {
         rr7::start_spu_task(setup(i % 32));
@@ -233,6 +259,21 @@ void syscall(uint32_t number, Cpu& c) {
 
 void group() {
     Cpu c;
+    const auto import_image = [&](uint32_t image, uint32_t file) {
+        c.r[3] = image, c.r[4] = file;
+        for (const auto& entry : rr7::spu_imports()) {
+            if (std::string_view(entry.name) != "sys_spu_image_import") continue;
+            entry.handler(c);
+            return c.r[3];
+        }
+        check(false, "missing SPU image import");
+        return uint64_t{0};
+    };
+    rr7::store32(0x2200, 0xfeedu);
+    check(import_image(0x2200, 0x30000) == 0x80010007u && rr7::load32(0x2200) == 0xfeedu,
+          "an invalid imported SPU executable leaves the descriptor untouched");
+    check(import_image(UINT32_MAX - 7, kGroupProgram) == rr7::kEfault,
+          "an imported image needs a complete output descriptor");
     // The group: one thread, priority 100, its attribute's name "g".
     rr7::store32(0x2000, 2), rr7::store32(0x2004, 0x2100), rr7::store32(0x2008, 0);
     std::memcpy(memory.data() + 0x2100, "g", 2);
@@ -240,16 +281,42 @@ void group() {
     syscall(170, c);
     check(c.r[3] == rr7::kOk, "a group is made");
     const uint32_t group_id = rr7::load32(0x2010);
-    rr7::store32(0x2208, kGroupProgram);  // the image's third word: the ELF's address
     for (uint32_t i = 0; i < 4; ++i) rr7::store64(0x2300 + 8 * i, 7 + i);
+    rr7::store32(0x2208, 0x30000);
+    c.r[3] = 0x2014, c.r[4] = group_id, c.r[5] = 1, c.r[6] = 0x2200, c.r[7] = 0, c.r[8] = 0x2300;
+    syscall(172, c);
+    check(c.r[3] == rr7::kEinval, "an invalid image cannot reserve a thread in the group");
+    check(import_image(0x2200, kGroupProgram) == rr7::kOk, "import the group's SPU executable");
     c.r[3] = 0x2014, c.r[4] = group_id, c.r[5] = 1, c.r[6] = 0x2200, c.r[7] = 0, c.r[8] = 0x2300;
     syscall(172, c);
     check(c.r[3] == rr7::kOk, "a thread is made");
     const uint32_t thread_id = rr7::load32(0x2014);
+    const auto bind = [&](uint32_t queue, uint32_t number) {
+        c.r[3] = thread_id, c.r[4] = queue, c.r[5] = number;
+        syscall(193, c);
+        return c.r[3];
+    };
+    const auto unbind = [&](uint32_t number) {
+        c.r[3] = thread_id, c.r[4] = number;
+        syscall(194, c);
+        return c.r[3];
+    };
+    check(bind(0, 7) == rr7::kEsrch, "binding a missing queue fails");
+    check(bind(1, 7) == rr7::kEinval, "a PPU queue cannot be bound to an SPU thread");
+    check(bind(2, 7) == rr7::kOk && bind(2, 8) == rr7::kEbusy && bind(3, 7) == rr7::kEbusy, "queue IDs and numbers are unique within a thread");
+    check(unbind(8) == rr7::kEsrch && unbind(7) == rr7::kOk, "unbind only removes an existing slot");
+    for (uint32_t i = 0; i < 32; ++i) check(bind(i + 2, i) == rr7::kOk, "a queue slot is available");
+    check(bind(34, 32) == rr7::kEagain && unbind(3) == rr7::kOk && bind(34, 32) == rr7::kOk, "a released slot can be used after capacity is reached");
     for (uint32_t run = 0; run < 2; ++run) {
         c.r[3] = group_id;
         syscall(173, c);
         check(c.r[3] == rr7::kOk, "the group starts");
+        c.r[3] = thread_id, c.r[4] = 0, c.r[5] = UINT32_MAX - 3, c.r[6] = 4;
+        syscall(182, c);
+        check(c.r[3] == rr7::kEfault, "a local-store read requires room for the full result");
+        c.r[3] = group_id, c.r[4] = UINT32_MAX - 1, c.r[5] = 0;
+        syscall(178, c);
+        check(c.r[3] == rr7::kEfault, "a group join rejects an incomplete output without blocking");
         c.r[3] = thread_id, c.r[4] = 41 + run;
         syscall(190, c);
         check(c.r[3] == rr7::kOk, "a word to the thread's mailbox");
@@ -258,9 +325,75 @@ void group() {
         // Its one thread's exit (2: every thread exited), then the group's (1) with the status the thread gave.
         check(c.r[3] == rr7::kOk && rr7::load32(0x2400) == 2 - run && rr7::load32(0x2404) == (run ? 43u : 0u), "the group ends as its thread ended it");
     }
+    const auto start = [&] {
+        c.r[3] = group_id;
+        syscall(173, c);
+        check(c.r[3] == rr7::kOk, "the joined group can restart");
+    };
+    const auto send_word = [&](uint32_t word) {
+        c.r[3] = thread_id, c.r[4] = word;
+        syscall(190, c);
+        check(c.r[3] == rr7::kOk, "a mailbox word is accepted");
+    };
+    const auto join = [&] {
+        c.r[3] = group_id, c.r[4] = 0, c.r[5] = 0;
+        syscall(178, c);
+        check(c.r[3] == rr7::kOk, "the group ends");
+    };
+    for (unsigned operation = 0; operation < 3; ++operation) {
+        MailboxTest mailbox{operation};
+        mailbox_test = &mailbox;
+        start();
+        const unsigned writes = operation == 0 ? 5 : 2;
+        for (unsigned word = 1; word <= writes; ++word) send_word(word);
+        mailbox.ready.count_down();
+        c.r[3] = group_id, c.r[4] = 0x2400, c.r[5] = 0x2404;
+        syscall(178, c);
+        if (operation == 0) {
+            check(c.r[3] == rr7::kOk && rr7::load32(0x2404) == 6, "a write to a full mailbox replaces its newest word");
+        } else {
+            check(c.r[3] == rr7::kOk && rr7::load32(0x2404) == rr7::kEbusy + 1,
+                  "event send and receive report BUSY when their answer would collide with pending mail");
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        start();
+        std::latch waiting(1);
+        std::thread observer([&] {
+            join_waiting = &waiting;
+            Cpu caller;
+            caller.r[3] = group_id, caller.r[4] = 0x2400, caller.r[5] = 0x2404;
+            syscall(178, caller);
+            check(caller.r[3] == rr7::kOk && rr7::load32(0x2400) == 1 && rr7::load32(0x2404) == 43,
+                  "a waiter observes the run it joined even when the group restarts");
+        });
+        waiting.wait();
+        send_word(42);
+        join();
+        start();
+        send_word(41);
+        join();
+        observer.join();
+    }
     c.r[3] = group_id;
     syscall(171, c);
     check(c.r[3] == rr7::kOk, "the group is destroyed");
+
+    c.r[3] = 0x2010, c.r[4] = 2, c.r[5] = 100, c.r[6] = 0x2000;
+    syscall(170, c);
+    check(c.r[3] == rr7::kOk, "a two-thread group is made");
+    const uint32_t partial = rr7::load32(0x2010);
+    for (const auto expected : {rr7::kOk, rr7::kEbusy}) {
+        c.r[3] = 0x2014, c.r[4] = partial, c.r[5] = 1, c.r[6] = 0x2200, c.r[7] = 0, c.r[8] = 0x2300;
+        syscall(172, c);
+        check(c.r[3] == expected, "a thread number can only be initialized once per group");
+    }
+    c.r[3] = partial;
+    syscall(173, c);
+    check(c.r[3] == rr7::kEstat, "a group cannot start with missing threads");
+    c.r[3] = partial;
+    syscall(171, c);
+    check(c.r[3] == rr7::kOk, "an incomplete group can be destroyed");
 }
 
 void bench() {
@@ -295,6 +428,10 @@ std::span<const qilin::rt::LiftedSpuProgram> spu_programs() { return programs; }
 uint64_t send_event(uint32_t, const Event&) { return kOk; }
 uint64_t receive_event(uint32_t, Event&) { return kEinval; }
 bool event_queue_exists(uint32_t) { return true; }
+uint32_t event_queue_type(uint32_t queue) {
+    if (!queue) return 0;
+    return queue == 1 ? kEventQueuePpu : kEventQueueSpu;
+}
 uint32_t spurs_port_queue(uint32_t, uint32_t) { return 0; }
 void spurs_task_exited(const SpuTaskSetup&, uint32_t status) {
     check(status == 0, "a task ends with status 0");
@@ -304,7 +441,10 @@ void spurs_task_exited(const SpuTaskSetup&, uint32_t status) {
 }
 void spurs_task_wait_signal(const SpuTaskSetup&) {}
 // The scheduler (kernel_sched.cpp): the test's threads hold no core token.
-bool holds_core() { return false; }
+bool holds_core() {
+    if (join_waiting) std::exchange(join_waiting, nullptr)->count_down();
+    return false;
+}
 void give_up_core() {}
 void take_core() {}
 uint32_t trace::name(const char*) { return 1; }

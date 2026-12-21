@@ -10,6 +10,7 @@
 
 #include "archive.hpp"
 #include "content.hpp"
+#include "json_text.hpp"
 #include "self.hpp"
 #include "sfo.hpp"
 #include "sha256.hpp"
@@ -83,28 +84,6 @@ Identity answer(int code, std::string message) {
     i.ok = code == 0;
     i.message = std::move(message);
     return i;
-}
-
-std::string json_string(std::string_view s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        const auto u = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (u < 0x20) {
-            out += std::format("\\u{:04x}", u);
-        } else {
-            out += c;
-        }
-    }
-    return out + "\"";
 }
 
 }  // namespace

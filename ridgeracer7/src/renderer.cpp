@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -842,11 +843,19 @@ void add_draw_stat(std::atomic<uint64_t>& counter, uint64_t amount) {
 // A texture's texels are decoded the same way, into the place its upload takes in the arena (texture_layout, on the RSX's
 // thread, checks it and places its levels; decode_texels, which can't fail, is the job): when new scenery comes into view
 // a frame decodes 15 MB of them, which on the RSX's thread alone made two frames late.
+template <typename Number>
+Number worker_option(const char* variable, Number fallback) {
+    const char* const asked = std::getenv(variable);
+    if (!asked) return fallback;
+    Number value = 0;
+    const auto end = asked + std::strlen(asked);
+    const auto parsed = std::from_chars(asked, end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) fatal("%s is a nonnegative integer, not \"%s\"", variable, asked);
+    return value;
+}
+
 uint64_t vertex_job_bytes() {
-    static const uint64_t bytes = [] {
-        const char* const asked = std::getenv("RR7_VERTEX_JOB_BYTES");
-        return asked ? std::strtoull(asked, nullptr, 10) : uint64_t{4096};
-    }();
+    static const auto bytes = worker_option("RR7_VERTEX_JOB_BYTES", uint64_t{4096});
     return bytes;
 }
 class VertexJobs {
@@ -862,8 +871,7 @@ public:
     bool on() {
         std::call_once(started_, [this] {
             const unsigned cores = std::thread::hardware_concurrency();
-            const char* const asked = std::getenv("RR7_VERTEX_JOBS");  // (a development aid: the workers' number, 0 for none)
-            const unsigned n = asked ? static_cast<unsigned>(std::strtoul(asked, nullptr, 10)) : cores <= 2 ? 0 : std::clamp(cores / 4, 1u, 3u);
+            const unsigned n = worker_option("RR7_VERTEX_JOBS", cores <= 2 ? 0u : std::clamp(cores / 4, 1u, 3u));
             for (unsigned i = 0; i < n; ++i) std::thread([this] {
                 profile_host_thread("vertex jobs");
                 raise_frame_thread("vertex jobs");

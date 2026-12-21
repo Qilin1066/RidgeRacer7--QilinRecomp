@@ -146,6 +146,20 @@ inline std::expected<std::vector<std::string>, std::string> disc_files(
             if (name.starts_with('/') || name == ".." || name.starts_with("../") ||
                 name.find("/../") != std::string::npos || name.ends_with("/.."))
                 return std::unexpected("a track outside the disc image's folder (" + name + ")");
+            if (name.ends_with('/') || name.ends_with("/."))
+                return std::unexpected(std::string("a track must name a separate regular file"));
+            std::string normalized;
+            for (std::string_view rest = name; !rest.empty();) {
+                const auto slash = rest.find('/');
+                const auto part = rest.substr(0, slash);
+                if (!part.empty() && part != ".") {
+                    if (!normalized.empty()) normalized.push_back('/');
+                    normalized.append(part);
+                }
+                if (slash == rest.npos) break;
+                rest.remove_prefix(slash + 1);
+            }
+            name = std::move(normalized);
         }
         while (name.starts_with("./")) name.erase(0, 2);
         if (name.empty() || name == "." || name.ends_with('/') || name.ends_with("/.") || name == own)

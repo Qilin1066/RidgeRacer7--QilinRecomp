@@ -1,5 +1,6 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
 #include "qilin/host/vulkan.hpp"
+#include "vulkan_list.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -142,10 +143,10 @@ void set_environment(const char* name, const char* value) {
 }
 
 bool has_extension(VkPhysicalDevice pd, const char* name) {
-    uint32_t n = 0;
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
-    std::vector<VkExtensionProperties> ext(n);
-    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, ext.data());
+    std::vector<VkExtensionProperties> ext;
+    if (detail::vulkan_list(ext, [&](uint32_t* count, VkExtensionProperties* entries) {
+            return vkEnumerateDeviceExtensionProperties(pd, nullptr, count, entries);
+        }) != VK_SUCCESS) return false;
     for (const auto& e : ext)
         if (std::strcmp(e.extensionName, name) == 0) return true;
     return false;
@@ -232,11 +233,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     // iPadOS) may not offer the loader's extension: asked for only if offered
     // (as Toy Commander's, Punch-Out's and Mario Kart Double Dash's).
     {
-        uint32_t count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
-        std::vector<VkExtensionProperties> offered(count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &count, offered.data());
-        offered.resize(count);
+        std::vector<VkExtensionProperties> offered;
+        check(detail::vulkan_list(offered, [](uint32_t* count, VkExtensionProperties* entries) {
+            return vkEnumerateInstanceExtensionProperties(nullptr, count, entries);
+        }), "vkEnumerateInstanceExtensionProperties");
         const auto offers = [&](const char* wanted) {
             for (const VkExtensionProperties& e : offered)
                 if (std::strcmp(e.extensionName, wanted) == 0) return true;
@@ -267,12 +267,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 
     // The first device with 1.3, the features, a queue for graphics (and the
     // surface), preferring a discrete GPU, then an integrated one.
-    uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
-    std::vector<VkPhysicalDevice> devices(n);
-    // (Fewer the second time, a GPU unplugged between the calls: the rest of the list was null handles, given to the driver.)
-    if (vkEnumeratePhysicalDevices(g.instance, &n, devices.data()) < 0) n = 0;
-    devices.resize(n);
+    std::vector<VkPhysicalDevice> devices;
+    check(detail::vulkan_list(devices, [&](uint32_t* count, VkPhysicalDevice* entries) {
+        return vkEnumeratePhysicalDevices(g.instance, count, entries);
+    }), "vkEnumeratePhysicalDevices");
     std::string rejected;
     int best_score = -1;
     for (VkPhysicalDevice pd : devices) {

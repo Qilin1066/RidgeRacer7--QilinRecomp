@@ -16,6 +16,7 @@ namespace {
 std::mutex mutex;
 std::condition_variable changed;
 bool first_entered = false, release_first = false, barrier_entered = false, slow_entered = false, release_slow = false;
+bool dump_threw = false;
 unsigned reads = 0;
 std::string first_name, barrier_name;
 std::string corrupt_name;
@@ -41,12 +42,22 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         pixels.assign(256, 0xffffffffu);
         return true;
     }
+    if (file.filename().string().starts_with("6x2_")) {
+        width = 6;
+        height = 2;
+        pixels.assign(12, 0xffffffffu);
+        return true;
+    }
     width = height = 1;
     pixels = {file.parent_path().filename() == "load" ? 0xffffffffu : 0xff000000u};
     return true;
 }
 NewPng save_new_png(const std::filesystem::path& path, uint32_t, uint32_t, const uint32_t*, std::string&) {
     std::unique_lock lock(mutex);
+    if (path.filename() == "failed.png" && !dump_threw) {
+        dump_threw = true;
+        throw std::filesystem::filesystem_error("the fixture's first write failed", std::make_error_code(std::errc::io_error));
+    }
     if (path.filename() == slow_name) {
         slow_entered = true, changed.notify_all();
         changed.wait(lock, [] { return release_slow; });
@@ -68,6 +79,12 @@ int main(int argc, char** argv) {
     struct Cleanup { fs::path root; ~Cleanup() { std::error_code e; fs::remove_all(root,e); } } cleanup{root};
     fs::create_directories(root / "load");
     for (unsigned i = 1; i <= 4; ++i) std::ofstream(root / "load" / rr7::pack_name(1,1,i)) << "mock image";
+#ifdef _WIN32
+    const auto unreadable_name = root / "load" / (std::wstring(1, static_cast<wchar_t>(0xd800)) + L".png");
+    if (std::ofstream invalid{unreadable_name}; invalid) invalid.put('x');
+    const auto unreadable_folder = root / "load" / std::wstring(1, static_cast<wchar_t>(0xd801));
+    if (fs::create_directory(unreadable_folder, ec)) std::ofstream(unreadable_folder / "misnamed.png").put('x');
+#endif
     first_name = rr7::pack_name(1,1,1); barrier_name = rr7::pack_name(1,1,4);
     int failures = 0;
     rr7::TexturePacks packs;
@@ -123,6 +140,7 @@ int main(int argc, char** argv) {
     }
     check(rr7::pack_hash("00001x02_000000000000000A.PNG", w, h, hash) && w == 1 && h == 2 && hash == 10,
           "valid alternate pack name could not be read");
+    check(rr7::pack_hash("1x2_000000000000000a.Png", w, h, hash), "PNG extensions are accepted regardless of capitalization");
     std::vector<uint32_t> mip_pixels{0xff000000, 0xffffffff, 0xff000000, 0xffffffff};
     const auto before = mip_pixels;
     check(!rr7::mip_chain(mip_pixels, 4, 1, 4) && !rr7::mip_chain(mip_pixels, 3, 1, 1) && mip_pixels == before,
@@ -135,6 +153,13 @@ int main(int argc, char** argv) {
     check(rr7::mip_chain(color_rows, 6, 2, 2) && color_rows.size() == 15 &&
           color_rows[12] == 0x18293a4b && color_rows[13] == 0x6040804d && color_rows[14] == 0xf1020304,
           "vector mip pixels and scalar tail must round every channel independently");
+    std::vector<uint32_t> odd_columns{0, 0, 0xffffffffu};
+    check(rr7::mip_chain(odd_columns, 3, 1, 2) && odd_columns.back() == 0x55555555u,
+          "a 3x1 mip must include the last column in its pixel average");
+    std::vector<uint32_t> odd_rows{0, 0, 0xffffffffu, 0, 0};
+    check(rr7::mip_chain(odd_rows, 1, 5, 3) && odd_rows[5] == 0x33333333u &&
+          odd_rows[6] == 0x33333333u && odd_rows[7] == 0x33333333u,
+          "a 1x5 mip must split the middle row evenly between the two output pixels");
 
     const std::string duplicate = rr7::pack_name(1, 1, 6);
     {
@@ -203,6 +228,22 @@ int main(int argc, char** argv) {
     check(retried && !packs.retry_dump("dropped.png") && !packs.dumps_dropped(),
           "a dump dropped while the writer was behind wasn't tried again once it caught up, or was more than once");
 
+    packs.dump("failed.png", 1, 1, {0xffffffffu});
+    packs.dump("after-failure.png", 1, 1, {0xffffffffu});
+    {
+        std::unique_lock lock(mutex);
+        check(changed.wait_for(lock, 5s, [] { return std::ranges::find(writes, "after-failure.png") != writes.end(); }),
+              "a texture dump exception stopped subsequent writes");
+    }
+    packs.reload(); (void)packs.update();
+    check(packs.want_dump("failed.png"), "reload did not clear the failed dump marker");
+    packs.dump("failed.png", 1, 1, {0xffffffffu});
+    {
+        std::unique_lock lock(mutex);
+        check(changed.wait_for(lock, 5s, [] { return std::ranges::find(writes, "failed.png") != writes.end(); }),
+              "the failed dump did not succeed on retry");
+    }
+
     // A replacement larger than the GPU's images is refused when read (its image couldn't be made).
     const std::string huge = rr7::pack_name(16, 16, 7), small = rr7::pack_name(1, 1, 8);
     std::ofstream(root / "load" / huge) << "mock huge image";
@@ -218,6 +259,19 @@ int main(int argc, char** argv) {
     }
     check(packs.ready(small) && !packs.ready(huge), "a replacement larger than the GPU's images was kept to draw");
     packs.set_most_side(0);
+
+    const std::string rectangular = rr7::pack_name(6, 2, 9);
+    std::ofstream(root / "load" / rectangular) << "mock rectangular image";
+    packs.reload(); (void)packs.update();
+    if (!wait_for_index(rectangular)) return 2;
+    (void)packs.replacement(rectangular, true);
+    for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(rectangular) && std::chrono::steady_clock::now() < until;) {
+        std::this_thread::sleep_for(1ms);
+        (void)packs.update();
+    }
+    const auto* mipped = packs.replacement(rectangular, true);
+    check(mipped && mipped->levels == 3 && mipped->pixels.size() == 16,
+          "a non-power-of-two replacement lost its 3x1 and 1x1 mip levels");
 
     // Past the budget, the replacements drawn longest ago are let go, and read again when next drawn.
     std::vector<std::string> kept;

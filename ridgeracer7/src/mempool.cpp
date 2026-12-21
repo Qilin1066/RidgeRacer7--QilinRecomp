@@ -53,7 +53,9 @@ void sys_mempool_create(Cpu& c) {
         pool->first = static_cast<uint32_t>(first);
         pool->block_size = static_cast<uint32_t>(stride);
         pool->blocks = static_cast<uint32_t>(1 + (end - first - block_size) / stride);
-        store32(out, g_pools.add(std::move(pool)));
+        const auto id = g_pools.add(std::move(pool));
+        if (!id) { c.r[3] = kEnomem; return; }
+        store32(out, id);
     } catch (const std::bad_alloc&) {
         c.r[3] = kEnomem;
         return;

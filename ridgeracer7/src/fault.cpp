@@ -6,12 +6,15 @@
 // (on Windows the console closes with the game, so the file is what is
 // left to read). An exception nothing caught (std::terminate) is reported
 // the same way.
+// Each report line is flushed as it is written. Exit without flushing other
+// streams, which may be blocked in the thread that was interrupted.
 //
 // The functions are found from the host's return addresses: a lifted
 // function is host code, so the table of lifted functions, sorted by host
 // address, names the function each return address is in.
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +23,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -71,27 +75,38 @@ bool watch_fault(uint32_t guest) {
     if (!g_watching.load(std::memory_order_relaxed)) return false;
     const uint32_t page = guest_page_size();
     if (guest / page != g_watch_address / page) return false;
+    const uint64_t from = uint64_t{guest} / page * page;
+    if (!protect_read_only(from, from + page, false)) return false;
     const Cpu* cpu = current_cpu();
     g_last_writer = uint64_t{current_thread()} << 32 | (cpu ? cpu->pc : 0u);
-    const uint64_t from = uint64_t{guest} / page * page;
-    protect_read_only(from, from + page, false);
     return true;
 }
 
 void start_write_watch() {
     const char* text = std::getenv("RR7_WATCH_WRITES");
     if (!text) return;
-    g_watch_address = static_cast<uint32_t>(std::strtoul(text, nullptr, 16));
+    std::string_view address(text);
+    if (address.starts_with("0x") || address.starts_with("0X")) address.remove_prefix(2);
+    const auto end = address.data() + address.size();
+    const auto parsed = std::from_chars(address.data(), end, g_watch_address, 16);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        qilin::rt::fatal("RR7_WATCH_WRITES requires a 32-bit hexadecimal address. Received \"%s\".", text);
+    const uint32_t page = guest_page_size();
+    if (g_watch_address % page > page - sizeof(uint32_t))
+        qilin::rt::fatal("RR7_WATCH_WRITES requires the word at %08x to fit in one guest page.", g_watch_address);
     g_watching = true;
-    std::thread([] {
-        const uint32_t page = guest_page_size();
+    std::thread([page] {
         const uint64_t from = uint64_t{g_watch_address} / page * page;
         // (Not before the RSX's memory is set up: the page isn't the game's until then.)
         while (rsx_setup().io_size == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         uint32_t last = 0, writes_seen = 0;
         uint64_t last_writer = 0;
         for (;;) {
-            protect_read_only(from, from + page, true);
+            if (!protect_read_only(from, from + page, true)) {
+                g_watching = false;
+                qilin::rt::log("(watch) the host could not protect the page at %08x", g_watch_address);
+                return;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const uint32_t now = load32(g_watch_address);
             const uint64_t writer = g_last_writer.load();
@@ -233,7 +248,6 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, pc, function, &context, &handler_data, &establisher, nullptr);
     }
     print_guest_stack(frames, count);
-    std::fflush(nullptr);
     std::_Exit(70);
 }
 
@@ -267,7 +281,6 @@ void on_signal(int signal, siginfo_t* info, void*) {
     for (int i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
     print_guest_stack(frames, static_cast<size_t>(count));
 #endif
-    std::fflush(nullptr);
     std::_Exit(70);
 }
 
@@ -309,7 +322,6 @@ void install() {
     describe(what.c_str(), 0, false);
     uintptr_t frames[62];
     print_guest_stack(frames, capture_frames(frames, std::size(frames)));
-    std::fflush(nullptr);
     std::_Exit(70);
 }
 

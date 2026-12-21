@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 
@@ -50,6 +52,18 @@ std::atomic<unsigned> g_stops{0};
 std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
 #endif
 
+[[noreturn]] void report_start_error(int report, int error) {
+    ssize_t written;
+    do written = write(report, &error, sizeof error);
+    while (written < 0 && errno == EINTR);
+    _exit(127);
+}
+
+bool clear_regular_output(int fd) {
+    struct stat status{};
+    return fstat(fd, &status) == 0 && (!S_ISREG(status.st_mode) || ftruncate(fd, 0) == 0);
+}
+
 }  // namespace
 
 std::string describe_command(const Command& command) {
@@ -80,33 +94,49 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     for (std::string& a : args_text) argv.push_back(a.data());
     argv.push_back(nullptr);
 
+    std::map<std::string_view, std::string_view, std::less<>> overrides;
+    for (const auto& [name, value] : command.environment) overrides.insert_or_assign(name, value);
     std::vector<std::string> env_text;
     for (char** e = environ; e && *e; ++e) {
         const std::string_view entry(*e);
-        bool replaced = false;
-        for (const auto& [name, value] : command.environment)
-            if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
-        if (!replaced) env_text.emplace_back(entry);
+        if (!overrides.contains(entry.substr(0, entry.find('=')))) env_text.emplace_back(entry);
     }
-    for (const auto& [name, value] : command.environment) env_text.push_back(name + "=" + value);
+    for (const auto& [name, value] : overrides) {
+        std::string entry(name);
+        entry.push_back('=');
+        entry.append(value);
+        env_text.push_back(std::move(entry));
+    }
     std::vector<char*> envp;
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);
 
-    // A program that can't be started leaves its logs as they were (the last run's errors are
-    // what the player needs then), as on Windows, which empties them only once it has started.
+    // Check the program before opening the logs. Existing logs are cleared only after the child has
+    // configured both outputs and entered the requested working directory.
     {
         std::filesystem::path program = command.exe;
         if (program.is_relative() && !command.cwd.empty()) program = command.cwd / program;
-        if (access(program.c_str(), X_OK) != 0) {
-            const int e = errno;
-            return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
+        struct stat status{};
+        int error = 0;
+        if (stat(program.c_str(), &status) != 0) error = errno;
+        else if (!S_ISREG(status.st_mode)) error = EACCES;
+        else if (access(program.c_str(), X_OK) != 0) error = errno;
+        if (error) return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(error));
+    }
+    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : 0);
+    const auto input = command.in.empty() ? std::filesystem::path("/dev/null") : command.in;
+    if (!command.in.empty()) {
+        for (const auto* output : {&command.out, &command.err}) {
+            std::error_code ec;
+            if (!output->empty() && std::filesystem::equivalent(input, *output, ec))
+                return std::unexpected("command output refers to its input file");
         }
     }
-    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_TRUNC);
-    // Standard input is /dev/null, never the launcher's own (as on Windows).
-    const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    if (in < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
+    const int in = open(input.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) {
+        const int error = errno;
+        return std::unexpected("can't open " + input.string() + ": " + std::strerror(error));
+    }
     const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(command.out.c_str(), flags, 0644);
     if (out < 0) {
         const int e = errno;
@@ -114,7 +144,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         return std::unexpected("can't write " + (command.out.empty() ? std::string("/dev/null") : command.out.string()) + ": " + std::strerror(e));
     }
     int err = out;
-    if (!command.err.empty() && command.err != command.out) {
+    std::error_code alias_error;
+    if (!command.err.empty() && command.err != command.out &&
+        (command.out.empty() || !std::filesystem::equivalent(command.err, command.out, alias_error))) {
         err = open(command.err.c_str(), flags, 0644);
         if (err < 0) {
             const int e = errno;
@@ -149,8 +181,15 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         if (err != out) close(err);
         return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
     }
-    fcntl(report[0], F_SETFD, FD_CLOEXEC);
-    fcntl(report[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(report[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(report[1], F_SETFD, FD_CLOEXEC) < 0) {
+        const int e = errno;
+        close(report[0]);
+        close(report[1]);
+        close(in);
+        close(out);
+        if (err != out) close(err);
+        return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
+    }
 #endif
 
     const pid_t parent = getpid();
@@ -165,21 +204,17 @@ std::expected<Process, std::string> Process::start(const Command& command) {
 #endif
         }
         if (command.low_priority) setpriority(PRIO_PROCESS, 0, 10);
-        dup2(in, 0);
-        dup2(out, 1);
-        dup2(err, 2);
+        if (dup2(in, 0) < 0 || dup2(out, 1) < 0 || dup2(err, 2) < 0)
+            report_start_error(report[1], errno);
         // dup2 onto itself (a launcher started with 0, 1 or 2 closed, so open() gave it out)
         // keeps close-on-exec: the program would start without it.
-        for (int fd = 0; fd <= 2; ++fd) fcntl(fd, F_SETFD, 0);
-        if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
-            const int e = errno;
-            (void)!write(report[1], &e, sizeof e);
-            _exit(127);
-        }
+        for (int fd = 0; fd <= 2; ++fd)
+            if (fcntl(fd, F_SETFD, 0) < 0) report_start_error(report[1], errno);
+        if (!cwd.empty() && chdir(cwd.c_str()) != 0) report_start_error(report[1], errno);
+        if (!command.append && (!clear_regular_output(1) || (err != out && !clear_regular_output(2))))
+            report_start_error(report[1], errno);
         execve(exe.c_str(), argv.data(), envp.data());
-        const int e = errno;
-        (void)!write(report[1], &e, sizeof e);
-        _exit(127);
+        report_start_error(report[1], errno);
     }
     (void)parent;
     const int fork_errno = errno;
@@ -202,8 +237,15 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     ssize_t got;
     do got = read(report[0], &child_errno, sizeof child_errno);
     while (got < 0 && errno == EINTR);
+    const int read_error = errno;
     close(report[0]);
     Process p(pid);
+    if (got != 0 && got != static_cast<ssize_t>(sizeof child_errno)) {
+        p.terminate();
+        p.wait();
+        return std::unexpected("can't read the startup result for " + command.exe.filename().string() + ": " +
+                               std::strerror(got < 0 ? read_error : EIO));
+    }
     if (got == static_cast<ssize_t>(sizeof child_errno)) {
         p.wait();
         return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(child_errno));

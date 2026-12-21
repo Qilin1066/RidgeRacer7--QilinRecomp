@@ -26,6 +26,10 @@ bool refuse_allocation = false;
 std::atomic<bool> paused{true}, parked{false};
 std::atomic<uint32_t> live_queue{0}, deliveries{0};
 constexpr uint64_t key = 0x123456789abcdef0;
+enum class QuickPause { inactive, requested, first_block, second_block, checked };
+std::atomic quick_pause{QuickPause::inactive};
+qilin::host::AudioOut* watched_output = nullptr;  // used on the mixer thread
+size_t queued_on_resume = 0;
 
 void check(bool condition, const char* message) {
     if (condition) return;
@@ -91,8 +95,15 @@ void store64(uint32_t at, uint64_t value) {
     store32(at, static_cast<uint32_t>(value >> 32));
     store32(at + 4, static_cast<uint32_t>(value));
 }
-bool pause_requested() { return paused.load(); }
+bool pause_requested() { return paused.load() || quick_pause == QuickPause::requested; }
 bool hold_while_paused(HoldPoint) {
+    if (quick_pause == QuickPause::requested) {
+        // The release arrived after the fade but before the mixer could park.
+        check(wait_for([] { return watched_output->queue_depth() == size_t{0}; }), "host audio drains after the fade");
+        watched_output->stop_device_for_test();
+        quick_pause = QuickPause::first_block;
+        return false;
+    }
     parked = true;
     while (paused) std::this_thread::yield();  // (std::atomic::wait isn't there before macOS 11)
     parked = false;
@@ -100,12 +111,34 @@ bool hold_while_paused(HoldPoint) {
 }
 uint32_t event_queue_by_key(uint64_t number) { return number == key ? live_queue.load() : 0; }
 uint64_t send_event(uint32_t queue, const Event&) {
+    if (quick_pause == QuickPause::first_block) quick_pause = QuickPause::second_block;
+    else if (quick_pause == QuickPause::second_block) {
+        // The mixer has submitted exactly one block since the fade.
+        queued_on_resume = watched_output->queued_frames();
+        quick_pause = QuickPause::checked;
+    }
     if (queue == live_queue && queue != 0) { ++deliveries; return 0; }
     return 0x80010005;
 }
 }  // namespace rr7
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "quick-pause") {
+        paused = false;
+        rr7::set_audio_output([] {
+            auto out = std::make_unique<qilin::host::AudioOut>(48000);
+            check(out->playing(), "the dummy output starts");
+            watched_output = out.get();
+            return out;
+        });
+        live_queue = 5;
+        check(call("cellAudioInit") == 0 && call("cellAudioSetNotifyEventQueue", key) == 0, "start the audio mixer");
+        check(wait_for([] { return deliveries.load() >= 4; }), "the mixer submits audio before the pause");
+        quick_pause = QuickPause::requested;
+        check(wait_for([] { return quick_pause == QuickPause::checked; }) && queued_on_resume > rr7::audio::kBlockSamples,
+              "a quickly released pause primes the host queue on the first resumed block");
+        std::_Exit(0);
+    }
     if (argc > 1 && std::string_view(argv[1]) == "failed-output") {
         rr7::set_audio_output([]() -> std::unique_ptr<qilin::host::AudioOut> {
             throw std::runtime_error("test audio device refused to open");

@@ -77,6 +77,40 @@ class PipelineSeedTest(unittest.TestCase):
         self.assertEqual(stopped.exception.code, 2)
         self.assertEqual(target.read_text(encoding="utf-8"), "kept")
 
+    def test_empty_journal_leaves_the_seed(self):
+        target, journal = (self.root / name for name in ("seed.inc", "empty.keys"))
+        target.write_text("kept", encoding="utf-8")
+        journal.write_bytes(seed.GX_HEADER.pack(b"POPKEYS1", 13, 70))
+        output = StringIO()
+        with patch.object(sys, "argv", ["make_pipeline_seed.py", str(target), str(journal)]), redirect_stderr(output):
+            self.assertEqual(seed.main(gx_shape=(13, 70)), 1)
+        self.assertIn("no complete pipeline records", output.getvalue())
+        self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_output_cannot_replace_a_journal_or_version_header(self):
+        header, journal = (self.root / name for name in ("pipelines.hpp", "sample.keys"))
+        version = "constexpr uint32_t kPipelineKeyVersion = 2;\n"
+        record = bytes(range(64))
+        original = seed.RR7_HEADER.pack(b"RR7PKEYS", 2, 1, seed.fnv64(record)) + record
+        for target in (journal, header):
+            with self.subTest(target=target), redirect_stderr(StringIO()) as output:
+                header.write_text(version, encoding="utf-8")
+                journal.write_bytes(original)
+                with patch.object(sys, "argv", ["make_pipeline_seed.py", str(target), str(journal)]):
+                    self.assertEqual(seed.main(version_header=header), 1)
+                self.assertIn("would replace an input", output.getvalue())
+                self.assertEqual(journal.read_bytes(), original)
+                self.assertEqual(header.read_text(encoding="utf-8"), version)
+
+    def test_version_uses_the_declaration(self):
+        header = self.root / "pipelines.hpp"
+        header.write_text("// kPipelineKeyVersion = 1;\ninline constexpr uint32_t kPipelineKeyVersion = 2;\n", encoding="utf-8")
+        self.assertEqual(seed.version_from(header), 2)
+        for bad in ("0", "4294967296"):
+            header.write_text(f"constexpr uint32_t kPipelineKeyVersion = {bad};\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "positive 32-bit"):
+                seed.version_from(header)
+
 
 if __name__ == "__main__":
     unittest.main()

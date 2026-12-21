@@ -56,8 +56,8 @@ void start() {
         qilin::rt::fatal("RR7_TRACE is <first flip>-<last flip>, the last after the first (it is \"%s\")", asked);
     const char* const events = std::getenv("RR7_TRACE_EVENTS");
     g_buffer.capacity = uint64_t{8} << 20;
-    if (events && (!decimal(events, g_buffer.capacity) || g_buffer.capacity > SIZE_MAX / sizeof(Event)))
-        qilin::rt::fatal("RR7_TRACE_EVENTS must be a valid event count (it is \"%s\")", events);
+    if (events && (!decimal(events, g_buffer.capacity) || g_buffer.capacity == 0 || g_buffer.capacity > SIZE_MAX / sizeof(Event)))
+        qilin::rt::fatal("RR7_TRACE_EVENTS must be a positive event count in range (it is \"%s\")", events);
     try {
         g_buffer.events = new Event[static_cast<size_t>(g_buffer.capacity)];
     } catch (const std::bad_alloc&) {
@@ -74,7 +74,7 @@ void at_flip(uint64_t flip) {
         auto waiting = State::waiting;
         g_buffer.state.compare_exchange_strong(waiting, State::recording);
     }
-    note(Kind::Flip, 0, static_cast<uint32_t>(flip));
+    note(Kind::Flip, static_cast<uint32_t>(flip >> 32), static_cast<uint32_t>(flip));
 }
 
 void finish_flip(uint64_t flip) {

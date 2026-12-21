@@ -231,5 +231,18 @@ int main(int argc, char** argv) {
            call(loop, {handle, 1}) == 0 && call(stream, {handle, work, work + 4, work + 8}) == 0 &&
            guest_word(work + 8) == looped.data && guest_word(work) == buffer + looped.data + 128,
            "Initial read-ahead past the loop end is rewound to the decoder's restart frame");
+    expect(call(append, {handle, 32}) == 0 && call(loop, {handle, 0}) == 0 &&
+           call(stream, {handle, work, work + 4, work + 8}) == 0 &&
+           guest_word(work + 8) == looped.data + 128 && guest_word(work) == buffer + looped.data + 128,
+           "Disabling a loop discards read-ahead from its restart and resumes at the original tail");
+    for (size_t frame = 0; frame < 4; ++frame) looped.bytes[looped.data + frame * 64] = 0xff;
+    expect(setup(looped.bytes, looped.bytes.size()) == 0 && call(create, {handle}) == 0,
+           "Open the same track fully in memory");
+    for (int frame = 0; frame < 2; ++frame)
+        expect(call(decode, {handle, out, samples, finished, left}) == api_failed, "Advance through the fixture's undecodable frames");
+    expect(call(loop, {handle, 1}) == unset_loop &&
+           call(decode, {handle, out, samples, finished, left}) == api_failed,
+           "Enabling a loop after its end reports an error and leaves the original tail playable");
+    expect(call(destroy, {handle}) == 0, "Release the on-memory decoder");
     for (int index = 1; index < argc; ++index) installed_tracks(argv[index]);
 }

@@ -14,6 +14,7 @@
 // straight to the one woken.
 #include "events.hpp"
 
+#include <new>
 #include <vector>
 
 #include "kernel.hpp"
@@ -56,11 +57,29 @@ struct Queue {
     WaitQueue receivers;      // (while any waits, no event is queued: each goes to one of them)
     EventFifo events;
     uint64_t key = 0;
+    uint32_t type = kEventQueuePpu;
     bool destroyed = false;
 };
 ObjectTable<Queue> g_queues(0x8D000001u);
 std::mutex g_keys_mutex;
 std::map<uint64_t, uint32_t> g_keys;  // a queue's key (if it has one) -> its id
+
+// Called with the key mutex held for named queues.
+uint32_t add_queue(size_t capacity, WakeOrder order, uint32_t type, uint64_t key) {
+    uint32_t id = 0;
+    try {
+        auto queue = std::make_shared<Queue>(capacity);
+        queue->receivers.set_order(order);
+        queue->key = key;
+        queue->type = type;
+        id = g_queues.add(std::move(queue));
+        if (id && key) g_keys.emplace(key, id);
+        return id;
+    } catch (const std::bad_alloc&) {
+        if (id) g_queues.remove(id);
+        return 0;
+    }
+}
 
 struct Port {
     std::mutex mutex;
@@ -137,7 +156,7 @@ void sys_event_queue_create(Cpu& c) {
     // threads) or 2 (for SPU threads). Anything else is EINVAL there, and so here; but a shipped game never asks for it,
     // so each is logged by name too (it is the runtime that has misread the call, more likely than the game).
     const uint32_t protocol = load32(attr), type = load32(attr + 4);
-    if (size <= 0 || size > 127 || (protocol != kSyncFifo && protocol != kSyncPriority) || (type != 1 && type != 2)) {
+    if (size <= 0 || size > 127 || (protocol != kSyncFifo && protocol != kSyncPriority) || (type != kEventQueuePpu && type != kEventQueueSpu)) {
         qilin::rt::log("sys_event_queue_create: size %d, protocol %u, type %u, which the console refuses (EINVAL)", size, protocol, type);
         c.r[3] = kEinval;
         return;
@@ -147,11 +166,9 @@ void sys_event_queue_create(Cpu& c) {
         keys.lock();
         if (g_keys.contains(key)) { c.r[3] = kEexist; return; }
     }
-    auto queue = std::make_shared<Queue>(static_cast<size_t>(size));
-    queue->receivers = WaitQueue(protocol == kSyncFifo ? WakeOrder::Fifo : WakeOrder::Priority);
-    queue->key = key;
-    const uint32_t id = g_queues.add(std::move(queue));
-    if (key) g_keys.emplace(key, id);
+    const auto order = protocol == kSyncFifo ? WakeOrder::Fifo : WakeOrder::Priority;
+    const uint32_t id = add_queue(static_cast<size_t>(size), order, type, key);
+    if (!id) { c.r[3] = kEagain; return; }
     store32(out, id);
     c.r[3] = kOk;
 }
@@ -168,6 +185,10 @@ void sys_event_queue_receive(Cpu& c) {
     const uint64_t timeout = c.r[5];
     if (!queue) {
         c.r[3] = kEsrch;
+        return;
+    }
+    if (queue->type != kEventQueuePpu) {
+        c.r[3] = kEinval;
         return;
     }
     Event event;
@@ -200,10 +221,15 @@ void sys_event_port_create(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
-    auto port = std::make_shared<Port>();
-    port->name = c.r[5];
-    store32(out, g_ports.add(std::move(port)));
-    c.r[3] = kOk;
+    try {
+        auto port = std::make_shared<Port>();
+        port->name = c.r[5];
+        const auto id = g_ports.add(std::move(port));
+        if (id) store32(out, id);
+        c.r[3] = id ? kOk : kEagain;
+    } catch (const std::bad_alloc&) {
+        c.r[3] = kEagain;
+    }
 }
 
 // sys_event_port_destroy(id): not while it is connected.
@@ -299,10 +325,14 @@ constexpr NativeSystemCall kCalls[] = {
 }  // namespace
 
 bool event_queue_exists(uint32_t queue_id) {
+    return event_queue_type(queue_id) != 0;
+}
+
+uint32_t event_queue_type(uint32_t queue_id) {
     const auto queue = g_queues.find(queue_id);
-    if (!queue) return false;
+    if (!queue) return 0;
     const std::lock_guard lock(queue->mutex);
-    return !queue->destroyed;
+    return queue->destroyed ? 0 : queue->type;
 }
 
 uint64_t send_event(uint32_t queue_id, const Event& event) {
@@ -325,8 +355,7 @@ uint64_t receive_event(uint32_t queue_id, Event& event) {
 }
 
 uint32_t make_event_queue(size_t capacity) {
-    auto queue = std::make_shared<Queue>(capacity);
-    return g_queues.add(std::move(queue));
+    return add_queue(capacity, WakeOrder::Fifo, kEventQueuePpu, 0);
 }
 
 void destroy_event_queue(uint32_t id) {

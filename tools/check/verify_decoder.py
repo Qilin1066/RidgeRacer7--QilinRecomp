@@ -113,7 +113,7 @@ def normalise(text):
     parts = text.split(None, 1)
     if not parts:
         return ""
-    return parts[0] if len(parts) == 1 else parts[0] + " " + parts[1].replace(" ", "")
+    return parts[0] if len(parts) == 1 else parts[0] + " " + "".join(parts[1].split())
 
 
 def run_objdump(objdump, words, base):
@@ -133,8 +133,14 @@ def run_objdump(objdump, words, base):
             continue
         # objdump shows a branch target below zero as a 64-bit address; an LV2
         # process's addresses are 32 bits wide, and qilin prints those.
-        result[int(cols[0].strip()[:-1], 16)] = re.sub(r"0xffffffff([0-9a-f]{8})$", r"0x\1", normalise(cols[2]))
-    return [result[base + 4 * i] for i in range(len(words))]
+        address = int(cols[0].strip()[:-1], 16)
+        if address in result:
+            sys.exit(f"{objdump}: duplicate instruction at {address:#x}")
+        result[address] = re.sub(r"0xffffffff([0-9a-f]{8})$", r"0x\1", normalise("\t".join(cols[2:])))
+    try:
+        return [result[base + 4 * i] for i in range(len(words))]
+    except KeyError as error:
+        sys.exit(f"{objdump}: missing instruction at {error.args[0]:#x}")
 
 
 def run_qilin(qilin, words, base):
@@ -147,7 +153,8 @@ def run_qilin(qilin, words, base):
     finally:
         os.unlink(path)
     lines = out.splitlines()
-    assert len(lines) == len(words)
+    if len(lines) != len(words):
+        sys.exit(f"verify_decoder: qilin returned {len(lines)} PPU instructions for {len(words)} words")
     return [normalise(line.split(" ", 2)[2]) for line in lines]
 
 
@@ -207,6 +214,10 @@ def main():
     ap.add_argument("--per-primary", type=int, default=4096, help="sweep: random words per primary opcode")
     ap.add_argument("--show", type=int, default=3, help="examples to print per class of unexplained disagreement")
     args = ap.parse_args()
+    if args.sweep and (args.per_xo < 1 or args.per_primary < 1):
+        ap.error("--per-xo and --per-primary must both be positive for a sweep")
+    if args.show < 0:
+        ap.error("--show must be nonnegative")
     objdump = find_objdump()
     report = collections.Counter()
     unexplained = []
@@ -222,6 +233,8 @@ def main():
                 start = addr
             by_section[start].append((int(word_s, 16), normalise(text)))
             prev = addr
+        if not by_section:
+            sys.exit("verify_decoder: qilin returned no PPU instructions to compare")
         for start, items in by_section.items():
             words = [w for w, _ in items]
             theirs = run_objdump(objdump, words, start)
@@ -236,10 +249,10 @@ def main():
         seeds = sorted({w for w, a, b in zip(words, ours, theirs)
                         if not a.startswith(".long") or not b.startswith(".long")})
         neighbours = sorted({w ^ (1 << bit) for w in seeds for bit in range(32)} - set(words))
-        ours = run_qilin(args.qilin, neighbours, BASE)
-        theirs = run_objdump(objdump, neighbours, BASE)
-        unexplained += compare(neighbours, ours, theirs, BASE, report)
-        words += neighbours
+        if neighbours:
+            ours = run_qilin(args.qilin, neighbours, BASE)
+            theirs = run_objdump(objdump, neighbours, BASE)
+            unexplained += compare(neighbours, ours, theirs, BASE, report)
 
     total = sum(report.values()) + len(unexplained)
     print(f"{total} words: {report['agree_valid']} valid and identical, "

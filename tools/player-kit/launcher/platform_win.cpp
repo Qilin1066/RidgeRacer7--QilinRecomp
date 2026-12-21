@@ -31,6 +31,11 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(widen(utf8)); }
 
 std::string show(const fs::path& path) { return narrow(path.wstring()); }
 
+bool WindowsFilenameLess::operator()(const std::wstring& a, const std::wstring& b) const {
+    const int order = CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE);
+    return order ? order == CSTR_LESS_THAN : a < b;
+}
+
 fs::path long_path(const fs::path& path) {
     // Some filesystem implementations normalize away the verbatim path prefix.
     if (path.native().starts_with(L"\\\\?\\")) return path;
@@ -86,8 +91,10 @@ std::string environment(const char* name) {
 }
 
 fs::path user_data_base() {
-    const std::string base = environment("LOCALAPPDATA");
-    return base.empty() ? fs::path() : from_utf8(base);
+    if (const std::string local = environment("LOCALAPPDATA"); !local.empty()) return from_utf8(local);
+    if (const std::string profile = environment("USERPROFILE"); !profile.empty())
+        return from_utf8(profile) / "AppData" / "Local";
+    return {};
 }
 
 fs::path system_fonts_folder() {
@@ -315,12 +322,14 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
-    // tar.exe takes its arguments in the ANSI code page: a path with other
-    // characters (a Cyrillic or Japanese user name) can't be opened. So it
-    // runs in `into` (its working folder is given as UTF-16) with the archive
-    // relative to it, which beside it is only its own (ASCII) name.
     const fs::path relative = archive.lexically_relative(into);
-    const auto code = run(tool(tar, {"-xf", show(relative.empty() ? archive : relative), "-C", "."}, into, log), cancel);
+    const fs::path& argument = relative.empty() ? archive : relative;
+    // The system tar reads path arguments in the ANSI code page. Open paths that
+    // may lose characters in the launcher and pass the file as standard input.
+    const bool use_input = std::any_of(argument.native().begin(), argument.native().end(), [](wchar_t ch) { return ch > 0x7f; });
+    Command command = tool(tar, {"-xf", use_input ? "-" : show(argument), "-C", "."}, into, log);
+    if (use_input) command.in = archive;
+    const auto code = run(command, cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

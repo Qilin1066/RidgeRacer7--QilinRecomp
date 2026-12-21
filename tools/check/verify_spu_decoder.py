@@ -75,8 +75,14 @@ def run_objdump(objdump, words, base):
         cols = line.split("\t")
         if len(cols) < 3 or not cols[0].strip().endswith(":"):
             continue
-        result[int(cols[0].strip()[:-1], 16)] = normalise("\t".join(cols[2:]))
-    return [result[base + 4 * i] for i in range(len(words))]
+        address = int(cols[0].strip()[:-1], 16)
+        if address in result:
+            sys.exit(f"{objdump}: duplicate instruction at {address:#x}")
+        result[address] = normalise("\t".join(cols[2:]))
+    try:
+        return [result[base + 4 * i] for i in range(len(words))]
+    except KeyError as error:
+        sys.exit(f"{objdump}: missing instruction at {error.args[0]:#x}")
 
 
 def run_qilin(qilin, words, base, lenient=False):
@@ -87,7 +93,8 @@ def run_qilin(qilin, words, base, lenient=False):
     finally:
         os.unlink(path)
     lines = out.splitlines()
-    assert len(lines) == len(words)
+    if len(lines) != len(words):
+        sys.exit(f"verify_spu_decoder: qilin returned {len(lines)} SPU instructions for {len(words)} words")
     return [normalise(line.split(" ", 2)[2]) for line in lines]
 
 
@@ -145,6 +152,10 @@ def main():
     ap.add_argument("--per-opcode", type=int, default=48, help="sweep: random words per 11-bit opcode")
     ap.add_argument("--show", type=int, default=3, help="examples to print per class of unexplained disagreement")
     args = ap.parse_args()
+    if args.sweep and args.per_opcode < 1:
+        ap.error("--per-opcode must be positive for a sweep")
+    if args.show < 0:
+        ap.error("--show must be nonnegative")
     objdump = find_objdump()
     report = collections.Counter()
     unexplained = []
@@ -152,6 +163,8 @@ def main():
     if args.game:
         out = subprocess.run([args.qilin, "spu-insns", args.game], check=True, capture_output=True, text=True).stdout
         words = [int(line.split(" ", 2)[1], 16) for line in out.splitlines() if not line.startswith("#")]
+        if not words:
+            sys.exit("verify_spu_decoder: qilin returned no SPU instructions to compare")
         unexplained += check(args.qilin, objdump, words, report)[0]
     else:
         rng = random.Random(args.seed)

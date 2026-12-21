@@ -22,7 +22,12 @@
 set -euo pipefail
 unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# = 2 ] || { echo "usage: $0 <version> <output folder>" >&2; exit 2; }
-version=$1; out=$(mkdir -p "$2" && cd "$2" && pwd)
+version=$1
+case $version in
+    ""|*/*|*\\*|*[[:cntrl:]]*)
+        echo "build-android-apk: version must be a nonempty label without path separators or control characters" >&2
+        exit 1 ;;
+esac
 root=$(cd "$(dirname "$0")/../.." && pwd)
 here=$root/tools/player-kit
 builds=${QILIN_ANDROID_BUILD:-$root/build-android}
@@ -32,18 +37,23 @@ kit_targets="ridgeracer7_kit qilin"
 
 . "$here/games.sh"
 . "$here/licenses.sh"
-case $version in
-    *[!0-9.]*|"") code=1 ;;  # a development build
-    *) IFS=. read -r major minor patch extra <<< "$version"
-       # (Base 10: a part with a leading zero, 1.08.0, was read as octal and stopped the build; a part over 999 would
-       # make the same code as another version's.)
-       if [ -n "${extra:-}" ] || [ "${#minor}" -gt 3 ] || [ "${#patch}" -gt 3 ]; then
-           echo "build-android-apk: version $version isn't major.minor.patch with minor and patch under 1000" >&2; exit 1
+case $version in  # versions made only of digits and dots are releases
+    *[!0-9.]*) code=1 ;;  # a development build
+    *) if [[ ! $version =~ ^0*([0-9]{1,4})(\.([0-9]{1,3})(\.([0-9]{1,3}))?)?$ ]]; then
+           echo "build-android-apk: invalid numeric version $version" >&2
+           exit 1
        fi
-       code=$(( 10#$major * 1000000 + 10#${minor:-0} * 1000 + 10#${patch:-0} )) ;;
+       # Base 10 keeps components with leading zeroes, such as 1.08.0, valid.
+       code=$(( 10#${BASH_REMATCH[1]} * 1000000 + 10#${BASH_REMATCH[3]:-0} * 1000 + 10#${BASH_REMATCH[5]:-0} ))
+       if (( code < 1 || code > 2147483647 )); then
+           echo "build-android-apk: version $version is outside the Android versionCode range" >&2
+           exit 1
+       fi ;;
 esac
 
-stage=$(mktemp -d)
+# Work on the output filesystem so publishing each complete APK is a rename.
+out=$(mkdir -p "$2" && cd "$2" && pwd)
+stage=$(mktemp -d "$out/.qilin-apk.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 # The Android project for one ABI, built with gradle's tasks: build_apk <abi> <zig> <tasks...>
@@ -80,11 +90,19 @@ build_apk arm64-v8a "$DEVICE_ZIG" assembleRelease
 apks=$stage/project-arm64-v8a/app/build/outputs/apk
 release=$apks/release/app-release.apk
 [ -f "$release" ] || release=$apks/release/app-release-unsigned.apk
-cp "$release" "$out/$PACKAGE-$version-android.apk"
 build_apk x86_64 "$DEVICE_ZIG_X86_64" assembleDebug
-cp "$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk" "$out/$PACKAGE-$version-android-selftest.apk"
-"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$out/$PACKAGE-$version-android.apk"
+selftest=$stage/project-x86_64/app/build/outputs/apk/debug/app-debug.apk
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$release"
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$selftest"
 if [ -n "${QILIN_KEYSTORE:-}" ]; then
-    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$out/$PACKAGE-$version-android.apk"
+    "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$release"
 fi
+release_out=$out/$PACKAGE-$version-android.apk
+selftest_out=$out/$PACKAGE-$version-android-selftest.apk
+if [ -d "$release_out" ] || [ -d "$selftest_out" ]; then
+    echo "build-android-apk: an APK destination is a directory" >&2
+    exit 1
+fi
+mv -fT -- "$release" "$release_out"
+mv -fT -- "$selftest" "$selftest_out"
 ls -l "$out"

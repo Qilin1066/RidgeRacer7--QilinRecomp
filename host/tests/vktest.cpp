@@ -11,6 +11,7 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "../src/swapchain.hpp"
+#include "../src/vulkan_list.hpp"
 
 namespace {
 VkImage counted_image = VK_NULL_HANDLE;
@@ -104,6 +105,10 @@ bool swapchain_capabilities() {
                                           {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     if (swapchain_format(formats, VK_FORMAT_UNDEFINED).format != VK_FORMAT_R8G8B8A8_UNORM ||
         swapchain_format(formats, VK_FORMAT_B8G8R8A8_UNORM).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    const VkSurfaceFormatKHR mixed[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT},
+                                        {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    const auto display = swapchain_format(mixed, VK_FORMAT_B8G8R8A8_UNORM);
+    if (display.format != VK_FORMAT_R8G8B8A8_UNORM || display.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return false;
     // A driver that lists UNDEFINED (any format): a real one is chosen, also the first time (current UNDEFINED).
     const VkSurfaceFormatKHR any[] = {{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     if (swapchain_format(any, VK_FORMAT_UNDEFINED).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
@@ -126,12 +131,12 @@ bool swapchain_capabilities() {
         values[1] = 2;
         return VK_SUCCESS;
     };
-    if (surface_list(items, list) != VK_SUCCESS || items != std::vector<int>{1, 2}) return false;
+    if (vulkan_list(items, list) != VK_SUCCESS || items != std::vector<int>{1, 2}) return false;
     const auto lost = [](uint32_t* count, int* values) {
         *count = 1;
         return values ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
     };
-    return surface_list(items, lost) == VK_ERROR_SURFACE_LOST_KHR && items == std::vector<int>{1, 2};
+    return vulkan_list(items, lost) == VK_ERROR_SURFACE_LOST_KHR && items == std::vector<int>{1, 2};
 }
 
 bool vulkan_13_device() {

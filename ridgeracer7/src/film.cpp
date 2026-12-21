@@ -105,6 +105,12 @@ bool film_type(uint32_t address, uint32_t supported) {
     return guest_field(address, 4) && load32(address) == supported;
 }
 
+bool film_callback(uint32_t record) {
+    if (!guest_field(record, 8)) return false;
+    const auto descriptor = load32(record);
+    return guest_field(descriptor, 8) && load32(descriptor) != 0;
+}
+
 uint8_t type_of_coding(uint8_t coding) {
     switch (coding) {
     case 0x1b: return 0;
@@ -296,6 +302,8 @@ void cellPamfReaderGetStreamInfo(Cpu& c) {
 
 constexpr uint64_t kVdecEmpty = 0x80610104u;
 constexpr uint64_t kVdecArgument = 0x80610101u, kVdecSequence = 0x80610102u, kVdecAu = 0x80610105u;
+constexpr uint64_t kVdecBusy = 0x80610103u;
+constexpr uint64_t kVdecFatal = 0x80610180u;
 // The demultiplexer's argument error (*as recalled*): what a stream call on a handle never given gets. The game's film
 // player resets and disables both its stream slots when a film ends, the sound one too when it was never enabled, and
 // doesn't look at the answer.
@@ -304,6 +312,7 @@ constexpr uint64_t kDmuxArgument = 0x80610201u;
 // empty is 0x80610104: to be confirmed against RPCS3*).
 constexpr uint64_t kDmuxEmpty = 0x80610204u;
 constexpr uint64_t kDmuxSequence = 0x80610202u, kDmuxFatal = 0x80610205u;
+constexpr uint64_t kDmuxBusy = 0x80610203u;
 constexpr size_t kInfoSlots = 64;
 
 static_assert(std::has_single_bit(kInfoSlots));
@@ -363,13 +372,15 @@ uint32_t ring_room(Es& e, uint32_t size) {
 
 // One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
 // if the stream resets while waiting, and copy it under the lock before running the guest callback.
-void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
-    if (e.memory_size < 16 || size > e.memory_size - 16)
-        fatal("a film's access unit of %u bytes, larger than its stream's memory (%u)", size, e.memory_size);
+bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
+    if (e.memory_size < 16 || size > e.memory_size - 16) {
+        qilin::rt::log("(film) an access unit of %u bytes exceeds its stream's buffer (%u)", size, e.memory_size);
+        return false;
+    }
     uint32_t at = 0;
     const uint32_t reset = e.resets;
     d.changed.wait(lock, [&] { return d.closing || e.disabled || reset != e.resets || (at = ring_room(e, size)) != 0; });
-    if (d.closing || e.disabled || reset != e.resets) return;
+    if (d.closing || e.disabled || reset != e.resets) return true;
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
     const auto slot = e.next_slot++ % kInfoSlots;
@@ -383,10 +394,11 @@ void found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
     lock.unlock();
     callback(cpu, e.callback, d.handle, e.handle, e.message, e.argument);
     lock.lock();
+    return true;
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
-void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
+bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
     input.assign(data, size);
     data = input.data();
     const uint32_t reset = e.resets;
@@ -394,19 +406,22 @@ void cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
         uint8_t* out = nullptr;
         int out_size = 0;
         const int used = av_parser_parse2(e.parser, e.parser_context, &out, &out_size, data, static_cast<int>(size), AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
-        if (used < 0 || static_cast<size_t>(used) > size || (!end && !used && !out_size))
-            fatal("FFmpeg's MPEG video parser did not consume a film's stream");
+        if (used < 0 || static_cast<size_t>(used) > size || (!end && !used && !out_size)) {
+            qilin::rt::log("(film) FFmpeg's MPEG video parser could not consume a film's stream");
+            return false;
+        }
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
-            found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock);
-            if (d.closing || e.disabled || e.resets != reset) return;
+            if (!found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock)) return false;
+            if (d.closing || e.disabled || e.resets != reset) return true;
         }
         if (end && size == 0 && out_size == 0) break;
     }
+    return true;
 }
 
 // The sound stream's new bytes, cut into frames with their headers.
-void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
+bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
     if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
         e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
         e.pending_from = 0;
@@ -416,12 +431,21 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
     size_t at = e.pending_from;
     while (e.pending.size() - at >= 8) {
         const uint8_t* f = e.pending.data() + at;
-        if (f[0] != 0x0f || f[1] != 0xd0) fatal("a film's sound stream has no frame header where one should be");
+        if (f[0] != 0x0f || f[1] != 0xd0) {
+            qilin::rt::log("(film) the audio stream is missing its frame header");
+            e.pending.clear();
+            e.pending_from = 0;
+            return false;
+        }
         const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
         if (e.pending.size() - at < bytes) break;
-        found(cpu, d, e, f, bytes, lock);
+        if (!found(cpu, d, e, f, bytes, lock)) {
+            e.pending.clear();
+            e.pending_from = 0;
+            return false;
+        }
         // (Reset meanwhile: what was pending is gone, and `at` is past its end.)
-        if (d.closing || e.disabled || e.resets != resets) return;
+        if (d.closing || e.disabled || e.resets != resets) return true;
         at += bytes;
     }
     if (at == e.pending.size()) {
@@ -429,6 +453,7 @@ void cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         at = 0;
     }
     e.pending_from = at;
+    return true;
 }
 
 struct ProgramPacket {
@@ -488,9 +513,12 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            if (code == 0xb9) cut(cpu, d, *e, nullptr, 0, true, lock, parser_input);
-            else if (code == 0xbd) cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock);
-            else cut(cpu, d, *e, payload.data(), payload.size(), false, lock, parser_input);
+            const bool ok = code == 0xbd ? cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock)
+                                        : cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input);
+            if (!ok) {
+                streams.clear();
+                return false;
+            }
         }
         streams.clear();
     }
@@ -542,7 +570,7 @@ void cellDmuxQueryAttr(Cpu& c) {
 void cellDmuxOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), resource = static_cast<uint32_t>(c.r[4]), cb = static_cast<uint32_t>(c.r[5]);
     const uint32_t result = static_cast<uint32_t>(c.r[6]);
-    if (!film_type(type, 1) || !guest_field(resource, 4) || !guest_field(cb, 8) || !guest_field(result, 4)) {
+    if (!film_type(type, 1) || !guest_field(resource, 4) || !film_callback(cb) || !guest_field(result, 4)) {
         c.r[3] = kDmuxArgument;
         return;
     }
@@ -591,6 +619,7 @@ void cellDmuxSetStream(Cpu& c) {
     if (d->closing) { c.r[3] = kDmuxSequence; return; }
     const auto address = static_cast<uint32_t>(c.r[4]), size = static_cast<uint32_t>(c.r[5]);
     if (!address || !size || uint64_t{address} + size > (uint64_t{1} << 32)) { c.r[3] = kDmuxArgument; return; }
+    if (!d->chunks.empty()) { c.r[3] = kDmuxBusy; return; }
     d->chunks.push_back({address, size, c.r[7]});
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -606,7 +635,7 @@ void cellDmuxQueryEsAttr(Cpu& c) {
 void cellDmuxEnableEs(Cpu& c) {
     const uint32_t filter = static_cast<uint32_t>(c.r[4]), resource = static_cast<uint32_t>(c.r[5]), cb = static_cast<uint32_t>(c.r[6]);
     const uint32_t result = static_cast<uint32_t>(c.r[8]);
-    if (!guest_field(filter, 16) || !guest_field(resource, 8) || !guest_field(cb, 8) || !guest_field(result, 4)) {
+    if (!guest_field(filter, 16) || !guest_field(resource, 8) || !film_callback(cb) || !guest_field(result, 4)) {
         c.r[3] = kDmuxArgument;
         return;
     }
@@ -758,6 +787,7 @@ struct Decoder {
     uint32_t item = 0;  // the CellVdecPicItem and its CellVdecMpeg2Info, in the runtime's memory
     AVCodecContext* context = nullptr;
     std::deque<Unit> units;  // access units to decode
+    uint32_t pending_units = 0;  // includes the unit currently being decoded
     std::optional<Unit> spare_unit;
     std::deque<Picture> pictures;
     std::vector<Picture> spare_pictures;
@@ -771,6 +801,7 @@ std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
 // holds the film back (its access units wait, and with them the demultiplexer), instead of decoding a whole film ahead.
 constexpr size_t kMostPictures = 4;
+constexpr uint32_t kVideoCommandDepth = 4;
 constexpr size_t kLargestRecycledVideoUnit = 2u << 20;
 
 Picture take_picture_buffer(Decoder& d) {
@@ -808,30 +839,46 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
             d->units.pop_front();
         }
         lock.unlock();
-        if (draining) {
-            if (avcodec_send_packet(d->context, nullptr) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's end");
-        } else {
+        if (!draining) {
             packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
-            if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's MPEG-2 decoder refuses a film's access unit");
         }
-        while (avcodec_receive_frame(d->context, frame) == 0) {
-            if (frame->format != AV_PIX_FMT_YUV420P) fatal("a film's picture in pixel format %d (4:2:0 is taken)", frame->format);
-            if (frame->width <= 0 || frame->height <= 0) fatal("a film's picture has invalid dimensions");
+        const int sent = avcodec_send_packet(d->context, draining ? nullptr : packet);
+        int received = 0;
+        while (sent >= 0 && (received = avcodec_receive_frame(d->context, frame)) == 0) {
+            if (frame->format != AV_PIX_FMT_YUV420P || frame->width <= 0 || frame->height <= 0) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
             const uint32_t width = static_cast<uint32_t>(frame->width), chroma_width = (width + 1) / 2;
             if (!plane_has_rows(*frame, 0, width) || !plane_has_rows(*frame, 1, chroma_width) ||
-                !plane_has_rows(*frame, 2, chroma_width)) fatal("a film's picture has an incomplete video plane");
+                !plane_has_rows(*frame, 2, chroma_width)) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
             Picture p = take_picture_buffer(*d);
-            if (!p) fatal("FFmpeg could not allocate a queued film picture");
+            if (!p) {
+                received = AVERROR(ENOMEM);
+                break;
+            }
             // Preserve the decoder's reference-counted planes until the guest consumes this picture.
             av_frame_move_ref(p.get(), frame);
             out.push_back(std::move(p));
         }
         if (!draining) {
-            if (unit->size() <= kLargestRecycledVideoUnit) {
+            {
                 const std::lock_guard storage_lock(g_mutex);
-                if (!d->spare_unit) d->spare_unit.emplace(std::move(*unit));
+                if (!d->spare_unit && unit->size() <= kLargestRecycledVideoUnit) d->spare_unit.emplace(std::move(*unit));
+                --d->pending_units;
             }
             callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        }
+        if ((sent < 0 && !(draining && sent == AVERROR_EOF)) ||
+            (sent >= 0 && received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
+            qilin::rt::log("(film) MPEG-2 could not decode a video access unit or drain (%d)", sent < 0 ? sent : received);
+            out.clear();
+            av_frame_unref(frame);
+            if (!draining) avcodec_flush_buffers(d->context);
+            callback(cpu, d->callback, d->handle, 3, kVdecFatal, d->argument);
         }
         for (Picture& p : out) {
             {
@@ -870,13 +917,13 @@ std::shared_ptr<Decoder> decoder_of(uint32_t handle) {
 void cellVdecQueryAttr(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), attr = static_cast<uint32_t>(c.r[4]);
     if (!film_type(type, 0) || !guest_field(attr, 16)) { c.r[3] = kVdecArgument; return; }
-    store32(attr, 0x10000), store32(attr + 4, 4), store32(attr + 8, 0), store32(attr + 12, 0);
+    store32(attr, 0x10000), store32(attr + 4, kVideoCommandDepth), store32(attr + 8, 0), store32(attr + 12, 0);
     c.r[3] = kOk;
 }
 // cellVdecOpen(type, CellVdecResource*, CellVdecCb* {function, argument}, uint32_t* handle)
 void cellVdecOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
-    if (!film_type(type, 0) || !guest_field(cb, 8) || !guest_field(result, 4)) { c.r[3] = kVdecArgument; return; }
+    if (!film_type(type, 0) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kVdecArgument; return; }
     auto d = std::make_shared<Decoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(256, 16);
@@ -895,7 +942,7 @@ void cellVdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
-    c.r[3] = d->closing ? kVdecSequence : kOk;
+    c.r[3] = (d->closing || d->ending) ? kVdecSequence : kOk;
 }
 // cellVdecEndSeq(handle): the sequence ends once what was given is decoded; the callback then gets "sequence done" (2).
 // (The European disc's film player calls it; the others close the decoder straight away.)
@@ -903,7 +950,7 @@ void cellVdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
-    if (d->closing) { c.r[3] = kVdecSequence; return; }
+    if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -939,6 +986,7 @@ void cellVdecDecodeAu(Cpu& c) {
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kVdecArgument; return; }
     if (d->closing || d->ending) { c.r[3] = kVdecSequence; return; }
+    if (d->pending_units >= kVideoCommandDepth) { c.r[3] = kVdecBusy; return; }
     if (d->spare_unit && size <= kLargestRecycledVideoUnit) {
         d->spare_unit->assign(guest_memory() + address, size);
         d->units.push_back(std::move(*d->spare_unit));
@@ -946,6 +994,7 @@ void cellVdecDecodeAu(Cpu& c) {
     } else {
         d->units.emplace_back(guest_memory() + address, size);
     }
+    ++d->pending_units;
     d->changed.notify_all();
     c.r[3] = kOk;
 }
@@ -1137,10 +1186,12 @@ void cellVdecGetPicture(Cpu& c) {
 // ---------------------------------------------------------------- cellAdec
 
 constexpr uint64_t kAdecEmpty = 0x80610005u;
+constexpr uint64_t kAdecFatal = 0x80610001u;
 constexpr uint64_t kAdecArgument = 0x80610003u;
 constexpr uint64_t kAdecSequence = 0x80610002u;
+constexpr uint64_t kAdecBusy = 0x80610004u;
 constexpr uint32_t kAtracX = 3;  // the codec type the game opens for its films' sound, with ATRACX's parameters
-constexpr size_t kMostPcm = 8;
+constexpr size_t kSoundQueueDepth = 8;
 
 struct Pcm {
     std::vector<uint8_t> bytes;  // interleaved big-endian floats
@@ -1170,20 +1221,21 @@ Pcm take_pcm_buffer(SoundDecoder& d) {
 }
 
 // The decoder, made at the first frame (its size and channels come from the frame's header).
-void open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
+int open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
     static constexpr int kRates[8] = {32000, 44100, 48000, 0, 0, 0, 0, 0};
     static constexpr int kChannels[8] = {0, 1, 2, 3, 4, 6, 7, 8};
     const int rate = kRates[header[2] >> 5], channels = kChannels[(header[2] >> 2) & 7];
-    if (!rate || !channels) fatal("a film's ATRAC3plus frame with rate code %u and channel configuration %u", header[2] >> 5, (header[2] >> 2) & 7);
+    if (!rate || (channels != 1 && channels != 2 && channels != 6) || static_cast<uint32_t>(channels) != channels_out)
+        return AVERROR_INVALIDDATA;
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_ATRAC3P);
     d.context = codec ? avcodec_alloc_context3(codec) : nullptr;
-    if (!d.context) fatal("FFmpeg's ATRAC3plus decoder can't be made");
+    if (!d.context) return AVERROR(ENOMEM);
     d.context->sample_rate = rate;
     av_channel_layout_default(&d.context->ch_layout, channels);
     d.context->block_align = static_cast<int>(((((header[2] & 3u) << 8) | header[3]) + 1) * 8);
-    if (avcodec_open2(d.context, codec, nullptr) < 0) fatal("FFmpeg's ATRAC3plus decoder can't be opened");
-    if (static_cast<uint32_t>(channels) != channels_out)
-        fatal("a film's sound of %d channels, which the game wants as %u (downmixing isn't provided yet)", channels, channels_out);
+    const int result = avcodec_open2(d.context, codec, nullptr);
+    if (result < 0) avcodec_free_context(&d.context);
+    return result;
 }
 
 // From FFmpeg's planar float channels to the console's interleaved, big-endian words.
@@ -1264,7 +1316,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
     std::vector<Pcm> out;
     for (;;) {
         d->changed.wait(lock, [&] {
-            return d->closing || (!d->units.empty() && d->pcm.size() < kMostPcm) || (d->ending && d->units.empty());
+            return d->closing || (!d->units.empty() && d->pcm.size() < kSoundQueueDepth) || (d->ending && d->units.empty());
         });
         if (d->closing) break;
         if (d->units.empty()) {
@@ -1286,16 +1338,23 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
         d->units.pop_front();
         const uint32_t channels_out = d->channels_out;
         lock.unlock();
-        if (unit.size() < 8 || unit.data()[0] != 0x0f || unit.data()[1] != 0xd0) fatal("a film's sound access unit without its ATS header");
-        if (!d->context) open_atrac(*d, unit.data(), channels_out);
-        packet->data = unit.data() + 8, packet->size = static_cast<int>(unit.size() - 8);
-        if (avcodec_send_packet(d->context, packet) < 0) fatal("FFmpeg's ATRAC3plus decoder refuses a film's frame");
-        while (avcodec_receive_frame(d->context, frame) == 0) {
-            if (frame->format != AV_SAMPLE_FMT_FLTP) fatal("FFmpeg's ATRAC3plus decoder gives sample format %d", frame->format);
+        int sent = AVERROR_INVALIDDATA;
+        if (unit.size() >= 8 && unit.data()[0] == 0x0f && unit.data()[1] == 0xd0) {
+            sent = d->context ? 0 : open_atrac(*d, unit.data(), channels_out);
+            if (sent >= 0) {
+                packet->data = unit.data() + 8, packet->size = static_cast<int>(unit.size() - 8);
+                sent = avcodec_send_packet(d->context, packet);
+            }
+        }
+        int received = 0;
+        while (sent >= 0 && (received = avcodec_receive_frame(d->context, frame)) == 0) {
             const int channels = frame->ch_layout.nb_channels;
             // FFmpeg's planes in the stream's order to the system's (above): for six, L R C Ls Rs LFE to L C R Ls Rs LFE.
-            if (channels != 1 && channels != 2 && channels != 6)
-                fatal("a film's sound of %d channels, whose order isn't known here", channels);
+            if (frame->format != AV_SAMPLE_FMT_FLTP || frame->nb_samples <= 0 ||
+                (channels != 1 && channels != 2 && channels != 6)) {
+                received = AVERROR_INVALIDDATA;
+                break;
+            }
             int from[6] = {0,1,2,3,4,5};
             if (channels == 6) from[1] = 2, from[2] = 1;
             const float* planes[6];
@@ -1306,10 +1365,19 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
             out.push_back(std::move(p));
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done
+        if (sent < 0 || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
+            qilin::rt::log("(film) ATRAC3plus could not decode an audio access unit (%d)", sent < 0 ? sent : received);
+            out.clear();
+            av_frame_unref(frame);
+            if (d->context) avcodec_flush_buffers(d->context);
+            callback(cpu, d->callback, d->handle, 2, kAdecFatal, d->argument);
+            lock.lock();
+            continue;
+        }
         for (Pcm& p : out) {
             {
                 std::unique_lock pcm_lock(g_mutex);
-                d->changed.wait(pcm_lock, [&] { return d->closing || d->pcm.size() < kMostPcm; });
+                d->changed.wait(pcm_lock, [&] { return d->closing || d->pcm.size() < kSoundQueueDepth; });
                 if (d->closing) break;
                 d->pcm.push_back(std::move(p));
             }
@@ -1341,7 +1409,7 @@ void cellAdecQueryAttr(Cpu& c) {
 // cellAdecOpen(type, CellAdecResource*, CellAdecCb* {function, argument}, uint32_t* handle)
 void cellAdecOpen(Cpu& c) {
     const uint32_t type = static_cast<uint32_t>(c.r[3]), cb = static_cast<uint32_t>(c.r[5]), result = static_cast<uint32_t>(c.r[6]);
-    if (!film_type(type, kAtracX) || !guest_field(cb, 8) || !guest_field(result, 4)) { c.r[3] = kAdecArgument; return; }
+    if (!film_type(type, kAtracX) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kAdecArgument; return; }
     auto d = std::make_shared<SoundDecoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
     d->item = allocate(128, 16);
@@ -1362,7 +1430,7 @@ void cellAdecStartSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
-    if (d->closing) { c.r[3] = kAdecSequence; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
     d->channels_out = channels;
     c.r[3] = kOk;
 }
@@ -1371,7 +1439,7 @@ void cellAdecEndSeq(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
-    if (d->closing) { c.r[3] = kAdecSequence; return; }
+    if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
     d->ending = true;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1409,6 +1477,7 @@ void cellAdecDecodeAu(Cpu& c) {
     const auto d = sound_of(static_cast<uint32_t>(c.r[3]));
     if (!d) { c.r[3] = kAdecArgument; return; }
     if (d->closing || d->ending) { c.r[3] = kAdecSequence; return; }
+    if (d->units.size() >= kSoundQueueDepth) { c.r[3] = kAdecBusy; return; }
     d->units.emplace_back(frame, size);
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1454,7 +1523,7 @@ void cellAdecGetPcm(Cpu& c) {
     }
     {
         const std::lock_guard lock(g_mutex);
-        if (!d->closing && !p.bytes.empty() && d->spare_pcm.size() < kMostPcm) d->spare_pcm.push_back(std::move(p));
+        if (!d->closing && !p.bytes.empty() && d->spare_pcm.size() < kSoundQueueDepth) d->spare_pcm.push_back(std::move(p));
     }
     c.r[3] = kOk;
 }

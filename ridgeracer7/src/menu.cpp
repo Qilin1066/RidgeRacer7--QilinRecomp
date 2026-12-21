@@ -331,10 +331,8 @@ void Menu::bind(const Binding& b) {
     note_.clear();
     for (unsigned c = 0; c < kControlCount; ++c) {
         auto& list = s_.controls[c];
-        const auto it = std::find(list.begin(), list.end(), b);
-        if (it == list.end()) continue;
-        if (int(c) != capture_) note_ = binding_label(b, kLayoutKeys) + " moved here from " + control_label(Control(c)) + ".";
-        list.erase(it);
+        if (std::erase(list, b) && int(c) != capture_)
+            note_ = binding_label(b, kLayoutKeys) + " moved here from " + control_label(Control(c)) + ".";
     }
     s_.controls[static_cast<size_t>(capture_)].push_back(b);
     controls_changed_ = true;
@@ -635,7 +633,8 @@ void Menu::controls_page() {
             ImGui::TextUnformatted(control_label(Control(c)));
             ImGui::TableNextColumn();
             if (capture_ == int(c)) {
-                const uint64_t left = capture_until_ > SDL_GetTicks() ? (capture_until_ - SDL_GetTicks() + 999) / 1000 : 0;
+                const uint64_t now = SDL_GetTicks();
+                const uint64_t left = capture_until_ > now ? (capture_until_ - now + 999) / 1000 : 0;
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Press a key, a pad button or click... (Esc: cancel, %u s)",
                                    unsigned(left));
             } else {

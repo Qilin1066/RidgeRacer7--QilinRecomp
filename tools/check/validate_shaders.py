@@ -22,6 +22,29 @@ import subprocess
 import sys
 
 
+def shader_modules(text):
+    entries = re.findall(r"const uint32_t kSpirv(\d+(?:v\d+)?)\[\] = \{([^}]*)\};", text)
+    modules = dict(entries)
+    table = re.findall(r"\{0x([0-9a-f]{16})ull, (true|false), 0x([0-9a-f]{8})u, kSpirv(\d+),([^\n]*)", text)
+    rows = [row[:4] for row in table]
+    indices = {index for _, _, _, index in rows}
+    plain = {key for key in modules if "v" not in key}
+    if not rows or len(entries) != len(modules) or len(indices) != len(rows) or indices != plain:
+        raise ValueError("no shaders found, or a table that doesn't match their declarations")
+    referenced = set(indices)
+    for _, _, _, index, tail in table:
+        for key in re.findall(r"\bkSpirv(\d+(?:v\d+)?)\b", tail):
+            if key.partition("v")[0] != index or key not in modules:
+                raise ValueError(f"the table for kSpirv{index} has an invalid reference to kSpirv{key}")
+            referenced.add(key)
+    if referenced != modules.keys():
+        raise ValueError("a shader variant is missing from the table")
+    for key, body in modules.items():
+        if not re.fullmatch(r"\s*(?:0x[0-9a-f]{8}u\s*,\s*)+", body):
+            raise ValueError(f"kSpirv{key} contains malformed shader words")
+    return modules, rows
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("folder", type=pathlib.Path)
@@ -30,14 +53,13 @@ def main() -> int:
     # (A wrong folder or spirv-val is said, with exit 1, not a traceback.)
     try:
         text = (args.folder / "shaders.cpp").read_text(encoding="utf-8")
-    except OSError as e:
-        print(f"{args.folder / 'shaders.cpp'} can't be read ({e.strerror or e}): give the folder `qilin shaders <game> --out` wrote", file=sys.stderr)
+    except (OSError, UnicodeError) as e:
+        print(f"{args.folder / 'shaders.cpp'} can't be read ({e}): give the folder `qilin shaders <game> --out` wrote", file=sys.stderr)
         return 1
-    modules = dict(re.findall(r"const uint32_t kSpirv(\d+(?:v\d)?)\[\] = \{([^}]*)\};", text))
-    rows = re.findall(r"\{0x([0-9a-f]{16})ull, (true|false), 0x([0-9a-f]{8})u, kSpirv(\d+),", text)
-    plain = [k for k in modules if "v" not in k]
-    if not rows or len(rows) != len(plain):
-        print(f"{args.folder / 'shaders.cpp'}: no shaders found, or a table that doesn't match them", file=sys.stderr)
+    try:
+        modules, rows = shader_modules(text)
+    except ValueError as error:
+        print(f"{args.folder / 'shaders.cpp'}: {error}", file=sys.stderr)
         return 1
     out = args.folder / "spirv"
     try:

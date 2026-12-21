@@ -135,9 +135,10 @@ bool allocate_image(Renderer& renderer, uint64_t pixels) {
 }
 
 bool apply_scale(Font& font, double width, double height) {
+    if (width < 0 || height < 0) return false;
     const double limit = static_cast<double>(std::numeric_limits<FT_F26Dot6>::max());
     const double w = std::round(width * 64), h = std::round(height * 64);
-    if (!std::isfinite(w) || !std::isfinite(h) || w < 0 || h < 0 || w >= limit || h >= limit) return false;
+    if (!std::isfinite(w) || !std::isfinite(h) || w >= limit || h >= limit) return false;
     const auto new_w = static_cast<FT_F26Dot6>(w), new_h = static_cast<FT_F26Dot6>(h);
     for (const auto& face : font.faces) {
         if (FT_Set_Char_Size(face.get(), new_w, new_h, 72, 72)) {

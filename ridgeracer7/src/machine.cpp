@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "import_names.hpp"
@@ -353,8 +355,15 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     trace::start();
     g_log_errors = std::getenv("RR7_ERRORS") != nullptr;
     if (const char* const who = std::getenv("RR7_CALLS")) {
-        g_trace_all = std::string(who) == "all";
-        if (!g_trace_all) g_trace_thread = static_cast<uint32_t>(std::strtoul(who, nullptr, 16));
+        std::string_view thread(who);
+        g_trace_all = thread == "all";
+        if (!thread.empty() && !g_trace_all) {
+            if (thread.starts_with("0x") || thread.starts_with("0X")) thread.remove_prefix(2);
+            const auto end = thread.data() + thread.size();
+            const auto parsed = std::from_chars(thread.data(), end, g_trace_thread, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end)
+                fatal("RR7_CALLS requires \"all\" or a 32-bit hexadecimal thread ID. Received \"%s\".", who);
+        }
     }
     set_current_cpu(&cpu);
     const qilin::rt::GuestFn entry = find_function(elf.entry_code());

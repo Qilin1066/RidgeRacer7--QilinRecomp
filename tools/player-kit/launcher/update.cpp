@@ -35,6 +35,18 @@ fs::path with_suffix(fs::path p, std::string_view suffix) {
 constexpr std::string_view kStagingInfix = ".qilin-update-";
 constexpr std::string_view kKeptFile = "KEPT.txt";
 
+bool staging_name(std::string_view name, std::string_view prefix) {
+    if (!name.starts_with(prefix)) return false;
+    name.remove_prefix(prefix.size());
+    if (name.starts_with('-')) name.remove_prefix(1);  // a signed clock count
+    const auto separator = name.find('-');
+    if (separator == std::string_view::npos) return false;
+    const auto decimal = [](std::string_view value) {
+        return !value.empty() && value.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    return decimal(name.substr(0, separator)) && decimal(name.substr(separator + 1));
+}
+
 // Startup cleanup and a new install may coincide within the launcher. Never destroyed: the
 // cleanup's detached thread may still be retrying (for up to ten seconds) when the launcher
 // closes, and must not lock a mutex or read a set the program's exit has destroyed.
@@ -445,7 +457,7 @@ void clean_after_update(const Kit& kit) {
                     std::vector<fs::path> stale;
                     for (fs::directory_iterator it(long_path(top.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
                         const fs::path sibling = top.parent_path() / it->path().filename();
-                        if (!show(sibling.filename()).starts_with(prefix) || active_staging.contains(sibling)) continue;
+                        if (!staging_name(show(sibling.filename()), prefix) || active_staging.contains(sibling)) continue;
                         std::error_code kept_error;
                         if (fs::symlink_status(long_path(sibling / from_utf8(kKeptFile)), kept_error).type() != fs::file_type::not_found ||
                             (kept_error && kept_error != std::errc::no_such_file_or_directory))
@@ -468,10 +480,10 @@ void clean_after_update(const Kit& kit) {
                     }
                 }
 #endif
-                for (fs::directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
+                for (fs::directory_iterator it(long_path(top), ec), end; !ec && it != end; it.increment(ec)) {
                     const std::string name = show(it->path().filename());
                     // (".qilin-new": an earlier launcher's new launcher, from an update cut short.)
-                    if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new"))) {
+                    if (name.starts_with("Play ") && (name.ends_with(".old") || name.ends_with(".qilin-new")) && plain_file(it->path())) {
                         std::error_code rm;
                         fs::remove(it->path(), rm);
                         if (rm) {

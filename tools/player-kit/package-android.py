@@ -12,18 +12,35 @@ import zipfile
 # x86_64 is the emulator's: CI's self-test APK, which runs without ARM translation.
 ABIS = {
     "arm64-v8a": {"zig": "e7eef14c4b674845fa65bbd6ad0dbf82037f6cb4364db7973ed23579a5fc26c0",
-                  "triple": "aarch64-linux-android", "clang_arch": "aarch64"},
+                  "triple": "aarch64-linux-android", "clang_arch": "aarch64", "elf_machine": 183},
     "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
-               "triple": "x86_64-linux-android", "clang_arch": "x86_64"},
+               "triple": "x86_64-linux-android", "clang_arch": "x86_64", "elf_machine": 62},
 }
+
+
+def ndk_revision(properties):
+    revisions = []
+    for line in properties.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "Pkg.Revision":
+            revisions.append(value.strip())
+    return revisions[0] if len(revisions) == 1 else None
 
 
 def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     spec = ABIS[abi]
+    recompiler = build / "qilin"
+    with recompiler.open("rb") as executable:
+        header = executable.read(64)
+    # ELF64, little endian. The e_type and e_machine fields follow the 16-byte identification.
+    if (len(header) != 64 or header[:6] != b"\x7fELF\x02\x01"
+            or int.from_bytes(header[16:18], "little") not in (2, 3)
+            or int.from_bytes(header[18:20], "little") != spec["elf_machine"]):
+        raise ValueError(f"The recompiler at {recompiler} is not an ELF executable for {abi}.")
     with compiler.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
             raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
-    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
+    if ndk_revision((ndk / "source.properties").read_text(encoding="utf-8")) != "29.0.14206865":
         raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
     # (The Linux host's, by name: a second host's folder or a .DS_Store stopped it with "too many values to unpack".)
     prebuilt = ndk / "toolchains/llvm/prebuilt/linux-x86_64"
@@ -42,14 +59,14 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     native = builder / "jniLibs" / abi
     native.mkdir(parents=True)
     shutil.copy2(compiler, native / "libqilin_clang.so")
-    shutil.copy2(build / "qilin", native / "libqilin_lift.so")
+    shutil.copy2(recompiler, native / "libqilin_lift.so")
     assets = builder / "assets"
     assets.mkdir()
     shutil.copytree(kit / "LICENSES", assets / "licenses")
     shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
     shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
-    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
         for source, prefix in ((kit / "include", "include"),
                                (headers, "clang/include"),
                                (sysroot / "usr/include", "sysroot/usr/include")):
@@ -84,9 +101,17 @@ def main():
     if args.output.exists():
         parser.error("choose a new path for the Android project")
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    source = root / "tools/player-kit/android"
+
+    def ignore_local_gradle_files(folder, names):
+        relative = Path(folder).relative_to(source)
+        if relative == Path("."):
+            return {".gradle", "build", "local.properties"}.intersection(names)
+        return {"build"}.intersection(names) if relative == Path("app") else ()
+
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         kit = Path(temporary) / "project"
-        shutil.copytree(root / "tools/player-kit/android", kit)
+        shutil.copytree(source, kit, ignore=ignore_local_gradle_files)
         shutil.copytree(root / "runtime/include", kit / "include")
         project = args.sdl / "android-project"
         shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
@@ -98,7 +123,11 @@ def main():
             "zipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", encoding="utf-8")
         shutil.copytree(args.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
-        package_device_builder(kit, args.build, args.device_zig, args.ndk, args.abi)
+        try:
+            package_device_builder(kit, args.build, args.device_zig, args.ndk, args.abi)
+        except ValueError as error:
+            parser.error(str(error))
+        (kit / "device-builder/abi.txt").write_text(args.abi + "\n", encoding="utf-8")
         kit.rename(args.output)
     print(args.output)
 

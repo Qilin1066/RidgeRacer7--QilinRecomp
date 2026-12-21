@@ -5,10 +5,13 @@
 #include <initializer_list>
 
 #include "kernel.hpp"
+#include "renderer.hpp"
 
 namespace {
 std::array<uint8_t, 2048> memory{};
 uint64_t now = 0;
+uint32_t write_start = 0;
+uint64_t write_bytes = 0;
 constexpr uint32_t packet = 32, info = 200, capability = 1000;
 
 void check(bool condition, const char* message) {
@@ -44,8 +47,16 @@ namespace rr7 {
 uint8_t* guest_memory() { return memory.data(); }
 uint64_t system_time() { return now; }
 void store32(uint32_t address, uint32_t value) {
+    check(write_bytes && address >= write_start && uint64_t{address} + 4 <= write_start + write_bytes,
+          "controller results must be written under the renderer's guest write guard");
     for (uint32_t i = 0; i < 4; ++i) memory.at(address + i) = static_cast<uint8_t>(value >> (24 - i * 8));
 }
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    check(!write_bytes, "controller writes must not overlap guards");
+    write_start = address;
+    write_bytes = bytes;
+}
+RendererGuestWrite::~RendererGuestWrite() { write_bytes = 0; }
 }
 
 int main() {

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -88,6 +89,7 @@ struct Resolved {
     stdfs::path host;
     bool read_only = true;
     uint64_t error = 0;  // if the path isn't under a mount point
+    bool requires_directory = false;
 };
 
 Resolved resolve(const std::string& path) {
@@ -143,15 +145,25 @@ Resolved resolve(const std::string& path) {
             out.error = kEnoent;
             return out;
         }
-        out.host /= stdfs::path(std::u8string(component.begin(), component.end()));  // UTF-8 on the console
+        try {
+            out.host /= stdfs::path(std::u8string(component.begin(), component.end()));  // UTF-8 on the console
+        } catch (const std::system_error&) {
+            out.error = kEinval;
+            return out;
+        }
     }
     out.read_only = parts[0] != "dev_hdd0";
+    out.requires_directory = names.ends_with('/') || names.ends_with("/.");
     return out;
 }
 
-std::string guest_path(uint32_t address) {
+std::optional<std::string> guest_path(uint32_t address) {
+    if (!address) return std::nullopt;
+    const size_t length = static_cast<size_t>(std::min<uint64_t>(kPathLimit, (uint64_t{1} << 32) - address));
     const char* const p = reinterpret_cast<const char*>(guest_memory() + address);
-    return std::string(p, strnlen(p, kPathLimit));
+    const size_t used = strnlen(p, length);
+    if (used == length && length < kPathLimit) return std::nullopt;
+    return std::string(p, used);
 }
 
 std::FILE* open_host(const stdfs::path& path, const char* mode) {
@@ -195,6 +207,13 @@ uint64_t file_error(int error) {
     }
 }
 
+uint64_t path_status_error(const std::error_code& error) {
+    if (!error || error == std::errc::no_such_file_or_directory) return kEnoent;
+    if (error == std::errc::permission_denied) return kEacces;
+    if (error == std::errc::not_a_directory) return kEnotdir;
+    return kEio;
+}
+
 std::FILE* open_regular(const stdfs::path& path, uint32_t flags) {
     const uint32_t access = flags & kAccessMode;
     int native = access == kReadWrite ? O_RDWR : access == kWriteOnly ? O_WRONLY : O_RDONLY;
@@ -232,7 +251,7 @@ int64_t length_host(std::FILE* file) {
 // A free descriptor, or 0.
 // The `bytes` the game's pointer at `address` points to, inside the guest's 4 GiB (a pointer near its end was written past
 // it, where EFAULT is the answer).
-bool fits(uint32_t address, uint64_t bytes) { return address && uint64_t{address} + bytes <= (uint64_t{1} << 32); }
+bool fits(uint32_t address, uint64_t bytes) { return address && bytes <= (uint64_t{1} << 32) - address; }
 
 uint32_t free_descriptor() {
     for (uint32_t fd = 3; fd < g_handles.size(); ++fd)
@@ -248,6 +267,7 @@ Handle* handle(uint64_t fd, bool directory) {
 
 // CellFsStat: mode, uid, gid (words), then access, modification and change times and the size and block size (8 bytes each), packed.
 void store_stat(uint32_t out, bool directory, uint64_t size, bool read_only) {
+    const RendererGuestWrite write(out, 52);
     std::memset(guest_memory() + out, 0, 52);
     store32(out, (directory ? kDirectory : kRegular) | (read_only ? (directory ? 0555u : 0444u) : (directory ? 0777u : 0666u)));
     // The times are left at 0: the host's file clock is not the calendar's on every host, and the game has not been seen to read them.
@@ -287,8 +307,10 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
 
 // cellFsOpen(path, flags, int* descriptor, argument, its size)
 void cellFsOpen(Cpu& c) {
-    if (!static_cast<uint32_t>(c.r[3]) || !fits(static_cast<uint32_t>(c.r[5]), 4)) { c.r[3] = kEfault; return; }
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!fits(static_cast<uint32_t>(c.r[5]), 4)) { c.r[3] = kEfault; return; }
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const std::string& path = *guest_name;
     const uint32_t flags = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]), argument = static_cast<uint32_t>(c.r[6]);
     const uint64_t argument_size = c.r[7];
     if (flags & ~kKnownFlags) { c.r[3] = kEinval; return; }
@@ -315,9 +337,15 @@ void cellFsOpen(Cpu& c) {
         c.r[3] = kErofs;
         return;
     }
+    const ScopedBlocking blocking;
     std::error_code error;
-    if (stdfs::is_directory(where.host, error)) {
+    const auto status = stdfs::status(where.host, error);
+    if (stdfs::is_directory(status)) {
         c.r[3] = kEisdir;
+        return;
+    }
+    if (where.requires_directory) {
+        c.r[3] = !error && stdfs::exists(status) ? kEnotdir : path_status_error(error);
         return;
     }
     // Reserve a descriptor before any creation/truncation: a failed open
@@ -353,6 +381,7 @@ void cellFsOpen(Cpu& c) {
 
 // cellFsClose(descriptor)
 void cellFsClose(Cpu& c) {
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) {
@@ -447,6 +476,7 @@ void cellFsLseek(Cpu& c) {
     const int64_t offset = static_cast<int64_t>(c.r[4]);
     const uint32_t whence = static_cast<uint32_t>(c.r[5]), out = static_cast<uint32_t>(c.r[6]);
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) {
@@ -467,6 +497,7 @@ void cellFsLseek(Cpu& c) {
 void cellFsFstat(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
     if (!fits(out, 52)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], false);
     if (!h) h = handle(c.r[3], true);
@@ -483,27 +514,25 @@ void cellFsFstat(Cpu& c) {
 
 // cellFsOpendir(path, int* descriptor)
 void cellFsOpendir(Cpu& c) {
-    if (!static_cast<uint32_t>(c.r[3]) || !fits(static_cast<uint32_t>(c.r[4]), 4)) { c.r[3] = kEfault; return; }
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!fits(static_cast<uint32_t>(c.r[4]), 4)) { c.r[3] = kEfault; return; }
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const std::string& path = *guest_name;
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
+    const ScopedBlocking blocking;
     const Resolved where = resolve(path);
     if (where.error) {
         c.r[3] = where.error;
         return;
     }
     std::error_code error;
-    if (!stdfs::exists(where.host, error)) {
-        c.r[3] = kEnoent;
+    const auto status = stdfs::status(where.host, error);
+    if (error || !stdfs::exists(status)) {
+        c.r[3] = path_status_error(error);
         return;
     }
-    if (!stdfs::is_directory(where.host, error)) {
+    if (!stdfs::is_directory(status)) {
         c.r[3] = kEnotdir;
-        return;
-    }
-    const std::lock_guard lock(g_mutex);
-    const uint32_t fd = free_descriptor();
-    if (!fd) {
-        c.r[3] = kEmfile;
         return;
     }
     Handle h;
@@ -513,8 +542,13 @@ void cellFsOpendir(Cpu& c) {
     std::vector<stdfs::directory_entry> found;
     std::vector<std::string> names;
     for (stdfs::directory_iterator it(where.host, error), end; !error && it != end; it.increment(error)) {
+        std::u8string name8;
+        try {
+            name8 = it->path().filename().u8string();
+        } catch (const std::system_error&) {
+            continue;  // A host filename without a UTF-8 spelling cannot be returned to the guest.
+        }
         found.push_back(*it);
-        const auto name8 = it->path().filename().u8string();
         names.emplace_back(name8.begin(), name8.end());
     }
     if (error) { c.r[3] = error == std::errc::permission_denied ? kEacces : kEio; return; }
@@ -529,6 +563,12 @@ void cellFsOpendir(Cpu& c) {
     }
     if (contents)
         qilin::rt::log("the game lists %s: %zu downloadable content file(s): %s%s", path.c_str(), contents, content.c_str(), contents > 8 ? ", ..." : "");
+    const std::lock_guard lock(g_mutex);
+    const uint32_t fd = free_descriptor();
+    if (!fd) {
+        c.r[3] = kEmfile;
+        return;
+    }
     g_handles[fd] = std::move(h);
     store32(out, fd);
     c.r[3] = kOk;
@@ -540,6 +580,7 @@ void cellFsReaddir(Cpu& c) {
     const uint32_t entry = static_cast<uint32_t>(c.r[4]), out = static_cast<uint32_t>(c.r[5]);
     // (The entry's 258 bytes inside the guest's 4 GiB, as every other call's pointers are checked.)
     if (!fits(entry, 258) || !fits(out, 8)) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;
     const std::lock_guard lock(g_mutex);
     Handle* h = handle(c.r[3], true);
     if (!h) {
@@ -547,6 +588,7 @@ void cellFsReaddir(Cpu& c) {
         return;
     }
     if (h->next == h->entries.size()) {
+        const RendererGuestWrite write(out, 8);
         store64(out, 0);
         c.r[3] = kOk;
         return;
@@ -555,10 +597,15 @@ void cellFsReaddir(Cpu& c) {
     const std::string& name = h->names[h->next++];
     if (name.size() > 255) { c.r[3] = kEnametoolong; return; }
     std::error_code error;
-    std::memset(guest_memory() + entry, 0, 258);
-    guest_memory()[entry] = e.is_directory(error) ? 1 : 2;
-    guest_memory()[entry + 1] = static_cast<uint8_t>(name.size());
-    std::memcpy(guest_memory() + entry + 2, name.data(), name.size());
+    const uint8_t type = e.is_directory(error) ? 1 : 2;
+    {
+        const RendererGuestWrite write(entry, 258);
+        std::memset(guest_memory() + entry, 0, 258);
+        guest_memory()[entry] = type;
+        guest_memory()[entry + 1] = static_cast<uint8_t>(name.size());
+        std::memcpy(guest_memory() + entry + 2, name.data(), name.size());
+    }
+    const RendererGuestWrite write(out, 8);
     store64(out, 258);
     c.r[3] = kOk;
 }
@@ -577,9 +624,9 @@ void cellFsClosedir(Cpu& c) {
 
 // cellFsUnlink(path)
 void cellFsUnlink(Cpu& c) {
-    if (!static_cast<uint32_t>(c.r[3])) { c.r[3] = kEfault; return; }
-    const std::string path = guest_path(static_cast<uint32_t>(c.r[3]));
-    const Resolved where = resolve(path);
+    const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
+    if (!guest_name) { c.r[3] = kEfault; return; }
+    const Resolved where = resolve(*guest_name);
     if (where.error) {
         c.r[3] = where.error;
         return;
@@ -589,12 +636,17 @@ void cellFsUnlink(Cpu& c) {
         return;
     }
     std::error_code error;
-    if (!stdfs::exists(where.host, error)) {
-        c.r[3] = kEnoent;
+    const auto status = stdfs::symlink_status(where.host, error);
+    if (error || !stdfs::exists(status)) {
+        c.r[3] = path_status_error(error);
         return;
     }
-    if (stdfs::is_directory(where.host, error)) {
+    if (stdfs::is_directory(status)) {
         c.r[3] = kEisdir;
+        return;
+    }
+    if (where.requires_directory) {
+        c.r[3] = kEnotdir;
         return;
     }
     if (stdfs::remove(where.host, error)) c.r[3] = kOk;

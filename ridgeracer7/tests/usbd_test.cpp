@@ -16,11 +16,13 @@ constexpr std::string_view init = "cellUsbdInit", end = "cellUsbdEnd",
                            add = "cellUsbdRegisterLdd", extra = "cellUsbdRegisterExtraLdd",
                            remove_ldd = "cellUsbdUnregisterLdd", remove_extra = "cellUsbdUnregisterExtraLdd";
 
-uint64_t call(std::string_view name, uint32_t operations = 0) {
+uint64_t call(std::string_view name, uint32_t operations = 0, uint16_t vendor = 0, uint16_t product = 0) {
     for (const auto& item : rr7::usbd_imports()) {
         if (name != item.name) continue;
         rr7::Cpu cpu{};
         cpu.r[3] = operations;
+        cpu.r[4] = vendor;
+        cpu.r[5] = product;
         item.handler(cpu);
         return cpu.r[3];
     }
@@ -40,11 +42,16 @@ int main() {
            call(end) == not_initialized, "Exposing an uninitialized bus");
     expect(call(init) == 0 && call(init) == already_initialized, "USB initialization errors");
     expect(call(add) == invalid_param && call(remove_ldd, driver + 1) == invalid_param, "Invalid driver address");
-    expect(call(add, driver) == 0 && call(extra, driver) == already_registered, "Both registration imports share the driver table");
-    expect(call(extra, second_driver) == 0 && call(remove_extra, driver) == 0 &&
-           call(remove_ldd, driver) == not_found && call(remove_ldd, second_driver) == 0, "Drivers unregister by exact identity");
-    expect(call(add, driver) == 0 && call(end) == 0 && call(init) == 0 &&
-           call(remove_ldd, driver) == not_found, "Shutdown discards driver registrations");
+    expect(call(extra, driver, 0x046d, 0xc293) == 0 && call(extra, driver, 0x046d, 0xc294) == 0,
+           "Two USB products can share one driver operations table");
+    expect(call(extra, driver, 0x046d, 0xc293) == already_registered && call(extra, driver, 0x1234, 0xc293) == 0,
+           "An extra driver is unique by operations, vendor and product");
+    expect(call(add, driver) == 0 && call(extra, second_driver, 0x046d, 0xc293) == 0, "Ordinary drivers and other operations tables register independently");
+    expect(call(remove_extra, driver) == 0 && call(remove_extra, driver) == 0 && call(remove_extra, driver) == 0 &&
+           call(remove_extra, driver) == not_found && call(remove_ldd, driver) == 0 && call(remove_extra, second_driver) == 0,
+           "Each unregister call removes one matching registration and preserves other drivers");
+    expect(call(add, driver) == 0 && call(extra, driver, 0x046d, 0xc294) == 0 && call(end) == 0 && call(init) == 0 &&
+           call(remove_ldd, driver) == not_found && call(remove_extra, driver) == not_found, "Shutdown discards both kinds of driver registration");
 
     std::array<uint64_t, 8> results{};
     // (A counter and std::thread, not std::barrier and std::jthread: neither is there for macOS 10.15.)

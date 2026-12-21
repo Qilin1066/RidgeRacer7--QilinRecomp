@@ -155,11 +155,18 @@ int test_command_line(const fs::path& qilin_exe) {
     if (failures) std::println(stderr, "  qilin identify said: {}", json);
     // A name that isn't there is told apart (so the case above did find the folder).
     CHECK(run_program(qilin_exe, {"identify", game / u8"\u4fdd", "--json"}, out) == 2);
+    CHECK(run_program(qilin_exe, {"identify", game, "--build", "--json"}, out) == 2);
+    CHECK(has(file_text(out), "--build needs a name after it"));
 
     // A file read and one written (--json), both named by arguments.
     const fs::path info = root / u8"info \u4fdd\u5b58 \u00e9.json";
     CHECK(run_program(qilin_exe, {"info", game / "PS3_GAME" / "PARAM.SFO", "--json", info}, root / "info.txt") == 0);
     CHECK(has(file_text(info), "\"TITLE_ID\": \"BLUS30001\""));
+    const fs::path malformed = root / "malformed" / "PARAM.SFO";
+    write(malformed, make_sfo({{"TITLE", "Ridge \xff"}, {"TITLE_ID", "BLUS30001"}}));
+    CHECK(run_program(qilin_exe, {"info", malformed, "--json", info}, root / "info.txt") == 0);
+    CHECK(has(file_text(info), "\"TITLE\": \"Ridge \\ufffd\""));
+    CHECK(run_program(qilin_exe, {"info", game / "absent.sfo", "--json", "--files"}, root / "info.txt") == 2);
     if (failures) std::println(stderr, "  qilin info said: {}", file_text(root / "info.txt"));
 
     // lift's output folder (--out), the program found in the game folder.
@@ -203,6 +210,19 @@ int main(int argc, char** argv) {
         CHECK(has(i.message, "the right game folder"));
         const std::string json = to_json(i);
         CHECK(has(json, "\"ok\": true") && has(json, "\"id\": \"BLUS30001\""));
+    }
+    {
+        const auto canonical = game / "PS3_GAME" / "USRDIR" / "EBOOT.elf";
+        const auto alternate = canonical.parent_path() / "eboot.ELF";
+        if (!fs::exists(alternate)) {  // case-sensitive filesystem
+            fs::rename(canonical, alternate);
+            const auto alternate_only = find_game(game);
+            CHECK(alternate_only && alternate_only->elf == alternate);
+            write(canonical, elf);
+            const auto preferred = find_game(game);
+            CHECK(preferred && preferred->elf == canonical);
+            fs::remove(alternate);
+        }
     }
     // The program's hash is of its segments: what lies outside them (the zeros RPCS3 writes there) doesn't count.
     {
@@ -421,6 +441,9 @@ int main(int argc, char** argv) {
         CHECK(files && !flash_candidates(*files).empty());
     }
     // A JSON string keeps quotes, backslashes and control characters escaped.
+    CHECK(has(to_json(Identity{0, true, "valid \xc3\xa9 wrong \xed\xa0\x80", "", "", "truncated \xe2\x82"}),
+              "valid \xc3\xa9 wrong \\ufffd\\ufffd\\ufffd"));
+    CHECK(has(to_json(Identity{0, true, "", "", "", "truncated \xe2\x82"}), "truncated \\ufffd\\ufffd"));
     CHECK(to_json(Identity{2, false, "a \"b\"\\", "", "", "x\ny"}) ==
           "{\"ok\": false, \"title\": \"a \\\"b\\\"\\\\\", \"id\": \"\", \"version\": \"\", \"message\": \"x\\ny\"}");
     std::error_code ec;

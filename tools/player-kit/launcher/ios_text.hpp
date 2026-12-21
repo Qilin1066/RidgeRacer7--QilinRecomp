@@ -107,6 +107,7 @@ public:
         std::string name;
         bool empty = false;
         if (!open_tag(name, empty) || name != "plist") return std::unexpected(std::string("plist: no <plist> element"));
+        if (empty) return std::unexpected(std::string("plist: missing root value"));
         json::Value v;
         if (empty) return std::unexpected(std::string("plist: missing root value"));
         if (!value(v, 0)) return std::unexpected(error_);
@@ -129,14 +130,18 @@ private:
     void space() {
         while (at_ < s_.size() && (s_[at_] == ' ' || s_[at_] == '\t' || s_[at_] == '\n' || s_[at_] == '\r')) ++at_;
     }
+    bool skip_comment() {
+        const auto end = s_.find("-->", at_ + 4);
+        if (end == std::string_view::npos) return stop("unterminated XML comment");
+        at_ = end + 3;
+        return true;
+    }
     // Spaces, comments, <?...?> and <!DOCTYPE ...>.
     void skip_prolog() {
         for (;;) {
             space();
             if (s_.substr(at_, 4) == "<!--") {
-                const std::size_t end = s_.find("-->", at_ + 4);
-                if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
-                at_ = end + 3;
+                if (!skip_comment()) { at_ = s_.size(); return; }
             } else if (s_.substr(at_, 2) == "<?") {
                 const std::size_t end = s_.find("?>", at_ + 2);
                 if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
@@ -191,8 +196,17 @@ private:
             out += static_cast<char>(0x80 | (cp & 0x3F));
         }
     }
-    // The text up to the next '<', entities decoded.
+    // Comments can occur between text runs. Keep the whitespace on both sides.
     bool text(std::string& out) {
+        for (;;) {
+            if (!text_run(out)) return false;
+            if (s_.substr(at_, 4) != "<!--") return true;
+            if (!skip_comment()) return false;
+        }
+    }
+
+    // A run up to the next markup, with entities decoded.
+    bool text_run(std::string& out) {
         const std::size_t end = s_.find('<', at_);
         if (end == std::string_view::npos) return stop("text that never ends");
         const std::string_view raw = s_.substr(at_, end - at_);
@@ -519,6 +533,9 @@ inline std::vector<RemoteFile> parse_remote_files(std::string_view text) {
     std::vector<RemoteFile> out;
     const auto doc = json::parse(text);
     if (!doc) return out;
+    const auto* info = doc->find("info");
+    const auto* outcome = info ? info->find("outcome") : nullptr;
+    if (outcome && (!outcome->is_string() || outcome->string != "success")) return out;
     const json::Value* result = doc->find("result");
     if (!result) return out;
     const auto walk = [&](const auto& self, const json::Value& v, int depth) -> void {
@@ -529,14 +546,15 @@ inline std::vector<RemoteFile> parse_remote_files(std::string_view text) {
             if (name.empty()) name = v.string_or("name", "");
             const json::Value* size = v.find("size");
             if (!size || !size->is_number()) size = v.find("fileSize");
-            if (!name.empty() && size && size->is_number() && std::isfinite(size->number) && size->number >= 0 &&
+            if (v.string_or("type", "") != "directory" && !name.empty() && size && size->is_number() &&
+                std::isfinite(size->number) && size->number >= 0 &&
                 size->number <= 9007199254740991.0 && std::floor(size->number) == size->number) {
                 std::string p(name);
                 while (p.starts_with("./")) p.erase(0, 2);
                 while (p.starts_with('/')) p.erase(0, 1);
-                if (p.empty() || p == ".." || p.starts_with("../") || p.ends_with("/..") || p.find("/../") != std::string::npos ||
-                    std::ranges::any_of(p, [](unsigned char c) { return c < 32; })) return;
-                out.push_back({std::move(p), static_cast<std::uint64_t>(size->number)});
+                const bool parent_reference = p == ".." || p.starts_with("../") || p.ends_with("/..") || p.find("/../") != std::string::npos;
+                if (!p.empty() && p != "." && !parent_reference && !std::ranges::any_of(p, [](unsigned char c) { return c < 32; }))
+                    out.push_back({std::move(p), static_cast<std::uint64_t>(size->number)});
             }
             for (const json::Member& m : v.members) self(self, m.value, depth + 1);
         } else if (v.is_array()) {
@@ -922,9 +940,33 @@ inline bool matches_transfer(const Install& before, std::string_view fingerprint
 }
 
 inline std::string format_install(const Install& i) {
-    return "installed=" + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
-           "\nteam=" + i.team + "\ndevice=" + i.device + "\ndevice_name=" + i.device_name + "\nbundle_id=" + i.bundle_id + "\napp=" + i.app +
-           "\ndisc=" + i.disc + "\ntransfer_fingerprint=" + i.transfer_fingerprint + "\nwithout=" + i.without + "\n";
+    const std::string_view fields[] = {i.team, i.device, i.device_name, i.bundle_id, i.app, i.disc, i.transfer_fingerprint, i.without};
+    const bool quoted = std::ranges::any_of(fields, [](std::string_view value) {
+        return trim(value) != value || std::ranges::any_of(value, [](unsigned char c) { return c < 32; });
+    });
+    // Use quoted fields when a value would change during line parsing.
+    const auto field = [quoted](std::string_view value) {
+        if (!quoted) return std::string(value);
+        constexpr std::string_view hex = "0123456789abcdef";
+        std::string out = "\"";
+        for (const unsigned char c : value) {
+            if (c < 32) {
+                out += "\\u00";
+                out += hex[c >> 4];
+                out += hex[c & 15];
+            } else {
+                if (c == '"' || c == '\\') out += '\\';
+                out += static_cast<char>(c);
+            }
+        }
+        out += '"';
+        return out;
+    };
+    const std::string prefix = quoted ? "format=2\ninstalled=" : "installed=";
+    return prefix + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
+           "\nteam=" + field(i.team) + "\ndevice=" + field(i.device) + "\ndevice_name=" + field(i.device_name) +
+           "\nbundle_id=" + field(i.bundle_id) + "\napp=" + field(i.app) + "\ndisc=" + field(i.disc) +
+           "\ntransfer_fingerprint=" + field(i.transfer_fingerprint) + "\nwithout=" + field(i.without) + "\n";
 }
 
 inline std::optional<Install> parse_install(std::string_view text) {
@@ -932,6 +974,17 @@ inline std::optional<Install> parse_install(std::string_view text) {
     const auto get = [&](std::string_view key) {
         const auto it = v.find(key);
         return it == v.end() ? std::string() : it->second;
+    };
+    const std::string format = get("format");
+    if (!format.empty() && format != "2") return std::nullopt;
+    bool valid = true;
+    const auto field = [&](std::string_view key) -> std::string {
+        std::string value = get(key);
+        if (format.empty() || value.empty()) return value;
+        auto decoded = json::parse(value);
+        if (decoded && decoded->is_string()) return std::move(decoded->string);
+        valid = false;
+        return {};
     };
     const auto number = [&](std::string_view key) -> std::optional<std::int64_t> {
         const std::string s = get(key);
@@ -947,14 +1000,15 @@ inline std::optional<Install> parse_install(std::string_view text) {
     i.installed = *installed;
     i.expires = *expires;
     i.short_lived = get("short_lived") == "1";
-    i.team = get("team");
-    i.device = get("device");
-    i.device_name = get("device_name");
-    i.bundle_id = get("bundle_id");
-    i.app = get("app");
-    i.disc = get("disc");
-    i.transfer_fingerprint = get("transfer_fingerprint");
-    i.without = get("without");
+    i.team = field("team");
+    i.device = field("device");
+    i.device_name = field("device_name");
+    i.bundle_id = field("bundle_id");
+    i.app = field("app");
+    i.disc = field("disc");
+    i.transfer_fingerprint = field("transfer_fingerprint");
+    i.without = field("without");
+    if (!valid) return std::nullopt;
     return i;
 }
 

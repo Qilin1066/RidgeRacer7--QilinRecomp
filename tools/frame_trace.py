@@ -15,6 +15,7 @@ import collections
 import csv
 import heapq
 import math
+from pathlib import Path
 import struct
 import sys
 
@@ -105,9 +106,9 @@ class Frames:
                 break
             i += 1
 
-    def put(self, part, t, amount):
-        """An amount of the frame the flip just before `t` handed on (the interval that flip ends)."""
-        i = bisect.bisect_right(self.flips, t) - 2
+    def put(self, part, flip_index, amount):
+        """An amount for the interval ending at the flip that emitted it."""
+        i = flip_index - 1
         if 0 <= i < len(self.sums):
             self.sums[i][part] += amount
 
@@ -134,7 +135,7 @@ def main():
     for e in events():
         if e[4] == 9 and e[1] == RSX:
             flips.append(e[0])
-            flip_numbers.append(e[3])
+            flip_numbers.append((e[2] << 32) | e[3])
     if len(flips) < 2:
         sys.exit("fewer than two flips in the trace")
     fr = Frames(flips)
@@ -154,6 +155,7 @@ def main():
     task_open = {}
     spu_busy = {}
     waits_by_object = collections.Counter()
+    flip_index = -1
 
     def thread_label(t):
         if t == RSX:
@@ -190,6 +192,12 @@ def main():
             if overlap > 0:
                 holders_time[(thread, holder)] += overlap
 
+    def count_call(thread, entry, leave):
+        key, arg, since = entry
+        elapsed = min(leave, end) - max(since, start)
+        if elapsed > 0:
+            waits_by_object[(thread, call_name(key), arg)] += elapsed
+
     for (tm, thread, key, arg, kind, flags) in events():
         k = KINDS.get(kind)
         if k == "Thread":
@@ -207,10 +215,10 @@ def main():
             if at is None and key == 0 and stack:  # (a trace from before Leave carried its key: the innermost call)
                 at = len(stack) - 1
             if at is not None:
-                key0, arg0, since = stack[at]
+                entry = stack[at]
                 del stack[at:]
                 if not stack:
-                    waits_by_object[(thread, call_name(key0), arg0)] += tm - since
+                    count_call(thread, entry, tm)
         elif k == "TokenTake":
             release_token(thread, tm)
             holding[thread] = tm
@@ -244,14 +252,19 @@ def main():
             since = spu_busy.pop(thread, None)
             if since is not None:
                 fr.add(f"SPU thread {thread:08x} busy", since, tm)
-        elif k == "Part":
+        elif k == "Flip" and thread == RSX:
+            flip_index += 1
+        elif k == "Part" and thread == RSX:
             name = PARTS.get(key, f"part {key}")
-            fr.put(f"RSX frame: {name}", tm, arg)
+            fr.put(f"RSX frame: {name}", flip_index, arg)
         elif k == "CatchUp":
             fr.add(f"{thread_label(thread)} waiting for the RSX to go on from a hold", tm - arg, tm)
 
     for thread in tuple(last):
         close_running(thread, end)
+    for thread, stack in depth.items():
+        if stack:
+            count_call(thread, stack[0], end)
     for thread, since in waiting.items():
         finish_wait(thread, since, end)
     for key, since in rsx_open.items():
@@ -267,15 +280,16 @@ def main():
     waits = [f"RSX {RSX_WHAT[k]}" for k in (1, 2, 3, 4)]
     for i, sums in enumerate(fr.sums):
         sums["RSX busy"] = max(flips[i + 1] - flips[i] - sum(sums[w] for w in waits), 0)
-    # The slowest one-second window.
+    # Count the flips in (begin, begin + 1s]. A full window reaches its
+    # minimum when a flip leaves it, so each flip is a candidate beginning.
     worst = None
     j = 0
-    for i in range(len(flips)):
-        while j < len(flips) and flips[j] < flips[i] + 1e9:
-            j += 1
-        if flips[i] + 1e9 > end:
+    for i, begin in enumerate(flips):
+        cutoff = begin + 1_000_000_000
+        if cutoff > end:
             break
-        n = j - i
+        j = bisect.bisect_right(flips, cutoff, max(i + 1, j))
+        n = j - bisect.bisect_right(flips, begin, i + 1, j)
         if worst is None or n < worst[0]:
             worst = (n, flip_numbers[i])
     if worst:
@@ -296,10 +310,10 @@ def main():
     def mean(idx, part):
         return sum(fr.sums[i][part] for i in idx) / max(len(idx), 1) / (1 if unscaled(part) else 1e6)
 
-    rows = sorted(parts, key=lambda p: -(abs(mean(slow, p) - mean(fast, p))))
+    rows = [(p, mean(slow, p), mean(fast, p)) for p in parts]
+    rows.sort(key=lambda row: (-abs(row[1] - row[2]), row[0]))
     print(f"\n{'part, per flip':<78} {'slow':>8} {'fast':>8} {'diff':>8}")
-    for p in rows[:args.top]:
-        a, b = mean(slow, p), mean(fast, p)
+    for p, a, b in rows[:args.top]:
         unit = "" if unscaled(p) else " ms"
         print(f"{p:<78} {a:8.3f} {b:8.3f} {a - b:+8.3f}{unit}")
 
@@ -313,12 +327,19 @@ def main():
 
     if args.csv:
         cols = sorted(parts)
-        with open(args.csv, "w", encoding="utf-8", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(("flip", "interval_ms", *cols))
-            for i, s in enumerate(fr.sums):
-                writer.writerow((flip_numbers[i], f"{intervals[i]:.3f}", *(f"{s[c] / (1 if unscaled(c) else 1e6):.3f}" for c in cols)))
+        destination = Path(args.csv)
+        try:
+            if destination.exists() and destination.samefile(args.trace):
+                sys.exit(f"{destination}: CSV output would overwrite the input trace")
+            with destination.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(("flip", "interval_ms", *cols))
+                for i, s in enumerate(fr.sums):
+                    writer.writerow((flip_numbers[i], f"{intervals[i]:.3f}", *(f"{s[c] / (1 if unscaled(c) else 1e6):.3f}" for c in cols)))
+        except OSError as exc:
+            sys.exit(f"{destination}: {exc.strerror}")
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     main()

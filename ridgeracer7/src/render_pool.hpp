@@ -57,12 +57,17 @@ public:
     }
     // A piece take gave, given back.
     void give(uint64_t at, uint64_t bytes) {
+        if (!bytes || at > size_ || bytes > size_ - at) return;
+        const uint64_t end = at + bytes;
         auto next = free_.lower_bound(at);
+        if (next != free_.end() && next->first < end) return;
         if (next != free_.begin()) {
             auto before = std::prev(next);
-            if (before->first + before->second == at) {  // (joins the free piece before it)
+            const uint64_t before_end = before->first + before->second;
+            if (before_end > at) return;
+            if (before_end == at) {  // (joins the free piece before it)
                 before->second += bytes;
-                if (next != free_.end() && at + bytes == next->first) {
+                if (next != free_.end() && end == next->first) {
                     before->second += next->second;
                     free_.erase(next);
                 }
@@ -70,7 +75,7 @@ public:
                 return;
             }
         }
-        if (next != free_.end() && at + bytes == next->first) {  // (and the one after)
+        if (next != free_.end() && end == next->first) {  // (and the one after)
             const auto after = std::next(next);
             auto joined = free_.extract(next);
             joined.key() = at;

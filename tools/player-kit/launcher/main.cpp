@@ -291,7 +291,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         const auto identity = build_identity(kit);
         if (!identity) return fail(identity.error());
         if (!prepare) {
-            if (!fs::exists(input, ec))
+            if (!fs::exists(long_path(input), ec))
                 return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
             if (!up_to_date(kit, *identity, input))
                 return fail("Run RecompLauncher setup to build this version of the game from this input.");
@@ -431,7 +431,7 @@ public:
                 const fs::path log = kits.front().shared_user() / "tidy.log";
                 if (tidied.problems.empty()) {
                     std::error_code ec;
-                    fs::remove(log, ec);
+                    fs::remove(long_path(log), ec);
                 } else {
                     std::string text = "What the launcher couldn't tidy away at its start (it tries again at the next):\n";
                     for (const std::string& problem : tidied.problems) text += problem + "\n";
@@ -483,7 +483,7 @@ public:
                     } else {
                         // A new folder, an update or another CPU: build again.
                         std::error_code ec;
-                        g.notice = fs::exists(g.kit.game_exe(), ec) ? "This version needs the game built again: a few minutes." : "";
+                        g.notice = fs::exists(long_path(g.kit.game_exe()), ec) ? "This version needs the game built again: a few minutes." : "";
                         g.notice_good = true;
                         request_build(i, true);
                     }
@@ -870,7 +870,7 @@ private:
                 fs::remove_all(long_path(p), ec);
                 if (ec && problem.empty()) problem = show(p) + ": " + ec.message();
             }
-            fs::remove(kit.disc_file(), ec);
+            fs::remove(long_path(kit.disc_file()), ec);
             if (ec && problem.empty()) problem = show(kit.disc_file()) + ": " + ec.message();
             post([this, index, problem] {
                 Game& done = games_[index];
@@ -922,7 +922,7 @@ private:
         if (code == 0) {
             // The new build runs: the one kept in case it didn't can go.
             std::error_code ec;
-            fs::remove(fs::path(g.kit.game_exe()).concat(L".previous"), ec);
+            fs::remove(long_path(fs::path(g.kit.game_exe()).concat(L".previous")), ec);
             g.screen = Screen::Ready;
             // Started from the list: back to it. A game's own shortcut (or the
             // only game): done.
@@ -979,7 +979,7 @@ private:
         std::string start_folder;
         if (const auto saved = read_file(scan_folder_file(), 64 * 1024)) start_folder = std::string(trim(*saved));
         std::error_code ec;
-        if (!start_folder.empty() && !fs::is_directory(from_utf8(start_folder), ec)) start_folder.clear();
+        if (!start_folder.empty() && !fs::is_directory(long_path(from_utf8(start_folder)), ec)) start_folder.clear();
         SDL_ShowOpenFolderDialog(dialog_done, this, window_, start_folder.empty() ? nullptr : start_folder.c_str(), false);
     }
     void scan_folder(const fs::path& folder) {

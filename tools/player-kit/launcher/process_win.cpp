@@ -183,8 +183,13 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     auto block = environment_block(command);
     if (!block) return std::unexpected(block.error());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    const Handle in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
+    const auto input = command.in.empty() ? std::filesystem::path(L"NUL") : long_path(command.in);
+    const DWORD input_share = command.in.empty() ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
+    const Handle in(CreateFileW(input.c_str(), GENERIC_READ, input_share, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!in.h) {
+        const auto error = GetLastError();
+        return std::unexpected("can't open " + narrow(input.wstring()) + ": " + system_message(error));
+    }
     const auto out_path = command.out.empty() ? std::filesystem::path{} : long_path(command.out);
     const Handle out(open_output(out_path, command.append, &sa));
     if (!out.h) {
@@ -238,7 +243,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         job.h = *made;
     }
     PROCESS_INFORMATION pi{};
-    const auto exe = command.exe.native().size() >= MAX_PATH ? long_path(command.exe) : command.exe;
+    // CreateProcessW resolves a relative application path from the launcher's directory, even with a child cwd.
+    auto exe = command.exe.is_relative() && !command.cwd.empty() ? command.cwd / command.exe : command.exe;
+    if (exe.native().size() >= MAX_PATH) exe = long_path(exe);
     auto cwd = command.cwd.native();
     if (cwd.size() >= MAX_PATH) {
         // The process's working directory must fit the legacy limit. Use the

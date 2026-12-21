@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <deque>
 #include <limits>
 #include <span>
 #include <vector>
@@ -108,6 +110,44 @@ private:
     size_t next_ = 0, count_ = 0;
     mutable Summary summary_cache_{};
     mutable bool summary_current_ = false;
+};
+
+// The fewest flips in a full one-second window. Between arrivals, the count can
+// fall as old flips expire, even when no new flip arrives to mark that window.
+class SlowestSecond {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    void add(Clock::time_point now) {
+        expire(now, false);
+        flips_.push_back(now);
+    }
+
+    size_t take() {
+        // Include a window ending exactly at the last observed flip.
+        if (!flips_.empty()) expire(flips_.back(), true);
+        const size_t result = least_ == kNoWindow ? 0 : least_;
+        least_ = kNoWindow;
+        return result;
+    }
+
+private:
+    void expire(Clock::time_point now, bool include_now) {
+        constexpr auto one_second = std::chrono::seconds(1);
+        while (!flips_.empty()) {
+            const auto age = now - flips_.front();
+            if (age < one_second || (age == one_second && !include_now)) break;
+            const auto first = flips_.front();
+            do {
+                flips_.pop_front();
+            } while (!flips_.empty() && flips_.front() == first);
+            least_ = std::min(least_, flips_.size());
+        }
+    }
+
+    static constexpr size_t kNoWindow = std::numeric_limits<size_t>::max();
+    size_t least_ = kNoWindow;
+    std::deque<Clock::time_point> flips_;
 };
 
 }  // namespace qilin::host

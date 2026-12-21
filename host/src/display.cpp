@@ -7,6 +7,7 @@
 // updates take place between submissions.
 #include "qilin/host/display.hpp"
 #include "swapchain.hpp"
+#include "vulkan_list.hpp"
 #include "post.hpp"
 #include "qilin/host/analog.hpp"
 
@@ -456,9 +457,38 @@ struct Display::Impl {
     std::mutex* queue_lock = nullptr;
     std::unique_lock<std::mutex> lock_queue() { return queue_lock ? std::unique_lock<std::mutex>(*queue_lock) : std::unique_lock<std::mutex>(); }
 
-    // The window's surface is gone (the display driver restarted, the window
-    // moved to a display another adapter drives): a new one, and a swapchain
-    // on it at the next present.
+    bool restore_surface() {
+#if defined(QILIN_IOS)
+        surface = make_metal_surface(gpu.instance, window);
+#elif defined(__ANDROID__)
+        // SDL clears this property while Android replaces the native window.
+        const auto has_window = [&] {
+            return SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr) != nullptr;
+        };
+        if (!has_window()) return false;
+        VkSurfaceKHR next = VK_NULL_HANDLE;
+        if (!SDL_Vulkan_CreateSurface(window, gpu.instance, nullptr, &next)) {
+            if (!has_window()) return false;
+            die("cannot recreate the window's Vulkan surface: %s", SDL_GetError());
+        }
+        surface = next;
+#else
+        surface = make_sdl_surface(gpu.instance, window);
+#endif
+        VkBool32 can = VK_FALSE;
+        const VkResult support = vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can);
+        if (support == VK_ERROR_SURFACE_LOST_KHR) {
+            recreate_surface();
+            return false;
+        }
+        check(support, "vkGetPhysicalDeviceSurfaceSupportKHR");
+        if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
+        say("the window's surface was lost: made again");
+        return true;
+    }
+
+    // Retire the old surface and let the next present try to create another.
+    // The window can be temporarily unavailable between these two steps.
     void recreate_surface() {
         if (++surfaces_lost > 5) die("the window's Vulkan surface is lost again and again: the display driver may have stopped");
         {
@@ -467,18 +497,9 @@ struct Display::Impl {
         }
         retire_swapchain();
         vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
-#if defined(QILIN_IOS)
-        surface = make_metal_surface(gpu.instance, window);
-#else
-        surface = make_sdl_surface(gpu.instance, window);
-#endif
-        VkBool32 can = VK_FALSE;
-        check(vkGetPhysicalDeviceSurfaceSupportKHR(gpu.physical, gpu.family, surface, &can), "vkGetPhysicalDeviceSurfaceSupportKHR");
-        if (!can) die("%s can't show the window any more (it is on a display another graphics adapter drives?)", gpu.name.c_str());
+        surface = VK_NULL_HANDLE;
         need_rebuild = true;
         suboptimal_rebuilds = 0;  // the replacement surface gets its own retry budget
-        waitable_id = 0;
-        say("the window's surface was lost: made again");
     }
 
     bool swapchain_retry(VkResult result) {
@@ -505,6 +526,7 @@ struct Display::Impl {
     }
 
     bool build_swapchain() {
+        if (!surface && !restore_surface()) return false;
         VkSurfaceCapabilitiesKHR caps;
         const VkResult caps_result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps);
         if (swapchain_retry(caps_result)) return false;
@@ -515,7 +537,7 @@ struct Display::Impl {
         const VkExtent2D next_extent = detail::swapchain_extent(caps, w, h);
         if (next_extent.width == 0 || next_extent.height == 0) return false;
         std::vector<VkSurfaceFormatKHR> formats;
-        const VkResult formats_result = detail::surface_list(formats, [&](uint32_t* count, VkSurfaceFormatKHR* entries) {
+        const VkResult formats_result = detail::vulkan_list(formats, [&](uint32_t* count, VkSurfaceFormatKHR* entries) {
             return vkGetPhysicalDeviceSurfaceFormatsKHR(gpu.physical, surface, count, entries);
         });
         if (swapchain_retry(formats_result)) return false;
@@ -525,7 +547,7 @@ struct Display::Impl {
         need_format(gpu, chosen.format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
         // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
         std::vector<VkPresentModeKHR> modes;
-        const VkResult modes_result = detail::surface_list(modes, [&](uint32_t* count, VkPresentModeKHR* entries) {
+        const VkResult modes_result = detail::vulkan_list(modes, [&](uint32_t* count, VkPresentModeKHR* entries) {
             return vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, count, entries);
         });
         if (swapchain_retry(modes_result)) return false;
@@ -569,7 +591,7 @@ struct Display::Impl {
         if (swapchain_retry(create_result)) return false;
         check(create_result, "vkCreateSwapchainKHR");
         swapchain = next;
-        const VkResult images_result = detail::surface_list(swap_images, [&](uint32_t* count, VkImage* entries) {
+        const VkResult images_result = detail::vulkan_list(swap_images, [&](uint32_t* count, VkImage* entries) {
             return vkGetSwapchainImagesKHR(gpu.device, swapchain, count, entries);
         });
         if (swapchain_retry(images_result)) return false;

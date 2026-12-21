@@ -33,7 +33,12 @@ namespace fs = std::filesystem;
 namespace {
 
 bool plain_name(std::string_view s) {
-    return portable_plain_name(s);
+    return portable_plain_name(s) && show(from_utf8(s)) == s;
+}
+
+bool valid_file_path(const fs::path& path) {
+    const auto& name = path.native();
+    return !name.empty() && name.find(fs::path::value_type{}) == fs::path::string_type::npos;
 }
 
 // What game.txt says when it has none of the data keys: a Dreamcast disc
@@ -133,7 +138,9 @@ std::string portable_relative_path(std::string text) {
 }
 
 bool inside_relative(std::string_view text) {
-    const fs::path p = from_utf8(portable_relative_path(std::string(text)));
+    const std::string normalized = portable_relative_path(std::string(text));
+    const fs::path p = from_utf8(normalized);
+    if (show(p) != normalized) return false;
     bool inside = !p.empty() && !p.is_absolute() && !p.has_root_name() && !p.has_root_directory();
     for (const fs::path& part : p)
         inside = inside && (part.empty() || part == "." || (part != ".." && portable_plain_name(show(part))));
@@ -178,7 +185,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     k.compiler_path = get("compiler", "toolchain/bin/x86_64-w64-mingw32-clang++.exe");
     k.compiler_args = split_flags(get("compiler_args"), "");
     if (k.compiler_path.empty()) return bad("has an empty compiler path");
-    if (!from_utf8(k.compiler_path).is_absolute()) {
+    const fs::path compiler = from_utf8(k.compiler_path);
+    if (show(compiler) != k.compiler_path) return bad("has a compiler path that cannot be decoded as UTF-8");
+    if (!compiler.is_absolute()) {
         k.compiler_path = portable_relative_path(std::move(k.compiler_path));
         if (!inside_relative(k.compiler_path)) return bad("has a compiler path outside the kit");
     }
@@ -309,7 +318,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
 #endif
         if (k.user.empty()) {
             const fs::path base = user_data_base();
-            if (base.empty()) return std::unexpected(std::string("This system names no folder for your saves (no LOCALAPPDATA or HOME)."));
+            if (base.empty()) return std::unexpected(std::string("The launcher could not find a folder for your saves. Set QILIN_SAVE_DIR to choose one."));
             k.user = base / "qilin" / from_utf8(k.game);
         }
     }
@@ -346,11 +355,17 @@ std::expected<std::vector<Kit>, std::string> prepare_data_folders(std::vector<Ki
     return kits;
 }
 
+#if defined(_WIN32)
+using GameNames = std::set<std::wstring, WindowsFilenameLess>;
+std::wstring game_key(std::string_view name) { return widen(name); }
+#else
+using GameNames = std::set<std::string>;
 std::string game_key(std::string name) {
     for (char& c : name)
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     return name;
 }
+#endif
 
 }  // namespace
 
@@ -388,7 +403,7 @@ std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher,
     if (ids.empty()) return bad_kit("has an empty games list");
     Settings shared = about;
     for (const char* key : {"games", "game", "title"}) shared.erase(key);
-    std::set<std::string> definition_ids, data_ids;
+    GameNames definition_ids, data_ids;
     for (const std::string& id : ids) {
         if (!plain_name(id)) return bad_kit("has games = " + games->second + " (plain names, ; between them)");
         if (!definition_ids.insert(game_key(id)).second) return bad_kit("lists " + id + " more than once");
@@ -425,6 +440,7 @@ std::expected<std::string, std::string> read_file(const fs::path& path) {
 }
 
 std::expected<std::string, std::string> read_file(const fs::path& path, size_t limit) {
+    if (!valid_file_path(path)) return std::unexpected("invalid file path");
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return std::unexpected("can't open " + show(path));
@@ -442,10 +458,8 @@ std::expected<std::string, std::string> read_file(const fs::path& path, size_t l
     return text;
 }
 
-std::optional<fs::path> read_remembered_disc(const Kit& kit) {
-    const auto contents = read_file(kit.disc_file(), 64 * 1024);
-    if (!contents || contents->find('\0') != std::string::npos) return std::nullopt;
-    std::string_view text(*contents);
+std::optional<fs::path> parse_remembered_disc(std::string_view text) {
+    if (text.find('\0') != std::string::npos) return std::nullopt;
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
     if (trim(text).empty()) return std::nullopt;
 
@@ -459,12 +473,21 @@ std::optional<fs::path> read_remembered_disc(const Kit& kit) {
 #endif
         text = text.substr(0, last + 1);
     }
+#if defined(_WIN32)
+    if (std::any_of(text.begin(), text.end(), [](unsigned char c) { return c < 0x20; })) return std::nullopt;
+#endif
     auto path = from_utf8(text);
-    if (path.empty()) return std::nullopt;
+    if (path.empty() || show(path) != text) return std::nullopt;
     return path;
 }
 
+std::optional<fs::path> read_remembered_disc(const Kit& kit) {
+    const auto contents = read_file(kit.disc_file(), 64 * 1024);
+    return contents ? parse_remembered_disc(*contents) : std::nullopt;
+}
+
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
+    if (!valid_file_path(path)) return std::unexpected("invalid file path");
     // Match the runtime file store's exclusive temporary-file creation.
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
@@ -505,6 +528,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
 }
 
 std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
+    if (!valid_file_path(path)) return std::unexpected("invalid file path");
     // In pieces: the compiler and the kit's library are hundreds of MB.
     const auto native = long_path(path);
     std::error_code ec;
@@ -524,7 +548,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
 }
 
 std::string tail(const fs::path& path, int lines) {
-    if (lines <= 0) return {};
+    if (lines <= 0 || !valid_file_path(path)) return {};
     const auto native = long_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(native, ec)) return {};

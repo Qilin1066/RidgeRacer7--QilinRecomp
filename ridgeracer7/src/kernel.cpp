@@ -57,6 +57,15 @@ void reset_where(Where& w, uint32_t id) {
     w.ended.store(false, std::memory_order_relaxed);
 }
 
+// Called with g_where_mutex held.
+void retire_where() {
+    if (!t_where) return;
+    t_where->cpu.store(nullptr, std::memory_order_relaxed);
+    t_where->ended.store(true, std::memory_order_relaxed);
+    g_spare.push_back(t_where);
+    t_where = nullptr;
+}
+
 }  // namespace
 
 // Marks the thread's Where as the host thread ends, and clears its registers from it before its stack (which holds
@@ -73,6 +82,10 @@ void set_current_thread(uint32_t id) {
     trace::t_thread = id;
     static_cast<void>(&t_end_on_exit);  // (made, so that it is destroyed with the thread)
     const std::lock_guard lock(g_where_mutex);
+    if (!id) {
+        retire_where();
+        return;
+    }
     // A host thread that becomes another guest thread (a SPURS task's kept host thread) keeps its record; a new one
     // takes an ended thread's if there is one. Only the thread itself writes its record outside the lock.
     if (!t_where) {
@@ -88,11 +101,7 @@ void set_current_thread(uint32_t id) {
 
 EndOnExit::~EndOnExit() {
     const std::lock_guard lock(g_where_mutex);
-    if (!t_where) return;
-    t_where->cpu.store(nullptr, std::memory_order_relaxed);
-    t_where->ended.store(true, std::memory_order_relaxed);
-    g_spare.push_back(t_where);
-    t_where = nullptr;
+    retire_where();
 }
 
 void thread_enters(const char* what, uint32_t number, uint32_t from) {

@@ -36,12 +36,13 @@ struct Command {
     bool build_tool = true;     // a build tool: killed with the launcher, or by stop_build_tools()
     bool low_priority = false;  // below normal, so the computer stays usable while it compiles
     std::vector<std::pair<std::string, std::string>> environment;  // set for it, on top of the launcher's own
+    std::filesystem::path in;   // standard input from a file; empty: end of input
 };
 
 namespace detail {
 
 inline std::expected<void, std::string> validate_command(const Command& command) {
-    for (const auto* path : {&command.exe, &command.cwd, &command.out, &command.err}) {
+    for (const auto* path : {&command.exe, &command.cwd, &command.in, &command.out, &command.err}) {
         if (path->native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos)
             return std::unexpected("NUL in a command path");
     }

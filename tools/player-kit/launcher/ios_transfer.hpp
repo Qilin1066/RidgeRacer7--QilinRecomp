@@ -44,7 +44,8 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
         return std::unexpected(show(source) + " is not a regular file or folder.");
     const auto local_root = fs::canonical(long_path(fs::is_directory(status) ? source : source.parent_path()), ec);
     if (ec) return std::unexpected("Can't resolve the folder for " + show(source) + ": " + ec.message() + ".");
-    const auto top = show(source.filename());
+    const auto top = generic_path_text(source.filename());
+    if (!top) return std::unexpected("Can't copy " + show(source) + ": its name has no UTF-8 spelling.");
     TransferPlan plan;
     Sha256 fingerprint;
     const auto add = [&](const fs::path& full, std::string name) -> std::expected<void, std::string> {
@@ -71,14 +72,15 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
     };
 
     if (fs::is_directory(status)) {
-        if (top.empty()) return std::unexpected("Choose the game's folder instead of a whole drive.");
+        if (top->empty()) return std::unexpected("Choose the game's folder instead of a whole drive.");
         const auto native_source = long_path(source);
         for (fs::recursive_directory_iterator it(native_source, ec), end; !ec && it != end; it.increment(ec)) {
             const auto entry = it->status(ec);
             if (ec) break;
             if (!fs::is_regular_file(entry)) continue;
-            const auto relative = it->path().lexically_relative(native_source).generic_u8string();
-            if (auto saved = add(it->path(), top + "/" + std::string(relative.begin(), relative.end())); !saved)
+            const auto relative = generic_path_text(it->path().lexically_relative(native_source));
+            if (!relative) return std::unexpected("Can't copy " + show(source) + ": a filename has no UTF-8 spelling.");
+            if (auto saved = add(it->path(), *top + "/" + *relative); !saved)
                 return std::unexpected(saved.error());
         }
         if (ec) return std::unexpected("Can't read " + show(source) + ": " + ec.message() + ".");
@@ -95,7 +97,7 @@ inline std::expected<TransferPlan, std::string> plan_transfer(const std::filesys
             descriptor = std::move(*text);
         }
         fingerprint.add(sha256_hex(descriptor));
-        const auto names = disc_files(top, descriptor);
+        const auto names = disc_files(*top, descriptor);
         if (!names) return std::unexpected("Can't list " + show(source) + ": " + names.error() + ".");
         for (const auto& name : *names) {
             const auto file = resolve_disc_track(long_path(source.parent_path() / from_utf8(name)));

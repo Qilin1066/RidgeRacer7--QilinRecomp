@@ -272,6 +272,8 @@ void test_kit() {
     // in Exec a quoted argument with '%' doubled, so a path with a '%', a '$',
     // quotes or a backslash starts the launcher it names.
     CHECK(desktop_entry_value("Toy Commander") == "Toy Commander");
+    CHECK(desktop_entry_value("  /home/p/Play X ") == "\\s\\s/home/p/Play X\\s");
+    CHECK(desktop_entry_value("  ") == "\\s\\s");
     CHECK(desktop_entry_value("a\\b\nc\td\re") == "a\\\\b\\nc\\td\\re");
     CHECK(desktop_exec_argument("/home/p/Play X") == "\"/home/p/Play X\"");
     CHECK(desktop_exec_argument("/home/p/100% games/Play X") == "\"/home/p/100%% games/Play X\"");
@@ -481,8 +483,12 @@ void test_ios() {
             CHECK(p->items[3].is_object() && p->items[4].is_array() && p->items[5].is_bool() && !p->items[5].boolean);
             CHECK(p->items[6].string == "2026-12-05T10:20:30Z");
         }
+        const auto annotated = parse_plist("<plist><dict><key>sample<!-- note --> key</key>"
+                                           "<string> before <!-- another note --> after </string></dict></plist>");
+        CHECK(annotated && annotated->string_or("sample key", "") == " before  after ");
         for (const char* bad : {"", "<plist><dict><string>x</string></dict></plist>", "<plist><array><integer>1x</integer></array></plist>",
-                                "<plist><string>open</plist>", "<plist><unknown/></plist>", "<plist><string>&bogus;</string></plist>"}) {
+                                "<plist><string>open</plist>", "<plist><unknown/></plist>", "<plist><string>&bogus;</string></plist>",
+                                "<plist/><dict/></plist>", "<plist><string>test<!-- unclosed</string></plist>"}) {
             if (parse_plist(bad)) std::printf("accepted: %s\n", bad);
             CHECK(!parse_plist(bad).has_value());
         }
@@ -607,6 +613,9 @@ void test_ios() {
     }
     CHECK(!disc_files("disc.cue", "FILE \"track.bin\"BINARY\n").has_value());
     const auto windows_path = disc_files("disc.cue", "FILE Tracks\\Track One.bin BINARY\n");
+    const auto aliases = disc_files("disc.cue", "FILE Tracks/./Track.bin BINARY\nFILE ./Tracks//Track.bin BINARY\n");
+    CHECK((aliases && *aliases == std::vector<std::string>{"disc.cue", "Tracks/Track.bin"}));
+    CHECK(!disc_files("disc.cue", "FILE ././disc.cue BINARY\n"));
     CHECK(windows_path && *windows_path == (std::vector<std::string>{"disc.cue", "Tracks/Track One.bin"}));
     CHECK(!disc_files("disc.cue", "FILE \"../elsewhere.bin\" BINARY\n").has_value());
     CHECK(!disc_files("disc.cue", "FILE \"/etc/passwd\" BINARY\n").has_value());
@@ -622,6 +631,11 @@ void test_ios() {
     CHECK(remote.size() == 2);
     CHECK(already_there(remote, "game.cue", 1234) && !already_there(remote, "game.cue", 1235));
     CHECK(already_there(remote, "track01.bin", 700000000) && !already_there(remote, "track02.bin", 1));
+    const auto nested = parse_remote_files(R"({"result": {"path": "/", "size": 0, "children": [
+        {"name": "folder", "type": "directory", "size": 32},
+        {"relativePath": "Documents/game.cue", "size": 32}]}})");
+    CHECK(nested.size() == 1 && already_there(nested, "game.cue", 32) && !already_there(nested, "folder", 32));
+    CHECK(parse_remote_files(R"({"info": {"outcome": "failed"}, "result": {"files": [{"name": "game.cue", "size": 32}]}})").empty());
     CHECK(parse_remote_files("not json").empty());
     Install transfer_record;
     transfer_record.installed = 1;
@@ -727,6 +741,11 @@ void test_ios() {
         CHECK(back && back->installed == i.installed && back->expires == i.expires && back->short_lived && back->team == i.team &&
               back->device == i.device && back->device_name == i.device_name && back->bundle_id == i.bundle_id && back->app == i.app &&
               back->disc == i.disc && back->without == i.without);
+        i.disc = "/Users/x/Discs/Toy Racer ";
+        i.device_name = "Shared iPad\nUpstairs";
+        i.app = "/Users/x/Builds/\"Latest\"/QilinGame.app";
+        const auto with_spaces = parse_install(format_install(i));
+        CHECK(with_spaces && with_spaces->disc == i.disc && with_spaces->device_name == i.device_name && with_spaces->app == i.app);
         // A record from before launcher 6 has no `without`.
         CHECK(parse_install("installed=1796000000\nteam=T\n").value_or(Install{}).without.empty());
         CHECK(!parse_install("").has_value());

@@ -15,6 +15,7 @@
 
 #include "events.hpp"
 #include "kernel.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
@@ -124,25 +125,29 @@ void sys_timer_create(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
-    const std::lock_guard lock(g_mutex);
-    const uint32_t id = g_next_id;
-    if (!id) {
-        c.r[3] = kEagain;
-        return;
+    uint32_t id;
+    {
+        const std::lock_guard lock(g_mutex);
+        id = g_next_id;
+        if (!id) {
+            c.r[3] = kEagain;
+            return;
+        }
+        try {
+            g_timers.push_back(Timer{.id = id});
+            if (!g_service.worker.joinable()) g_service.worker = std::thread(serve);
+        } catch (const std::bad_alloc&) {
+            if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
+            c.r[3] = kEagain;
+            return;
+        } catch (const std::system_error&) {
+            if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
+            c.r[3] = kEagain;
+            return;
+        }
+        ++g_next_id;
     }
-    try {
-        g_timers.push_back(Timer{.id = id});
-        if (!g_service.worker.joinable()) g_service.worker = std::thread(serve);
-    } catch (const std::bad_alloc&) {
-        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
-        c.r[3] = kEagain;
-        return;
-    } catch (const std::system_error&) {
-        if (!g_timers.empty() && g_timers.back().id == id) g_timers.pop_back();
-        c.r[3] = kEagain;
-        return;
-    }
-    ++g_next_id;
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, id);
     c.r[3] = kOk;
 }
@@ -169,21 +174,26 @@ void sys_timer_destroy(Cpu& c) {
 
 void sys_timer_get_information(Cpu& c) {
     const auto out = static_cast<uint32_t>(c.r[4]);
-    const std::lock_guard lock(g_mutex);
-    Timer* timer = find(c.r[3]);
-    if (!timer) {
-        c.r[3] = kEsrch;
-        return;
+    Timer current;
+    {
+        const std::lock_guard lock(g_mutex);
+        Timer* timer = find(c.r[3]);
+        if (!timer) {
+            c.r[3] = kEsrch;
+            return;
+        }
+        if (!out || uint64_t{out} + 24 > (uint64_t{1} << 32)) {
+            c.r[3] = kEfault;
+            return;
+        }
+        check_connection(*timer);
+        if (timer->running) expire(*timer, system_time());
+        current = *timer;
     }
-    if (!out || uint64_t{out} + 24 > (uint64_t{1} << 32)) {
-        c.r[3] = kEfault;
-        return;
-    }
-    check_connection(*timer);
-    if (timer->running) expire(*timer, system_time());
-    store64(out, timer->running ? timer->due : 0);
-    store64(out + 8, timer->running ? timer->period : 0);
-    store32(out + 16, timer->running ? 1 : 0);
+    const RendererGuestWrite write(out, 24);
+    store64(out, current.running ? current.due : 0);
+    store64(out + 8, current.running ? current.period : 0);
+    store32(out + 16, current.running ? 1 : 0);
     store32(out + 20, 0);
     c.r[3] = kOk;
 }

@@ -213,13 +213,31 @@ int main() {
     check(refused("[controls]\ncross = key:F9\n", "line 2:"), "the capture's key (the menu takes it first)");
     check(refused("[controls]\ncross = key:AC Back\n", "line 2:") && key_reserved("AC Back"),
           "Android's Back (AC Back: the menu takes it first)");
-    check(!key_writable(",") && !key_writable("Keypad ,") && !key_writable("#") && key_writable("Keypad 8"),
-          "a key name with a comma or # can't be written to the file (it reads back as another)");
+    check(key_writable(",") && key_writable("Keypad ,") && key_writable("#") && key_writable("Keypad #") &&
+          key_writable("Keypad 8"), "the menu can save punctuation keys");
+    {
+        Settings original = default_settings(), reloaded;
+        original.controls[kCtlCross] = {{Binding::kKey, 0, ","}, {Binding::kKey, 0, "Keypad ,"},
+                                        {Binding::kKey, 0, "#"}, {Binding::kKey, 0, "Keypad #"},
+                                        {Binding::kMouse, 0, {}}};
+        std::string binding_error;
+        check(parse_settings(settings_text(original), reloaded, binding_error) && reloaded.controls[kCtlCross] == original.controls[kCtlCross],
+              "punctuation keys survive settings save and load alongside other bindings");
+    }
     check(refused("[controls]\nhome = pad:Guide\n", "line 2:"), "a control the DualShock 3 doesn't have");
     check(refused("[controls]\ncross = pad:Z\n", "line 2:"), "a pad button there isn't");
     check(refused("[controls]\ncross = joystick:1\n", "line 2:"), "a kind of input there isn't");
     check(refused("[controls]\ncross = pad:A\ncross = pad:B\n", "line 3:"), "a control set twice");
     check(refused("[controls]\ncross = pad:A, pad:A\n", "line 2:"), "an input given to one control twice");
+    {
+        Settings old;
+        std::string binding_error;
+        check(parse_settings("[controls]\ncross = key:left shift, key:Left Shift, mouse\n", old, binding_error) &&
+                  old.controls[kCtlCross].size() == 2 && old.controls[kCtlCross].back().kind == Binding::kMouse,
+              "case variants of one key do not discard other bindings in old settings");
+    }
+    check(Binding{Binding::kKey, 0, "z"} == Binding{Binding::kKey, 0, "Z"},
+          "the menu can move a keyboard binding loaded with different capitalization");
 
     // Saved and loaded through a file (in a folder of the test's own).
     {
@@ -292,11 +310,20 @@ int main() {
         in.right_trigger = 0.25f;
         p = compose(combined, in);
         check(p.pressure[6] == 191, "two trigger bindings use the greater pull");
+        in.left_trigger = std::numeric_limits<float>::infinity();
+        in.right_trigger = std::numeric_limits<float>::quiet_NaN();
+        p = compose(combined, in);
+        check(p.digital2 == 0 && p.pressure[6] == 0, "invalid trigger samples report no pressure");
         // The sticks: the controller's as they are, y down; keys push them all the way.
         in = keys({});
         in.left_x = -1.0f, in.left_y = 1.0f, in.right_x = 0.5f;
         p = compose(t, in);
         check(p.left_x == 0 && p.left_y == 0 && p.right_x == 191 && p.right_y == 128, "the controller's sticks");
+        in.left_x = std::numeric_limits<float>::quiet_NaN();
+        in.left_y = std::numeric_limits<float>::infinity();
+        in.right_x = -std::numeric_limits<float>::infinity();
+        p = compose(t, in);
+        check(p.left_x == 128 && p.left_y == 128 && p.right_x == 128, "invalid analog samples report a neutral stick");
         in = keys({"L", "K", "Keypad 4"});
         p = compose(t, in);
         check(p.left_x == 255 && p.left_y == 255 && p.right_x == 0 && p.right_y == 128 && p.digital1 == 0 && p.digital2 == 0,
@@ -394,6 +421,21 @@ int main() {
         // A misspelt section: its error counts the settings under it that went back to the default.
         parse_settings_keeping_going("[dispaly]\nfullscreen = true\nsmooth = false\n[sound]\nvolume = 40\n", errors);
         check(errors.size() == 1 && errors[0].find("the 2 settings under it") != std::string::npos, "a section that isn't one says how many settings it lost");
+        std::string invalid_header = "[sound]\n  [broken";
+        invalid_header.push_back('\0');
+        invalid_header += "]\nvolume = 13\n[display]\nlook = crt\n";
+        const Settings recovered = parse_settings_keeping_going(invalid_header, errors);
+        check(errors.size() == 1 && recovered.volume == d.volume && recovered.look == host::Look::crt,
+              "an indented invalid section cannot change the preceding section's values");
+        const Settings bad_quote = parse_settings_keeping_going(
+            "[sound]\n  [broken] = \"unterminated\nvolume = 13\n[display]\nlook = crt\n", errors);
+        check(errors.size() == 1 && bad_quote.volume == d.volume && bad_quote.look == host::Look::crt &&
+                  errors.front().find("the 1 setting under it") != std::string::npos,
+              "an indented section with an unfinished quote cannot put its settings in the previous section");
+        const Settings zone = parse_settings_keeping_going("[console]\ntime_zone = -2147483648\ntime_zone = -720\n", errors);
+        check(errors.size() == 1 && zone.time_zone == -720, "a huge negative offset is refused before applying its sign");
+        { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << '#' << std::string(4096, 'x') << "\n[sound]\nvolume = 53\n"; }
+        check(load_settings(dir).volume == 53, "a settings file retains its final partial block");
         std::filesystem::remove_all(dir);
     }
 

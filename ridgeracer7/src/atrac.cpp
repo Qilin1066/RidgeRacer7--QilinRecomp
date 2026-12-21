@@ -381,21 +381,22 @@ void cellAtracSetLoopNum(Cpu& c) {
         c.r[3] = kUnsetLoop;
         return;
     }
-    const int32_t previous = a.loop_num;
-    if (!a.on_memory && previous == 0 && count != 0 && a.decode_at >= pass_end(a, count)) {
+    const auto next_end = pass_end(a, count);
+    if (count != 0 && a.decode_at >= next_end) {
         c.r[3] = kUnsetLoop;
         return;
     }
+    if (!a.on_memory) {
+        // The buffered bytes after the old loop boundary may be from the restart position.
+        // Keep only the common, contiguous part of the old and new playback passes.
+        const auto shared_end = std::min(pass_end(a, a.decode_loops), next_end);
+        const auto retained = std::min(a.delivered - a.consumed, shared_end - a.decode_at);
+        a.delivered = a.consumed + retained;
+        a.read_at = a.decode_at + retained;
+    }
     a.loop_num = count;
     a.read_loops = a.decode_loops = a.loop_num;
-    if (!a.on_memory && a.decode_first_pass && previous == 0 && count != 0) {
-        const auto end = pass_end(a, count);
-        if (a.decode_at < end && a.read_at >= end) {
-            a.delivered -= a.read_at - end;
-            a.read_at = end;
-            advance_read_loop(a);
-        }
-    }
+    if (!a.on_memory) advance_read_loop(a);
     c.r[3] = kOk;
 }
 void cellAtracGetInternalErrorInfo(Cpu& c) {

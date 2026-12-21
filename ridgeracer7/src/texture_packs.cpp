@@ -1,6 +1,7 @@
 #include "texture_packs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <new>
 #include <bit>
@@ -35,7 +36,7 @@ bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint6
     const auto hash_and_extension = input.substr(underscore + 1);
     if (hash_and_extension.size() != 20) return false;
     const auto ext = hash_and_extension.substr(16);
-    if (ext != ".png" && ext != ".PNG") return false;
+    if (!std::ranges::equal(ext, std::string_view(".png"), [](unsigned char a, char b) { return std::tolower(a) == b; })) return false;
     const auto read = [](std::string_view field, auto& value, int base) {
         const auto end = field.data() + field.size();
         const auto result = std::from_chars(field.data(), end, value, base);
@@ -57,6 +58,35 @@ uint64_t pack_key(uint64_t bytes_hash, uint32_t format, uint32_t remap) {
     return h ^ (h >> 29);
 }
 
+// On odd axes, an output pixel overlaps up to three inputs. In scaled
+// integer coordinates each source pixel has the destination axis length.
+static void downsample_odd(const uint32_t* source, uint32_t* output, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh) {
+    const auto overlap = [](uint64_t start, uint64_t end, uint64_t pixel, uint32_t scale) {
+        return std::min(end, (pixel + 1) * scale) - std::max(start, pixel * scale);
+    };
+    const double area = double(w) * h;
+    for (uint32_t y = 0; y < nh; ++y) {
+        const uint64_t top = uint64_t{y} * h, bottom = top + h;
+        for (uint32_t x = 0; x < nw; ++x) {
+            const uint64_t left = uint64_t{x} * w, right = left + w;
+            std::array<double, 4> sum{};
+            for (uint64_t sy = top / nh; sy <= (bottom - 1) / nh; ++sy) {
+                const double rows = static_cast<double>(overlap(top, bottom, sy, nh));
+                for (uint64_t sx = left / nw; sx <= (right - 1) / nw; ++sx) {
+                    const double weight = rows * static_cast<double>(overlap(left, right, sx, nw));
+                    const uint32_t pixel = source[sy * w + sx];
+                    for (unsigned component = 0; component < sum.size(); ++component)
+                        sum[component] += weight * ((pixel >> (8 * component)) & 0xffu);
+                }
+            }
+            uint32_t pixel = 0;
+            for (unsigned component = 0; component < sum.size(); ++component)
+                pixel |= static_cast<uint32_t>(sum[component] / area + 0.5) << (8 * component);
+            output[uint64_t{y} * nw + x] = pixel;
+        }
+    }
+}
+
 bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
     if (!width || !height || !levels || levels > static_cast<uint32_t>(std::bit_width(std::max(width, height))) ||
         uint64_t{width} * height != px.size()) return false;
@@ -76,6 +106,11 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
         const size_t to = from + size_t{w} * h;
+        if ((w > 1 && (w & 1)) || (h > 1 && (h & 1))) {
+            downsample_odd(px.data() + from, px.data() + to, w, h, nw, nh);
+            from = to;
+            continue;
+        }
         for (uint32_t y = 0; y < nh; ++y) {
             const uint32_t* const top = px.data() + from + size_t{2 * y} * w;
             const uint32_t* const bottom = px.data() + from + size_t{std::min(2 * y + 1, h - 1)} * w;
@@ -161,12 +196,18 @@ TexturePacks::TextureIndex TexturePacks::scan_index(const ScanRequest& scan) con
     for (auto it = std::filesystem::recursive_directory_iterator(scan.folder, options, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         if (load_generation_.load(std::memory_order_relaxed) != scan.generation) return {};
+        std::string file;
+        try {
+            file = qilin::utf8_path(it->path().filename());
+        } catch (const std::system_error&) {
+            it.disable_recursion_pending();  // Paths under an unrepresentable directory cannot be logged as UTF-8 either.
+            continue;
+        }
         // (Its own error: one entry that can't be looked at must not end the scan, as the loop's ec would.)
         std::error_code entry_error;
         if (!it->is_regular_file(entry_error)) continue;
         uint32_t w = 0, h = 0;
         uint64_t hash = 0;
-        const std::string file = qilin::utf8_path(it->path().filename());
         if (!pack_hash(file, w, h, hash)) {
             std::string ext = qilin::utf8_path(it->path().extension());
             for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -381,15 +422,28 @@ void TexturePacks::run() {
         std::string error;
         if (job.save) {
             // (A file already there is kept: a pack's author may have edited it in place.)
-            const bool failed = qilin::host::save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == qilin::host::NewPng::failed;
-            if (failed)
-                qilin::rt::log("texture packs: %s can't be written: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+            bool failed = true;
+            try {
+                failed = qilin::host::save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == qilin::host::NewPng::failed;
+                if (failed)
+                    qilin::rt::log("texture packs: %s can't be written: %s", qilin::utf8_path(job.file).c_str(), error.c_str());
+            } catch (const std::filesystem::filesystem_error& failure) {
+                qilin::rt::log("texture packs: could not write %s: %s", job.name.c_str(), failure.what());
+            } catch (const std::bad_alloc&) {
+                qilin::rt::log("texture packs: could not allocate pixels to write %s", job.name.c_str());
+            }
             const size_t bytes = job.pixels.capacity() * sizeof(uint32_t);
             std::vector<uint32_t>().swap(job.pixels);
             const std::lock_guard lock(m_);
             dump_bytes_ -= bytes;
             // An in-flight failure from an old folder must not reopen a dump in the new one.
-            if (failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
+            if (failed && job.generation == dump_generation_) {
+                try {
+                    failed_dumps_.push_back(std::move(job.name));
+                } catch (const std::bad_alloc&) {
+                    qilin::rt::log("texture packs: could not record the failed dump for retry");
+                }
+            }
             continue;
         }
         try {
@@ -404,8 +458,7 @@ void TexturePacks::run() {
                                qilin::utf8_path(job.file).c_str(), image->width, image->height, most);
                 continue;
             }
-            const bool halves = std::has_single_bit(image->width) && std::has_single_bit(image->height);
-            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
+            image->levels = job.mipmapped ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
             if (!mip_chain(image->pixels, image->width, image->height, image->levels)) {
                 qilin::rt::log("texture packs: cannot prepare mip levels for %s", qilin::utf8_path(job.file).c_str());
                 continue;

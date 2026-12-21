@@ -66,6 +66,7 @@
 #include "content.hpp"
 #include "elf.hpp"
 #include "identify.hpp"
+#include "json_text.hpp"
 #include "import_names.hpp"
 #include "lift.hpp"
 #include "qilin/command_line.hpp"
@@ -158,6 +159,10 @@ bool takes(std::string_view command, std::string_view option) {
     return true;  // (not an option: said below)
 }
 
+bool has_option_value(std::span<char*> argv, size_t option) {
+    return option + 1 < argv.size() && !std::string_view(argv[option + 1]).starts_with("--");
+}
+
 Args parse_args(std::span<char*> argv) {
     Args a;
     a.command = argv[1];
@@ -165,8 +170,7 @@ Args parse_args(std::span<char*> argv) {
     for (size_t i = 3; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
         if (!takes(a.command, arg)) throw Failure{std::format("{} {}: `qilin {}` doesn't take it", a.command, arg, a.command)};
-        // (A value missing at the end was "unknown argument --json".)
-        if ((arg == "--json" || arg == "--out" || arg == "--base" || arg == "--per-file" || arg == "--file-kb") && i + 1 == argv.size())
+        if ((arg == "--json" || arg == "--out" || arg == "--base" || arg == "--per-file" || arg == "--file-kb") && !has_option_value(argv, i))
             throw Failure{std::format("{} needs a value after it", arg)};
         if (arg == "--json" && i + 1 < argv.size()) a.json = argv[++i];
         else if (arg == "--out" && i + 1 < argv.size()) a.out = argv[++i];
@@ -245,24 +249,14 @@ void print_layout(const ElfLayout& l, const std::vector<SelfSegment>* stored) {
     }
 }
 
-std::string json_text(std::string_view s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        if (c == '"' || c == '\\') out += std::format("\\{}", c);
-        else if (static_cast<unsigned char>(c) < 0x20) out += std::format("\\u{:04x}", static_cast<unsigned>(c));
-        else out += c;
-    }
-    return out + "\"";
-}
-
 void write_json(const std::string& path, const std::optional<Sfo>& sfo, const std::optional<Self>& self, const Elf* elf) {
     std::string j = "{\n";
-    j += std::format("  \"qilin\": {}", json_text(QILIN_VERSION));
+    j += std::format("  \"qilin\": {}", json_string(QILIN_VERSION));
     if (sfo) {
         j += ",\n  \"sfo\": {";
         for (size_t i = 0; i < sfo->entries.size(); ++i) {
             const SfoEntry& e = sfo->entries[i];
-            j += std::format("{}\n    {}: {}", i ? "," : "", json_text(e.key), e.integer ? std::to_string(e.number) : json_text(e.text));
+            j += std::format("{}\n    {}: {}", i ? "," : "", json_string(e.key), e.integer ? std::to_string(e.number) : json_string(e.text));
         }
         j += "\n  }";
     }
@@ -277,24 +271,24 @@ void write_json(const std::string& path, const std::optional<Sfo>& sfo, const st
         for (size_t i = 0; i < l.sections.size(); ++i) {
             const ElfSection& c = l.sections[i];
             s += std::format("{}\n      {{\"name\": {}, \"type\": {}, \"flags\": {}, \"address\": {}, \"size\": {}}}", i ? "," : "",
-                             json_text(c.name), c.type, c.flags, c.address, c.size);
+                             json_string(c.name), c.type, c.flags, c.address, c.size);
         }
         return s + "]";
     };
     if (self) {
         j += std::format(",\n  \"self\": {{\n    \"sha256\": {}, \"size\": {}, \"key_revision\": {}, \"type\": {},\n    ",
-                         json_text(self->sha256), self->file_size, self->key_revision, self->self_type);
+                         json_string(self->sha256), self->file_size, self->key_revision, self->self_type);
         j += layout(self->elf) + ",\n    \"libraries\": [";
         for (size_t i = 0; i < self->libraries.size(); ++i) {
             const SdkLibrary& l = self->libraries[i];
-            j += std::format("{}\n      {{\"name\": {}, \"version\": {}, \"objects\": {}}}", i ? "," : "", json_text(l.name),
-                             json_text(l.version), l.objects);
+            j += std::format("{}\n      {{\"name\": {}, \"version\": {}, \"objects\": {}}}", i ? "," : "", json_string(l.name),
+                             json_string(l.version), l.objects);
         }
         j += "]\n  }";
     }
     if (elf) {
         j += std::format(",\n  \"elf\": {{\n    \"sha256\": {}, \"size\": {}, \"entry_code\": {}, \"toc\": {},\n    ",
-                         json_text(elf->sha256()), elf->file_size(), elf->entry_code(), elf->entry_toc());
+                         json_string(elf->sha256()), elf->file_size(), elf->entry_code(), elf->entry_toc());
         j += layout(elf->layout());
         if (const auto& p = elf->process_param())
             j += std::format(",\n    \"process\": {{\"sdk_version\": {}, \"priority\": {}, \"stack_size\": {}, \"malloc_page_size\": {}}}",
@@ -302,7 +296,7 @@ void write_json(const std::string& path, const std::optional<Sfo>& sfo, const st
         j += ",\n    \"imports\": [";
         for (size_t i = 0; i < elf->imports().size(); ++i) {
             const ImportLibrary& l = elf->imports()[i];
-            j += std::format("{}\n      {{\"library\": {}, \"functions\": [", i ? "," : "", json_text(l.name));
+            j += std::format("{}\n      {{\"library\": {}, \"functions\": [", i ? "," : "", json_string(l.name));
             for (size_t k = 0; k < l.functions.size(); ++k)
                 j += std::format("{}{{\"id\": {}, \"slot\": {}, \"stub\": {}}}", k ? ", " : "", l.functions[k].id, l.functions[k].slot,
                                  l.functions[k].stub ? l.functions[k].initial : 0);
@@ -1241,7 +1235,7 @@ int cmd_identify(std::span<char*> argv) {
     for (size_t i = 3; i < argv.size() && wrong.empty(); ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--json") continue;
-        else if (arg == "--build" && i + 1 < argv.size()) build = argv[++i];
+        else if (arg == "--build" && has_option_value(argv, i)) build = argv[++i];
         else if (arg == "--build") wrong = "--build needs a name after it";
         else wrong = std::format("unknown argument {}", arg);
     }

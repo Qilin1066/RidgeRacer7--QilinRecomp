@@ -44,7 +44,6 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -148,7 +147,6 @@ struct Waiter {
     std::condition_variable cv;
     uint32_t thread = 0;                     // the guest thread waiting (the caller sets it)
     int32_t priority = current_priority();  // the waiting thread's, as it began to wait
-    uint64_t seq = 0;
     bool woken = false;
     uint64_t status = 0;    // what the waker says (0, or the system's code for "cancelled")
     uint64_t data[4] = {};  // what it hands over (an event; a recursion count)
@@ -159,12 +157,20 @@ struct Waiter {
         woken = true;
         cv.notify_one();
     }
+
+private:
+    friend class WaitQueue;
+    // Waiters already live on the guest thread's host stack, so linking one does not allocate.
+    Waiter* next_ = nullptr;
 };
 
 class WaitQueue {
 public:
     explicit WaitQueue(WakeOrder order = WakeOrder::Fifo) : order_(order) {}
+    WaitQueue(const WaitQueue&) = delete;
+    WaitQueue& operator=(const WaitQueue&) = delete;
     WakeOrder order() const { return order_; }
+    void set_order(WakeOrder order) { order_ = order; }
     // `w` joins the queue, last of those waiting (not yet woken).
     void push(Waiter& w);
     // The next to wake (by the queue's order), taken off the queue; null if none waits.
@@ -172,13 +178,13 @@ public:
     // Takes `w` off the queue (a wait that timed out); false if it isn't on it.
     bool remove(Waiter& w);
     bool empty() const { return first_ == nullptr; }
-    size_t size() const { return (first_ ? 1 : 0) + overflow_.size(); }
+    size_t size() const { return size_; }
 
 private:
-    Waiter* pop_first();
-    Waiter* first_ = nullptr;  // the common single waiter does not need a vector allocation
-    std::vector<Waiter*> overflow_;
-    uint64_t seq_ = 0;
+    void unlink(Waiter* previous, Waiter& waiter);
+    Waiter* first_ = nullptr;
+    Waiter* last_ = nullptr;
+    size_t size_ = 0;
     WakeOrder order_;
 };
 

@@ -226,11 +226,12 @@ void mixer() {
         // a fade to silence first, and the schedule starts again afterwards, the first block faded in.
         if (pause_requested()) {
             if (out) out->fade_out();
-            if (hold_while_paused(HoldPoint::sound)) {
-                pacer.reset(now_ns());
-                fade_in = prime = true;
-                next_report = now_ns() + 1'000'000'000;
-            }
+            hold_while_paused(HoldPoint::sound);
+            // The fade still ran if the pause was released before this thread could park.
+            const int64_t resumed = now_ns();
+            pacer.reset(resumed);
+            fade_in = prime = true;
+            next_report = resumed + 1'000'000'000;
             continue;
         }
         const int64_t woke_at = now_ns();

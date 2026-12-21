@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "kernel.hpp"
+#include "renderer.hpp"
 #include "settings.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -64,6 +65,7 @@ void cellSysutilGetSystemParamInt(Cpu& c) {
     case kHasNetworkAccount: value = 0; break;
     default: c.r[3] = kErrorValue; return;
     }
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, static_cast<uint32_t>(value));
     c.r[3] = kOk;
 }
@@ -86,10 +88,11 @@ void cellSysutilGetSystemParamString(Cpu& c) {
         c.r[3] = kErrorSize;
         return;
     }
-    const size_t length = std::min<size_t>(value->size(), size - 1);
+    const auto prefix = utf8_prefix(*value, size - 1);
+    const RendererGuestWrite write(buffer, size);
     auto* const out = guest_memory() + buffer;
-    std::memcpy(out, value->data(), length);
-    std::memset(out + length, 0, size - length);
+    std::memcpy(out, prefix.data(), prefix.size());
+    std::memset(out + prefix.size(), 0, size - prefix.size());
     c.r[3] = kOk;
 }
 
@@ -102,6 +105,7 @@ void cellDiscGameGetBootDiscInfo(Cpu& c) {
         c.r[3] = kDiscParam;
         return;
     }
+    const RendererGuestWrite write(param, 32);
     std::memset(guest_memory() + param, 0, 32);
     std::memcpy(guest_memory() + param, game().title_id.data(), std::min<size_t>(game().title_id.size(), 9));
     store32(param + 12, game().parental_level);

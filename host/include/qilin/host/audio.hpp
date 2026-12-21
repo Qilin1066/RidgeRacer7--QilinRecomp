@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -54,7 +55,7 @@ public:
     // system's default (as Billy Hatcher's).
     void device_removed(uint32_t which);
     // For the test: the device the stream plays on (SDL's id, 0 with none).
-    uint32_t stream_device_for_test() const { return stream_device_.load(std::memory_order_acquire); }
+    uint32_t stream_device_for_test() const { return static_cast<uint32_t>(device_state_.load(std::memory_order_acquire)); }
     // The playback devices' names now, for a menu to offer.
     static std::vector<std::string> playback_devices();
     // The device in use, by its name ("" when it's the system's default).
@@ -125,11 +126,12 @@ private:
     std::vector<int16_t> silence_;
     // The device the stream plays on (SDL's id; 0 with none). A device chosen by name and unplugged goes on taking the
     // sound and dropping it (SDL's zombie device), so its card never stops asking: SDL says so only by an event
-    // (audio.cpp's removal_watch), which sets removed_ for ready() to see.
-    std::atomic<uint32_t> stream_device_{0};
-    std::atomic<bool> removed_{false};
-    std::atomic<uint64_t> sum_us_{0};
-    std::atomic<uint32_t> max_us_{0}, pushes_{0}, empty_{0}, dropped_{0}, ratio_ppm_{1000000};
+    // (audio.cpp's removal_watch). Bit 32 records removal of the ID in the low word.
+    std::atomic<uint64_t> device_state_{0};
+    std::mutex stats_mutex_;
+    uint64_t sum_us_ = 0;
+    uint32_t max_us_ = 0, pushes_ = 0, empty_ = 0, dropped_ = 0;
+    std::atomic<uint32_t> ratio_ppm_{1000000};
 };
 
 // The playback speed for a queue of `smoothed_ms` against `target_ms`: up to

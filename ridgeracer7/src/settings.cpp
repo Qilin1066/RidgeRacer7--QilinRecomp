@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +62,12 @@ constexpr PadName kPadNames[] = {
     {"RT", "Pad RT", host::kPadRT},       {"L3", "Pad L3", host::kPadL3},        {"R3", "Pad R3", host::kPadR3},
 };
 
+// SDL names containing the settings file's list separator or comment marker.
+constexpr struct {
+    const char* scancode;
+    const char* setting;
+} kKeyAliases[] = {{",", "comma"}, {"Keypad ,", "keypad comma"}, {"#", "hash"}, {"Keypad #", "keypad hash"}};
+
 std::string trim(const std::string& s) {
     size_t a = 0, b = s.size();
     while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
@@ -102,6 +109,13 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             why = "key:" + name + " is kept for the program (Escape, F1 and Back open the settings menu, F3 the frame times, F9 captures, F11 is full screen)";
             return false;
         }
+        const std::string token = lower(name);
+        for (const auto& alias : kKeyAliases) {
+            if (token == alias.setting) {
+                b = {Binding::kKey, 0, alias.scancode};
+                return true;
+            }
+        }
         b = {Binding::kKey, 0, name};
         return true;
     }
@@ -132,6 +146,15 @@ ConsoleSettings g_console;
 
 }  // namespace
 
+bool Binding::operator==(const Binding& other) const {
+    if (kind != other.kind) return false;
+    if (kind == kPad) return pad == other.pad;
+    if (kind == kMouse) return true;
+    return std::ranges::equal(key, other.key, [](unsigned char a, unsigned char b) {
+        return std::tolower(a) == std::tolower(b);
+    });
+}
+
 const char* control_name(Control c) { return kControlNames[c]; }
 const char* control_label(Control c) { return kControlLabels[c]; }
 
@@ -148,12 +171,18 @@ bool key_reserved(const std::string& name) {
     return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11" || l == "ac back";
 }
 
-bool key_writable(const std::string& name) { return name.find_first_of(",#") == std::string::npos; }
+bool key_writable(const std::string& name) {
+    return name.find_first_of(",#") == std::string::npos ||
+           std::ranges::any_of(kKeyAliases, [&](const auto& alias) { return name == alias.scancode; });
+}
 
 std::string binding_text(const Binding& b) {
     switch (b.kind) {
         case Binding::kMouse: return "mouse";
-        case Binding::kKey: return "key:" + b.key;
+        case Binding::kKey:
+            for (const auto& alias : kKeyAliases)
+                if (b.key == alias.scancode) return std::string("key:") + alias.setting;
+            return "key:" + b.key;
         case Binding::kPad:
             if (const char* n = pad_button_name(b.pad)) return std::string("pad:") + n;
     }
@@ -392,8 +421,9 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             errors.push_back("line " + std::to_string(n) + ": " + why);
             return false;
         };
-        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);  // (a byte-order mark, as some editors save)
+        line = trim(line);
+        if (line.find('\0') != std::string::npos) return fail("a setting contains a NUL character");
         // A # starts a comment, except inside a value written in double quotes (a display or a
         // sound device can be called "Speakers #2"); there, "" is a quote.
         std::string value;
@@ -445,9 +475,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         };
         const auto number = [&](unsigned& to, unsigned lo, unsigned hi) {
             unsigned x = 0;
-            bool ok = !v.empty() && v.size() <= 4;
-            for (char ch : v) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
-            if (!ok || x < lo || x > hi) return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
+            const auto end = v.data() + v.size();
+            const auto parsed = std::from_chars(v.data(), end, x);
+            if (v.size() > 4 || parsed.ec != std::errc{} || parsed.ptr != end || x < lo || x > hi)
+                return fail(name + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
             to = x;
             return true;
         };
@@ -560,12 +591,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else if (name == "time_zone") {
                 const bool minus = !v.empty() && v.front() == '-';
                 unsigned x = 0;
-                const std::string digits = v.substr(!v.empty() && (v.front() == '-' || v.front() == '+') ? 1 : 0);
-                bool ok = !digits.empty() && digits.size() <= 3;
-                for (char ch : digits) ok = ok && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + unsigned(ch - '0');
-                const int minutes = minus ? -int(x) : int(x);
-                if (!ok || minutes < -720 || minutes > 840) return fail("time_zone is minutes from UTC, -720 to 840 (-300: New York)");
-                s.time_zone = minutes;
+                const auto digits = std::string_view(v).substr(!v.empty() && (minus || v.front() == '+') ? 1 : 0);
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, x);
+                if (digits.size() > 3 || parsed.ec != std::errc{} || parsed.ptr != end || x > (minus ? 720u : 840u))
+                    return fail("time_zone is minutes from UTC, -720 to 840 (-300: New York)");
+                s.time_zone = minus ? -static_cast<int>(x) : static_cast<int>(x);
             } else {
                 return fail("[console] has no '" + name + "' (language enter_button nickname user_name time_zone)");
             }
@@ -590,8 +621,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             Binding b;
             std::string why;
             if (!parse_binding(item, b, why)) return fail(why);
-            if (std::find(bindings.begin(), bindings.end(), b) != bindings.end())
-                return fail(binding_text(b) + " is given to '" + name + "' twice");
+            if (const auto existing = std::find(bindings.begin(), bindings.end(), b); existing != bindings.end()) {
+                if (existing->key == b.key) return fail(binding_text(b) + " is given to '" + name + "' twice");
+                continue;  // older settings could list the same scancode with different capitalization
+            }
             bindings.push_back(b);
         }
         s.controls[c] = std::move(bindings);
@@ -603,7 +636,11 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         } else {
             if (!keep_going) return false;
             // (A section that isn't one: what follows it belongs to none, until the next.)
-            if (!line.empty() && line.front() == '[') section = "?", bad_section = errors.size() - 1;
+            if (!line.empty() && line.front() == '[') {
+                end_bad_section();
+                section = "?";
+                bad_section = errors.size() - 1;
+            }
         }
     }
     end_bad_section();
@@ -732,6 +769,7 @@ std::string settings_text(const Settings& s) {
         "#                 Guide LB RB LT RT L3 R3 (LT and RT give L2 and R2 their pressure: the brake and throttle in the game's controller configurations D and E)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
+        "#                 Use comma, keypad comma, hash or keypad hash for the corresponding punctuation keys.\n"
         "#   mouse         the mouse's left button\n"
         "# The face buttons are where they sit on the DualShock: cross at the bottom (an Xbox pad's A), circle on\n"
         "# the right (B). A controller's sticks are the DualShock's sticks; the left_stick_ and right_stick_ lines\n"
@@ -834,11 +872,11 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     {
         std::ifstream in(file, std::ios::binary);
         if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            raw = buf.str();
-            text = settings_text_from_file(raw);
-            read = !in.bad() && !buf.bad();
+            char block[4096];
+            while (in.read(block, sizeof block)) raw.append(block, sizeof block);
+            raw.append(block, static_cast<size_t>(in.gcount()));
+            read = in.eof() && !in.bad();
+            if (read) text = settings_text_from_file(raw);
         }
     }
     if (read) {
@@ -914,8 +952,8 @@ ControlTable control_table(const Settings& s, const std::function<int(const std:
 PadState compose(const ControlTable& t, const HostInput& in) {
     constexpr uint32_t kTriggers = host::kPadLT | host::kPadRT;
     constexpr float kHeld = 1.0f / 16;
-    const float left_pull = in.left_trigger > kHeld ? std::min(in.left_trigger, 1.0f) : 0.0f;
-    const float right_pull = in.right_trigger > kHeld ? std::min(in.right_trigger, 1.0f) : 0.0f;
+    const auto trigger = [](float value) { return std::isfinite(value) && value > kHeld ? std::min(value, 1.0f) : 0.0f; };
+    const float left_pull = trigger(in.left_trigger), right_pull = trigger(in.right_trigger);
     const uint32_t pressed_triggers = (left_pull > 0 ? host::kPadLT : 0u) | (right_pull > 0 ? host::kPadRT : 0u);
     // How far each control is pressed, 0 to 1.
     const auto amount = [&](unsigned c) {
@@ -946,7 +984,10 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     if (amount(kCtlRightLeft) > 0) rx = -1;
     if (amount(kCtlRightRight) > 0) rx = 1;
     // 0 to 255, 128 the middle, y down.
-    const auto axis = [](float v) { return static_cast<uint16_t>(std::clamp(128.0f + v * 127.5f, 0.0f, 255.0f)); };
+    const auto axis = [](float v) -> uint16_t {
+        if (!std::isfinite(v)) return 128;
+        return static_cast<uint16_t>(std::clamp(128.0f + v * 127.5f, 0.0f, 255.0f));
+    };
     pad.left_x = axis(lx), pad.left_y = axis(-ly);
     pad.right_x = axis(rx), pad.right_y = axis(-ry);
     return pad;

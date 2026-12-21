@@ -257,11 +257,13 @@ static bool write_capture(const std::filesystem::path& file, const std::function
     auto destination = std::filesystem::absolute(file, ec);
     if (ec) return false;
     if (replace) {
-        std::error_code status_error;
-        if (std::filesystem::is_symlink(std::filesystem::symlink_status(destination, status_error))) {
+        auto status = std::filesystem::symlink_status(destination, ec);
+        if (std::filesystem::is_symlink(status)) {
             destination = std::filesystem::canonical(destination, ec);
             if (ec) return false;
+            status = std::filesystem::status(destination, ec);
         }
+        if (!std::filesystem::is_regular_file(status) && status.type() != std::filesystem::file_type::not_found) return false;
     } else if (!capture_destination_vacant(destination)) {
         return false;
     }

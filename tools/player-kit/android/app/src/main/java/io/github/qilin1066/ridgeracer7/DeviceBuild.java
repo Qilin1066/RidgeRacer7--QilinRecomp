@@ -26,6 +26,15 @@ final class DeviceBuild {
     private static final boolean X86_64 = System.getProperty("os.arch", "").contains("x86_64");
     private static final String TRIPLE = X86_64 ? "x86_64-linux-android" : "aarch64-linux-android";
     private static final String PLATFORM = TRIPLE + "33";
+    private static final String ABI_LIB = "sysroot/usr/lib/" + TRIPLE;
+    private static final String API_LIB = ABI_LIB + "/33";
+    private static final List<String> REQUIRED_KIT_FILES = List.of(
+        "runtime.a", "libs.a", "builtins.a",
+        "include/qilin/rt/cpu.hpp", "clang/include/stddef.h", "sysroot/usr/include/c++/v1/vector",
+        ABI_LIB + "/libc++_static.a", ABI_LIB + "/libc++abi.a", ABI_LIB + "/libunwind.a",
+        API_LIB + "/crtbegin_so.o", API_LIB + "/crtend_so.o", API_LIB + "/libandroid.so",
+        API_LIB + "/liblog.so", API_LIB + "/libOpenSLES.so", API_LIB + "/libdl.so",
+        API_LIB + "/libm.so", API_LIB + "/libc.so");
 
     private DeviceBuild() {}
 
@@ -41,15 +50,19 @@ final class DeviceBuild {
         return context.getDir("recompile", Context.MODE_PRIVATE).toPath();
     }
 
-    static File library(Context context) { return work(context).resolve("libmain.so").toFile(); }
-
-    private static String kitId(Context context) {
-        return Long.toString(new File(context.getApplicationInfo().sourceDir).lastModified());
+    static Path installedBuild(Path root) {
+        Path selected = DiscImport.installed(root.resolve("game-runtime"), root.resolve("game-runtime.previous"));
+        return Files.exists(selected) ? selected : root;
     }
 
-    private static String inputId(Context context) {
-        File disc = DeviceRecipe.identityFile(context);
-        return kitId(context) + ":" + disc.length() + ":" + disc.lastModified();
+    static File library(Context context) { return installedBuild(work(context)).resolve("libmain.so").toFile(); }
+
+    private static String kitId(Context context) {
+        return BuildConfig.VERSION_CODE + ":" + new File(context.getApplicationInfo().sourceDir).lastModified();
+    }
+
+    private static String inputId(Context context, File disc) throws IOException {
+        return kitId(context) + ":" + DiscImport.buildIdentity(disc.toPath(), DeviceRecipe.identityFile(disc).toPath());
     }
 
     private static String readText(Path file) throws IOException {
@@ -60,34 +73,70 @@ final class DeviceBuild {
         Files.write(file, contents.getBytes(StandardCharsets.UTF_8));
     }
 
-    static boolean ready(Context context) {
+    static boolean ready(Context context, File disc) {
         if (!installed(context)) return true;
         try {
-            return library(context).length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
+            Path build = installedBuild(work(context));
+            Path library = build.resolve("libmain.so");
+            return Files.isRegularFile(library) && Files.size(library) > 0 &&
+                   readText(build.resolve("complete")).equals(inputId(context, disc));
         } catch (IOException e) {
             return false;
         }
     }
 
     private static void unpack(Context context, Path kit) throws IOException {
-        Path marker = kit.resolve("apk-version");
         String version = kitId(context);
-        if (Files.isRegularFile(marker) && readText(marker).equals(version)) return;
-        Files.deleteIfExists(marker);
+        if (reusableKit(kit, version)) return;
         try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(
                 context.getAssets().open("device-kit.zip")))) {
+            replaceKit(kit, zip, version);
+        }
+    }
+
+    static void replaceKit(Path kit, ZipInputStream zip, String version) throws IOException {
+        Path staging = Files.createTempDirectory(kit.getParent(), ".compiler-kit-");
+        try {
             for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
-                Path output = kit.resolve(entry.getName()).normalize();
-                if (!output.startsWith(kit)) throw new IOException("Invalid path in the compiler kit");
-                if (entry.isDirectory()) Files.createDirectories(output);
-                else {
+                String name = entry.getName();
+                if (name.indexOf('\0') >= 0) throw new IOException("Invalid path in the compiler kit.");
+                Path output = staging.resolve(name).normalize();
+                if (!output.startsWith(staging) || output.equals(staging)) throw new IOException("Invalid path in the compiler kit.");
+                if (entry.isDirectory()) {
+                    Files.createDirectories(output);
+                } else {
                     Files.createDirectories(output.getParent());
-                    Files.copy(zip, output, StandardCopyOption.REPLACE_EXISTING);
+                    Files.copy(zip, output);
                 }
             }
+            String missing = missingKitFile(staging);
+            if (missing != null) throw new IOException("The compiler kit is missing " + missing + ".");
+            Files.write(staging.resolve("apk-version"), version.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
+            DiscImport.publish(staging, kit, kit.resolveSibling("kit.previous"));
+        } catch (IOException | RuntimeException failure) {
+            try {
+                DiscImport.remove(staging);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
-        writeText(marker, version);
+    }
+
+    static boolean reusableKit(Path kit, String version) {
+        try {
+            return readText(kit.resolve("apk-version")).equals(version) && missingKitFile(kit) == null;
+        } catch (IOException badCache) {
+            return false;
+        }
+    }
+
+    private static String missingKitFile(Path kit) throws IOException {
+        for (String required : REQUIRED_KIT_FILES) {
+            Path file = kit.resolve(required);
+            if (!Files.isRegularFile(file) || Files.size(file) == 0) return required;
+        }
+        return null;
     }
 
     static void run(Context context, Path directory, String stage, List<String> args)
@@ -102,6 +151,7 @@ final class DeviceBuild {
         }
         ProcessBuilder process = new ProcessBuilder(args);
         process.directory(directory.toFile());
+        process.redirectInput(new File("/dev/null"));
         process.environment().put("TMPDIR", directory.toString());
         // An app has no home folder; zig's compiler wants one, and its caches, somewhere it can write.
         String home = context.getFilesDir().getPath();
@@ -116,6 +166,16 @@ final class DeviceBuild {
             if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
         } catch (InterruptedException e) {
             child.destroyForcibly();
+            boolean interruptedAgain = false;
+            for (;;) {
+                try {
+                    child.waitFor();
+                    break;
+                } catch (InterruptedException ignored) {
+                    interruptedAgain = true;
+                }
+            }
+            if (interruptedAgain) Thread.currentThread().interrupt();
             throw e;
         }
     }
@@ -125,6 +185,20 @@ final class DeviceBuild {
     }
 
     private interface Locked { void run() throws IOException, InterruptedException; }
+
+    private static final class BuildStage implements AutoCloseable {
+        final Path directory;
+
+        BuildStage(Path directory) throws IOException {
+            this.directory = directory;
+            DiscImport.remove(directory);
+            Files.createDirectory(directory);
+        }
+
+        @Override public void close() throws IOException {
+            DiscImport.remove(directory);
+        }
+    }
 
     private static void withBuildLock(Path root, Locked body) throws IOException, InterruptedException {
         try (FileChannel channel = FileChannel.open(root.resolve("build.lock"),
@@ -140,14 +214,6 @@ final class DeviceBuild {
     static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
         Path root = work(context);
         withBuildLock(root, () -> buildLocked(context, root, progress));
-    }
-
-    private static void clearJob(Path stage) throws IOException {
-        if (!Files.isDirectory(stage)) return;
-        try (Stream<Path> files = Files.walk(stage)) {
-            for (Path file : files.sorted(java.util.Comparator.reverseOrder()).collect(Collectors.toList()))
-                Files.deleteIfExists(file);
-        }
     }
 
     // The sources compiled and linked with the runtime into libmain.so in the stage folder (`generated`
@@ -173,8 +239,8 @@ final class DeviceBuild {
             objects.add(object);
         }
         progress.accept("Linking the game runtime…");
-        Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
-        Path apiLib = abiLib.resolve("33");
+        Path abiLib = kit.resolve(ABI_LIB);
+        Path apiLib = kit.resolve(API_LIB);
         Path output = stage.resolve("libmain.so");
         List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
             "-shared", "--no-undefined", "--eh-frame-hdr"));
@@ -201,10 +267,8 @@ final class DeviceBuild {
             writeText(log(context).toPath(), "Self-test\n");
             Path kit = root.resolve("kit");
             unpack(context, kit);
-            Path stage = root.resolve("selftest");
-            clearJob(stage);
-            Files.createDirectory(stage);
-            try {
+            try (BuildStage build = new BuildStage(root.resolve("selftest"))) {
+                Path stage = build.directory;
                 // The compiler on its own first, from this app's process (Android's system call
                 // filter applies to it, not to a debugging shell's).
                 run(context, stage, "Self-test compiler version", List.of(tool(context, "qilin_clang").getPath(), "version"));
@@ -212,8 +276,6 @@ final class DeviceBuild {
                 Path output = compileAndLink(context, kit, stage, stage,
                     List.of(kit.resolve("selftest/link_check.cpp")), progress);
                 if (Files.size(output) == 0) throw new IOException("The self-test linked an empty library.");
-            } finally {
-                clearJob(stage);
             }
         });
     }
@@ -221,18 +283,15 @@ final class DeviceBuild {
     private static void buildLocked(Context context, Path root, Consumer<String> progress)
             throws IOException, InterruptedException {
         Path kit = root.resolve("kit");
-        Path done = root.resolve("complete");
-        String input = inputId(context);
-        Files.deleteIfExists(done);
+        File disc = DeviceRecipe.input(context);
+        String input = inputId(context, disc);
         writeText(log(context).toPath(), "Preparing the game on this device\n");
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
-        File disc = DeviceRecipe.input(context);
         checkDisc(context, disc);
-        Path stage = root.resolve("job");
-        clearJob(stage);
-        Files.createDirectory(stage);
-        try {
+        boolean published = false;
+        try (BuildStage build = new BuildStage(root.resolve("job"))) {
+            Path stage = build.directory;
             Path generated = Files.createDirectory(stage.resolve("generated"));
             progress.accept("Recompiling your game image…");
             DeviceRecipe.generate(context, disc, kit, stage, generated);
@@ -243,14 +302,26 @@ final class DeviceBuild {
             }
             if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
             Path output = compileAndLink(context, kit, stage, generated, sources, progress);
-            if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
+            if (!input.equals(inputId(context, disc))) throw new IOException("The game image changed during compilation.");
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
-            Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE);
-            writeText(done, input);
-        } finally {
-            clearJob(stage);
+            publishBuild(root, output, input);
+            published = true;
+        } catch (IOException failure) {
+            if (!published) throw failure;
+            String warning = "The runtime was installed, but temporary build files could not be removed: " + failure + "\n";
+            try {
+                Files.write(log(context).toPath(), warning.getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+            } catch (IOException logFailure) {
+                android.util.Log.w("QilinRecomp", warning, logFailure);
+            }
         }
+    }
+
+    static void publishBuild(Path root, Path output, String input) throws IOException {
+        Path release = Files.createDirectory(output.resolveSibling("published"));
+        writeText(release.resolve("complete"), input);
+        Files.move(output, release.resolve("libmain.so"), StandardCopyOption.ATOMIC_MOVE);
+        DiscImport.publish(release, root.resolve("game-runtime"), root.resolve("game-runtime.previous"));
     }
 }

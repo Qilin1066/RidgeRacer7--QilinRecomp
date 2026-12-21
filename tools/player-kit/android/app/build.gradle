@@ -1,5 +1,11 @@
 plugins { id 'com.android.application' }
 def deviceBuilder = providers.gradleProperty('qilinDeviceBuilder').getOrElse('device-builder')
+def abiFile = rootProject.file("${deviceBuilder}/abi.txt")
+def stagedAbi = abiFile.isFile() ? abiFile.getText('UTF-8').trim() : null
+def abi = providers.gradleProperty('qilinAbi').getOrElse(stagedAbi ?: 'arm64-v8a')
+if (stagedAbi && abi != stagedAbi) {
+    throw new GradleException("This compiler kit was staged for ${stagedAbi}, but the APK requests ${abi}.")
+}
 android {
     namespace 'io.github.qilin1066.ridgeracer7'
     compileSdk 35
@@ -17,7 +23,7 @@ android {
         versionCode providers.gradleProperty('qilinVersionCode').getOrElse('2').toInteger()
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
         // arm64-v8a for phones; x86_64 only for CI's self-test APK, which the emulator runs natively
-        ndk { abiFilters providers.gradleProperty('qilinAbi').getOrElse('arm64-v8a') }
+        ndk { abiFilters abi }
     }
     // The release key, the same for every release (and every game), from the
     // environment CI sets from its secrets; without it the release APK is unsigned.

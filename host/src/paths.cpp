@@ -31,6 +31,18 @@
 namespace qilin::host {
 
 namespace {
+#if defined(_WIN32)
+std::filesystem::path extended_path(const std::filesystem::path& path) {
+    if (path.native().starts_with(L"\\\\?\\")) return path;
+    std::error_code ec;
+    const auto absolute = std::filesystem::absolute(path, ec);
+    if (ec) return path;
+    const auto name = absolute.lexically_normal().make_preferred().wstring();
+    if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
+    return L"\\\\?\\" + name;
+}
+#endif
+
 // (The environment read as UTF-16 on Windows, qilin::env_path: a user name in any letters.)
 std::filesystem::path user_data_base() {
 #if defined(_WIN32)
@@ -45,7 +57,7 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const auto home = env_path("HOME"); !home.empty()) return home / "Library" / "Application Support";
 #else
-    if (auto data = env_path("XDG_DATA_HOME"); !data.empty()) return data;
+    if (auto data = env_path("XDG_DATA_HOME"); data.is_absolute()) return data;
     if (const auto home = env_path("HOME"); !home.empty()) return home / ".local" / "share";
 #endif
 #if !defined(_WIN32)
@@ -79,7 +91,11 @@ std::filesystem::path user_folder() {
             if (base.empty()) die("%s", kNoBase);
             p = base / "qilin" / "ridgeracer7";
         }
+#if defined(_WIN32)
+        std::filesystem::create_directories(extended_path(p), ec);
+#else
         std::filesystem::create_directories(p, ec);
+#endif
         if (ec) die("can't create %s: %s", utf8_path(p).c_str(), ec.message().c_str());
         return p;
     }();
@@ -97,6 +113,9 @@ std::mutex g_lock_mutex;
 
 bool lock_user_folder(unsigned wait_ms) {
     const std::filesystem::path path = user_folder() / "ridgeracer7.lock";
+#if defined(_WIN32)
+    const auto opened_path = extended_path(path);
+#endif
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
         std::unique_lock lock(g_lock_mutex);
@@ -104,7 +123,7 @@ bool lock_user_folder(unsigned wait_ms) {
         // No sharing: a second open fails with a sharing violation while this handle lives.
         // Deleted when the handle closes (on unlock, or by Windows when the process ends, however it ends), so
         // no .lock is left in the folder after the game for a player to take as a sign it didn't close properly.
-        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+        const HANDLE h = CreateFileW(opened_path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
         if (h != INVALID_HANDLE_VALUE) {
             g_lock = h;

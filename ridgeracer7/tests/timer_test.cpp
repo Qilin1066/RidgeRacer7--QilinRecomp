@@ -7,11 +7,14 @@
 
 #include "events.hpp"
 #include "kernel.hpp"
+#include "renderer.hpp"
 
 namespace {
 std::array<uint8_t, 256> memory{};
 std::atomic<uint64_t> now{10000};
 constexpr uint32_t id_out = 8, info = 16;
+uint32_t output_start = 0;
+uint64_t output_size = 0;
 
 void check(bool condition, const char* message) {
     if (condition) return;
@@ -52,6 +55,11 @@ void store64(uint32_t address, uint64_t value) {
     store32(address, static_cast<uint32_t>(value >> 32));
     store32(address + 4, static_cast<uint32_t>(value));
 }
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    output_start = address;
+    output_size = bytes;
+}
+RendererGuestWrite::~RendererGuestWrite() = default;
 }
 
 int main() {
@@ -60,10 +68,12 @@ int main() {
           call(134, {UINT32_MAX - 1, 1, 0}).r[3] == rr7::kEfault,
           "event constructors reject guest spans crossing the address limit");
     check(call(70, {UINT32_MAX}).r[3] == rr7::kEfault && call(70, {id_out}).r[3] == 0, "create validates destination");
+    check(output_start == id_out && output_size == 4, "the timer ID is written under the renderer guard");
     const uint32_t timer = rr7::load32(id_out), queue = rr7::make_event_queue(2);
     memory.fill(0xcc);
     check(call(72, {timer, info}).r[3] == 0 && integer(info, 8) == 0 && integer(info + 8, 8) == 0 &&
           integer(info + 16, 8) == 0 && memory[info + 24] == 0xcc, "stopped information layout");
+    check(output_start == info && output_size == 24, "the complete timer status is written under the renderer guard");
     check(call(72, {timer, 0}).r[3] == rr7::kEfault && call(75, {timer, 0, 0, 1, 2}).r[3] == rr7::kEsrch &&
           call(73, {timer, 10001, 0}).r[3] == rr7::kEnotconn, "require a live queue and output");
     check(call(75, {timer, queue, 0x1234, 1, 2}).r[3] == 0 && call(71, {timer}).r[3] == rr7::kEisconn,

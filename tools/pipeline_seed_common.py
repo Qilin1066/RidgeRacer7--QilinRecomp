@@ -67,10 +67,12 @@ def read_seed(path):
 
 
 def version_from(header):
-    match = re.search(r"\bkPipelineKeyVersion\s*=\s*(\d+)\s*;", header.read_text(encoding="utf-8"))
-    if not match:
-        raise ValueError(f"{header}: no pipeline key version")
-    return int(match[1])
+    versions = re.findall(r"^[ \t]*(?:inline[ \t]+)?constexpr[ \t]+uint32_t[ \t]+"
+                          r"kPipelineKeyVersion[ \t]*=[ \t]*([0-9]+)[ \t]*;",
+                          header.read_text(encoding="utf-8"), re.MULTILINE)
+    if len(versions) != 1 or not 0 < int(versions[0]) <= 0xffffffff:
+        raise ValueError(f"{header}: expected one positive 32-bit pipeline key version")
+    return int(versions[0])
 
 
 def main(*, gx_shape=None, version_header=None):
@@ -99,10 +101,15 @@ def main(*, gx_shape=None, version_header=None):
             records = read_records(read_seed(args.seed), args.seed)
             print(f"{args.seed}: {len(records)} pipelines")
             return 0
+        sources = args.journals if version_header is None else [version_header, *args.journals]
+        if args.seed.exists() and any(args.seed.samefile(path) for path in sources):
+            raise ValueError(f"{args.seed}: the seed would replace an input file")
         unique = {}
         for path in args.journals:
             for record in read_records(path.read_bytes(), path):
                 unique.setdefault(record, None)
+        if not unique:
+            raise ValueError("the supplied journals contain no complete pipeline records")
         body = b"".join(unique)
         if gx_shape is not None:
             blob = GX_HEADER.pack(b"POPKEYS1", *gx_shape) + body

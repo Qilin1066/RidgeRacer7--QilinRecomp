@@ -14,12 +14,11 @@
 
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
 namespace {
-
-using qilin::rt::fatal;
 
 // The resolutions' numbers (the SDK's CELL_VIDEO_OUT_RESOLUTION_...). The last four are 1080-line
 // pictures of fewer columns, which the console stretches to the screen's width.
@@ -37,7 +36,7 @@ constexpr uint32_t kAspectAuto = 0, kAspect16x9 = 2;
 constexpr uint32_t kBadConfiguration = 0x8002B221, kBadParameter = 0x8002B222, kBadValue = 0x8002B223;
 constexpr uint32_t kMissingDevice = 0x8002B224, kUnsupportedOutput = 0x8002B225;
 constexpr uint8_t kTo1080 = 5;
-constexpr uint32_t kAudioOutBadParameter = 0x8002B242;  // (cellAudioOut's own, as its others follow cellVideoOut's at 0x8002B240)
+constexpr uint32_t kAudioOutBadParameter = 0x8002B242, kAudioOutUnsupportedOutput = 0x8002B245, kAudioOutUnsupportedMode = 0x8002B246;
 // A structure of `bytes` at `address` the game gives, inside guest memory (not null, not running off the 4 GiB's end,
 // where it was written or read past it).
 bool guest_span(uint32_t address, uint32_t bytes) { return address && uint64_t{address} + bytes <= (uint64_t{1} << 32); }
@@ -66,17 +65,16 @@ void cellVideoOutGetState(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), device = static_cast<uint32_t>(c.r[4]), state = static_cast<uint32_t>(c.r[5]);
     if (!guest_span(state, 16)) { c.r[3] = kBadParameter; return; }
     if (output != kPrimary || device != 0) { c.r[3] = kMissingDevice; return; }
+    const VideoMode current = video_mode();
+    const RendererGuestWrite write(state, 16);
     uint8_t* const p = guest_memory() + state;
     std::memset(p, 0, 16);
     p[0] = 0;
     p[1] = 1;
     p[9] = 1;
-    {
-        const std::lock_guard lock(g_mutex);
-        p[8] = static_cast<uint8_t>(g_mode.configured ? g_mode.resolution : kCurrent);
-        p[10] = g_mode.configured && g_mode.height == 1080 && g_mode.width < 1920 ? kTo1080 : 0;
-        p[11] = static_cast<uint8_t>(g_mode.configured && g_mode.aspect != kAspectAuto ? g_mode.aspect : kAspect16x9);
-    }
+    p[8] = static_cast<uint8_t>(current.configured ? current.resolution : kCurrent);
+    p[10] = current.configured && current.height == 1080 && current.width < 1920 ? kTo1080 : 0;
+    p[11] = static_cast<uint8_t>(current.configured && current.aspect != kAspectAuto ? current.aspect : kAspect16x9);
     p[14] = 0;
     p[15] = 1;
     c.r[3] = kOk;
@@ -87,6 +85,7 @@ void cellVideoOutGetResolution(Cpu& c) {
     const Resolution* r = find(static_cast<uint32_t>(c.r[3]));
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
     if (!r || !guest_span(out, 4)) { c.r[3] = kBadParameter; return; }
+    const RendererGuestWrite write(out, 4);
     guest_memory()[out] = static_cast<uint8_t>(r->width >> 8);
     guest_memory()[out + 1] = static_cast<uint8_t>(r->width);
     guest_memory()[out + 2] = static_cast<uint8_t>(r->height >> 8);
@@ -108,6 +107,7 @@ void cellVideoOutConfigure(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), config = static_cast<uint32_t>(c.r[4]);
     if (!guest_span(config, 16)) { c.r[3] = kBadParameter; return; }
     if (output != kPrimary) { c.r[3] = kUnsupportedOutput; return; }
+    renderer_guest_access(config, 16);
     const uint8_t* const p = guest_memory() + config;
     const Resolution* r = find(p[0]);
     if (!r || !r->available || p[1] > 2 || p[2] > kAspect16x9) { c.r[3] = kBadConfiguration; return; }
@@ -134,6 +134,7 @@ void cellVideoOutGetDeviceInfo(Cpu& c) {
     };
     static constexpr Mode kModes[] = {{1, 1}, {1, 0}, {2, 1}, {4, 1}, {4, 0},
                                      {10, 1, kTo1080}, {11, 1, kTo1080}, {12, 1, kTo1080}, {13, 1, kTo1080}};
+    const RendererGuestWrite write(info, 32 + 32 * 8);
     uint8_t* const p = guest_memory() + info;
     std::memset(p, 0, 32 + 32 * 8);
     p[0] = 1;
@@ -162,20 +163,22 @@ void cellVideoOutGetDeviceInfo(Cpu& c) {
 void cellAudioOutGetSoundAvailability(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), type = static_cast<uint32_t>(c.r[4]), rate = static_cast<uint32_t>(c.r[5]);
     constexpr uint32_t kLinearPcm = 0, k48kHz = 4;
-    if (output != kPrimary) fatal("cellAudioOutGetSoundAvailability: sound output %u, where there is nothing", output);
-    c.r[3] = type == kLinearPcm && rate == k48kHz ? 2 : 0;
+    c.r[3] = output == kPrimary && type == kLinearPcm && rate == k48kHz ? 2 : 0;
 }
 
 // cellAudioOutConfigure(output, CellAudioOutConfiguration* {channels, encoder, ten bytes kept back, down-mixer}, option*, wait)
 void cellAudioOutConfigure(Cpu& c) {
     const uint32_t output = static_cast<uint32_t>(c.r[3]), config = static_cast<uint32_t>(c.r[4]);
-    if (output != kPrimary) fatal("cellAudioOutConfigure: sound output %u, where there is nothing", output);
-    // (A null configuration was read at address 0, and the game stopped saying it asked for 0 channels.)
     if (!guest_span(config, 16)) { c.r[3] = kAudioOutBadParameter; return; }
+    if (output != kPrimary) {
+        c.r[3] = output == kSecondary ? kAudioOutUnsupportedOutput : kAudioOutBadParameter;
+        return;
+    }
+    renderer_guest_access(config, 16);
     const uint8_t* const p = guest_memory() + config;
     const uint32_t channels = p[0], encoder = p[1], down_mixer = load32(config + 12);
+    if (channels != 2 || encoder != 0) { c.r[3] = kAudioOutUnsupportedMode; return; }
     qilin::rt::log("the game sets the sound output: %u channels, encoder %u, down-mixer %u", channels, encoder, down_mixer);
-    if (channels != 2 || encoder != 0) fatal("cellAudioOutConfigure: %u channels with encoder %u, which the output doesn't take", channels, encoder);
     c.r[3] = kOk;
 }
 

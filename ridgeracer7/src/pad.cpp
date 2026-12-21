@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "kernel.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
@@ -87,6 +88,7 @@ void cellPadGetInfo(Cpu& c) {
         c.r[3] = kInvalidParameter;
         return;
     }
+    const RendererGuestWrite write(info, size);
     std::memset(guest_memory() + info, 0, size);
     store32(info, g_max_connect);
     store32(info + 4, 1);
@@ -107,6 +109,7 @@ void cellPadGetInfo2(Cpu& c) {
         c.r[3] = g_max_connect ? kInvalidParameter : kUninitialised;
         return;
     }
+    const RendererGuestWrite write(info, size);
     std::memset(guest_memory() + info, 0, size);
     const uint32_t ports = std::min(kPorts, g_max_connect);
     store32(info, ports);
@@ -145,6 +148,7 @@ void cellPadGetCapabilityInfo(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     constexpr uint32_t size = 32 * 4;
     if (!connected(c, port, output_span(out, size))) return;
+    const RendererGuestWrite write(out, size);
     std::memset(guest_memory() + out, 0, size);
     store32(out, kCapability);
     c.r[3] = kOk;
@@ -171,15 +175,18 @@ void pad_report(uint32_t data) {
     }
     const uint64_t now = sensor ? system_time() : 0;
     if (!g_report_again && button == g_last_report && (!sensor || now - g_last_sensor_time < 10000)) {
+        const RendererGuestWrite write(data, 4);
         store32(data, 0);
         return;
     }
     g_report_again = false;
     g_last_report = button;
     g_last_sensor_time = now;
+    const uint32_t fields = sensor ? 24 : 20;
+    const RendererGuestWrite write(data, 4 + 2 * fields);
     store32(data, length);
     auto* const output = guest_memory() + data + 4;
-    for (uint32_t i = 0; i < (sensor ? 24u : 20u); ++i) {
+    for (uint32_t i = 0; i < fields; ++i) {
         output[2 * i] = static_cast<uint8_t>(button[i] >> 8);
         output[2 * i + 1] = static_cast<uint8_t>(button[i]);
     }
@@ -199,8 +206,13 @@ void cellPadGetDataExtra(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     if (!connected(c, port, output_span(data, kPadDataSize) && (!device || output_span(device, 4)))) return;
     pad_report(data);
-    if (device) store32(device, 0);
-    store32(data + 4 + 2 * 24, 0);
+    if (device) {
+        const RendererGuestWrite write(device, 4);
+        store32(device, 0);
+    }
+    const uint32_t extra = data + 4 + 2 * 24;
+    const RendererGuestWrite write(extra, 4);
+    store32(extra, 0);
     c.r[3] = kOk;
 }
 

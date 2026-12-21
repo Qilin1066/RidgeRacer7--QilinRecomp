@@ -23,6 +23,7 @@ public:
 
     // The file as it stands with the changes so far, or nothing if it isn't there (or can't be read).
     std::optional<std::string> read(const std::string& file) const;
+    std::optional<std::string> read(const std::string& file, uint32_t offset, uint32_t size) const;
     // `size` bytes at `offset`, the file emptied first if `empty_first` (a gap past its end filled with zeros, as a
     // seek and write leave it). False if the file is there but can't be read.
     bool write(const std::string& file, uint64_t offset, const uint8_t* data, size_t size, bool empty_first);

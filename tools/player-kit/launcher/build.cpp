@@ -65,20 +65,37 @@ std::string lower(std::string s) {
 
 // Every regular file under root, by portable relative name, sorted.
 using FileList = std::vector<std::pair<std::string, fs::path>>;
-std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false) {
+constexpr auto kFollowDirectoryLinks = fs::directory_options::follow_directory_symlink;
+
+std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false, const std::atomic<bool>* cancel = nullptr,
+                                                fs::directory_options options = fs::directory_options::none) {
+    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
     if (optional && root.empty()) return FileList{};
     const fs::path native = long_path(root);
     FileList out;
     std::error_code ec;
-    auto it = fs::recursive_directory_iterator(native, ec);
+    auto it = fs::recursive_directory_iterator(native, options, ec);
     if (optional && ec == std::errc::no_such_file_or_directory) return out;
+    const bool follow = options == kFollowDirectoryLinks;
+    std::vector<fs::path> ancestors;
+    if (follow && !ec) ancestors.push_back(fs::canonical(native, ec));
     for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
+        if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
         const auto status = it->status(ec);
         if (ec == std::errc::no_such_file_or_directory) ec.clear();
         if (ec) break;
+        if (follow && fs::is_directory(status)) {
+            ancestors.resize(static_cast<std::size_t>(it.depth()) + 1);
+            const auto resolved = fs::canonical(it->path(), ec);
+            if (ec) break;
+            if (std::ranges::find(ancestors, resolved) != ancestors.end())
+                return std::unexpected("Can't list " + show(root) + ": directory link cycles back through " + show(it->path()) + ".");
+            ancestors.push_back(resolved);
+        }
         if (!fs::is_regular_file(status)) continue;
-        const auto name = it->path().lexically_relative(native).generic_u8string();
-        out.emplace_back(std::string(name.begin(), name.end()), it->path());
+        auto name = generic_path_text(it->path().lexically_relative(native));
+        if (!name) return std::unexpected("Can't list " + show(root) + ": a filename has no UTF-8 spelling.");
+        out.emplace_back(std::move(*name), it->path());
     }
     if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
     std::sort(out.begin(), out.end());
@@ -103,6 +120,7 @@ FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
 }
 
 std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel) {
+    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
     const auto absolute = fs::absolute(path, ec);
     const auto before = ec ? std::nullopt : file_stamp(path);
@@ -142,7 +160,9 @@ void FileDigests::save() const {
 }
 
 std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests) {
+    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
     if (input.empty()) return std::unexpected("No build input was specified.");
+    if (!generic_path_text(input)) return std::unexpected("The build input has no UTF-8 spelling: " + show(input) + ".");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
     if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
@@ -181,13 +201,15 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             return std::unexpected(added.error());
         }
     } else if (fs::is_directory(status)) {
-        const auto files = files_under(root);
+        // The game can load files through a directory link, so changes there invalidate the build too.
+        const auto files = files_under(root, false, cancel, kFollowDirectoryLinks);
         if (!files) return std::unexpected(files.error());
         for (const auto& [name, path] : *files)
             if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
     } else {
         return std::unexpected(show(input) + " is not a file or folder.");
     }
+    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
     return fingerprint.hex();
 }
 
@@ -327,6 +349,8 @@ std::string unique_suffix() {
 
 }  // namespace
 
+BuildLog::BuildLog(const fs::path& path) : file_(long_path(path), std::ios::binary | std::ios::trunc) {}
+
 void BuildLog::line(std::string_view text) {
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
@@ -340,19 +364,20 @@ void BuildLog::tool(const Command& command, const fs::path& output, std::string_
     constexpr std::size_t kMost = std::size_t{4} << 20;
     std::string printed;
     std::uintmax_t more = 0;
+    const fs::path native = output.empty() ? output : long_path(output);
     {
-        std::ifstream in(output, std::ios::binary);
+        std::ifstream in(native, std::ios::binary);
         if (in) {
             printed.resize(kMost);
             in.read(printed.data(), static_cast<std::streamsize>(kMost));
             printed.resize(static_cast<std::size_t>(in.gcount()));
             std::error_code size_ec;
-            const std::uintmax_t size = fs::file_size(output, size_ec);
+            const std::uintmax_t size = fs::file_size(native, size_ec);
             if (!size_ec && size > printed.size()) more = size - printed.size();
         }
     }
     std::error_code ec;
-    fs::remove(output, ec);
+    fs::remove(native, ec);
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
     if (!printed.empty()) {
@@ -457,7 +482,7 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // another game's archive in lib/ still counts as the kit's.
     if (!kit.runner_lib.empty()) parts.emplace_back("runner_lib", kit.kit / from_utf8(kit.runner_lib));
     for (const char* directory : {"lib", "include"}) {
-        auto files = files_under(kit.kit / directory, true);
+        auto files = files_under(kit.kit / directory, true, nullptr, kFollowDirectoryLinks);
         if (!files) return std::unexpected(files.error());
         for (auto& [rel, path] : *files) parts.emplace_back(std::string(directory) + "/" + rel, std::move(path));
     }
@@ -562,7 +587,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         c.environment = job.environment;
         return c;
     };
-    fs::create_directories(job.logs, ec);
+    fs::create_directories(long_path(job.logs), ec);
     if (ec) return std::unexpected("Can't create " + show(job.logs) + ": " + ec.message() + "." + job.see_log);
 
     // Every .cpp under gen, subfolders too (gen/dsp/x.cpp): by its path
@@ -575,7 +600,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::size_t index = 0;   // its compiler's own log: logs/compile-<index>.log
     };
     std::vector<Source> sources;
-    const auto generated = files_under(gen);
+    const auto generated = files_under(gen, false, &cancel);
     if (!generated) return std::unexpected(generated.error() + job.see_log);
     for (const auto& [rel, path] : *generated) {
         if (lower(show(path.extension())) != ".cpp") continue;
@@ -617,9 +642,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     }
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
-        const auto code = run(version);
+        const auto code = run(version, &cancel);
         const auto text = read_file(version.out, 4 * 1024 * 1024);
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
+        if (cancel) return stopped();
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
         key_part(*text);
@@ -634,7 +660,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         key_part("gen/" + rel);
         key_part(*h);
     }
-    const auto headers = files_under(job.include, true);
+    const auto headers = files_under(job.include, true, &cancel, kFollowDirectoryLinks);
     if (!headers) return std::unexpected(headers.error() + job.see_log);
     for (const auto& [rel, path] : *headers) {
         if (cancel) return stopped();
@@ -658,7 +684,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         add("compiler", job.compiler);
         if (!job.toolchain.empty()) {
-            const auto tools = files_under(job.toolchain);
+            const auto tools = files_under(job.toolchain, false, &cancel, kFollowDirectoryLinks);
             if (!tools) return std::unexpected(tools.error() + job.see_log);
             for (const auto& [rel, path] : *tools) {
                 if (cancel) return stopped();
@@ -675,7 +701,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache is in the data folder, whose path the player doesn't choose:
     // past Windows' 260-character limit it still works (platform.hpp).
     const fs::path cache = long_path(job.cache);
-    fs::create_directories(obj, ec);
+    fs::create_directories(long_path(obj), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
     // Without a cache folder the build still works (every file is compiled), but says why it is slow.
     fs::create_directories(cache, ec);
@@ -743,7 +769,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                    const auto result = run(cc);
+                    const auto result = run(cc, &cancel);
                     if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
@@ -807,7 +833,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     return objects;
 }
 
-std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& input) {
+std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& selection) {
+    std::error_code input_error;
+    const fs::path input = selection.empty() ? selection : fs::absolute(selection, input_error);
+    if (input_error) return std::unexpected("Can't resolve " + show(selection) + ": " + input_error.message() + ".");
     auto words = expand_command(kit, "game " + kit.run_args, input);
     if (!words) return std::unexpected(definition_name(kit) + "'s run_args can't be used (" + words.error() + "). Unpack the download again.");
     Command c;
@@ -900,7 +929,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
 
 }  // namespace
 
-std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
+std::expected<void, std::string> build_game(const Kit& kit, const fs::path& selection, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
     progress.stage = Stage::Checking;
     progress.done = 0;
@@ -909,8 +938,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.shaders = ShaderPreparation::NotRequested;
     if (cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
+    const fs::path input = selection.empty() ? selection : fs::absolute(selection, ec);
+    if (ec) return std::unexpected("Can't resolve " + show(selection) + ": " + ec.message() + ".");
     const fs::path& work = kit.work;
-    fs::create_directories(work / "logs", ec);
+    fs::create_directories(long_path(work / "logs"), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(work) + ": " + ec.message() + ".");
     BuildLog log(kit.build_log());
     // Everything below is told through build.log: a build that can't write it would fail without a word.
@@ -930,7 +961,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     };
 
     if (options.check_input) {
-        const InputCheck check = check_input(kit, input);
+        const InputCheck check = check_input(kit, input, &cancel);
+        if (cancel) return stopped();
         if (!check.ok) return failed(check.message);
         log.line("Identified: " + check.message);
     }
@@ -963,7 +995,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const auto command = kit_command(kit, kit.steps[i], input, work / "logs" / ("step-" + std::to_string(i + 1) + ".log"));
         if (!command)
             return failed(definition_name(kit) + "'s step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
-        const auto code = run(*command);
+        const auto code = run(*command, &cancel);
         const std::string disk_full = code && *code != 0 ? disk_full_note(work, command->out) : std::string();
         log.tool(*command, command->out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
@@ -1056,7 +1088,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         link.args.insert(link.args.end(), objects->begin(), objects->end());
         if (!kit.runner_lib.empty()) link.args.push_back(kit_dir + "/" + kit.runner_lib);
         link.args.insert(link.args.end(), libs.begin(), libs.end());
-        const auto code = run(link);
+        const auto code = run(link, &cancel);
         const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();

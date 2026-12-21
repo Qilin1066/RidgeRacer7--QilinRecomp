@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "archive.hpp"
+#include "bytes.hpp"
 #include "rsx_program.hpp"
 #include "rsx_spirv.hpp"
 #include "cfg.hpp"
@@ -908,6 +909,15 @@ void test_archive() {
     bad.file(0, 0, 0xffffff00u, 0x10);
     bad.file(1, 0xffffff00u, 0x40, 0x18);
     CHECK(has(bad.error(), "spans"));
+    // A sequence of records in another region can have pack-like sectors but contain an invalid file table.
+    ArchiveData decoy;
+    decoy.file(1, 0x8c0, 0x100, 0x18);
+    const ArchiveMemory candidates[] = {{ArchiveData::kAt - 0x1000, decoy.bytes}, {ArchiveData::kAt, data.bytes}};
+    const auto after_decoy = find_archive(candidates, [&](uint32_t address) -> std::string {
+        if (address < ArchiveData::kAt || address - ArchiveData::kAt >= data.bytes.size()) return {};
+        return reinterpret_cast<const char*>(data.bytes.data() + (address - ArchiveData::kAt));
+    });
+    CHECK(after_decoy && after_decoy->packs_at == ArchiveData::kAt + ArchiveData::kPacks);
     const ArchiveMemory outside[] = {{0xfffffff0, data.bytes}};
     const auto rejected = find_archive(outside, [](uint32_t) { return std::string("name"); });
     CHECK(!rejected && has(rejected.error(), "32-bit address space"));
@@ -1249,6 +1259,10 @@ void test_media() {
     put_be16(bad, 0xa4, 1920);
     CHECK(has(pamf_error(bad), "two sizes disagree"));
     bad = pam;
+    bad[0x88] = kPamfAvcVideo;
+    put_be16(bad, 0xa0, 4096 + 80);
+    CHECK(has(pamf_error(bad), "picture dimensions exceed"));
+    bad = pam;
     put_be16(bad, 0x86, 3);
     CHECK(has(pamf_error(bad), "not the layout"));
     bad = pam;
@@ -1288,6 +1302,33 @@ void test_sfo() {
     CHECK(sfo_sound_formats(263) == "LPCM 2.0, LPCM 5.1, Dolby Digital");
     CHECK(sfo_sound_formats(0x211) == "LPCM 2.0, LPCM 7.1, unknown bits 0x200");
     CHECK(sfo_sound_formats(0x202) == "DTS");
+
+    Sfo oversized;
+    oversized.entries = {{std::string(UINT16_MAX, 'A'), false, 0, "first"}, {"NEXT", false, 0, "second"}};
+    CHECK(oversized.bytes().empty());
+    oversized.entries.front().key.pop_back();
+    const auto maximum_key_offset = Sfo::parse(oversized.bytes());
+    CHECK(maximum_key_offset && maximum_key_offset->text("NEXT") == "second");
+    oversized.entries.front().key.assign("BAD\0KEY", 7);
+    CHECK(oversized.bytes().empty());
+    more.entries.push_back({"TITLE", false, 0, "Another title"});
+    CHECK(more.bytes().empty());
+
+    {
+        auto array = make_sfo({{"ARRAY", std::string("a\0b\0", 4)}});
+        put_le16(array, 22, 0x0004);
+        put_le32(array, 24, 4);
+        const auto original = Sfo::parse(array);
+        CHECK(original);
+        if (original) {
+            const auto serialized = original->bytes();
+            CHECK(read_le16(serialized.data() + 22) == 0x0004);
+            CHECK(read_le32(serialized.data() + 24) == 4);
+            CHECK(read_le32(serialized.data() + 28) == read_le32(array.data() + 28));
+            const uint32_t at = read_le32(serialized.data() + 12);
+            CHECK(serialized.size() >= at + 4 && std::memcmp(serialized.data() + at, "a\0b\0", 4) == 0);
+        }
+    }
 
     CHECK(!Sfo::parse(make_elf()));
     {
@@ -1330,7 +1371,13 @@ void test_title() {
     fs::create_directories(usrdir);
     const Bytes elf = make_elf();
     write(usrdir / "EBOOT.BIN", make_self(elf));
-    write(root / "PS3_GAME" / "PARAM.SFO", make_sfo({{"TITLE", "A Test Game"}}));
+    const auto params_path = root / "PS3_GAME" / "PARAM.SFO";
+    const Bytes params = make_sfo({{"TITLE", "A Test Game"}});
+    write(params_path, params);
+    const auto last_bytes = read_file_part(params_path, params.size() - 3, 3);
+    CHECK(last_bytes && *last_bytes == Bytes(params.end() - 3, params.end()));
+    CHECK(read_file_part(params_path, params.size(), 0).has_value());
+    CHECK(!read_file_part(params_path, params.size() + 1, 0));
 
     // Every way of pointing at the copy finds the same files.
     // (A folder with a separator at its end, as a shell completes it, too: USRDIR/'s parent is PS3_GAME, not USRDIR.)

@@ -132,7 +132,8 @@ std::expected<std::shared_ptr<Program>, std::string> program_at(uint32_t address
         const std::lock_guard lock(g_programs_mutex);
         if (const auto it = g_programs.find(address); it != g_programs.end() && unchanged(*it->second, file)) return it->second;
     }
-    auto parsed = qilin::parse_spu_image({file, 0x40000}, address);
+    const auto available = static_cast<size_t>(std::min<uint64_t>(0x40000, (uint64_t{1} << 32) - address));
+    auto parsed = qilin::parse_spu_image({file, available}, address);
     if (!parsed) return std::unexpected(std::move(parsed.error()));
     auto program = std::make_shared<Program>();
     program->address = address;
@@ -146,14 +147,6 @@ std::expected<std::shared_ptr<Program>, std::string> program_at(uint32_t address
     const std::lock_guard lock(g_programs_mutex);
     g_programs.insert_or_assign(address, program);
     return program;
-}
-
-// The lifted code of a program a thread is to run: every SPU program must be known when the game is built.
-const qilin::rt::LiftedSpuProgram& lifted(const Program& program) {
-    if (!program.lifted)
-        fatal("the game starts an SPU program at %08x (%s) that is not among the %zu lifted: every SPU program must be known when the game is built", program.address,
-              program.image.name.c_str(), spu_programs().size());
-    return *program.lifted;
 }
 
 // An SPU's 256 KiB of memory, all zeroes when had. Kept for the next thread when one is done with it, and zeroed then by
@@ -215,6 +208,7 @@ struct Group;
 
 struct Thread {
     uint32_t id = 0;
+    uint32_t number = 0;
     Group* group = nullptr;
     std::string name;
     std::shared_ptr<Program> program;  // its ELF file in the game's memory, and its lifted code
@@ -225,7 +219,8 @@ struct Thread {
 
     std::mutex mutex;  // the mailboxes, the ports
     std::condition_variable arrived;
-    std::deque<uint32_t> in_mailbox;
+    std::array<uint32_t, 4> in_mailbox{};
+    size_t inbox_count = 0;
     uint32_t out_mailbox = 0;
     std::map<uint32_t, uint32_t> ports;   // SPU port -> event queue (to send to)
     std::map<uint32_t, uint32_t> queues;  // SPU queue number -> event queue (to receive from)
@@ -244,6 +239,19 @@ struct Thread {
     // costs it. Written by its own host thread only.
     Clock::time_point busy_since{};
     std::atomic<uint64_t> busy_ns{0}, waits{0}, worst_busy_ns{0};
+
+    // With mutex held. Further writes to a full mailbox replace the newest word.
+    void push_incoming(uint32_t word) {
+        in_mailbox[std::min(inbox_count, in_mailbox.size() - 1)] = word;
+        if (inbox_count < in_mailbox.size()) ++inbox_count;
+    }
+
+    uint32_t pop_incoming() {
+        const auto word = in_mailbox.front();
+        std::move(in_mailbox.begin() + 1, in_mailbox.begin() + inbox_count, in_mailbox.begin());
+        --inbox_count;
+        return word;
+    }
 };
 
 // The float lanes the thread's host float unit couldn't stand in for (spu_fp.hpp's count, kept by the host thread), added
@@ -268,15 +276,20 @@ void woken(Thread& t) {
     trace::note(trace::Kind::SpuWake);
 }
 
+struct GroupRun {
+    uint32_t alive = 0, cause = 0, status = 0;
+    std::condition_variable changed;
+};
+
 struct Group {
     uint32_t id = 0;
     std::string name;
     uint32_t size = 0;
     int32_t priority = 0;
     std::vector<std::shared_ptr<Thread>> threads;
-    bool running = false, ended = false;
-    uint32_t alive = 0, cause = 0, status = 0;
-    std::condition_variable changed;
+    std::shared_ptr<GroupRun> run;
+
+    bool running() const { return run && run->alive != 0; }
 };
 
 std::mutex g_mutex;  // the groups and threads, and each group's state
@@ -330,18 +343,21 @@ void to_local(Thread& t, uint32_t address, const uint8_t* from, uint32_t size, u
 void from_local(Thread& t, uint32_t address, uint8_t* to, uint32_t size, uint32_t pc) { qilin::rt::spu::ls_read(t.ls.data(), local(t, address, size, pc), to, size); }
 uint8_t* shared(Thread& t, uint32_t address, uint32_t size, uint32_t pc) {
     if (t.eah != 0) fatal("SPU thread %s: a transfer to an address above 4 GiB (at %05x)", t.name.c_str(), pc);
-    if (size > 0xffffffffu - address) fatal("SPU thread %s: a transfer of %u bytes at %08x, which runs off the end of memory (at %05x)", t.name.c_str(), size, address, pc);
+    const uint64_t end = uint64_t{address} + size;
+    if (end > (uint64_t{1} << 32))
+        fatal("SPU thread %s: a transfer of %u bytes at %08x, which runs off the end of memory (at %05x)", t.name.c_str(), size, address, pc);
+    if (size) {
+        const auto count = g_forbidden_count.load(std::memory_order_acquire);
+        for (const Forbidden& f : std::span(g_forbidden.data(), count)) {
+            if (f.size && address < uint64_t{f.address} + f.size && f.address < end)
+                fatal("SPU program %s transfers %u bytes at %08x inside %s, which this runtime keeps natively (at %05x)",
+                      t.name.c_str(), size, address, f.what, pc);
+        }
+    }
     return guest_memory() + address;
 }
 
 void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
-    if (const size_t forbidden = g_forbidden_count.load(std::memory_order_acquire)) {
-        const uint32_t bytes = std::max<uint32_t>(t.size, 128);  // (an atomic transfer is a 128-byte line)
-        for (const Forbidden& f : std::span(g_forbidden.data(), forbidden))
-            if (t.eah == 0 && t.eal < f.address + f.size && f.address < t.eal + bytes)
-                fatal("SPU program %s transfers (command %#x) at %08x, inside %s at %08x, which this runtime keeps natively: its layout is the SDK's, not known here (at %05x)",
-                      t.name.c_str(), command, t.eal, f.what, f.address, pc);
-    }
     // Bits 0 and 1 ask that the command wait for others of its tag: commands are done at once and in order here, so they say nothing.
     switch (command & ~3u) {
     case 0x40:  // get: the game's memory to the SPU's
@@ -417,18 +433,25 @@ void interrupt_word(Thread& t, uint32_t value, uint32_t pc) {
     // An event to a queue of the game's: sys_spu_thread_send_event (the thread then reads the answer from its
     // mailbox), or with 0x40 sys_spu_thread_throw_event (it doesn't).
     const uint32_t port = code & 0x3fu, data0 = value & 0x00ffffffu;
+    const bool acknowledge = !(code & 0x40u);
     uint32_t queue = 0, data1;
     {
         const std::lock_guard lock(t.mutex);
+        if (acknowledge && t.inbox_count) {
+            t.in_mailbox[0] = static_cast<uint32_t>(kEbusy);
+            t.inbox_count = 1;
+            return;
+        }
+        if (acknowledge) t.push_incoming(0);  // reserve the first word for the result
         if (t.task) queue = spurs_port_queue(t.setup.spurs, port);
         else if (const auto it = t.ports.find(port); it != t.ports.end()) queue = it->second;
         data1 = t.out_mailbox;
     }
     // *The event's layout is from public descriptions of the system: to be checked against the game's reading of it.*
     const uint64_t result = queue ? send_event(queue, {kSpuUserEvent, t.id, (uint64_t{port} << 32) | data0, data1}) : kEnotconn;
-    if (!(code & 0x40u)) {
+    if (acknowledge) {
         const std::lock_guard lock(t.mutex);
-        t.in_mailbox.push_back(static_cast<uint32_t>(result));
+        t.in_mailbox[0] = static_cast<uint32_t>(result);
         t.arrived.notify_all();
     }
 }
@@ -440,14 +463,12 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
     case 27: return t.atomic_status;
     case 29: {  // the mailbox in: waits for a word
         std::unique_lock lock(t.mutex);
-        if (t.in_mailbox.empty()) {
+        if (!t.inbox_count) {
             waiting(t);
-            t.arrived.wait(lock, [&] { return !t.in_mailbox.empty(); });
+            t.arrived.wait(lock, [&] { return t.inbox_count != 0; });
             woken(t);
         }
-        const uint32_t value = t.in_mailbox.front();
-        t.in_mailbox.pop_front();
-        return value;
+        return t.pop_incoming();
     }
     default: fatal("SPU thread %s reads channel %u, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), channel, pc);
     }
@@ -479,7 +500,7 @@ uint32_t channel_count(Spu& s, uint32_t channel, uint32_t pc) {
     switch (channel) {
     case 29: {
         const std::lock_guard lock(t.mutex);
-        return static_cast<uint32_t>(t.in_mailbox.size());
+        return static_cast<uint32_t>(t.inbox_count);
     }
     case 24: case 27: case 28: case 30: return 1;  // a status to read, or room to write: always
     default: fatal("SPU thread %s asks the count of channel %u, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), channel, pc);
@@ -500,6 +521,11 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
         uint32_t queue = 0;
         {
             const std::lock_guard lock(t.mutex);
+            if (t.inbox_count) {
+                t.in_mailbox[0] = static_cast<uint32_t>(kEbusy);
+                t.inbox_count = 1;
+                return;
+            }
             if (const auto it = t.queues.find(word); it != t.queues.end()) queue = it->second;
         }
         Event event;
@@ -507,11 +533,12 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
         const uint64_t result = queue ? receive_event(queue, event) : kEinval;
         woken(t);
         const std::lock_guard lock(t.mutex);
-        t.in_mailbox.push_back(static_cast<uint32_t>(result));
+        t.inbox_count = 0;
+        t.push_incoming(static_cast<uint32_t>(result));
         if (result == kOk) {
-            t.in_mailbox.push_back(static_cast<uint32_t>(event.data1));
-            t.in_mailbox.push_back(static_cast<uint32_t>(event.data2));
-            t.in_mailbox.push_back(static_cast<uint32_t>(event.data3));
+            t.push_incoming(static_cast<uint32_t>(event.data1));
+            t.push_incoming(static_cast<uint32_t>(event.data2));
+            t.push_incoming(static_cast<uint32_t>(event.data3));
         }
         return;
     }
@@ -549,16 +576,14 @@ void finish(Thread& t, uint32_t cause, uint32_t status) {
         return;
     }
     const std::lock_guard lock(g_mutex);
-    Group& group = *t.group;
-    if (cause == kJoinGroupExit && !group.ended) {
-        group.cause = kJoinGroupExit;
-        group.status = status;
+    GroupRun& run = *t.group->run;
+    if (cause == kJoinGroupExit) {
+        run.cause = kJoinGroupExit;
+        run.status = status;
     }
-    if (--group.alive == 0) {
-        if (!group.cause) group.cause = kJoinAllThreadsExit;
-        group.ended = true;
-        group.running = false;
-        group.changed.notify_all();
+    if (--run.alive == 0) {
+        if (!run.cause) run.cause = kJoinAllThreadsExit;
+        run.changed.notify_all();
     }
 }
 
@@ -610,8 +635,8 @@ public:
         {
             const std::lock_guard lock(mutex_);
             if (idle_ > 0) {
-                --idle_;  // (that thread's: so no more tasks are handed over than there are threads waiting)
                 handed_.push_back(std::move(task));
+                --idle_;  // (that thread's: so no more tasks are handed over than there are threads waiting)
                 work_.notify_one();
                 return;
             }
@@ -684,7 +709,7 @@ void prepare(Thread& t) {
         // (Under the thread's lock, as sys_spu_thread_write_spu_mb pushes to it: a PPU thread writing the mailbox while
         // another starts the group changed the queue from two threads at once.)
         const std::lock_guard mailbox(t.mutex);
-        t.in_mailbox.clear();
+        t.inbox_count = 0;
     }
     t.out_mailbox = 0;
     t.reserved = false;
@@ -697,6 +722,10 @@ std::shared_ptr<Thread> thread_of(uint64_t id) {
 }
 
 // ---------------------------------------------------------------- the calls
+
+bool guest_span(uint32_t address, uint32_t bytes) {
+    return address && uint64_t{address} + bytes <= (uint64_t{1} << 32);
+}
 
 // sys_spu_initialize(the most SPUs the process will use, how many of them raw). A PS3 gives a process up to six.
 void sys_spu_initialize(Cpu& c) {
@@ -724,8 +753,16 @@ void sys_spu_image_import(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
+    if (!guest_span(image, 16)) {
+        c.r[3] = kEfault;
+        return;
+    }
     const auto program = program_at(file);
-    if (!program) fatal("sys_spu_image_import: what the game gives at %08x is not an SPU program: %s", file, program.error().c_str());
+    if (!program) {
+        qilin::rt::log("sys_spu_image_import: invalid SPU program at %08x: %s", file, program.error().c_str());
+        c.r[3] = 0x80010007u;  // CELL_ENOEXEC
+        return;
+    }
     store32(image, 0);
     store32(image + 4, (*program)->image.entry);
     store32(image + 8, file);
@@ -740,7 +777,7 @@ void sys_spu_image_close(Cpu& c) { c.r[3] = kOk; }
 void sys_spu_thread_group_create(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]), size = static_cast<uint32_t>(c.r[4]), attribute = static_cast<uint32_t>(c.r[6]);
     const int32_t priority = static_cast<int32_t>(c.r[5]);
-    if (!out || !attribute) {
+    if (!guest_span(out, 4) || !guest_span(attribute, 12)) {
         c.r[3] = kEfault;
         return;
     }
@@ -770,7 +807,7 @@ void sys_spu_thread_group_destroy(Cpu& c) {
             c.r[3] = kEsrch;
             return;
         }
-        if (it->second->running) {
+        if (it->second->running()) {
             c.r[3] = kEbusy;
             return;
         }
@@ -788,16 +825,26 @@ void sys_spu_thread_group_destroy(Cpu& c) {
 void sys_spu_thread_initialize(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[3]), number = static_cast<uint32_t>(c.r[5]), image = static_cast<uint32_t>(c.r[6]),
                    attribute = static_cast<uint32_t>(c.r[7]), arguments = static_cast<uint32_t>(c.r[8]);
-    if (!out || !image) {
+    if (!guest_span(out, 4) || !guest_span(image, 16) || (attribute && !guest_span(attribute, 8)) ||
+        (arguments && !guest_span(arguments, 32))) {
         c.r[3] = kEfault;
         return;
     }
-    auto thread = std::make_shared<Thread>();
     const uint32_t file = load32(image + 8);
     auto program = program_at(file);
-    if (!program) fatal("sys_spu_thread_initialize: the image names no SPU program (%08x): %s", file, program.error().c_str());
+    if (!program) {
+        qilin::rt::log("sys_spu_thread_initialize: invalid SPU program at %08x: %s", file, program.error().c_str());
+        c.r[3] = kEinval;
+        return;
+    }
+    if (!(*program)->lifted) {
+        qilin::rt::log("sys_spu_thread_initialize: the game build has no lifted code for %s at %08x",
+                       (*program)->image.name.c_str(), file);
+        c.r[3] = kEnosys;
+        return;
+    }
+    auto thread = std::make_shared<Thread>();
     thread->program = std::move(*program);
-    lifted(*thread->program);
     const std::string& program_name = thread->program->image.name;
     thread->name = attribute ? guest_string(load32(attribute), load32(attribute + 4)) : std::string();
     if (thread->name.empty()) thread->name = program_name.empty() ? "(no name)" : program_name;
@@ -810,16 +857,18 @@ void sys_spu_thread_initialize(Cpu& c) {
         return;
     }
     Group& group = *it->second;
-    if (group.running) {
-        c.r[3] = kEbusy;
-        return;
-    }
-    // The thread's number is its own (the game numbers the one thread of a group of one "1"), not a place below the group's size.
-    if (number > 255 || group.threads.size() >= group.size) {
+    if (number > 255) {
         c.r[3] = kEinval;
         return;
     }
+    // The thread's number is its own (the game numbers the one thread of a group of one "1"), not a place below the group's size.
+    if (group.threads.size() >= group.size ||
+        std::ranges::any_of(group.threads, [number](const auto& member) { return member->number == number; })) {
+        c.r[3] = kEbusy;
+        return;
+    }
     thread->group = &group;
+    thread->number = number;
     thread->id = g_next_thread++;
     group.threads.push_back(thread);
     g_threads.emplace(thread->id, thread);
@@ -841,17 +890,18 @@ void sys_spu_thread_group_start(Cpu& c) {
             return;
         }
         group = it->second;
-        if (group->running || group->threads.empty()) {
-            c.r[3] = group->running ? kEbusy : kEinval;
+        if (group->running() || group->threads.size() != group->size) {
+            c.r[3] = group->running() ? kEbusy : kEstat;
             return;
         }
-        group->running = true;
-        group->ended = false;
-        group->cause = group->status = 0;
-        group->alive = static_cast<uint32_t>(group->threads.size());
+        group->run = std::make_shared<GroupRun>();
+        group->run->alive = static_cast<uint32_t>(group->threads.size());
     }
-    for (const auto& thread : group->threads) {
+    for (const auto& thread : group->threads)
         if (thread->host.joinable()) thread->host.join();  // (its last run, long over)
+    // Workers can exit immediately. Publish all host handles before finish() can mark this run complete.
+    const std::lock_guard lock(g_mutex);
+    for (const auto& thread : group->threads) {
         prepare(*thread);
         thread->host = GuestThread([thread] { run_thread(thread); });
     }
@@ -862,6 +912,10 @@ void sys_spu_thread_group_start(Cpu& c) {
 // group; 2: every thread exited), and the status given.
 void sys_spu_thread_group_join(Cpu& c) {
     const uint32_t cause = static_cast<uint32_t>(c.r[4]), status = static_cast<uint32_t>(c.r[5]);
+    if ((cause && !guest_span(cause, 4)) || (status && !guest_span(status, 4))) {
+        c.r[3] = kEfault;
+        return;
+    }
     Blocking blocking;  // (the core token while it waits: its SPU threads may wait on another guest thread)
     std::unique_lock lock(g_mutex);
     const auto it = g_groups.find(static_cast<uint32_t>(c.r[3]));
@@ -869,22 +923,27 @@ void sys_spu_thread_group_join(Cpu& c) {
         c.r[3] = kEsrch;
         return;
     }
-    const std::shared_ptr<Group> group = it->second;
+    const std::shared_ptr<GroupRun> run = it->second->run;
     // (A group never started has nothing to end: the wait below never ended, and the thread joining hung for ever.)
-    if (!group->running && !group->ended) {
+    if (!run) {
         c.r[3] = kEstat;
         return;
     }
-    if (!group->ended) blocking.release();
-    group->changed.wait(lock, [&] { return group->ended; });
-    if (cause) store32(cause, group->cause);
-    if (status) store32(status, group->status);
+    if (run->alive) blocking.release();
+    run->changed.wait(lock, [&] { return run->alive == 0; });
+    if (cause) store32(cause, run->cause);
+    if (status) store32(status, run->status);
     c.r[3] = kOk;
 }
 
 // sys_spu_thread_write_ls(thread, address, value, bytes: 1, 2, 4 or 8), sys_spu_thread_read_ls(thread, address, uint64_t* value, bytes)
 void local_store_word(Cpu& c, bool write) {
     const uint32_t address = static_cast<uint32_t>(c.r[4]), bytes = static_cast<uint32_t>(c.r[6]);
+    const uint32_t output = static_cast<uint32_t>(c.r[5]);
+    if (!write && !guest_span(output, 8)) {
+        c.r[3] = kEfault;
+        return;
+    }
     const std::lock_guard lock(g_mutex);
     const auto thread = thread_of(c.r[3]);
     if (!thread) {
@@ -901,7 +960,7 @@ void local_store_word(Cpu& c, bool write) {
     } else {
         uint64_t value = 0;
         for (uint32_t i = 0; i < bytes; ++i) value = (value << 8) | p[qilin::rt::spu::ls_index(address + i)];
-        store64(static_cast<uint32_t>(c.r[5]), value);
+        store64(output, value);
     }
     c.r[3] = kOk;
 }
@@ -920,7 +979,7 @@ void sys_spu_thread_write_spu_mb(Cpu& c) {
         return;
     }
     const std::lock_guard lock(thread->mutex);
-    thread->in_mailbox.push_back(static_cast<uint32_t>(c.r[4]));
+    thread->push_incoming(static_cast<uint32_t>(c.r[4]));
     thread->arrived.notify_all();
     c.r[3] = kOk;
 }
@@ -981,13 +1040,23 @@ void sys_spu_thread_bind_queue(Cpu& c) {
         const std::lock_guard lock(g_mutex);
         thread = thread_of(c.r[3]);
     }
-    if (!thread) {
+    const uint32_t type = event_queue_type(queue);
+    if (!thread || !type) {
         c.r[3] = kEsrch;
         return;
     }
+    if (type != kEventQueueSpu) {
+        c.r[3] = kEinval;
+        return;
+    }
     const std::lock_guard lock(thread->mutex);
-    if (thread->queues.contains(number)) {
+    if (thread->queues.contains(number) || std::ranges::any_of(thread->queues, [queue](const auto& binding) { return binding.second == queue; })) {
         c.r[3] = kEbusy;
+        return;
+    }
+    constexpr size_t kQueueSlots = 32;
+    if (thread->queues.size() == kQueueSlots) {
+        c.r[3] = kEagain;
         return;
     }
     thread->queues[number] = queue;
@@ -1004,7 +1073,7 @@ void sys_spu_thread_unbind_queue(Cpu& c) {
         return;
     }
     const std::lock_guard lock(thread->mutex);
-    c.r[3] = thread->queues.erase(static_cast<uint32_t>(c.r[4])) ? kOk : kEinval;
+    c.r[3] = thread->queues.erase(static_cast<uint32_t>(c.r[4])) ? kOk : kEsrch;
 }
 
 constexpr NativeSystemCall kCalls[] = {
@@ -1025,13 +1094,21 @@ std::span<const NativeSystemCall> spu_system_calls() { return kCalls; }
 std::span<const NativeImport> spu_imports() { return kImports; }
 
 // A SPURS task: a thread of no group, started at once, on a host thread of its own (spurs.cpp: what SPURS makes of it).
-void start_spu_task(const SpuTaskSetup& setup) {
+bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
     const Clock::time_point setup_start = Clock::now();
-    auto thread = std::make_shared<Thread>();
     auto program = program_at(setup.image);
-    if (!program) fatal("a SPURS task's program at %08x is no SPU program: %s", setup.image, program.error().c_str());
+    if (!program) {
+        qilin::rt::log("SPURS taskset %08x task %u can't load the SPU program at %08x: %s",
+                       setup.taskset, setup.id, setup.image, program.error().c_str());
+        return false;
+    }
+    if (!(*program)->lifted) {
+        qilin::rt::log("SPURS taskset %08x task %u can't run %s at %08x: the game build has no lifted code for it",
+                       setup.taskset, setup.id, (*program)->image.name.c_str(), setup.image);
+        return false;
+    }
+    auto thread = std::make_shared<Thread>();
     thread->program = std::move(*program);
-    lifted(*thread->program);
     thread->name = thread->program->image.name;
     thread->task = true;
     thread->setup = setup;
@@ -1041,10 +1118,12 @@ void start_spu_task(const SpuTaskSetup& setup) {
         g_threads.emplace(thread->id, thread);
     }
     prepare(*thread);
+    if (id_out) store32(id_out, setup.id);
     // (The task's record is dropped when it ends: finish.)
     task_hosts().run(std::move(thread));
     ++g_tasks_started;
     g_task_setup_ns += since_ns(setup_start);
+    return true;
 }
 
 void spu_report() {

@@ -19,6 +19,7 @@
 #include "gcm.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/report.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
@@ -110,8 +111,12 @@ void allocate_memory(Cpu& c, uint64_t size, uint64_t flags, uint32_t out, bool f
         return;
     }
     note_io_overlap("is given", at, bytes);
-    std::memset(guest_memory() + at, 0, bytes);  // (a block given again was used before)
+    {
+        const RendererGuestWrite write(at, bytes);
+        std::memset(guest_memory() + at, 0, bytes);  // (a block given again was used before)
+    }
     *used += bytes;
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, at);
     c.r[3] = kOk;
 }
@@ -158,6 +163,7 @@ void sys_memory_get_user_memory_size(Cpu& c) {
         return;
     }
     const std::lock_guard lock(g_mutex);
+    const RendererGuestWrite write(info, 8);
     store32(info, kUserMemory);
     store32(info + 4, kUserMemory - g_used);
     c.r[3] = kOk;
@@ -193,6 +199,7 @@ void sys_memory_container_create(Cpu& c) {
     }
     ++g_next_container;
     g_used += static_cast<uint32_t>(size);
+    const RendererGuestWrite write(out, sizeof(uint32_t));
     store32(out, id);
     c.r[3] = kOk;
 }
@@ -226,6 +233,7 @@ void sys_memory_container_get_size(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
+    const RendererGuestWrite write(out, 8);
     store32(out, container->second.size);
     store32(out + 4, container->second.size - container->second.used);
     c.r[3] = kOk;

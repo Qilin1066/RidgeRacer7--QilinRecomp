@@ -9,6 +9,7 @@
 #include <optional>
 
 #include "kernel.hpp"
+#include "renderer.hpp"
 
 namespace rr7 {
 
@@ -47,9 +48,20 @@ bool rtc_span(uint32_t address, uint32_t size) {
 }
 
 Date load_date(uint32_t address) {
+    renderer_guest_access(address, 16);
     const auto* const p = guest_memory() + address;
     const auto part = [&](int index) { return (int32_t{p[index]} << 8) | p[index + 1]; };
     return {part(0), part(2), part(4), part(6), part(8), part(10), load32(address + 12)};
+}
+
+uint64_t load_tick(uint32_t address) {
+    renderer_guest_access(address, 8);
+    return load64(address);
+}
+
+void store_tick(uint32_t address, uint64_t ticks) {
+    const RendererGuestWrite write(address, 8);
+    store64(address, ticks);
 }
 
 uint64_t validate(const Date& date) {
@@ -90,6 +102,7 @@ std::optional<Date> from_tick(uint64_t tick) {
 uint64_t store_date(uint32_t out, uint64_t tick) {
     const auto date = from_tick(tick);
     if (!date) return kInvalidValue;
+    const RendererGuestWrite write(out, 16);
     auto* const p = guest_memory() + out;
     const auto put16 = [&](int at, int32_t v) {
         p[at] = static_cast<uint8_t>(v >> 8);
@@ -112,7 +125,7 @@ void cellRtcGetCurrentTick(Cpu& c) {
         c.r[3] = kInvalidPointer;
         return;
     }
-    store64(out, static_cast<uint64_t>(now_tick()));
+    store_tick(out, static_cast<uint64_t>(now_tick()));
     c.r[3] = kOk;
 }
 
@@ -135,7 +148,7 @@ void cellRtcSetTick(Cpu& c) {
         c.r[3] = kInvalidPointer;
         return;
     }
-    c.r[3] = store_date(out, load64(tick));
+    c.r[3] = store_date(out, load_tick(tick));
 }
 
 void cellRtcGetTick(Cpu& c) {
@@ -149,7 +162,7 @@ void cellRtcGetTick(Cpu& c) {
         c.r[3] = kInvalidValue;
         return;
     }
-    store64(out, make_tick(date));
+    store_tick(out, make_tick(date));
     c.r[3] = kOk;
 }
 
@@ -158,7 +171,7 @@ void move_tick(Cpu& c, uint32_t out, uint32_t tick, uint64_t delta) {
         c.r[3] = kInvalidPointer;
         return;
     }
-    store64(out, load64(tick) + delta);
+    store_tick(out, load_tick(tick) + delta);
     c.r[3] = kOk;
 }
 
@@ -176,7 +189,7 @@ void add_calendar(Cpu& c) {
         c.r[3] = kInvalidPointer;
         return;
     }
-    auto date = from_tick(load64(tick));
+    auto date = from_tick(load_tick(tick));
     if (!date) {
         c.r[3] = kInvalidValue;
         return;
@@ -189,7 +202,7 @@ void add_calendar(Cpu& c) {
     date->year = static_cast<int32_t>(relative / 12) + 1;
     date->month = static_cast<int32_t>(relative % 12) + 1;
     date->day = std::min(date->day, month_days(date->year, date->month));
-    store64(out, make_tick(*date));
+    store_tick(out, make_tick(*date));
     c.r[3] = kOk;
 }
 
@@ -231,7 +244,7 @@ void cellRtcCompareTick(Cpu& c) {
         c.r[3] = kInvalidPointer;
         return;
     }
-    const uint64_t first = load64(left), second = load64(right);
+    const uint64_t first = load_tick(left), second = load_tick(right);
     c.r[3] = first < second ? UINT64_MAX : first > second ? 1 : 0;
 }
 

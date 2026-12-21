@@ -10,7 +10,7 @@ final class DeviceRecipe {
     private DeviceRecipe() {}
 
     static File input(Context context) { return LauncherActivity.gameFolder(context); }
-    static File identityFile(Context context) { return new File(input(context), "PS3_GAME/USRDIR/EBOOT.elf"); }
+    static File identityFile(File disc) { return new File(disc, "PS3_GAME/USRDIR/EBOOT.elf"); }
     static List<String> compilerFlags() { return List.of(); }
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {

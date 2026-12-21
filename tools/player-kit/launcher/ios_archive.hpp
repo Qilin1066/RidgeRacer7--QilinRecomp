@@ -27,8 +27,9 @@ inline std::expected<std::string, std::string> archive_tree_digest(const std::fi
         const auto entry = it->status(ec);
         if (ec) break;
         if (!fs::is_regular_file(entry)) continue;
-        const auto relative = it->path().lexically_relative(native).generic_u8string();
-        files.emplace_back(std::string(relative.begin(), relative.end()), it->path());
+        auto relative = generic_path_text(it->path().lexically_relative(native));
+        if (!relative) return std::unexpected("Can't list " + show(root) + ": a filename has no UTF-8 spelling.");
+        files.emplace_back(std::move(*relative), it->path());
     }
     if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
     if (files.empty()) return std::string();

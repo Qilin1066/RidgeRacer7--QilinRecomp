@@ -396,40 +396,47 @@ bool Waiter::wait(std::unique_lock<std::mutex>& lock, uint64_t timeout) {
 
 void WaitQueue::push(Waiter& w) {
     g_waits.fetch_add(1, std::memory_order_relaxed);
-    w.seq = ++seq_;
     w.woken = false;
-    if (first_) overflow_.push_back(&w);
+    if (last_) last_->next_ = &w;
     else first_ = &w;
+    last_ = &w;
+    ++size_;
 }
 
-Waiter* WaitQueue::pop_first() {
-    Waiter* const w = first_;
-    if (overflow_.empty()) {
-        first_ = nullptr;
-    } else {
-        first_ = overflow_.front();
-        overflow_.erase(overflow_.begin());
-    }
-    return w;
+void WaitQueue::unlink(Waiter* previous, Waiter& waiter) {
+    if (previous) previous->next_ = waiter.next_;
+    else first_ = waiter.next_;
+    if (last_ == &waiter) last_ = previous;
+    waiter.next_ = nullptr;
+    --size_;
 }
 
 Waiter* WaitQueue::pop() {
-    if (!first_ || overflow_.empty() || order_ == WakeOrder::Fifo) return pop_first();
-    const auto less = [](const Waiter* a, const Waiter* b) {
-        return a->priority != b->priority ? a->priority < b->priority : a->seq < b->seq;
-    };
-    const auto it = std::ranges::min_element(overflow_, less);
-    if (!less(*it, first_)) return pop_first();
-    Waiter* const w = *it;
-    overflow_.erase(it);
-    return w;
+    if (!first_) return nullptr;
+    Waiter* selected = first_;
+    Waiter* previous_selected = nullptr;
+    if (order_ == WakeOrder::Priority) {
+        for (Waiter* previous = first_; previous->next_; previous = previous->next_) {
+            // In arrival order, so equal priorities keep the earlier waiter.
+            if (previous->next_->priority >= selected->priority) continue;
+            selected = previous->next_;
+            previous_selected = previous;
+        }
+    }
+    unlink(previous_selected, *selected);
+    return selected;
 }
 
 bool WaitQueue::remove(Waiter& w) {
-    const bool removed = std::erase(overflow_, &w) != 0;
-    if (first_ != &w) return removed;
-    pop_first();
-    return true;
+    Waiter* previous = nullptr;
+    for (Waiter* at = first_; at; at = at->next_) {
+        if (at == &w) {
+            unlink(previous, w);
+            return true;
+        }
+        previous = at;
+    }
+    return false;
 }
 
 // ---- waiting without spinning ----

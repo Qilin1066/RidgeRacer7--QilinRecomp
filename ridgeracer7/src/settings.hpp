@@ -44,7 +44,7 @@ struct Binding {
     enum Kind { kPad, kKey, kMouse } kind = kPad;
     uint32_t pad = 0;  // kPad: a qilin::host::PadButton bit
     std::string key;   // kKey: the key's name, as SDL names keys ("X", "Space", "Left")
-    bool operator==(const Binding&) const = default;
+    bool operator==(const Binding&) const;
 };
 // A key as the player's keyboard layout names it, from the name the file keeps (SDL's scancode name, the US
 // layout's: "Z" is the key at that place, which is "W" on an AZERTY keyboard and "Y" on a QWERTZ one). The menu
@@ -59,9 +59,7 @@ const char* pad_button_name(uint32_t bit);
 // Keys kept for the program: Escape, F1 and AC Back (Android's Back: the menu), F3 (frame times), F9 (capture), F11
 // (full screen).
 bool key_reserved(const std::string& name);
-// Whether a key's name can be kept in the settings file: not one with a comma (which parts a control's inputs) or a #
-// (a comment), as SDL names the comma key, Keypad , and the # keys. Bound from the menu, such a name made a line that didn't
-// read at the next start, and the control went back to its default.
+// Whether a key's name can be kept in the settings file, including aliases for SDL's punctuation keys.
 bool key_writable(const std::string& name);
 
 // The console languages the game's releases have between them, by the settings file's names, with the SDK's numbers

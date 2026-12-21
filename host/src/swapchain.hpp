@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <limits>
 #include <span>
-#include <vector>
 
 namespace qilin::host::detail {
 
@@ -30,18 +29,19 @@ inline VkCompositeAlphaFlagBitsKHR swapchain_alpha(VkCompositeAlphaFlagsKHR supp
 }
 
 inline VkSurfaceFormatKHR swapchain_format(std::span<const VkSurfaceFormatKHR> formats, VkFormat current) {
-    // Keep the current attachment format if the new surface still supports it.
-    // (Not UNDEFINED, the first time: a driver that lists UNDEFINED, the old "any format you like", matched it, and the
-    // window stopped with "the GPU can't use format 0".)
-    if (current != VK_FORMAT_UNDEFINED)
-        for (const auto& format : formats)
-            if (format.format == current && format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return format;
-    VkSurfaceFormatKHR chosen = formats.front();
+    // Preserve the output's sRGB color space even if this requires rebuilding the attachment for a different format.
+    const VkSurfaceFormatKHR* same_format = nullptr;
+    const VkSurfaceFormatKHR* preferred = nullptr;
     for (const auto& format : formats) {
-        if (format.format == current && current != VK_FORMAT_UNDEFINED) return format;
-        if ((format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) chosen = format;
+        const bool srgb = format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        if (format.format == current && current != VK_FORMAT_UNDEFINED) {
+            if (srgb) return format;
+            if (!same_format) same_format = &format;
+        }
+        if (srgb && (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM))
+            preferred = &format;
     }
+    VkSurfaceFormatKHR chosen = preferred ? *preferred : same_format ? *same_format : formats.front();
     if (chosen.format == VK_FORMAT_UNDEFINED) chosen = {VK_FORMAT_B8G8R8A8_UNORM, chosen.colorSpace};  // (any: the usual one)
     return chosen;
 }
@@ -52,27 +52,6 @@ inline bool swapchain_needs_refresh(VkResult acquired, VkResult presented, unsig
     if (suboptimal_rebuilds == 3) return false;
     ++suboptimal_rebuilds;
     return true;
-}
-
-// WSI lists can change while a window moves between outputs.
-template <class T, class Query>
-VkResult surface_list(std::vector<T>& entries, Query&& query) {
-    for (unsigned attempt = 0; attempt < 8; ++attempt) {
-        uint32_t count = 0;
-        const VkResult measured = query(&count, nullptr);
-        if (measured != VK_SUCCESS) return measured;
-        std::vector<T> next(count);
-        if (count) {
-            const VkResult read = query(&count, next.data());
-            if (read == VK_INCOMPLETE) continue;
-            if (read != VK_SUCCESS) return read;
-            if (count > next.size()) return VK_ERROR_INITIALIZATION_FAILED;
-            next.resize(count);
-        }
-        entries.swap(next);
-        return VK_SUCCESS;
-    }
-    return VK_INCOMPLETE;
 }
 
 }  // namespace qilin::host::detail

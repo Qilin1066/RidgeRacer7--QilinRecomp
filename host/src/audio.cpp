@@ -20,18 +20,27 @@ namespace qilin::host {
 // What the card's thread sees of its requests (on_pull), for put() and take_paced_stats().
 struct AudioOut::Pulls {
     std::atomic<bool> expecting{false};  // sound is being put: the queue running dry is an underrun
-    std::atomic<uint32_t> reported_pulls{0}, underruns{0}, last_frames{0};
+    std::atomic<uint32_t> last_frames{0};
     std::atomic<uint32_t> alive{0};  // every request, never taken back to 0: a card that stops asking has stopped
-    std::atomic<uint64_t> short_frames{0};
+    std::mutex mutex;
+    PacedStats stats;
 };
 
 namespace {
+constexpr uint64_t kDeviceRemoved = uint64_t{1} << 32;
 struct StreamLock {
     SDL_AudioStream* const stream;
     const bool locked;
     explicit StreamLock(SDL_AudioStream* s) : stream(s), locked(SDL_LockAudioStream(s)) {}
     ~StreamLock() { if (locked) SDL_UnlockAudioStream(stream); }
 };
+
+size_t buffer_frames_at_rate(SDL_AudioDeviceID device, unsigned rate) {
+    SDL_AudioSpec card{};
+    int frames = 0;
+    if (!SDL_GetAudioDeviceFormat(device, &card, &frames) || card.freq <= 0 || frames <= 0) return 0;
+    return static_cast<size_t>(std::llround(double(frames) * double(rate) / double(card.freq)));
+}
 
 // Called by SDL on the card's thread before it takes from the stream, with the stream locked (SDL's locks are
 // re-entrant, so its queue can be read here). `total` is what it takes, in the stream's own bytes (with a few frames
@@ -40,14 +49,17 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
     auto& p = *static_cast<AudioOut::Pulls*>(userdata);
     constexpr int kFrameBytes = 4, kMarginFrames = 32;
     p.alive.fetch_add(1, std::memory_order_relaxed);
-    p.last_frames.store(static_cast<uint32_t>(total / kFrameBytes), std::memory_order_relaxed);
-    if (!p.expecting.load(std::memory_order_relaxed)) return;
-    const int queued = SDL_GetAudioStreamQueued(stream);
-    if (queued < 0) return;
-    const int short_bytes = total - queued;
+    p.last_frames.store(static_cast<uint32_t>(std::max(total, 0) / kFrameBytes), std::memory_order_relaxed);
+    int short_bytes = 0;
+    if (p.expecting.load(std::memory_order_relaxed)) {
+        const int queued = SDL_GetAudioStreamQueued(stream);
+        if (queued >= 0 && total > queued) short_bytes = total - queued;
+    }
+    const std::lock_guard lock(p.mutex);
+    ++p.stats.pulls;
     if (short_bytes > kMarginFrames * kFrameBytes) {
-        p.underruns.fetch_add(1, std::memory_order_relaxed);
-        p.short_frames.fetch_add(static_cast<uint64_t>(short_bytes / kFrameBytes), std::memory_order_relaxed);
+        ++p.stats.underruns;
+        p.stats.short_frames += static_cast<uint64_t>(short_bytes / kFrameBytes);
     }
 }
 // SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and drops
@@ -61,7 +73,9 @@ bool SDLCALL removal_watch(void* self, SDL_Event* event) {
 }  // namespace
 
 void AudioOut::device_removed(uint32_t which) {
-    if (which != 0 && which == stream_device_.load(std::memory_order_acquire)) removed_.store(true, std::memory_order_release);
+    if (!which) return;
+    uint64_t expected = which;
+    device_state_.compare_exchange_strong(expected, expected | kDeviceRemoved, std::memory_order_relaxed);
 }
 
 std::vector<std::string> AudioOut::playback_devices() {
@@ -79,7 +93,6 @@ std::vector<std::string> AudioOut::playback_devices() {
 
 AudioOut::AudioOut(unsigned rate, const std::string& device) : wanted_(device), pulls_(std::make_unique<Pulls>()) {
     rate_ = rate;
-    (void)SDL_AddEventWatch(removal_watch, this);
     open();
 }
 
@@ -91,6 +104,8 @@ bool AudioOut::open() {
     if (!audio_up_) {
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return unavailable("SDL's sound can't start");
         audio_up_ = true;
+        // A failed audio initialization can shut down SDL's event subsystem and clear its watches.
+        (void)SDL_AddEventWatch(removal_watch, this);
     }
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, static_cast<int>(rate_)};
     SDL_AudioDeviceID id = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
@@ -109,24 +124,21 @@ bool AudioOut::open() {
         stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     }
     if (!stream_) return unavailable("there is no sound output device");
+    const SDL_AudioDeviceID opened = SDL_GetAudioStreamDevice(stream_);
+    device_state_.store(opened, std::memory_order_release);
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
-    SDL_AudioSpec card{};
-    int device_frames = 0;
-    device_frames_ = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &card, &device_frames) && card.freq > 0 && device_frames > 0)
-        device_frames_ = static_cast<size_t>(std::llround(double(device_frames) * double(rate_) / double(card.freq)));
+    device_frames_ = buffer_frames_at_rate(opened, rate_);
     pulls_->last_frames.store(0, std::memory_order_relaxed);
     pulls_->expecting.store(false, std::memory_order_relaxed);
     started_ = false;
     if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) || !SDL_SetAudioStreamGain(stream_, gain_) ||
         !SDL_ResumeAudioStreamDevice(stream_)) {
         unavailable("the sound output device won't start");
+        device_state_.store(0, std::memory_order_release);
         SDL_DestroyAudioStream(stream_);
         stream_ = nullptr;
         return false;
     }
-    removed_.store(false, std::memory_order_relaxed);
-    stream_device_.store(SDL_GetAudioStreamDevice(stream_), std::memory_order_release);
     fresh_ = true;
     silent_ = 0;
     checked_ = steady_clock::now();
@@ -152,7 +164,7 @@ void AudioOut::lost(const char* why, bool sdl_failed) {
     notes_.push_back("sound: " + (device_.empty() ? std::string("the output") : "\"" + device_ + "\"") + " " + why +
                      (sdl_failed ? std::string(" (") + SDL_GetError() + ")" : std::string()) +
                      (device_.empty() ? ": opening it again" : ": opening the system's default device"));
-    stream_device_.store(0, std::memory_order_release);
+    device_state_.store(0, std::memory_order_release);
     if (stream_) SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
     started_ = false;
@@ -172,7 +184,7 @@ void AudioOut::lost(const char* why, bool sdl_failed) {
 bool AudioOut::ready() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
-    if (stream_ && removed_.load(std::memory_order_relaxed) && removed_.exchange(false, std::memory_order_acq_rel))
+    if (stream_ && (device_state_.load(std::memory_order_relaxed) & kDeviceRemoved))
         lost("was disconnected", false);
     if (stream_ && now - checked_ >= milliseconds(500)) {
         const auto since = now - checked_;
@@ -200,7 +212,7 @@ void AudioOut::set_volume(unsigned percent, bool muted) {
 }
 
 AudioOut::~AudioOut() {
-    SDL_RemoveEventWatch(removal_watch, this);
+    if (audio_up_) SDL_RemoveEventWatch(removal_watch, this);
     if (stream_) SDL_DestroyAudioStream(stream_);
     if (audio_up_) SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
@@ -219,6 +231,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
                         !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f))) {
             lost("can't change its rate");
         }
+        if (stream_) device_frames_ = buffer_frames_at_rate(SDL_GetAudioStreamDevice(stream_), rate_);
         smoothed_ms_ = kTargetMs;
         ratio_ = 1.0;
         ratio_ppm_.store(1000000, std::memory_order_relaxed);
@@ -226,18 +239,19 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
     }
     if (!ready()) return;
     fresh_ = false;
-    const int queued = SDL_GetAudioStreamQueued(stream_);
+    int queued = SDL_GetAudioStreamQueued(stream_);
     if (queued < 0) return lost("can't say what it has queued");
     double ms = double(queued) / 4.0 * 1000.0 / double(rate);
-    if (ms > kDropMs) {
+    const bool drop = ms > kDropMs;
+    if (drop) {
         if (!SDL_ClearAudioStream(stream_)) return lost("can't clear its backlog");
-        dropped_.fetch_add(1, std::memory_order_relaxed);
+        queued = 0;
         ms = 0, smoothed_ms_ = kTargetMs;
     }
-    if (queued == 0) {
+    const bool dry = queued == 0;
+    if (dry) {
         // Ran dry (or the start): a cushion of silence first, so the device has
         // the target's worth queued at once rather than gap after small gap.
-        empty_.fetch_add(1, std::memory_order_relaxed);
         const double sound_ms = double(frames) * 1000.0 / double(rate);
         if (sound_ms < kTargetMs) {
             silence_.assign(static_cast<size_t>((kTargetMs - sound_ms) * double(rate) / 1000.0) * 2, 0);
@@ -254,21 +268,26 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         ratio_ppm_.store(static_cast<uint32_t>(std::lround(ratio * 1e6)), std::memory_order_relaxed);
     }
     const auto us = static_cast<uint32_t>(ms * 1000.0);
-    sum_us_.fetch_add(us, std::memory_order_relaxed);
-    pushes_.fetch_add(1, std::memory_order_relaxed);
-    uint32_t m = max_us_.load(std::memory_order_relaxed);
-    while (us > m && !max_us_.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
+    {
+        const std::lock_guard lock(stats_mutex_);
+        sum_us_ += us;
+        max_us_ = std::max(max_us_, us);
+        ++pushes_;
+        empty_ += dry;
+        dropped_ += drop;
+    }
     if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) lost("can't be given sound");
 }
 
 AudioOut::Stats AudioOut::take_stats() {
+    const std::lock_guard lock(stats_mutex_);
     Stats s;
-    s.pushes = pushes_.exchange(0, std::memory_order_relaxed);
-    const uint64_t sum = sum_us_.exchange(0, std::memory_order_relaxed);
+    s.pushes = std::exchange(pushes_, 0);
+    const uint64_t sum = std::exchange(sum_us_, 0);
     s.average_ms = s.pushes ? double(sum) / double(s.pushes) / 1000.0 : 0;
-    s.max_ms = max_us_.exchange(0, std::memory_order_relaxed) / 1000.0;
-    s.empty = empty_.exchange(0, std::memory_order_relaxed);
-    s.dropped = dropped_.exchange(0, std::memory_order_relaxed);
+    s.max_ms = std::exchange(max_us_, 0) / 1000.0;
+    s.empty = std::exchange(empty_, 0);
+    s.dropped = std::exchange(dropped_, 0);
     s.ratio = ratio_ppm_.load(std::memory_order_relaxed) / 1e6;
     return s;
 }
@@ -348,18 +367,8 @@ void AudioOut::fade_out() {
 }
 
 AudioOut::PacedStats AudioOut::take_paced_stats() {
-    PacedStats s;
-    // Reuse the cumulative liveness counter, so a request only needs one atomic increment.
-    // Acquire the previous reader's snapshot before reading alive, including after a failed CAS.
-    uint32_t reported = pulls_->reported_pulls.load(std::memory_order_acquire);
-    uint32_t alive;
-    do {
-        alive = pulls_->alive.load(std::memory_order_relaxed);
-    } while (!pulls_->reported_pulls.compare_exchange_weak(reported, alive, std::memory_order_acq_rel, std::memory_order_acquire));
-    s.pulls = alive - reported;  // wraps in the same way as the old interval counter
-    s.underruns = pulls_->underruns.exchange(0, std::memory_order_relaxed);
-    s.short_frames = pulls_->short_frames.exchange(0, std::memory_order_relaxed);
-    return s;
+    const std::lock_guard lock(pulls_->mutex);
+    return std::exchange(pulls_->stats, {});
 }
 
 bool set_audio_thread_priority(AudioThread role) {

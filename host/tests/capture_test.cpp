@@ -97,6 +97,12 @@ int main() {
     // Named for this run: the sister projects' tests, run at once, wrote and removed one file of that name.
     const std::filesystem::path file =
         std::filesystem::temp_directory_path() / ("qilin_capture_test-" + std::to_string(std::random_device{}()) + ".tar");
+    bool encoded = false;
+    check(!replace_capture(file.parent_path(), [&](std::FILE*) {
+              encoded = true;
+              return false;
+          }) && !encoded,
+          "a directory is rejected before encoding a replacement");
     {
         TarWriter tar(file);
         tar.add("capture/info.txt", "hello\n", 6);

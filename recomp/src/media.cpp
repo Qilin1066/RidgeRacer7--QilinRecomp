@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <limits>
 
 #include "bytes.hpp"
 #include "qilin/path.hpp"
@@ -31,13 +32,17 @@ uint64_t read_be48(const uint8_t* p) { return uint64_t(read_be16(p)) << 32 | rea
 }  // namespace
 
 std::expected<std::vector<uint8_t>, std::string> read_file_part(const std::filesystem::path& path, uint64_t offset, size_t size) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return fail("cannot open " + utf8_path(path));
+    const auto unavailable = [&] { return fail(utf8_path(path) + ": cannot read " + hex(size) + " bytes at " + hex(offset)); };
+    const std::streamoff length = f.tellg();
+    if (length < 0 || offset > static_cast<uint64_t>(length) || size > static_cast<uint64_t>(length) - offset ||
+        size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) return unavailable();
+    if (size == 0) return std::vector<uint8_t>{};
+    if (!f.seekg(static_cast<std::streamoff>(offset))) return unavailable();
     std::vector<uint8_t> bytes(size);
-    f.seekg(static_cast<std::streamoff>(offset));
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
-    if (!f || static_cast<size_t>(f.gcount()) != size)
-        return fail(utf8_path(path) + ": cannot read " + hex(size) + " bytes at " + hex(offset));
+    if (!f || static_cast<size_t>(f.gcount()) != size) return unavailable();
     return bytes;
 }
 
@@ -181,14 +186,19 @@ std::expected<Pamf, std::string> Pamf::parse(std::span<const uint8_t> head, uint
             return fail("film: stream " + std::to_string(i) + " has an unknown coding (" + hex(stream.coding) + ")");
         if (stream.video()) {
             // In macroblocks of 16, and for MPEG-2 in pixels too.
-            stream.width = static_cast<uint16_t>(read_be16(s + 0x18) * 16);
-            stream.height = static_cast<uint16_t>(read_be16(s + 0x1a) * 16);
+            const uint32_t coded_width = uint32_t{read_be16(s + 0x18)} * 16;
+            const uint32_t coded_height = uint32_t{read_be16(s + 0x1a)} * 16;
             if (stream.coding == kPamfMpeg2Video) {
                 const uint16_t width = read_be16(s + 0x1c), height = read_be16(s + 0x1e);
-                if ((width + 15) / 16 * 16 != stream.width || (height + 15) / 16 * 16 != stream.height)
+                if ((uint32_t{width} + 15) / 16 * 16 != coded_width || (uint32_t{height} + 15) / 16 * 16 != coded_height)
                     return fail("film: stream " + std::to_string(i) + ": its two sizes disagree");
                 stream.width = width;
                 stream.height = height;
+            } else {
+                if (coded_width > UINT16_MAX || coded_height > UINT16_MAX)
+                    return fail("film: stream " + std::to_string(i) + ": picture dimensions exceed the supported range");
+                stream.width = static_cast<uint16_t>(coded_width);
+                stream.height = static_cast<uint16_t>(coded_height);
             }
             if (stream.width == 0 || stream.height == 0) return fail("film: stream " + std::to_string(i) + ": a picture of no size");
         }

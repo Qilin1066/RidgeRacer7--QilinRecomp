@@ -13,12 +13,23 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace qilin::launcher {
 
 // A UTF-8 path as the system's path, and back (kit.hpp's show()).
 std::filesystem::path from_utf8(std::string_view utf8);
+
+// A portable name with slash separators, without substituting characters.
+inline std::optional<std::string> generic_path_text(const std::filesystem::path& path) {
+    try {
+        const auto name = path.generic_u8string();
+        return std::string(name.begin(), name.end());
+    } catch (const std::system_error&) {
+        return std::nullopt;
+    }
+}
 
 // `path`, usable past Windows' 260-character limit even where long paths
 // aren't switched on: absolute, with Windows' \\?\ prefix when it's long.
@@ -31,6 +42,12 @@ std::filesystem::path long_path(const std::filesystem::path& path);
 // its own path in that form, and paths built on it go into the commands the
 // launcher runs, where '/' is no separator in a \\?\ path (RidgeRacer7 #13).
 std::filesystem::path plain_path(const std::filesystem::path& path);
+
+#if defined(_WIN32)
+struct WindowsFilenameLess {
+    bool operator()(const std::wstring& a, const std::wstring& b) const;
+};
+#endif
 
 // libc++ can represent file-clock ticks with a 128-bit integer. Preserve
 // the full seconds and fractional ticks for the fingerprint on those builds.
@@ -60,7 +77,7 @@ std::optional<FileStamp> file_stamp(const std::filesystem::path& path);
 std::string environment(const char* name);
 
 // Where per-user data lives, before "qilin\<game>": %LOCALAPPDATA% on
-// Windows, ~/Library/Application Support on macOS, an absolute $XDG_DATA_HOME or
+// Windows (or AppData\Local under USERPROFILE), ~/Library/Application Support on macOS, an absolute $XDG_DATA_HOME or
 // ~/.local/share on Linux (as host/src/paths.cpp has it). Empty if unknown.
 std::filesystem::path user_data_base();
 

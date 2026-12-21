@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -52,12 +54,18 @@ bool asked() {
         const char* const v = std::getenv("RR7_PROFILE");
         // (Unset, empty or 0: off; 0 turned it on.)
         if (!v || !*v || std::strcmp(v, "0") == 0) return false;
-        unsigned long long a = 0, b = 0;
-        const int read = std::sscanf(v, "%llu-%llu", &a, &b);
-        if (read == 2 && b >= a) g_first = a, g_last = b;  // (a single flip, a-a, too)
-        else if (read == 2 || std::strcmp(v, "1") != 0)
-            std::fprintf(stderr, "RR7_PROFILE=%s: not <first>-<last> flips (the first no more than the last): the whole run is sampled\n", v);
-        return true;
+        if (std::strcmp(v, "1") == 0) return true;
+        const std::string_view range(v);
+        const auto dash = range.find('-');
+        const auto parse = [](std::string_view text, uint64_t& n) {
+            const auto end = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), end, n);
+            return result.ec == std::errc{} && result.ptr == end;
+        };
+        if (dash != range.npos && parse(range.substr(0, dash), g_first) && parse(range.substr(dash + 1), g_last) && g_first <= g_last)
+            return true;
+        std::fprintf(stderr, "RR7_PROFILE=%s: use 1 or <first>-<last> with the first flip no greater than the last. Profiling is disabled.\n", v);
+        return false;
     }();
     return on;
 }

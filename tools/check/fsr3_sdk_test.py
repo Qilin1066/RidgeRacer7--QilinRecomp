@@ -1,11 +1,13 @@
 """Offline regressions for the shared FSR3 generator."""
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import struct
 from subprocess import CompletedProcess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -55,6 +57,42 @@ class Fsr3SdkTest(unittest.TestCase):
         with patch.object(sdk.subprocess, "run", return_value=CompletedProcess([], 0, "", "")):
             with self.assertRaises(FileNotFoundError):
                 sdk.compile_pass("dxc", self.root, "test.hlsl", {}, self.root)
+
+    def test_dxc_repairs_an_interrupted_cached_install(self):
+        system = "Windows"
+        url = "https://example.invalid/dxc.zip"
+        executable = "bin/x64/dxc.exe"
+        library = "bin/x64/dxcompiler.dll"
+        archive = BytesIO()
+        with ZipFile(archive, "w") as packages:
+            packages.writestr(executable, b"complete compiler")
+            packages.writestr(library, b"complete library")
+        contents = archive.getvalue()
+        partial = self.root / f"dxc-{sdk.DXC_VERSION}" / executable
+        partial.parent.mkdir(parents=True)
+        partial.write_bytes(b"interrupted")
+        with patch.object(sdk.platform, "system", return_value=system), patch.object(
+                sdk, "DXC", {system: (url, sdk.sha256(contents), executable)}), patch.object(
+                sdk, "download", return_value=contents) as download:
+            installed = Path(sdk.fetch_dxc(self.root))
+            self.assertEqual(installed.read_bytes(), b"complete compiler")
+            self.assertEqual(installed.with_name("dxcompiler.dll").read_bytes(), b"complete library")
+            self.assertEqual(Path(sdk.fetch_dxc(self.root)), installed)
+            download.assert_called_once_with(url)
+
+    def test_dxc_does_not_publish_an_archive_missing_its_library(self):
+        url = "https://example.invalid/dxc.zip"
+        executable = "bin/x64/dxc.exe"
+        archive = BytesIO()
+        with ZipFile(archive, "w") as packages:
+            packages.writestr(executable, b"compiler")
+        contents = archive.getvalue()
+        with patch.object(sdk.platform, "system", return_value="Windows"), patch.object(
+                sdk, "DXC", {"Windows": (url, sdk.sha256(contents), executable)}), patch.object(
+                sdk, "download", return_value=contents):
+            with self.assertRaisesRegex(ValueError, "lacks the compiler or its library"):
+                sdk.fetch_dxc(self.root)
+        self.assertEqual(list((self.root / f"dxc-{sdk.DXC_VERSION}").iterdir()), [])
 
     def test_corrupt_instructions_and_missing_local_dimensions(self):
         for transform in (sdk.widen_writes, sdk.image_formats, sdk.reflect):

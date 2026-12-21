@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <future>
+#include <functional>
 #include <tuple>
 
 #if defined(_WIN32)
@@ -27,8 +28,8 @@ uint64_t capacity = UINT64_MAX, expected_bytes = 0;
 unsigned prepared = 0;
 std::mutex write_mutex;
 bool no_access = false;
-void (*descriptor_hook)(rr7::Cpu&, uint32_t) = nullptr;
-bool run_audio_worker = false;
+std::function<void(rr7::Cpu&, uint32_t)> descriptor_hook;
+bool run_decoder_worker = false;
 
 void check(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", why); std::exit(1); }
@@ -165,6 +166,18 @@ void demux_state() {
     g_demuxers[d->handle] = d;
     g_es[e->handle] = e;
     d->es.push_back(e);
+    Cpu submit;
+    submit.r[3] = d->handle; submit.r[4] = 0x2000; submit.r[5] = 128; submit.r[7] = 1;
+    cellDmuxSetStream(submit);
+    check(submit.r[3] == kOk && d->chunks.size() == 1, "an idle demultiplexer accepts a stream buffer");
+    submit.r[3] = d->handle; submit.r[4] = 0x2100; submit.r[7] = 2;
+    cellDmuxSetStream(submit);
+    check(submit.r[3] == 0x80610203u && d->chunks.size() == 1, "a second buffer is refused while the first is pending");
+    d->chunks.clear();  // the worker finished reading the first buffer
+    submit.r[3] = d->handle;
+    cellDmuxSetStream(submit);
+    check(submit.r[3] == kOk && d->chunks.size() == 1, "the caller can retry after the first buffer completes");
+    d->chunks.clear();
     e->info_slots = 0x1100;
     const auto fill_ready = [&] {
         e->unit_addresses.fill(e->memory);
@@ -299,6 +312,13 @@ void demux_audio_frames() {
     Unit parser_input(nullptr, 0);
     check(demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready == 2 && !other->ready && streams.empty(),
           "route private audio to its substream and release the snapshot after the packet");
+    auto bad = packet;
+    bad[13] = 0;
+    check(!demux_chunk(cpu, *d, bad, lock, packets, streams, parser_input) && e->ready == 2 && e->pending.empty() && streams.empty(),
+          "a malformed audio header fails the chunk without publishing a frame or keeping the corrupt bytes");
+    e->memory_size = 24;
+    check(!demux_chunk(cpu, *d, packet, lock, packets, streams, parser_input) && e->ready == 2 && e->pending.empty() && streams.empty(),
+          "an access unit larger than the stream buffer reports a demux error without waiting for room");
     descriptor_hook = nullptr;
     g_es.clear();
     g_demuxers.clear();
@@ -435,7 +455,9 @@ void real_pamf(const std::filesystem::path& path) {
 void decoder_guards() {
     using namespace rr7;
     Cpu c;
-    constexpr uint32_t type = 0x1a00, out = 0x1a80;
+    constexpr uint32_t type = 0x1a00, out = 0x1a80, resource = 0x1ac0, cb = 0x1ae0, descriptor = 0x1af0;
+    store32(resource, 0x1b00);
+    store32(descriptor, 0);
     for (auto [query, open, argument, supported] : {
              std::tuple{&cellDmuxQueryAttr, &cellDmuxOpen, kDmuxArgument, 1u},
              std::tuple{&cellVdecQueryAttr, &cellVdecOpen, kVdecArgument, 0u},
@@ -455,6 +477,14 @@ void decoder_guards() {
         c.r[3] = type; c.r[4] = out; c.r[5] = 0; c.r[6] = out;
         open(c);
         check(c.r[3] == argument, "film open refuses a missing callback record");
+        store32(out, 0x12345678);
+        for (const auto invalid : {0u, UINT32_MAX - 3, descriptor}) {
+            store32(cb, invalid);
+            c.r[3] = type; c.r[4] = resource; c.r[5] = cb; c.r[6] = out;
+            open(c);
+            check(c.r[3] == argument && load32(out) == 0x12345678,
+                  "film open rejects an invalid callback function without starting a worker");
+        }
     }
     c.r[3] = 1; c.r[4] = 0;
     cellAdecStartSeq(c);
@@ -502,7 +532,15 @@ void decoder_guards() {
     cellVdecEndSeq(c);
     check(c.r[3] == kVdecSequence && !vdec->ending, "closing video decoders refuse to queue a drain");
     vdec->closing = false;
-    vdec->ending = true;
+    c.r[3] = 1;
+    cellVdecEndSeq(c);
+    check(c.r[3] == kOk && vdec->ending, "video drain starts once");
+    c.r[3] = 1;
+    cellVdecEndSeq(c);
+    check(c.r[3] == kVdecSequence && vdec->ending, "video decoder rejects a second pending drain");
+    c.r[3] = 1;
+    cellVdecStartSeq(c);
+    check(c.r[3] == kVdecSequence, "video decoder refuses a new sequence before the drain finishes");
     c.r[3] = 1;
     cellVdecDecodeAu(c);
     check(c.r[3] == kVdecSequence && vdec->units.empty(), "draining video decoders refuse new work");
@@ -521,6 +559,14 @@ void decoder_guards() {
           "the enqueued packet owns its copy of the guest bytes");
     check(std::ranges::all_of(std::span(queued.data() + queued.size(), AV_INPUT_BUFFER_PADDING_SIZE), [](uint8_t byte) { return byte == 0; }),
           "a recycled video input retains FFmpeg padding");
+    for (int i = 1; i < 4; ++i) {
+        c.r[3] = 1;
+        cellVdecDecodeAu(c);
+        check(c.r[3] == kOk, "video decoder accepts its advertised command depth");
+    }
+    c.r[3] = 1;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kVdecBusy && vdec->units.size() == 4, "full video decoder requests a retry without copying the unit");
     g_decoders.clear();
 
     auto adec = std::make_shared<SoundDecoder>();
@@ -569,13 +615,33 @@ void decoder_guards() {
     c.r[3] = 1;
     cellAdecDecodeAu(c);
     check(c.r[3] == kOk && adec->units.size() == 1 && adec->units[0].size() == 16, "complete ATS unit is copied");
+    for (size_t i = 1; i < kSoundQueueDepth; ++i) {
+        c.r[3] = 1;
+        cellAdecDecodeAu(c);
+        check(c.r[3] == kOk, "audio decoder accepts another queued unit with room");
+    }
+    c.r[3] = 1;
+    cellAdecDecodeAu(c);
+    check(c.r[3] == kAdecBusy && adec->units.size() == kSoundQueueDepth,
+          "audio decoder asks for a retry when its input queue is full");
     adec->units.clear();
     adec->closing = true;
     c.r[3] = 1;
     cellAdecDecodeAu(c);
     check(c.r[3] == kAdecSequence && adec->units.empty(), "closing audio decoders refuse new work");
     adec->closing = false;
-    adec->ending = true;
+    c.r[3] = 1;
+    cellAdecEndSeq(c);
+    check(c.r[3] == kOk && adec->ending, "audio drain starts once");
+    c.r[3] = 1;
+    cellAdecEndSeq(c);
+    check(c.r[3] == kAdecSequence && adec->ending, "audio decoder rejects a second pending drain");
+    c.r[3] = 1; c.r[4] = params;
+    store32(params + 8, 6);
+    cellAdecStartSeq(c);
+    check(c.r[3] == kAdecSequence && adec->channels_out != 6, "audio decoder preserves its format while draining");
+    store32(0x1a80, 0x2000); store32(0x1a84, 16);
+    c.r[4] = 0x1a80;
     c.r[3] = 1;
     cellAdecDecodeAu(c);
     check(c.r[3] == kAdecSequence && adec->units.empty(), "draining audio decoders refuse new work");
@@ -608,8 +674,8 @@ void sound_sequence_format() {
     decoder->handle = 1;
     decoder->callback = 2;
     const std::array<uint8_t, 8> stereo{0x0f, 0xd0, 0x48, 0x7f, 0, 0, 0, 0};
-    open_atrac(*decoder, stereo.data(), 2);
-    check(decoder->context->sample_rate == 48000 && decoder->context->ch_layout.nb_channels == 2,
+    check(open_atrac(*decoder, stereo.data(), 6) < 0 && !decoder->context, "unsupported ATRAC downmix fails without a decoder");
+    check(open_atrac(*decoder, stereo.data(), 2) == 0 && decoder->context->sample_rate == 48000 && decoder->context->ch_layout.nb_channels == 2,
           "the first film audio sequence has its own input format");
     g_sound[decoder->handle] = decoder;
     decoder->ending = true;
@@ -620,17 +686,90 @@ void sound_sequence_format() {
         check(!d->context && !d->ending, "the next audio sequence is ready to open a new format");
         d->closing = true;
     };
-    run_audio_worker = true;
+    run_decoder_worker = true;
     sound_thread(decoder);
-    run_audio_worker = false;
+    run_decoder_worker = false;
     descriptor_hook = nullptr;
     const std::array<uint8_t, 8> surround{0x0f, 0xd0, 0x34, 0xbf, 0, 0, 0, 0};
-    open_atrac(*decoder, surround.data(), 6);
-    check(decoder->context->sample_rate == 44100 && decoder->context->ch_layout.nb_channels == 6 && decoder->context->block_align == 1536,
+    check(open_atrac(*decoder, surround.data(), 6) == 0 && decoder->context->sample_rate == 44100 &&
+              decoder->context->ch_layout.nb_channels == 6 && decoder->context->block_align == 1536,
           "the new sequence uses its own sample rate, channels and frame size");
     avcodec_free_context(&decoder->context);
     g_sound.clear();
 }
+
+void corrupt_film_audio() {
+    using namespace rr7;
+    auto decoder = std::make_shared<SoundDecoder>();
+    decoder->handle = 6;
+    decoder->callback = 2;
+    decoder->channels_out = 2;
+    const std::array<uint8_t, 72> unit{0x0f, 0xd0, 0x48, 7, 0, 0, 0, 0, 0xff};
+    decoder->units.emplace_back(unit.data(), unit.size());
+    g_sound.emplace(decoder->handle, decoder);
+    unsigned done = 0, errors = 0;
+    descriptor_hook = [&](Cpu& cpu, uint32_t function) {
+        check(function == 2 && cpu.r[3] == decoder->handle, "film audio keeps its callback descriptor");
+        if (cpu.r[4] == 0) {
+            ++done;
+            return;
+        }
+        check(cpu.r[4] == 2 && cpu.r[5] != 0 && decoder->pcm.empty(), "corrupt film audio reports failure without producing PCM");
+        ++errors;
+        const std::lock_guard lock(g_mutex);
+        decoder->closing = true;
+    };
+    run_decoder_worker = true;
+    sound_thread(decoder);
+    run_decoder_worker = false;
+    descriptor_hook = nullptr;
+    check(done == 1 && errors == 1, "a rejected audio unit is released and reported once");
+    avcodec_free_context(&decoder->context);
+    g_sound.erase(decoder->handle);
+}
+
+void rejected_film_video() {
+    using namespace rr7;
+    auto decoder = std::make_shared<Decoder>();
+    decoder->handle = 7;
+    decoder->callback = 2;
+    const auto* codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
+    decoder->context = avcodec_alloc_context3(codec);
+    check(decoder->context && avcodec_open2(decoder->context, codec, nullptr) == 0, "open the film video decoder");
+    check(avcodec_send_packet(decoder->context, nullptr) == 0, "force the codec to reject subsequent packets");
+    g_decoders[decoder->handle] = decoder;
+    constexpr uint32_t info = 0x1a80, data = 0x2000;
+    std::memset(memory + data, 0, 8);
+    store32(info, data);
+    store32(info + 4, 8);
+    Cpu c;
+    c.r[3] = decoder->handle; c.r[4] = 0; c.r[5] = info;
+    cellVdecDecodeAu(c);
+    check(c.r[3] == kOk, "submit the video access unit");
+    decoder->ending = true;
+
+    std::vector<uint64_t> messages;
+    descriptor_hook = [&](Cpu& cpu, uint32_t function) {
+        check(function == 2 && cpu.r[3] == decoder->handle, "film video keeps its callback descriptor");
+        messages.push_back(cpu.r[4]);
+        if (cpu.r[4] == 0) check(decoder->pending_units == 0, "the video slot is free before the access-unit callback");
+        if (cpu.r[4] == 3) {
+            check(cpu.r[5] == kVdecFatal && decoder->pictures.empty(), "rejected video reports a fatal decode status without a picture");
+        }
+        if (cpu.r[4] == 2) {
+            const std::lock_guard lock(g_mutex);
+            decoder->closing = true;
+        }
+    };
+    run_decoder_worker = true;
+    decoder_thread(decoder);
+    run_decoder_worker = false;
+    descriptor_hook = nullptr;
+    avcodec_free_context(&decoder->context);
+    g_decoders.erase(decoder->handle);
+    check(messages == std::vector<uint64_t>{0, 3, 2}, "rejected video releases the unit, reports the error and completes the drain");
+}
+
 template <typename DecoderMap>
 void decoder_callback_close(DecoderMap& decoders, void (*close)(rr7::Cpu&), uint64_t sequence_error) {
     using namespace rr7;
@@ -682,7 +821,7 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
     protect_output(true);
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
-void become_guest_thread(Cpu&, uint32_t, int32_t) { check(run_audio_worker, "unexpected guest thread"); }
+void become_guest_thread(Cpu&, uint32_t, int32_t) { check(run_decoder_worker, "unexpected guest thread"); }
 void leave_guest_thread() {}
 void call_descriptor(Cpu& cpu, uint32_t function) {
     check(descriptor_hook != nullptr, "unexpected guest callback");
@@ -715,6 +854,8 @@ int main(int argc, char** argv) {
     demux_audio_frames();
     film_pcm();
     sound_sequence_format();
+    corrupt_film_audio();
+    rejected_film_video();
     pamf_reader();
     for (int i = 1; i < argc; ++i) real_pamf(std::filesystem::path(argv[i]));
     destination = static_cast<uint32_t>(page * 8 + 0x480);  // unaligned, like issue #5's 225ff480

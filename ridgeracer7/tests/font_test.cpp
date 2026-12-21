@@ -119,6 +119,7 @@ int main() {
           std::bit_cast<float>(rr7::load32(metrics)) == 8, "scale and read glyph metrics");
     check(call(scale, {font}, std::numeric_limits<double>::quiet_NaN(), 8) == invalid &&
           call(scale, {font}, std::numeric_limits<double>::max(), 8) == invalid &&
+          call(scale, {font}, -0.001, 8) == invalid &&
           call(measure, {font, 65, metrics}) == 0 && std::bit_cast<float>(rr7::load32(metrics)) == 8, "bad scale preserves metrics");
     check(call(measure, {font, 66, metrics}) == 0x80540012u, "missing glyph returns its own error");
     check(call(measure, {font, 0x110000, metrics}) == 0x80540011u, "non-Unicode code returns its own error");

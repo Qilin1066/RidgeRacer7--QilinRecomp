@@ -67,6 +67,22 @@ int main() {
     check(wrapped.size() == 3 && wrapped[0] == 1199.0f && wrapped[1] == 1200.0f && wrapped[2] == 1201.0f,
           "recent copies both sides of the frame history wrap in order");
 
+    {
+        using namespace std::chrono_literals;
+        using qilin::host::SlowestSecond;
+        const SlowestSecond::Clock::time_point start{};
+        SlowestSecond flips;
+        flips.add(start);
+        flips.add(start + 1ms);
+        flips.add(start + 1200ms);
+        check(flips.take() == 0, "a stall contains a full second without a flip");
+        flips.add(start + 2100ms);
+        flips.add(start + 2200ms);
+        flips.add(start + 2200ms);
+        check(flips.take() == 3, "a window includes all flips at its right edge");
+        check(flips.take() == 0, "a report consumes the window it just counted");
+    }
+
     // The sound queue's steering: on target plays at 1x; over plays faster,
     // under slower; never beyond 0.5%.
     using qilin::host::audio_rate_ratio;

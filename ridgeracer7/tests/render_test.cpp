@@ -555,7 +555,14 @@ void test_block_space() {
     CHECK(x && *x == 0 && y && *y == 256 && z && *z == 384);
     CHECK(!b.take(200, 64));                    // (free: 100 to 256, 356 to 384, 984 to 1024: none holds 200 at 64)
     CHECK(b.free_bytes() == 1024 - 800);
+    b.give(95, 10);  // overlaps the free piece after it
+    b.give(255, 4);  // overlaps the free piece before it
+    b.give(1000, 50);
+    b.give(0, 0);
+    CHECK(b.free_bytes() == 1024 - 800);
     b.give(*y, 100);
+    b.give(*y, 100);
+    CHECK(b.free_bytes() == 1024 - 700);
     const auto again = b.take(128, 128);        // (256 is free again: 128 bytes at 256)
     CHECK(again && *again == 128);
     b.give(*again, 128), b.give(*x, 100), b.give(*z, 600);

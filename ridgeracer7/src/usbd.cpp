@@ -6,7 +6,9 @@
 // are called only on attachment, so this bus does not invoke them.
 #include "kernel.hpp"
 
+#include <compare>
 #include <new>
+#include <set>
 #include <unordered_set>
 
 namespace rr7 {
@@ -21,6 +23,12 @@ constexpr uint64_t kNotInitialised = 0x80110001u, kAlreadyInitialised = 0x801100
 std::mutex g_mutex;
 bool g_initialised = false;
 std::unordered_set<uint32_t> g_drivers;
+struct ExtraDriver {
+    uint32_t operations;
+    uint16_t vendor, product;
+    auto operator<=>(const ExtraDriver&) const = default;
+};
+std::set<ExtraDriver> g_extra_drivers;
 
 // cellUsbdInit()
 void cellUsbdInit(Cpu& c) {
@@ -40,11 +48,13 @@ void cellUsbdEnd(Cpu& c) {
         return;
     }
     g_drivers.clear();
+    g_extra_drivers.clear();
     g_initialised = false;
     c.r[3] = kOk;
 }
 
-// Use the driver's operations address as its handle on the empty bus.
+// Extra registrations can reuse the same operations table for several USB products.
+template <bool Extra>
 void register_driver(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     if (!g_initialised) {
@@ -57,12 +67,18 @@ void register_driver(Cpu& c) {
         return;
     }
     try {
-        c.r[3] = g_drivers.insert(driver).second ? kOk : kAlreadyRegistered;
+        if constexpr (Extra) {
+            const ExtraDriver match{driver, static_cast<uint16_t>(c.r[4]), static_cast<uint16_t>(c.r[5])};
+            c.r[3] = g_extra_drivers.insert(match).second ? kOk : kAlreadyRegistered;
+        } else {
+            c.r[3] = g_drivers.insert(driver).second ? kOk : kAlreadyRegistered;
+        }
     } catch (const std::bad_alloc&) {
         c.r[3] = kNoMemory;
     }
 }
 
+template <bool Extra>
 void unregister_driver(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     if (!g_initialised) {
@@ -74,16 +90,28 @@ void unregister_driver(Cpu& c) {
         c.r[3] = kInvalidParam;
         return;
     }
-    c.r[3] = g_drivers.erase(driver) != 0 ? kOk : kDriverNotFound;
+    if constexpr (Extra) {
+        // The extra unregister call supplies only the operations address. On the empty bus,
+        // remove one entry for it so each successful registration has a matching teardown.
+        const auto found = g_extra_drivers.lower_bound({driver, 0, 0});
+        if (found == g_extra_drivers.end() || found->operations != driver) {
+            c.r[3] = kDriverNotFound;
+            return;
+        }
+        g_extra_drivers.erase(found);
+        c.r[3] = kOk;
+    } else {
+        c.r[3] = g_drivers.erase(driver) != 0 ? kOk : kDriverNotFound;
+    }
 }
 
 constexpr NativeImport kImports[] = {
     {"cellUsbd", "cellUsbdInit", cellUsbdInit},
     {"cellUsbd", "cellUsbdEnd", cellUsbdEnd},
-    {"cellUsbd", "cellUsbdRegisterLdd", register_driver},
-    {"cellUsbd", "cellUsbdRegisterExtraLdd", register_driver},
-    {"cellUsbd", "cellUsbdUnregisterLdd", unregister_driver},
-    {"cellUsbd", "cellUsbdUnregisterExtraLdd", unregister_driver},
+    {"cellUsbd", "cellUsbdRegisterLdd", register_driver<false>},
+    {"cellUsbd", "cellUsbdRegisterExtraLdd", register_driver<true>},
+    {"cellUsbd", "cellUsbdUnregisterLdd", unregister_driver<false>},
+    {"cellUsbd", "cellUsbdUnregisterExtraLdd", unregister_driver<true>},
 };
 
 }  // namespace

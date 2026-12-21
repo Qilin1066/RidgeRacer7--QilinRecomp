@@ -220,7 +220,7 @@ struct SpuTaskSetup {
     uint32_t spurs = 0, taskset = 0, workload = 0, id = 0;
     std::array<uint32_t, 4> r3{}, r4{};     // as the task is given them
 };
-void start_spu_task(const SpuTaskSetup& setup);
+bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out = 0);
 // What SPURS (spurs.cpp) does for a task, called on the task's own host thread: the queue behind its instance's port, as
 // it is when the task sends (0: none); the task has ended (stop 0x102, or the kernel's call 0); the kernel's call 2,
 // which returns when the task has been signalled.

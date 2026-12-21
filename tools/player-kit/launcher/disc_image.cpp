@@ -33,11 +33,11 @@ std::string lower(std::string s) {
 
 bool is_file(const fs::path& p) {
     std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return !p.empty() && fs::is_regular_file(long_path(p), ec);
 }
 bool is_folder(const fs::path& p) {
     std::error_code ec;
-    return fs::is_directory(p, ec);
+    return !p.empty() && fs::is_directory(long_path(p), ec);
 }
 
 // The tool's own names on this system.
@@ -51,8 +51,11 @@ std::vector<std::string> tool_names() {
 
 // DolphinTool in `folder`, if it is there.
 std::optional<DolphinTool> tool_in(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path directory = fs::absolute(folder, ec);
+    if (ec) return std::nullopt;
     for (const std::string& name : tool_names())
-        if (const fs::path p = folder / from_utf8(name); is_file(p)) return DolphinTool{p, {}};
+        if (const fs::path p = directory / from_utf8(name); is_file(p)) return DolphinTool{p, {}};
     return std::nullopt;
 }
 
@@ -533,7 +536,11 @@ bool is_disc_image(const Kit& kit, const fs::path& path) {
 
 bool is_native_image(const Kit& kit, const fs::path& path) { return is_file(path) && has_extension(kit.native_images, path); }
 
-std::optional<DolphinTool> dolphin_at(const fs::path& path) {
+std::optional<DolphinTool> dolphin_at(const fs::path& selection) {
+    if (selection.empty()) return std::nullopt;
+    std::error_code ec;
+    const fs::path path = fs::absolute(selection, ec);
+    if (ec) return std::nullopt;
     if (is_file(path)) {
         const std::string name = lower(show(path.filename()));
         for (const std::string& tool : tool_names())
@@ -601,17 +608,37 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
     if (entry[0] != 1 || big_endian(&entry[4]) != 0 || entries == 0 || entries > fst_size / entry.size())
         return std::unexpected("sys/fst.bin has an invalid root directory");
 
+    const auto name_bytes = fst_size - std::uint64_t{entries} * entry.size();
+    if (entries > 1) {
+        in.seekg(-1, std::ios::end);
+        if (name_bytes == 0 || in.get() != 0) return std::unexpected("sys/fst.bin has an unterminated name table");
+        in.seekg(entry.size(), std::ios::beg);
+    }
+
+    struct Directory {
+        std::uint32_t index, end;
+    };
+    std::vector<Directory> directories{{0, entries}};
     std::map<std::uint32_t, std::uint64_t> expected_sizes;
     std::uint64_t want_files = 0, want_bytes = 0;
     for (std::uint32_t i = 1; i < entries; ++i) {
         if (!in.read(reinterpret_cast<char*>(entry.data()), entry.size()))
             return std::unexpected("sys/fst.bin ended before its listed entries");
         if (entry[0] > 1) return std::unexpected("sys/fst.bin has an unknown entry type");
+        if ((big_endian(entry.data()) & 0x00ffffff) >= name_bytes)
+            return std::unexpected("sys/fst.bin has a name outside its name table");
         if (entry[0] == 0) {
             const auto length = big_endian(&entry[8]);
             ++expected_sizes[length];
             ++want_files;
             want_bytes += length;
+        } else {
+            // Directory entries delimit a contiguous subtree in the preorder file table.
+            while (directories.back().end <= i) directories.pop_back();
+            const auto end = big_endian(&entry[8]);
+            if (big_endian(&entry[4]) != directories.back().index || end <= i || end > directories.back().end)
+                return std::unexpected("sys/fst.bin has an invalid directory range or parent");
+            directories.push_back({i, end});
         }
     }
 
@@ -763,9 +790,13 @@ std::string image_words(const Kit& kit) {
     return extensions.empty() ? "a file" : "a " + list_extensions(extensions) + " file";
 }
 
-Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend,
+Prepared prepare_input(const Kit& kit, const fs::path& selection, const std::optional<DolphinTool>& dolphin, bool frontend,
                        const std::atomic<bool>* cancel) {
     Prepared p;
+    if (selection.empty()) return p;
+    std::error_code path_error;
+    const fs::path chosen = fs::absolute(selection, path_error);
+    if (path_error) return {{}, false, false, "Couldn't resolve the game input: " + path_error.message() + "."};
     p.input = chosen;
     // Something inside the game folder (game.txt's input_inside: the disc's sys folder, its
     // main.dol): the folder holding it is the input. ("That's a file, not a folder" before.)
@@ -790,8 +821,10 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
     if (!is_disc_image(kit, chosen)) {
         // The folder Dolphin's Extract Entire Disc was given holds the partitions
         // (DATA, and UPDATE or CHANNEL): the game is in DATA, so that is used.
-        if (std::error_code ec; !fs::is_directory(chosen / "sys", ec) && fs::is_regular_file(chosen / "DATA" / "sys" / "main.dol", ec)) {
-            p.input = chosen / "DATA";
+        const fs::path data = chosen / "DATA";
+        if (std::error_code ec; !fs::is_directory(long_path(chosen / "sys"), ec) &&
+                                fs::is_regular_file(long_path(data / "sys" / "main.dol"), ec)) {
+            p.input = data;
             return p;
         }
         if (const auto shown = dolphin_at(chosen)) {

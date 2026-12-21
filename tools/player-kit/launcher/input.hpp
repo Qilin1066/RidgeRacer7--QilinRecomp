@@ -12,6 +12,7 @@
 // be read at all.
 #pragma once
 
+#include <atomic>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -42,7 +43,7 @@ std::optional<std::filesystem::path> input_folder_for(const Kit& kit, const std:
 // Runs game.txt's `identify` on `input` (in work/, its answer kept in
 // work/logs/identify.json). A disc image of a kit with dolphin_images is
 // given to identify too (it may read the image's header: refused_image).
-InputCheck check_input(const Kit& kit, const std::filesystem::path& input);
+InputCheck check_input(const Kit& kit, const std::filesystem::path& input, const std::atomic<bool>* cancel = nullptr);
 
 // Which of a download's games `input` is (several games, or one): each
 // game's identify in turn, `preferred` first (the game whose "Choose" the

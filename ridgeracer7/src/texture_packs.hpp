@@ -36,7 +36,7 @@ struct PackImage {
     uint32_t width = 0, height = 0, levels = 1;
     std::vector<uint32_t> pixels;
 };
-// The levels below the largest, each the average of 2x2 of the one above (a side of 1 stays 1), after it in `px`.
+// Append the levels below the largest in px, averaging the corresponding area of the previous level.
 bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels);
 
 class TexturePacks {

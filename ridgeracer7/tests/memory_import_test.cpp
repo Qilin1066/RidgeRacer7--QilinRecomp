@@ -9,6 +9,7 @@
 #include "gcm.hpp"
 #include "kernel.hpp"
 #include "qilin/rt/memory.hpp"
+#include "renderer.hpp"
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -18,6 +19,7 @@
 namespace {
 qilin::rt::AddressSpace memory;
 bool refuse_commit = false;
+uint32_t zeroed_under_guard = 0;
 
 void check(bool condition, const char* message) {
     if (condition) return;
@@ -61,6 +63,14 @@ uint32_t load32(uint32_t address) {
     for (uint32_t i = 0; i < 4; ++i) value = (value << 8) | guest_memory()[address + i];
     return value;
 }
+RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
+    if (address == 0x20000000 && bytes == 65536) {
+        ++zeroed_under_guard;
+        // Simulate pending GPU writes being resolved before the allocator clears this range.
+        guest_memory()[address] = 0xab;
+    }
+}
+RendererGuestWrite::~RendererGuestWrite() = default;
 }
 
 int main() {
@@ -93,6 +103,7 @@ int main() {
     check(call(350, {page, 0, 0x200, out}) == rr7::kEsrch && call(350, {mib * 2, container, 0x400, out}) == rr7::kEnomem,
           "missing and exhausted container");
     check(call(350, {page, container, 0x200, out}) == 0 && rr7::load32(out) == heap, "allocate from container");
+    check(zeroed_under_guard == 1 && memory.base()[heap] == 0, "finish renderer access before the allocator zeroes the page");
     check(rr7::heap_room(heap + 12) == page - 12 && rr7::heap_room(heap + page) == 0 &&
           rr7::heap_room(out) == UINT64_MAX, "live heap ranges, gaps and non-heap addresses");
     check(call(343, {out, container}) == 0 && rr7::load32(out + 4) == mib - page, "container allocation accounting");
@@ -101,6 +112,9 @@ int main() {
           call(343, {out, container}) == 0 && rr7::load32(out + 4) == mib, "free returns to its own container");
     check(rr7::heap_room(heap) == 0 && call(325, {container}) == 0 && call(352, {out}) == 0 &&
           rr7::load32(out + 4) == total, "freed address rejected and container reservation returned");
+    check(call(348, {page, 0x200, out}) == 0 && rr7::load32(out) == heap &&
+              zeroed_under_guard == 2 && memory.base()[heap] == 0 && call(349, {heap}) == 0,
+          "a reissued guest page is cleared after any pending writes");
 
     constexpr auto create = "sys_mempool_create", release = "sys_mempool_free_block", destroy = "sys_mempool_destroy";
     constexpr auto allocate = "sys_mempool_allocate_block", attempt = "sys_mempool_try_allocate_block";

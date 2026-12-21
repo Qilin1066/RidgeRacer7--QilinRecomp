@@ -31,6 +31,8 @@
 #endif
 #endif
 
+#include "../../tools/player-kit/launcher/profile_redaction.hpp"
+
 namespace qilin::host {
 
 namespace {
@@ -368,6 +370,31 @@ bool TarWriter::pad(uint64_t size) {
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
     if (!out_) return;
     ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
+}
+
+void TarWriter::add_text(const std::string& name, std::string text) {
+    const qilin::ProfileRedaction privacy;
+    privacy.redact(text);
+    add(name, text.data(), text.size());
+}
+
+bool TarWriter::add_text_file(const std::string& name, const std::filesystem::path& file) {
+    const qilin::ProfileRedaction privacy;
+    if (!privacy.active()) return add_file(name, file);
+    if (!out_ || !ok_ || !valid_path(file)) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec)) return false;
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    const auto size = static_cast<std::streamoff>(in.tellg());
+    if (size < 0) return false;
+    constexpr std::streamoff limit = 16 << 20;
+    const auto count = std::min(size, limit + static_cast<std::streamoff>(privacy.lookbehind()));
+    std::string tail(static_cast<std::size_t>(count), '\0');
+    if (!in.seekg(size - count) || !in.read(tail.data(), count)) return false;
+    privacy.redact(tail);
+    if (tail.size() > static_cast<std::size_t>(limit)) tail.erase(0, tail.size() - static_cast<std::size_t>(limit));
+    add(name, tail.data(), tail.size());
+    return ok_;
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {

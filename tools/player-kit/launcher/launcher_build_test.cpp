@@ -258,6 +258,18 @@ void test_ios_transfer(const fs::path& top) {
 
 // crash_report = 1: the report's contents, the logs' ends and the newest capture.
 void test_crash_report(Kit kit) {
+#if defined(_WIN32)
+    struct RestoreProfile {
+        std::string previous = environment("USERPROFILE");
+        ~RestoreProfile() { set_env("USERPROFILE", previous.empty() ? nullptr : previous.c_str()); }
+    } restore_profile;
+    set_env("USERPROFILE", "C:\\Users\\Report Fixture");
+    const std::string profile_path = "c:/USERS/report fixture";
+    const std::string display_profile = "%USERPROFILE%";
+#else
+    const std::string profile_path = "/home/report fixture";
+    const std::string display_profile = profile_path;
+#endif
     kit.work = kit.top / "report-work";
     kit.user = kit.top / "report-user";
     kit.crash_report = true;
@@ -268,7 +280,7 @@ void test_crash_report(Kit kit) {
     CHECK(captures == kit.user / "captures");
     const fs::path latest = captures / "20261206-030405";
     fs::create_directories(latest);
-    put(latest / "trace.txt", "interrupted capture\n");
+    put(latest / "trace.txt", "interrupted capture " + profile_path + "/settings.toml\n");
     put(latest / "save.bin", "unrelated save\n");
     put(captures / "20261205-030405.tar", "older capture\n");
     put(captures / "20261231-999999.tar", "impossible timestamp\n");
@@ -277,8 +289,8 @@ void test_crash_report(Kit kit) {
     put(captures / "20261218-030405" / "unrelated.txt", "not capture data\n");
     put(kit.game_exe(), "report fixture executable\n");
     put(kit.run_log(), "discard this\n" + std::string(1 << 20, 'x') + "retain this\n");
-    put(kit.run_errors(), "fixture error\n");
-    put(kit.build_log(), "fixture build\n");
+    put(kit.run_errors(), "fixture error \"" + profile_path + "\"\n");
+    put(kit.build_log(), "fixture build " + profile_path + "/settings.toml\n");
 #if defined(_WIN32)
     const HANDLE locked_log = CreateFileW(kit.run_errors().c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(locked_log != INVALID_HANDLE_VALUE);
@@ -318,26 +330,38 @@ void test_crash_report(Kit kit) {
     CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3"));
     const auto output = read_file(extracted / "run.log");
     CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
-    CHECK(read_file(extracted / "run-errors.log") == "fixture error\n");
-    CHECK(read_file(extracted / "build.log") == "fixture build\n");
-    CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture\n");
+    CHECK(read_file(extracted / "run-errors.log") == "fixture error \"" + display_profile + "\"\n");
+    CHECK(read_file(extracted / "build.log") == "fixture build " + display_profile + "/settings.toml\n");
+    CHECK(read_file(extracted / latest.filename() / "trace.txt") == "interrupted capture " + display_profile + "/settings.toml\n");
+    CHECK(read_file(kit.build_log()) == "fixture build " + profile_path + "/settings.toml\n");
     CHECK(!fs::exists(extracted / latest.filename() / "save.bin"));
 
     const fs::path prefixed = captures / "capture-20261223-040506.tar";
-    put(prefixed, "prefixed capture bytes");
+    const fs::path fixture = kit.work / "capture-fixture";
+    fs::create_directories(fixture / "capture");
+    put(fixture / "capture" / "run.log", "older capture " + profile_path + "/settings.toml\n");
+    put(fixture / "capture" / "settings.ini", "path=" + profile_path + "/config\n");
+    put(fixture / "capture" / "frame.png", "frame bytes");
+    CHECK(pack_staged(prefixed, fixture).has_value());
     const auto prefixed_report = save_crash_report(kit, 4);
     CHECK(prefixed_report && *prefixed_report != *report && fs::is_regular_file(*prefixed_report));
     if (prefixed_report) {
         const fs::path packed_capture = kit.work / "extracted-prefixed";
         fs::create_directory(packed_capture);
         CHECK(unpack(*prefixed_report, packed_capture, kit.work / "unpack-prefixed.log").has_value());
-        CHECK(read_file(packed_capture / prefixed.filename()) == "prefixed capture bytes");
+        const fs::path inner = packed_capture / "inner";
+        fs::create_directory(inner);
+        CHECK(unpack(packed_capture / prefixed.filename(), inner, kit.work / "unpack-inner.log").has_value());
+        CHECK(read_file(inner / "capture" / "run.log") == "older capture " + display_profile + "/settings.toml\n");
+        CHECK(read_file(inner / "capture" / "settings.ini") == "path=" + display_profile + "/config\n");
+        CHECK(read_file(inner / "capture" / "frame.png") == "frame bytes");
         CHECK(!fs::exists(packed_capture / latest.filename()));
         CHECK(fs::is_regular_file(*report));
     }
     // The host's own names (host/src/capture.cpp): the time, then the process, a tick and a serial.
     const fs::path hosted = captures / "capture-20261224-050607-4242-123456789-0.tar";
-    put(hosted, "host capture bytes");
+    put(fixture / "trace.txt", "host capture\n");
+    CHECK(pack_staged(hosted, fixture).has_value());
     put(captures / "capture-20261225-050607x.tar", "not a capture name\n");
     const auto hosted_report = save_crash_report(kit, 6);
     CHECK(hosted_report && fs::is_regular_file(*hosted_report));
@@ -345,19 +369,19 @@ void test_crash_report(Kit kit) {
         const fs::path packed_capture = kit.work / "extracted-hosted";
         fs::create_directory(packed_capture);
         CHECK(unpack(*hosted_report, packed_capture, kit.work / "unpack-hosted.log").has_value());
-        CHECK(read_file(packed_capture / hosted.filename()) == "host capture bytes");
+        CHECK(fs::is_regular_file(packed_capture / hosted.filename()));
         CHECK(!fs::exists(packed_capture / prefixed.filename()));
     }
     // Two in the same second: the later tick, though its digits are fewer as text sorts them.
     const fs::path later_tick = captures / "capture-20261224-050607-4242-1234567890-1.tar";
-    put(later_tick, "later tick bytes");
+    CHECK(pack_staged(later_tick, fixture).has_value());
     const auto ticked_report = save_crash_report(kit, 6);
     CHECK(ticked_report && fs::is_regular_file(*ticked_report));
     if (ticked_report) {
         const fs::path packed_capture = kit.work / "extracted-ticked";
         fs::create_directory(packed_capture);
         CHECK(unpack(*ticked_report, packed_capture, kit.work / "unpack-ticked.log").has_value());
-        CHECK(read_file(packed_capture / later_tick.filename()) == "later tick bytes");
+        CHECK(fs::is_regular_file(packed_capture / later_tick.filename()));
         CHECK(!fs::exists(packed_capture / hosted.filename()));
     }
     const fs::path numbered = captures / "capture-20261226-050607-10.tar";

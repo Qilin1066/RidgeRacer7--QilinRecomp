@@ -339,7 +339,8 @@ std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("This Windows has no tar.exe."));
-    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
+    const auto code = run(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+                                     show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

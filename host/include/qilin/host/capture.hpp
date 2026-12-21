@@ -35,6 +35,9 @@ public:
 
     // Paths use / and must fit ustar's 100-byte name and optional 155-byte prefix.
     void add(const std::string& name, const void* data, size_t size);
+    // Redact profile paths before writing diagnostic text.
+    void add_text(const std::string& name, std::string text);
+    bool add_text_file(const std::string& name, const std::filesystem::path& file);
     // An unavailable or interrupted source is skipped when possible.
     // A failed archive write or rollback stops publication.
     bool add_file(const std::string& name, const std::filesystem::path& file);

@@ -444,7 +444,7 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
+    const auto code = run(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -453,7 +453,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
 std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("This system has no tar."));
-    const auto code = run(tool(tar, {"-czf", show(archive.lexically_relative(from)), "."}, from, {}));
+    const auto code = run(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+                                     show(archive.lexically_relative(from)), "."}, from, {}));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

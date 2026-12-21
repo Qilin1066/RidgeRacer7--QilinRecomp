@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <semaphore>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -24,7 +23,9 @@ std::condition_variable atomic_changed;
 void (*atomic_watch)(uint32_t) = nullptr;
 std::vector<rr7::SpuTaskSetup> launches;
 bool load_task_image = true;
-std::binary_semaphore join_waiting{0};
+std::mutex join_mutex;
+std::condition_variable join_changed;
+bool join_waiting = false;
 
 void check(bool ok, const char* message) {
     if (ok) return;
@@ -96,7 +97,9 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
     return true;
 }
 bool holds_core() {
-    join_waiting.release();
+    const std::lock_guard lock(join_mutex);
+    join_waiting = true;
+    join_changed.notify_one();
     return false;
 }
 void give_up_core() {}
@@ -194,7 +197,10 @@ int main() {
     std::thread joiner([] {
         check(taskset_call("cellSpursJoinTaskset", kTaskset) == rr7::kOk, "the first joiner releases the workload");
     });
-    join_waiting.acquire();
+    {
+        std::unique_lock lock(join_mutex);
+        join_changed.wait(lock, [] { return join_waiting; });
+    }
     check(taskset_call("cellSpursJoinTaskset", kTaskset) == 0x8041090fu, "only one caller can join a taskset");
     rr7::spurs_task_exited(launches.back(), 0);
     joiner.join();

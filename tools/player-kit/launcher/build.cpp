@@ -835,7 +835,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
 std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& selection) {
     std::error_code input_error;
-    const fs::path input = selection.empty() ? selection : fs::absolute(selection, input_error);
+    const fs::path input = selection.empty() || selection.is_absolute() ? selection : fs::absolute(selection, input_error);
     if (input_error) return std::unexpected("Can't resolve " + show(selection) + ": " + input_error.message() + ".");
     auto words = expand_command(kit, "game " + kit.run_args, input);
     if (!words) return std::unexpected(definition_name(kit) + "'s run_args can't be used (" + words.error() + "). Unpack the download again.");

@@ -63,7 +63,7 @@ jobs:
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel ${{ matrix.cxx == 'g++-14' && '1' || '' }}
       - name: Test
         shell: bash
         env:

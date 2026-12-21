@@ -385,8 +385,10 @@ void test_crash_report(Kit kit) {
         CHECK(!fs::exists(packed_capture / hosted.filename()));
     }
     const fs::path numbered = captures / "capture-20261226-050607-10.tar";
-    put(captures / "capture-20261226-050607-9.tar", "earlier numbered capture");
-    put(numbered, "latest numbered capture");
+    put(fixture / "trace.txt", "earlier numbered capture");
+    CHECK(pack_staged(captures / "capture-20261226-050607-9.tar", fixture).has_value());
+    put(fixture / "trace.txt", "latest numbered capture");
+    CHECK(pack_staged(numbered, fixture).has_value());
     put(captures / "capture-20261229-050607-backup.tar", "unrelated file");
     put(captures / "capture-20261230-050607-12-18446744073709551616-0.tar", "invalid capture suffix");
     const auto numbered_report = save_crash_report(kit, 6);
@@ -395,7 +397,10 @@ void test_crash_report(Kit kit) {
         const fs::path packed_capture = kit.work / "extracted-numbered";
         fs::create_directory(packed_capture);
         CHECK(unpack(*numbered_report, packed_capture, kit.work / "extracted-numbered.log").has_value());
-        CHECK(read_file(packed_capture / numbered.filename()) == "latest numbered capture");
+        const fs::path inner = packed_capture / "inner";
+        fs::create_directory(inner);
+        CHECK(unpack(packed_capture / numbered.filename(), inner, kit.work / "unpack-numbered-inner.log").has_value());
+        CHECK(read_file(inner / "trace.txt") == "latest numbered capture");
     }
 
     // Older launches can leave names reserved by their temporary folders.

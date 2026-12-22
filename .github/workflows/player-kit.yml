@@ -114,7 +114,7 @@ jobs:
           # The notes, the same whichever download's workflow creates the release
           # (the Android APK's workflow waits for it; macOS adds its own paragraph).
           notes=$(printf '%s\n\n%s\n%s\n%s\n%s\n\n%s\n\n%s' \
-            "You need your own copy of the game, $DISC. A disc image (.iso), a PlayStation Store .pkg or any single file isn't read." \
+            "You need your own copy of the game, $DISC. A decrypted disc image (.iso, whole or in parts) or the disc's folder is read; an encrypted image or a PlayStation Store .pkg isn't." \
             "- Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe." \
             "- Linux x86-64: $PACKAGE-$VERSION-linux-x86_64.tar.gz. Unpack it and double-click Play $TITLE." \
             "- Linux ARM64: $PACKAGE-$VERSION-linux-arm64.tar.gz, the same for 64-bit ARM computers (not expected to hold the game's frame rate yet)." \

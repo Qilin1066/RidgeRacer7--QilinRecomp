@@ -46,6 +46,9 @@ struct SupportedBuild {
 };
 std::span<const SupportedBuild> supported_builds();
 
+// Whether PARAM.SFO's title id or title is that of one of `builds` (any version of it).
+bool is_supported_game(std::string_view title_id, std::string_view title, std::span<const SupportedBuild> builds = supported_builds());
+
 // The SHA-256 of every loaded segment's bytes in the file, in program-header order.
 std::string program_sha256(const Elf& elf);
 

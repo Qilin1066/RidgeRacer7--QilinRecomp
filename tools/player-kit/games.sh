@@ -52,7 +52,8 @@ fill() (
 # Writes kit/game.txt, one name=value a line:
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the launcher's defaults too, so the file says the
-# whole story: the game's names, the data it builds from (the disc's folder, the one holding PS3_GAME, with the EBOOT.elf
+# whole story: the game's names, the data it builds from (a decrypted disc image, which `qilin extract` unpacks to the
+# folder it is then played from; or the disc's folder, the one holding PS3_GAME, with the EBOOT.elf
 # the player decrypts with RPCS3 in USRDIR; `build` is recomp/src/identify.cpp's supported build, which
 # `qilin identify --build` checks, together with the console's fonts), how it is recompiled, what a compile needs, how
 # the game starts (ridgeracer7 <folder>: main.cpp finds the fonts itself, title.hpp's find_flash), and where releases are
@@ -81,8 +82,8 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=folder\ninput_noun=game folder\n'
-        printf 'input_hint=Choose the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts).\n'
+        printf 'input=either\ninput_noun=game folder\ninput_extensions=iso;0;00;000;001;66600\nextract_disc_images=1\n'
+        printf 'input_hint=Choose your decrypted disc image (.iso, or the first part of a split one), with your RPCS3 folder beside it, or the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts).\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={qilin} lift {input} --out {gen} --file-kb %s\n' "$FILE_KB"
         printf 'step.2={qilin} shaders {input} --out {gen}\n'

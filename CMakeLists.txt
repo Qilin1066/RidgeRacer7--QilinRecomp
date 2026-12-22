@@ -129,6 +129,7 @@ add_library(qilin_recomp STATIC
     recomp/src/archive.cpp
     recomp/src/cfg.cpp
     recomp/src/content.cpp
+    recomp/src/disc_image.cpp
     recomp/src/identify.cpp
     recomp/src/lift.cpp
     recomp/src/ppu.cpp
@@ -300,6 +301,12 @@ target_include_directories(qilin_identify_test PRIVATE recomp/tests)
 target_link_libraries(qilin_identify_test PRIVATE qilin_game qilin_recomp qilin_warnings)
 qilin_tool(qilin_identify_test)
 add_test(NAME qilin_identify_test COMMAND qilin_identify_test)
+# qilin extract, a PS3 disc image to a game folder (recomp/src/disc_image.hpp), on synthetic images.
+add_executable(qilin_disc_image_test recomp/tests/disc_image_test.cpp)
+target_include_directories(qilin_disc_image_test PRIVATE recomp/tests)
+target_link_libraries(qilin_disc_image_test PRIVATE qilin_game qilin_recomp qilin_warnings)
+qilin_tool(qilin_disc_image_test)
+add_test(NAME qilin_disc_image_test COMMAND qilin_disc_image_test)
 # The real qilin on a game folder named in Japanese and accents (no ANSI code page holds both).
 add_test(NAME qilin_command_line_test COMMAND qilin_identify_test --qilin $<TARGET_FILE:qilin>)
 # qilin's exit codes: a usage error is 2, a missing file 1, the version 0. Each test below checks the exit status as
@@ -318,6 +325,8 @@ qilin_cli_test(qilin_help 0 "qilin identify" --help)
 qilin_cli_test(qilin_option_not_taken 2 "doesn't take it" imports no-such-folder --json x.json)
 qilin_cli_test(qilin_option_without_value 2 "--json needs a value" info no-such-folder --json)
 qilin_cli_test(qilin_dlc_option_without_value 2 "--to needs a folder after it" dlc no-such-folder --to)
+qilin_cli_test(qilin_extract_without_out 2 "needs --out" extract no-such-image.iso)
+qilin_cli_test(qilin_extract_missing 1 "isn't a file" extract no-such-image.iso --out no-such-folder)
 qilin_cli_test(qilin_identify_bad_argument 2 "ok.: false.*run wrongly: unknown argument --nonsense" identify no-such-folder --json --nonsense)
 
 # ---- The game ----

@@ -23,7 +23,7 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 
 Another version of these, or another release whose `PARAM.SFO` names the game, is taken unchecked ([below](#your-copy-of-the-game)).
 
-**What to choose:** the disc's folder (the one holding `PS3_GAME`), copied as it is, with `EBOOT.elf`, which RPCS3 decrypts from its `EBOOT.BIN`, in `PS3_GAME/USRDIR`, and the PS3's fonts (`dev_flash`) where the game finds them. A disc image (`.iso`), a PlayStation Store `.pkg` or any single file isn't read. Nothing is uploaded, and the project has no PS3 keys.
+**What to choose:** the disc's folder (the one holding `PS3_GAME`), copied as it is, with `EBOOT.elf`, which RPCS3 decrypts from its `EBOOT.BIN`, in `PS3_GAME/USRDIR`, and the PS3's fonts (`dev_flash`) where the game finds them. Or a **decrypted disc image**: an `.iso`, or the first part of one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`), with your `RPCS3` folder beside it ([below](#a-disc-image-iso)). An image that is still encrypted, a PlayStation Store `.pkg` or an archive (`.zip`, `.7z`, `.rar`) isn't read. Nothing is uploaded, and the project has no PS3 keys.
 
 **Make one from your own console:** copy your disc's folder and decrypt `EBOOT.BIN` with RPCS3, as [Your copy of the game](#your-copy-of-the-game) says.
 
@@ -88,6 +88,12 @@ You need three things, all from your own disc and console software; the project 
 3. **The console's fonts**, from a PS3's system software: in RPCS3, **File > Install Firmware** with Sony's `PS3UPDAT.PUP` (or `rpcs3 --installfw PS3UPDAT.PUP`) makes its `dev_flash` folder. The game finds it by itself in the disc's folder (`dev_flash` beside `PS3_GAME`), in an `RPCS3` folder beside the disc's folder or a `dev_flash` there, in RPCS3's own folder where the system has a standard one (`RPCS3_CONFIG_DIR`; Linux `~/.config/rpcs3` or the Flatpak's; macOS `~/Library/Application Support/rpcs3`), and in the data folder (`qilin/ridgeracer7`). On Windows RPCS3 keeps `dev_flash` beside `rpcs3.exe`: copy it into the disc's folder. `--flash <dev_flash>` names one by hand when the game is started from a command line; the launcher and `Play Ridge Racer 7.bat` check your copy with `qilin identify`, which looks only in the places above.
 
 `qilin identify <disc folder>` checks all three and says what is missing.
+
+#### A disc image (`.iso`)
+
+The launcher takes a decrypted PS3 disc image in place of the folder, whole or split in parts (choose the first part), and unpacks it once into its data folder: about 7 GB, or beside the image when that drive is full. The image needs no work by hand, but it holds neither the decrypted program nor the console's fonts, so put your RPCS3 folder, with the PS3's system software installed in it, beside the image and name it `RPCS3`: `EBOOT.elf` is made with it and the fonts are copied from it. An `EBOOT.elf` you put beside the image is used if it is that disc's. If something is missing, it says so before unpacking the rest. From a command line: `qilin extract <disc image> --out <folder>`.
+
+An image as a PC drive reads it off the disc is encrypted, and is recognised and refused: this project has no PS3 keys. On Android, choose the folder.
 
 **Every region's disc** is supported and pinned, each one read, lifted whole and played from start-up to a race here (December 2026):
 
@@ -237,6 +243,7 @@ build/qilin spu-profile <game>                  # how often the SPU programs use
 build/qilin spu-disasm  <file> [--base address] [--ignore-reserved]   # a file of raw SPU words
 build/qilin lift    <game> [--out folder] [--pc] [--registers] [--per-file N] [--file-kb K]   # lift the PPU and SPU code to C++
 build/qilin identify <disc folder> [--json] [--build <name>]   # the launcher's check: the right disc, EBOOT.elf, the fonts
+build/qilin extract <disc image> --out <folder>   # a decrypted .iso, whole or in parts, to a game folder
 build/qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]   # downloadable content, decrypted by RPCS3 (above)
 build/qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]      # EBOOT.elf, made by RPCS3 from EBOOT.BIN
 build/qilin insns   <game>                      # every word of the program's code: address, word, instruction

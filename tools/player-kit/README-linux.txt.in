@@ -32,6 +32,12 @@ You need three things, all from your own disc and console software:
    where the game finds it by itself. A dev_flash folder copied into your
    game folder, beside PS3_GAME, is found too.
 
+Or choose a decrypted disc image instead of the folder: an .iso, or the
+first part of one split in parts (.iso.0, .iso.001, .iso.66600). Put your
+RPCS3 folder, with the PS3's system software installed in it, beside the
+image, named RPCS3: the launcher unpacks the image once (about 7 GB) and
+gets 2 and 3 from RPCS3. An image that is still encrypted can't be read.
+
 The launcher checks all three when you choose the folder, and says what is
 missing and what to do.
 

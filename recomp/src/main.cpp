@@ -26,6 +26,8 @@
 //                                            rest; with --out, at most N functions to a file (256 if not given), and a new
 //                                            file once one holds K KiB of code (a larger function has a file to itself):
 //                                            what one compile of a file needs grows with its size
+//   qilin extract <disc image> --out <folder>
+//                                            a PS3 disc image (.iso, whole or in parts) to a game folder (disc_image.hpp)
 //   qilin identify <game folder> [--json] [--build <name>]
 //                                            what the folder is, for the players' launcher (identify.hpp): one JSON object
 //                                            on standard output with --json; exit 0 the supported build with everything the
@@ -65,6 +67,7 @@
 #include "cfg.hpp"
 #include "content.hpp"
 #include "elf.hpp"
+#include "disc_image.hpp"
 #include "identify.hpp"
 #include "json_text.hpp"
 #include "import_names.hpp"
@@ -118,6 +121,7 @@ int usage(std::FILE* to = stderr) {
                "  qilin spu-disasm  <file of big-endian words> [--base address] [--ignore-reserved]\n"
                "  qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]\n"
                "  qilin identify <game folder> [--json] [--build <name>]\n"
+               "  qilin extract <disc image> --out <folder>\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
                "  qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]\n"
                "  qilin insns   <game>\n"
@@ -1284,6 +1288,33 @@ int cmd_identify(std::span<char*> argv) {
     return id.code;
 }
 
+int cmd_extract(std::span<char*> argv) {
+    std::optional<std::filesystem::path> out;
+    for (size_t i = 3; i < argv.size(); ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--out" && i + 1 < argv.size()) {
+            out = native_path(argv[++i]);
+        } else if (arg == "--out") {
+            std::println(stderr, "qilin extract: --out needs a folder after it");
+            return 2;
+        } else {
+            std::println(stderr, "qilin extract: unknown argument {}", arg);
+            return usage();
+        }
+    }
+    if (!out) {
+        std::println(stderr, "qilin extract: needs --out <folder>");
+        return usage();
+    }
+    try {
+        std::print("{}", extract_image(native_path(argv[2]), *out));
+        return 0;
+    } catch (const std::exception& e) {
+        std::println(stderr, "qilin extract: {}", e.what());
+        return 1;
+    }
+}
+
 int cmd_dlc(std::span<char*> argv) {
     ContentOptions o;
     o.rpcs3 = native_path(argv[2]);
@@ -1351,6 +1382,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) return usage(stdout);
     if (argc < 3) return usage();
     if (std::string_view(argv[1]) == "identify") return cmd_identify(std::span(argv, static_cast<size_t>(argc)));
+    if (std::string_view(argv[1]) == "extract") return cmd_extract(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "dlc") return cmd_dlc(std::span(argv, static_cast<size_t>(argc)));
     if (std::string_view(argv[1]) == "decrypt") return cmd_decrypt(std::span(argv, static_cast<size_t>(argc)));
     // A command run wrongly (an option it doesn't take, one missing its value or with a value that doesn't read) is a

@@ -34,7 +34,7 @@ exe=$(smoke_flag_value exe "$kit/game.txt" || true)
 [ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
-grep -qx 'input=folder' "$kit/game.txt" || fail "game.txt's input isn't a folder"
+grep -qx 'input=either' "$kit/game.txt" || fail "game.txt's input isn't an image or a folder"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/include/qilin/rt/cpu.hpp kit/include/qilin/rt/lifted.hpp kit/include/qilin/rt/shaders.hpp kit/lib/libridgeracer7_libs.a; do
     [ -f "$top/$f" ] || fail "no $f"

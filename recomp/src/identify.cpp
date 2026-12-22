@@ -91,6 +91,10 @@ Identity answer(int code, std::string message) {
 
 std::span<const SupportedBuild> supported_builds() { return kBuilds; }
 
+bool is_supported_game(std::string_view title_id, std::string_view title, std::span<const SupportedBuild> builds) {
+    return std::ranges::any_of(builds, [&](const SupportedBuild& b) { return b.title_id.empty() ? names_the_game(title, b.name) : b.title_id == title_id; });
+}
+
 std::string make_program_with_rpcs3(const fs::path& game, const fs::path& flash) {
     if (flash.empty()) return "RPCS3 wasn't found";
     try {
@@ -135,7 +139,7 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         std::string ext(u8.begin(), u8.end());
         for (char& c : ext) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
         const std::string what = !fs::exists(input, ec)  ? "That isn't a game folder."
-                                 : ext == ".iso"         ? "That's a disc image (.iso), not a game folder: this download reads the disc's files, not an image."
+                                 : ext == ".iso"         ? "That's a disc image (.iso), not a game folder: the launcher unpacks one when you choose it, or run `qilin extract`."
                                  : ext == ".pkg"         ? "That's a PlayStation Store package (.pkg), not a game folder: this download reads a disc's files."
                                                          : "That's a file, not a game folder.";
         return answer(2, what + " Choose the folder holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);

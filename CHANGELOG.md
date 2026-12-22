@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- The launcher takes a decrypted PS3 disc image as well as the disc's folder (asked for in #46): an `.iso`, or one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`). It is unpacked once, with `EBOOT.elf` made by RPCS3 and the fonts copied from it when RPCS3 is beside the image. `qilin extract <disc image> --out <folder>` does the same from a command line. An image that is still encrypted is recognised and refused.
+
 ## [0.17.7] - 2026-12-22
 
 - Improve PS3 disc identification, runtime settings, and launcher stability.

@@ -7,11 +7,22 @@
     {
       "id": "game",
       "label": "Ridge Racer 7: USA (BLUS30001 01.02), Japan (BLJS10001 01.02), Europe (BCES00009 01.01) or Asia (BCAS20001 01.00)",
-      "help": "Select your extracted PS3 disc folder containing PS3_GAME, and the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN in PS3_GAME/USRDIR. The USA, Japanese, European and Asian discs are all supported.",
+      "help": "Select a decrypted PS3 disc image (.iso, or the first part of a split one) with your RPCS3 folder beside it, or your extracted PS3 disc folder containing PS3_GAME, and the EBOOT.elf RPCS3 decrypts from its EBOOT.BIN in PS3_GAME/USRDIR. The USA, Japanese, European and Asian discs are all supported.",
       "role": "game",
       "formats": [
         {
           "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "0",
+            "00",
+            "000",
+            "001",
+            "66600"
+          ]
         }
       ],
       "check": {

@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <latch>
+#include <future>
 #include <mutex>
 #include <set>
 #include <string>
@@ -38,7 +38,7 @@ using rr7::Cpu;
 
 std::vector<uint8_t> memory(1u << 20);
 std::atomic<int> failures{0};
-thread_local std::latch* join_waiting = nullptr;
+thread_local std::promise<void>* join_waiting = nullptr;
 
 void check(bool ok, const char* what) {
     if (!ok) {
@@ -181,7 +181,7 @@ void task_program(Spu& s, uint32_t target, uint32_t) {
 // as the thread's exit, the second as the group's.
 struct MailboxTest {
     unsigned operation;
-    std::latch ready{1};
+    std::promise<void> ready{};
 };
 std::atomic<MailboxTest*> mailbox_test{nullptr};
 
@@ -189,7 +189,7 @@ void group_program(Spu& s, uint32_t, uint32_t) {
     check(fresh(s), "a group thread's local store holds its program and zeroes");
     check(s.r[3].w[0] == 0 && s.r[3].w[1] == 7 && s.r[6].w[1] == 10, "a group thread's arguments");
     if (const auto test = mailbox_test.exchange(nullptr)) {
-        test->ready.wait();
+        test->ready.get_future().wait();
         if (test->operation == 0) {
             check(s.hooks->channel_count(s, 29, 0x3100) == 4, "the incoming mailbox holds at most four words");
             check(rdch(s, 29) == 1 && rdch(s, 29) == 2 && rdch(s, 29) == 3, "a full mailbox keeps the three oldest words");
@@ -347,7 +347,7 @@ void group() {
         start();
         const unsigned writes = operation == 0 ? 5 : 2;
         for (unsigned word = 1; word <= writes; ++word) send_word(word);
-        mailbox.ready.count_down();
+        mailbox.ready.set_value();
         c.r[3] = group_id, c.r[4] = 0x2400, c.r[5] = 0x2404;
         syscall(178, c);
         if (operation == 0) {
@@ -359,7 +359,7 @@ void group() {
     }
     for (int i = 0; i < 32; ++i) {
         start();
-        std::latch waiting(1);
+        std::promise<void> waiting;
         std::thread observer([&] {
             join_waiting = &waiting;
             Cpu caller;
@@ -368,7 +368,7 @@ void group() {
             check(caller.r[3] == rr7::kOk && rr7::load32(0x2400) == 1 && rr7::load32(0x2404) == 43,
                   "a waiter observes the run it joined even when the group restarts");
         });
-        waiting.wait();
+        waiting.get_future().wait();
         send_word(42);
         join();
         start();
@@ -443,7 +443,7 @@ void spurs_task_exited(const SpuTaskSetup&, uint32_t status) {
 void spurs_task_wait_signal(const SpuTaskSetup&) {}
 // The scheduler (kernel_sched.cpp): the test's threads hold no core token.
 bool holds_core() {
-    if (join_waiting) std::exchange(join_waiting, nullptr)->count_down();
+    if (join_waiting) std::exchange(join_waiting, nullptr)->set_value();
     return false;
 }
 void give_up_core() {}

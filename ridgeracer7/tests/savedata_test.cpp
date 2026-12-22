@@ -5,6 +5,7 @@
 // functions are played here by native ones that read and answer the structures at the offsets the game's do (USA
 // 01.02: 00018b7c, 00018a6c, 00019fdc; savedata.cpp). Also: a save whose PARAM.SFO can't be read is new to the game
 // rather than stopping it. No game.
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>

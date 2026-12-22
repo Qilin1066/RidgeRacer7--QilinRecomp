@@ -4,6 +4,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.17.7] - 2026-12-22
+
+- Improve PS3 disc identification, runtime settings, and launcher stability.
+- Keep the SPURS, audio, and launcher regression tests portable across supported Windows, Linux, and macOS builds.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.17.6] - 2026-12-20
 
 ### Fixed

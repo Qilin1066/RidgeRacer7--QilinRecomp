@@ -10,6 +10,8 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 
 ## Your disc
 
+**Expanded identification.** Reissues with a listed PlayStation 3 title ID can be recognized through that ID. If a disc has an unfamiliar ID, identification uses the game name in `PARAM.SFO`. Builds outside the pinned versions in the table are accepted unchecked.
+
 **Supported releases**, each pinned by its hashes (`recomp/src/identify.cpp`):
 
 | Disc | Title ID | Version |

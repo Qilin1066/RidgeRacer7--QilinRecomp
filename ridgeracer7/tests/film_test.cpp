@@ -291,7 +291,7 @@ void demux_audio_frames() {
         cpu.r[4] = 0x1400;
         cpu.r[5] = 0;
         cellDmuxGetAu(cpu);
-        check(cpu.r[3] == kOk && load32(0x1400) == e->info_slots + 32 * slot,
+        check(cpu.r[3] == kOk && load32(0x1400) == e->info_slots + kAuInfoBytes * slot,
               "get access units in FIFO order across the slot counter wrap");
         cpu.r[3] = e->handle;
         cellDmuxReleaseAu(cpu);

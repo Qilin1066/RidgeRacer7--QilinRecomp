@@ -66,8 +66,11 @@ void put64(uint32_t at, uint64_t v) { store32(at, static_cast<uint32_t>(v >> 32)
 
 // An access unit for one of FFmpeg's decoders, which may read up to AV_INPUT_BUFFER_PADDING_SIZE bytes past a packet's
 // end: its bytes, then that many zeroes.
+constexpr int64_t kNoTime = -1;  // no time stamp: a 33-bit PTS is never negative
+
 class Unit {
 public:
+    int64_t pts = kNoTime, dts = kNoTime;  // an access unit's time stamps, carried to its picture
     Unit(const uint8_t* bytes, size_t size) { assign(bytes, size); }
     void assign(const uint8_t* bytes, size_t size) {
         bytes_.clear();
@@ -341,7 +344,11 @@ void give_record(uint32_t at, uint32_t size) {
     const std::lock_guard lock(g_records_mutex);
     g_free_records[size].push_back(at);
 }
-constexpr uint32_t kEsRecord = 16 + static_cast<uint32_t>(kInfoSlots) * 32, kPictureRecord = 256, kPcmRecord = 128;
+// CellDmuxAuInfo: the unit's address, size and largest size (0, 4, 8), the stream's user data (a doubleword at 16), its
+// PTS and DTS as upper and lower words (24 to 36; 0xFFFFFFFF in both when the stream gave none): 40 bytes. (The records
+// were 32 bytes apart with the time stamps left 0, and a DTS read ran into the next unit's record.)
+constexpr uint32_t kAuInfoBytes = 40;
+constexpr uint32_t kEsRecord = 16 + static_cast<uint32_t>(kInfoSlots) * kAuInfoBytes, kPictureRecord = 256, kPcmRecord = 128;
 
 struct Demuxer;
 struct Es {
@@ -354,6 +361,8 @@ struct Es {
     uint32_t ready = 0, taken = 0;     // awaiting delivery and awaiting release
     std::vector<uint8_t> pending;      // buffered audio, with a consumed prefix retained until compaction
     size_t pending_from = 0;
+    int64_t pending_pts = kNoTime;     // the PTS of the sound packet whose bytes start at pending_pts_at in `pending`
+    size_t pending_pts_at = 0;
     AVCodecParserContext* parser = nullptr;
     AVCodecContext* parser_context = nullptr;
     uint32_t info_slots = 0, next_slot = 0;
@@ -399,7 +408,8 @@ uint32_t ring_room(Es& e, uint32_t size) {
 
 // One access unit cut from the stream: into the ring (waiting for room), announced to the game. Ignore the source
 // if the stream resets while waiting, and copy it under the lock before running the guest callback.
-bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock) {
+bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std::unique_lock<std::mutex>& lock,
+           int64_t pts = kNoTime, int64_t dts = kNoTime) {
     if (e.memory_size < 16 || size > e.memory_size - 16) {
         qilin::rt::log("(film) an access unit of %u bytes exceeds its stream's buffer (%u)", size, e.memory_size);
         return false;
@@ -411,9 +421,16 @@ bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
     std::memcpy(guest_memory() + at, data, size);
     e.used_to = at - e.memory + size;
     const auto slot = e.next_slot++ % kInfoSlots;
-    const uint32_t info = e.info_slots + 32 * static_cast<uint32_t>(slot);
-    std::memset(guest_memory() + info, 0, 32);
-    store32(info, at), store32(info + 4, size);
+    const uint32_t info = e.info_slots + kAuInfoBytes * static_cast<uint32_t>(slot);
+    std::memset(guest_memory() + info, 0, kAuInfoBytes);
+    store32(info, at), store32(info + 4, size), store32(info + 8, size);
+    put64(info + 16, d.user);
+    const auto stamp = [&](uint32_t to, int64_t t) {
+        store32(to, t < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(static_cast<uint64_t>(t) >> 32));
+        store32(to + 4, t < 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(t));
+    };
+    stamp(info + 24, pts);
+    stamp(info + 32, dts < 0 ? pts : dts);
     e.unit_addresses[slot] = at;
     ++e.ready;
     store32(e.message, 0);  // an access unit found
@@ -425,21 +442,29 @@ bool found(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, uint32_t size, std:
 }
 
 // The elementary stream's new bytes, cut into access units (MPEG-2 pictures by FFmpeg's parser).
-bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input) {
+// The packet's PTS and DTS go to the parser with its first bytes, which gives each picture the stamps of the packet it
+// started in.
+bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end, std::unique_lock<std::mutex>& lock, Unit& input,
+         int64_t pts = kNoTime, int64_t dts = kNoTime) {
     input.assign(data, size);
     data = input.data();
     const uint32_t reset = e.resets;
+    bool first = true;
     while (size > 0 || end) {
         uint8_t* out = nullptr;
         int out_size = 0;
-        const int used = av_parser_parse2(e.parser, e.parser_context, &out, &out_size, data, static_cast<int>(size), AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
+        const int64_t in_pts = first && pts >= 0 ? pts : AV_NOPTS_VALUE, in_dts = first && dts >= 0 ? dts : AV_NOPTS_VALUE;
+        first = false;
+        const int used = av_parser_parse2(e.parser, e.parser_context, &out, &out_size, data, static_cast<int>(size), in_pts, in_dts, 0);
         if (used < 0 || static_cast<size_t>(used) > size || (!end && !used && !out_size)) {
             qilin::rt::log("(film) FFmpeg's MPEG video parser could not consume a film's stream");
             return false;
         }
         data += used, size -= static_cast<size_t>(used);
         if (out_size > 0) {
-            if (!found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock)) return false;
+            const int64_t out_pts = e.parser->pts == AV_NOPTS_VALUE ? kNoTime : e.parser->pts;
+            const int64_t out_dts = e.parser->dts == AV_NOPTS_VALUE ? kNoTime : e.parser->dts;
+            if (!found(cpu, d, e, out, static_cast<uint32_t>(out_size), lock, out_pts, out_dts)) return false;
             if (d.closing || e.disabled || e.resets != reset) return true;
         }
         if (end && size == 0 && out_size == 0) break;
@@ -448,11 +473,14 @@ bool cut(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, bool end
 }
 
 // The sound stream's new bytes, cut into frames with their headers.
-bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock) {
+// A packet's PTS belongs to the first frame that starts in it.
+bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, std::unique_lock<std::mutex>& lock, int64_t pts = kNoTime) {
     if (e.pending_from && size > e.pending.capacity() - e.pending.size()) {
         e.pending.erase(e.pending.begin(), e.pending.begin() + static_cast<std::ptrdiff_t>(e.pending_from));
+        e.pending_pts_at = e.pending_pts_at > e.pending_from ? e.pending_pts_at - e.pending_from : 0;
         e.pending_from = 0;
     }
+    if (pts >= 0) e.pending_pts = pts, e.pending_pts_at = e.pending.size();
     e.pending.insert(e.pending.end(), data, data + size);
     const uint32_t resets = e.resets;
     size_t at = e.pending_from;
@@ -466,7 +494,9 @@ bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
         }
         const uint32_t bytes = 8 + ((((f[2] & 3u) << 8) | f[3]) + 1) * 8;
         if (e.pending.size() - at < bytes) break;
-        if (!found(cpu, d, e, f, bytes, lock)) {
+        int64_t frame_pts = kNoTime;
+        if (e.pending_pts >= 0 && at >= e.pending_pts_at) frame_pts = e.pending_pts, e.pending_pts = kNoTime;
+        if (!found(cpu, d, e, f, bytes, lock, frame_pts)) {
             e.pending.clear();
             e.pending_from = 0;
             return false;
@@ -486,7 +516,12 @@ bool cut_sound(Cpu& cpu, Demuxer& d, Es& e, const uint8_t* data, size_t size, st
 struct ProgramPacket {
     uint8_t code;
     std::span<const uint8_t> payload;
+    int64_t pts = kNoTime, dts = kNoTime;  // from the PES header, when it has them
 };
+// A PES header's 33-bit time stamp: five bytes, marker bits between its parts.
+int64_t pes_time(const uint8_t* p) {
+    return (int64_t{(p[0] >> 1) & 7} << 30) | (int64_t{p[1]} << 22) | (int64_t{p[2] >> 1} << 15) | (int64_t{p[3]} << 7) | (p[4] >> 1);
+}
 
 // A valid chunk is dispatched only after every packet has been checked.
 std::expected<void, const char*> program_packets(std::span<const uint8_t> input, std::vector<ProgramPacket>& packets) {
@@ -514,7 +549,11 @@ std::expected<void, const char*> program_packets(std::span<const uint8_t> input,
             if (length < 3 || packet[2] > length - 3) return std::unexpected("incomplete PES header");
             const auto payload = packet.subspan(3u + packet[2]);
             if (code == 0xbd && payload.size() < 4) return std::unexpected("incomplete private audio prefix");
-            packets.push_back({code, payload});
+            ProgramPacket p{code, payload};
+            const unsigned flags = packet[1] >> 6;  // PTS_DTS_flags: 2 a PTS, 3 both
+            if (flags >= 2 && packet[2] >= 5) p.pts = pes_time(packet.data() + 3);
+            if (flags == 3 && packet[2] >= 10) p.dts = pes_time(packet.data() + 8);
+            packets.push_back(p);
         }
         input = input.subspan(6 + length);
     }
@@ -530,7 +569,7 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         qilin::rt::log("film: %s", parsed.error());
         return false;
     }
-    for (const auto& [code, payload] : packets) {
+    for (const auto& [code, payload, pts, dts] : packets) {
         if (d.closing) break;
         // Hold the matching streams while guest callbacks can disable them or change the stream list.
         for (const auto& e : d.es) {
@@ -540,8 +579,8 @@ bool demux_chunk(Cpu& cpu, Demuxer& d, std::span<const uint8_t> input, std::uniq
         for (const auto& e : streams) {
             if (d.closing) break;
             if (e->disabled) continue;
-            const bool ok = code == 0xbd ? cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock)
-                                        : cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input);
+            const bool ok = code == 0xbd ? cut_sound(cpu, d, *e, payload.data() + 4, payload.size() - 4, lock, pts)
+                                        : cut(cpu, d, *e, payload.data(), payload.size(), code == 0xb9, lock, parser_input, pts, dts);
             if (!ok) {
                 streams.clear();
                 return false;
@@ -718,6 +757,7 @@ void cellDmuxResetEs(Cpu& c) {
     e->ready = e->taken = 0;
     e->pending.clear();
     e->pending_from = 0;
+    e->pending_pts = kNoTime;
     ++e->resets;
     e->demuxer->changed.notify_all();
     c.r[3] = kOk;
@@ -753,7 +793,7 @@ void cellDmuxGetAu(Cpu& c) {
     const uint32_t slot = (e->next_slot - e->ready) % kInfoSlots;
     --e->ready;
     ++e->taken;
-    store32(info, e->info_slots + 32 * slot);
+    store32(info, e->info_slots + kAuInfoBytes * slot);
     if (specific) store32(specific, 0);
     c.r[3] = kOk;
 }
@@ -872,6 +912,8 @@ void decoder_thread(std::shared_ptr<Decoder> d) {
         lock.unlock();
         if (!draining) {
             packet->data = unit->data(), packet->size = static_cast<int>(unit->size());
+            packet->pts = unit->pts < 0 ? AV_NOPTS_VALUE : unit->pts;
+            packet->dts = unit->dts < 0 ? AV_NOPTS_VALUE : unit->dts;
         }
         const int sent = avcodec_send_packet(d->context, draining ? nullptr : packet);
         int received = 0;
@@ -1007,11 +1049,17 @@ void cellVdecClose(Cpu& c) {
     g_decoders.erase(d->handle);
     c.r[3] = kOk;
 }
-// cellVdecDecodeAu(handle, mode, CellVdecAuInfo* {address, size, ...}): copied now (the game releases it once done).
+// cellVdecDecodeAu(handle, mode, CellVdecAuInfo* {address, size, PTS at 8, DTS at 16 (upper and lower words), ...}): copied
+// now (the game releases it once done); its time stamps go to the picture it gives.
 void cellVdecDecodeAu(Cpu& c) {
     const uint32_t info = static_cast<uint32_t>(c.r[5]);
-    if (c.r[4] != 0 || !guest_field(info, 8)) { c.r[3] = kVdecArgument; return; }
+    if (c.r[4] != 0 || !guest_field(info, 24)) { c.r[3] = kVdecArgument; return; }
     const uint32_t address = load32(info), size = load32(info + 4);
+    const auto stamp = [](uint32_t at) {
+        const uint32_t upper = load32(at), lower = load32(at + 4);
+        return upper == 0xFFFFFFFFu && lower == 0xFFFFFFFFu ? kNoTime : static_cast<int64_t>((uint64_t{upper & 1u} << 32) | lower);
+    };
+    const int64_t pts = stamp(info + 8), dts = stamp(info + 16);
     if (!size || size > INT32_MAX || !guest_field(address, size)) { c.r[3] = kVdecAu; return; }
     const std::lock_guard lock(g_mutex);
     const auto d = decoder_of(static_cast<uint32_t>(c.r[3]));
@@ -1025,6 +1073,7 @@ void cellVdecDecodeAu(Cpu& c) {
     } else {
         d->units.emplace_back(guest_memory() + address, size);
     }
+    d->units.back().pts = pts, d->units.back().dts = dts;
     ++d->pending_units;
     d->changed.notify_all();
     c.r[3] = kOk;
@@ -1045,6 +1094,13 @@ void cellVdecGetPicItem(Cpu& c) {
     std::memset(guest_memory() + item, 0, 256);
     store32(item + 8, static_cast<uint32_t>(picture_yuv_bytes(static_cast<uint32_t>(p.width), static_cast<uint32_t>(p.height))));
     store32(item + 12, 1);                          // from one access unit
+    // auPts[0] and auDts[0] (16, 32): the access unit's, as FFmpeg carried them to its picture in display order;
+    // the second unit's (24, 40) never, as each picture here comes from one.
+    const auto stamp = [](uint32_t at, int64_t t) {
+        store32(at, t == AV_NOPTS_VALUE ? 0xFFFFFFFFu : static_cast<uint32_t>(static_cast<uint64_t>(t) >> 32) & 1u);
+        store32(at + 4, t == AV_NOPTS_VALUE ? 0xFFFFFFFFu : static_cast<uint32_t>(t));
+    };
+    stamp(item + 16, p.pts), stamp(item + 24, AV_NOPTS_VALUE), stamp(item + 32, p.pkt_dts), stamp(item + 40, AV_NOPTS_VALUE);
     store32(item + 72, info);
     store16(info, static_cast<uint16_t>(p.width)), store16(info + 2, static_cast<uint16_t>(p.height));
     store32(out, item);

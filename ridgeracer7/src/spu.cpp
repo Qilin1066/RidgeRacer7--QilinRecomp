@@ -46,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -300,6 +301,9 @@ uint32_t g_next_group = 0x04000100u, g_next_thread = 0x02000000u;
 bool g_initialised = false;
 std::mutex g_atomic;  // the atomic line transfers, one at a time
 std::condition_variable g_atomic_changed;  // an atomic put has changed a line
+// Plain puts hold this shared (any number at once), a conditional atomic put's compare and copy hold it alone: a put
+// can't land between the two, and puts don't wait for each other.
+std::shared_mutex g_put_gate;
 std::atomic<void (*)(uint32_t)> g_atomic_watch{nullptr};
 // Where a task's SPURS kernel is, in its local store below the program (spu.cpp's prepare): its context and its entry.
 constexpr uint32_t kTaskContext = 0x2d00, kKernelEntry = 0x2e00;
@@ -385,13 +389,13 @@ void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     case 0x20: {  // put: the SPU's to the game's
         // Under the atomic commands' lock: a put landing between another SPU's putllc compare and its copy was
         // overwritten, and that putllc still succeeded, where the console's put loses the reservation.
-        const std::lock_guard lock(g_atomic);
+        const std::shared_lock lock(g_put_gate);
         from_local(t, t.lsa, shared(t, t.eal, t.size, pc), t.size, pc);
         return;
     }
     case 0x44: case 0x24: {  // get and put by a list: pairs of (size, address), in the SPU's memory at `eal`, `size` bytes of them
         const bool get = (command & ~3u) == 0x44;
-        std::unique_lock lock(g_atomic, std::defer_lock);
+        std::shared_lock lock(g_put_gate, std::defer_lock);
         if (!get) lock.lock();
         uint32_t at = t.lsa;
         const uint32_t list = local(t, t.eal & 0x3fff8u, t.size, pc);
@@ -421,13 +425,13 @@ void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
         std::unique_lock lock(g_atomic);
         const uint32_t line = t.eal & ~127u;
         uint8_t* const there = shared(t, line, 128, pc);
-        if (t.reserved && t.reserved_at == line && std::memcmp(there, t.reserved_data.data(), 128) == 0) {
-            from_local(t, t.lsa & 0x3ff80u, there, 128, pc);
-            t.atomic_status = 0;
-            g_atomic_changed.notify_all();
-        } else {
-            t.atomic_status = 1;
+        {
+            const std::unique_lock no_puts(g_put_gate);
+            const bool kept = t.reserved && t.reserved_at == line && std::memcmp(there, t.reserved_data.data(), 128) == 0;
+            if (kept) from_local(t, t.lsa & 0x3ff80u, there, 128, pc);
+            t.atomic_status = kept ? 0 : 1;
         }
+        if (t.atomic_status == 0) g_atomic_changed.notify_all();
         t.reserved = false;
         t.atomic_pending = true;
         if (t.atomic_status == 0) {

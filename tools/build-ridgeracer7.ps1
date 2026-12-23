@@ -73,13 +73,15 @@ if ($Play -and -not $Game -and -not $ChooseGame -and -not $Pull) {
     $built = Find-Built "ridgeracer7"
     if ($built -and (Test-Path -LiteralPath $gameFile -PathType Leaf)) {
         $last = Read-GameSelection $gameFile
-        if (-not $last -or -not (Test-Path -LiteralPath $last)) {
-            throw "The remembered game has moved. Use -ChooseGame to select it again."
+        # A remembered game that has moved is chosen again below (and built for), not a stop: from Play Ridge Racer
+        # 7.bat there was no way to give -ChooseGame, and every press of Play stopped there.
+        if ($last -and (Test-Path -LiteralPath $last)) {
+            Start-Process -FilePath $built -ArgumentList (Quote-GamePath $last) -WorkingDirectory (Split-Path -Parent $built)
+            exit 0
         }
-        Start-Process -FilePath $built -ArgumentList (Quote-GamePath $last) -WorkingDirectory (Split-Path -Parent $built)
-        exit 0
+    } else {
+        Write-Host "Ridge Racer 7 isn't built yet: building it now. The first build takes a long while."
     }
-    Write-Host "Ridge Racer 7 isn't built yet: building it now. The first build takes a long while."
 }
 if ($Play) { $Run = $true }
 
@@ -103,7 +105,9 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    # Visual Studio 2022 with its C++ tools, as the generator below names: -latest alone could find a newer release
+    # (or one without C++), and the configuration then failed with CMake's own message instead of the one below.
+    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -version "[17.0,18.0)" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1 }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     if (-not $vs) { throw "Visual Studio 2022 wasn't found. Install it (the free Community edition) with 'Desktop development with C++'." }
@@ -191,6 +195,9 @@ if (-not $Game -or -not (Test-Path -LiteralPath $Game)) {
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { throw "no game chosen" }
     $Game = $dialog.SelectedPath
 }
+# Remembered and used whole: a relative -Game (.\RR7) was kept as typed, and Play started the game from its own
+# folder, where it named nothing.
+$Game = (Resolve-Path -LiteralPath $Game).ProviderPath
 
 # The tools first: the lifted code doesn't exist yet, so the game isn't part of this configuration.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=")

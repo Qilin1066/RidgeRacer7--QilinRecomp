@@ -131,11 +131,24 @@ std::string check_plain(const fs::path& plain, const fs::path& edat) {
     return {};
 }
 
+// Through a file beside it, then renamed over it: a copy that failed part way (a full disk) left a cut-short file where
+// the player's own had been.
 void copy_to(const fs::path& from, const fs::path& to) {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
-    if (!fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec))
+    fs::path part = to;
+    part += ".part";
+    if (!fs::copy_file(from, part, fs::copy_options::overwrite_existing, ec)) {
+        std::error_code ignored;
+        fs::remove(part, ignored);
         fail(std::format("{} can't be copied to {}: {}", utf8_path(from), utf8_path(to), ec.message()));
+    }
+    fs::rename(part, to, ec);
+    if (ec) {
+        std::error_code ignored;
+        fs::remove(part, ignored);
+        fail(std::format("{} can't be copied to {}: {}", utf8_path(from), utf8_path(to), ec.message()));
+    }
 }
 
 // Whether `elf` is EBOOT.BIN's program: an ELF whose segments are those the SELF's plain headers describe.

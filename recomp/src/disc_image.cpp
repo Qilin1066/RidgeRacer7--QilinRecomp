@@ -83,6 +83,12 @@ std::string utf8_of_utf16be(std::span<const uint8_t> bytes) {
 // A name that is one file's or folder's, wherever it is written: an image can't name a place outside the output folder.
 bool safe_name(std::string_view name) {
     if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
+    // (Nor a Windows device's name, whatever follows a dot: "NUL" was written to nowhere, "CON" to the console.)
+    std::string stem = lower(name.substr(0, name.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+        (stem.size() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3] >= '1' && stem[3] <= '9'))
+        return false;
     return std::ranges::none_of(name, [](char c) {
         return static_cast<unsigned char>(c) < 0x20 || std::string_view("/\\:*?\"<>|").find(c) != std::string_view::npos;
     });
@@ -203,7 +209,9 @@ void DiscImage::read_folder(const Extent& extent, const std::string& path, bool 
     std::vector<uint8_t> bytes(static_cast<size_t>(extent.size));
     read_at(extent.offset, bytes);
     // A folder begins with its own entry. (Encrypted sectors hold noise there.)
-    if (bytes.size() < 34 || bytes[0] < 34 || bytes[32] != 1 || bytes[33] != 0 || read_le32(&bytes[2]) != read_be32(&bytes[6])) fail_encrypted();
+    // (A folder too short to hold even that is damaged, not encrypted: it told the player to find a decrypted image.)
+    if (bytes.size() < 34) fail_damaged("a folder in it is cut short");
+    if (bytes[0] < 34 || bytes[32] != 1 || bytes[33] != 0 || read_le32(&bytes[2]) != read_be32(&bytes[6])) fail_encrypted();
 
     bool unfinished = false;  // the last file goes on in the next entry
     for (size_t at = 0; at < bytes.size();) {
@@ -333,16 +341,28 @@ std::string extract_image(const fs::path& image, const fs::path& out, const Extr
              "PS3 system software installed in it (File > Install Firmware), beside the image, named RPCS3, then choose the image again. RPCS3 "
              "also makes the decrypted program, EBOOT.elf, there.");
 
-    // From here files are written; none is left behind by a failure.
+    // From here files are written; none is left behind by a failure. (An empty folder given was the player's own: only
+    // what was written in it goes, where the folder itself was removed too.)
+    const bool given_folder = fs::is_directory(out, ec);
     struct Cleanup {
         const fs::path& folder;
+        bool own_folder;
         bool keep = false;
         ~Cleanup() {
             if (keep) return;
             std::error_code ignored;
-            fs::remove_all(folder, ignored);
+            if (own_folder) {
+                fs::remove_all(folder, ignored);
+                return;
+            }
+            std::vector<fs::path> written;
+            for (fs::directory_iterator it(folder, ignored), end; !ignored && it != end; it.increment(ignored)) written.push_back(it->path());
+            for (const fs::path& p : written) {
+                std::error_code each;
+                fs::remove_all(p, each);
+            }
         }
-    } cleanup{out};
+    } cleanup{out, !given_folder};
     fs::create_directories(out, ec);
     if (ec) fail(std::format("{} can't be made: {}.", utf8_path(out), ec.message()));
 

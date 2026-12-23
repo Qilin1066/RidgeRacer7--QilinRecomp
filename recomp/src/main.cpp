@@ -1292,7 +1292,7 @@ int cmd_extract(std::span<char*> argv) {
     std::optional<std::filesystem::path> out;
     for (size_t i = 3; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--out" && i + 1 < argv.size()) {
+        if (arg == "--out" && has_option_value(argv, i)) {
             out = native_path(argv[++i]);
         } else if (arg == "--out") {
             std::println(stderr, "qilin extract: --out needs a folder after it");
@@ -1320,8 +1320,8 @@ int cmd_dlc(std::span<char*> argv) {
     o.rpcs3 = native_path(argv[2]);
     for (size_t i = 3; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
-        else if (arg == "--to" && i + 1 < argv.size()) o.hdd = native_path(argv[++i]);
+        if (arg == "--rpcs3" && has_option_value(argv, i)) o.program = native_path(argv[++i]);
+        else if (arg == "--to" && has_option_value(argv, i)) o.hdd = native_path(argv[++i]);
         else if (arg == "--rpcs3" || arg == "--to") {
             std::println(stderr, "qilin dlc: {} needs a folder after it", arg);  // (it said "unknown argument")
             return 2;
@@ -1348,7 +1348,7 @@ int cmd_decrypt(std::span<char*> argv) {
     o.rpcs3 = native_path(argv[3]);
     for (size_t i = 4; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--rpcs3" && i + 1 < argv.size()) o.program = native_path(argv[++i]);
+        if (arg == "--rpcs3" && has_option_value(argv, i)) o.program = native_path(argv[++i]);
         else if (arg == "--rpcs3") {
             std::println(stderr, "qilin decrypt: --rpcs3 needs a program after it");
             return 2;

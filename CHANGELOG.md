@@ -8,6 +8,24 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - The launcher takes a decrypted PS3 disc image as well as the disc's folder (asked for in #46): an `.iso`, or one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`). It is unpacked once, with `EBOOT.elf` made by RPCS3 and the fonts copied from it when RPCS3 is beside the image. `qilin extract <disc image> --out <folder>` does the same from a command line. An image that is still encrypted is recognised and refused.
 
+### Fixed
+
+- Music and films in 5.1 sound had their channels in the wrong places: the subwoofer got the right surround and the left surround the bass. They are in the right order now, in stereo downmixes too.
+- Films no longer use up the game's working memory a little at each play: a long attract loop no longer ends in a stop.
+- A render resolution above the window's is now averaged down when it is shown, rather than one sample a pixel, so supersampling smooths the picture instead of shimmering.
+- Changing the volume, or the game being muted when its window loses focus, no longer clicks.
+- Saving over a save with the "recreate" modes clears the files the old save held, as the console does; quitting while a save is being written waits for it to finish.
+- Buttons tapped between two of the game's pad reads are no longer missed.
+- The sound device chosen by name is taken back when it is plugged in again, rather than staying on the default.
+- The window fits the screen it opens on; Alt+Enter on the keypad toggles full screen too; a refresh-rate change on another display no longer rebuilds the picture.
+- With variable refresh rate and vsync off, frames are presented without waiting.
+- The menu's confirm and cancel buttons follow the "enter button" setting; resetting the settings asks first; identical controllers are numbered.
+- "Original" in the settings restores the console's draw distance as well, and leaving it brings yours back.
+- Screenshots are marked as sRGB, so viewers show their colours as the game did.
+- Settings and saves written through a link, or over a read-only file, are written to the real file and keep its permissions.
+- On Android: a phone with no file picker says so instead of closing; exporting the log works on storage that can't truncate; changing the system language or font size no longer restarts the game; a disc imported again is recognised by its program rather than by its file times.
+- The build script asks for the game again when it has moved, rather than stopping, and remembers a relative game path as a whole one.
+
 ## [0.17.7] - 2026-12-22
 
 - Improve PS3 disc identification, runtime settings, and launcher stability.

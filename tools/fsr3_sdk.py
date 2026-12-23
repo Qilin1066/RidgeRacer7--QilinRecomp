@@ -529,7 +529,10 @@ def main():
         return
     fetch_sdk(src, False)
     # docs/license.md puts the SDK's sources under MIT by listing them; check that each used file is listed.
-    mit = (src / K / "docs/license.md").read_text(encoding="utf-8").split("These source files", 1)[1]
+    licence = (src / K / "docs/license.md").read_text(encoding="utf-8")
+    if "These source files" not in licence:  # (a traceback, IndexError, when the wording changed)
+        sys.exit("the SDK's docs/license.md no longer lists its MIT sources the way this script reads them")
+    mit = licence.split("These source files", 1)[1]
     for rel in FILES:
         if not rel.endswith("license.md") and f"- `{rel.replace('/', chr(92))}`" not in mit:
             sys.exit(f"{rel} isn't listed under the MIT licence")

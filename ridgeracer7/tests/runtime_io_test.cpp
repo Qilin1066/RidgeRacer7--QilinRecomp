@@ -153,6 +153,15 @@ void file_semantics() {
     };
     const auto load_path = [](const char* path) { std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), path); };
     constexpr uint32_t kResult = 0x4000, kBuffer = 0x3000;
+    // A directory's first two entries: "." and "..", both directories (type 1).
+    const auto skip_dots = [&](uint32_t dir) {
+        for (const char* dot : {".", ".."}) {
+            const bool read = call("cellFsReaddir", {dir, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 258;
+            check(read && memory[kBuffer] == 1 && memory[kBuffer + 1] == std::strlen(dot) &&
+                      std::memcmp(memory.data() + kBuffer + 2, dot, std::strlen(dot) + 1) == 0,
+                  "a directory lists . and .. first, as directories");
+        }
+    };
     uint32_t fd = 0;
     check(open_file("created.bin", 0100, fd) == rr7::kOk, "create a file with a read-only descriptor");
     watched_output = kResult;
@@ -171,6 +180,12 @@ void file_semantics() {
           prepared_bytes == 258, "readdir synchronizes the guest's directory entry before writing it");
     watched_output = 0;
     check(call("cellFsClosedir", {directory_fd}) == rr7::kOk, "close the test directory");
+    check(call("cellFsOpendir", {0x1000, kResult}) == rr7::kOk, "open the test directory again");
+    {
+        const uint32_t listed = rr7::load32(kResult);
+        skip_dots(listed);
+        check(call("cellFsClosedir", {listed}) == rr7::kOk, "close it");
+    }
     check(open_file("probe.bin", 1 | 0100 | 0200, fd) == 0x80010014u, "exclusive creation preserves the existing file");
     check(open_file("probe.bin", 1 | 02000, fd) == rr7::kOk, "open a write-only append descriptor");
     check(call("cellFsRead", {fd, kBuffer, 1, kResult}) == 0x8001002Au, "write-only descriptor rejects a read");
@@ -275,6 +290,7 @@ void file_semantics() {
             load_path("/dev_hdd0/mixed-names");
             check(call("cellFsOpendir", {0x1000, kResult}) == rr7::kOk, "one host filename without a UTF-8 spelling cannot abort directory open");
             const uint32_t dir = rr7::load32(kResult);
+            skip_dots(dir);
             check(call("cellFsReaddir", {dir, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 258 &&
                   std::memcmp(memory.data() + kBuffer + 2, "visible.bin", 12) == 0 &&
                   call("cellFsReaddir", {dir, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0,
@@ -299,6 +315,7 @@ void file_semantics() {
     check(call("cellFsOpendir", {0x1000, 0x2000}) == rr7::kOk, "open the long-name directory");
     fd = rr7::load32(0x2000);
     check(call("cellFsReaddir", {fd, 0, kResult}) == rr7::kEfault, "directory reads check the result pointer");
+    skip_dots(fd);
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == 0x80010034u, "unrepresentable names return a normal error");
     check(call("cellFsReaddir", {fd, kBuffer, kResult}) == rr7::kOk && rr7::load64(kResult) == 0, "directory reads can continue");
     check(call("cellFsClosedir", {fd}) == rr7::kOk, "close the directory");
@@ -345,6 +362,10 @@ void content() {
         check(call(rr7::fs_imports(), "cellFsReaddir", {dir, kEntry, kRead}) == rr7::kOk, "read the content folder");
         if (rr7::load64(kRead) == 0) break;
         const std::string name(reinterpret_cast<const char*>(memory.data() + kEntry + 2), memory[kEntry + 1]);
+        if (name == "." || name == "..") {
+            check(memory[kEntry] == 1 && listed.empty(), "the directory's dot entries come first, as directories");
+            continue;
+        }
         check(memory[kEntry] == 2, "content is listed as files (the game takes only type 2)");
         listed.push_back(name);
         // The game's own test: the prefix, then two digits giving the track (0 to 19).

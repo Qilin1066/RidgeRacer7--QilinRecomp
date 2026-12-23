@@ -585,6 +585,12 @@ void cellFsOpendir(Cpu& c) {
     // decrypted copy of downloadable content is listed by its EDAT's name.
     std::string content;  // the downloadable content listed (title.hpp), for the log: what the game's DLC menus can offer
     size_t contents = 0;
+    // A console's directory lists "." and ".." first, as directories (type 1), as every lv2 file system does; the
+    // host's iterator leaves them out.
+    for (const char* dot : {".", ".."}) {
+        h.entries.emplace_back(where.host);
+        h.names.emplace_back(dot);
+    }
     for (const qilin::ListedName& listed : qilin::content_listing(names)) {
         h.entries.push_back(found[listed.index]);
         h.names.push_back(listed.shown);

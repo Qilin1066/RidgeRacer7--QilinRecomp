@@ -19,8 +19,9 @@
 // unit keeps its 8-byte ATS header; messages 0 an access unit done, 1 PCM out, 2 an error; a PCM item's size at +12; "empty"
 // is 0x80610005. A frame of PAMF's private stream: the 8-byte header 0x0FD0, then (rate 3 bits, channel configuration 3,
 // size 10: (size + 1) * 8 bytes), checked on every frame of the three films with sound. The game reorders six channels from
-// the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE, and FFmpeg's planes, in the stream's
-// block order L, R, C, Ls, Rs, LFE (*the blocks' meaning a stated reading*), are put in that order.
+// the system's order as (0, 2, 1, 5, 3, 4): so the system gives L, C, R, Ls, Rs, LFE. FFmpeg's planes are in its own
+// 5.1 order (5POINT1_BACK: L, R, C, LFE, Ls, Rs; its decoder maps the stream's blocks there), put in the system's.
+// (They were taken as L, R, C, Ls, Rs, LFE: the subwoofer had the right surround, the left surround the bass.)
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -289,7 +290,9 @@ void cellPamfReaderGetStreamInfo(Cpu& c) {
         const uint32_t written = std::min(size, 8u);
         if (written < 5 || !guest_field(info, written)) { c.r[3] = kPamfArgument; return; }
         std::memset(guest_memory() + info, 0, written);
-        store32(info, 48000);  // *the films' sound is taken to be at the music's rate*
+        // The rate as the SDK's code (CELL_PAMF_FS_48K, 1: the stream's own, low four bits of its entry's 0x13), not in
+        // hertz (48000 there matched no code).
+        store32(info, (e[0x13] & 0xf) ? e[0x13] & 0xfu : 1u);
         guest_memory()[info + 4] = e[0x12];  // channels (docs/data-files.md)
         break;
     }
@@ -317,6 +320,29 @@ constexpr size_t kInfoSlots = 64;
 
 static_assert(std::has_single_bit(kInfoSlots));
 
+// The runtime's memory for a stream's or decoder's records, kept for the next of the same size when it is closed: the
+// runtime's memory is only ever bumped (allocate), and every film played took about 4.5 KB more until, after a few
+// thousand (a long attract loop), it ran out and the game stopped.
+std::mutex g_records_mutex;
+std::map<uint32_t, std::vector<uint32_t>> g_free_records;
+uint32_t take_record(uint32_t size) {
+    {
+        const std::lock_guard lock(g_records_mutex);
+        if (auto& free = g_free_records[size]; !free.empty()) {
+            const uint32_t at = free.back();
+            free.pop_back();
+            return at;
+        }
+    }
+    return allocate(size, 16);
+}
+void give_record(uint32_t at, uint32_t size) {
+    if (!at) return;
+    const std::lock_guard lock(g_records_mutex);
+    g_free_records[size].push_back(at);
+}
+constexpr uint32_t kEsRecord = 16 + static_cast<uint32_t>(kInfoSlots) * 32, kPictureRecord = 256, kPcmRecord = 128;
+
 struct Demuxer;
 struct Es {
     uint32_t handle = 0;
@@ -340,6 +366,7 @@ struct Es {
     ~Es() {
         if (parser) av_parser_close(parser);
         avcodec_free_context(&parser_context);
+        give_record(message, kEsRecord);
     }
 };
 struct Demuxer {
@@ -656,7 +683,7 @@ void cellDmuxEnableEs(Cpu& c) {
     const auto& d = it->second;
     if (d->closing) { c.r[3] = kDmuxSequence; return; }
     // The stream's own records: its message and 64 access units' infos, from the runtime's memory.
-    e->message = allocate(16 + static_cast<uint32_t>(kInfoSlots) * 32, 16);
+    e->message = take_record(kEsRecord);
     e->info_slots = e->message + 16;
     if (e->id != 0xbd) {
         e->parser = av_parser_init(AV_CODEC_ID_MPEG2VIDEO);
@@ -796,6 +823,10 @@ struct Decoder {
     std::condition_variable changed;
     std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
+    Decoder() = default;
+    Decoder(const Decoder&) = delete;
+    Decoder& operator=(const Decoder&) = delete;
+    ~Decoder() { give_record(item, kPictureRecord); }
 };
 std::map<uint32_t, std::shared_ptr<Decoder>> g_decoders;
 // The pictures a decoder holds before it waits for the game to take one: as a console's decoder's memory is finite, this
@@ -926,7 +957,7 @@ void cellVdecOpen(Cpu& c) {
     if (!film_type(type, 0) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kVdecArgument; return; }
     auto d = std::make_shared<Decoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
-    d->item = allocate(256, 16);
+    d->item = take_record(kPictureRecord);
     const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_MPEG2VIDEO);
     d->context = codec ? avcodec_alloc_context3(codec) : nullptr;
     if (!d->context || avcodec_open2(d->context, codec, nullptr) < 0) fatal("FFmpeg's MPEG-2 decoder can't be opened");
@@ -1209,6 +1240,10 @@ struct SoundDecoder {
     std::condition_variable changed;
     std::thread::id worker;
     GuestThread thread;  // (it calls the game's callback: kGuestStackBytes of stack)
+    SoundDecoder() = default;
+    SoundDecoder(const SoundDecoder&) = delete;
+    SoundDecoder& operator=(const SoundDecoder&) = delete;
+    ~SoundDecoder() { give_record(item, kPcmRecord); }
 };
 std::map<uint32_t, std::shared_ptr<SoundDecoder>> g_sound;
 
@@ -1349,14 +1384,14 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
         int received = 0;
         while (sent >= 0 && (received = avcodec_receive_frame(d->context, frame)) == 0) {
             const int channels = frame->ch_layout.nb_channels;
-            // FFmpeg's planes in the stream's order to the system's (above): for six, L R C Ls Rs LFE to L C R Ls Rs LFE.
+            // FFmpeg's planes to the system's order (above): for six, L R C LFE Ls Rs to L C R Ls Rs LFE.
             if (frame->format != AV_SAMPLE_FMT_FLTP || frame->nb_samples <= 0 ||
                 (channels != 1 && channels != 2 && channels != 6)) {
                 received = AVERROR_INVALIDDATA;
                 break;
             }
-            int from[6] = {0,1,2,3,4,5};
-            if (channels == 6) from[1] = 2, from[2] = 1;
+            int from[6] = {0, 1, 2, 3, 4, 5};
+            if (channels == 6) from[1] = 2, from[2] = 1, from[3] = 4, from[4] = 5, from[5] = 3;
             const float* planes[6];
             for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
             Pcm p = take_pcm_buffer(*d);
@@ -1412,7 +1447,7 @@ void cellAdecOpen(Cpu& c) {
     if (!film_type(type, kAtracX) || !film_callback(cb) || !guest_field(result, 4)) { c.r[3] = kAdecArgument; return; }
     auto d = std::make_shared<SoundDecoder>();
     d->callback = load32(cb), d->argument = load32(cb + 4);
-    d->item = allocate(128, 16);
+    d->item = take_record(kPcmRecord);
     const std::lock_guard lock(g_mutex);
     d->handle = g_next_handle++;
     g_sound[d->handle] = d;

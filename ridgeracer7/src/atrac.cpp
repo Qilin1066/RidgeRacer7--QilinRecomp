@@ -512,7 +512,8 @@ void cellAtracDecode(Cpu& c) {
         }
         int from[8];
         for (int k = 0; k < channels; ++k) from[k] = k;
-        if (channels == 6) from[1] = 2, from[2] = 1;
+        // (FFmpeg's 5.1 planes are L, R, C, LFE, Ls, Rs: film.cpp)
+        if (channels == 6) from[1] = 2, from[2] = 1, from[3] = 4, from[4] = 5, from[5] = 3;
         for (int i = 0; i < decoded->nb_samples; ++i) {
             const uint64_t t = first + static_cast<uint64_t>(i);
             if (t < keep_from || t >= keep_to) continue;

@@ -53,6 +53,10 @@ struct Machine {
 Machine* g_machine = nullptr;
 // A development aid: with RR7_ERRORS in the environment, every error code the system hands the game is logged (a game may ignore one).
 bool g_log_errors = false;
+// An error code from a library (CELL_..._ERROR: 0x80 then the library's facility, cellAtrac's 0x8061, cellSysutil's 0x8002,
+// the kernel's 0x8001...), as the 32-bit value the game reads. Only the kernel's (0x8001) were logged, so a library's
+// error (the music's decoder failing, a save's, a game data check's) never was.
+bool library_error(uint64_t r3) { return (static_cast<uint32_t>(r3) >> 24) == 0x80u && ((r3 >> 32) == 0 || (r3 >> 32) == 0xffffffffu); }
 float g_aspect_patch = 1.0f;
 constexpr uint32_t kStockDistance = std::bit_cast<uint32_t>(10000.0f);
 std::atomic<unsigned> g_draw_distance_patch{1};
@@ -84,7 +88,7 @@ void on_call(Cpu& c, uint32_t target) {
         if (logged)
             log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, to %08x", current_thread(), import.name.c_str(), static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
                 static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), static_cast<uint32_t>(c.lr));
-        if (g_log_errors && (c.r[3] >> 16) == 0x8001u) log("(errors) %s returned %08x to %08x", import.name.c_str(), static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(c.lr));
+        if (g_log_errors && library_error(c.r[3])) log("(errors) %s returned %08x to %08x", import.name.c_str(), static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(c.lr));
         return;
     }
     if (target >= kNativeCode && target < kNativeCode + 4 * kNativeFunctions && target % 4 == 0) {
@@ -419,6 +423,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     start_profile();
     trace::start();
     g_log_errors = std::getenv("RR7_ERRORS") != nullptr;
+    log_ffmpeg_messages();
     if (const char* const who = std::getenv("RR7_CALLS")) {
         std::string_view thread(who);
         g_trace_all = thread == "all";

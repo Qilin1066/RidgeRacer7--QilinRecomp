@@ -60,6 +60,9 @@ int game_controller_config();
 int controller_config_in_save(const uint8_t* game, size_t size);
 std::span<const NativeImport> film_imports();  // film.cpp
 std::span<const NativeImport> atrac_imports();  // atrac.cpp
+// FFmpeg's own warnings and errors (a film's or the music's frame it can't decode) written to the game's log, where they
+// went only to the console no player sees. atrac.cpp; once, at the start.
+void log_ffmpeg_messages();
 std::span<const NativeImport> rtc_imports();  // rtc.cpp
 std::span<const NativeImport> spu_imports();      // spu.cpp
 std::span<const NativeImport> audio_imports();  // audio.cpp

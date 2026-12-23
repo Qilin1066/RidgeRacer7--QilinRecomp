@@ -148,6 +148,10 @@ void store32(uint32_t address, uint32_t value) {
 }
 }  // namespace rr7
 
+namespace qilin::rt {
+void log(const char*, ...) {}
+}  // namespace qilin::rt
+
 int main(int argc, char** argv) {
     constexpr auto set_data = "cellAtracSetDataAndGetMemSize";
     constexpr auto create = "cellAtracCreateDecoder", destroy = "cellAtracDeleteDecoder", decode = "cellAtracDecode";

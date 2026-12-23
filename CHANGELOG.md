@@ -28,6 +28,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Screenshots (F9) are compressed PNGs, a fraction of the 6 MB a 1080p picture took stored uncompressed.
 - The window opens at the size it was left at, rather than 1280 by 720 every time.
 - On Android, copying a disc and building the game go on while the player uses another app or the screen is off: they run as a foreground service with a notification, and keep the phone's processor awake.
+- A film's or the music's frame that can't be decoded is now said in `ridgeracer7.log` (FFmpeg's own message, and for the music which track and where in its file); it went only to a console no player sees.
+- Development aids: `RR7_ERRORS` logs the libraries' error codes too (the music decoder's, the films', saves', game data's), not only the kernel's; `RR7_SAVE_FRAME`'s pictures are written off the RSX's thread, so a slow disk no longer holds the game's flips while one is written.
 
 ## [0.17.7] - 2026-12-22
 

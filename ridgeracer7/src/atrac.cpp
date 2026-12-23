@@ -21,7 +21,9 @@
 // interleaved big-endian floats in the system's channel order (L, C, R, Ls, Rs, LFE, as cellAdec's: film.cpp); no second
 // buffer is ever needed, since the ring takes the loop's start again.
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstdarg>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -32,10 +34,12 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "qilin/rt/report.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/log.h>
 }
 
 namespace rr7 {
@@ -81,6 +85,7 @@ struct Atrac {
     int32_t read_loops = 0, decode_loops = 0;         // loops still to make, by each side
     bool decode_first_pass = true;
     int last_error = 0;
+    unsigned failures = 0;  // frames that failed to decode (the first few are logged)
     // The decoder, and what each frame goes through on its way in and out: the frame's bytes are followed by the zeroes
     // FFmpeg may read past a packet's end (AV_INPUT_BUFFER_PADDING_SIZE).
     std::unique_ptr<AVCodecContext, FreeContext> context;
@@ -143,6 +148,19 @@ void advance_decoded_frame(Atrac& a, uint64_t end) {
     a.decode_at = loop_restart(a);
     a.decode_first_pass = false;
     if (a.decode_loops > 0) --a.decode_loops;
+}
+
+// A frame the decoder couldn't take, logged with where it was in the file and the stream (the first five of a track):
+// the game is told the decoder failed, and it was said nowhere, so music that stopped or clicked left no trace.
+void log_failure(Atrac& a, uint32_t handle, const char* why, int error) {
+    if (++a.failures > 5) return;
+    char text[AV_ERROR_MAX_STRING_SIZE] = {};
+    av_strerror(error, text, sizeof text);
+    qilin::rt::log("music: track %08x's frame at %llu of %llu in its file (%s: %s); the stream read %llu, decoded %llu, in a ring of %u bytes; "
+                   "the reader at %llu; loops left %d%s",
+                   handle, static_cast<unsigned long long>(a.decode_at), static_cast<unsigned long long>(a.file_size), why, text,
+                   static_cast<unsigned long long>(a.delivered), static_cast<unsigned long long>(a.consumed), a.buffer_size,
+                   static_cast<unsigned long long>(a.read_at), a.decode_loops, a.failures == 5 ? " (its next failures not logged)" : "");
 }
 
 // cellAtracSetDataAndGetMemSize(handle, buffer, buffer size, bytes read, uint32_t* work memory)
@@ -495,6 +513,7 @@ void cellAtracDecode(Cpu& c) {
     packet->data = frame, packet->size = static_cast<int>(a.frame_bytes);
     a.last_error = avcodec_send_packet(a.context.get(), packet);
     if (a.last_error < 0) {
+        log_failure(a, static_cast<uint32_t>(c.r[3]), "not taken", a.last_error);
         advance_decoded_frame(a, end);
         if (!a.on_memory) store32(left_at, static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
         c.r[3] = kApiFailed;
@@ -524,6 +543,8 @@ void cellAtracDecode(Cpu& c) {
             ++written;
         }
     }
+    if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF))
+        log_failure(a, static_cast<uint32_t>(c.r[3]), layout_valid ? "not decoded" : "decoded in another layout", layout_valid ? received : AVERROR_INVALIDDATA);
     advance_decoded_frame(a, end);
     store32(left_at, a.on_memory ? 0xffffffffu : static_cast<uint32_t>((a.delivered - a.consumed) / a.frame_bytes));
     if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF)) {
@@ -555,5 +576,28 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 std::span<const NativeImport> atrac_imports() { return kImports; }
+
+namespace {
+// FFmpeg's messages, warnings and errors only, as lines of the game's log; the first 200 (a damaged film could give one a
+// frame).
+void ffmpeg_message(void* object, int level, const char* format, va_list arguments) {
+    if (level > AV_LOG_WARNING) return;
+    static std::atomic<unsigned> logged{0};
+    const unsigned n = logged.fetch_add(1, std::memory_order_relaxed);
+    if (n > 200) return;
+    if (n == 200) {
+        qilin::rt::log("(ffmpeg) 200 messages: the rest are not logged");
+        return;
+    }
+    char line[512];
+    int prefix = 1;
+    av_log_format_line2(object, level, format, arguments, line, sizeof line, &prefix);
+    size_t length = std::strlen(line);
+    while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) line[--length] = 0;
+    if (length) qilin::rt::log("(ffmpeg) %s", line);
+}
+}  // namespace
+
+void log_ffmpeg_messages() { av_log_set_callback(ffmpeg_message); }
 
 }  // namespace rr7

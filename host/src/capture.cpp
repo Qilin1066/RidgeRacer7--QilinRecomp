@@ -25,6 +25,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -163,7 +164,13 @@ bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path
 #endif
     // Older systems can publish a new name with a hard link. The caller
     // removes the staging name after publication.
-    return link(stage.c_str(), destination.c_str()) == 0;
+    if (link(stage.c_str(), destination.c_str()) == 0) return true;
+    // A file system with no hard links (exFAT, FAT: a data folder on a memory card or a USB drive) failed every
+    // capture: a plain rename when the name is free (checked first; a capture's name is new each time).
+    if (errno != EPERM && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EXDEV) return false;
+    struct stat there{};
+    if (lstat(destination.c_str(), &there) == 0 || errno != ENOENT) return false;
+    return rename(stage.c_str(), destination.c_str()) == 0;
 #endif
 }
 #if !defined(_WIN32)
@@ -203,6 +210,8 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     put32(header, width), put32(header, height);
     header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
     chunk(png, "IHDR", header);
+    // The colours are sRGB's (the swapchain's): said, where viewers and bug trackers had to guess and some shifted them.
+    chunk(png, "sRGB", {0});
     // Write the stored zlib blocks directly into IDAT, buffering one RGB row
     // rather than keeping both a full unfiltered image and a second zlib stream.
     const size_t stride = size_t{width} * 3 + 1;

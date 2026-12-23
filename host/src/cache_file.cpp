@@ -20,6 +20,7 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -46,8 +47,17 @@ template <typename Write>
 bool replace(const std::filesystem::path& path, Write write_contents) {
     if (!valid_path(path)) return false;
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(path, ec);
+    auto destination = std::filesystem::absolute(path, ec);
     if (ec) return false;
+    // A symbolic link (a settings file kept in a synced folder through one): its target is replaced, the temporary
+    // beside it, where renaming over the link replaced the link itself with a plain file.
+    for (int hops = 0; hops < 16; ++hops) {
+        std::error_code link_ec;
+        if (!std::filesystem::is_symlink(std::filesystem::symlink_status(destination, link_ec)) || link_ec) break;
+        const std::filesystem::path target = std::filesystem::read_symlink(destination, link_ec);
+        if (link_ec) break;
+        destination = target.is_absolute() ? target : destination.parent_path() / target;
+    }
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -66,6 +76,10 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
+#if !defined(_WIN32)
+    // The file's own permissions kept (a private 0600 file stayed private), not the umask's for a new one.
+    if (struct stat old{}; stat(destination.c_str(), &old) == 0 && S_ISREG(old.st_mode)) (void)fchmod(fileno(file), old.st_mode & 07777);
+#endif
     bool ok;
     try {
         ok = write_contents(file) && std::fflush(file) == 0;
@@ -91,6 +105,11 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
             if (ok || tries == 100) break;
             const DWORD error = GetLastError();
             const DWORD attributes = GetFileAttributesW(destination.c_str());
+            // A read-only file (copied from a disc or a read-only share) is never replaced however long it is
+            // waited for: made writable and tried again at once, where each save stalled a second and failed.
+            if (error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+                !(attributes & FILE_ATTRIBUTE_DIRECTORY) && SetFileAttributesW(destination.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY))
+                continue;
             if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
                 (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
                 break;

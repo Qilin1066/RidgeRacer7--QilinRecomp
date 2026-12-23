@@ -103,19 +103,22 @@ private:
     bool unavailable(const char* why);
     void lost(const char* why, bool sdl_failed = true);
     bool ready();
+    const int16_t* gained(const int16_t* lr, size_t frames);
 
     std::string wanted_;  // the device asked for by name ("": the default)
     std::string device_;  // the device asked for by name and found ("": the default)
     SDL_AudioStream* stream_ = nullptr;  // null while there is no device to play on
     bool audio_up_ = false;   // SDL's audio subsystem is started (and is this object's to stop)
-    bool fallback_ = false;   // the device asked for by name was lost: the default from then on
+    bool fallback_ = false;   // the device asked for by name was lost (or not there): the default until it is back
     bool warned_ = false;     // having no device was said (once, until one plays again)
     bool fresh_ = true;       // the stream was just opened: its queue is still to be primed
     unsigned silent_ = 0;     // looks in a row that found the card not asking
     uint32_t alive_seen_ = 0;
-    float gain_ = 1.0f;
+    float gain_ = 1.0f;          // the volume asked for (0 muted)
+    float gain_applied_ = 1.0f;  // the volume the last frame put was given: the next frames ramp from it to gain_
+    std::vector<int16_t> gained_;
     size_t primed_ = 0;       // what put() was last asked to prime the queue to
-    std::chrono::steady_clock::time_point retry_at_{}, checked_{};
+    std::chrono::steady_clock::time_point retry_at_{}, checked_{}, wanted_checked_{};
     std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;
     size_t device_frames_ = 0;

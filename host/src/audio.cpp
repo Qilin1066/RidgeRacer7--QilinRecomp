@@ -131,7 +131,7 @@ bool AudioOut::open() {
     pulls_->last_frames.store(0, std::memory_order_relaxed);
     pulls_->expecting.store(false, std::memory_order_relaxed);
     started_ = false;
-    if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) || !SDL_SetAudioStreamGain(stream_, gain_) ||
+    if (!SDL_SetAudioStreamGetCallback(stream_, on_pull, pulls_.get()) ||
         !SDL_ResumeAudioStreamDevice(stream_)) {
         unavailable("the sound output device won't start");
         device_state_.store(0, std::memory_order_release);
@@ -196,6 +196,27 @@ bool AudioOut::ready() {
         if (moved || since > seconds(2)) silent_ = 0;
         else if (++silent_ >= 2) lost("stopped taking sound (unplugged?)", false);
     }
+    // On the default while the device chosen by name is away (lost, or not there at the start): looked for every three
+    // seconds and gone back to once it is there again, where the default was kept until the game was restarted.
+    if (stream_ && !wanted_.empty() && device_.empty() && now - wanted_checked_ >= seconds(3)) {
+        wanted_checked_ = now;
+        bool back = false;
+        int n = 0;
+        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+            for (int i = 0; i < n && !back; ++i)
+                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && wanted_ == name) back = true;
+            SDL_free(ids);
+        }
+        if (back) {
+            SDL_DestroyAudioStream(stream_);
+            stream_ = nullptr;
+            device_state_.store(0, std::memory_order_release);
+            fallback_ = false;
+            warned_ = true;  // (so that playing on it again is said)
+            // (There but refusing to open: on the default again, and not tried every three seconds, each a gap.)
+            if (open() && device_.empty()) wanted_checked_ = now + seconds(57);
+        }
+    }
     if (!stream_ && now >= retry_at_) open();
     return stream_ != nullptr;
 }
@@ -206,9 +227,21 @@ void AudioOut::stop_device_for_test() {
     if (stream_) SDL_PauseAudioStreamDevice(stream_);
 }
 
-void AudioOut::set_volume(unsigned percent, bool muted) {
-    gain_ = muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f;
-    if (stream_ && !SDL_SetAudioStreamGain(stream_, gain_)) lost("can't be set a volume");
+// The volume is applied to the frames as they are put, ramped over 10 ms from the last: SDL's stream gain stepped at
+// once, a click at every change (muting when the window loses the keyboard clicked at every Alt+Tab).
+void AudioOut::set_volume(unsigned percent, bool muted) { gain_ = muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f; }
+
+const int16_t* AudioOut::gained(const int16_t* lr, size_t frames) {
+    if (gain_ == 1.0f && gain_applied_ == 1.0f) return lr;
+    gained_.resize(frames * 2);
+    const size_t ramp = std::max<size_t>(1, rate_ / 100);
+    const float from = gain_applied_, to = gain_;
+    for (size_t i = 0; i < frames; ++i) {
+        const float g = i < ramp && from != to ? from + (to - from) * static_cast<float>(i + 1) / static_cast<float>(ramp) : (i < ramp ? from : to);
+        for (size_t k = 0; k < 2; ++k) gained_[2 * i + k] = static_cast<int16_t>(std::lrint(std::clamp(lr[2 * i + k] * g, -32768.0f, 32767.0f)));
+    }
+    gain_applied_ = frames >= ramp ? to : from + (to - from) * static_cast<float>(frames) / static_cast<float>(ramp);
+    return gained_.data();
 }
 
 AudioOut::~AudioOut() {
@@ -276,7 +309,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         empty_ += dry;
         dropped_ += drop;
     }
-    if (!SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) lost("can't be given sound");
+    if (!SDL_PutAudioStreamData(stream_, gained(lr, frames), static_cast<int>(frames * 4))) lost("can't be given sound");
 }
 
 AudioOut::Stats AudioOut::take_stats() {
@@ -312,6 +345,7 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
             if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2)))
                 return "can't be given priming silence";
         }
+        if (frames) lr = gained(lr, frames);
         if (frames && !SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return "can't be given sound";
         if (frames) {
             last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};

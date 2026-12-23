@@ -139,6 +139,20 @@ SDL_DisplayID display_named(const std::string& name) {
     }
     return found;
 }
+
+// A window's size held to nine tenths of the display's usable area (in the window system's units, points on a scaled
+// desktop), its shape kept: 1280 by 720 on a 1366 by 768 laptop at 125%, or a 1080p screen at 175%, was larger than the
+// screen, its title bar off the top.
+void fit_window(SDL_DisplayID id, int& width, int& height) {
+    SDL_Rect usable{};
+    if (!id || !SDL_GetDisplayUsableBounds(id, &usable) || usable.w <= 0 || usable.h <= 0 || width <= 0 || height <= 0) return;
+    const double most_w = usable.w * 0.9, most_h = usable.h * 0.9;
+    const double scale = std::min({1.0, most_w / width, most_h / height});
+    if (scale >= 1.0) return;
+    width = std::max(320, static_cast<int>(width * scale));
+    height = std::max(180, static_cast<int>(height * scale));
+}
+
 }  // namespace
 
 namespace {
@@ -198,6 +212,7 @@ struct Display::Impl {
     bool readback_current = false, readback_coherent = true;
     bool need_rebuild = false;
     bool vsync_built = true;  // the present mode the swapchain has
+    bool variable_refresh_built = false;
     bool fullscreen_changed = false;  // (take_fullscreen_changed)
     // Rebuilds for a suboptimal swapchain since the window last changed size:
     // a few, then it is used as it is (a surface that stays suboptimal would
@@ -220,6 +235,7 @@ struct Display::Impl {
         bool gyro = false;     // it has a gyroscope, and it is on
         bool pressed = false;  // a button seen since it was opened (said once)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
+        uint32_t tapped = 0;  // pressed in this poll's events, for the game (a press and release within one poll was lost)
         uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
     };
     std::vector<Pad> pads;  // every controller, as opened
@@ -545,7 +561,8 @@ struct Display::Impl {
         if (formats.empty()) die("the window's surface offers no pixel format (the graphics driver's fault: update it)");
         const VkSurfaceFormatKHR chosen = detail::swapchain_format(formats, swap_format);
         need_format(gpu, chosen.format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "the window's pixel format");
-        // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all.
+        // vsync: FIFO (every driver has it). Off: mailbox, else immediate, else FIFO after all; with variable refresh
+        // immediate first (mailbox's own pacing keeps some drivers from varying the display's refresh).
         std::vector<VkPresentModeKHR> modes;
         const VkResult modes_result = detail::vulkan_list(modes, [&](uint32_t* count, VkPresentModeKHR* entries) {
             return vkGetPhysicalDeviceSurfacePresentModesKHR(gpu.physical, surface, count, entries);
@@ -554,9 +571,10 @@ struct Display::Impl {
         check(modes_result, "vkGetPhysicalDeviceSurfacePresentModesKHR");
         const auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
         VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
-                                   : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
-                                                                        : VK_PRESENT_MODE_FIFO_KHR;
+        if (!picture.vsync && picture.variable_refresh && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        else if (!picture.vsync) mode = has(VK_PRESENT_MODE_MAILBOX_KHR)     ? VK_PRESENT_MODE_MAILBOX_KHR
+                                        : has(VK_PRESENT_MODE_IMMEDIATE_KHR) ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                                             : VK_PRESENT_MODE_FIFO_KHR;
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sci.surface = surface;
         sci.minImageCount = detail::swapchain_image_count(caps);
@@ -600,6 +618,7 @@ struct Display::Impl {
         extent = next_extent;
         swap_format = chosen.format;
         vsync_built = picture.vsync;
+        variable_refresh_built = picture.variable_refresh;
         for (VkImage im : swap_images) {
             VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vci.image = im;
@@ -738,8 +757,12 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, options.width);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, options.height);
+        int width = options.width, height = options.height;
+#if !defined(QILIN_IOS)
+        fit_window(on, width, height);
+#endif
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
 #if defined(QILIN_IOS)
@@ -836,7 +859,7 @@ bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
     d.menu_pad_buttons = 0;
-    for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
+    for (Impl::Pad& pad : d.pads) pad.menu_tapped = pad.tapped = 0;
     d.menu_mouse_buttons = 0;
     d.tapped_keys.fill(false);
     SDL_MouseButtonFlags mouse_pressed = 0;
@@ -853,16 +876,19 @@ bool Display::poll() {
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
-            for (Impl::Pad& pad : d.pads) pad.menu_tapped = 0;
+            for (Impl::Pad& pad : d.pads) pad.menu_tapped = pad.tapped = 0;
             accepts_keys = false;
         } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND ||
                    (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID == keyboard_window)) {
             accepts_keys = focused();
         }
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
-        // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain.
+        // (The system ending the app, Android's and iPadOS's: as a quit, where it was ignored.)
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED || e.type == SDL_EVENT_TERMINATING) return false;
+        // A new size, or a display with another mode or scale (moved, or changed under it): a new swapchain. (Another
+        // display's mode change is no reason: it rebuilt the swapchain, idling the GPU, for a monitor the game isn't on.)
         if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
-            e.type == SDL_EVENT_WINDOW_RESTORED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
+            e.type == SDL_EVENT_WINDOW_RESTORED ||
+            (e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED && (!d.window || e.display.displayID == SDL_GetDisplayForWindow(d.window))))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
 #if defined(QILIN_IOS)
@@ -895,7 +921,7 @@ bool Display::poll() {
             d.consumed_keys[e.key.scancode] = false;
         // Full screen, whatever else is going on.
         if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
-            (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+            (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)))) {
             if (local_key) d.consumed_keys[e.key.scancode] = true;
             set_fullscreen(!fullscreen());
             continue;
@@ -925,6 +951,8 @@ bool Display::poll() {
                     if (handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
                         pad.consumed_buttons |= mapping.bit;
                         if (accepts_keys) pad.menu_tapped |= mapping.bit;
+                    } else if (!handled && e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && accepts_keys) {
+                        pad.tapped |= mapping.bit;
                     }
                 }
                 break;
@@ -971,7 +999,7 @@ bool Display::poll() {
             if (SDL_GetGamepadButton(p, m.sdl)) physical_buttons |= m.bit;
         pad.consumed_buttons &= physical_buttons;
         d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
-        held |= physical_buttons & ~pad.consumed_buttons;
+        held |= (physical_buttons | pad.tapped) & ~pad.consumed_buttons;
         // The triggers and the stick as a D-pad press at half travel and let go a little below it (analog.hpp), so an
         // axis resting near half travel doesn't chatter and skip a menu cursor along.
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
@@ -1132,7 +1160,8 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     VkResult acquired_result = VK_SUCCESS;
     if (d.window) {
         if (d.background) return false;  // iPadOS: nothing drawn in the background
-        const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync || !d.swapchain;
+        const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync ||
+                             (!d.picture.vsync && d.variable_refresh_built != d.picture.variable_refresh) || !d.swapchain;
         if ((rebuild && !d.build_swapchain()) || !d.swapchain) {
             d.wait_hidden();
             return false;
@@ -1422,12 +1451,14 @@ static const SDL_DisplayMode* even_mode(SDL_DisplayID id, const Picture& p, std:
             if (std::fabs(hz / k - 60.0) <= 0.3 || std::fabs(hz / k - 59.94) <= 0.3) return true;
         return false;
     };
-    if (even(*desk)) return nullptr;
+    // (A display that reports no refresh rate isn't uneven: it says nothing, and no mode is switched for it.)
+    if ((desk->refresh_rate <= 0 && !desk->refresh_rate_numerator) || even(*desk)) return nullptr;
     int n = 0;
     SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(id, &n);
     const SDL_DisplayMode* best = nullptr;
     for (int i = 0; modes && i < n; ++i)
-        if (modes[i]->w == desk->w && modes[i]->h == desk->h && even(*modes[i]) &&
+        // (At the desktop's pixel density too: a Retina desktop's 1x mode of the same size is a quarter of its pixels.)
+        if (modes[i]->w == desk->w && modes[i]->h == desk->h && modes[i]->pixel_density == desk->pixel_density && even(*modes[i]) &&
             (!best || modes[i]->refresh_rate > best->refresh_rate))
             best = modes[i];
     char line[320];
@@ -1489,6 +1520,14 @@ void Display::move_to(const std::string& monitor) {
     const bool full = fullscreen();
     if (full) SDL_SetWindowFullscreen(w, false);
     const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
+    // (Fitted to the display it goes to: a window the size of a large monitor's, moved to a smaller one, had its
+    // title bar off the screen.)
+    int width = 0, height = 0;
+    if (!full && SDL_GetWindowSize(w, &width, &height)) {
+        const int was_w = width, was_h = height;
+        fit_window(id, width, height);
+        if (width != was_w || height != was_h) SDL_SetWindowSize(w, width, height);
+    }
     SDL_SetWindowPosition(w, at, at);
     // (Not the mode chosen before: that is the old display's, and would take the window back there.)
     if (full) impl_->fullscreen_on(true, id);

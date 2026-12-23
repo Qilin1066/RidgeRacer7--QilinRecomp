@@ -318,7 +318,10 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         const int score = !g_preferred.empty() && g_preferred == p.deviceName           ? 10
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   ? 3
                           : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
-                                                                                   : 1;
+                          // (A software renderer last: llvmpipe or SwiftShader listed before a virtual machine's GPU
+                          // was chosen, at a few frames a second.)
+                          : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0
+                                                                        : 1;
         if (score > best_score) {
             best_score = score;
             g.physical = pd;

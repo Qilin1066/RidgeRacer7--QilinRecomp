@@ -42,11 +42,17 @@ int main() {
     t.add(54.0);
     check(t.summary().frames == 1001 && t.summary().worst_ms == 54.0, "a new picture refreshes a cached summary");
 
-    // The window rolls: after 1200 more even frames the slow ones are gone.
-    for (size_t i = 0; i < FrameTimes::kWindow; ++i) t.add(10.0);
+    // The window rolls: after 20 s more of even frames the slow ones are gone.
+    for (size_t i = 0; i < 2000; ++i) t.add(10.0);
     s = t.summary();
-    check(s.frames == FrameTimes::kWindow, "window size");
+    check(s.frames == 2000, "the window is 20 s of frames");
     check(near(s.fps, 100.0) && near(s.low01_fps, 100.0) && near(s.worst_ms, 10.0), "rolled out");
+    // 20 s at 240 frames a second, not 5.
+    t.clear();
+    for (int i = 0; i < 100; ++i) t.add(50.0);
+    for (size_t i = 0; i < 3000; ++i) t.add(1000.0 / 240.0);
+    s = t.summary();
+    check(s.frames > 3000 && s.worst_ms == 50.0f, "at 240 Hz the window still holds 20 s");
 
     // One bad frame in a few: the 0.1% low takes at least one frame.
     t.clear();
@@ -64,7 +70,8 @@ int main() {
     for (size_t i = 1; i <= FrameTimes::kWindow + 1; ++i) t.add(static_cast<double>(i));
     std::array<float, 3> sample_buffer{};
     const auto wrapped = t.recent(sample_buffer);
-    check(wrapped.size() == 3 && wrapped[0] == 1199.0f && wrapped[1] == 1200.0f && wrapped[2] == 1201.0f,
+    check(wrapped.size() == 3 && wrapped[0] == static_cast<float>(FrameTimes::kWindow - 1) && wrapped[1] == static_cast<float>(FrameTimes::kWindow) &&
+              wrapped[2] == static_cast<float>(FrameTimes::kWindow + 1),
           "recent copies both sides of the frame history wrap in order");
 
     {

@@ -50,7 +50,7 @@ int main() {
     check(png.size() > 8 && std::memcmp(png.data(), signature, 8) == 0, "the PNG signature");
     // Walk the chunks: lengths, CRCs, and the image data inflated by hand (stored blocks).
     std::vector<uint8_t> z;
-    bool chunks_ok = true, saw_end = false;
+    bool chunks_ok = true, saw_end = false, saw_srgb = false;
     uint32_t pw = 0, ph = 0;
     for (size_t at = 8; at + 12 <= png.size();) {
         const uint32_t len = be32(&png[at]);
@@ -66,9 +66,11 @@ int main() {
         }
         if (type == "IDAT") z.insert(z.end(), png.begin() + std::ptrdiff_t(at + 8), png.begin() + std::ptrdiff_t(at + 8 + len));
         if (type == "IEND") saw_end = at + 12 == png.size();
+        if (type == "sRGB") saw_srgb = len == 1 && png[at + 8] == 0;
         at += 12 + len;
     }
     check(chunks_ok && saw_end && pw == w && ph == h, "chunks: IHDR, IDAT, IEND, each CRC right");
+    check(saw_srgb, "the picture says its colours are sRGB's");
     std::vector<uint8_t> raw;
     bool z_ok = z.size() > 6 && z[0] == 0x78 && (z[0] * 256 + z[1]) % 31 == 0;
     size_t at = 2;

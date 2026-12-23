@@ -21,7 +21,10 @@ namespace qilin::host {
 
 class FrameTimes {
 public:
-    static constexpr size_t kWindow = 1200;  // 20 s at 60 fps
+    // The window: the last 20 s of frames, at any rate (it was 1200 frames, 20 s only at 60: 10 s with pictures
+    // between frames, 5 s at 240 Hz), up to kWindow of them (20 s at 240 frames a second).
+    static constexpr double kSpanMs = 20000.0;
+    static constexpr size_t kWindow = 4800;
 
     struct Summary {
         size_t frames = 0;      // in the window
@@ -69,16 +72,18 @@ public:
     Summary summary() const {
         if (summary_current_) return summary_cache_;
         Summary s;
-        s.frames = count_;
         if (count_ == 0) return s;
-        const auto end = ring_.begin() + count_;
-        const size_t slowest = std::max<size_t>(1, count_ / 100);
+        // The newest frames, back to 20 s of them (the frame that crosses the line counted).
+        size_t in_window = 0;
+        for (double span = 0; in_window < count_ && span < kSpanMs; ++in_window) span += ring_[(next_ + kWindow - 1 - in_window) % kWindow];
+        s.frames = in_window;
+        const size_t slowest = std::max<size_t>(1, in_window / 100);
         std::array<float, kWindow / 100> slow_times{};
         // Valid samples are positive. Keep the slowest ones in descending order.
         const size_t tail = slowest - 1;
         double sum = 0;
-        for (auto it = ring_.begin(); it != end; ++it) {
-            const float sample = *it;
+        for (size_t k = 0; k < in_window; ++k) {
+            const float sample = ring_[(next_ + kWindow - 1 - k) % kWindow];
             sum += sample;
             if (sample <= slow_times[tail]) continue;
             size_t at = tail;
@@ -88,11 +93,11 @@ public:
             }
             slow_times[at] = sample;
         }
-        s.average_ms = sum / double(count_);
+        s.average_ms = sum / double(in_window);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
         s.worst_ms = slow_times[0];
         const auto low = [&](size_t per_thousand) {
-            const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
+            const size_t n = std::max<size_t>(1, in_window * per_thousand / 1000);
             double w = 0;
             for (size_t i = 0; i < n; ++i) w += slow_times[i];
             w /= double(n);

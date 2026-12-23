@@ -7,6 +7,15 @@
 #include <iterator>
 #include <stdexcept>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -68,6 +77,27 @@ int main() {
     check(first_ok && second_ok && (result == first || result == second), "concurrent replacements use separate temporaries");
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");
+    // A link to the file: its target replaced, the link kept (where the link's system allows one).
+    const auto target = root / "target.ini", link = root / "link.ini";
+    check(cache::write(target, "first"), "write a link's target");
+    if (fs::create_symlink(target, link, ec); !ec) {
+        check(cache::write(link, "second") && fs::is_symlink(fs::symlink_status(link)) && read(target) == "second",
+              "a write through a symbolic link replaces its target and keeps the link");
+        fs::remove(link, ec);
+    }
+    ec.clear();
+#if defined(_WIN32)
+    // A read-only file is replaced, not waited on for a second and left.
+    check(fs::exists(target) && SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY) && cache::write(target, "third") && read(target) == "third",
+          "a read-only file is replaced");
+#else
+    // The file's permissions are kept.
+    fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write, ec);
+    check(!ec && cache::write(target, "third") && read(target) == "third" &&
+              (fs::status(target).permissions() & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write),
+          "a replaced file keeps its permissions");
+#endif
+    fs::remove(target, ec);
     fs::remove(path, ec);
     fs::remove(blocked, ec);
     fs::remove(root, ec);

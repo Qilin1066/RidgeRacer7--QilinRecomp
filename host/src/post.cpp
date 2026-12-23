@@ -318,7 +318,9 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
                 push[17] = out_h;
             }
         }
-        if (resized || fsr_source_ != r.view) {
+        // (Also when SMAA's images were made again: a new view can have the destroyed one's handle, and FSR then sampled
+        // a destroyed image through its old descriptor.)
+        if (resized || fsr_source_ != r.view || r.view_recreated) {
             ImageWrites<4> descriptors;
             descriptors.set(0, fsr_sets_[0], 0, sampled, linear_, r.view, read);
             if (resized) {

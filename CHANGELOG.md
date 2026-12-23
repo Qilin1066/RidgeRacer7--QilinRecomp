@@ -25,6 +25,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Settings and saves written through a link, or over a read-only file, are written to the real file and keep its permissions.
 - On Android: a phone with no file picker says so instead of closing; exporting the log works on storage that can't truncate; changing the system language or font size no longer restarts the game; a disc imported again is recognised by its program rather than by its file times.
 - The build script asks for the game again when it has moved, rather than stopping, and remembers a relative game path as a whole one.
+- Screenshots (F9) are compressed PNGs, a fraction of the 6 MB a 1080p picture took stored uncompressed.
+- The window opens at the size it was left at, rather than 1280 by 720 every time.
+- On Android, copying a disc and building the game go on while the player uses another app or the screen is off: they run as a foreground service with a notification, and keep the phone's processor awake.
 
 ## [0.17.7] - 2026-12-22
 

@@ -497,6 +497,12 @@ RelaxedCounts run_relaxed() {
         vsame("vsubfp", vr::vsubfp(va, vb), vx::vsubfp(va, vb));
         vsame("vmaxfp", vr::vmaxfp(va, vb), vx::vmaxfp(va, vb));
         vsame("vminfp", vr::vminfp(va, vb), vx::vminfp(va, vb));
+        // Zeros of both signs, each way round: +0 is the larger.
+        const rt::Vec zeros{{0x00000000u, 0x80000000u, 0x80000000u, 0x00000000u}}, other{{0x80000000u, 0x00000000u, 0x80000000u, 0x00000000u}};
+        vsame("vmaxfp of zeros", vr::vmaxfp(zeros, other), vx::vmaxfp(zeros, other));
+        vsame("vminfp of zeros", vr::vminfp(zeros, other), vx::vminfp(zeros, other));
+        vsame("vmaxfp of zeros (portable)", vp::vmaxfp(zeros, other), vx::vmaxfp(zeros, other));
+        vsame("vminfp of zeros (portable)", vp::vminfp(zeros, other), vx::vminfp(zeros, other));
         vsame("vcmpeqfp", vr::vcmpeqfp(va, va), vx::vcmpeqfp(va, va));
         vsame("vcmpeqfp", vr::vcmpeqfp(va, vb), vx::vcmpeqfp(va, vb));
         vsame("vrefp", vr::vrefp(va), vx::vrefp(va));

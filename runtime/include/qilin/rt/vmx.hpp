@@ -353,15 +353,16 @@ QILIN_INLINE Vec vrefp(const Vec& b) { return {{u(1.0f / f(b.w[0])), u(1.0f / f(
 QILIN_INLINE Vec vrsqrtefp(const Vec& b) {
     return {{u(1.0f / std::sqrt(f(b.w[0]))), u(1.0f / std::sqrt(f(b.w[1]))), u(1.0f / std::sqrt(f(b.w[2]))), u(1.0f / std::sqrt(f(b.w[3])))}};
 }
-// a where a > b, else b (so b for a NaN, and for zeros of either sign): what SSE's maxps does.
+// a where a > b, else b (so b for a NaN); of equal operands the bits of both ANDed (max) or ORed (min), so +0 is
+// the larger of two zeros, as the guest has it.
 QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) {
     Vec r;
-    for (unsigned i = 0; i < 4; ++i) r.w[i] = f(a.w[i]) > f(b.w[i]) ? a.w[i] : b.w[i];
+    for (unsigned i = 0; i < 4; ++i) r.w[i] = f(a.w[i]) == f(b.w[i]) ? a.w[i] & b.w[i] : f(a.w[i]) > f(b.w[i]) ? a.w[i] : b.w[i];
     return r;
 }
 QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) {
     Vec r;
-    for (unsigned i = 0; i < 4; ++i) r.w[i] = f(a.w[i]) < f(b.w[i]) ? a.w[i] : b.w[i];
+    for (unsigned i = 0; i < 4; ++i) r.w[i] = f(a.w[i]) == f(b.w[i]) ? a.w[i] | b.w[i] : f(a.w[i]) < f(b.w[i]) ? a.w[i] : b.w[i];
     return r;
 }
 QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) {
@@ -408,8 +409,15 @@ QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec
 #endif
 QILIN_INLINE Vec vrefp(const Vec& b) { return vec(_mm_div_ps(_mm_set1_ps(1.0f), ps(b))); }
 QILIN_INLINE Vec vrsqrtefp(const Vec& b) { return vec(_mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(ps(b)))); }
-QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) { return vec(_mm_max_ps(ps(a), ps(b))); }
-QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) { return vec(_mm_min_ps(ps(a), ps(b))); }
+// maxps/minps give b for equal operands: of zeros whose signs differ, the sign bits are ANDed (max) or ORed (min).
+QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) {
+    const __m128 x = ps(a), y = ps(b), same = _mm_cmpeq_ps(x, y);
+    return vec(_mm_or_ps(_mm_andnot_ps(same, _mm_max_ps(x, y)), _mm_and_ps(same, _mm_and_ps(x, y))));
+}
+QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) {
+    const __m128 x = ps(a), y = ps(b), same = _mm_cmpeq_ps(x, y);
+    return vec(_mm_or_ps(_mm_andnot_ps(same, _mm_min_ps(x, y)), _mm_and_ps(same, _mm_or_ps(x, y))));
+}
 QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) { return vec(_mm_cmpeq_ps(ps(a), ps(b))); }
 // cvttps2dq gives 0x80000000 for a NaN and past either end: the top end is turned into 0x7fffffff, a NaN into 0.
 QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) {
@@ -436,8 +444,14 @@ QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(
 QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(vnegq_f32(vfmaq_f32(vnegq_f32(ps(b)), ps(a), ps(c)))); }
 QILIN_INLINE Vec vrefp(const Vec& b) { return vec(vdivq_f32(vdupq_n_f32(1.0f), ps(b))); }
 QILIN_INLINE Vec vrsqrtefp(const Vec& b) { return vec(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(ps(b)))); }
-QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) { return vec(vbslq_f32(vcgtq_f32(ps(a), ps(b)), ps(a), ps(b))); }
-QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) { return vec(vbslq_f32(vcltq_f32(ps(a), ps(b)), ps(a), ps(b))); }
+QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) {
+    const uint32x4_t x = vld1q_u32(a.w), y = vld1q_u32(b.w), same = vceqq_f32(ps(a), ps(b));
+    return vec(vbslq_u32(same, vandq_u32(x, y), vbslq_u32(vcgtq_f32(ps(a), ps(b)), x, y)));
+}
+QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) {
+    const uint32x4_t x = vld1q_u32(a.w), y = vld1q_u32(b.w), same = vceqq_f32(ps(a), ps(b));
+    return vec(vbslq_u32(same, vorrq_u32(x, y), vbslq_u32(vcltq_f32(ps(a), ps(b)), x, y)));
+}
 QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) { return vec(vceqq_f32(ps(a), ps(b))); }
 // fcvtzs saturates, and gives 0 for a NaN: the guest's rule.
 QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) {

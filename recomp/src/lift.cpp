@@ -142,6 +142,9 @@ public:
         std::string body;
         for (size_t k = 0; k < f_.insns.size(); ++k) {
             if (labels_.contains(f_.insns[k].first)) body += std::format("L_{:08X}:\n", f_.insns[k].first);
+            // A loop's head: guest memory read again each time round (another thread, an SPU or the RSX may change
+            // it), and a loop that only reads memory is not one the compiler may take to end or drop.
+            if (loop_heads_.contains(f_.insns[k].first)) body += "std::atomic_signal_fence(std::memory_order_seq_cst);\n";
             body += text_[k];
         }
         body = expand(body);
@@ -208,9 +211,13 @@ private:
             if ((in.op == Op::b || in.op == Op::bc) && !in.lk()) {
                 const uint32_t t = in.branch_target(a);
                 if (present_.contains(t)) labels_.insert(t);
+                if (present_.contains(t) && t <= a) loop_heads_.insert(t);
             }
             if (const auto it = tables_.find(a); it != tables_.end())
-                for (const uint32_t t : it->second->targets) labels_.insert(t);
+                for (const uint32_t t : it->second->targets) {
+                    labels_.insert(t);
+                    if (t <= a) loop_heads_.insert(t);
+                }
         }
         for (const uint32_t pad : f_.landing_pads) {
             if (!present_.contains(pad)) {
@@ -1473,7 +1480,7 @@ private:
     unsigned narrowed_ = 0;                       // calls whose sync the callee's effects narrowed
     bool memory_ = false;
     size_t k_ = 0;                                // the instruction being emitted
-    std::set<uint32_t> present_, labels_;
+    std::set<uint32_t> present_, labels_, loop_heads_;
     std::map<uint32_t, const JumpTable*> tables_;
     std::set<unsigned> gprs_, crs_, fprs_, vrs_;
     std::set<std::string> specials_;

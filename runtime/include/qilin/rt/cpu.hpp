@@ -18,6 +18,7 @@
 // Runtime code: no std::format here (macOS 10.15, see CMakeLists.txt).
 #pragma once
 
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>

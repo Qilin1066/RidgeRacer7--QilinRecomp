@@ -471,8 +471,13 @@ QILIN_FP_INLINE double fctid(double b) {  // (from 2^52 up every double is an in
     return from_bits(b >= 9223372036854775808.0 ? 0x7FFFFFFFFFFFFFFFull : kSign);
 }
 
-// fsel: frC if frA >= 0 (minus zero counts; a NaN doesn't), else frB.
-QILIN_FP_INLINE double fsel(double a, double c, double b) { return a >= 0.0 ? c : b; }
+// fsel: frC if frA >= 0 (minus zero counts; a NaN doesn't), else frB. Read from the bits: with denormals flushed
+// (relaxed mode) the host's compare took a negative denormal for zero and chose frC.
+QILIN_FP_INLINE double fsel(double a, double c, double b) {
+    const uint64_t u = bits(a), magnitude = u & ~kSign;
+    if (magnitude > 0x7FF0000000000000ull) return b;  // a NaN
+    return (u & kSign) == 0 || magnitude == 0 ? c : b;
+}
 
 // A compare's CR field: less, greater, equal, unordered.
 QILIN_FP_INLINE uint32_t fcompare(double a, double b) { return a < b ? 8u : a > b ? 4u : a == b ? 2u : 1u; }

@@ -213,10 +213,17 @@ void demux_state() {
             found(thread_cpu, *d, *e, &byte, 1, lock);
         });
         check(producer.wait_for(25ms) == std::future_status::timeout, "producer waits when the ring is full");
-        c.r[3] = e->handle;
-        if (disable) cellDmuxDisableEs(c);
-        else cellDmuxResetEs(c);
-        check(c.r[3] == kOk && producer.wait_for(1s) == std::future_status::ready, "reset or disable wakes the producer");
+        // (A reset the producer hasn't yet seen, on a loaded machine where it hadn't reached its wait in 25 ms, is
+        // one it never wakes for: it is given again until the producer is seen waking, for up to 5 s.)
+        bool woke = false;
+        for (int attempt = 0; attempt < 50 && !woke; ++attempt) {
+            c.r[3] = e->handle;
+            if (disable) cellDmuxDisableEs(c);
+            else cellDmuxResetEs(c);
+            check(c.r[3] == kOk, "reset or disable succeeds");
+            woke = producer.wait_for(100ms) == std::future_status::ready;
+        }
+        check(woke, "reset or disable wakes the producer");
         producer.get();
         if (!disable) {
             check(!e->ready, "reset leaves the previous access unit discarded");

@@ -94,6 +94,7 @@ int main() {
     Settings changed = d;
     changed.fullscreen = true;
     changed.monitor = "DELL U2720Q";
+    changed.window_width = 1600, changed.window_height = 900;
     changed.scaling = host::Scaling::integer;
     changed.smooth = false;
     changed.smaa = true, changed.fsr = true, changed.sharpness = 35, changed.anisotropy = 8, changed.render_resolution = 3, changed.draw_distance = 16;
@@ -116,6 +117,7 @@ int main() {
     changed.controls[kCtlR3].clear();
     check(parse_settings(settings_text(changed), back, error), ("changed settings don't read back: " + error).c_str());
     check(settings_text(back) == settings_text(changed), "changed settings read back differently");
+    check(back.window_width == 1600 && back.window_height == 900 && d.window_width == 0, "the window's size as last left");
     check(back.fullscreen && back.monitor == "DELL U2720Q" && back.scaling == host::Scaling::integer && !back.smooth &&
               back.look == host::Look::crt && back.scanlines == 45 && back.mask == 0 && back.smaa && back.fsr && back.sharpness == 35 &&
               back.draw_distance == 16 && back.anisotropy == 8 && back.render_resolution == 3 && !back.texture_packs && back.dump_textures && back.aspect_ratio == "21:9" && back.interpolate,

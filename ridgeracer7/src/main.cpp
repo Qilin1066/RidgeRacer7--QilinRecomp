@@ -473,6 +473,9 @@ int main(int argc, char** argv) {
     host::Display::Options o;
     o.title = "Ridge Racer 7";
     o.width = 1280, o.height = 720;
+    // The window as the player last left it (a size too large for the display is fitted to it: display.cpp).
+    if (settings.window_width >= 320 && settings.window_height >= 200)
+        o.width = static_cast<int>(settings.window_width), o.height = static_cast<int>(settings.window_height);
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
     if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
@@ -703,6 +706,17 @@ int main(int argc, char** argv) {
         }
     }).detach();
     rr7::PadState published_pad;
+    // The window's size kept for the next start as the game ends (not full screen, maximised or headless: the size the
+    // player dragged it to). It opened at 1280 by 720 every time.
+    const auto remember_window_size = [&] {
+        auto* window = static_cast<SDL_Window*>(display.sdl_window());
+        if (quiet || !window || display.fullscreen() || (SDL_GetWindowFlags(window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) return;
+        int width = 0, height = 0;
+        if (!SDL_GetWindowSize(window, &width, &height) || width < 320 || height < 200 || width > 8192 || height > 8192) return;
+        if (static_cast<unsigned>(width) == settings.window_width && static_cast<unsigned>(height) == settings.window_height) return;
+        settings.window_width = static_cast<unsigned>(width), settings.window_height = static_cast<unsigned>(height);
+        if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
+    };
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
 #if defined(QILIN_IOS)
@@ -729,6 +743,7 @@ int main(int argc, char** argv) {
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
+            remember_window_size();
             std::fflush(nullptr);
             rr7::exit_process(0);
         }
@@ -877,6 +892,7 @@ int main(int argc, char** argv) {
     }
     qilin::rt::log("the window was closed");
     menu.save_if_open();
+    remember_window_size();
     rr7::exit_process(0);
 }
 

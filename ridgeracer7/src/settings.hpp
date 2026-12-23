@@ -97,6 +97,7 @@ struct Settings {
     // desktop's refresh isn't a multiple of 60 Hz, a mode switch to one that is.
     bool fullscreen = false;
     std::string monitor;              // the display's name (empty: the main one)
+    unsigned window_width = 0, window_height = 0;  // the window's size as last left (0: 1280 by 720)
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
     unsigned draw_distance = 1;       // game camera and scene depth limit, from the next start

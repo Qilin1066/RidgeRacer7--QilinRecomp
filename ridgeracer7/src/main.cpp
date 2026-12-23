@@ -136,6 +136,24 @@ void write_bmp(uint64_t n, std::span<const uint8_t> rgba, uint32_t width, uint32
     qilin::rt::log("flip %llu written to %s", static_cast<unsigned long long>(n), name);
 }
 
+// RR7_SAVE_FRAME's pictures, each written by a thread of its own and waited for before the process ends. They were written
+// on the RSX's thread under the frame's lock, so a slow disk held the game's flips (and the timed run's end, the watchdog
+// saying the main loop stopped for 5 s) for as long as the write took.
+std::mutex g_saves_mutex;
+std::vector<std::thread> g_saves;
+void write_bmp_later(uint64_t n, std::vector<uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
+    const std::lock_guard lock(g_saves_mutex);
+    g_saves.emplace_back([n, pixels = std::move(rgba), width, height, what] { write_bmp(n, pixels, width, height, what); });
+}
+void finish_saves() {
+    std::vector<std::thread> saves;
+    {
+        const std::lock_guard lock(g_saves_mutex);
+        saves.swap(g_saves);
+    }
+    for (std::thread& t : saves) t.join();
+}
+
 // Whether a file can be made in `folder` (written, then deleted): empty if so, else why not.
 std::string writable(const std::filesystem::path& folder) {
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -591,7 +609,7 @@ int main(int argc, char** argv) {
                     std::vector<uint8_t> pixels;
                     uint32_t width = 0, height = 0;
                     rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
-                    write_bmp(flips + 1, pixels, width, height, "between");
+                    write_bmp_later(flips + 1, std::move(pixels), width, height, "between");
                 }
                 return;
             }
@@ -622,11 +640,9 @@ int main(int argc, char** argv) {
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
                 uint32_t width = f.width, height = f.height;
-                if (f.rgba) write_bmp(n, std::span(f.rgba, size_t{width} * height * 4), width, height);
-                else {
-                    rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
-                    write_bmp(n, pixels, width, height);
-                }
+                if (f.rgba) pixels.assign(f.rgba, f.rgba + size_t{width} * height * 4);
+                else rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
+                write_bmp_later(n, std::move(pixels), width, height);
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
@@ -743,6 +759,7 @@ int main(int argc, char** argv) {
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
+            finish_saves();
             remember_window_size();
             std::fflush(nullptr);
             rr7::exit_process(0);
@@ -785,6 +802,7 @@ int main(int argc, char** argv) {
             rr7::spu_report();
             rr7::rsx_report();
             rr7::trace::write();
+            finish_saves();
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));
             std::fflush(nullptr);
             rr7::exit_process(0);  // (which writes a profiling build's counts: cmake/toolchain.cmake)
@@ -891,6 +909,7 @@ int main(int argc, char** argv) {
         }
     }
     qilin::rt::log("the window was closed");
+    finish_saves();
     menu.save_if_open();
     remember_window_size();
     rr7::exit_process(0);

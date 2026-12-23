@@ -71,30 +71,89 @@ int main() {
     }
     check(chunks_ok && saw_end && pw == w && ph == h, "chunks: IHDR, IDAT, IEND, each CRC right");
     check(saw_srgb, "the picture says its colours are sRGB's");
+    // The zlib stream inflated by an independent reader (stored and fixed-code blocks, as RFC 1951 gives them).
     std::vector<uint8_t> raw;
-    bool z_ok = z.size() > 6 && z[0] == 0x78 && (z[0] * 256 + z[1]) % 31 == 0;
-    size_t at = 2;
-    for (bool last = false; z_ok && !last;) {
-        if (at + 5 > z.size()) {
-            z_ok = false;
-            break;
+    bool z_ok = z.size() > 6 && z[0] == 0x78 && (z[0] * 256 + z[1]) % 31 == 0 && !(z[1] & 0x20);
+    size_t bit = 16;
+    const auto take = [&](unsigned count) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < count; ++i, ++bit) {
+            if (bit / 8 >= z.size()) { z_ok = false; return 0u; }
+            v |= uint32_t((z[bit / 8] >> (bit % 8)) & 1) << i;
         }
-        last = z[at] == 1;
-        const uint32_t n = z[at + 1] | uint32_t(z[at + 2]) << 8, inv = z[at + 3] | uint32_t(z[at + 4]) << 8;
-        z_ok = (z[at] == 0 || z[at] == 1) && (n ^ inv) == 0xFFFF && at + 5 + n <= z.size();
-        if (z_ok) raw.insert(raw.end(), z.begin() + std::ptrdiff_t(at + 5), z.begin() + std::ptrdiff_t(at + 5 + n));
-        at += 5 + n;
+        return v;
+    };
+    const auto fixed_symbol = [&]() -> unsigned {  // the fixed literal/length code, read a bit at a time
+        uint32_t code = 0;
+        for (unsigned length = 1; length <= 9 && z_ok; ++length) {
+            code = code << 1 | take(1);
+            if (length == 7 && code <= 0x17) return 256 + code;
+            if (length == 8 && code >= 0x30 && code <= 0xBF) return code - 0x30;
+            if (length == 8 && code >= 0xC0 && code <= 0xC7) return 280 + code - 0xC0;
+            if (length == 9 && code >= 0x190) return 144 + code - 0x190;
+        }
+        z_ok = false;
+        return 0;
+    };
+    static const unsigned length_base[] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+    static const unsigned length_extra[] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+    for (bool last = false; z_ok && !last;) {
+        last = take(1) == 1;
+        const uint32_t type = take(2);
+        if (type == 0) {
+            bit = (bit + 7) / 8 * 8;
+            const uint32_t n = take(16), inv = take(16);
+            z_ok = z_ok && (n ^ inv) == 0xFFFF && bit / 8 + n <= z.size();
+            if (z_ok) raw.insert(raw.end(), z.begin() + std::ptrdiff_t(bit / 8), z.begin() + std::ptrdiff_t(bit / 8 + n));
+            bit += size_t{n} * 8;
+        } else if (type == 1) {
+            for (;;) {
+                const unsigned symbol = fixed_symbol();
+                if (!z_ok || symbol == 256) break;
+                if (symbol < 256) { raw.push_back(uint8_t(symbol)); continue; }
+                if (symbol > 285) { z_ok = false; break; }
+                const unsigned length = length_base[symbol - 257] + take(length_extra[symbol - 257]);
+                uint32_t dcode = 0;
+                for (int i = 0; i < 5; ++i) dcode = dcode << 1 | take(1);
+                if (dcode > 29) { z_ok = false; break; }
+                unsigned distance = 1, extra = dcode < 4 ? 0 : (dcode - 2) / 2;
+                for (uint32_t c = 0; c < dcode; ++c) distance += 1u << (c < 4 ? 0 : (c - 2) / 2);
+                distance += take(extra);
+                if (distance > raw.size()) { z_ok = false; break; }
+                for (unsigned i = 0; i < length; ++i) raw.push_back(raw[raw.size() - distance]);
+            }
+        } else {
+            z_ok = false;
+        }
     }
+    const size_t at = (bit + 7) / 8;
     uint32_t a = 1, b = 0;
     for (uint8_t v : raw) a = (a + v) % 65521, b = (b + a) % 65521;
-    check(z_ok && at + 4 == z.size() && be32(&z[at]) == (b << 16 | a), "the zlib stream: stored blocks and Adler-32");
-    bool pixels = raw.size() == (size_t{w} * 3 + 1) * h;
-    for (uint32_t y = 0; pixels && y < h; y += 37)
-        for (uint32_t x = 0; pixels && x < w; x += 41) {
-            const uint8_t* p = &raw[size_t{y} * (w * 3 + 1)];
-            pixels = p[0] == 0 && p[1 + x * 3] == uint8_t(x) && p[2 + x * 3] == uint8_t(y) && p[3 + x * 3] == uint8_t(x ^ y);
+    check(z_ok && at + 4 == z.size() && be32(&z[at]) == (b << 16 | a), "the zlib stream: deflate blocks and Adler-32");
+    check(z.size() * 2 < raw.size(), "the picture's lines are compressed, not stored");
+    // The lines' filters undone (PNG's five, three bytes a pixel).
+    const size_t stride = size_t{w} * 3 + 1;
+    bool pixels = raw.size() == stride * h;
+    std::vector<uint8_t> image(size_t{w} * 3 * h);
+    for (uint32_t y = 0; pixels && y < h; ++y) {
+        const uint8_t* in = &raw[y * stride];
+        uint8_t* row = &image[size_t{y} * w * 3];
+        const uint8_t* up = y ? row - size_t{w} * 3 : nullptr;
+        pixels = in[0] <= 4;
+        for (size_t i = 0; pixels && i < size_t{w} * 3; ++i) {
+            const int left = i >= 3 ? row[i - 3] : 0, above = up ? up[i] : 0, corner = up && i >= 3 ? up[i - 3] : 0;
+            const int p = left + above - corner, pa = std::abs(p - left), pb = std::abs(p - above), pc = std::abs(p - corner);
+            const int predicted = in[0] == 0 ? 0 : in[0] == 1 ? left : in[0] == 2 ? above : in[0] == 3 ? (left + above) / 2
+                                : pa <= pb && pa <= pc ? left : pb <= pc ? above : corner;
+            row[i] = uint8_t(in[1 + i] + predicted);
         }
-    check(pixels, "the lines: unfiltered RGB, as given");
+    }
+    for (uint32_t y = 0; pixels && y < h; ++y)
+        for (uint32_t x = 0; pixels && x < w; ++x) {
+            const uint8_t* p = &image[(size_t{y} * w + x) * 3];
+            pixels = p[0] == uint8_t(x) && p[1] == uint8_t(y) && p[2] == uint8_t(x ^ y);
+        }
+    check(pixels, "every pixel read back through the filters: RGB, as given");
 
     // Named for this run: the sister projects' tests, run at once, wrote and removed one file of that name.
     const std::filesystem::path file =

@@ -7,6 +7,7 @@
 #include <bit>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -203,6 +204,117 @@ bool sync_capture(std::FILE* file) {
 }
 }  // namespace
 
+namespace {
+// Deflate (RFC 1951) with the fixed codes, in one block: bits go out least significant first, a code most significant first.
+class DeflateBits {
+public:
+    explicit DeflateBits(std::vector<uint8_t>& out) : out_(out) {}
+    void put(uint32_t value, unsigned count) {
+        bits_ |= uint64_t{value} << count_;
+        count_ += count;
+        for (; count_ >= 8; count_ -= 8, bits_ >>= 8) out_.push_back(static_cast<uint8_t>(bits_));
+    }
+    void code(uint32_t value, unsigned count) {  // a Huffman code: its bits reversed
+        uint32_t reversed = 0;
+        for (unsigned i = 0; i < count; ++i) reversed |= ((value >> i) & 1u) << (count - 1 - i);
+        put(reversed, count);
+    }
+    void flush() {
+        if (count_) out_.push_back(static_cast<uint8_t>(bits_));
+        bits_ = 0, count_ = 0;
+    }
+
+private:
+    std::vector<uint8_t>& out_;
+    uint64_t bits_ = 0;
+    unsigned count_ = 0;
+};
+void deflate_symbol(DeflateBits& w, unsigned symbol) {  // a literal/length symbol's fixed code
+    if (symbol < 144) w.code(0x30 + symbol, 8);
+    else if (symbol < 256) w.code(0x190 + (symbol - 144), 9);
+    else if (symbol < 280) w.code(symbol - 256, 7);
+    else w.code(0xC0 + (symbol - 280), 8);
+}
+constexpr std::array<uint16_t, 29> kLengthBase = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
+                                                  31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+constexpr std::array<uint8_t, 29> kLengthExtra = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+constexpr std::array<uint16_t, 30> kDistanceBase = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
+                                                    193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+constexpr std::array<uint8_t, 30> kDistanceExtra = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+void deflate_match(DeflateBits& w, unsigned length, unsigned distance) {
+    size_t l = kLengthBase.size() - 1;
+    while (kLengthBase[l] > length) --l;
+    deflate_symbol(w, 257 + static_cast<unsigned>(l));
+    if (kLengthExtra[l]) w.put(length - kLengthBase[l], kLengthExtra[l]);
+    size_t d = kDistanceBase.size() - 1;
+    while (kDistanceBase[d] > distance) --d;
+    w.code(static_cast<uint32_t>(d), 5);
+    if (kDistanceExtra[d]) w.put(distance - kDistanceBase[d], kDistanceExtra[d]);
+}
+// A zlib stream of `data`: matches found through a hash of three bytes and a short chain (a screenshot's long runs of
+// the same colour and repeated rows shrink to a fraction; stored blocks kept every byte, 6 MB a 1080p picture).
+std::vector<uint8_t> zlib_compress(const std::vector<uint8_t>& data) {
+    constexpr size_t kWindow = 32768, kHashes = size_t{1} << 15, kChain = 24, kLongest = 258;
+    std::vector<uint8_t> out = {0x78, 0x01};
+    out.reserve(data.size() / 3 + 64);
+    DeflateBits w(out);
+    w.put(1, 1), w.put(1, 2);  // the last block, fixed codes
+    std::vector<int32_t> head(kHashes, -1), previous(kWindow, -1);
+    const size_t n = data.size();
+    const auto hash = [&](size_t i) { return ((size_t{data[i]} << 10) ^ (size_t{data[i + 1]} << 5) ^ data[i + 2]) & (kHashes - 1); };
+    const auto insert = [&](size_t i) {
+        const size_t h = hash(i);
+        previous[i & (kWindow - 1)] = head[h];
+        head[h] = static_cast<int32_t>(i);
+    };
+    for (size_t i = 0; i < n;) {
+        size_t best = 0, best_distance = 0;
+        if (n - i >= 3) {
+            const size_t limit = std::min(kLongest, n - i);
+            int32_t candidate = head[hash(i)];
+            for (size_t chain = kChain; candidate >= 0 && i - static_cast<size_t>(candidate) < kWindow && chain; --chain) {
+                const size_t from = static_cast<size_t>(candidate);
+                if (data[from + best] == data[i + best]) {
+                    size_t length = 0;
+                    while (length < limit && data[from + length] == data[i + length]) ++length;
+                    if (length > best) {
+                        best = length, best_distance = i - from;
+                        if (length == limit) break;
+                    }
+                }
+                const int32_t next = previous[from & (kWindow - 1)];
+                if (next >= candidate) break;
+                candidate = next;
+            }
+            insert(i);
+        }
+        if (best >= 3) {
+            deflate_match(w, static_cast<unsigned>(best), static_cast<unsigned>(best_distance));
+            for (size_t k = 1; k < best; ++k)
+                if (n - (i + k) >= 3) insert(i + k);
+            i += best;
+        } else {
+            deflate_symbol(w, data[i]);
+            ++i;
+        }
+    }
+    deflate_symbol(w, 256);
+    w.flush();
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < n;) {
+        const size_t end = std::min(n, i + 5552);
+        for (; i < end; ++i) a += data[i], b += a;
+        a %= 65521, b %= 65521;
+    }
+    put32(out, b << 16 | a);
+    return out;
+}
+uint8_t paeth(uint8_t left, uint8_t up, uint8_t corner) {
+    const int p = int{left} + up - corner, pa = std::abs(p - left), pb = std::abs(p - up), pc = std::abs(p - corner);
+    return pa <= pb && pa <= pc ? left : pb <= pc ? up : corner;
+}
+}  // namespace
+
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
@@ -212,52 +324,34 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     chunk(png, "IHDR", header);
     // The colours are sRGB's (the swapchain's): said, where viewers and bug trackers had to guess and some shifted them.
     chunk(png, "sRGB", {0});
-    // Write the stored zlib blocks directly into IDAT, buffering one RGB row
-    // rather than keeping both a full unfiltered image and a second zlib stream.
-    const size_t stride = size_t{width} * 3 + 1;
-    constexpr size_t kBlock = 65535, kAdlerBatch = 5552;
-    size_t remaining = stride * height, block_left = 0;
-    const size_t idat_size = remaining + ((remaining + kBlock - 1) / kBlock) * 5 + 6;
-    png.reserve(png.size() + idat_size + 24);  // IDAT overhead and IEND
-    put32(png, static_cast<uint32_t>(idat_size));
-    const size_t idat = png.size();
-    png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
-    std::vector<uint8_t> row(stride);
-    uint32_t a = 1, b = 0;
+    // Each row filtered by whichever of PNG's five filters gives the smallest sum of its bytes taken as signed (the
+    // usual choice), then compressed: a capture was stored uncompressed, 6 MB for a 1080p picture.
+    const size_t row_bytes = size_t{width} * 3, stride = row_bytes + 1;
+    std::vector<uint8_t> lines(stride * height), current(row_bytes), above(row_bytes, 0);
+    std::array<std::vector<uint8_t>, 5> tried;
+    for (auto& t : tried) t.resize(row_bytes);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* line = rgba.data() + size_t{y} * width * 4;
-        uint8_t* out = row.data() + 1;  // first byte is filter 0
-        uint32_t x = 0;
-        if constexpr (std::endian::native == std::endian::little) {
-            for (; width - x >= 4; x += 4, line += 16, out += 12) {
-                uint32_t pixels[4];
-                std::memcpy(pixels, line, sizeof pixels);
-                const uint32_t rgb[] = {
-                    (pixels[0] & 0x00ffffffu) | (pixels[1] << 24),
-                    ((pixels[1] >> 8) & 0x0000ffffu) | (pixels[2] << 16),
-                    ((pixels[2] >> 16) & 0x000000ffu) | (pixels[3] << 8),
-                };
-                std::memcpy(out, rgb, sizeof rgb);
+        for (uint32_t x = 0; x < width; ++x) std::memcpy(&current[size_t{x} * 3], line + size_t{x} * 4, 3);
+        size_t best = 0;
+        uint64_t best_cost = UINT64_MAX;
+        for (size_t f = 0; f < tried.size(); ++f) {
+            uint64_t cost = 0;
+            for (size_t i = 0; i < row_bytes; ++i) {
+                const uint8_t left = i >= 3 ? current[i - 3] : 0, up = above[i], corner = i >= 3 ? above[i - 3] : 0;
+                const uint8_t predicted = f == 0 ? 0 : f == 1 ? left : f == 2 ? up : f == 3 ? static_cast<uint8_t>((left + up) / 2) : paeth(left, up, corner);
+                const uint8_t v = static_cast<uint8_t>(current[i] - predicted);
+                tried[f][i] = v;
+                cost += v < 128 ? uint64_t{v} : uint64_t{256u - v};
             }
+            if (cost < best_cost) best = f, best_cost = cost;
         }
-        for (; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
-        for (size_t i = 0; i < stride;) {
-            if (!block_left) {
-                block_left = std::min(remaining, kBlock);
-                remaining -= block_left;
-                png.insert(png.end(), {uint8_t(remaining == 0), uint8_t(block_left), uint8_t(block_left >> 8),
-                                       uint8_t(~block_left), uint8_t(~block_left >> 8)});
-            }
-            const size_t count = std::min({stride - i, block_left, kAdlerBatch});
-            png.insert(png.end(), row.data() + i, row.data() + i + count);
-            block_left -= count;
-            const size_t end = i + count;
-            for (; i < end; ++i) a += row[i], b += a;
-            a %= 65521, b %= 65521;
-        }
+        uint8_t* out = lines.data() + size_t{y} * stride;
+        out[0] = static_cast<uint8_t>(best);
+        std::memcpy(out + 1, tried[best].data(), row_bytes);
+        above.swap(current);
     }
-    put32(png, b << 16 | a);
-    put32(png, crc32(png.data() + idat, png.size() - idat));
+    chunk(png, "IDAT", zlib_compress(lines));
     chunk(png, "IEND", {});
     return png;
 }

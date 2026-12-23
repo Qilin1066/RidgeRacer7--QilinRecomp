@@ -415,6 +415,20 @@ DIFFTEST_NOINLINE void check_flushed(Report report) {
         {"vcmpeqfp of denormals", {rt::vmx::relaxed::vcmpeqfp(tiny, zero), rt::vmx::exact::vcmpeqfp(tiny, zero)}},
     };
     size_t differ = 0;
+    // Double compares of denormals by their bits (fp::ordered_*, what the relaxed mode's fcmpu and folded branches use):
+    // with the flush set, the host's own compare takes a denormal for 0.
+    {
+        static thread_local volatile uint64_t w;
+        w = 0x0000000000000001ull;
+        const double denormal = std::bit_cast<double>(static_cast<uint64_t>(w));
+        w = 0x8000000000000000ull;
+        const double negative_zero = std::bit_cast<double>(static_cast<uint64_t>(w));
+        w = 0x800fffffffffffffull;
+        const double negative_denormal = std::bit_cast<double>(static_cast<uint64_t>(w));
+        const bool right = rt::fp::ordered_gt(denormal, 0.0) && !rt::fp::ordered_eq(denormal, 0.0) && rt::fp::ordered_lt(negative_denormal, denormal) &&
+                           rt::fp::ordered_eq(negative_zero, 0.0) && !rt::fp::ordered_lt(negative_zero, 0.0) && rt::fp::ordered_lt(negative_denormal, negative_zero);
+        if (!right) ++differ, report("double compares of denormals", 1, 0, 0, 0);
+    }
     for (const auto& [what, r] : flushed)
         for (unsigned i = 0; i < 4; ++i)
             if (r.first.w[i] != r.second.w[i]) ++differ, report(what, tiny.w[i], half.w[i], r.first.w[i], r.second.w[i]);

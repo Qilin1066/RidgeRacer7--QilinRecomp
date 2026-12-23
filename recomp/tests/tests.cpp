@@ -78,7 +78,7 @@ void test_lift_dataflow() {
     CHECK(has(mixed, "(cr7 & 4u)"));
     // A floating-point compare and a CR logical operation on its result fold too (fcmpu cr7,f1,f2; cror eq,gt,eq; beq).
     const std::string fp = lifted({0xff811000, 0x4fddf382, 0x419e0008, 0x38800001, 0x4e800020});
-    CHECK(has(fp, "kb30 = bit != 0u;") && has(fp, "if ((kb30))") && has(fp, "static_cast<uint32_t>(k7x > k7y)"));
+    CHECK(has(fp, "kb30 = bit != 0u;") && has(fp, "if ((kb30))") && has(fp, "static_cast<uint32_t>(fp::fgt(k7x, k7y))"));
     // mfcr reads every field's local.
     const std::string mfcr = lifted({0x2f830000, 0x7c600026, 0x4e800020});
     CHECK(has(mfcr, "(cr0 << 28) | (cr1 << 24)") && has(mfcr, "(cr7 << 0)"));

@@ -479,8 +479,29 @@ QILIN_FP_INLINE double fsel(double a, double c, double b) {
     return (u & kSign) == 0 || magnitude == 0 ? c : b;
 }
 
+// Compares as the PPU's float unit makes them, on denormals too: in relaxed mode the thread runs with denormals
+// treated as zero (DAZ), so the host's own compare took a denormal for zero (equal to 0, and a positive one not
+// greater than a negative one). In relaxed mode they are read from the bits: each double turned into an integer
+// in the order of its value (both zeros the same), a NaN unordered. Exact mode never flushes: the host's compare.
+QILIN_FP_INLINE bool fnan(double x) { return (bits(x) & ~kSign) > 0x7FF0000000000000ull; }
+QILIN_FP_INLINE int64_t fkey(double x) {
+    const uint64_t u = bits(x), magnitude = u & ~kSign;
+    return (u & kSign) ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
+}
+QILIN_FP_INLINE bool ordered_lt(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) < fkey(b); }
+QILIN_FP_INLINE bool ordered_gt(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) > fkey(b); }
+QILIN_FP_INLINE bool ordered_eq(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) == fkey(b); }
+#if QILIN_FP_EXACT
+QILIN_FP_INLINE bool flt(double a, double b) { return a < b; }
+QILIN_FP_INLINE bool fgt(double a, double b) { return a > b; }
+QILIN_FP_INLINE bool feq(double a, double b) { return a == b; }
+#else
+QILIN_FP_INLINE bool flt(double a, double b) { return ordered_lt(a, b); }
+QILIN_FP_INLINE bool fgt(double a, double b) { return ordered_gt(a, b); }
+QILIN_FP_INLINE bool feq(double a, double b) { return ordered_eq(a, b); }
+#endif
 // A compare's CR field: less, greater, equal, unordered.
-QILIN_FP_INLINE uint32_t fcompare(double a, double b) { return a < b ? 8u : a > b ? 4u : a == b ? 2u : 1u; }
+QILIN_FP_INLINE uint32_t fcompare(double a, double b) { return flt(a, b) ? 8u : fgt(a, b) ? 4u : feq(a, b) ? 2u : 1u; }
 
 namespace exact {
 

@@ -789,9 +789,10 @@ private:
             break;
         case kFloat:
             saved_float_[field] = true;
-            e = which == 3 ? std::format("k{0}x != k{0}x || k{0}y != k{0}y", field)
-                : which == 2 ? std::format("k{0}x == k{0}y", field)
-                             : std::format("k{0}x {1} k{0}y", field, which == 0 ? '<' : '>');
+            // (through fp's compares, which read denormals as the guest does when the thread treats them as zero)
+            e = which == 3 ? std::format("fp::fnan(k{0}x) || fp::fnan(k{0}y)", field)
+                : which == 2 ? std::format("fp::feq(k{0}x, k{0}y)", field)
+                             : std::format("fp::{1}(k{0}x, k{0}y)", field, which == 0 ? "flt" : "fgt");
             break;
         case kBool:
             saved_bool_[bit] = true;

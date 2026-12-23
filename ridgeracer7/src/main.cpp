@@ -727,10 +727,12 @@ int main(int argc, char** argv) {
     const auto remember_window_size = [&] {
         auto* window = static_cast<SDL_Window*>(display.sdl_window());
         if (quiet || !window || display.fullscreen() || (SDL_GetWindowFlags(window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) return;
-        int width = 0, height = 0;
-        if (!SDL_GetWindowSize(window, &width, &height) || width < 320 || height < 200 || width > 8192 || height > 8192) return;
-        if (static_cast<unsigned>(width) == settings.window_width && static_cast<unsigned>(height) == settings.window_height) return;
-        settings.window_width = static_cast<unsigned>(width), settings.window_height = static_cast<unsigned>(height);
+        int window_width = 0, window_height = 0;
+        if (!SDL_GetWindowSize(window, &window_width, &window_height) || window_width < 320 || window_height < 200 ||
+            window_width > 8192 || window_height > 8192)
+            return;
+        if (static_cast<unsigned>(window_width) == settings.window_width && static_cast<unsigned>(window_height) == settings.window_height) return;
+        settings.window_width = static_cast<unsigned>(window_width), settings.window_height = static_cast<unsigned>(window_height);
         if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
     };
     while (display.poll()) {

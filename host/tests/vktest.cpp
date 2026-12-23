@@ -99,6 +99,12 @@ bool swapchain_capabilities() {
     caps.maxImageCount = 0;
     caps.minImageCount = UINT32_MAX;
     if (swapchain_image_count(caps) != UINT32_MAX) return false;
+    // Mailbox: three images at least, where the driver allows them.
+    caps.minImageCount = 1, caps.maxImageCount = 0;
+    if (swapchain_image_count(caps, VK_PRESENT_MODE_MAILBOX_KHR) != 3 || swapchain_image_count(caps) != 2) return false;
+    caps.maxImageCount = 2;
+    if (swapchain_image_count(caps, VK_PRESENT_MODE_MAILBOX_KHR) != 2) return false;
+    caps.maxImageCount = 0;
     if (swapchain_alpha(VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
         swapchain_alpha(VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) return false;
     const VkSurfaceFormatKHR formats[] = {{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
@@ -112,6 +118,10 @@ bool swapchain_capabilities() {
     // A driver that lists UNDEFINED (any format): a real one is chosen, also the first time (current UNDEFINED).
     const VkSurfaceFormatKHR any[] = {{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     if (swapchain_format(any, VK_FORMAT_UNDEFINED).format != VK_FORMAT_B8G8R8A8_UNORM) return false;
+    // With no 8-bit sRGB format, an sRGB one of another format rather than the list's first (an HDR colour space).
+    const VkSurfaceFormatKHR wide[] = {{VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT},
+                                       {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (swapchain_format(wide, VK_FORMAT_UNDEFINED).colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return false;
     unsigned attempts = 0;
     if (!swapchain_needs_refresh(VK_SUBOPTIMAL_KHR, VK_SUCCESS, attempts) ||
         swapchain_needs_refresh(VK_SUCCESS, VK_SUCCESS, attempts) ||

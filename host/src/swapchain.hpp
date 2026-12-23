@@ -16,9 +16,13 @@ inline VkExtent2D swapchain_extent(const VkSurfaceCapabilitiesKHR& caps, int wid
             std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height, caps.maxImageExtent.height)};
 }
 
-inline uint32_t swapchain_image_count(const VkSurfaceCapabilitiesKHR& caps) {
+// One more than the least, and for mailbox at least three: with two (a driver whose least is one), mailbox has no
+// image to replace and waits as FIFO does, which is what vsync off was meant to avoid.
+inline uint32_t swapchain_image_count(const VkSurfaceCapabilitiesKHR& caps, VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR) {
     const uint32_t maximum = caps.maxImageCount ? caps.maxImageCount : std::numeric_limits<uint32_t>::max();
-    return caps.minImageCount < maximum ? caps.minImageCount + 1 : caps.minImageCount;
+    uint32_t count = caps.minImageCount < maximum ? caps.minImageCount + 1 : caps.minImageCount;
+    if (mode == VK_PRESENT_MODE_MAILBOX_KHR && count < 3) count = std::min(3u, maximum);
+    return count;
 }
 
 inline VkCompositeAlphaFlagBitsKHR swapchain_alpha(VkCompositeAlphaFlagsKHR supported) {
@@ -32,8 +36,10 @@ inline VkSurfaceFormatKHR swapchain_format(std::span<const VkSurfaceFormatKHR> f
     // Preserve the output's sRGB color space even if this requires rebuilding the attachment for a different format.
     const VkSurfaceFormatKHR* same_format = nullptr;
     const VkSurfaceFormatKHR* preferred = nullptr;
+    const VkSurfaceFormatKHR* any_srgb = nullptr;  // (rather than the list's first, which may be an HDR colour space)
     for (const auto& format : formats) {
         const bool srgb = format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        if (srgb && !any_srgb) any_srgb = &format;
         if (format.format == current && current != VK_FORMAT_UNDEFINED) {
             if (srgb) return format;
             if (!same_format) same_format = &format;
@@ -41,7 +47,7 @@ inline VkSurfaceFormatKHR swapchain_format(std::span<const VkSurfaceFormatKHR> f
         if (srgb && (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM))
             preferred = &format;
     }
-    VkSurfaceFormatKHR chosen = preferred ? *preferred : same_format ? *same_format : formats.front();
+    VkSurfaceFormatKHR chosen = preferred ? *preferred : same_format ? *same_format : any_srgb ? *any_srgb : formats.front();
     if (chosen.format == VK_FORMAT_UNDEFINED) chosen = {VK_FORMAT_B8G8R8A8_UNORM, chosen.colorSpace};  // (any: the usual one)
     return chosen;
 }

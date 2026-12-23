@@ -577,7 +577,7 @@ struct Display::Impl {
                                                                              : VK_PRESENT_MODE_FIFO_KHR;
         VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         sci.surface = surface;
-        sci.minImageCount = detail::swapchain_image_count(caps);
+        sci.minImageCount = detail::swapchain_image_count(caps, mode);
         sci.imageFormat = chosen.format;
         sci.imageColorSpace = chosen.colorSpace;
         sci.imageExtent = next_extent;
@@ -1251,7 +1251,9 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     cbi.commandBuffer = d.cmd;
     VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     wait.semaphore = d.acquired;
-    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    // Waited where the swapchain image is first written (its layout change, then the drawing into it): the picture's
+    // uploads, SMAA and FSR before it don't wait for the presentation engine to give the image back.
+    wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = 1;
     si.pCommandBufferInfos = &cbi;

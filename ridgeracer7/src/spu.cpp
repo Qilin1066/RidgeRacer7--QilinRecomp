@@ -227,6 +227,7 @@ struct Thread {
 
     // The memory-transfer command being built, and the atomic line last read.
     uint32_t lsa = 0, eah = 0, eal = 0, size = 0, tag = 0, tag_mask = 0, atomic_status = 0;
+    bool atomic_pending = false;  // an atomic command's status not read yet (channel 27's count)
     bool reserved = false;
     uint32_t reserved_at = 0;
     std::array<uint8_t, 128> reserved_data{};
@@ -357,17 +358,41 @@ uint8_t* shared(Thread& t, uint32_t address, uint32_t size, uint32_t pc) {
     return guest_memory() + address;
 }
 
+void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc);
+
 void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
-    // Bits 0 and 1 ask that the command wait for others of its tag: commands are done at once and in order here, so they say nothing.
+    // The word is the transfer class (bits 24-31), the replacement class (16-23), both scheduling hints that change
+    // nothing of what is moved, and the command (0-15). The fence and barrier forms (bits 0 and 1) wait for others of
+    // their tag: commands are done at once and in order here, but on a host that orders stores weakly (ARM64) that
+    // order is only seen by the game's other threads through a fence on each side.
+    const uint32_t op = command & 0xffffu;
+    switch (op) {
+    case 0x20: case 0x21: case 0x22: case 0x24: case 0x25: case 0x26:
+    case 0x40: case 0x41: case 0x42: case 0x44: case 0x45: case 0x46:
+    case 0xB0: case 0xB4: case 0xB8: case 0xD0: break;
+    default: fatal("SPU thread %s: memory-transfer command %#x, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), command, pc);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    transfer_command_in_order(t, op, pc);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     switch (command & ~3u) {
     case 0x40:  // get: the game's memory to the SPU's
         to_local(t, t.lsa, shared(t, t.eal, t.size, pc), t.size, pc);
         return;
-    case 0x20:  // put: the SPU's to the game's
+    case 0x20: {  // put: the SPU's to the game's
+        // Under the atomic commands' lock: a put landing between another SPU's putllc compare and its copy was
+        // overwritten, and that putllc still succeeded, where the console's put loses the reservation.
+        const std::lock_guard lock(g_atomic);
         from_local(t, t.lsa, shared(t, t.eal, t.size, pc), t.size, pc);
         return;
+    }
     case 0x44: case 0x24: {  // get and put by a list: pairs of (size, address), in the SPU's memory at `eal`, `size` bytes of them
         const bool get = (command & ~3u) == 0x44;
+        std::unique_lock lock(g_atomic, std::defer_lock);
+        if (!get) lock.lock();
         uint32_t at = t.lsa;
         const uint32_t list = local(t, t.eal & 0x3fff8u, t.size, pc);
         for (uint32_t i = 0; i + 8 <= t.size; i += 8) {
@@ -389,6 +414,7 @@ void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
         to_local(t, t.lsa & 0x3ff80u, t.reserved_data.data(), 128, pc);
         t.reserved = true;
         t.atomic_status = 4;
+        t.atomic_pending = true;
         return;
     }
     case 0xB4: {  // put the line back, if nobody changed it
@@ -403,6 +429,7 @@ void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
             t.atomic_status = 1;
         }
         t.reserved = false;
+        t.atomic_pending = true;
         if (t.atomic_status == 0) {
             lock.unlock();
             if (const auto watch = g_atomic_watch.load()) watch(line);
@@ -413,7 +440,7 @@ void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
         {
             const std::lock_guard lock(g_atomic);
             from_local(t, t.lsa & 0x3ff80u, shared(t, t.eal & ~127u, 128, pc), 128, pc);
-            if ((command & ~3u) == 0xB0) t.atomic_status = 2;
+            if ((command & ~3u) == 0xB0) t.atomic_status = 2, t.atomic_pending = true;
             t.reserved = false;
             g_atomic_changed.notify_all();
         }
@@ -460,7 +487,7 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
     Thread& t = self(s);
     switch (channel) {
     case 24: return t.tag_mask;  // which of the tags asked about are complete: all, always
-    case 27: return t.atomic_status;
+    case 27: t.atomic_pending = false; return t.atomic_status;  // (read once: the count goes back to 0)
     case 29: {  // the mailbox in: waits for a word
         std::unique_lock lock(t.mutex);
         if (!t.inbox_count) {
@@ -502,7 +529,8 @@ uint32_t channel_count(Spu& s, uint32_t channel, uint32_t pc) {
         const std::lock_guard lock(t.mutex);
         return static_cast<uint32_t>(t.inbox_count);
     }
-    case 24: case 27: case 28: case 30: return 1;  // a status to read, or room to write: always
+    case 27: return t.atomic_pending ? 1 : 0;  // an atomic command's status, until it is read
+    case 24: case 28: case 30: return 1;  // a status to read, or room to write: always
     default: fatal("SPU thread %s asks the count of channel %u, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), channel, pc);
     }
 }
@@ -714,6 +742,7 @@ void prepare(Thread& t) {
     t.out_mailbox = 0;
     t.reserved = false;
     t.lsa = t.eah = t.eal = t.size = t.tag = t.tag_mask = t.atomic_status = 0;
+    t.atomic_pending = false;
 }
 
 std::shared_ptr<Thread> thread_of(uint64_t id) {

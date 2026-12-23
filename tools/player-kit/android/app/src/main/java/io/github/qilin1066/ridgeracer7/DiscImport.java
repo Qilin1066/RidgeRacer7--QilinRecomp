@@ -11,7 +11,6 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Iterator;
-import java.util.UUID;
 import java.util.stream.Stream;
 
 final class DiscImport {
@@ -34,12 +33,29 @@ final class DiscImport {
     static String buildIdentity(Path disc, Path executable) throws IOException {
         BasicFileAttributes attributes = Files.readAttributes(executable, BasicFileAttributes.class);
         if (!attributes.isRegularFile()) throw new IOException("The game executable is not a file.");
-        String identity = attributes.size() + ":" + attributes.lastModifiedTime().toMillis();
+        // The program's own hash, written at the import: the same disc imported again keeps its build (a copy's
+        // new file time and a fresh random token made every import, the same disc's too, a whole build again).
         try {
-            return identity + ":" + new String(Files.readAllBytes(disc.resolve(GENERATION)), StandardCharsets.US_ASCII);
+            return attributes.size() + ":" + new String(Files.readAllBytes(disc.resolve(GENERATION)), StandardCharsets.US_ASCII);
         } catch (NoSuchFileException legacyImport) {
-            return identity;
+            return attributes.size() + ":" + attributes.lastModifiedTime().toMillis();
         }
+    }
+
+    static String sha256(Path file) throws IOException {
+        java.security.MessageDigest digest;
+        try {
+            digest = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException missing) {
+            throw new IOException("This system has no SHA-256.", missing);
+        }
+        try (java.io.InputStream in = Files.newInputStream(file)) {
+            byte[] buffer = new byte[1 << 16];
+            for (int n; (n = in.read(buffer)) != -1; ) digest.update(buffer, 0, n);
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : digest.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", b));
+        return hex.toString();
     }
 
     private static boolean exists(Path path) {
@@ -73,8 +89,8 @@ final class DiscImport {
 
     // The launcher calls this after validation, with only one import running.
     static void publish(Path staged, Path disc) throws IOException {
-        Files.write(staged.resolve(GENERATION), UUID.randomUUID().toString().getBytes(StandardCharsets.US_ASCII),
-            StandardOpenOption.CREATE_NEW);
+        Files.write(staged.resolve(GENERATION), ("sha256:" + sha256(staged.resolve("PS3_GAME/USRDIR/EBOOT.elf")))
+            .getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
         publish(staged, disc, previous(disc));
     }
 

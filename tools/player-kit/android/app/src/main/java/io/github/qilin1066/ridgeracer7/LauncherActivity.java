@@ -88,7 +88,7 @@ public final class LauncherActivity extends Activity {
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
-            if (workStatus == null) startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT);
+            if (workStatus == null) pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT);
         });
         play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
@@ -246,9 +246,19 @@ public final class LauncherActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Save troubleshooting log")
             .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                 int request = requests.get(which);
-                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
                     .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, logFile(request).getName()), request);
             }).show();
+    }
+    // The system's file picker: a device without one (a TV box, a pared-down system) said nothing and the app
+    // stopped; now it says what is missing.
+    private void pick(Intent intent, int request) {
+        try {
+            startActivityForResult(intent, request);
+        } catch (android.content.ActivityNotFoundException missing) {
+            message("No file picker", "This device has no app for choosing files and folders (Android's Files or "
+                + "Documents app). Install or enable one, then try again.");
+        }
     }
     private void update() {
         choose.setEnabled(workStatus == null);
@@ -371,8 +381,14 @@ public final class LauncherActivity extends Activity {
                         throw failure;
                     }
                 } else {
-                    try (InputStream in = new FileInputStream(sourceLog);
-                         OutputStream out = context.getContentResolver().openOutputStream(uri, "wt")) {
+                    // "wt" empties a file chosen over an old one; a provider that refuses that mode is given "w".
+                    OutputStream opened;
+                    try {
+                        opened = context.getContentResolver().openOutputStream(uri, "wt");
+                    } catch (IllegalArgumentException | UnsupportedOperationException | java.io.FileNotFoundException refused) {
+                        opened = context.getContentResolver().openOutputStream(uri, "w");
+                    }
+                    try (OutputStream out = opened; InputStream in = new FileInputStream(sourceLog)) {
                         if (out == null) throw new IOException("Cannot write the log.");
                         byte[] buffer = new byte[65536]; int n;
                         while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);

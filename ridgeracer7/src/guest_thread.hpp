@@ -18,6 +18,11 @@ namespace rr7 {
 // its main thread (-Wl,--stack), and Linux's usual default. Reserved, not committed: a page costs memory only once used.
 inline constexpr size_t kGuestStackBytes = size_t{8} << 20;
 
+// POSIX: gives the calling thread a stack of its own for signal handlers (sigaltstack), kept until the thread ends,
+// so that a fault report can still run once the thread's stack is used up (fault.cpp's handler asks for it with
+// SA_ONSTACK). Windows has SetThreadStackGuarantee for that, and this does nothing there. Idempotent per thread.
+void use_signal_stack();
+
 // A host thread with kGuestStackBytes of stack, used as std::thread is (which can't be given one): joinable, join,
 // detach, move only, std::terminate if destroyed while joinable. Its set-up is the only cost: nothing per call.
 // Stops the game (rt::fatal) if the system refuses the thread.

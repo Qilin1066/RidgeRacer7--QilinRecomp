@@ -22,6 +22,8 @@
 // openers, 0x1afdc, 0xfc90c and 0x3854d8). Here such an open reads the copy
 // RPCS3 decrypted, X.edat.unedat, and a folder lists that copy as X.edat.
 #include <algorithm>
+#include <chrono>
+#include <initializer_list>
 #include <array>
 #include <cerrno>
 #include <cstdio>
@@ -92,6 +94,21 @@ struct Resolved {
     bool requires_directory = false;
 };
 
+// Windows: a name the system takes for another (it drops a trailing dot or space, so "/dev_hdd0/x." opened "x") or
+// for a device (CON, NUL, COM1...: "/dev_hdd0/nul" opened the null device), never the file the game named.
+bool host_alias([[maybe_unused]] std::string_view name) {
+#if defined(_WIN32)
+    if (name.back() == '.' || name.back() == ' ') return true;
+    std::string base(name.substr(0, name.find('.')));
+    while (!base.empty() && base.back() == ' ') base.pop_back();
+    for (char& ch : base) ch = ch >= 'a' && ch <= 'z' ? static_cast<char>(ch - 'a' + 'A') : ch;
+    if (base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" || base == "CONIN$" || base == "CONOUT$") return true;
+    return base.size() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base[3] >= '1' && base[3] <= '9';
+#else
+    return false;
+#endif
+}
+
 Resolved resolve(const std::string& path) {
     // A path guest_path cut at its limit (no end found): the system's "name too long", not the file the cut name happens to be.
     if (path.size() >= kPathLimit) {
@@ -141,7 +158,7 @@ Resolved resolve(const std::string& path) {
     for (size_t i = 1; i < count + extra.size(); ++i) {
         const auto component = i < count ? parts[i] : extra[i - count];
         // A part that is a path of the host's in itself (a drive, a backslash) is no name a console's file could have.
-        if (component.find_first_of("\\:") != std::string_view::npos) {
+        if (component.find_first_of("\\:") != std::string_view::npos || host_alias(component)) {
             out.error = kEnoent;
             return out;
         }
@@ -266,11 +283,23 @@ Handle* handle(uint64_t fd, bool directory) {
 }
 
 // CellFsStat: mode, uid, gid (words), then access, modification and change times and the size and block size (8 bytes each), packed.
-void store_stat(uint32_t out, bool directory, uint64_t size, bool read_only) {
+// A file's last change in seconds since 1970, as the console's stat gives its times: the host's file clock (not the
+// calendar's on every host) taken across through the two clocks' readings now. 0 if it can't be read.
+int64_t unix_seconds(const stdfs::path& path) {
+    std::error_code error;
+    const stdfs::file_time_type when = stdfs::last_write_time(path, error);
+    if (error) return 0;
+    const auto calendar = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(when - stdfs::file_time_type::clock::now());
+    const int64_t seconds = std::chrono::duration_cast<std::chrono::seconds>(calendar.time_since_epoch()).count();
+    return seconds > 0 ? seconds : 0;
+}
+
+void store_stat(uint32_t out, bool directory, uint64_t size, bool read_only, int64_t seconds) {
     const RendererGuestWrite write(out, 52);
     std::memset(guest_memory() + out, 0, 52);
     store32(out, (directory ? kDirectory : kRegular) | (read_only ? (directory ? 0555u : 0444u) : (directory ? 0777u : 0666u)));
-    // The times are left at 0: the host's file clock is not the calendar's on every host, and the game has not been seen to read them.
+    // Access, modification and change times: the file's last change for all three (they were 0, 1970).
+    for (const uint32_t at : {out + 12, out + 20, out + 28}) store64(at, static_cast<uint64_t>(seconds));
     store32(out + 36, static_cast<uint32_t>(size >> 32));
     store32(out + 40, static_cast<uint32_t>(size));
     store32(out + 44, 0);
@@ -508,7 +537,7 @@ void cellFsFstat(Cpu& c) {
     if (h->writable && h->file && std::fflush(h->file) != 0) { c.r[3] = file_error(errno); return; }
     const auto size = h->directory ? int64_t{4096} : length_host(h->file);
     if (size < 0) { c.r[3] = file_error(errno); return; }
-    store_stat(out, h->directory, static_cast<uint64_t>(size), h->read_only);
+    store_stat(out, h->directory, static_cast<uint64_t>(size), h->read_only, unix_seconds(h->path));
     c.r[3] = kOk;
 }
 

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "gcm.hpp"
+#include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
 #include "qilin/rt/report.hpp"
@@ -216,7 +217,8 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     switch (record.ExceptionCode) {
     case EXCEPTION_ACCESS_VIOLATION:
-        describe(record.ExceptionInformation[0] == 1 ? "a write" : "a read", static_cast<uintptr_t>(record.ExceptionInformation[1]), true);
+        describe(record.ExceptionInformation[0] == 1 ? "a write" : record.ExceptionInformation[0] == 8 ? "running code" : "a read",
+                 static_cast<uintptr_t>(record.ExceptionInformation[1]), true);
         break;
     case EXCEPTION_STACK_OVERFLOW: describe("the host's stack is used up (the game's calls are too deep for it)", 0, false); break;
     case EXCEPTION_ILLEGAL_INSTRUCTION: describe("the host met an instruction it can't run", 0, false); break;
@@ -298,8 +300,11 @@ size_t capture_frames([[maybe_unused]] uintptr_t* frames, [[maybe_unused]] size_
 void install() {
     struct sigaction action {};
     action.sa_sigaction = on_signal;
-    action.sa_flags = SA_SIGINFO;
+    // On the thread's own signal stack (guest_thread.hpp's use_signal_stack): a fault from a used-up stack can't be
+    // reported on that stack, and the program ended without a word.
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
+    use_signal_stack();
     for (const int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(signal, &action, nullptr);
 }
 

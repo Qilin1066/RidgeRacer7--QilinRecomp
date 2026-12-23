@@ -248,6 +248,9 @@ TlsImage tls_image();
 // Microseconds since the machine started: the system's own clock.
 uint64_t system_time();
 // Ends the process with this code, at once, from any thread (it doesn't return).
+// Held while a save is written to the disk (savedata.cpp): exit_process waits for it (two seconds at most), where
+// quitting or closing the window in the middle of one left a save of new files with the old description.
+std::recursive_timed_mutex& save_commit_lock();
 [[noreturn]] void exit_process(int code);
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);

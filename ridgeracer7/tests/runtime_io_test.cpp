@@ -178,6 +178,8 @@ void file_semantics() {
     std::memcpy(memory.data() + kBuffer, "++", 2);
     check(call("cellFsWrite", {fd, kBuffer, 2, kResult}) == rr7::kOk && rr7::load64(kResult) == 2, "append writes at the end");
     check(call("cellFsFstat", {fd, kResult}) == rr7::kOk && rr7::load64(kResult + 36) == 7, "descriptor gives the updated size");
+    // Its times: the file's last change, in seconds since 1970 (this century's), not 0.
+    check(rr7::load64(kResult + 20) > 946684800u && rr7::load64(kResult + 12) == rr7::load64(kResult + 20), "fstat gives the file's times");
     check(call("cellFsFstat", {fd, 0}) == rr7::kEfault, "fstat checks its output pointer");
     check(call("cellFsFstat", {fd, 0xFFFFFFF0u}) == rr7::kEfault && call("cellFsLseek", {fd, 0, 0, 0xFFFFFFFCu}) == rr7::kEfault,
           "fstat and lseek refuse an output running off the end of memory");

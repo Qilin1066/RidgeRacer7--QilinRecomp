@@ -91,8 +91,9 @@ void sys_mutex_destroy(Cpu& c) {
     {
         const std::lock_guard lock(object->mutex);
         if (object->destroyed) { c.r[3] = kEsrch; return; }
+        // Owned: EBUSY; still bound to condition variables: EPERM (lv2's own order).
         if (object->owner || object->conditions) {
-            c.r[3] = kEbusy;
+            c.r[3] = object->owner ? kEbusy : kEperm;
             return;
         }
         object->destroyed = true;

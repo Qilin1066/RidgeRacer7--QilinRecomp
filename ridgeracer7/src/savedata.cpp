@@ -59,6 +59,11 @@
 
 namespace rr7 {
 
+std::recursive_timed_mutex& save_commit_lock() {
+    static std::recursive_timed_mutex lock;
+    return lock;
+}
+
 namespace {
 
 using qilin::rt::fatal;
@@ -77,7 +82,7 @@ constexpr uint32_t kFileOperation = 0, kFileType = 8, kFileName = 28, kFileOffse
 // File types 2 through 5 have fixed names. For types 0 and 1 the game supplies the name.
 constexpr std::string_view kContentNames[] = {"ICON0.PNG", "ICON1.PAM", "PIC1.PNG", "SND0.AT3"};
 constexpr int32_t kResultNext = 0, kResultLast = 1, kResultLastNoConfirm = 2;
-constexpr uint32_t kRecreateNoNoBroken = 1;
+constexpr uint32_t kRecreateYes = 2, kRecreateYesResetOwner = 3;  // (0 and 1, NO and NO_NOBROKEN, save in place)
 constexpr uint64_t kReturnCancel = 1;  // CELL_SAVEDATA_RET_CANCEL: the player backed out
 // The list (CellSaveDataSetList: sort type, order, name prefix), its entries (CellSaveDataDirList) and the answers.
 constexpr uint32_t kListSortType = 0, kListSortOrder = 4, kListPrefix = 8;
@@ -444,7 +449,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
     const uint32_t description = load32(set);  // CellSaveDataStatSet: setParam at 0, reCreateMode at 4, indicator at 8
     const uint32_t recreate = load32(set + 4);
     if (saving) {
-        if ((recreate & 0xff) > kRecreateNoNoBroken || (!last && !exists && !description) ||
+        if ((recreate & 0xffff) > kRecreateYesResetOwner || (!last && !exists && !description) ||
             (description && !guest_span(description, kParamList + 8))) {
             c.r[3] = kErrorParam;
             return;
@@ -453,6 +458,17 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
 
     // The files, one call at a time, until the game says it is done.
     SaveChanges changes(folder);
+    // reCreateMode YES (and YES_RESET_OWNER): the save is made again, its files gone before the game's file calls
+    // write the new ones (refused as a bad parameter before, so a game asking for a fresh save got an error).
+    if (saving && exists && ((recreate & 0xffff) == kRecreateYes || (recreate & 0xffff) == kRecreateYesResetOwner)) {
+        std::error_code listing;
+        for (std::filesystem::directory_iterator it(folder, listing), end; !listing && it != end; it.increment(listing)) {
+            std::error_code kind;
+            if (!it->is_regular_file(kind) || SaveChanges::temporary(it->path().filename())) continue;
+            const std::string file = qilin::utf8_path(it->path().filename());
+            if (file != "PARAM.SFO") changes.remove(file);
+        }
+    }
     bool controller_file_changed = false;
     for (unsigned calls = 0; !last; ++calls) {
         if (calls > 1000) {
@@ -553,6 +569,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             return;
         }
         const auto from = std::chrono::steady_clock::now();
+        const std::lock_guard writing(save_commit_lock());
         if (std::string why; !changes.commit(game().hdd.parent_path() / "save-history" / name, &why)) {
             qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
             c.r[3] = kErrorAccess;

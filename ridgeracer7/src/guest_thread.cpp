@@ -4,6 +4,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -20,9 +21,41 @@
 #endif
 #include <windows.h>
 #include <process.h>
+#else
+#include <signal.h>
 #endif
 
 namespace rr7 {
+
+void use_signal_stack() {
+#if !defined(_WIN32)
+    // (Freed with the thread: the thread_local's destructor first takes the stack out of use.)
+    struct SignalStack {
+        void* memory = nullptr;
+        ~SignalStack() {
+            if (!memory) return;
+            stack_t off{};
+            off.ss_flags = SS_DISABLE;
+            sigaltstack(&off, nullptr);
+            std::free(memory);
+        }
+    };
+    thread_local SignalStack mine;
+    if (mine.memory) return;
+    constexpr size_t kBytes = size_t{64} << 10;
+    const size_t bytes = kBytes > static_cast<size_t>(SIGSTKSZ) ? kBytes : static_cast<size_t>(SIGSTKSZ);
+    void* const memory = std::malloc(bytes);
+    if (!memory) return;  // (the report of a used-up stack is then lost, as before)
+    stack_t on{};
+    on.ss_sp = memory;
+    on.ss_size = bytes;
+    if (sigaltstack(&on, nullptr) != 0) {
+        std::free(memory);
+        return;
+    }
+    mine.memory = memory;
+#endif
+}
 
 namespace {
 
@@ -38,6 +71,7 @@ void* entry(void* arg) {
     ULONG guarantee = 0x10000;
     SetThreadStackGuarantee(&guarantee);
 #endif
+    use_signal_stack();
     (*fn)();
     return {};
 }

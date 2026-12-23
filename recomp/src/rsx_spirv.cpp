@@ -20,6 +20,8 @@ struct Failure {
 };
 [[noreturn]] void refuse(std::string why) { throw Failure{std::move(why)}; }
 
+constexpr unsigned kVertexOutputs = 17, kNoOutput = 0x1F;  // a vertex program's outputs; the output field's "none"
+
 constexpr unsigned kVertexConstants = 468;
 constexpr uint32_t kUniformVariability = 0x1006;
 
@@ -124,8 +126,10 @@ public:
                     constants_low_ = std::min(constants_low_, in.constant), constants_high_ = std::max(constants_high_, in.constant);
                 }
             }
-            if (in.vec_op && in.vec_op != kVecArl && in.vec_result && in.vec_mask) outputs_ |= 1u << in.dest;
-            if (in.sca_op && in.sca_op != kScaBra && in.sca_result && in.sca_mask) outputs_ |= 1u << in.dest;
+            // (Output 0x1F is "no output": a write there is dropped. Another past the 17 outputs is no program's.)
+            if ((in.vec_result || in.sca_result) && in.dest != kNoOutput && in.dest >= kVertexOutputs) refuse(std::format("instruction {}: a write to vertex output {}, which isn't one", i, in.dest));
+            if (in.vec_op && in.vec_op != kVecArl && in.vec_result && in.vec_mask && in.dest != kNoOutput) outputs_ |= 1u << in.dest;
+            if (in.sca_op && in.sca_op != kScaBra && in.sca_result && in.sca_mask && in.dest != kNoOutput) outputs_ |= 1u << in.dest;
             // The clip planes' distances it writes: FOGC's (5) y, z, w for planes 0 to 2, PSZ's (6) for 3 to 5 (x = 8 in a mask).
             if (in.dest == 5 || in.dest == 6) {
                 unsigned mask = 0;
@@ -348,7 +352,9 @@ private:
             if (in.index_const) {
                 const uint32_t a = m.op(OpLoad, ivec4, {address_[in.addr_reg1 ? 1 : 0]});
                 const uint32_t offset = m.op(OpCompositeExtract, i32, {a, in.addr_swizzle});
-                index = m.op(OpIAdd, i32, {index, offset});
+                // Held to the 468 constants, as the RSX's own fetch is: past them, Vulkan without robust access reads
+                // whatever lies there (or faults the device).
+                index = m.ext(i32, GlslSClamp, {m.op(OpIAdd, i32, {index, offset}), m.constant_int(0), m.constant_int(static_cast<int32_t>(kVertexConstants) - 1)});
             }
             const uint32_t ptr = m.type_pointer(kStorageUniform, vec4);
             v = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {constants_, m.constant_int(0), index})});
@@ -419,13 +425,16 @@ private:
                 const uint32_t merged = m.op(OpVectorShuffle, ivec4, {old, value, (mask & 8) ? 4u : 0u, (mask & 4) ? 5u : 1u, (mask & 2) ? 6u : 2u, (mask & 1) ? 7u : 3u});
                 m.emit(OpStore, {var, merged});
             } else {
-                if (in.vec_result) write(outputs_local_[in.dest], vec, in.vec_mask, where);
+                if (in.vec_result && in.dest != kNoOutput) write(outputs_local_[in.dest], vec, in.vec_mask, where);
                 if (in.vec_temp != 0x3F) write(temps_[in.vec_temp & 31], vec, in.vec_mask, where);
             }
         }
         if (sca) {
-            if (in.sca_result) write(outputs_local_[in.dest], sca, in.sca_mask, where);
-            else write(temps_[in.sca_temp], sca, in.sca_mask, where);
+            if (in.sca_result) {
+                if (in.dest != kNoOutput) write(outputs_local_[in.dest], sca, in.sca_mask, where);
+            } else {
+                write(temps_[in.sca_temp], sca, in.sca_mask, where);
+            }
         }
         if (in.cond_update) {
             const uint32_t result = vec ? vec : sca;
@@ -718,11 +727,11 @@ private:
         case kFpRcp: r = splat(m.op(OpFDiv, f32, {one, x(a)})); break;
         case kFpRsq: r = splat(m.ext(f32, GlslInverseSqrt, {m.ext(f32, GlslFAbs, {x(a)})})); break;
         case kFpEx2: r = splat(m.ext(f32, GlslExp2, {x(a)})); break;
-        case kFpLg2: r = splat(m.ext(f32, GlslLog2, {x(a)})); break;
+        case kFpLg2: r = splat(m.ext(f32, GlslLog2, {m.ext(f32, GlslFAbs, {x(a)})})); break;  // (of |x|, as the vertex unit's)
         // DIV and DIVSQ divide by their second source's first component (or its square root), as a scalar: the game computes
         // a length with DP3 into one component and then divides a vector by it (DP3R R1.x, R2, R2; DIVSQR R3.xyz, R2, R1).
         case kFpDiv: r = m.op(OpFDiv, vec4, {a, splat(x(bsrc()))}); break;
-        case kFpDivsq: r = m.op(OpFDiv, vec4, {a, splat(m.ext(f32, GlslSqrt, {x(bsrc())}))}); break;
+        case kFpDivsq: r = m.op(OpFDiv, vec4, {a, splat(m.ext(f32, GlslSqrt, {m.ext(f32, GlslFAbs, {x(bsrc())})}))}); break;
         case kFpNrm: {
             const uint32_t n = m.ext(vec3, GlslNormalize, {xyz(a)});
             r = m.op(OpVectorShuffle, vec4, {n, zero4, 0, 1, 2, 3});

@@ -48,7 +48,7 @@ enum : uint32_t {
 // GLSL.std.450's instructions.
 enum Glsl : uint32_t {
     GlslRound = 1, GlslFAbs = 4, GlslFloor = 8, GlslFract = 10, GlslSin = 13, GlslCos = 14, GlslPow = 26, GlslExp2 = 29, GlslLog2 = 30,
-    GlslSqrt = 31, GlslInverseSqrt = 32, GlslFMin = 37, GlslFMax = 40, GlslFClamp = 43, GlslFma = 50, GlslNormalize = 69,
+    GlslSqrt = 31, GlslInverseSqrt = 32, GlslFMin = 37, GlslFMax = 40, GlslFClamp = 43, GlslSClamp = 45, GlslFma = 50, GlslNormalize = 69,
 };
 
 class Module {

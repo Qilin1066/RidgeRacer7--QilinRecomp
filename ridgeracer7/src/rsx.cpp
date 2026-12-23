@@ -29,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 #include "gcm.hpp"
 #include "rsx_state.hpp"
@@ -588,6 +589,10 @@ void clear(uint32_t mask, uint32_t at) {
     const uint32_t color_address = mask & 0xf0 ? guest_address(surface_location(state(0x0194)), state(0x0210), "a colour surface") : 0, color_pitch = state(0x020c);
     const uint32_t color_value = state(0x1d90), depth_value = state(0x1d8c), depth_pitch = state(0x022c);
     const uint32_t depth_address = mask & 3 ? guest_address(surface_location(state(0x0198)), state(0x0214), "a depth surface") : 0;
+    // (The rows written past the guest's 4 GiB wrapped round to its start, over whatever the game keeps there.)
+    for (const auto& [address, pitch, used] : {std::tuple{color_address, color_pitch, (mask & 0xf0) != 0}, std::tuple{depth_address, depth_pitch, (mask & 3) != 0}})
+        if (used && bottom > y0 && right > x0 && uint64_t{address} + uint64_t{bottom - 1} * pitch + uint64_t{right} * 4 > (uint64_t{1} << 32))
+            fatal("a clear of %ux%u pixels at %08x (pitch %u), which runs off the end of memory (at offset %08x)", right, bottom, address, pitch, at);
     const auto fill = [=] {
         renderer_flush("a clear");
         clear_in_memory(mask, x0, y0, right, bottom, color_address, color_pitch, color_value, depth_address, depth_pitch, depth_value);
@@ -698,8 +703,13 @@ void inline_word(uint32_t index, uint32_t word, uint32_t at) {
     const uint32_t x = (point & 0xffff) + index % width, y = (point >> 16) + index / width;
     const uint32_t dest = guest_address(surface_location(state(0x6188)), state(0x630c), "an inline transfer's surface"), pitch = state(0x6304) >> 16;
     if (index == 0) {
-        const uint32_t from = dest + (point >> 16) * pitch + (point & 0xffff) * 4;
+        const uint64_t start = uint64_t{dest} + uint64_t{point >> 16} * pitch + uint64_t{point & 0xffff} * 4;
         const uint64_t bytes = uint64_t{height - 1} * pitch + uint64_t{width} * 4;
+        // (Each word's address wrapped round past the 4 GiB, written over the start of the game's memory.)
+        if (start + bytes > (uint64_t{1} << 32))
+            fatal("an inline transfer of %ux%u pixels at %08llx (pitch %u), which runs off the end of memory (at offset %08x)", width, height,
+                  static_cast<unsigned long long>(start), pitch, at);
+        const uint32_t from = static_cast<uint32_t>(start);
         if (!g_render.on) {
             renderer_guest_written(from, bytes, "an inline transfer");
         } else {

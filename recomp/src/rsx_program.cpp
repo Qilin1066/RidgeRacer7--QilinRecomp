@@ -337,7 +337,7 @@ std::expected<CgProgram, std::string> parse_cg(std::span<const uint8_t> b, uint3
     const uint32_t profile = read_be32(b.data()), size = read_be32(b.data() + 8), count = read_be32(b.data() + 12), params_at = read_be32(b.data() + 16),
                    program_at = read_be32(b.data() + 20), microcode_size = read_be32(b.data() + 24), microcode_at = read_be32(b.data() + 28);
     p.vertex = profile == 7003;
-    if (size > b.size() || program_at + 40 > size || params_at + uint64_t{count} * 48 > size || uint64_t{microcode_at} + microcode_size > size) return fail("its tables are outside it");
+    if (size > b.size() || uint64_t{program_at} + 40 > size || params_at + uint64_t{count} * 48 > size || uint64_t{microcode_at} + microcode_size > size) return fail("its tables are outside it");
     for (unsigned i = 0; i < (p.vertex ? 6u : 7u); ++i) p.header.push_back(read_be32(b.data() + program_at + 4 * i));
     const auto text = [&](uint32_t at) -> std::string {
         if (at == 0) return "";
@@ -358,7 +358,7 @@ std::expected<CgProgram, std::string> parse_cg(std::span<const uint8_t> b, uint3
         c.direction = read_be32(q + 32);
         c.referenced = read_be32(q + 40) != 0;
         if (embedded) {
-            if (embedded + 4 > size) return fail(std::format("parameter {}'s constants are outside it", c.name));
+            if (uint64_t{embedded} + 4 > size) return fail(std::format("parameter {}'s constants are outside it", c.name));
             const uint32_t n = read_be32(b.data() + embedded);
             if (embedded + 4 + uint64_t{n} * 4 > size) return fail(std::format("parameter {}'s constants are outside it", c.name));
             for (uint32_t k = 0; k < n; ++k) c.embedded.push_back(read_be32(b.data() + embedded + 4 + 4 * k));

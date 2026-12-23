@@ -376,9 +376,9 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     uint32_t logic = 0;
     const bool floating_colour = format == VK_FORMAT_R32_SFLOAT;
     const bool hardware_logic = d.logic && !floating_colour && gpu_->logic_op;
-    // (Blending into a float surface only where the GPU blends that format: R32_SFLOAT's isn't required of a Vulkan device,
-    // and a pipeline that asked for it there was invalid. The RSX itself doesn't blend 32-bit float surfaces.)
-    const bool blend = d.blend && (!d.logic || hardware_logic) && (!floating_colour || float_blend_);
+    // (Never into a 32-bit float surface: the RSX doesn't blend those, whatever SET_BLEND_ENABLE says, and the colour
+    // is written as the program gives it. Blended where the GPU could, the surface took a mix the console never made.)
+    const bool blend = d.blend && (!d.logic || hardware_logic) && !floating_colour;
     bool suppress_writes = false;
     if (d.logic) {
         // Logic operations replace blending. A zero write mask implements NO_OP

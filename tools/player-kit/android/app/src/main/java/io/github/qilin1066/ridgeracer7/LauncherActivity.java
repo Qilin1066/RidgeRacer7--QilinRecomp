@@ -37,7 +37,7 @@ import java.util.List;
 
 // Import the player's PS3 disc and system fonts before building on the device.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_BUILD_LOG = 2, EXPORT_GAME_LOG = 3, EXPORT_PREVIOUS_GAME_LOG = 4;
+    private static final int IMPORT = 1, EXPORT_BUILD_LOG = 2, EXPORT_GAME_LOG = 3, EXPORT_PREVIOUS_GAME_LOG = 4, NOTIFICATIONS = 5;
     // The worker can outlive an Activity. Keep its state on the main thread and send updates to the visible launcher.
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static WeakReference<LauncherActivity> visible = new WeakReference<>(null);
@@ -144,21 +144,28 @@ public final class LauncherActivity extends Activity {
             errorTitle = errorText = null;
         }
     }
+    // A copy or build runs on its own thread with WorkService in the foreground: before, Android could end the app
+    // with it once the player switched app or the screen went off, and the build was lost halfway.
     private boolean beginWork(String status) {
         if (workStatus != null) return false;
         workStatus = status;
         resultStatus = errorTitle = errorText = null;
         update();
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, NOTIFICATIONS);
+        WorkService.start(getApplicationContext(), status);
         return true;
     }
     private static void progress(String status) {
         MAIN.post(() -> {
             workStatus = status;
+            WorkService.progress(status);
             refresh();
         });
     }
     private static void finishWork(String status, String title, String details) {
         MAIN.post(() -> {
+            WorkService.stop();
             workStatus = null;
             resultStatus = status;
             errorTitle = title;

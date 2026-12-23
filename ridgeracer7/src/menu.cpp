@@ -322,6 +322,9 @@ void Menu::close() {
     open_ = opening_ = peek_ = false;
     capture_ = -1;
     drawn_ = false;
+    // Typing in a field (the nickname, the time zone) when the menu closed: no frame is built to end it, so the
+    // on-screen keyboard (iPad, Android) and the desktop's text input stayed on over the game.
+    if (auto* window = static_cast<SDL_Window*>(display_.sdl_window()); window && SDL_TextInputActive(window)) SDL_StopTextInput(window);
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
     wait_release_ = false;
@@ -389,6 +392,9 @@ void Menu::tick() {
     }
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
+    // The menu confirms with the button the game does: circle (the pad's right face) on a console set so, where the
+    // menu took cross and went back with circle, the game's opposite (a "back" could press Quit).
+    ImGui::GetIO().ConfigNavSwapGamepadButtons = s_.enter_button == "circle";
     ImGui::NewFrame();
     if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
@@ -426,7 +432,10 @@ void Menu::draw_frame_times() {
         ImGui::Text("worst %.1f ms", s.worst_ms);
         std::array<float, 240> samples;
         const auto recent = t.recent(samples);
-        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
+        // Scaled to the frames shown (a fixed 0-50 ms drew 120 and 240 frames a second as a flat line along the bottom).
+        float top = static_cast<float>(2.0 * s.average_ms);
+        for (const float ms : recent) top = std::max(top, 1.25f * ms);
+        ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, std::max(top, 4.0f), ImVec2(240.0f, 48.0f));
     }
     if (const double hz = display_.refresh_hz(); hz > 0) ImGui::Text("display %.2f Hz", hz);
     ImGui::End();
@@ -546,7 +555,7 @@ void Menu::draw_menu() {
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
         ImGui::TextUnformatted("Quit Ridge Racer 7? Progress since the game last saved is lost.");
         if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
-            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::IsKeyPressed(s_.enter_button == "circle" ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight, false))
             ImGui::CloseCurrentPopup();
         ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
         ImGui::SameLine();
@@ -581,9 +590,19 @@ void Menu::controls_page() {
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
+    // (Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.)
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s", name ? name : "A controller");
+        const std::string shown = name ? name : "A controller";
+        int same = 0, place = 0;
+        for (int j = 0; j < n; ++j) {
+            const char* other = SDL_GetGamepadNameForID(ids[j]);
+            if ((other ? std::string(other) : std::string("A controller")) != shown) continue;
+            ++same;
+            if (j <= i) place = same;
+        }
+        if (same > 1) ImGui::BulletText("%s (%d)", shown.c_str(), place);
+        else ImGui::BulletText("%s", shown.c_str());
     }
     // (Every one plays, together: it said only the first did.)
     if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
@@ -670,10 +689,21 @@ void Menu::controls_page() {
         ImGui::EndTable();
     }
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
-    if (ImGui::Button("Back to the defaults")) {
-        s_.controls = default_settings().controls;
-        controls_changed_ = true;
-        note_.clear();
+    // Asked first: one press put every binding back, with no way to undo it.
+    if (ImGui::Button("Back to the defaults")) ImGui::OpenPopup("Back to the defaults?");
+    if (ImGui::BeginPopupModal("Back to the defaults?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Put every control back to its default inputs? The ones you set are lost.");
+        if (ImGui::Button("Keep mine") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Back to the defaults##yes")) {
+            s_.controls = default_settings().controls;
+            controls_changed_ = true;
+            note_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("The face buttons are where they sit on the DualShock (cross is an Xbox pad's A). LT and RT give L2 and R2 "
@@ -684,7 +714,10 @@ void Menu::controls_page() {
 
 void Menu::display_page() {
     bool original = bool(s_.enhanced_display);
-    if (ImGui::Checkbox("Original", &original)) set_original_display(s_, original);
+    if (ImGui::Checkbox("Original", &original)) {
+        set_original_display(s_, original);
+        set_draw_distance_patch(s_.draw_distance);  // (live, as the menu's own choice of it is)
+    }
     if (original) {
         ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings. (The render resolution and the "
                            "widescreen shape stay as the game started with them; Original isn't kept: the next start is "

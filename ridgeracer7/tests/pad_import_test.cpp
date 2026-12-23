@@ -98,6 +98,13 @@ int main() {
     now = 10000;
     check(call("cellPadGetDataExtra", {0, capability, packet}) == 0 && get32(capability) == 0 &&
           get32(packet) == 24 && button(24) == 0 && button(25) == 0, "sensor refresh and standard extra fields");
+    // A button pressed and let go between two reads: reported once, then let go.
+    state.digital1 = 0x0010;
+    rr7::set_pad_state(state);
+    state.digital1 = 0;
+    rr7::set_pad_state(state);
+    check(call(data, {0, packet}) == 0 && get32(packet) == 24 && (button(2) & 0x0010), "a tap between reads is reported");
+    check(call(data, {0, packet}) == 0 && get32(packet) == 24 && !(button(2) & 0x0010), "and let go at the next read");
     check(call(end) == 0 && call(init, {1}) == 0 && call(data, {0, packet}) == 0 && get32(packet) == 8,
           "reinitialization resets port settings");
     check(call(data, {1, packet}) == 0x80121107, "permitted port range is distinct from configured max");

@@ -37,6 +37,9 @@ std::array<uint32_t, kPorts> g_settings;
 bool g_changed_assignment = false;
 bool g_report_again = false;
 PadState g_state;
+// The buttons pressed since the game last read them (g_mutex): a press and release between two of its reads (the
+// window's loop runs two to four times a read at 120 to 240 Hz) is reported once, where it was never seen.
+uint16_t g_tapped1 = 0, g_tapped2 = 0;
 std::array<uint16_t, 24> g_last_report;
 uint64_t g_last_sensor_time = 0;
 
@@ -160,8 +163,9 @@ void pad_report(uint32_t data) {
     const uint32_t length = sensor ? 24 : (settings & kPress) ? 20 : 8;
     std::array<uint16_t, 24> button{};
     button[1] = static_cast<uint16_t>(0x70u | (length / 2));
-    button[2] = g_state.digital1;
-    button[3] = g_state.digital2;
+    button[2] = static_cast<uint16_t>(g_state.digital1 | g_tapped1);
+    button[3] = static_cast<uint16_t>(g_state.digital2 | g_tapped2);
+    g_tapped1 = g_tapped2 = 0;
     button[4] = g_state.right_x;
     button[5] = g_state.right_y;
     button[6] = g_state.left_x;
@@ -221,6 +225,7 @@ void cellPadClearBuf(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     if (!connected(c, static_cast<uint32_t>(c.r[3]))) return;
     g_report_again = true;
+    g_tapped1 = g_tapped2 = 0;  // (the presses held for the next read go with the buffer)
     c.r[3] = kOk;
 }
 
@@ -278,6 +283,8 @@ constexpr NativeImport kImports[] = {
 
 void set_pad_state(const PadState& state) {
     const std::lock_guard lock(g_mutex);
+    g_tapped1 = static_cast<uint16_t>(g_tapped1 | (state.digital1 & ~g_state.digital1));
+    g_tapped2 = static_cast<uint16_t>(g_tapped2 | (state.digital2 & ~g_state.digital2));
     g_state = state;
 }
 

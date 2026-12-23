@@ -71,12 +71,14 @@ int main() {
         rr7::Settings display;
         display.render_resolution = 3;
         display.anisotropy = 8;
+        display.draw_distance = 16;
         const std::string saved = rr7::settings_text(display);
         rr7::set_original_display(display, true);
         check(display.render_resolution == 1 && display.anisotropy == 1, "Original uses native resolution and filtering");
+        check(display.draw_distance == 1, "Original draws the game's own distance");
         check(rr7::settings_text(display) == saved, "Original does not change the saved picture settings");
         rr7::set_original_display(display, false);
-        check(display.render_resolution == 3 && display.anisotropy == 8, "leaving Original restores the enhanced settings");
+        check(display.render_resolution == 3 && display.anisotropy == 8 && display.draw_distance == 16, "leaving Original restores the enhanced settings");
     }
     test_cross_game_settings();
     // ---- The file ----

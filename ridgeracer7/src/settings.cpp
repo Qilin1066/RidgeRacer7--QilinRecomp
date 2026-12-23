@@ -327,6 +327,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_ratio = "16:9";
         s.hud = Settings{}.hud;
         s.hud_placement = "original";
+        s.draw_distance = 1;  // (the game's own scenery: a comparison with 16x scenery wasn't one)
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
@@ -343,6 +344,7 @@ void set_original_display(Settings& s, bool original) {
     s.aspect_ratio = enhanced->aspect_ratio;
     s.hud = enhanced->hud;
     s.hud_placement = enhanced->hud_placement;
+    s.draw_distance = enhanced->draw_distance;
 }
 
 // Expand preset keys from older settings files.

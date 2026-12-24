@@ -109,8 +109,15 @@ EndOnExit::~EndOnExit() {
     retire_where();
 }
 
+// What a thread is doing on its way into a native call and back out of it, for RR7_PROFILE's samples: without these, that
+// time was put down to the import's stub (the last of the game's instructions to touch memory), which looked like the
+// import's own cost.
+constexpr const char* kRingingTheRsx = "the RSX's check at a call (rsx_poke)";
+constexpr const char* kBackOnACore = "taking a core back, or giving way, after a call";
+
 void thread_enters(const char* what, uint32_t number, uint32_t from) {
     ++t_native_depth;
+    if (t_where) t_where->number.store(0, std::memory_order_relaxed), t_where->what.store(kRingingTheRsx, std::memory_order_relaxed);
     rsx_poke();  // (the RSX may be waiting for a word this thread has just written: put, a label)
     if (!t_where) return;
     t_where->number.store(number, std::memory_order_relaxed);
@@ -140,12 +147,13 @@ void set_current_cpu(const Cpu* cpu) {
 const Cpu* current_cpu() { return t_cpu; }
 
 void thread_leaves() {
-    if (t_where) t_where->what.store(nullptr, std::memory_order_relaxed);
+    if (t_where) t_where->number.store(0, std::memory_order_relaxed), t_where->what.store(kBackOnACore, std::memory_order_relaxed);
     // Back to the game's code: on a token (a wait gives it up and takes it back itself; this is only in case one didn't),
     // and giving way to a thread of better priority waiting for one, as the console would have when it became ready. Not
     // inside another native call (the game's function a handler calls back): the handler may hold a lock of its own.
     take_core();
     if (--t_native_depth == 0) switch_point();
+    if (t_where) t_where->what.store(nullptr, std::memory_order_relaxed);
 }
 
 void log_guest_threads() {
@@ -247,6 +255,19 @@ void walk_callers(const Cpu& cpu, uint32_t top, uint32_t (&callers)[3]) {
     }
 }
 
+// A sample's place inside a call, by name: a system call's number and name, or the native call's (an import's).
+std::string call_name(uint64_t place) {
+    char text[160];
+    if (place & kNumbered) {
+        const uint32_t number = static_cast<uint32_t>(place);
+        const qilin::SystemCallName* name = qilin::system_call_name(number);
+        std::snprintf(text, sizeof text, "system call %u (%.*s)", number, name ? static_cast<int>(name->name.size()) : 1, name ? name->name.data() : "?");
+    } else {
+        std::snprintf(text, sizeof text, "%s", reinterpret_cast<const char*>(place & ~kSystemCall));
+    }
+    return text;
+}
+
 void sum_hitch(const Hitch& h) {
     // By thread: its samples in the gap, and by place.
     std::map<uint32_t, std::map<uint64_t, uint32_t>> places;
@@ -276,9 +297,9 @@ void sum_hitch(const Hitch& h) {
         std::vector<std::pair<uint64_t, uint32_t>> top(by_place.begin(), by_place.end());
         std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
         std::string line;
-        for (size_t i = 0; i < top.size() && i < 5; ++i) {
-            char part[96];
-            if (top[i].first & kSystemCall) std::snprintf(part, sizeof part, "%s%u in a call", i ? ", " : "", top[i].second);
+        for (size_t i = 0; i < top.size() && i < 8; ++i) {
+            char part[224];
+            if (top[i].first & kSystemCall) std::snprintf(part, sizeof part, "%s%u in %s", i ? ", " : "", top[i].second, call_name(top[i].first).c_str());
             else std::snprintf(part, sizeof part, "%s%u in %08x", i ? ", " : "", top[i].second, static_cast<uint32_t>(top[i].first));
             line += part;
         }
@@ -414,16 +435,11 @@ void profile_report() {
         std::vector<std::pair<uint64_t, uint64_t>> top(places.begin(), places.end());
         std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
         std::string line;
-        for (size_t i = 0; i < top.size() && i < 6; ++i) {
+        for (size_t i = 0; i < top.size() && i < 12; ++i) {
             char part[160];
             const double share = 100.0 * static_cast<double>(top[i].second) / static_cast<double>(total);
-            if ((top[i].first & kSystemCall) && (top[i].first & kNumbered)) {
-                const uint32_t number = static_cast<uint32_t>(top[i].first);
-                const qilin::SystemCallName* name = qilin::system_call_name(number);
-                std::snprintf(part, sizeof part, "%s%.0f%% in system call %u (%.*s)", i ? ", " : "", share, number, name ? static_cast<int>(name->name.size()) : 1,
-                              name ? name->name.data() : "?");
-            } else if (top[i].first & kSystemCall)
-                std::snprintf(part, sizeof part, "%s%.0f%% in %s", i ? ", " : "", share, reinterpret_cast<const char*>(top[i].first & ~kSystemCall));
+            if (top[i].first & kSystemCall)
+                std::snprintf(part, sizeof part, "%s%.0f%% in %s", i ? ", " : "", share, call_name(top[i].first).c_str());
             else if (top[i].first)
                 std::snprintf(part, sizeof part, "%s%.0f%% in %08x", i ? ", " : "", share, static_cast<uint32_t>(top[i].first));
             else

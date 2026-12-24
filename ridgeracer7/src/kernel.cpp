@@ -176,11 +176,14 @@ std::atomic<bool> g_profiling{false};
 }  // namespace
 
 void start_profile() {
-    if (!std::getenv("RR7_PROFILE")) return;
+    // (As the host's threads are: RR7_PROFILE=0 is off, and <first>-<last> samples only between those flips. The guest's
+    // threads were sampled the whole run whatever the range, so a hitch's flips were lost among the rest.)
+    if (!profile_asked()) return;
     g_profiling = true;
     std::thread([] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (!profile_in_window()) continue;
             std::vector<std::pair<uint32_t, uint64_t>> seen;
             {
                 const std::lock_guard lock(g_where_mutex);
@@ -209,10 +212,18 @@ void profile_report() {
     if (!g_profiling) return;
     host_profile_report();
     const std::lock_guard lock(g_profile_mutex);
+    // (A thread sampled for under a fortieth of the longest-lived one's samples is left out: one that lived half a second
+    // of a 20 s run, or a few milliseconds of a short RR7_PROFILE=<first>-<last> range, where a fixed 500 left out all.)
+    uint64_t most = 0;
     for (const auto& [thread, places] : g_profile) {
         uint64_t total = 0;
         for (const auto& [place, n] : places) total += n;
-        if (total < 500) continue;  // (a thread that lived half a second or less)
+        most = std::max(most, total);
+    }
+    for (const auto& [thread, places] : g_profile) {
+        uint64_t total = 0;
+        for (const auto& [place, n] : places) total += n;
+        if (total * 40 < most) continue;
         std::vector<std::pair<uint64_t, uint64_t>> top(places.begin(), places.end());
         std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
         std::string line;

@@ -228,6 +228,13 @@ std::string host_place([[maybe_unused]] uintptr_t pc) {
 
 void profile_flip(uint64_t flip) { g_flip.store(flip, std::memory_order_relaxed); }
 
+bool profile_asked() { return asked(); }
+
+bool profile_in_window() {
+    const uint64_t flip = g_flip.load(std::memory_order_relaxed);
+    return flip >= g_first && flip <= g_last;
+}
+
 void host_profile_report() {
 #ifdef RR7_HOST_PROFILE
     if (!asked()) return;

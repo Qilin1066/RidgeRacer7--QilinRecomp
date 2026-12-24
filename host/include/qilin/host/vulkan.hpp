@@ -69,6 +69,9 @@ struct Gpu {
     // D32_SFLOAT attachment too (where Vulkan's own unit follows each primitive's largest depth exponent: half of it below
     // 0.5, a quarter below 0.25). depth_bias_exact: exactly 2^-24 (otherwise at most twice that). QILIN_NO_DEPTH_BIAS_CONTROL=1: off.
     bool depth_bias_unorm = false, depth_bias_exact = false;
+    // VK_KHR_maintenance5: a point drawn by a vertex program that writes no point size is 1 pixel (the RSX's own size
+    // when nothing sets one); without it Vulkan leaves that size undefined.
+    bool maintenance5 = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // BC1-7 compressed images sampled by the device (textureCompressionBC: every desktop GPU, few phones'). QILIN_NO_BC=1: off.

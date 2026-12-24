@@ -472,6 +472,19 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
             }
         }
     }
+    // Optional: points whose vertex program writes no size are drawn 1 pixel wide (see Gpu::maintenance5). The game's
+    // point lists come from programs that write none, which Vulkan otherwise leaves undefined (a validation error).
+    VkPhysicalDeviceMaintenance5FeaturesKHR fm5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    if (has_extension(g.physical, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fm5};
+        vkGetPhysicalDeviceFeatures2(g.physical, &q);
+        if (fm5.maintenance5) {
+            g.maintenance5 = true;
+            fm5.pNext = f13.pNext;
+            f13.pNext = &fm5;
+            dext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        }
+    }
 #if defined(__APPLE__)
     if (has_extension(g.physical, "VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
 #endif

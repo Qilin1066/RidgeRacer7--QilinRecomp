@@ -143,6 +143,10 @@ void log_guest_threads();
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
 void profile_flip(uint64_t flip);
+// Whether RR7_PROFILE asks for sampling (1 or a range; unset, empty and 0 don't), and whether the flip now is within
+// its range (always, for 1): the guest threads' sampler (kernel.cpp) keeps to the same flips as the host's.
+bool profile_asked();
+bool profile_in_window();
 void host_profile_report();
 // A host address's function and source line, where the program has symbols (Windows on x64); else empty.
 std::string host_place(uintptr_t pc);

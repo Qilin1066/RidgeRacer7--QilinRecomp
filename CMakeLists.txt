@@ -657,8 +657,11 @@ target_link_libraries(ridgeracer7_window PUBLIC ridgeracer7_machine qilin_host q
 target_compile_definitions(ridgeracer7_window PRIVATE RIDGERACER7_VERSION="${PROJECT_VERSION}")
 qilin_game_target(ridgeracer7_machine)
 qilin_game_target(ridgeracer7_window)
+# Structures written {sType} with the rest zeroed: on the sources, so it comes after qilin_warnings' -Wextra (a target
+# option comes before it, and Clang's -Wextra turned it back on; GCC kept it).
 if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_window PRIVATE -Wno-missing-field-initializers)
+    set_source_files_properties(ridgeracer7/src/menu.cpp ridgeracer7/src/main.cpp ridgeracer7/tests/rsx_bench.cpp
+                                PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
@@ -669,9 +672,6 @@ target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
 if(WIN32)
     target_link_libraries(ridgeracer7_rsx_bench PRIVATE dbghelp)
-endif()
-if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 # Blend constants (on the CPU), then polygon offset drawn on the GPU into a float depth image and read back
 # (tests/draw_state_test.cpp): with and without
@@ -772,9 +772,6 @@ target_link_libraries(ridgeracer7_main PUBLIC ridgeracer7_machine ridgeracer7_wi
 # (The version for the log's first line, main.cpp's set_build: in the kit's library too, built with the release.)
 target_compile_definitions(ridgeracer7_main PRIVATE RIDGERACER7_VERSION="${PROJECT_VERSION}")
 qilin_game_target(ridgeracer7_main)
-if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_main PRIVATE -Wno-missing-field-initializers)
-endif()
 set(QILIN_GEN_DIR "" CACHE PATH "The folder `qilin lift <game> --out` wrote: the lifted code of your own copy")
 if(QILIN_PLAYER_KIT AND QILIN_GEN_DIR)
     message(FATAL_ERROR "the player kit is built without lifted code: leave QILIN_GEN_DIR empty")

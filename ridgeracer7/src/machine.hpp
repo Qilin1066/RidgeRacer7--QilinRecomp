@@ -69,6 +69,7 @@ std::span<const NativeImport> audio_imports();  // audio.cpp
 std::span<const NativeImport> np_imports();  // np.cpp
 std::span<const NativeImport> net_imports();  // net.cpp
 std::span<const NativeImport> fs_imports();  // fs.cpp
+void fs_report();  // the file calls' reads and waits for one another, at a timed run's end (fs.cpp)
 // Downloadable content the game names by its EDAT file (title.hpp, "Downloadable content"): the host's file to read in
 // its place (the copy RPCS3 decrypted), or the file system's error for the path. Stops the game, saying what to do, if
 // the content is there but still encrypted. fs.cpp.

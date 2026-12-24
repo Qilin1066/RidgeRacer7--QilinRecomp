@@ -803,6 +803,8 @@ int main(int argc, char** argv) {
             rr7::profile_report();
             rr7::spu_report();
             rr7::rsx_report();
+            rr7::fs_report();
+            qilin::rt::log_write_report();
             rr7::trace::write();
             finish_saves();
             qilin::rt::log("stopped: RR7_SECONDS's %s seconds are over, at flip %llu", seconds, static_cast<unsigned long long>(flips.load()));

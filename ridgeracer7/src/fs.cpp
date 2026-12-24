@@ -25,6 +25,7 @@
 #include <chrono>
 #include <initializer_list>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -80,12 +81,72 @@ struct Handle {
     size_t next = 0;
     stdfs::path path;
     bool readable = true, writable = false, read_only = true;
+    bool reserved = false;  // given to an open still making its file (outside the table's lock), not yet open
 };
 // A development aid: with RR7_FILES in the environment, every file opened and every read is logged.
 const bool g_trace = std::getenv("RR7_FILES") != nullptr;
-std::mutex g_mutex;
-std::set<std::string> g_unreadable;  // the read-only mounts' paths the game failed to open, each logged once (g_mutex)
-std::vector<Handle> g_handles(256);  // by descriptor; 0 to 2 are never given (the console's own)
+// The locks. A descriptor's own (g_file_locks) is held through its call's host I/O, so that calls on one file run one
+// after another (a seek and the read after it, a close waiting for a read under way) and another file's never wait for
+// it: a 2 MB load of RR7.DAT held a film's 64 KB read behind it for 1.5 s on a busy disk, with one lock over every
+// file. The table's (g_table) is held only to find, take or give a descriptor, never across host I/O. A descriptor's
+// lock is always taken before the table's. A descriptor in use is changed only with its own lock held (close, closedir),
+// so its Handle can be read with that lock alone once the table has said it is open.
+constexpr size_t kDescriptors = 256;
+// What the locks cost (fs_report, at a timed run's end): how often and how long a call waited for another thread's, and
+// the longest wait with what was ahead of it.
+struct LockStats {
+    std::atomic<uint64_t> reads{0}, read_bytes{0}, read_ns{0}, disk_ns{0}, publish_ns{0}, waits{0}, wait_ns{0}, worst_ns{0};
+    std::mutex worst_mutex;  // (the worst wait's details: taken only after a wait)
+    uint32_t worst_thread = 0, worst_ahead_thread = 0;
+    uint64_t worst_bytes = 0, worst_ahead_bytes = 0;
+    const char* worst_call = "";
+    const char* worst_ahead_call = "";
+    const char* worst_lock = "";
+} g_lock_stats;
+struct TimedMutex {
+    std::mutex mutex;
+    // (Under `mutex`.) The last call to let it go: what a wait was behind.
+    uint32_t last_thread = 0;
+    uint64_t last_bytes = 0;
+    const char* last_call = "";
+};
+TimedMutex g_table;
+std::array<TimedMutex, kDescriptors> g_file_locks;
+// A lock taken, the wait timed; `bytes` is the call's own (a read's or write's), said if another thread's call made it wait.
+class FileLock {
+public:
+    FileLock(TimedMutex& m, const char* call, uint64_t bytes) : m_(m), lock_(m.mutex, std::defer_lock), call_(call), bytes_(bytes) {
+        if (lock_.try_lock()) return;
+        const auto asked = std::chrono::steady_clock::now();
+        lock_.lock();
+        const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - asked).count());
+        const char* const which = &m == &g_table ? "the descriptors' table" : "the file's own lock";
+        LockStats& s = g_lock_stats;
+        ++s.waits, s.wait_ns += waited;
+        {
+            const std::lock_guard worst(s.worst_mutex);
+            if (waited > s.worst_ns.load()) {
+                s.worst_ns = waited, s.worst_thread = current_thread(), s.worst_bytes = bytes, s.worst_call = call, s.worst_lock = which;
+                s.worst_ahead_thread = m.last_thread, s.worst_ahead_bytes = m.last_bytes, s.worst_ahead_call = m.last_call;
+            }
+        }
+        if (g_trace && waited >= 1'000'000)
+            qilin::rt::log("(files) thread %08x's %s of %llu bytes waited %.1f ms for %s (behind thread %08x's %s of %llu bytes)", current_thread(), call,
+                           static_cast<unsigned long long>(bytes), static_cast<double>(waited) / 1e6, which, m.last_thread, m.last_call,
+                           static_cast<unsigned long long>(m.last_bytes));
+    }
+    ~FileLock() { m_.last_thread = current_thread(), m_.last_bytes = bytes_, m_.last_call = call_; }
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+
+private:
+    TimedMutex& m_;
+    std::unique_lock<std::mutex> lock_;
+    const char* call_;
+    uint64_t bytes_;
+};
+std::set<std::string> g_unreadable;  // the read-only mounts' paths the game failed to open, each logged once (g_table)
+std::vector<Handle> g_handles(kDescriptors);  // by descriptor; 0 to 2 are never given (the console's own)
 
 struct Resolved {
     stdfs::path host;
@@ -270,13 +331,22 @@ int64_t length_host(std::FILE* file) {
 // it, where EFAULT is the answer).
 bool fits(uint32_t address, uint64_t bytes) { return address && bytes <= (uint64_t{1} << 32) - address; }
 
-uint32_t free_descriptor() {
+// A free descriptor, reserved; 0 if none. g_table held.
+uint32_t reserve_descriptor() {
     for (uint32_t fd = 3; fd < g_handles.size(); ++fd)
-        if (!g_handles[fd].file && !g_handles[fd].directory) return fd;
+        if (Handle& h = g_handles[fd]; !h.file && !h.directory && !h.reserved) {
+            h = Handle{};
+            h.reserved = true;
+            return fd;
+        }
     return 0;
 }
+// A descriptor's lock, for a call on it; nullptr for a number never given (EBADF).
+TimedMutex* file_lock(uint64_t fd) { return fd >= 3 && fd < kDescriptors ? &g_file_locks[fd] : nullptr; }
+// An open file's or directory's handle, its descriptor's lock held (so that it stays open); nullptr if it isn't one.
 Handle* handle(uint64_t fd, bool directory) {
     if (fd < 3 || fd >= g_handles.size()) return nullptr;
+    const FileLock table(g_table, "look-up", 0);
     Handle& h = g_handles[fd];
     if (directory ? !h.directory : !h.file) return nullptr;
     return &h;
@@ -313,8 +383,11 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         c.r[3] = content.error;
         return;
     }
-    const std::lock_guard lock(g_mutex);
-    const uint32_t fd = free_descriptor();
+    uint32_t fd = 0;
+    {
+        const FileLock table(g_table, "open", 0);
+        fd = reserve_descriptor();
+    }
     if (!fd) {
         c.r[3] = kEmfile;
         return;
@@ -325,10 +398,13 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         fatal("cellFsOpen(%s): the host won't open %s (%s): check that the file can be read, and that no other program has it locked",
               path.c_str(), qilin::utf8_path(content.plain).c_str(), std::strerror(failed));
     }
-    Handle& h = g_handles[fd];
-    h = Handle{};
-    h.file = file;
-    h.path = content.plain;
+    {
+        const FileLock table(g_table, "open", 0);
+        Handle& h = g_handles[fd];
+        h = Handle{};
+        h.file = file;
+        h.path = content.plain;
+    }
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s (content: %s) -> %u", path.c_str(), qilin::utf8_path(content.plain).c_str(), fd);
     c.r[3] = kOk;
@@ -378,16 +454,23 @@ void cellFsOpen(Cpu& c) {
         return;
     }
     // Reserve a descriptor before any creation/truncation: a failed open
-    // must not change the file when the descriptor table is full.
-    const std::lock_guard lock(g_mutex);
-    const uint32_t fd = free_descriptor();
+    // must not change the file when the descriptor table is full. (The host's open, which can take a while on a busy
+    // disk, is made with the descriptor reserved and the table free for other threads' calls.)
+    uint32_t fd = 0;
+    {
+        const FileLock table(g_table, "open", 0);
+        fd = reserve_descriptor();
+    }
     if (!fd) {
         c.r[3] = kEmfile;
         return;
     }
     std::FILE* file = open_regular(where.host, flags);
+    const int failed = errno;
+    const FileLock table(g_table, "open", 0);
+    Handle& h = g_handles[fd];
+    h = Handle{};
     if (!file) {
-        const int failed = errno;
         // The disc's files are always there on a console: one missing or unreadable here (an incomplete copy, a file a
         // cloud drive hasn't downloaded) leaves the game asking for it again and again behind a black window, with nothing
         // else in the log (GitHub issue 2). Said once a file.
@@ -396,8 +479,6 @@ void cellFsOpen(Cpu& c) {
         c.r[3] = file_error(failed);
         return;
     }
-    Handle& h = g_handles[fd];
-    h = Handle{};
     h.file = file;
     h.path = where.host;
     h.readable = access != kWriteOnly;
@@ -411,16 +492,21 @@ void cellFsOpen(Cpu& c) {
 // cellFsClose(descriptor)
 void cellFsClose(Cpu& c) {
     const ScopedBlocking blocking;
-    const std::lock_guard lock(g_mutex);
-    Handle* h = handle(c.r[3], false);
-    if (!h) {
-        c.r[3] = kEbadf;
-        return;
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "close", 0);  // (after a read or write under way on it)
+    std::FILE* file = nullptr;
+    {
+        const FileLock table(g_table, "close", 0);
+        Handle& h = g_handles[c.r[3]];
+        if (!h.file) {
+            c.r[3] = kEbadf;
+            return;
+        }
+        file = h.file;
+        h = Handle{};
     }
-    const int closed = std::fclose(h->file);
-    const auto result = closed ? file_error(errno) : kOk;
-    *h = Handle{};
-    c.r[3] = result;
+    c.r[3] = std::fclose(file) ? file_error(errno) : kOk;
 }
 
 // cellFsRead(descriptor, buffer, bytes, uint64_t* read)
@@ -429,9 +515,10 @@ void cellFsRead(Cpu& c) {
     const uint64_t bytes = c.r[5];
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host reads: before the lock, so taken back after it)
-    // Keep the handle alive through the read, as write and seek do. Another
-    // guest thread may close it while this thread waits for renderer access.
-    const std::lock_guard lock(g_mutex);
+    // Keep the handle alive through the read, as write and seek do (the descriptor's own lock: a close waits for it).
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "read", bytes);
     Handle* h = handle(c.r[3], false);
     if (!h || !h->readable) {
         c.r[3] = kEbadf;
@@ -443,6 +530,7 @@ void cellFsRead(Cpu& c) {
         return;
     }
     const int64_t from = g_trace ? tell_host(file) : 0;
+    const auto reading = std::chrono::steady_clock::now();
     // Read from disk without holding the renderer's lock. Fence earlier draws and hold the lock only
     // while publishing the bytes that were actually read into guest memory.
     std::array<uint8_t, 64 * 1024> staging;
@@ -450,7 +538,10 @@ void cellFsRead(Cpu& c) {
     uint64_t result = kOk;
     do {
         const size_t wanted = std::min(staging.size(), static_cast<size_t>(bytes) - got);
+        const auto disk_from = std::chrono::steady_clock::now();
         const size_t read = std::fread(staging.data(), 1, wanted, file);
+        const auto disk_to = std::chrono::steady_clock::now();
+        g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
         if (std::ferror(file)) {
             result = file_error(errno);
             std::clearerr(file);
@@ -460,9 +551,12 @@ void cellFsRead(Cpu& c) {
             const RendererGuestWrite write(address, read);
             std::memcpy(guest_memory() + address, staging.data(), read);
             got += read;
+            g_lock_stats.publish_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - disk_to).count());
         }
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
+    ++g_lock_stats.reads, g_lock_stats.read_bytes += got;
+    g_lock_stats.read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - reading).count());
     if (g_trace) qilin::rt::log("(files) thread %08x read %u: %llu bytes at %lld to %08x, got %zu", current_thread(), static_cast<uint32_t>(c.r[3]), static_cast<unsigned long long>(bytes), static_cast<long long>(from), buffer, got);
     if (out) store64(out, got);
     c.r[3] = result;
@@ -474,7 +568,9 @@ void cellFsWrite(Cpu& c) {
     const uint64_t bytes = c.r[5];
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;  // (the core token, while the host writes)
-    const std::lock_guard lock(g_mutex);
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "write", bytes);
     Handle* h = handle(c.r[3], false);
     if (!h || !h->writable) {
         c.r[3] = kEbadf;
@@ -506,7 +602,9 @@ void cellFsLseek(Cpu& c) {
     const uint32_t whence = static_cast<uint32_t>(c.r[5]), out = static_cast<uint32_t>(c.r[6]);
     if (out && !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;
-    const std::lock_guard lock(g_mutex);
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "seek", 0);
     Handle* h = handle(c.r[3], false);
     if (!h) {
         c.r[3] = kEbadf;
@@ -527,7 +625,9 @@ void cellFsFstat(Cpu& c) {
     const uint32_t out = static_cast<uint32_t>(c.r[4]);
     if (!fits(out, 52)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;
-    const std::lock_guard lock(g_mutex);
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "fstat", 0);
     Handle* h = handle(c.r[3], false);
     if (!h) h = handle(c.r[3], true);
     if (!h) {
@@ -598,8 +698,8 @@ void cellFsOpendir(Cpu& c) {
     }
     if (contents)
         qilin::rt::log("the game lists %s: %zu downloadable content file(s): %s%s", path.c_str(), contents, content.c_str(), contents > 8 ? ", ..." : "");
-    const std::lock_guard lock(g_mutex);
-    const uint32_t fd = free_descriptor();
+    const FileLock table(g_table, "opendir", 0);
+    const uint32_t fd = reserve_descriptor();
     if (!fd) {
         c.r[3] = kEmfile;
         return;
@@ -616,7 +716,9 @@ void cellFsReaddir(Cpu& c) {
     // (The entry's 258 bytes inside the guest's 4 GiB, as every other call's pointers are checked.)
     if (!fits(entry, 258) || !fits(out, 8)) { c.r[3] = kEfault; return; }
     const ScopedBlocking blocking;
-    const std::lock_guard lock(g_mutex);
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "readdir", 0);
     Handle* h = handle(c.r[3], true);
     if (!h) {
         c.r[3] = kEbadf;
@@ -647,13 +749,16 @@ void cellFsReaddir(Cpu& c) {
 
 // cellFsClosedir(descriptor)
 void cellFsClosedir(Cpu& c) {
-    const std::lock_guard lock(g_mutex);
-    Handle* h = handle(c.r[3], true);
-    if (!h) {
+    TimedMutex* const own = file_lock(c.r[3]);
+    if (!own) { c.r[3] = kEbadf; return; }
+    const FileLock lock(*own, "closedir", 0);
+    const FileLock table(g_table, "closedir", 0);
+    Handle& h = g_handles[c.r[3]];
+    if (!h.directory) {
         c.r[3] = kEbadf;
         return;
     }
-    *h = Handle{};
+    h = Handle{};
     c.r[3] = kOk;
 }
 
@@ -699,6 +804,18 @@ constexpr NativeImport kImports[] = {
 }  // namespace
 
 std::span<const NativeImport> fs_imports() { return kImports; }
+
+void fs_report() {
+    LockStats& s = g_lock_stats;
+    const auto ms = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+    const std::lock_guard worst(s.worst_mutex);
+    qilin::rt::log("files: %llu reads (%llu MB, %.0f ms reading: %.0f ms from the disk, %.0f ms into guest memory); a file call waited %llu times for "
+                   "another thread's (%.0f ms in all), at worst %.1f ms (thread %08x's %s of %llu bytes, for %s, behind thread %08x's %s of %llu bytes)",
+                   static_cast<unsigned long long>(s.reads.load()), static_cast<unsigned long long>(s.read_bytes.load() >> 20), ms(s.read_ns.load()),
+                   ms(s.disk_ns.load()), ms(s.publish_ns.load()), static_cast<unsigned long long>(s.waits.load()), ms(s.wait_ns.load()), ms(s.worst_ns.load()),
+                   s.worst_thread, s.worst_call, static_cast<unsigned long long>(s.worst_bytes), s.worst_lock, s.worst_ahead_thread, s.worst_ahead_call,
+                   static_cast<unsigned long long>(s.worst_ahead_bytes));
+}
 
 ContentFile find_content(const std::string& path) {
     const Resolved where = resolve(path);

@@ -469,7 +469,8 @@ bool Menu::take_capture_frame() {
 // program knows of the machine.
 void Menu::finish_capture() {
     frames_wanted_ = 0;
-    std::fflush(nullptr);  // (the log, as far as it has got)
+    qilin::rt::flush_log();  // (the log, as far as it has got: its own thread writes the lines)
+    std::fflush(nullptr);
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
     if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);

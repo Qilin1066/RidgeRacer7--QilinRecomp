@@ -546,7 +546,12 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
     lock.unlock();
     const auto making = std::chrono::steady_clock::now();
     const VkPipeline p = make(key, false);
-    made_drawing_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - making).count());
+    const auto took = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - making).count());
+    made_drawing_ns_ += took;
+    // (Each one a draw waited for is a hitch in the frame: said, the first 40, with its key for pipeline_seed.inc.)
+    if (const uint64_t n = made_drawing_.load() + 1; n <= 40)
+        qilin::rt::log("the renderer made a pipeline when a draw needed it (%llu so far), in %.1f ms: vertex program %08x%08x, fragment program %08x%08x",
+                       static_cast<unsigned long long>(n), static_cast<double>(took) / 1e6, key[1], key[0], key[3], key[2]);
     lock.lock();
     if (!p) {  // (refused by the driver: remembered, so that it is asked, and says so, once)
         pipelines_.erase(key);

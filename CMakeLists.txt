@@ -230,7 +230,7 @@ add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
     ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/tty.cpp)
 target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_game qilin_warnings Threads::Threads)  # (qilin_game: title.hpp's content helpers, for fs.cpp)
-foreach(case open read-close files content threads stack tty)
+foreach(case open read-close read-other files content threads stack tty)
     add_test(NAME ridgeracer7_runtime_io_${case} COMMAND ridgeracer7_runtime_io_test ${case})
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 20)
 endforeach()

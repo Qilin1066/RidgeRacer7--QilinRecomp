@@ -10,6 +10,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- A film or the music no longer waits for the game's loading of another file: each file has its own lock now, where one lock over every file held a film's read behind a 2 MB load for 1.5 s on a busy disk. Opening a file no longer holds up the other files' reads either.
+- The log is written by a thread of its own: a line written to a busy disk could hold the thread that said it for seconds (the picture stopped for about 3 s at regular points, and the sound's thread once woke 3 s late).
+- The first Arcade race on Rave City Riverfront, and the menus before it, no longer compile 24 pipelines while they draw (up to 16 ms each): the built-in list the game makes ahead at its start holds 107 now.
 - Writing a save (its history copy, its files and their syncs to the disk) no longer holds one of the two PPU threads for its whole length: the game's other threads, its sound and films among them, run meanwhile, as on the console.
 - Two threads stopping at the same moment no longer write two "stopped:" reports one after the other into the log: the first one holds the log to the end.
 - The pipeline cache is written as the program ends (the window closed, the menu's quit, the game's own exit). It was written only once the game had made no new pipeline for three seconds, so those of a race quit soon after it began were compiled again, stuttering, at the next start.

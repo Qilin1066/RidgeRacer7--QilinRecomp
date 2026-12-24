@@ -31,8 +31,15 @@ const char* build_line();
 // Mirror the messages to `file` (open for writing; nullptr: stderr only). The build's line is its first.
 void set_log_file(std::FILE* file);
 
-// One line (the newline is added).
+// One line (the newline is added). Handed to the log's own thread, which writes it (a write to a busy disk can take
+// seconds, and the caller may be the RSX's or the sound's thread): in order, and always before fatal's and crash_line's.
 void log(const char* format, ...) QILIN_PRINTF(1, 2);
+
+// Waits (up to 10 s) until every line logged so far is written: before an exit that runs no atexit handler (_Exit).
+void flush_log();
+
+// One line saying what the log's writes cost: the slowest, and how many took over 100 ms (a timed run's report).
+void log_write_report();
 
 // One line from a terminal crash handler. Give a busy log one short wait per thread and fall back to standard error.
 void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);

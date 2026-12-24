@@ -42,6 +42,7 @@ std::mutex gate_mutex;
 std::condition_variable gate_changed;
 bool entered = false, released = false;
 std::atomic<bool> block_read{false};
+std::atomic<uint32_t> block_only{0};  // if set, only a read into this guest address parks (the others go on)
 std::atomic<bool> measure_stack{false};  // the "stack" case: the guest thread measures and uses its host stack
 std::atomic<size_t> guest_stack{0}, stack_used{0};
 uint32_t watched_output = 0;
@@ -143,6 +144,51 @@ void read_close() {
     closer.get();
     block_read = false;
     check(rr7::load64(0x4000) == 5 && std::memcmp(memory.data() + 0x3000, "hello", 5) == 0, "read data changed");
+}
+// A read under way on one file (parked as it publishes its bytes, its descriptor's lock held) doesn't hold up another
+// file's calls: one lock over every file held a film's 64 KB read behind a 2 MB load of another for 1.5 s.
+void read_other() {
+    { std::ofstream output(info.hdd / "other.bin", std::ios::binary); output << "world"; }
+    uint32_t first = 0, second = 0;
+    check(open_file("probe.bin", 0, first) == rr7::kOk && open_file("other.bin", 0, second) == rr7::kOk, "open two files");
+    reset_gate();
+    block_only = 0x3000;
+    block_read = true;
+    std::thread reader([first] {
+        Cpu cpu;
+        cpu.r[3] = first; cpu.r[4] = 0x3000; cpu.r[5] = 5; cpu.r[6] = 0x4000;
+        file_call("cellFsRead")(cpu);
+        check(cpu.r[3] == rr7::kOk, "the parked read failed");
+    });
+    wait_entered();
+    auto other = std::async(std::launch::async, [second] {
+        Cpu read_call;
+        read_call.r[3] = second; read_call.r[4] = 0x5000; read_call.r[5] = 5; read_call.r[6] = 0x5100;
+        file_call("cellFsRead")(read_call);
+        check(read_call.r[3] == rr7::kOk, "read of the other file");
+        Cpu seek_call;
+        seek_call.r[3] = second; seek_call.r[4] = 0; seek_call.r[5] = 0; seek_call.r[6] = 0x5200;
+        file_call("cellFsLseek")(seek_call);
+        check(seek_call.r[3] == rr7::kOk && rr7::load64(0x5200) == 0, "seek of the other file");
+        Cpu stat_call;
+        stat_call.r[3] = second; stat_call.r[4] = 0x5300;
+        file_call("cellFsFstat")(stat_call);
+        check(stat_call.r[3] == rr7::kOk, "fstat of the other file");
+        uint32_t third = 0;
+        check(open_file("other.bin", 0, third) == rr7::kOk && third != second, "open a third descriptor");
+        close_file(third);
+        close_file(second);
+    });
+    const bool went_on = other.wait_for(3s) == std::future_status::ready;
+    release();
+    reader.join();
+    block_read = false;
+    block_only = 0;
+    check(went_on, "a call on another file waited for a read under way");
+    other.get();
+    check(rr7::load64(0x5100) == 5 && std::memcmp(memory.data() + 0x5000, "world", 5) == 0, "the other file's bytes");
+    check(rr7::load64(0x4000) == 5 && std::memcmp(memory.data() + 0x3000, "hello", 5) == 0, "the parked read's bytes");
+    close_file(first);
 }
 void file_semantics() {
     const auto call = [](const char* name, std::initializer_list<uint64_t> args) {
@@ -542,7 +588,7 @@ void store64(uint32_t address, uint64_t value) { value = std::byteswap(value); s
 void renderer_guest_access(uint32_t, uint64_t) {}
 RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
     if (address == watched_output) prepared_bytes = bytes;
-    if (block_read) park();
+    if (block_read && (!block_only || address == block_only)) park();
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
@@ -588,6 +634,7 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     if (mode == "open") full_table();
     else if (mode == "read-close") read_close();
+    else if (mode == "read-other") read_other();
     else if (mode == "files") file_semantics();
     else if (mode == "content") content();
     else if (mode == "threads") threads();

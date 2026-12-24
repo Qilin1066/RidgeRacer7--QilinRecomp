@@ -1,12 +1,16 @@
 #include "qilin/rt/report.hpp"
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #if defined(_WIN32)
@@ -72,9 +76,96 @@ void put_build(std::FILE* out) {
     std::fflush(out);
 }
 
+// ---- log() lines written by a thread of their own ----
+// A line's write (and its flush, to the console and the log file) can take seconds when the disk is busy: Windows holds a
+// writer back when too much is waiting to be written, and the console's own pipe can fill. Written by the thread that
+// said it, the RSX's thread stalled about 3 s at each 600th flip's "flip <n>" line, and the sound's thread woke 3 s late
+// after one of its "sound:" lines, with another program writing to the same disk. So log() hands the line over and goes
+// on; a thread of the log's own writes them, in order. Whatever ends the process waits for them first: flush_log (the
+// game's exit), the atexit handler, and fatal and crash_line, which write the waiting lines before their own.
+struct Queue {
+    std::mutex mutex;
+    std::condition_variable added, emptied;
+    std::deque<std::string> lines;
+    bool writing = false;  // (a batch taken off `lines`, being written)
+    // What the writes cost (log_write_report): the slowest, and how many took over 100 ms.
+    std::atomic<uint64_t> written{0}, slow{0}, worst_ns{0};
+};
+constexpr size_t kMostWaiting = 8192;  // past this many lines waiting, a caller waits for room (a flood can't grow without end)
+Queue& queue() {
+    static Queue* q = new Queue;  // (never destroyed: the writer runs until the process ends)
+    return *q;
+}
+// The waiting lines written, g_mutex held (fatal's and crash_line's, before their own).
+void write_waiting_locked() {
+    Queue& q = queue();
+    std::deque<std::string> lines;
+    {
+        const std::lock_guard lock(q.mutex);
+        lines.swap(q.lines);
+    }
+    for (std::FILE* out : {stderr, g_log}) {
+        if (!out) continue;
+        for (const std::string& line : lines) std::fputs(line.c_str(), out);
+        std::fflush(out);
+    }
+}
+void writer() {
+    Queue& q = queue();
+    std::deque<std::string> batch;
+    for (;;) {
+        {
+            std::unique_lock lock(q.mutex);
+            q.writing = false;
+            if (q.lines.empty()) q.emptied.notify_all();
+            q.added.wait(lock, [&] { return !q.lines.empty(); });
+            batch.swap(q.lines);
+            q.writing = true;
+            q.emptied.notify_all();  // (room again, for a caller waiting on a full queue)
+        }
+        const auto started = std::chrono::steady_clock::now();
+        {
+            const std::lock_guard lock(g_mutex);
+            for (std::FILE* out : {stderr, g_log}) {
+                if (!out) continue;
+                for (const std::string& line : batch) std::fputs(line.c_str(), out);
+                std::fflush(out);
+            }
+        }
+        const auto took = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+        q.written += batch.size();
+        if (took > 100'000'000) ++q.slow;
+        if (took > q.worst_ns.load()) q.worst_ns = took;
+        batch.clear();
+    }
+}
+void flush_at_exit() { flush_log(); }
 void write_line(const char* prefix, const char* format, std::va_list arguments) {
-    const std::lock_guard lock(g_mutex);
-    write_lines(prefix, format, arguments);
+    char text[1024];
+    std::va_list copy;
+    va_copy(copy, arguments);
+    const int length = std::vsnprintf(text, sizeof text, format, copy);
+    va_end(copy);
+    std::string line = prefix;
+    if (length >= 0 && static_cast<size_t>(length) < sizeof text) {
+        line += text;
+    } else if (length >= 0) {
+        const size_t at = line.size();
+        line.resize(at + static_cast<size_t>(length) + 1);
+        std::vsnprintf(line.data() + at, static_cast<size_t>(length) + 1, format, arguments);
+        line.resize(at + static_cast<size_t>(length));
+    }
+    line += '\n';
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread(writer).detach();
+        std::atexit(flush_at_exit);
+    });
+    Queue& q = queue();
+    std::unique_lock lock(q.mutex);
+    if (q.lines.size() >= kMostWaiting) q.emptied.wait(lock, [&] { return q.lines.size() < kMostWaiting; });
+    q.lines.push_back(std::move(line));
+    q.added.notify_one();
 }
 
 std::unique_lock<std::recursive_mutex> try_log_lock() {
@@ -121,6 +212,7 @@ void set_build(const char* title, const char* version) {
 const char* build_line() { return g_build; }
 
 void set_log_file(std::FILE* file) {
+    flush_log();  // (the lines said before it go to the console alone, as before)
     const std::lock_guard lock(g_mutex);
     g_log = file;
     put_build(g_log);
@@ -133,6 +225,18 @@ void log(const char* format, ...) {
     va_end(arguments);
 }
 
+void flush_log() {
+    Queue& q = queue();
+    std::unique_lock lock(q.mutex);
+    q.emptied.wait_for(lock, std::chrono::seconds(10), [&] { return q.lines.empty() && !q.writing; });
+}
+
+void log_write_report() {
+    const Queue& q = queue();
+    log("the log: %llu lines written by its own thread; the slowest write took %.1f ms, %llu over 100 ms (each would have held the thread that said it)",
+        static_cast<unsigned long long>(q.written.load()), static_cast<double>(q.worst_ns.load()) / 1e6, static_cast<unsigned long long>(q.slow.load()));
+}
+
 void crash_line(const char* format, ...) {
     // One brief wait gives a regular writer time to finish. Repeating it for every frame delays the crash exit.
     static thread_local bool first_line = true;
@@ -141,8 +245,12 @@ void crash_line(const char* format, ...) {
     const auto lock = wait ? try_log_lock() : std::unique_lock(g_mutex, std::try_to_lock);
     std::va_list arguments;
     va_start(arguments, format);
-    if (lock.owns_lock()) write_lines("", format, arguments);
-    else write_crash_stderr("", format, arguments);
+    if (lock.owns_lock()) {
+        write_waiting_locked();  // (what was said before the crash, first)
+        write_lines("", format, arguments);
+    } else {
+        write_crash_stderr("", format, arguments);
+    }
     va_end(arguments);
 }
 
@@ -165,6 +273,7 @@ void fatal(const char* format, ...) {
         if (g_build[0] && length >= 0 && static_cast<std::size_t>(length) < sizeof text)
             std::snprintf(text + length, sizeof text - static_cast<std::size_t>(length), "\n\n%s", g_build);
 #endif
+        write_waiting_locked();  // (what was said before, first)
         put_build(stderr);
         put_build(g_log);
         write_lines("stopped: ", format, arguments);

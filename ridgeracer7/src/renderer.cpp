@@ -2498,8 +2498,9 @@ void renderer_report() {
                    ms(g_stats.gpu_draw_ns), ms(g_stats.gpu_copy_ns));
     qilin::rt::log("renderer: %llu textures copied from surfaces on the GPU", static_cast<unsigned long long>(g_stats.surface_textures.load()));
     const PipelineCache::Counts pipelines = g_renderer ? g_renderer->cache.counts() : PipelineCache::Counts{};
-    qilin::rt::log("renderer: %llu pipelines made ahead, %llu when a draw needed them (%llu draws waited for one being made ahead); %llu MB written to the arenas, %llu MB copied on the GPU",
-                   static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.drawing), static_cast<unsigned long long>(pipelines.waited),
+    qilin::rt::log("renderer: %llu pipelines made ahead, %llu when a draw needed them (%.0f ms making them; %llu draws waited for one being made ahead); %llu MB written to the arenas, %llu MB copied on the GPU",
+                   static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.drawing),
+                   static_cast<double>(pipelines.drawing_ns) / 1e6, static_cast<unsigned long long>(pipelines.waited),
                    static_cast<unsigned long long>(g_stats.arena_bytes.load() >> 20), static_cast<unsigned long long>(g_stats.copied_bytes.load() >> 20));
     qilin::rt::log("renderer: %llu surfaces written back when touched (%.0f ms)%s", static_cast<unsigned long long>(g_stats.on_demand.load()), ms(g_stats.on_demand_ns),
                    lazy_writeback() ? "" : " (RR7_EAGER_WRITEBACK, or faults not handled: written back at every flush)");

@@ -230,6 +230,7 @@ void exit_process(int code) {
 #elif defined(QILIN_PGO_GENERATE) && defined(__GNUC__)
     __gcov_dump();
 #endif
+    qilin::rt::flush_log();  // (the log's own thread writes its lines: all of them, before the end)
     // At once: other threads may be running, and the objects they use must not be torn down under them.
     std::_Exit(code);
 }

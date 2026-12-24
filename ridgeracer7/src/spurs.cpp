@@ -8,11 +8,13 @@
 #include <array>
 #include <bit>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <new>
+#include <string>
 
 #include "events.hpp"
 #include "kernel.hpp"
@@ -61,6 +63,7 @@ struct Taskset {
     uint32_t workload = 0;
     bool shut_down = false;
     bool joining = false;
+    uint32_t most_logged = 0;  // the most tasks at once already said in the log (note_crowd)
 };
 
 // A taskset's first 128 bytes, as the SDK's code in the tasks reads and changes them (docs/runtime.md): masks of one bit a
@@ -286,6 +289,29 @@ void watch_atomic_put(uint32_t line) {
         if (!start_task(line, fresh[i])) qilin::rt::fatal("taskset %08x: the SPU submitted task %u without executable code", line, fresh[i]);
 }
 
+// With both locks held: a taskset with 32 tasks at once, 64, 96, or full (GitHub issue 42: a phone reached 33, and the log
+// didn't say what they were). A task's bits all go when it ends, so these are tasks still running, or waiting for a signal:
+// how many of each, and the programs, tell a slow machine's pile from a task that never ends.
+void note_crowd(Taskset& t, uint32_t taskset, uint32_t at_once) {
+    if (at_once < 32 || at_once < t.most_logged + 32) return;
+    t.most_logged = at_once / 32 * 32;
+    uint32_t waiting = 0;
+    std::map<uint32_t, uint32_t> programs;
+    for (uint32_t id = 0; id < kTaskCount; ++id) {
+        if (!task_bit(taskset, kEnabled, id)) continue;
+        waiting += task_bit(taskset, kWaiting, id);
+        ++programs[load32(taskset + kTaskRecords + kTaskRecord * id + 20)];
+    }
+    std::string list;
+    for (const auto& [address, count] : programs) {
+        char text[40];
+        std::snprintf(text, sizeof text, "%s%u of %08x", list.empty() ? "" : ", ", count, address);
+        list += text;
+    }
+    qilin::rt::log("(spurs) taskset %08x has %u tasks at once, of %u it can hold; %u wait for a signal; their programs: %s", taskset, at_once, kTaskCount,
+                   waiting, list.c_str());
+}
+
 // cellSpursCreateTask(taskset, uint32_t* task id, the task's SPU program (an ELF), context save area, its size, CellSpursTaskLsPattern*, CellSpursTaskArgument*)
 // The task is run at once, on a host thread of its own, as an SPU program (spu.cpp): $3 its argument (16 bytes), $4 the
 // taskset's (in the first doubleword), as the SDK's task entry main(qword, uint64) takes them. *Not as SPURS does it: no
@@ -321,6 +347,7 @@ void cellSpursCreateTask(Cpu& c) {
         const std::lock_guard atomic(spu_atomic_mutex());
         // The first id free, as the SDK's code in the tasks picks one (the first not enabled).
         while (id < kTaskCount && task_bit(taskset, kEnabled, id)) ++id;
+        note_crowd(it->second, taskset, id);  // (every id below this one is in use)
         if (id == kTaskCount) {
             c.r[3] = kTaskAgain;
             return;

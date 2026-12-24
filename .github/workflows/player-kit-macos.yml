@@ -56,7 +56,7 @@ jobs:
   # Xcode project (unsigned), and the Simulator's run there in its self test.
   ios-kit:
     timeout-minutes: 90
-    runs-on: macos-15   # Apple silicon, Xcode 16 with the iOS SDK and Simulator
+    runs-on: avrea-macos-latest-8-vcpu   # Apple silicon, Xcode with the iOS SDK and Simulator
     steps:
       - uses: actions/checkout@v5
         with:
@@ -94,7 +94,7 @@ jobs:
   package:
     timeout-minutes: 90
     needs: ios-kit
-    runs-on: macos-15   # Apple silicon, Xcode 16
+    runs-on: avrea-macos-latest-8-vcpu   # Apple silicon
     steps:
       - uses: actions/checkout@v5
         with:
@@ -144,9 +144,16 @@ jobs:
   check-intel:
     timeout-minutes: 90
     needs: package
-    runs-on: macos-15-intel
+    runs-on: avrea-macos-latest-8-vcpu
     steps:
       - uses: actions/checkout@v5
+      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
+      # CMake (this build's and the tests' own) takes the processor for an Intel one.
+      - name: Intel code through Rosetta
+        run: |
+          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /usr/bin/uname -m
+          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v4
         with:
           pattern: ${{ env.PACKAGE }}-*-macos
@@ -160,7 +167,7 @@ jobs:
       - name: Check (Intel)
         run: |
           clang++ --version
-          tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+          arch -x86_64 /bin/bash tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
 
   # On a version tag: attached to its release, after both checks.
   release:

@@ -51,6 +51,7 @@
 #include <bit>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -1075,11 +1076,29 @@ int cmd_lift(const Args& a) {
         camera_shift = shift;
         break;
     }
+    // The C library's memcpy, as the PS3's SDK builds it into a program: known by a hash (64-bit FNV-1a) of its
+    // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
+    // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
+    // instead (lift.hpp's native_copy).
+    struct NativeCopy { uint64_t hash; uint32_t words; };
+    constexpr NativeCopy kNativeCopies[] = {{0x7D5753C11D755AEEull, 485}};
+    const auto code_hash = [&](const Function& f) {
+        const auto bytes = elf.bytes_at(f.start, uint64_t{f.end} - f.start);
+        uint64_t h = 0xCBF29CE484222325ull;
+        for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ull;
+        return h;
+    };
+    const char* const hash_of = std::getenv("QILIN_LIFT_HASH");  // (a development aid: a function's hash and count, to add one above)
+    size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
         auto& input = inputs.emplace_back(lift_input(*cfg, f));
         input.keep_pc = a.keep_pc;
         input.keep_registers = a.keep_registers;
+        if (hash_of && start == static_cast<uint32_t>(std::strtoul(hash_of, nullptr, 16)))
+            std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
+        if (f.landing_pads.empty() && std::ranges::any_of(kNativeCopies, [&](const NativeCopy& n) { return n.words == f.words && n.hash == code_hash(f); }))
+            input.native_copy = true, ++native_copies;
         if (!camera_shift) continue;
         input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
         for (const auto& load : kDistanceLoads) {
@@ -1131,6 +1150,7 @@ int cmd_lift(const Args& a) {
     std::println("{} of {} functions lifted ({} of {} instructions)", lifted, cfg->functions().size(), lifted_words, words);
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
+    std::println("the C library's memcpy found {} times, each run as the host's", native_copies);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

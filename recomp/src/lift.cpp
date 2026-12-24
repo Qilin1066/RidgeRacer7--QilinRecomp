@@ -149,6 +149,13 @@ public:
         }
         body = expand(body);
         out.code = f_.landing_pads.empty() ? std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(), body) : entered_at_pads(body);
+        if (f_.native_copy && f_.landing_pads.empty()) {
+            // (Its instructions as a body of their own, called only where the host's copy can't stand in.)
+            const std::string name = fn_name(f_.start);
+            out.code = std::format("#include \"qilin/rt/native_calls.hpp\"\nstatic void {0}_lifted(Cpu& c) {{\n{1}{2}}}\n"
+                                   "void {0}(Cpu& c) {{\n{3}    if (!native_copy(c)) {0}_lifted(c);\n}}\n",
+                                   name, prologue(), body, f_.keep_pc ? std::format("    c.pc = 0x{:08X}u;\n", f_.start) : std::string());
+        }
         if (f_.rr7_camera_update)
             out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
         if (!f_.rr7_distance_loads.empty())

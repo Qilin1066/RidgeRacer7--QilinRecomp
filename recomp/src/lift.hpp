@@ -51,6 +51,9 @@ struct LiftInput {
     // it may read or write. Without (or with keep_registers), every call syncs every register.
     const EffectsTable* effects = nullptr;
     bool rr7_camera_update = false;
+    // The C library's memcpy (recognised by its bytes: main.cpp's cmd_lift): lifted as a call of the host's
+    // (qilin/rt/native_calls.hpp), the lifted body kept for a call whose two ranges overlap.
+    bool native_copy = false;
     std::vector<uint32_t> rr7_distance_loads;
 };
 

@@ -19,6 +19,7 @@
 #include "elf_builder.hpp"
 #include "import_names.hpp"
 #include "lift.hpp"
+#include "qilin/rt/native_calls.hpp"
 #include "media.hpp"
 #include "ppu.hpp"
 #include "self.hpp"
@@ -101,6 +102,47 @@ void test_lift_dataflow() {
     // A floating-point compare and branch, alone: lazy, formed at the write-back.
     const std::string fcmp = lifted({0xff811000, 0x419e0008, 0x38800001, 0x4e800020});
     CHECK(has(fcmp, "(fp::fcompare(k7x, k7y) << 0)") && !has(fcmp, "cr7 = fp::fcompare("));
+}
+
+// ---------------------------------------------------------------- the C library's memcpy as the host's
+// A function the lifter knows as memcpy (lift.hpp's native_copy) is the host's copy, its own body kept for the calls the
+// host's can't stand in for; native_copy (qilin/rt/native_calls.hpp) copies only ranges apart and inside the 4 GiB.
+void test_native_copy() {
+    LiftInput in;
+    in.start = 0x10000;
+    in.insns.emplace_back(0x10000, ppu::decode(0x4e800020));  // blr
+    in.is_function = [](uint32_t) { return false; };
+    in.native_copy = true;
+    const Lifted l = lift(in);
+    CHECK(l.ok);
+    CHECK(l.code.find("static void fn_00010000_lifted(Cpu& c) {") != std::string::npos);
+    CHECK(l.code.find("void fn_00010000(Cpu& c) {\n    if (!native_copy(c)) fn_00010000_lifted(c);\n}") != std::string::npos);
+    in.keep_pc = true;
+    CHECK(lift(in).code.find("void fn_00010000(Cpu& c) {\n    c.pc = 0x00010000u;\n") != std::string::npos);
+    in.keep_pc = false;
+    in.native_copy = false;
+    CHECK(lift(in).code.find("native_copy") == std::string::npos);
+
+    std::vector<uint8_t> memory(0x1000);
+    for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 13 + 1);
+    const std::vector<uint8_t> before = memory;
+    rt::Cpu c;
+    c.mem = memory.data();
+    const auto call = [&](uint64_t to, uint64_t from, uint64_t n) {
+        c.r[3] = to, c.r[4] = from, c.r[5] = n;
+        return rt::native_copy(c);
+    };
+    // Apart: copied, `to` (its low word) returned.
+    CHECK(call(0xFFFFFFFF00000100ull, 0x800, 0x40) && c.r[3] == 0x100);
+    CHECK(std::memcmp(memory.data() + 0x100, before.data() + 0x800, 0x40) == 0 && memory[0x140] == before[0x140] && memory[0xFF] == before[0xFF]);
+    // Touching but apart, and none at all.
+    CHECK(call(0x200, 0x240, 0x40) && std::memcmp(memory.data() + 0x200, before.data() + 0x240, 0x40) == 0);
+    CHECK(call(0x300, 0x300, 0) && c.r[3] == 0x300);
+    // Overlapping either way, the same place, or past the 4 GiB: left to the lifted body, nothing written.
+    const std::vector<uint8_t> now = memory;
+    CHECK(!call(0x400, 0x410, 0x40) && !call(0x410, 0x400, 0x40) && !call(0x500, 0x500, 1));
+    CHECK(!call(0xFFFFFFF0u, 0x600, 0x20) && !call(0x600, 0xFFFFFFF0u, 0x20) && !call(0x600, 0x700, uint64_t{1} << 33));
+    CHECK(memory == now);
 }
 
 // ---------------------------------------------------------------- SHA-256
@@ -1669,6 +1711,7 @@ int main(int argc, char** argv) {
     test_lift_effects();
     test_lift_exceptions();
     test_lift_dataflow();
+    test_native_copy();
     test_sha256();
     test_ppu();
     test_spu();

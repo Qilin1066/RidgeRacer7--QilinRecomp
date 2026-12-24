@@ -71,6 +71,8 @@ struct Gpu {
     bool depth_bias_unorm = false, depth_bias_exact = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
+    // BC1-7 compressed images sampled by the device (textureCompressionBC: every desktop GPU, few phones'). QILIN_NO_BC=1: off.
+    bool texture_bc = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
     // For the start-up log: the driver ("NVIDIA 566.36, Vulkan 1.3.289, loader 1.4.304") and every Vulkan layer the

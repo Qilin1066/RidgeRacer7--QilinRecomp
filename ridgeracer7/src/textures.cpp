@@ -809,10 +809,14 @@ std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t) {
     return texture_layout_validated(t, *extent);
 }
 
-std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes) {
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes, uint32_t native) {
     TextureLayout out;
     out.format = (t.format >> 8) & 0x1f;
     out.float32 = out.format == kX32Float;
+    if (out.float32) out.form = TexelForm::float32;
+    else if (out.format == kB8 && (native & kNativeR8)) out.form = TexelForm::r8;
+    else if (compressed(out.format) && (native & kNativeBc))
+        out.form = out.format == kDxt1 ? TexelForm::bc1 : out.format == kDxt23 ? TexelForm::bc2 : TexelForm::bc3;
     out.linear = (t.format >> 13) & 1;
     // (Checked by texture_extent.)
     out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
@@ -835,8 +839,15 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     out.as_stored = out.pick == std::array<uint8_t, 4>{1, 2, 3, 0};  // R, G, B, A as they are
     size_t face_bytes = 0;
     for (uint32_t l = 0; l < out.levels; ++l) {
+        const uint32_t w = std::max(1u, out.width >> l), h = std::max(1u, out.height >> l);
         out.level_offset[l] = face_bytes;
-        face_bytes += size_t{std::max(1u, out.width >> l)} * std::max(1u, out.height >> l) * 4;
+        switch (out.form) {
+        case TexelForm::rgba8: case TexelForm::float32: face_bytes += size_t{w} * h * 4; break;
+        // (Each level of a native form begins on 16 bytes: a block's size, a multiple of 4 as copies to images want.)
+        case TexelForm::r8: face_bytes += (size_t{w} * h + 15) & ~size_t{15}; break;
+        case TexelForm::bc1: face_bytes += size_t{(w + 3) / 4} * ((h + 3) / 4) * 8; face_bytes = (face_bytes + 15) & ~size_t{15}; break;
+        case TexelForm::bc2: case TexelForm::bc3: face_bytes += size_t{(w + 3) / 4} * ((h + 3) / 4) * 16; break;
+        }
     }
     for (uint32_t face = 1; face < out.faces; ++face) {
         const size_t base = face * face_bytes;
@@ -845,6 +856,54 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     }
     out.bytes = face_bytes * out.faces;
     return out;
+}
+
+std::array<uint8_t, 4> texture_components(const TextureLayout& layout) {
+    // pick: an index into {A, R, G, B, 0, 1} of the guest's texel. R8 holds B8's B in its R; BC's R, G, B, A are DXT's.
+    std::array<uint8_t, 4> out{};
+    for (unsigned c = 0; c < 4; ++c) {
+        const uint8_t p = layout.pick[c];
+        if (p >= 4) out[c] = p;
+        else if (layout.form == TexelForm::r8) out[c] = 0;  // (B8's remap reads only B: texture_layout_validated)
+        else out[c] = p == 0 ? 3 : static_cast<uint8_t>(p - 1);
+    }
+    return out;
+}
+
+// B8 as R8: its bytes, rows put together (linear) or the swizzle undone.
+static void copy_b8_level(const uint8_t* level, uint8_t* out, uint32_t w, uint32_t h, uint32_t pitch, bool linear) {
+    if (linear) {
+        if (pitch == w) std::memcpy(out, level, size_t{w} * h);
+        else
+            for (uint32_t y = 0; y < h; ++y) std::memcpy(out + size_t{y} * w, level + size_t{y} * pitch, w);
+        return;
+    }
+    if (w == 1 || h == 1) {
+        std::memcpy(out, level, size_t{w} * h);
+        return;
+    }
+    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+    const uint32_t xmask = swizzled(w - 1, 0, lw, lh), ymask = swizzled(0, h - 1, lw, lh);
+    uint32_t row_offset = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = level + row_offset;
+        uint32_t column = 0;
+        for (uint32_t x = 0; x < w; ++x) {
+            *out++ = row[column];
+            column = (column - xmask) & xmask;
+        }
+        row_offset = (row_offset - ymask) & ymask;
+    }
+}
+
+// DXT's blocks as BC's: the same bytes (both little-endian: textures.cpp's block), a linear top level's pitch taken out.
+static size_t copy_blocks_level(const uint8_t* level, uint8_t* out, uint32_t w, uint32_t h, uint32_t pitch, uint32_t block_bytes) {
+    const uint32_t bh = (h + 3) / 4, row = (w + 3) / 4 * block_bytes;
+    const uint32_t stride = pitch ? pitch : row;  // (not below a row: texture_extent)
+    if (stride == row) std::memcpy(out, level, size_t{row} * bh);
+    else
+        for (uint32_t y = 0; y < bh; ++y) std::memcpy(out + size_t{y} * row, level + size_t{y} * stride, row);
+    return size_t{stride} * bh;
 }
 
 template <uint32_t Format>
@@ -898,6 +957,26 @@ static size_t decode_dxt_level(const uint8_t* level, uint8_t* rgba, uint32_t w, 
 }
 
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
+    if (layout.native()) {
+        // As guest memory holds them, level by level, as the decode below walks them.
+        size_t at = 0;
+        for (uint32_t face = 0; face < layout.faces; ++face) {
+            if (layout.faces > 1) at = (at + 127) & ~size_t{127};
+            for (uint32_t l = 0; l < layout.levels; ++l) {
+                const uint32_t w = std::max(1u, layout.width >> l), h = std::max(1u, layout.height >> l);
+                uint8_t* const to = out + layout.level_offset[size_t{face} * layout.levels + l];
+                const uint8_t* level = memory + layout.address + at;
+                if (layout.form == TexelForm::r8) {
+                    copy_b8_level(level, to, w, h, layout.pitch, layout.linear);
+                    at += layout.linear ? size_t{layout.pitch} * h : size_t{w} * h;
+                } else {
+                    const uint32_t stride = layout.linear && l == 0 ? layout.pitch : 0;
+                    at += copy_blocks_level(level, to, w, h, stride, layout.form == TexelForm::bc1 ? 8 : 16);
+                }
+            }
+        }
+        return;
+    }
     const uint32_t remap = std::bit_cast<uint32_t>(layout.pick);
     constexpr uint32_t constant_bits = 0x04040404u;
     if ((remap & constant_bits) == constant_bits && !layout.float32) {

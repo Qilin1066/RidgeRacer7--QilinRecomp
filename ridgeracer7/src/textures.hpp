@@ -54,11 +54,19 @@ std::expected<Texels, std::string> decode_texture_preview(const TextureUnit& t, 
 // X32_FLOAT uploads native float words, with its channel remap applied by the image view; other formats upload RGBA8.
 inline constexpr uint32_t kMostTextureLevels = 16;
 inline constexpr uint32_t kTextureX32Float = 28;
+// How the texels go to the GPU: RGBA8 (decoded on the CPU), native-endian float32 (X32_FLOAT), or as guest memory holds
+// them, where the GPU samples that itself: B8's one byte a texel (as R8), DXT1/3/5's blocks (as BC1 with its 1-bit alpha, BC2,
+// BC3). For those the channel remap is the image view's (texture_components), not applied to the texels.
+enum class TexelForm : uint8_t { rgba8, float32, r8, bc1, bc2, bc3 };
+// The native forms the GPU takes, for texture_layout_validated: B8 as R8, DXT as BC (textureCompressionBC).
+inline constexpr uint32_t kNativeR8 = 1, kNativeBc = 2;
 struct TextureLayout {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
     bool scalar_float() const { return format == 28; }  // RSX X32_FLOAT
-    size_t bytes = 0;    // RGBA8 or native-endian scalar float32, every level one after the other
+    TexelForm form = TexelForm::rgba8;
+    bool native() const { return form != TexelForm::rgba8 && form != TexelForm::float32; }
+    size_t bytes = 0;    // in `form`, every level one after the other
     std::array<size_t, 6 * kMostTextureLevels> level_offset{};
     size_t guest_bytes = 0;  // how much of guest memory the texture covers
     // What decode_texels reads: the texels' address, format, pitch, and each channel out (R, G, B, A) as an index into
@@ -69,8 +77,12 @@ struct TextureLayout {
     std::array<uint8_t, 4> pick{};
 };
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);
-// Reuse a successful texture_extent result for the same descriptor. Still validates the channel remap.
-std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes);
+// Reuse a successful texture_extent result for the same descriptor. Still validates the channel remap. `native`: the
+// native forms (kNativeR8, kNativeBc) the texels may be laid out in instead of RGBA8.
+std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes, uint32_t native = 0);
+// For a native form: the image view's output R, G, B, A, each the image's channel (0 R, 1 G, 2 B, 3 A), 4 for zero or 5 for
+// one, so that sampling it gives what the RGBA8 decode's texels would.
+std::array<uint8_t, 4> texture_components(const TextureLayout& layout);
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out);
 
 // The sampler's fields, decoded: filters (0 nearest, 1 linear), the mip mode (0 none, 1 nearest, 2 linear), the three wrap

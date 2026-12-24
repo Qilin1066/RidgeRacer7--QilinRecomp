@@ -365,15 +365,27 @@ struct FrameTimes {
     uint64_t gaps[4] = {};  // vertical blanks between one flip and the next shown: 1, 2, 3, more
     qilin::host::SlowestSecond slowest_second;
     RendererTimes renderer{};
+    // The longest time from one flip to the next in the window (a hitch: new scenery's textures, a pipeline), and the flip it ended at.
+    Clock::time_point last_flip{};
+    uint64_t longest_gap_ns = 0, longest_gap_flip = 0;
     void begin(uint64_t flips) {
         start = Clock::now(), first_flip = flips;
+        longest_gap_ns = 0, longest_gap_flip = flips;
         wait_put_ns = wait_label_ns = wait_jump_ns = wait_shown_ns = flip_ns = draw_ns = clear_ns = 0;
         for (uint64_t& g : gaps) g = 0;
         renderer = renderer_times();
         take_vblank_times();
     }
     void report(uint64_t flips);
-    void flipped() { slowest_second.add(Clock::now()); }
+    void flipped(uint64_t flips) {
+        const Clock::time_point now = Clock::now();
+        slowest_second.add(now);
+        if (last_flip != Clock::time_point{}) {
+            const auto gap = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_flip).count());
+            if (gap > longest_gap_ns) longest_gap_ns = gap, longest_gap_flip = flips;
+        }
+        last_flip = now;
+    }
 };
 FrameTimes g_times;
 uint64_t ns_since(std::chrono::steady_clock::time_point t) {
@@ -411,10 +423,11 @@ void FrameTimes::report(uint64_t flips) {
     const RendererTimes& was = renderer;
     const uint64_t waits = wait_put_ns + wait_label_ns + wait_jump_ns + wait_shown_ns;
     using ull = unsigned long long;
-    qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each), %llu in the slowest second; vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu",
+    qilin::rt::log("frames %llu-%llu: %.1f flips a second (%.2f ms each), %llu in the slowest second, the longest from one flip to the next %.1f ms (to flip %llu); "
+                   "vertical blanks between flips 1: %llu, 2: %llu, 3: %llu, more: %llu",
                    static_cast<ull>(first_flip), static_cast<ull>(flips), count * 1000.0 / wall, wall / count,
-                   static_cast<ull>(slowest_second.take()), static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]),
-                   static_cast<ull>(gaps[2]), static_cast<ull>(gaps[3]));
+                   static_cast<ull>(slowest_second.take()), static_cast<double>(longest_gap_ns) / 1e6, static_cast<ull>(longest_gap_flip),
+                   static_cast<ull>(gaps[0]), static_cast<ull>(gaps[1]), static_cast<ull>(gaps[2]), static_cast<ull>(gaps[3]));
     qilin::rt::log("frames:   the RSX's thread a flip: busy %.2f ms, waiting %.2f ms (for commands %.2f, a label %.2f, a jump %.2f, the last flip shown %.2f); the flip itself %.2f ms, "
                    "draws gathered %.2f ms, clears %.2f ms",
                    wall / count - per(waits), per(waits), per(wait_put_ns), per(wait_label_ns), per(wait_jump_ns), per(wait_shown_ns), per(flip_ns),
@@ -884,7 +897,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         trace::at_flip(g_flips);
         if (trace::on()) trace_parts();
         trace::finish_flip(g_flips);
-        if (g_times.every) g_times.flipped();
+        if (g_times.every) g_times.flipped(g_flips);
         if (g_times.every && g_flips - g_times.first_flip >= g_times.every) g_times.report(g_flips);
         return;
     case 0x1710:  // INVALIDATE_VERTEX_CACHE_FILE

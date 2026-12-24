@@ -383,6 +383,11 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.shaderClipDistance = have.shaderClipDistance;
     f2.features.depthClamp = have.depthClamp;
     g.depth_clamp = have.depthClamp;
+    {
+        const char* off = std::getenv("QILIN_NO_BC");
+        g.texture_bc = have.textureCompressionBC && !(off && *off && *off != '0');
+        f2.features.textureCompressionBC = g.texture_bc ? VK_TRUE : VK_FALSE;
+    }
     g.clip_distance = have.shaderClipDistance;
     g.storage_without_format = have.shaderStorageImageReadWithoutFormat && have.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat = g.storage_without_format ? VK_TRUE : VK_FALSE;

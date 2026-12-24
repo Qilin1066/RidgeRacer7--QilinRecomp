@@ -803,7 +803,24 @@ struct Renderer {
         Count depth_range{0};                          // a depth range other than [0, 1]
         Count logic{0}, partial_mask{0}, bias{0}, bounds{0}, stencil{0}, two_sided{0}, clip_planes{0}, flat{0};
     } census;
+    // Why textures were decoded from guest memory, for the timed run's report: a key (cache entry) seen for the first
+    // time, seen before but let go since, its bytes changed to something new, its bytes back to what they were at one of
+    // its last four decodes (a picture the game alternates), or the texture packs; and the keys that took the most bytes.
+    // (Written by the RSX's thread at each decode, read by the report's: under its lock.)
+    struct DecodeCensus {
+        enum Why : uint8_t { kFirst, kAgain, kChanged, kReturned, kPacks, kReasons };
+        struct Key {
+            uint64_t decodes = 0, bytes = 0;
+            std::array<uint64_t, 4> hashes{};
+            uint32_t next = 0;
+            std::array<uint64_t, kReasons> why{};
+        };
+        std::mutex mutex;
+        std::unordered_map<std::array<uint32_t, 6>, Key, WordsHash> keys;
+        std::array<uint64_t, kReasons> count{}, bytes{};
+    } decode_census;
     bool reported_ignore_w = false;
+    uint32_t native_texels = 0;  // the native forms textures are uploaded in (textures.hpp: kNativeR8, kNativeBc)
     // The polygon offsets (factor, units) draws used, logged as they changed: the first 4.
     unsigned biases_logged = 0;
     std::array<float, 2> logged_bias{0.0f, 0.0f};
@@ -1221,9 +1238,23 @@ const qilin::rt::TranslatedShader& fragment_shader(const Draw& d) {
 
 // A texture's image: 2D, or a cube map's six layers with a cube view (which the host layer doesn't make); its memory from
 // the pool (`slot` says where).
+// The image format a texture's texels are uploaded in (textures.hpp: TexelForm). (UNORM throughout: the RSX's texture gamma,
+// the wrap word's bits 20 to 23, stops the game in decode_sampler, so no texture is sampled as sRGB.)
+VkFormat texel_format(const TextureLayout& t) {
+    switch (t.form) {
+    case TexelForm::float32: return VK_FORMAT_R32_SFLOAT;
+    case TexelForm::r8: return VK_FORMAT_R8_UNORM;
+    case TexelForm::bc1: return VK_FORMAT_BC1_RGBA_UNORM_BLOCK;  // (DXT1's 1-bit alpha: its fourth colour transparent black)
+    case TexelForm::bc2: return VK_FORMAT_BC2_UNORM_BLOCK;
+    case TexelForm::bc3: return VK_FORMAT_BC3_UNORM_BLOCK;
+    case TexelForm::rgba8: break;
+    }
+    return VK_FORMAT_R8G8B8A8_UNORM;
+}
+
 host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TexturePool& pool, TexturePool::Slot& slot) {
     host::Image im;
-    im.format = t.float32 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+    im.format = texel_format(t);
     im.width = t.width, im.height = t.height, im.levels = t.levels;
     const bool cube = t.faces == 6;
     VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -1240,6 +1271,12 @@ host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TextureP
         // X32_FLOAT supplies the same scalar to every RSX input channel; zero/one selectors still apply.
         const auto channel = [](uint8_t pick) { return pick < 4 ? VK_COMPONENT_SWIZZLE_R : pick == 4 ? VK_COMPONENT_SWIZZLE_ZERO : VK_COMPONENT_SWIZZLE_ONE; };
         vci.components = {channel(t.pick[0]), channel(t.pick[1]), channel(t.pick[2]), channel(t.pick[3])};
+    } else if (t.native()) {
+        // The channel remap, which the RGBA8 decode applies to the texels, is the view's.
+        static constexpr VkComponentSwizzle kSwizzles[6] = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B,
+                                                            VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE};
+        const std::array<uint8_t, 4> c = texture_components(t);
+        vci.components = {kSwizzles[c[0]], kSwizzles[c[1]], kSwizzles[c[2]], kSwizzles[c[3]]};
     }
     vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, cube ? 6u : 1u};
     host::check(vkCreateImageView(gpu.device, &vci, nullptr, &im.view), "vkCreateImageView");
@@ -1541,6 +1578,17 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     r->align = std::max<VkDeviceSize>({256, gpu.properties.limits.minUniformBufferOffsetAlignment, gpu.properties.limits.optimalBufferCopyOffsetAlignment});
     r->cache.start(gpu, r->layout, r->depth_format, pipeline_folder);
     r->packs.set_most_side(gpu.properties.limits.maxImageDimension2D);
+    // Textures uploaded as the guest holds them where the GPU samples that: B8 as R8 (a film's planes: a quarter of the
+    // bytes RGBA8 took), DXT1/3/5 as BC1/2/3 where it has textureCompressionBC (an eighth or a quarter, and no decode).
+    // RR7_DECODE_TEXTURES=1 decodes them all to RGBA8 on the CPU, as before (a development aid, to compare).
+    {
+        const char* decode = std::getenv("RR7_DECODE_TEXTURES");
+        const bool cpu = decode && *decode && *decode != '0';
+        r->native_texels = cpu ? 0 : kNativeR8 | (gpu.texture_bc ? kNativeBc : 0);
+        qilin::rt::log("renderer: textures uploaded %s", cpu ? "decoded to RGBA8 (RR7_DECODE_TEXTURES)"
+                                                         : gpu.texture_bc ? "B8 as R8 and DXT1/3/5 as BC1/2/3 blocks, the rest decoded to RGBA8"
+                                                                          : "B8 as R8, the rest decoded to RGBA8 (no BC textures: the GPU lacks them, or QILIN_NO_BC)");
+    }
     g_renderer = r;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
     if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
@@ -2049,6 +2097,21 @@ void mark_checked(Renderer& r, CachedTexture& t) {
     r.checked_pages.mark(r.flushes, t.address, t.bytes);
 }
 
+// A texture decoded from guest memory (`hash` its bytes' now), counted by why (Renderer::DecodeCensus).
+void note_decode(Renderer::DecodeCensus& c, const std::array<uint32_t, 6>& key, uint64_t hash, size_t bytes, bool packs, bool changed) {
+    using Census = Renderer::DecodeCensus;
+    const std::lock_guard lock(c.mutex);
+    const auto [it, first] = c.keys.try_emplace(key);
+    Census::Key& k = it->second;
+    Census::Why why = Census::kFirst;
+    if (packs) why = Census::kPacks;
+    else if (!first && changed) why = std::ranges::find(k.hashes, hash) != k.hashes.end() ? Census::kReturned : Census::kChanged;
+    else if (!first) why = Census::kAgain;
+    ++c.count[why], c.bytes[why] += bytes;
+    ++k.decodes, k.bytes += bytes, ++k.why[why];
+    k.hashes[k.next++ % k.hashes.size()] = hash;
+}
+
 // The batch's uploads ahead of its draws, begun at the first.
 void begin_uploads(Renderer& r) {
     if (r.uploads_begun) return;
@@ -2547,6 +2610,28 @@ void renderer_report() {
                        n(c.equations[6]), n(c.equations[7]), n(c.constant_colour), n(c.constant_colour2), n(c.mrt_blend), n(c.mrt_mask), n(c.clip), n(c.clamp),
                        n(c.ignore_w), n(c.depth_range), n(c.logic), n(c.partial_mask), n(c.bias), n(c.bounds), n(c.stencil), n(c.two_sided), n(c.clip_planes),
                        n(c.flat));
+        auto& dc = g_renderer->decode_census;
+        const std::lock_guard census_lock(dc.mutex);
+        const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1 << 20); };
+        qilin::rt::log("renderer: textures decoded by why: new %llu (%.0f MB), let go and back %llu (%.0f MB), bytes changed %llu (%.0f MB), "
+                       "bytes back to an earlier decode's %llu (%.0f MB), texture packs %llu (%.0f MB); %zu keys; decoding took %.0f ms on every thread, %.0f MB uploaded",
+                       static_cast<unsigned long long>(dc.count[0]), mb(dc.bytes[0]), static_cast<unsigned long long>(dc.count[1]), mb(dc.bytes[1]),
+                       static_cast<unsigned long long>(dc.count[2]), mb(dc.bytes[2]), static_cast<unsigned long long>(dc.count[3]), mb(dc.bytes[3]),
+                       static_cast<unsigned long long>(dc.count[4]), mb(dc.bytes[4]), dc.keys.size(), ms(g_stats.decode_ns),
+                       mb(g_stats.arena_kinds[3].load()));
+        std::vector<std::pair<uint64_t, const std::array<uint32_t, 6>*>> heaviest;
+        for (const auto& [key, k] : dc.keys) heaviest.emplace_back(k.bytes, &key);
+        const size_t shown = std::min<size_t>(heaviest.size(), 12);
+        std::ranges::partial_sort(heaviest, heaviest.begin() + static_cast<std::ptrdiff_t>(shown), std::ranges::greater{}, &decltype(heaviest)::value_type::first);
+        for (size_t i = 0; i < shown; ++i) {
+            const auto& key = *heaviest[i].second;
+            const auto& k = dc.keys.at(key);
+            qilin::rt::log("renderer:   texture at %08x format %08x %ux%u pitch %u remap %08x%s: %llu decodes, %.0f MB (new %llu, back %llu, changed %llu, "
+                           "returned %llu, packs %llu)", key[0], key[1], key[2] >> 16, key[2] & 0xffff, key[3] & 0xfffff, key[4], key[5] ? " cube" : "",
+                           static_cast<unsigned long long>(k.decodes), mb(k.bytes), static_cast<unsigned long long>(k.why[0]),
+                           static_cast<unsigned long long>(k.why[1]), static_cast<unsigned long long>(k.why[2]), static_cast<unsigned long long>(k.why[3]),
+                           static_cast<unsigned long long>(k.why[4]));
+        }
     }
     const std::lock_guard lock(g_flush_reasons_mutex);
     for (const auto& [why, count] : g_flush_reasons) qilin::rt::log("renderer: %llu flushes for %s", static_cast<unsigned long long>(count), why.c_str());
@@ -3416,6 +3501,9 @@ void renderer_draw(const Draw& d) {
         bool copy;
         const PackImage* replacement = nullptr;  // texture packs: drawn in the texture's place (`texels` its layout)
         std::string dump_name;                    // ...or the texture, as decoded, to dump under this name
+        bool changed = false;  // decoded because its bytes hashed differently (else new, or the packs': decode_census)
+        bool packs = false;
+        std::array<uint32_t, 6> key{};
     };
     static std::vector<Upload> uploads;  // (kept between draws, emptied below: only the RSX's thread draws)
     lap(DrawStep::surfaces);
@@ -3427,7 +3515,8 @@ void renderer_draw(const Draw& d) {
         for (uint32_t remaining = fs.textures & 0xffffu; remaining; remaining &= remaining - 1) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
-            CachedTexture& cached = r.textures[{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1}];
+            const std::array<uint32_t, 6> texture_key{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1};
+            CachedTexture& cached = r.textures[texture_key];
             if (!cached.bytes) {
                 const auto extent = texture_extent(t);
                 if (!extent) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", u, t.address, t.format, extent.error().c_str());
@@ -3449,6 +3538,7 @@ void renderer_draw(const Draw& d) {
             }
             Upload& up = uploads.emplace_back();
             up.unit = u;
+            up.key = texture_key;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
             up.cached = &cached;
             // Its bytes are hashed once a batch. Within one the game can't change a texture the batch has drawn with: it can't
@@ -3483,6 +3573,7 @@ void renderer_draw(const Draw& d) {
                 const uint64_t hash = hash_bytes(guest_memory() + t.address, bytes);
                 g_stats.hash_ns += since(hash_start), g_stats.hash_bytes += bytes;
                 up.decode = !up.cached->image.image || up.cached->hash != hash;
+                up.changed = up.cached->image.image && up.decode;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (may_watch && up.decode) unwatch(*up.cached);
@@ -3493,6 +3584,7 @@ void renderer_draw(const Draw& d) {
             }
             // Texture packs: a 2D texture from guest memory is decoded again when the packs have changed since it was last
             // looked at, or its replacement has been read since (texture_packs.hpp).
+            const bool decoding_before_packs = up.decode;
             if (!held && (r.packs.active() || up.cached->pack_replaced) && ((t.format >> 8) & 0x1f) != kTextureX32Float &&
                 !((fs.cube_textures >> u) & 1) && up.cached->hash) {
                 if (up.cached->pack_generation != r.packs.generation())
@@ -3504,6 +3596,7 @@ void renderer_draw(const Draw& d) {
                          r.packs.retry_dump(pack_name(t.rect >> 16, t.rect & 0xffff, pack_key(up.cached->hash, t.format, t.remap))))
                     up.decode = true;  // (its dump was dropped while the writer was behind: decoded again, it is dumped)
             }
+            up.packs = up.decode && !decoding_before_packs;
             up.ahead = up.cached->used != r.flushes;
             up.cached->used = r.flushes;
             const std::array sampler_registers{t.wrap, t.filter, t.control0, t.border};
@@ -3534,7 +3627,8 @@ void renderer_draw(const Draw& d) {
     for (Upload& up : uploads) {
         if (!up.decode) continue;
         const TextureUnit& t = d.textures[up.unit];
-        const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes));
+        // (In a native form where the GPU takes it; RGBA8 with the texture packs on, which hash, dump and replace RGBA8.)
+        const auto layout = texture_layout_validated(t, static_cast<size_t>(up.cached->bytes), r.packs.active() ? 0 : r.native_texels);
         if (!layout) fatal("texture %u (at %08x, format %08x): %s, which the renderer doesn't take yet", up.unit, t.address, t.format, layout.error().c_str());
         up.texels = *layout;
         up.replacement = nullptr, up.dump_name.clear();
@@ -3563,6 +3657,7 @@ void renderer_draw(const Draw& d) {
             }
         }
         ++g_stats.textures, g_stats.texture_bytes += up.texels.bytes;  // (decoded below, into the arena: VertexJobs::run times it)
+        note_decode(r.decode_census, up.key, up.cached->hash, up.texels.bytes, up.packs, up.changed);
     }
     add_draw_stat(g_stats.texture_ns, since(texture_start));
     restart();
@@ -3720,7 +3815,9 @@ void renderer_draw(const Draw& d) {
         for (size_t i = 0; i < uploads.size(); ++i) {
             Upload& up = uploads[i];
             host::Image& image = up.cached->image;
-            if (image.image && (up.decode || up.copy) && (image.width != up.texels.width || image.height != up.texels.height || image.levels != up.texels.levels)) {
+            // (Or in another form: the packs turned on or off, which decode it as RGBA8, or the original in a native form.)
+            if (image.image && (up.decode || up.copy) &&
+                (image.width != up.texels.width || image.height != up.texels.height || image.levels != up.texels.levels || image.format != texel_format(up.texels))) {
                 // (A replacement of another size, or the original again: the image let go once no batch in flight uses it,
                 // with the kept descriptor sets that hold it.)
                 Renderer::RetiredTexture gone{image, up.cached->slot, {}, r.flushes};

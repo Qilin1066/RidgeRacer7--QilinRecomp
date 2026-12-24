@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,7 @@ struct Where {
     std::atomic<bool> ended{false};        // its host thread has ended (RR7_PROFILE no longer counts it)
     // The top of its stack, as its registers were given (RR7_PROFILE_HITCH walks its frames' back chain only below it).
     std::atomic<uint32_t> stack_top{0};
+    std::atomic<uint8_t> mark{0};  // inside a call: what it waits for, if anything (WaitMark, kernel_sched.hpp)
 };
 thread_local uint32_t t_thread = 0;
 thread_local Where* t_where = nullptr;
@@ -60,6 +62,7 @@ void reset_where(Where& w, uint32_t id) {
     w.cpu.store(nullptr, std::memory_order_relaxed);
     w.ended.store(false, std::memory_order_relaxed);
     w.stack_top.store(0, std::memory_order_relaxed);
+    w.mark.store(0, std::memory_order_relaxed);
 }
 
 // Called with g_where_mutex held.
@@ -69,6 +72,7 @@ void retire_where() {
     t_where->ended.store(true, std::memory_order_relaxed);
     g_spare.push_back(t_where);
     t_where = nullptr;
+    t_wait_mark = nullptr;
 }
 
 }  // namespace
@@ -102,6 +106,7 @@ void set_current_thread(uint32_t id) {
         }
     }
     reset_where(*t_where, id);
+    t_wait_mark = &t_where->mark;
 }
 
 EndOnExit::~EndOnExit() {
@@ -186,6 +191,10 @@ namespace {
 // bit set), a numbered system call (its number, with the next bit set too) or the start of a lifted function; 0 is the
 // game's own code where no instruction is known (an SPU thread's).
 constexpr uint64_t kSystemCall = uint64_t{1} << 63, kNumbered = uint64_t{1} << 62;
+// A call's place with what it was waiting for at the sample (WaitMark: blocked in its wait, or for a core token), so
+// that its time waiting is told apart from its own work.
+constexpr int kMarkShift = 59;
+constexpr uint64_t kMarkBits = uint64_t{3} << kMarkShift;
 std::mutex g_profile_mutex;
 std::map<uint32_t, std::map<uint64_t, uint64_t>> g_profile;
 std::atomic<bool> g_profiling{false};
@@ -259,14 +268,144 @@ void walk_callers(const Cpu& cpu, uint32_t top, uint32_t (&callers)[3]) {
 // A sample's place inside a call, by name: a system call's number and name, or the native call's (an import's).
 std::string call_name(uint64_t place) {
     char text[160];
+    const auto mark = static_cast<WaitMark>((place & kMarkBits) >> kMarkShift);
+    const char* const waiting = mark == WaitMark::blocked ? " (blocked in its wait)" : mark == WaitMark::core ? " (waiting for a core)" : "";
+    place &= ~kMarkBits;
     if (place & kNumbered) {
         const uint32_t number = static_cast<uint32_t>(place);
         const qilin::SystemCallName* name = qilin::system_call_name(number);
-        std::snprintf(text, sizeof text, "system call %u (%.*s)", number, name ? static_cast<int>(name->name.size()) : 1, name ? name->name.data() : "?");
+        std::snprintf(text, sizeof text, "system call %u (%.*s)%s", number, name ? static_cast<int>(name->name.size()) : 1, name ? name->name.data() : "?", waiting);
     } else {
-        std::snprintf(text, sizeof text, "%s", reinterpret_cast<const char*>(place & ~kSystemCall));
+        std::snprintf(text, sizeof text, "%s%s", reinterpret_cast<const char*>(place & ~kSystemCall), waiting);
     }
     return text;
+}
+
+// RR7_PROFILE_HITCH's waits (WaitSpan, kernel_sched.hpp): each wait that blocked, as it ends, in a ring of its own,
+// written without a lock (a wait may end under the scheduler's lock, which no other lock may be taken under): a slot's
+// sequence is odd while it is written, so that a reader skips a slot being written over.
+struct WaitSlot {
+    std::atomic<uint64_t> seq{0};
+    std::atomic<uint64_t> place{0};  // the call it was in, as a sample's place (no mark)
+    std::atomic<uint64_t> who{0};    // the thread (high half) and its waker (low half)
+    std::atomic<int64_t> begun{0}, woken{0}, ended{0};
+    std::atomic<uint8_t> kind{0}, timed_out{0};
+};
+constexpr size_t kWaitRing = size_t{1} << 15;
+WaitSlot* g_wait_ring = nullptr;  // (made once, never freed: detached threads may still be ending waits)
+std::atomic<uint64_t> g_wait_next{0};
+
+uint64_t place_now() {
+    if (!t_where) return 0;
+    const char* const what = t_where->what.load(std::memory_order_relaxed);
+    if (!what) return 0;
+    const uint32_t number = t_where->number.load(std::memory_order_relaxed);
+    return number ? kSystemCall | kNumbered | number : kSystemCall | reinterpret_cast<uintptr_t>(what);
+}
+
+void record_wait(const WaitSpan& span) {
+    if (!t_thread) return;  // (a thread of the runtime's own)
+    WaitSlot& slot = g_wait_ring[g_wait_next.fetch_add(1, std::memory_order_relaxed) % kWaitRing];
+    const uint64_t seq = slot.seq.load(std::memory_order_relaxed);
+    if (seq & 1) return;  // (another writer laps it: a record lost costs nothing)
+    uint64_t expected = seq;
+    if (!slot.seq.compare_exchange_strong(expected, seq + 1, std::memory_order_acquire, std::memory_order_relaxed)) return;
+    slot.place.store(place_now(), std::memory_order_relaxed);
+    slot.who.store(uint64_t{t_thread} << 32 | span.waker, std::memory_order_relaxed);
+    slot.begun.store(span.begun, std::memory_order_relaxed);
+    slot.woken.store(span.woken, std::memory_order_relaxed);
+    slot.ended.store(span.ended, std::memory_order_relaxed);
+    slot.kind.store(static_cast<uint8_t>(span.kind), std::memory_order_relaxed);
+    slot.timed_out.store(span.timed_out, std::memory_order_relaxed);
+    slot.seq.store(seq + 2, std::memory_order_release);
+}
+
+struct WaitCopy {
+    uint64_t place = 0;
+    uint32_t thread = 0, waker = 0;
+    int64_t begun = 0, woken = 0, ended = 0;
+    WaitKind kind = WaitKind::object;
+    bool timed_out = false;
+};
+
+// The waits that went on (ended) in a hitch's gap, by thread: how long each thread was blocked in the gap, on what and
+// woken by whom, and how long from its wake to going on (the host's share: the wake's delivery, the object's lock taken
+// back; a core token's wait is a wait of its own). A wait still under way when the hitch is summed is not among them.
+void sum_hitch_waits(const Hitch& h) {
+    if (!g_wait_ring) return;
+    std::vector<WaitCopy> waits;
+    for (size_t i = 0; i < kWaitRing; ++i) {
+        WaitSlot& slot = g_wait_ring[i];
+        const uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        if (!seq || (seq & 1)) continue;
+        WaitCopy w;
+        w.ended = slot.ended.load(std::memory_order_relaxed);
+        w.begun = slot.begun.load(std::memory_order_relaxed);
+        if (w.ended < h.from || w.ended > h.to + 2'000'000 || w.begun > h.to) continue;  // (2 ms: a flip's own wake)
+        w.place = slot.place.load(std::memory_order_relaxed);
+        const uint64_t who = slot.who.load(std::memory_order_relaxed);
+        w.thread = static_cast<uint32_t>(who >> 32), w.waker = static_cast<uint32_t>(who);
+        w.woken = slot.woken.load(std::memory_order_relaxed);
+        w.kind = static_cast<WaitKind>(slot.kind.load(std::memory_order_relaxed));
+        w.timed_out = slot.timed_out.load(std::memory_order_relaxed) != 0;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) != seq) continue;  // (written over while read)
+        waits.push_back(w);
+    }
+    const auto in_gap = [&h](const WaitCopy& w) { return std::max<int64_t>(0, std::min(w.ended, h.to) - std::max(w.begun, h.from)); };
+    const auto late = [](const WaitCopy& w) { return w.woken && w.ended > w.woken ? w.ended - w.woken : int64_t{0}; };
+    int64_t blocked = 0, late_all = 0, late_worst = 0, core = 0;
+    uint32_t late_thread = 0, cores = 0;
+    for (const WaitCopy& w : waits) {
+        blocked += in_gap(w);
+        late_all += late(w);
+        if (late(w) > late_worst) late_worst = late(w), late_thread = w.thread;
+        if (w.kind == WaitKind::core) core += w.ended - w.begun, ++cores;
+    }
+    qilin::rt::log("profile: hitch at flip %llu: %zu waits went on in the gap, %.1f ms blocked in it in all; from a wake to going on %.2f ms in all (worst %.3f ms, "
+                   "thread %08x); %u waits for a core token, %.2f ms",
+                   static_cast<unsigned long long>(h.flip), waits.size(), static_cast<double>(blocked) / 1e6, static_cast<double>(late_all) / 1e6,
+                   static_cast<double>(late_worst) / 1e6, late_thread, cores, static_cast<double>(core) / 1e6);
+    // By thread, the most blocked first; within a thread, by what it waited in and who ended it.
+    struct Group {
+        uint32_t count = 0;
+        int64_t blocked_ns = 0, late_ns = 0, worst_ns = 0;
+    };
+    std::map<uint32_t, std::map<std::tuple<uint8_t, uint64_t, uint32_t>, Group>> by_thread;
+    std::map<uint32_t, int64_t> thread_blocked;
+    for (const WaitCopy& w : waits) {
+        Group& g = by_thread[w.thread][{static_cast<uint8_t>(w.kind), w.place, w.timed_out ? UINT32_MAX : w.waker}];
+        ++g.count, g.blocked_ns += in_gap(w), g.late_ns += late(w), g.worst_ns = std::max(g.worst_ns, late(w));
+        thread_blocked[w.thread] += in_gap(w);
+    }
+    std::vector<std::pair<uint32_t, int64_t>> threads(thread_blocked.begin(), thread_blocked.end());
+    std::ranges::sort(threads, [](const auto& a, const auto& b) { return a.second > b.second; });
+    for (size_t t = 0; t < threads.size() && t < 8; ++t) {
+        const uint32_t thread = threads[t].first;
+        std::vector<std::pair<std::tuple<uint8_t, uint64_t, uint32_t>, Group>> groups(by_thread[thread].begin(), by_thread[thread].end());
+        std::ranges::sort(groups, [](const auto& a, const auto& b) { return a.second.blocked_ns > b.second.blocked_ns; });
+        uint32_t n = 0;
+        for (const auto& entry : groups) n += entry.second.count;
+        std::string line;
+        for (size_t i = 0; i < groups.size() && i < 4; ++i) {
+            const auto& [key, g] = groups[i];
+            const auto kind = static_cast<WaitKind>(std::get<0>(key));
+            const uint32_t waker = std::get<2>(key);
+            char by[48];
+            if (waker == UINT32_MAX) std::snprintf(by, sizeof by, "its time ran out");
+            else if (kind == WaitKind::hold) std::snprintf(by, sizeof by, "for the RSX");
+            else if (waker) std::snprintf(by, sizeof by, "%s %08x", kind == WaitKind::core ? "given by" : "woken by", waker);
+            else std::snprintf(by, sizeof by, "%s", kind == WaitKind::core ? "lent" : "woken by the runtime");
+            const std::string call = std::get<1>(key) ? call_name(std::get<1>(key)) : std::string("the game's code");
+            char part[320];
+            std::snprintf(part, sizeof part, "%s%.2f ms x%u %s in %s, %s (wake to going on %.3f ms, worst %.3f)", i ? "; " : "", static_cast<double>(g.blocked_ns) / 1e6,
+                          g.count, kind == WaitKind::core ? "for a core" : kind == WaitKind::hold ? "at a hold" : "blocked", call.c_str(), by,
+                          static_cast<double>(g.late_ns) / 1e6, static_cast<double>(g.worst_ns) / 1e6);
+            line += part;
+        }
+        qilin::rt::log("profile: hitch at flip %llu: thread %08x, %u waits, %.2f ms of the gap: %s", static_cast<unsigned long long>(h.flip), thread, n,
+                       static_cast<double>(threads[t].second) / 1e6, line.c_str());
+    }
 }
 
 void sum_hitch(const Hitch& h) {
@@ -377,6 +516,8 @@ void start_profile() {
     g_profiling = profile_asked();
     if (hitches) {
         g_ring.resize(kRing);
+        g_wait_ring = new WaitSlot[kWaitRing];
+        set_wait_hook(record_wait);
         qilin::rt::log("profile: the guest's threads sampled for flip gaps over %u ms (RR7_PROFILE_HITCH)", hitch_ms());
     }
     std::thread([hitches] {
@@ -395,6 +536,7 @@ void start_profile() {
                     if (const char* what = w.what.load(std::memory_order_relaxed)) {
                         const uint32_t number = w.number.load(std::memory_order_relaxed);
                         s.place = number ? kSystemCall | kNumbered | number : kSystemCall | reinterpret_cast<uintptr_t>(what);
+                        s.place |= uint64_t{std::min<uint8_t>(w.mark.load(std::memory_order_relaxed), 3)} << kMarkShift;
                     } else if (const Cpu* cpu = w.cpu.load(std::memory_order_relaxed)) {
                         // (Read while the thread runs: a sample, which may be a moment stale.)
                         std::memcpy(&s.pc, &cpu->pc, 4);
@@ -414,7 +556,7 @@ void start_profile() {
             for (const Sample& s : seen) g_ring[g_ring_next++ % kRing] = s;
             // (A hitch is summed once its gap is a few samples past: its flip is told before the sampler's tick ends.)
             for (const Hitch& h : g_hitches)
-                if (g_hitches_told < kHitchesTold) ++g_hitches_told, sum_hitch(h);
+                if (g_hitches_told < kHitchesTold) ++g_hitches_told, sum_hitch(h), sum_hitch_waits(h);
             g_hitches.clear();
         }
     }).detach();

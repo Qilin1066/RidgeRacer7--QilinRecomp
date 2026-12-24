@@ -496,7 +496,7 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
         std::unique_lock lock(t.mutex);
         if (!t.inbox_count) {
             waiting(t);
-            t.arrived.wait(lock, [&] { return t.inbox_count != 0; });
+            wait_marked(t.arrived, lock, [&] { return t.inbox_count != 0; });
             woken(t);
         }
         return t.pop_incoming();
@@ -963,7 +963,7 @@ void sys_spu_thread_group_join(Cpu& c) {
         return;
     }
     if (run->alive) blocking.release();
-    run->changed.wait(lock, [&] { return run->alive == 0; });
+    wait_marked(run->changed, lock, [&] { return run->alive == 0; });
     if (cause) store32(cause, run->cause);
     if (status) store32(status, run->status);
     c.r[3] = kOk;

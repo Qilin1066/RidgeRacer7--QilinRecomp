@@ -154,6 +154,11 @@ void cellGcmInitBody(Cpu& c) {
     }
     qilin::rt::log("the game sets the RSX up: %u KiB of commands in %u MiB of its memory at %08x", command_size >> 10, io_size >> 20, io_address);
     commit(kRsxLocal, kRsxLocalSize);
+    // The RSX's own memory, faulted in a page at a time as the game first wrote each 4 KB of it: the course load's longest
+    // flip gap had 8,380 and 8,939 host page faults (two runs), the main thread's copies into it among the gap's commonest
+    // places. Made resident here, before the game knows where it is and before the RSX's thread starts, so nothing else
+    // touches it meanwhile (measured: 25 ms here, and that gap's faults down to 728).
+    prefault(kRsxLocal, kRsxLocalSize, "the RSX's memory");
     g.setup.io_address = io_address;
     g.setup.io_size = io_size;
     g.command_size = command_size;

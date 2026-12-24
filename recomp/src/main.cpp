@@ -1088,17 +1088,64 @@ int cmd_lift(const Args& a) {
         for (const uint8_t b : bytes) h = (h ^ b) * 0x100000001B3ull;
         return h;
     };
-    const char* const hash_of = std::getenv("QILIN_LIFT_HASH");  // (a development aid: a function's hash and count, to add one above)
+    // (A development aid: a function's hash and count, to add one above or below; addresses split by commas.)
+    std::vector<uint32_t> hash_of;
+    if (const char* const list = std::getenv("QILIN_LIFT_HASH"))
+        for (const char* p = list; *p;) {
+            char* end = nullptr;
+            hash_of.push_back(static_cast<uint32_t>(std::strtoul(p, &end, 16)));
+            p = end == p ? p + 1 : end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+    // The game's heap of 128-byte-rounded blocks (its nodes, from the C library's malloc, are next, previous, size and
+    // address, each a big-endian word; a heap holds the free list's sentinel at +0 and the used list's at +16). Its
+    // allocation and its free find a block's place in the used list, kept in address order, by walking it from the
+    // start: in a course's load the list is thousands long, and that walk (at 000C1B50) was 14 of the main thread's
+    // 33 samples in its longest gap. rr7::heap_* (ridgeracer7/src/heap_index.cpp) keep an index of each list beside
+    // it and start the walk at the node just before the place, so the lifted code still does the walk's last step
+    // and its compares, and every register and memory write is the walk's own. Known by a hash of the instructions,
+    // as memcpy is; `at` is from the function's start.
+    struct HostBefore { uint32_t at; const char* code; };
+    struct HeapFunction { uint64_t hash; uint32_t words; std::vector<HostBefore> before; };
+    const std::vector<HeapFunction> heap_functions = {
+        // The heap's set-up (r3 the heap): a new list, so its index starts again.
+        {0x5C822ABFF0F73422ull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
+        // Allocation (r27 the heap, r31 the block's node): at the walk's first compare, r3 the list's first node; at
+        // the insert, r3 the node it goes before.
+        {0xA9600BF00E224F85ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
+        // Free (r7 the heap, r4 the block's address): at the walk's first compare, r3 the list's first node; where it
+        // finds the node, and where it doesn't.
+        {0x44CF9CFB387B63D9ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
+                     {0x1B0, "    rr7::heap_used_lost(m, r7);\n"}}},
+    };
+    constexpr const char* kHeapDeclarations =
+        "namespace rr7 {\nvoid heap_reset(uint8_t*, uint64_t);\nuint64_t heap_used_from(uint8_t*, uint64_t, uint64_t, uint64_t);\n"
+        "void heap_used_insert(uint8_t*, uint64_t, uint64_t, uint64_t);\nuint64_t heap_used_find(uint8_t*, uint64_t, uint64_t, uint64_t);\n"
+        "void heap_used_remove(uint8_t*, uint64_t, uint64_t);\nvoid heap_used_lost(uint8_t*, uint64_t);\n}\n";
+    size_t heap_hooked = 0;
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
         auto& input = inputs.emplace_back(lift_input(*cfg, f));
         input.keep_pc = a.keep_pc;
         input.keep_registers = a.keep_registers;
-        if (hash_of && start == static_cast<uint32_t>(std::strtoul(hash_of, nullptr, 16)))
+        if (std::ranges::find(hash_of, start) != hash_of.end())
             std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
         if (f.landing_pads.empty() && std::ranges::any_of(kNativeCopies, [&](const NativeCopy& n) { return n.words == f.words && n.hash == code_hash(f); }))
             input.native_copy = true, ++native_copies;
+        if (f.landing_pads.empty())
+            for (const HeapFunction& h : heap_functions) {
+                if (h.words != f.words || h.hash != code_hash(f)) continue;
+                // Each place must be an instruction of the function's (the hash pins the bytes, so this holds).
+                if (!std::ranges::all_of(h.before, [&](const HostBefore& b) {
+                        return std::ranges::any_of(input.insns, [&](const auto& i) { return i.first == start + b.at; });
+                    }))
+                    break;
+                for (const HostBefore& b : h.before) input.host_before.emplace_back(start + b.at, b.code);
+                input.declarations = kHeapDeclarations;
+                ++heap_hooked;
+                break;
+            }
         if (!camera_shift) continue;
         input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
         for (const auto& load : kDistanceLoads) {
@@ -1182,6 +1229,7 @@ int cmd_lift(const Args& a) {
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
     std::println("the C library's memcpy found {} times run as the host's, {} kept lifted for what its callers read", native_copies, native_dropped);
+    std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

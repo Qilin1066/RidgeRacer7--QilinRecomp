@@ -60,4 +60,33 @@ bool AddressSpace::commit(uint32_t address, size_t size) {
 #endif
 }
 
+bool AddressSpace::populate(uint32_t address, size_t size) {
+    if (!base_ || size == 0 || size > kSpace - address) return false;
+    const size_t page = page_size();
+    const size_t from = address & ~(page - 1);
+    const size_t to = (size_t{address} + size + page - 1) & ~(page - 1);
+#if defined(_WIN32)
+    // (Every part committed and writable first: a touch of a reserved or protected page would fault.)
+    for (size_t at = from; at < to;) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(base_ + at, &info, sizeof info) != sizeof info || info.State != MEM_COMMIT || info.Protect != PAGE_READWRITE) return false;
+        at = static_cast<size_t>(static_cast<uint8_t*>(info.BaseAddress) - base_) + info.RegionSize;
+    }
+    // A write to each page, of what is there.
+    for (size_t at = from; at < to; at += page) {
+        volatile uint8_t* const p = base_ + at;
+        *p = *p;
+    }
+    return true;
+#elif defined(MADV_POPULATE_WRITE)
+    // (Linux 5.14 and later: the pages faulted in for writing by one call, which refuses a part that isn't writable. An
+    // older kernel refuses the advice itself: the pages are then left to be faulted in as they are first used.)
+    return madvise(base_ + from, to - from, MADV_POPULATE_WRITE) == 0;
+#else
+    // (No way here to know every page is writable before touching it: left to be faulted in as they are first used.)
+    static_cast<void>(from), static_cast<void>(to);
+    return false;
+#endif
+}
+
 }  // namespace qilin::rt

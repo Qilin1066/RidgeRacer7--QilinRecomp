@@ -293,6 +293,19 @@ void commit(uint32_t address, uint32_t size) {
     if (!try_commit(address, size)) fatal("the host refused %u bytes of memory for the guest at %08x", size, address);
 }
 
+bool prefault(uint32_t address, uint32_t size, const char* what) {
+    if (const char* v = std::getenv("RR7_PREFAULT"); v && std::string_view(v) == "0") return false;
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t faults = process_page_faults();
+    if (!g_machine->space.populate(address, size)) {
+        log("%s (%u MiB at %08x) is left to be faulted in as it is first used: the host couldn't make it resident at once", what, size >> 20, address);
+        return false;
+    }
+    log("%s made resident: %u MiB at %08x in %.1f ms, %llu page faults (paid now, not at its first writes)", what, size >> 20, address,
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), static_cast<unsigned long long>(process_page_faults() - faults));
+    return true;
+}
+
 uint32_t try_allocate(uint32_t size, uint32_t alignment) {
     static std::mutex mutex;
     const std::lock_guard lock(mutex);

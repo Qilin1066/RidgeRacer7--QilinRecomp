@@ -205,6 +205,12 @@ target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src run
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_memory_import_test COMMAND ridgeracer7_memory_import_test)
 set_tests_properties(ridgeracer7_memory_import_test PROPERTIES TIMEOUT 15)
+# The heap index against the walk it shortens, on a synthetic heap (heap_index_test.cpp).
+add_executable(ridgeracer7_heap_index_test ridgeracer7/tests/heap_index_test.cpp ridgeracer7/src/heap_index.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_heap_index_test PRIVATE runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_heap_index_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_heap_index_test COMMAND ridgeracer7_heap_index_test)
+set_tests_properties(ridgeracer7_heap_index_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
@@ -257,7 +263,7 @@ add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
 target_include_directories(ridgeracer7_sched_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Threads)
 foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking timer-floor free mutex-fifo mutex-priority semaphore-fifo
-        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold video)
+        semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold wait-spans video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
     set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 30)
 endforeach()
@@ -512,7 +518,7 @@ target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
 add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths Threads::Threads)  # (F9's PNGs made on a thread, as the file worker does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # The PowerShell scripts players start parse (no game files): on every machine that has PowerShell. Windows
 # PowerShell 5.1 first, as the .bat files run them (pwsh 7 takes syntax 5.1 refuses, ?? and && among it).
@@ -574,6 +580,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/gamedata.cpp
     ridgeracer7/src/gcm.cpp
     ridgeracer7/src/guest_thread.cpp
+    ridgeracer7/src/heap_index.cpp
     ridgeracer7/src/host_profile.cpp
     ridgeracer7/src/imports.cpp
     ridgeracer7/src/kernel.cpp
@@ -657,8 +664,11 @@ target_link_libraries(ridgeracer7_window PUBLIC ridgeracer7_machine qilin_host q
 target_compile_definitions(ridgeracer7_window PRIVATE RIDGERACER7_VERSION="${PROJECT_VERSION}")
 qilin_game_target(ridgeracer7_machine)
 qilin_game_target(ridgeracer7_window)
+# Structures written {sType} with the rest zeroed: on the sources, so it comes after qilin_warnings' -Wextra (a target
+# option comes before it, and Clang's -Wextra turned it back on; GCC kept it).
 if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_window PRIVATE -Wno-missing-field-initializers)
+    set_source_files_properties(ridgeracer7/src/menu.cpp ridgeracer7/src/main.cpp ridgeracer7/tests/rsx_bench.cpp
+                                PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 # The RSX's side of a frame timed on the CPU: a synthetic frame of 2,000 draws through the command processing, the draws'
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
@@ -669,9 +679,6 @@ target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
 if(WIN32)
     target_link_libraries(ridgeracer7_rsx_bench PRIVATE dbghelp)
-endif()
-if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
 # Blend constants (on the CPU), then polygon offset drawn on the GPU into a float depth image and read back
 # (tests/draw_state_test.cpp): with and without
@@ -772,9 +779,6 @@ target_link_libraries(ridgeracer7_main PUBLIC ridgeracer7_machine ridgeracer7_wi
 # (The version for the log's first line, main.cpp's set_build: in the kit's library too, built with the release.)
 target_compile_definitions(ridgeracer7_main PRIVATE RIDGERACER7_VERSION="${PROJECT_VERSION}")
 qilin_game_target(ridgeracer7_main)
-if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_main PRIVATE -Wno-missing-field-initializers)
-endif()
 set(QILIN_GEN_DIR "" CACHE PATH "The folder `qilin lift <game> --out` wrote: the lifted code of your own copy")
 if(QILIN_PLAYER_KIT AND QILIN_GEN_DIR)
     message(FATAL_ERROR "the player kit is built without lifted code: leave QILIN_GEN_DIR empty")

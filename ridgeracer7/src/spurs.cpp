@@ -395,7 +395,7 @@ void cellSpursJoinTaskset(Cpu& c) {
     Taskset& t = it->second;
     t.joining = true;
     if (t.running != 0) blocking.release();
-    g_changed.wait(lock, [&] { return t.running == 0; });
+    wait_marked(g_changed, lock, [&] { return t.running == 0; });
     g_instances.at(t.spurs).workloads &= static_cast<uint16_t>(~(1u << t.workload));
     g_tasksets.erase(it);
     c.r[3] = kOk;
@@ -718,7 +718,7 @@ void spurs_task_wait_signal(const SpuTaskSetup& task) {
         set_task_bit(taskset, kRunning, id, false);
         set_task_bit(taskset, kWaiting, id, true);
         spu_atomic_changed().notify_all();
-        g_taskset_put.wait(atomic, [&] { return task_bit(taskset, kSignalled, id); });
+        wait_marked(g_taskset_put, atomic, [&] { return task_bit(taskset, kSignalled, id); });
         set_task_bit(taskset, kWaiting, id, false);
         set_task_bit(taskset, kRunning, id, true);
         if (spurs_log()) qilin::rt::log("(spurs) taskset %08x task %u is signalled", taskset, id);

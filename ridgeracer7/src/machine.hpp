@@ -175,6 +175,10 @@ uint8_t* guest_memory();
 // Backs guest memory with zeroed pages; stops the game if the host refuses.
 void commit(uint32_t address, uint32_t size);
 bool try_commit(uint32_t address, uint32_t size);
+// Committed guest memory nothing uses yet made resident at once (qilin::rt::AddressSpace::populate), so that the game's
+// first writes there don't each fault; `what` names it in the log, with the time and the host's page faults it took.
+// RR7_PREFAULT=0 in the environment leaves it to be faulted in page by page, as before. False if it wasn't done.
+bool prefault(uint32_t address, uint32_t size, const char* what);
 // The hooks every guest thread's Cpu is given.
 const qilin::rt::CpuHooks& guest_hooks();
 // Calls the lifted function at a code address; stops the game if there is none.

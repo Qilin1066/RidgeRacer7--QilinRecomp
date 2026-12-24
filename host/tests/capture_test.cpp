@@ -1,5 +1,8 @@
 // A capture's files (capture.hpp): the PNG's structure and checksums read
 // back, and the tar's headers, by an independent reading of each format.
+#include <thread>
+#include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -310,6 +313,83 @@ int main() {
               "a working-directory change leaves no abandoned staging files");
         std::filesystem::current_path(original);
         std::filesystem::remove_all(directory);
+    }
+    {
+        // F9's pictures kept raw and made into PNGs on the file thread (CaptureFrames): the archive is
+        // byte for byte what encoding each picture as it was taken (the old way) wrote, past the raw
+        // limit too, and the thread that presents spends next to nothing on a picture.
+        const uint32_t fw = 1920, fh = 1080;
+        std::vector<std::vector<uint8_t>> pictures(4);
+        for (size_t n = 0; n < pictures.size(); ++n) {
+            pictures[n].resize(size_t{fw} * fh * 4);
+            for (size_t i = 0; i < pictures[n].size(); ++i) pictures[n][i] = uint8_t(i * 7 + n * 31 + (i >> 12));
+        }
+        const auto tar_bytes = [](const std::filesystem::path& archive, const std::vector<std::vector<uint8_t>>& pngs) {
+            {
+                TarWriter tar(archive);
+                for (size_t i = 0; i < pngs.size(); ++i) tar.add("c/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
+                tar.add_text("c/info.txt", "the same\n");
+                if (!tar.close()) return std::vector<uint8_t>{};
+            }
+            std::ifstream in(archive, std::ios::binary);
+            std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            in.close();
+            std::error_code gone;
+            std::filesystem::remove(archive, gone);
+            // Each header's time (and so its checksum) is when it was written: left out of the comparison.
+            for (size_t at_header = 0; at_header + 512 <= bytes.size() && bytes[at_header];) {
+                const uint64_t size = std::strtoull(std::string(reinterpret_cast<const char*>(&bytes[at_header + 124]), 11).c_str(), nullptr, 8);
+                std::fill(bytes.begin() + std::ptrdiff_t(at_header + 136), bytes.begin() + std::ptrdiff_t(at_header + 156), uint8_t(0));
+                at_header += 512 + (size + 511) / 512 * 512;
+            }
+            return bytes;
+        };
+        const std::filesystem::path dir = std::filesystem::temp_directory_path();
+        const std::string tag = std::to_string(std::random_device{}());
+        std::vector<std::vector<uint8_t>> old_pngs;
+        for (const auto& picture : pictures) old_pngs.push_back(png_rgb(picture, fw, fh));
+        const std::vector<uint8_t> old_tar = tar_bytes(dir / ("qilin_capture_old-" + tag + ".tar"), old_pngs);
+        for (const size_t limit : {CaptureFrames::kRawLimit, size_t{fw} * fh * 4 * 2 + 1}) {
+            CaptureFrames frames(limit);
+            std::vector<CaptureFrames::Kept> kept;
+            for (const auto& picture : pictures) kept.push_back(frames.add(std::vector<uint8_t>(picture), fw, fh));
+            const bool none_refused = frames.size() == pictures.size();
+            const bool bounded = frames.raw_bytes() <= limit;
+            std::vector<std::vector<uint8_t>> new_pngs;
+            std::thread writer([&] { new_pngs = frames.take_pngs(); });  // (as the file thread does)
+            writer.join();
+            const std::vector<uint8_t> new_tar = tar_bytes(dir / ("qilin_capture_new-" + tag + ".tar"), new_pngs);
+            const bool spilled = limit == CaptureFrames::kRawLimit
+                                     ? kept == std::vector<CaptureFrames::Kept>(4, CaptureFrames::Kept::raw)
+                                     : kept == std::vector<CaptureFrames::Kept>{CaptureFrames::Kept::raw, CaptureFrames::Kept::raw,
+                                                                                CaptureFrames::Kept::first_encoded, CaptureFrames::Kept::encoded};
+            check(none_refused && bounded && spilled && frames.empty() && frames.raw_bytes() == 0,
+                  limit == CaptureFrames::kRawLimit ? "capture frames: all four 1080p pictures kept raw within the limit"
+                                                    : "capture frames: past the raw limit the rest are encoded at once, said the first time");
+            check(new_pngs == old_pngs && !old_tar.empty() && new_tar == old_tar,
+                  limit == CaptureFrames::kRawLimit ? "capture frames: the PNGs made on the writer thread give the same archive bytes"
+                                                    : "capture frames: with some encoded at once, the same archive bytes");
+        }
+        CaptureFrames refused;
+        check(refused.add(std::vector<uint8_t>(15), 2, 2) == CaptureFrames::Kept::none &&
+                  refused.add(std::vector<uint8_t>(16), 0, 4) == CaptureFrames::Kept::none && refused.empty(),
+              "capture frames: what png_rgb would refuse isn't kept (no frame left out later)");
+        // The main thread's time per capture: four PNGs made (before) against four pictures kept (now).
+        double before_ms = 1e9, now_ms = 1e9;
+        for (int round = 0; round < 3; ++round) {
+            auto start = std::chrono::steady_clock::now();
+            size_t made = 0;
+            for (const auto& picture : pictures) made += png_rgb(picture, fw, fh).size();
+            before_ms = std::min(before_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            std::vector<std::vector<uint8_t>> copies = pictures;  // (read back already, in the game: not timed)
+            CaptureFrames frames;
+            start = std::chrono::steady_clock::now();
+            for (auto& copy : copies) frames.add(std::move(copy), fw, fh);
+            now_ms = std::min(now_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            if (made == 0) before_ms = 0;
+        }
+        std::printf("note: four 1920x1080 F9 pictures on the presenting thread: %.2f ms encoded there, %.3f ms kept raw (best of 3)\n",
+                    before_ms, now_ms);
     }
     std::error_code ec;
     std::filesystem::remove(file, ec);

@@ -555,4 +555,61 @@ bool TarWriter::close() {
     return ok_;
 }
 
+namespace {
+std::vector<uint8_t> png_or_empty(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
+    try {
+        return png_rgb(rgba, width, height);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
+}
+}  // namespace
+
+CaptureFrames::Kept CaptureFrames::add(std::vector<uint8_t>&& rgba, uint32_t width, uint32_t height) {
+    // (What png_rgb refuses is refused here, so a picture kept raw is never one left out later.)
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return Kept::none;
+    try {
+        Frame frame;
+        frame.width = width, frame.height = height;
+        Kept kept = Kept::raw;
+        if (raw_bytes_ + rgba.size() > raw_limit_) {
+            frame.png = png_or_empty(rgba, width, height);
+            if (frame.png.empty()) return Kept::none;
+            kept = over_limit_ ? Kept::encoded : Kept::first_encoded;
+            over_limit_ = true;
+        } else {
+            frame.rgba = std::move(rgba);
+        }
+        const size_t raw = frame.rgba.size();
+        frames_.push_back(std::move(frame));
+        raw_bytes_ += raw;
+        return kept;
+    } catch (const std::bad_alloc&) {
+        return Kept::none;
+    }
+}
+
+std::vector<std::vector<uint8_t>> CaptureFrames::take_pngs() {
+    std::vector<std::vector<uint8_t>> pngs;
+    for (Frame& frame : frames_) {
+        if (!frame.rgba.empty()) {
+            frame.png = png_or_empty(frame.rgba, frame.width, frame.height);
+            std::vector<uint8_t>().swap(frame.rgba);
+        }
+        if (frame.png.empty()) continue;
+        try {
+            pngs.push_back(std::move(frame.png));
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    clear();
+    return pngs;
+}
+
+void CaptureFrames::clear() {
+    frames_.clear();
+    raw_bytes_ = 0;
+    over_limit_ = false;
+}
+
 }  // namespace qilin::host

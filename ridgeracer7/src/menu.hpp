@@ -24,7 +24,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 
+#include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
 #include "settings.hpp"
 
@@ -94,7 +96,7 @@ private:
     // F9: pending frames, captured PNGs, the last capture activity and the result banner.
     std::function<bool(std::vector<uint8_t>&, uint32_t&, uint32_t&)> frame_source_;
     unsigned frames_wanted_ = 0;
-    std::vector<std::vector<uint8_t>> frames_;
+    qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file worker's thread)
     uint64_t capture_last_frame_ms_ = 0, frames_shown_ = 0;
     bool capture_stuck_ = false;
     std::string banner_;

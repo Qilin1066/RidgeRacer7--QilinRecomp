@@ -69,7 +69,14 @@ struct SurfaceEntry {
     bool shadow = false;
     const SurfaceEntry* real = nullptr;
     uint64_t shadow_replay = 0;
-    host::Buffer staging;  // colour: RGBA rows; depth: the depth aspect's words, then the stencil aspect's bytes
+    // Colour: RGBA rows; depth: the depth aspect's words, then the stencil aspect's bytes. Made at its first use
+    // (ensure_staging): a surface only ever cleared and drawn on the GPU (an interpolated frame's, or one whose first
+    // command replaces every pixel and that the game never reads) has none.
+    host::Buffer staging;
+    VkDeviceSize staging_bytes = 0;
+    // The image is new (made since the surface was last brought from guest memory or replaced): RR7_FRAME_TIMES counts
+    // the new images read in from guest memory apart from the rest.
+    bool fresh = false;
     bool depth = false;
     bool coherent = true;  // whether its memory needs invalidating before the CPU reads what the GPU wrote
     // After a write-back the image holds what guest memory does, until something else writes there: the hash of the
@@ -303,8 +310,16 @@ bool watch_fault(uint64_t page_number) {
     const std::lock_guard lock(g_watch_mutex);
     const auto it = g_watched_pages.find(page_number);
     if (it == g_watched_pages.end()) return false;
-    for (Watch* t : it->second) t->watch_faults.fetch_add(1, std::memory_order_relaxed);
-    release_pages(it, std::next(it));
+    // Every page of each texture watching this one made writable with it, not this page alone: the texture has changed
+    // either way (hashed again at its next use), and the game writes a texture's memory from one end to the other, so a
+    // page at a time faulted once a page (1,355 faults in the 33 ms of the course's load, the copies of its data over
+    // the menus' textures). (Their ranges each hold this page: together one run.)
+    uint64_t from = page_number, to = page_number + 1;
+    for (Watch* t : it->second) {
+        t->watch_faults.fetch_add(1, std::memory_order_relaxed);
+        from = std::min(from, t->watch_from), to = std::max(to, t->watch_to);
+    }
+    release_pages(g_watched_pages.lower_bound(from), g_watched_pages.lower_bound(to));
     g_watch_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -891,6 +906,7 @@ struct Stats {
     std::atomic<uint64_t> hash_ns{0}, hash_bytes{0}, decode_ns{0};  // textures' guest bytes hashed, and decoded
     std::atomic<uint64_t> film_planes{0}, film_plane_bytes{0};  // textures decoded for a film's picture without a hash
     std::atomic<uint64_t> surface_images{0}, surface_image_ns{0}, surface_staging_ns{0}, surface_grows{0}, surface_grow_ns{0};  // RendererTimes
+    std::atomic<uint64_t> surface_stagings{0}, surface_reads{0}, surface_read_ns{0}, fresh_reads{0}, fresh_read_ns{0}, surface_discards{0}, one_colour_reads{0};
     std::atomic<uint64_t> overlap_flushes{0}, overlap_flush_ns{0};
     std::atomic<uint64_t> program_ns{0}, vertex_ns{0}, constant_ns{0};  // a draw's programs found, vertices and indices, constants (parts_timed)
     std::array<std::atomic<uint64_t>, kDrawSteps> step_ns{};               // a draw's other steps (parts_timed: RendererTimes::step_ns)
@@ -1188,6 +1204,9 @@ bool parts_timed() {
     return timed;
 }
 thread_local bool t_rsx_thread = false;  // (renderer_on_rsx_thread)
+// What the RSX's command now is, for the log line of a new surface read in from guest memory (RR7_FRAME_TIMES).
+const char* g_first_use = "a draw";
+char g_first_use_text[160];
 std::mutex g_flush_reasons_mutex;
 std::map<std::string, uint64_t, std::less<>> g_flush_reasons;  // flushes with work in them, by what asked for them (found without a string made)
 uint64_t since(Clock::time_point t) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
@@ -1677,6 +1696,33 @@ uint64_t surface_bytes(const Surface& s) { return uint64_t{s.pitch} * s.height; 
 // hashed a row at a time, so that a write-back can hash each row while it is still in the cache.
 uint64_t add_row(uint64_t h, const uint8_t* row, uint32_t width) { return (h ^ hash_bytes(row, size_t{width} * 4)) * 0xff51afd7ed558ccdull; }
 constexpr uint64_t kSurfaceHashStart = 0x9e3779b97f4a7c15ull;
+// Whether a colour surface's guest memory holds one pixel value throughout, and if so its surface_hash and the value as
+// a clear of the image gives it: A8R8G8B8 as its four 8-bit fractions (n / 255 comes back as n), F_X32 only at 0.
+bool one_colour_surface(const Surface& d, uint64_t& hash, VkClearColorValue& value) {
+    if (d.format != 8 && d.format != 13) return false;
+    const uint8_t* const base = guest_memory() + d.address;
+    uint32_t word;
+    std::memcpy(&word, base, 4);
+    if (d.format == 13 && word != 0) return false;
+    uint64_t h = kSurfaceHashStart;
+    for (uint32_t y = 0; y < d.height; ++y) {
+        const uint8_t* const row = base + size_t{y} * d.pitch;
+        uint32_t differ = 0;
+        for (uint32_t x = 0; x < d.width; ++x) {
+            uint32_t w;
+            std::memcpy(&w, row + size_t{x} * 4, 4);
+            differ |= w ^ word;
+        }
+        if (differ) return false;
+        h = add_row(h, row, d.width);
+    }
+    hash = h;
+    uint8_t pixel[4];
+    pixels_to_host(d.format, base, pixel, 1);
+    for (size_t i = 0; i < 4; ++i) value.float32[i] = d.format == 8 ? static_cast<float>(pixel[i]) / 255.0f : 0.0f;
+    return true;
+}
+
 uint64_t surface_hash(const Surface& d) {
     uint64_t h = kSurfaceHashStart;
     for (uint32_t y = 0; y < d.height; ++y) h = add_row(h, guest_memory() + d.address + size_t{y} * d.pitch, d.width);
@@ -1736,7 +1782,15 @@ void blit_surface(VkCommandBuffer cmd, const SurfaceEntry& s, VkImage from, VkIm
     vkCmdBlitImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, n, regions, filtered ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
 }
 
-void surface_to_staging(VkCommandBuffer cmd, const SurfaceEntry& s);
+void surface_to_staging(VkCommandBuffer cmd, SurfaceEntry& s);
+
+// A surface's staging buffer, made the first time it is needed (counted for RR7_FRAME_TIMES with the surfaces' images).
+void ensure_staging(SurfaceEntry& s) {
+    if (s.staging.buffer) return;
+    const Clock::time_point start = Clock::now();
+    s.staging = host::Buffer::readback(*g_renderer->gpu, s.staging_bytes, s.coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    ++g_stats.surface_stagings, g_stats.surface_staging_ns += since(start);
+}
 
 // The copies between a surface's image and its staging buffer: one for a colour surface; a depth surface's two aspects,
 // depth words first, then stencil bytes.
@@ -1826,7 +1880,7 @@ void write_back_pages(uint64_t from, uint64_t to) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     host::check(vkBeginCommandBuffer(r.demand_cmd, &begin), "vkBeginCommandBuffer");
-    for (const SurfaceEntry* s : due) surface_to_staging(r.demand_cmd, *s);
+    for (SurfaceEntry* s : due) surface_to_staging(r.demand_cmd, *s);
     VkMemoryBarrier2 to_host_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     to_host_barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, to_host_barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     to_host_barrier.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, to_host_barrier.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
@@ -1887,9 +1941,12 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
         host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, ready, aspects(s));
         return;
     }
+    const bool fresh = s.fresh;
+    s.fresh = false;
     if (discard) {
         host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, ready, aspects(s));
         ++s.version;
+        ++g_stats.surface_discards;
         return;
     }
     // (Still to be written back, it can't have changed in guest memory: nothing can write there unseen.)
@@ -1904,6 +1961,21 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
     }
     ++g_stats.uploads;
     ++s.version;
+    const Clock::time_point read_start = Clock::now();
+    // Guest memory of one colour throughout (memory the game cleared, or a new surface's that nothing wrote yet): the
+    // image cleared to it on the GPU, with no staging buffer, conversion or copy. (Hashed as an upload hashes it.)
+    VkClearColorValue one_colour{};
+    if (!s.depth && one_colour_surface(s.desc, s.written_hash, one_colour)) {
+        const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdClearColorImage(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &one_colour, 1, &whole);
+        host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const uint64_t read_ns = since(read_start);
+        ++g_stats.surface_reads, g_stats.surface_read_ns += read_ns, ++g_stats.one_colour_reads;
+        if (fresh) ++g_stats.fresh_reads, g_stats.fresh_read_ns += read_ns;
+        return;
+    }
+    ensure_staging(s);
     // (Its staging buffer is written here: a batch still in flight that read it is waited for.)
     finish_batch_numbered(*g_renderer, s.staging_batch);
     s.staging_batch = g_renderer->flushes;
@@ -1939,13 +2011,26 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard) {
     g_stats.copied_bytes += s.staging.size;
     host::transition(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      s.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, aspects(s));
+    const uint64_t read_ns = since(read_start);
+    ++g_stats.surface_reads, g_stats.surface_read_ns += read_ns;
+    if (fresh) {
+        ++g_stats.fresh_reads, g_stats.fresh_read_ns += read_ns;
+        // (A development aid: what a new surface was first used by, where that read it in from guest memory.)
+        static unsigned told = 0;
+        if (told < 16 && std::getenv("RR7_FRAME_TIMES")) {
+            ++told;
+            qilin::rt::log("renderer: a new %s surface at %08x (%ux%u) read in from guest memory in %.2f ms, first used by %s", s.depth ? "depth" : "colour", s.desc.address,
+                           s.desc.width, s.desc.height, static_cast<double>(read_ns) / 1e6, g_first_use);
+        }
+    }
 }
 
 void finish_batch(Renderer& r, Renderer::Batch& b);
 
 // A surface's image to its staging buffer, at the game's size (blitted down first at a larger render resolution). The
 // image is in TRANSFER_SRC_OPTIMAL.
-void surface_to_staging(VkCommandBuffer cmd, const SurfaceEntry& s) {
+void surface_to_staging(VkCommandBuffer cmd, SurfaceEntry& s) {
+    ensure_staging(s);
     VkBufferImageCopy copies[2];
     const uint32_t n = surface_copies(s, copies);
     VkImage from = s.image.image;
@@ -2042,16 +2127,15 @@ SurfaceEntry& entry_for(Renderer& r, const std::tuple<uint32_t, uint32_t, uint32
 
 Fsr3State::Key colour_key(const Surface& c) { return {c.address, c.format, c.pitch, 0}; }
 
-// A surface's image (and staging buffer) made, begun at `start`, its staging buffer at `staging`: counted for RR7_FRAME_TIMES,
-// and in the log when it took a millisecond or more (the first 24), to tell what holds a scene's first frame.
-void note_surface_made(const SurfaceEntry& e, const char* what, Clock::time_point start, Clock::time_point staging) {
-    const uint64_t ns = since(start), staging_ns = since(staging);
-    ++g_stats.surface_images, g_stats.surface_image_ns += ns, g_stats.surface_staging_ns += staging_ns;
+// A surface's image made, begun at `start`: counted for RR7_FRAME_TIMES, and in the log when it took a millisecond or more
+// (the first 24), to tell what holds a scene's first frame. (Its staging buffer is made when first needed: ensure_staging.)
+void note_surface_made(const SurfaceEntry& e, const char* what, Clock::time_point start) {
+    const uint64_t ns = since(start);
+    ++g_stats.surface_images, g_stats.surface_image_ns += ns;
     static unsigned told = 0;
     if (ns >= 1000000 && told < 24) {
         ++told;
-        qilin::rt::log("renderer: a %s surface at %08x (%ux%u) made in %.2f ms, its staging buffer %.2f ms of it", what, e.desc.address, e.desc.width,
-                       e.desc.height, static_cast<double>(ns) / 1e6, static_cast<double>(staging_ns) / 1e6);
+        qilin::rt::log("renderer: a %s surface at %08x (%ux%u) made in %.2f ms", what, e.desc.address, e.desc.width, e.desc.height, static_cast<double>(ns) / 1e6);
     }
 }
 
@@ -2074,9 +2158,8 @@ SurfaceEntry& colour_entry(Renderer& r, const Surface& c) {
         e.image = surface_image(r, e.hx(width), height * r.scale, format,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        const Clock::time_point staging_start = Clock::now();
-        e.staging = host::Buffer::readback(*r.gpu, VkDeviceSize{width} * height * 4, e.coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        note_surface_made(e, "colour", made_start, staging_start);
+        e.staging_bytes = VkDeviceSize{width} * height * 4, e.fresh = true;
+        note_surface_made(e, "colour", made_start);
     }
     return e;
 }
@@ -2097,13 +2180,12 @@ SurfaceEntry& depth_entry(Renderer& r, const Surface& z) {
                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                     (sampled ? VkImageUsageFlags{VK_IMAGE_USAGE_SAMPLED_BIT} : VkImageUsageFlags{0}));
         if (r.scale > 1 || e.wide) e.native = surface_image(r, width, height, r.depth_format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
-        const Clock::time_point staging_start = Clock::now();
-        e.staging = host::Buffer::readback(gpu, VkDeviceSize{width} * height * 5, e.coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        e.staging_bytes = VkDeviceSize{width} * height * 5, e.fresh = true;
         VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vci.image = e.image.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = r.depth_format;
         vci.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
         host::check(vkCreateImageView(gpu.device, &vci, nullptr, &e.attachment_view), "vkCreateImageView");
-        note_surface_made(e, "depth", made_start, staging_start);
+        note_surface_made(e, "depth", made_start);
     }
     return e;
 }
@@ -2760,6 +2842,10 @@ RendererCounters renderer_counters() {
     return {g_stats.draws.load(), pipelines.ahead, pipelines.drawing, pipelines.waited, g_stats.arena_bytes.load(), g_stats.copied_bytes.load()};
 }
 
+RendererFaults renderer_faults() {
+    return {g_watch_faults.load(std::memory_order_relaxed), g_stats.on_demand.load(std::memory_order_relaxed), g_stats.on_demand_ns.load(std::memory_order_relaxed)};
+}
+
 RendererTimes renderer_times() {
     RendererTimes t;
     t.draws = g_stats.draws, t.draw_ns = g_stats.draw_ns, t.texture_ns = g_stats.texture_ns;
@@ -2776,6 +2862,8 @@ RendererTimes renderer_times() {
     for (size_t i = 0; i < t.arena_kinds.size(); ++i) t.arena_kinds[i] = g_stats.arena_kinds[i];
     t.images = g_stats.images, t.image_ns = g_stats.image_ns;
     t.surface_images = g_stats.surface_images, t.surface_image_ns = g_stats.surface_image_ns, t.surface_staging_ns = g_stats.surface_staging_ns;
+    t.surface_stagings = g_stats.surface_stagings, t.surface_reads = g_stats.surface_reads, t.surface_read_ns = g_stats.surface_read_ns;
+    t.fresh_reads = g_stats.fresh_reads, t.fresh_read_ns = g_stats.fresh_read_ns, t.surface_discards = g_stats.surface_discards, t.one_colour_reads = g_stats.one_colour_reads;
     t.surface_grows = g_stats.surface_grows, t.surface_grow_ns = g_stats.surface_grow_ns;
     t.overlap_flushes = g_stats.overlap_flushes, t.overlap_flush_ns = g_stats.overlap_flush_ns;
     t.evicted = g_stats.evicted, t.evict_ns = g_stats.evict_ns;
@@ -4130,6 +4218,7 @@ void renderer_draw(const Draw& d) {
     }
     lap(DrawStep::texture_sets);
     // The surfaces from guest memory, as the batch begins with them, and a rendering instance on them.
+    g_first_use = "a draw";
     open_rendering(r, &target, depth, false, false);
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.
@@ -4375,6 +4464,12 @@ void renderer_clear(const Clear& c) {
     const bool open_on_both = r.rendering && r.rendering_depth && r.rendering->touched && r.rendering_depth->touched && c.x1 <= r.area_width && c.y1 <= r.area_height;
     if (open_on_both && !depth && target == r.rendering) pass_depth = r.rendering_depth;
     if (open_on_both && !target && depth == r.rendering_depth) pass_target = r.rendering;
+    static const bool frame_times = std::getenv("RR7_FRAME_TIMES") != nullptr;
+    if (frame_times) {
+        std::snprintf(g_first_use_text, sizeof g_first_use_text, "a clear of (%u,%u)-(%u,%u)%s%s%s", c.x0, c.y0, c.x1, c.y1, c.color ? " colour" : "",
+                      c.depth ? " depth" : "", c.stencil ? " stencil" : "");
+        g_first_use = g_first_use_text;
+    }
     open_rendering(r, pass_target, pass_depth, target && whole(*target), depth && c.depth && c.stencil && whole(*depth), &load);
     VkClearAttachment clears[2] = {};
     uint32_t n = 0;

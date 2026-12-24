@@ -1,6 +1,7 @@
 #include "kernel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -20,6 +21,7 @@
 #include "gcm.hpp"
 #include "kernel_sched.hpp"
 #include "machine.hpp"
+#include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 #include "syscall_names.hpp"
 #include "trace.hpp"
@@ -36,6 +38,8 @@ struct Where {
     PastCall past[16] = {};  // a ring of the thread's last calls (written by the thread itself)
     std::atomic<const Cpu*> cpu{nullptr};  // its registers, when it is a PPU thread (for its instruction: RR7_PROFILE)
     std::atomic<bool> ended{false};        // its host thread has ended (RR7_PROFILE no longer counts it)
+    // The top of its stack, as its registers were given (RR7_PROFILE_HITCH walks its frames' back chain only below it).
+    std::atomic<uint32_t> stack_top{0};
 };
 thread_local uint32_t t_thread = 0;
 thread_local Where* t_where = nullptr;
@@ -55,6 +59,7 @@ void reset_where(Where& w, uint32_t id) {
     std::fill(std::begin(w.past), std::end(w.past), PastCall{});
     w.cpu.store(nullptr, std::memory_order_relaxed);
     w.ended.store(false, std::memory_order_relaxed);
+    w.stack_top.store(0, std::memory_order_relaxed);
 }
 
 // Called with g_where_mutex held.
@@ -126,7 +131,11 @@ void set_current_cpu(const Cpu* cpu) {
     t_cpu = cpu;
     // (Under the lock RR7_PROFILE's sampling holds: never while a sample reads them.)
     const std::lock_guard lock(g_where_mutex);
-    if (t_where) t_where->cpu.store(cpu, std::memory_order_relaxed);
+    if (t_where) {
+        t_where->cpu.store(cpu, std::memory_order_relaxed);
+        // (Every caller sets r1 first, 0x80 under the stack's top.)
+        t_where->stack_top.store(cpu ? static_cast<uint32_t>(cpu->r[1]) + 0x80u : 0u, std::memory_order_relaxed);
+    }
 }
 const Cpu* current_cpu() { return t_cpu; }
 
@@ -173,37 +182,215 @@ std::mutex g_profile_mutex;
 std::map<uint32_t, std::map<uint64_t, uint64_t>> g_profile;
 std::atomic<bool> g_profiling{false};
 
+// RR7_PROFILE_HITCH=<ms>: a ring of the last samples kept whatever the flip, and at each flip that comes more than <ms>
+// after the one before (a hitch, wherever it falls: a course's load moves by tens of flips between runs), the samples of
+// that gap summed and logged by thread: the lifted functions it was in, the instructions in the commonest one and the
+// callers it was reached from (its stack's back chain). A fixed RR7_PROFILE=<first>-<last> missed the hitch twice.
+struct Sample {
+    int64_t at = 0;  // steady clock, ns
+    uint32_t thread = 0;
+    uint64_t place = 0;
+    uint32_t pc = 0;
+    uint32_t callers[3] = {};  // the return addresses of its three innermost frames' callers (0: none known)
+    uint32_t r5 = 0;           // (a copy's or a fill's count of bytes, where the function is the C library's)
+};
+constexpr size_t kRing = size_t{1} << 15;  // ~1.5 s of a 20-thread game sampled each millisecond
+std::vector<Sample> g_ring;  // (g_profile_mutex)
+uint64_t g_ring_next = 0;
+struct Hitch {
+    uint64_t flip = 0;
+    int64_t from = 0, to = 0;
+    RendererFaults faults;
+};
+std::vector<Hitch> g_hitches;  // to be summed (g_profile_mutex)
+unsigned g_hitches_told = 0;
+constexpr unsigned kHitchesTold = 12;
+
+unsigned hitch_ms() {
+    static const unsigned ms = [] {
+        const char* const v = std::getenv("RR7_PROFILE_HITCH");
+        if (!v || !*v) return 0u;
+        char* end = nullptr;
+        const unsigned long n = std::strtoul(v, &end, 10);
+        if (*end || n == 0 || n > 10000) {
+            std::fprintf(stderr, "RR7_PROFILE_HITCH=%s: use a flip gap in milliseconds (1-10000). Hitches are not profiled.\n", v);
+            return 0u;
+        }
+        return static_cast<unsigned>(n);
+    }();
+    return ms;
+}
+
+int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+uint32_t guest_word(uint32_t address) {
+    uint32_t v;
+    std::memcpy(&v, guest_memory() + address, 4);
+    return std::byteswap(v);
+}
+
+// A thread's callers by its stack's back chain (each frame's first doubleword the caller's frame, its LR saved 16 bytes
+// into that frame), read while the thread runs: only frames between its stack pointer and its stack's top (memory the
+// thread has used, so mapped), each above the last.
+void walk_callers(const Cpu& cpu, uint32_t top, uint32_t (&callers)[3]) {
+    uint64_t r1;
+    std::memcpy(&r1, &cpu.r[1], 8);
+    uint32_t sp = static_cast<uint32_t>(r1);
+    if (!top || sp >= top || top - sp > (64u << 20) || (sp & 7)) return;
+    for (uint32_t& caller : callers) {
+        const uint32_t next = guest_word(sp + 4);  // (the doubleword's low word: addresses are 32-bit)
+        if (next <= sp || next > top - 24 || (next & 7)) return;
+        caller = guest_word(next + 20);
+        sp = next;
+    }
+}
+
+void sum_hitch(const Hitch& h) {
+    // By thread: its samples in the gap, and by place.
+    std::map<uint32_t, std::map<uint64_t, uint32_t>> places;
+    std::map<uint32_t, uint32_t> samples;
+    for (const Sample& s : g_ring)
+        if (s.at >= h.from && s.at <= h.to && s.thread) ++samples[s.thread], ++places[s.thread][s.place];
+    const double ms = static_cast<double>(h.to - h.from) / 1e6;
+    qilin::rt::log("profile: hitch at flip %llu (%.1f ms since the last): %llu writes to the textures' read-only pages, %llu surfaces written back when touched (%.2f ms)",
+                   static_cast<unsigned long long>(h.flip), ms, static_cast<unsigned long long>(h.faults.watch_faults),
+                   static_cast<unsigned long long>(h.faults.writebacks), static_cast<double>(h.faults.writeback_ns) / 1e6);
+    for (const auto& [thread, by_place] : places) {
+        // (Only threads that spent most of the gap in the game's own code: the rest waited. An SPU thread has no place
+        // known, and a thread found at one instruction throughout is waiting outside the game's code, as a call through
+        // a pointer into the system leaves its last instruction where it was.)
+        uint32_t own = 0;
+        for (const auto& [place, n] : by_place)
+            if (!(place & kSystemCall) && place) own += n;
+        if (own * 2 < samples[thread] || own < 5) continue;
+        uint32_t first_pc = 0;
+        bool one_pc = true;
+        for (const Sample& s : g_ring)
+            if (s.at >= h.from && s.at <= h.to && s.thread == thread) {
+                if (!first_pc) first_pc = s.pc;
+                else if (s.pc != first_pc) one_pc = false;
+            }
+        if (one_pc) continue;
+        std::vector<std::pair<uint64_t, uint32_t>> top(by_place.begin(), by_place.end());
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::string line;
+        for (size_t i = 0; i < top.size() && i < 5; ++i) {
+            char part[96];
+            if (top[i].first & kSystemCall) std::snprintf(part, sizeof part, "%s%u in a call", i ? ", " : "", top[i].second);
+            else std::snprintf(part, sizeof part, "%s%u in %08x", i ? ", " : "", top[i].second, static_cast<uint32_t>(top[i].first));
+            line += part;
+        }
+        qilin::rt::log("profile: hitch at flip %llu (%.1f ms since the last): thread %08x, %u samples: %s", static_cast<unsigned long long>(h.flip), ms, thread,
+                       samples[thread], line.c_str());
+        // Within the commonest of the game's functions: its instructions, and where it was called from.
+        uint64_t hot = 0;
+        for (const auto& [place, n] : top)
+            if (!(place & kSystemCall) && place) {
+                hot = place;
+                break;
+            }
+        if (!hot) continue;
+        std::map<uint32_t, uint32_t> pcs;
+        std::map<std::array<uint32_t, 3>, uint32_t> chains;
+        uint64_t at_start = 0, start_bytes = 0;  // (samples at its first instruction: the host's memcpy, where it is that)
+        for (const Sample& s : g_ring)
+            if (s.at >= h.from && s.at <= h.to && s.thread == thread && s.place == hot) {
+                ++pcs[s.pc];
+                if (s.pc == hot) ++at_start, start_bytes += s.r5;
+                std::array<uint32_t, 3> chain;
+                for (size_t i = 0; i < 3; ++i) chain[i] = lifted_function_at(s.callers[i]);
+                ++chains[chain];
+            }
+        std::vector<std::pair<uint32_t, uint32_t>> hot_pcs(pcs.begin(), pcs.end());
+        std::ranges::sort(hot_pcs, [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::vector<std::pair<std::array<uint32_t, 3>, uint32_t>> hot_chains(chains.begin(), chains.end());
+        std::ranges::sort(hot_chains, [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::string where;
+        for (size_t i = 0; i < hot_pcs.size() && i < 4; ++i) {
+            char part[48];
+            std::snprintf(part, sizeof part, "%s%08x x%u", i ? ", " : "", hot_pcs[i].first, hot_pcs[i].second);
+            where += part;
+        }
+        std::string from;
+        for (size_t i = 0; i < hot_chains.size() && i < 3; ++i) {
+            char part[64];
+            const auto& c = hot_chains[i].first;
+            std::snprintf(part, sizeof part, "%s%08x<%08x<%08x x%u", i ? "; " : "", c[0], c[1], c[2], hot_chains[i].second);
+            from += part;
+        }
+        char sizes[64] = "";
+        if (at_start) std::snprintf(sizes, sizeof sizes, " (r5 %llu on average at its start)", static_cast<unsigned long long>(start_bytes / at_start));
+        qilin::rt::log("profile: hitch at flip %llu: in %08x at %s%s; called from %s", static_cast<unsigned long long>(h.flip), static_cast<uint32_t>(hot), where.c_str(),
+                       sizes, from.c_str());
+    }
+}
+
 }  // namespace
+
+void profile_hitch_flip(uint64_t flip) {
+    if (!hitch_ms()) return;
+    // (The gap since the flip before, and the renderer's faults in it.)
+    static int64_t last = 0;
+    static RendererFaults last_faults;
+    const int64_t now = steady_ns();
+    const RendererFaults faults = renderer_faults();
+    if (last && flip > 2 && now - last >= int64_t{hitch_ms()} * 1000000) {
+        const RendererFaults in_gap{faults.watch_faults - last_faults.watch_faults, faults.writebacks - last_faults.writebacks, faults.writeback_ns - last_faults.writeback_ns};
+        const std::lock_guard lock(g_profile_mutex);
+        if (g_hitches_told + g_hitches.size() < kHitchesTold) g_hitches.push_back({flip, last, now, in_gap});
+    }
+    last = now, last_faults = faults;
+}
 
 void start_profile() {
     // (As the host's threads are: RR7_PROFILE=0 is off, and <first>-<last> samples only between those flips. The guest's
     // threads were sampled the whole run whatever the range, so a hitch's flips were lost among the rest.)
-    if (!profile_asked()) return;
-    g_profiling = true;
-    std::thread([] {
+    const bool hitches = hitch_ms() != 0;
+    if (!profile_asked() && !hitches) return;
+    g_profiling = profile_asked();
+    if (hitches) {
+        g_ring.resize(kRing);
+        qilin::rt::log("profile: the guest's threads sampled for flip gaps over %u ms (RR7_PROFILE_HITCH)", hitch_ms());
+    }
+    std::thread([hitches] {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (!profile_in_window()) continue;
-            std::vector<std::pair<uint32_t, uint64_t>> seen;
+            const bool counted = g_profiling && profile_in_window();
+            if (!counted && !hitches) continue;
+            std::vector<Sample> seen;
+            const int64_t now = steady_ns();
             {
                 const std::lock_guard lock(g_where_mutex);
                 for (const Where& w : g_where) {
                     if (w.ended.load(std::memory_order_relaxed)) continue;
-                    uint64_t place = 0;
+                    Sample s;
+                    s.at = now, s.thread = w.thread;
                     if (const char* what = w.what.load(std::memory_order_relaxed)) {
                         const uint32_t number = w.number.load(std::memory_order_relaxed);
-                        place = number ? kSystemCall | kNumbered | number : kSystemCall | reinterpret_cast<uintptr_t>(what);
+                        s.place = number ? kSystemCall | kNumbered | number : kSystemCall | reinterpret_cast<uintptr_t>(what);
                     } else if (const Cpu* cpu = w.cpu.load(std::memory_order_relaxed)) {
                         // (Read while the thread runs: a sample, which may be a moment stale.)
-                        uint32_t pc;
-                        std::memcpy(&pc, &cpu->pc, 4);
-                        place = lifted_function_at(pc);
+                        std::memcpy(&s.pc, &cpu->pc, 4);
+                        uint64_t r5;
+                        std::memcpy(&r5, &cpu->r[5], 8);
+                        s.r5 = static_cast<uint32_t>(std::min<uint64_t>(r5, UINT32_MAX));
+                        s.place = lifted_function_at(s.pc);
+                        if (hitches) walk_callers(*cpu, w.stack_top.load(std::memory_order_relaxed), s.callers);
                     }
-                    seen.emplace_back(w.thread, place);
+                    seen.push_back(s);
                 }
             }
             const std::lock_guard lock(g_profile_mutex);
-            for (const auto& [thread, place] : seen) ++g_profile[thread][place];
+            if (counted)
+                for (const Sample& s : seen) ++g_profile[s.thread][s.place];
+            if (!hitches) continue;
+            for (const Sample& s : seen) g_ring[g_ring_next++ % kRing] = s;
+            // (A hitch is summed once its gap is a few samples past: its flip is told before the sampler's tick ends.)
+            for (const Hitch& h : g_hitches)
+                if (g_hitches_told < kHitchesTold) ++g_hitches_told, sum_hitch(h);
+            g_hitches.clear();
         }
     }).detach();
 }

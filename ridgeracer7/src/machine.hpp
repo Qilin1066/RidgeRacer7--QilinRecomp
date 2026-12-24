@@ -143,6 +143,9 @@ void log_guest_threads();
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
 void profile_flip(uint64_t flip);
+// RR7_PROFILE_HITCH=<ms> (kernel.cpp): each flip told (the RSX's thread, after profile_flip), and when it comes more than
+// <ms> after the one before, the guest threads' samples in the gap summed and logged.
+void profile_hitch_flip(uint64_t flip);
 // Whether RR7_PROFILE asks for sampling (1 or a range; unset, empty and 0 don't), and whether the flip now is within
 // its range (always, for 1): the guest threads' sampler (kernel.cpp) keeps to the same flips as the host's.
 bool profile_asked();

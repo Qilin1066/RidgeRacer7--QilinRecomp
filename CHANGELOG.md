@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- Loading a course stalls less. The game's memory copy (its C library's `memcpy`, called from 882 places) runs as the computer's own instead of instruction by instruction; a texture's memory rewritten by the game is made writable all at once, not one 4 KB page per fault (1,355 faults in one 33 ms frame of a course's load, now 12); and render targets whose memory holds a single colour (all of a race's first nine) are cleared on the GPU instead of being copied in. Over the same route, frames more than 25 ms apart went from ten to three; the course's own load gap from 39 ms to 28 ms (one run each).
 - A course's first frame no longer spends about a millisecond on each new render target's memory (nine for a race's start, 8 ms): render targets now take their memory from large blocks, as textures do. A race effect's pipeline is built in too (476 ms when a draw first needed it); the list holds 114.
 - Points drawn by a vertex program that writes no point size are one pixel wide on GPUs with `VK_KHR_maintenance5` (nearly all), as on the console; their size was undefined in Vulkan, a validation error.
 - The menus' scrolling text, which the game redraws as pictures every frame or so, uploads only the rows that changed, and linear 32-bit textures are copied to the GPU as they are; a film's new pictures are no longer hashed on the renderer's thread before they are uploaded.

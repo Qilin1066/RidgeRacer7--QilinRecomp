@@ -253,9 +253,19 @@ struct RendererTimes {
     // the staging buffers'; surfaces grown (the batch flushed and the GPU waited for); flushes for a surface that overlaps
     // one drawn in the batch: the draw step "surfaces"'s parts.
     uint64_t surface_images = 0, surface_image_ns = 0, surface_staging_ns = 0, surface_grows = 0, surface_grow_ns = 0, overlap_flushes = 0, overlap_flush_ns = 0;
+    // Staging buffers made (when first needed: a read from guest memory or a write-back); surfaces read in from guest memory
+    // at a batch's first use, and the time, of which those read into a new image; first uses that replace every pixel
+    // (nothing read); reads of guest memory of one colour, made a clear of the image.
+    uint64_t surface_stagings = 0, surface_reads = 0, surface_read_ns = 0, fresh_reads = 0, fresh_read_ns = 0, surface_discards = 0, one_colour_reads = 0;
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();
+// Writes to the textures' read-only pages, surfaces written back when touched and the time that took (ns), all so far:
+// cheap to read at every flip, for RR7_PROFILE_HITCH's report of a hitch (any thread).
+struct RendererFaults {
+    uint64_t watch_faults = 0, writebacks = 0, writeback_ns = 0;
+};
+RendererFaults renderer_faults();
 // The Vulkan recording calls made since the last time asked, each's count a flip over `flips` flips, most first (counted
 // only with RR7_FRAME_TIMES).
 std::string renderer_vulkan_calls(double flips);

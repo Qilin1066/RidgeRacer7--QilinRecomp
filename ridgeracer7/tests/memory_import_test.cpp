@@ -5,6 +5,7 @@
 #include <future>
 #include <initializer_list>
 #include <thread>
+#include <vector>
 
 #include "gcm.hpp"
 #include "kernel.hpp"
@@ -14,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace {
@@ -88,6 +90,28 @@ int main() {
               "the page past the guest's 4 GiB is the space's own guard");
     }
 #endif
+    // Made resident at once (as the RSX's memory is at its setup): every page, its bytes kept; nothing touched where a
+    // page isn't committed.
+    {
+        constexpr uint32_t at = 0x31000000, bytes = 1u << 20;
+        check(memory.commit(at, bytes), "memory to make resident");
+        memory.base()[at + 5000] = 0x5a;
+        const bool made = memory.populate(at, bytes);
+#if defined(_WIN32)
+        check(made, "committed memory made resident");
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(bytes / 4096);
+        for (size_t i = 0; i < pages.size(); ++i) pages[i].VirtualAddress = memory.base() + at + i * 4096;
+        check(QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof pages[0])) != 0, "QueryWorkingSetEx");
+        check(std::ranges::all_of(pages, [](const PSAPI_WORKING_SET_EX_INFORMATION& p) { return p.VirtualAttributes.Valid != 0; }),
+              "every page resident after populate");
+#endif
+        if (made) {
+            check(memory.base()[at + 5000] == 0x5a && memory.base()[at] == 0 && memory.base()[at + bytes - 1] == 0, "populate keeps the bytes");
+            // (Its first page committed, the next not: refused as a whole.)
+            check(memory.commit(at + bytes, 4096) && !memory.populate(at + bytes, 8192), "populate refuses memory not committed");
+        }
+        check(!memory.populate(at, 0), "populate of nothing");
+    }
     check(call(352, {out}) == 0, "memory info");
     const uint32_t total = rr7::load32(out);
     check(total && rr7::load32(out + 4) == total, "initial budget");

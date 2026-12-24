@@ -21,6 +21,11 @@ public:
     // Backs [address, address + size) with zeroed, readable and writable memory
     // (whole host pages: both ends are rounded outwards). False if the host refuses.
     bool commit(uint32_t address, size_t size);
+    // Makes every host page of [address, address + size) resident now, as a first write would, keeping what is in them,
+    // for a range no other thread uses meanwhile: the first touches paid here, together, and not one by one where the
+    // guest first writes each page (each a page fault, the host zeroing the page). False where any of it
+    // isn't committed and writable, or where the host can't do it so (Windows does; Linux from 5.14; not elsewhere).
+    bool populate(uint32_t address, size_t size);
 
 private:
     uint8_t* base_ = nullptr;

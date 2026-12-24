@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The RSX's memory is made resident when the game sets the RSX up (about 25 ms, while it first loads), instead of a 4 KB page at a time where the game first writes it: the first course load had about 8,900 page faults in its longest frame, now about 700. That frame was no shorter in the one run measured: the time is spent elsewhere there. `RR7_PREFAULT=0` turns it off.
 - An F9 capture's pictures are made into PNGs on the file thread with the archive, no longer on the main loop's thread (it polls and presents): each of the four took about 66 ms there at 1920x1080, between the frames being captured. The archive is the same, byte for byte. The pictures kept for it are held to 96 MB; past that the rest are made into PNGs as they are taken, as before, and the log says so once.
 
 - The settings (F3, F11 or Alt+Enter, closing the menu, the window's size) and F9's capture archive are written on a thread of their own. Each write ended with a disk sync on the thread that polls the window and presents, so the picture stopped for as long as the disk took (tens of milliseconds, far longer for a capture's frames on a busy disk). A failed save or capture still says so on screen. The game's exit, a quit from the menu and a fatal stop wait for what is being written.

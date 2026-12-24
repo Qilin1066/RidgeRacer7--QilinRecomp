@@ -29,6 +29,8 @@
 
 namespace rr7 {
 
+thread_local std::atomic<uint8_t>* t_wait_mark = nullptr;
+
 struct SchedThread {
     uint32_t id = 0;
     std::atomic<int32_t> priority{0};  // changed by any thread, under g_mutex; read by its own without it
@@ -160,6 +162,7 @@ void hurry_waiters() {
 // Waits, queued, until `t` is given a token (or lent one). Under g_mutex. RR7_TRACE has the wait and how it ended.
 void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
     trace::note(trace::Kind::TokenWait);
+    const MarkWait mark(WaitMark::core);
     uint16_t lent_one = 0;
     while (!t->granted) {
         // (Asked before waiting at all, so that a thread outranking a holder runs at once, and again after each wait: it
@@ -385,6 +388,7 @@ bool wake_order(uint32_t protocol, WakeOrder& order) {
 }
 
 bool Waiter::wait(std::unique_lock<std::mutex>& lock, uint64_t timeout) {
+    const MarkWait mark(WaitMark::blocked);
     // (A timeout of more than a year is for ever: the clock's arithmetic would overflow on the largest.)
     constexpr uint64_t kForever = uint64_t{366} * 24 * 3600 * 1000000;
     if (timeout == 0 || timeout > kForever) {

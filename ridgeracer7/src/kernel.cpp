@@ -40,6 +40,7 @@ struct Where {
     std::atomic<bool> ended{false};        // its host thread has ended (RR7_PROFILE no longer counts it)
     // The top of its stack, as its registers were given (RR7_PROFILE_HITCH walks its frames' back chain only below it).
     std::atomic<uint32_t> stack_top{0};
+    std::atomic<uint8_t> mark{0};  // inside a call: what it waits for, if anything (WaitMark, kernel_sched.hpp)
 };
 thread_local uint32_t t_thread = 0;
 thread_local Where* t_where = nullptr;
@@ -60,6 +61,7 @@ void reset_where(Where& w, uint32_t id) {
     w.cpu.store(nullptr, std::memory_order_relaxed);
     w.ended.store(false, std::memory_order_relaxed);
     w.stack_top.store(0, std::memory_order_relaxed);
+    w.mark.store(0, std::memory_order_relaxed);
 }
 
 // Called with g_where_mutex held.
@@ -69,6 +71,7 @@ void retire_where() {
     t_where->ended.store(true, std::memory_order_relaxed);
     g_spare.push_back(t_where);
     t_where = nullptr;
+    t_wait_mark = nullptr;
 }
 
 }  // namespace
@@ -102,6 +105,7 @@ void set_current_thread(uint32_t id) {
         }
     }
     reset_where(*t_where, id);
+    t_wait_mark = &t_where->mark;
 }
 
 EndOnExit::~EndOnExit() {
@@ -186,6 +190,10 @@ namespace {
 // bit set), a numbered system call (its number, with the next bit set too) or the start of a lifted function; 0 is the
 // game's own code where no instruction is known (an SPU thread's).
 constexpr uint64_t kSystemCall = uint64_t{1} << 63, kNumbered = uint64_t{1} << 62;
+// A call's place with what it was waiting for at the sample (WaitMark: blocked in its wait, or for a core token), so
+// that its time waiting is told apart from its own work.
+constexpr int kMarkShift = 59;
+constexpr uint64_t kMarkBits = uint64_t{3} << kMarkShift;
 std::mutex g_profile_mutex;
 std::map<uint32_t, std::map<uint64_t, uint64_t>> g_profile;
 std::atomic<bool> g_profiling{false};
@@ -259,12 +267,15 @@ void walk_callers(const Cpu& cpu, uint32_t top, uint32_t (&callers)[3]) {
 // A sample's place inside a call, by name: a system call's number and name, or the native call's (an import's).
 std::string call_name(uint64_t place) {
     char text[160];
+    const auto mark = static_cast<WaitMark>((place & kMarkBits) >> kMarkShift);
+    const char* const waiting = mark == WaitMark::blocked ? " (blocked in its wait)" : mark == WaitMark::core ? " (waiting for a core)" : "";
+    place &= ~kMarkBits;
     if (place & kNumbered) {
         const uint32_t number = static_cast<uint32_t>(place);
         const qilin::SystemCallName* name = qilin::system_call_name(number);
-        std::snprintf(text, sizeof text, "system call %u (%.*s)", number, name ? static_cast<int>(name->name.size()) : 1, name ? name->name.data() : "?");
+        std::snprintf(text, sizeof text, "system call %u (%.*s)%s", number, name ? static_cast<int>(name->name.size()) : 1, name ? name->name.data() : "?", waiting);
     } else {
-        std::snprintf(text, sizeof text, "%s", reinterpret_cast<const char*>(place & ~kSystemCall));
+        std::snprintf(text, sizeof text, "%s%s", reinterpret_cast<const char*>(place & ~kSystemCall), waiting);
     }
     return text;
 }
@@ -395,6 +406,7 @@ void start_profile() {
                     if (const char* what = w.what.load(std::memory_order_relaxed)) {
                         const uint32_t number = w.number.load(std::memory_order_relaxed);
                         s.place = number ? kSystemCall | kNumbered | number : kSystemCall | reinterpret_cast<uintptr_t>(what);
+                        s.place |= uint64_t{std::min<uint8_t>(w.mark.load(std::memory_order_relaxed), 3)} << kMarkShift;
                     } else if (const Cpu* cpu = w.cpu.load(std::memory_order_relaxed)) {
                         // (Read while the thread runs: a sample, which may be a moment stale.)
                         std::memcpy(&s.pc, &cpu->pc, 4);

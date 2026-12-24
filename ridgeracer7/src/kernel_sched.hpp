@@ -104,6 +104,27 @@ int32_t free_core_tokens();
 uint32_t threads_waiting_for_core();
 uint64_t waits_begun();
 
+// What a guest thread inside a call is waiting for, for RR7_PROFILE's samples (kernel.cpp points t_wait_mark at the
+// thread's record; null on other threads, where nothing is marked): so that a call's time blocked, or waiting for a
+// core token, is told apart from the call's own work. The mark in place is put back as the wait ends.
+enum class WaitMark : uint8_t { none, blocked, core };
+extern thread_local std::atomic<uint8_t>* t_wait_mark;
+class MarkWait {
+public:
+    explicit MarkWait(WaitMark mark) : at_(t_wait_mark) {
+        if (at_) was_ = at_->exchange(static_cast<uint8_t>(mark), std::memory_order_relaxed);
+    }
+    MarkWait(const MarkWait&) = delete;
+    MarkWait& operator=(const MarkWait&) = delete;
+    ~MarkWait() {
+        if (at_) at_->store(was_, std::memory_order_relaxed);
+    }
+
+private:
+    std::atomic<uint8_t>* at_;
+    uint8_t was_ = 0;
+};
+
 // A wait that may block: declared before the lock the wait is under, released (release()) just before waiting, so
 // that a call that doesn't wait keeps its token; the token is taken back by the destructor, after the lock is gone.
 class Blocking {
@@ -368,6 +389,7 @@ public:
             if (!report_ && (word(address_) == value_) != equal_) return waited;
             wake();
             const auto since = std::chrono::steady_clock::now();
+            const MarkWait mark(WaitMark::blocked);
             while (gone_.load(std::memory_order_acquire) < hold && begun_.load(std::memory_order_relaxed) == hold) {
                 cv_.wait_for(lock, std::chrono::milliseconds(100));
                 if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) stuck();

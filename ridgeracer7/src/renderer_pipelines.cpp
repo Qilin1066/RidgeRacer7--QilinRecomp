@@ -2,6 +2,8 @@
 #include "qilin/host/cache_file.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -66,14 +68,15 @@ VkBlendFactor blend_factor(uint32_t f) {
     }
 }
 VkBlendOp blend_op(uint32_t e) {
-    switch (e) {
-    case 0x8006: return VK_BLEND_OP_ADD;
-    case 0x8007: return VK_BLEND_OP_MIN;
-    case 0x8008: return VK_BLEND_OP_MAX;
-    case 0x800a: return VK_BLEND_OP_SUBTRACT;
-    case 0x800b: return VK_BLEND_OP_REVERSE_SUBTRACT;
-    default: fatal("blend equation %#x, which the renderer doesn't take yet", e);
+    bool approximated = false;
+    const VkBlendOp op = blend_equation_op(e, approximated);
+    if (approximated) {
+        // (Said once an equation, from whichever thread makes the pipeline.)
+        static std::array<std::atomic<bool>, 3> said{};
+        if (!said[e - 0xf005].exchange(true))
+            qilin::rt::log("renderer: blend equation %#x (signed) is drawn as its unsigned form, without the half's bias the RSX gives each colour", e);
     }
+    return op;
 }
 
 VkSamplerAddressMode address_mode(uint32_t mode) {
@@ -86,6 +89,43 @@ VkSamplerAddressMode address_mode(uint32_t mode) {
 }
 
 }  // namespace
+
+VkBlendOp blend_equation_op(uint32_t equation, bool& approximated) {
+    approximated = false;
+    switch (equation) {
+    case 0x8006: return VK_BLEND_OP_ADD;
+    case 0x8007: return VK_BLEND_OP_MIN;
+    case 0x8008: return VK_BLEND_OP_MAX;
+    case 0x800a: return VK_BLEND_OP_SUBTRACT;
+    case 0x800b: return VK_BLEND_OP_REVERSE_SUBTRACT;
+    case 0xf005: approximated = true; return VK_BLEND_OP_REVERSE_SUBTRACT;  // FUNC_REVERSE_SUBTRACT_SIGNED
+    case 0xf006:                                                             // FUNC_ADD_SIGNED
+    case 0xf007: approximated = true; return VK_BLEND_OP_ADD;                // FUNC_REVERSE_ADD_SIGNED (addition either way)
+    default: fatal("blend equation %#x, which the RSX doesn't have", equation);
+    }
+}
+
+bool blends_with_constant(const Draw& d) {
+    return d.blend && (constant_blend_factor(d.blend_src & 0xffff) || constant_blend_factor(d.blend_src >> 16) || constant_blend_factor(d.blend_dst & 0xffff) ||
+                       constant_blend_factor(d.blend_dst >> 16));
+}
+
+std::array<float, 4> blend_constant_colour(uint32_t color, uint32_t color2, uint32_t surface_format) {
+    if (surface_format == 11) {
+        // IEEE half: 1 sign, 5 exponent (bias 15), 10 mantissa; subnormals, infinities and NaNs as such.
+        const auto half = [](uint32_t h) {
+            const uint32_t sign = (h >> 15) & 1, exponent = (h >> 10) & 0x1f, mantissa = h & 0x3ff;
+            float v;
+            if (exponent == 0) v = std::ldexp(static_cast<float>(mantissa), -24);
+            else if (exponent == 31) v = mantissa ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+            else v = std::ldexp(static_cast<float>(mantissa | 0x400), static_cast<int>(exponent) - 25);
+            return sign ? -v : v;
+        };
+        return {half(color & 0xffff), half(color >> 16), half(color2 & 0xffff), half(color2 >> 16)};
+    }
+    const auto byte = [&](unsigned shift) { return static_cast<float>((color >> shift) & 0xff) / 255.0f; };
+    return {byte(16), byte(8), byte(0), byte(24)};
+}
 
 VkSampler PipelineCache::sampler(uint32_t unit, const SamplerFields& s) {
     const float bias_limit = gpu_->properties.limits.maxSamplerLodBias;
@@ -340,11 +380,7 @@ DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Ra
         s.stencil_front = stencil_state(d.stencil_front), s.stencil_back = stencil_state(d.stencil_back);
     }
     // (Unblended draws, and blending with no constant factor, leave them 0, so that they aren't set again for nothing.)
-    if (d.blend && (constant_blend_factor(d.blend_src & 0xffff) || constant_blend_factor(d.blend_src >> 16) ||
-                    constant_blend_factor(d.blend_dst & 0xffff) || constant_blend_factor(d.blend_dst >> 16))) {
-        const auto byte = [&](unsigned shift) { return static_cast<float>((d.blend_color >> shift) & 0xff) / 255.0f; };
-        s.blend_constants = {byte(16), byte(8), byte(0), byte(24)};
-    }
+    if (blends_with_constant(d)) s.blend_constants = blend_constant_colour(d.blend_color, d.blend_color2, d.color.format);
     return s;
 }
 

@@ -244,7 +244,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.scissor_x = state(0x08c0) & 0xffff, d.scissor_width = state(0x08c0) >> 16, d.scissor_y = state(0x08c4) & 0xffff, d.scissor_height = state(0x08c4) >> 16;
     d.blend = state(0x0310) != 0;
     d.blend_src = state(0x0314), d.blend_dst = state(0x0318), d.blend_equation = state(0x0320);
-    d.blend_color = state(0x031c);
+    d.blend_color = state(0x031c), d.blend_color2 = state(0x037c);
+    d.blend_enable_mrt = state(0x036c), d.color_mask_mrt = state(0x0370);
     d.cull = state(0x183c) != 0;
     // The enabled texture units and where their texels are (location 1: RSX memory, 2: main memory).
     for (uint32_t u = 0; u < 16; ++u) {

@@ -790,6 +790,20 @@ struct Renderer {
     std::array<uint32_t, 3> logged_depth_range{0, 0x3f800000u, 1};
     bool reported_missing_logic_op = false;
     bool reported_blend_constants = false;  // (the first draw that blends with SET_BLEND_COLOR's colour: logged)
+    // A census of the less common RSX state the game's draws use, for the timed run's report (renderer_report): which of
+    // the states the renderer takes a scene exercises, in draws.
+    // (Counted on the RSX's thread alone, read by the report's: relaxed atomics, a plain load and store each.)
+    struct StateCensus {
+        using Count = std::atomic<uint64_t>;
+        Count draws{0}, blended{0};
+        std::array<Count, 8> equations{};  // ADD, MIN, MAX, SUBTRACT, REVERSE_SUBTRACT, the three signed (colour or alpha)
+        Count constant_colour{0}, constant_colour2{0};  // blending with the constants; of those, with SET_BLEND_COLOR2 set
+        Count mrt_blend{0}, mrt_mask{0};               // SET_BLEND_ENABLE_MRT, SET_COLOR_MASK_MRT not 0
+        Count clip{0}, clamp{0}, ignore_w{0};          // SET_ZMIN_MAX_CONTROL's three fields
+        Count depth_range{0};                          // a depth range other than [0, 1]
+        Count logic{0}, partial_mask{0}, bias{0}, bounds{0}, stencil{0}, two_sided{0}, clip_planes{0}, flat{0};
+    } census;
+    bool reported_ignore_w = false;
     // The polygon offsets (factor, units) draws used, logged as they changed: the first 4.
     unsigned biases_logged = 0;
     std::array<float, 2> logged_bias{0.0f, 0.0f};
@@ -2522,6 +2536,18 @@ void renderer_report() {
                        static_cast<unsigned long long>(f.scenes), static_cast<unsigned long long>(f.resets), f.render_w, f.render_h, f.out_w, f.out_h,
                        static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.frames_made));
     }
+    if (g_renderer) {
+        const auto& c = g_renderer->census;
+        const auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
+        qilin::rt::log("renderer: state census of %llu draws: blended %llu (equations: add %llu, min %llu, max %llu, subtract %llu, reverse subtract %llu, "
+                       "signed reverse subtract %llu, signed add %llu, signed reverse add %llu); constant colour %llu (with SET_BLEND_COLOR2 %llu); "
+                       "MRT blend %llu, MRT masks %llu; zmin/max clip %llu, clamp %llu, ignore w %llu; depth range not [0, 1] %llu; logic op %llu; "
+                       "partial colour mask %llu; polygon offset %llu; depth bounds %llu; stencil %llu; two-sided colour %llu; user clip planes %llu; flat %llu",
+                       n(c.draws), n(c.blended), n(c.equations[0]), n(c.equations[1]), n(c.equations[2]), n(c.equations[3]), n(c.equations[4]), n(c.equations[5]),
+                       n(c.equations[6]), n(c.equations[7]), n(c.constant_colour), n(c.constant_colour2), n(c.mrt_blend), n(c.mrt_mask), n(c.clip), n(c.clamp),
+                       n(c.ignore_w), n(c.depth_range), n(c.logic), n(c.partial_mask), n(c.bias), n(c.bounds), n(c.stencil), n(c.two_sided), n(c.clip_planes),
+                       n(c.flat));
+    }
     const std::lock_guard lock(g_flush_reasons_mutex);
     for (const auto& [why, count] : g_flush_reasons) qilin::rt::log("renderer: %llu flushes for %s", static_cast<unsigned long long>(count), why.c_str());
 }
@@ -3918,9 +3944,41 @@ void renderer_draw(const Draw& d) {
         qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
                        static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
     }
-    if (dynamic.blend_constants != std::array<float, 4>{} && !r.reported_blend_constants) {
+    // (A constant colour of 0 counts: it was left out when the constants' values were looked at.)
+    const bool constant_colour = blends_with_constant(d);
+    if (constant_colour && !r.reported_blend_constants) {
         r.reported_blend_constants = true;
-        qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x", d.blend_src, d.blend_dst, d.blend_color);
+        qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x %08x, surface format %u", d.blend_src, d.blend_dst,
+                       d.blend_color, d.blend_color2, d.color.format);
+    }
+    {
+        auto& c = r.census;
+        const auto count = [](std::atomic<uint64_t>& v, bool yes = true) {
+            if (yes) v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        };
+        count(c.draws);
+        if (d.blend) {
+            count(c.blended);
+            const auto equation = [&](uint32_t e) {
+                static constexpr std::array<uint32_t, 8> kEquations{0x8006, 0x8007, 0x8008, 0x800a, 0x800b, 0xf005, 0xf006, 0xf007};
+                for (size_t i = 0; i < kEquations.size(); ++i)
+                    if (kEquations[i] == e) count(c.equations[i]);
+            };
+            equation(d.blend_equation & 0xffff);
+            if ((d.blend_equation >> 16) != (d.blend_equation & 0xffff)) equation(d.blend_equation >> 16);
+        }
+        count(c.constant_colour, constant_colour), count(c.constant_colour2, constant_colour && d.blend_color2 != 0);
+        count(c.mrt_blend, (d.blend_enable_mrt & 0xe) != 0), count(c.mrt_mask, (d.color_mask_mrt & 0xfff0) != 0);
+        count(c.clip, (d.zmin_max_control & 0xf) != 0), count(c.clamp, (d.zmin_max_control & 0xf0) != 0), count(c.ignore_w, (d.zmin_max_control & 0xf00) != 0);
+        count(c.depth_range, window.depth_min != 0.0f || window.depth_max != 1.0f);
+        const uint32_t mask = d.color_mask & 0x01010101u;
+        count(c.logic, d.logic), count(c.partial_mask, mask != 0x01010101u && mask != 0);
+        count(c.bias, dynamic.bias == VK_TRUE), count(c.bounds, d.depth_bounds), count(c.stencil, d.stencil_test), count(c.two_sided, d.two_sided);
+        count(c.clip_planes, d.clip_planes != 0), count(c.flat, d.flat);
+        if ((d.zmin_max_control & 0xf00) && (d.zmin_max_control & 0xf) && !r.reported_ignore_w) {
+            r.reported_ignore_w = true;
+            qilin::rt::log("renderer: a draw clipped at the near and far planes with SET_ZMIN_MAX_CONTROL's ignore-w on (%#x): clipped as with w", d.zmin_max_control);
+        }
     }
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});

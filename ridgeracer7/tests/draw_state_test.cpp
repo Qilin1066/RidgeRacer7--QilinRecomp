@@ -1,5 +1,6 @@
 // The draw state the renderer gives Vulkan (renderer_pipelines.hpp). First, on the CPU: dynamic_state's blend constants
-// (SET_BLEND_COLOR's bytes, where a blend factor reads them). Then polygon offset on the GPU (set_depth_bias): a triangle over an 8 by 8 float depth image
+// (SET_BLEND_COLOR's bytes, where a blend factor reads them; SET_BLEND_COLOR2's halves on a 16-bit float surface), the blend
+// equations (the signed three approximated) and SET_ZMIN_MAX_CONTROL's fields. Then polygon offset on the GPU (set_depth_bias): a triangle over an 8 by 8 float depth image
 // (D32_SFLOAT_S8_UINT, the renderer's first choice) at a constant depth, drawn with a depth bias of 64 units and no slope,
 // its depth read back. The RSX's units are its 24-bit depth's, 2^-24 wherever the depth is; Vulkan's own unit on a float
 // attachment follows the primitive's exponent (2^-25 at 0.3, 2^-27 at 0.1). With VK_EXT_depth_bias_control the renderer
@@ -131,7 +132,71 @@ int main() {
             std::printf("blend constants set with no factor reading them\n");
             return 1;
         }
+        // A constant colour of 0 is still a draw blending with the constants.
+        d.blend_dst = 0x8002u | 0x0303u << 16, d.blend_color = 0;
+        if (!rr7::blends_with_constant(d)) {
+            std::printf("a draw with ONE_MINUS_CONSTANT_COLOR and a constant of 0 wasn't taken as blending with the constants\n");
+            return 1;
+        }
+        d.blend = false;
+        if (rr7::blends_with_constant(d)) {
+            std::printf("an unblended draw was taken as blending with the constants\n");
+            return 1;
+        }
         std::printf("blend constants: as SET_BLEND_COLOR gives them\n");
+    }
+    {
+        // SET_BLEND_COLOR2: on F_W16Z16Y16X16 (11) the four constants are halves, R and G from SET_BLEND_COLOR's low and high
+        // half, B and A from SET_BLEND_COLOR2's; 1.0 0x3c00, -0.5 0xb800, 65504 0x7bff, 2^-24 0x0001 (the least subnormal).
+        const std::array<float, 4> half = rr7::blend_constant_colour(0xb8003c00u, 0x00017bffu, 11);
+        if (half != std::array<float, 4>{1.0f, -0.5f, 65504.0f, std::ldexp(1.0f, -24)}) {
+            std::printf("16-bit float blend constants %g %g %g %g, not 1 -0.5 65504 2^-24\n", double(half[0]), double(half[1]), double(half[2]), double(half[3]));
+            return 1;
+        }
+        // ...and on an 8-bit surface SET_BLEND_COLOR2 is not read.
+        if (rr7::blend_constant_colour(0x80ff4000u, 0xffffffffu, 8) != std::array<float, 4>{1.0f, 64.0f / 255.0f, 0.0f, 128.0f / 255.0f}) {
+            std::printf("SET_BLEND_COLOR2 changed an 8-bit surface's blend constants\n");
+            return 1;
+        }
+        rr7::Draw d;
+        d.blend = true, d.color.format = 11;
+        d.blend_src = 0x8003u | 0x8003u << 16, d.blend_dst = 1 | 1 << 16, d.blend_color = 0, d.blend_color2 = 0x3c000000u;
+        if (rr7::dynamic_state(d, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, rr7::Rasterisation{}, false).blend_constants[3] != 1.0f) {
+            std::printf("a 16-bit float surface's CONSTANT_ALPHA didn't take SET_BLEND_COLOR2's alpha\n");
+            return 1;
+        }
+        std::printf("blend constants: SET_BLEND_COLOR2's halves on a 16-bit float surface\n");
+    }
+    {
+        // The blend equations: OpenGL's five exactly; NV's signed three by their unsigned direction, said to be approximated.
+        struct Case {
+            uint32_t equation;
+            VkBlendOp op;
+            bool approximated;
+        };
+        for (const Case c : {Case{0x8006, VK_BLEND_OP_ADD, false}, Case{0x8007, VK_BLEND_OP_MIN, false}, Case{0x8008, VK_BLEND_OP_MAX, false},
+                             Case{0x800a, VK_BLEND_OP_SUBTRACT, false}, Case{0x800b, VK_BLEND_OP_REVERSE_SUBTRACT, false},
+                             Case{0xf005, VK_BLEND_OP_REVERSE_SUBTRACT, true}, Case{0xf006, VK_BLEND_OP_ADD, true}, Case{0xf007, VK_BLEND_OP_ADD, true}}) {
+            bool approximated = !c.approximated;
+            const VkBlendOp op = rr7::blend_equation_op(c.equation, approximated);
+            if (op != c.op || approximated != c.approximated) {
+                std::printf("blend equation %#x gave operation %d (%s), not %d\n", c.equation, static_cast<int>(op), approximated ? "approximated" : "exact",
+                            static_cast<int>(c.op));
+                return 1;
+            }
+        }
+        std::printf("blend equations: the five exact, the three signed by their unsigned direction\n");
+    }
+    {
+        // SET_ZMIN_MAX_CONTROL: clipped at the range only with the cull field on and the clamp field off; ignore-w (bits 8-11)
+        // changes neither.
+        rr7::Draw d;
+        for (const uint32_t control : {0x0u, 0x1u, 0x10u, 0x11u, 0x100u, 0x101u, 0x110u})
+            if (d.zmin_max_control = control; d.depth_clipped() != ((control & 0xf) && !(control & 0xf0))) {
+                std::printf("SET_ZMIN_MAX_CONTROL %#x: clipped %d\n", control, d.depth_clipped());
+                return 1;
+            }
+        std::printf("SET_ZMIN_MAX_CONTROL: clip, clamp and ignore-w as the fields say\n");
     }
     if (!have_gpu()) {
         std::printf("skipped: no Vulkan 1.3 GPU\n");

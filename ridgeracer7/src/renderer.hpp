@@ -69,6 +69,14 @@ struct Draw {
     bool blend = false;
     uint32_t blend_src = 0, blend_dst = 0, blend_equation = 0;
     uint32_t blend_color = 0;  // SET_BLEND_COLOR: the constant colour's A, R, G, B bytes, high to low (for 8-bit surfaces)
+    // SET_BLEND_COLOR2: on a 16-bit float surface (F_W16Z16Y16X16) the constant's blue (low half) and alpha (high half) as
+    // halves, SET_BLEND_COLOR then holding red (low) and green (high). Read for that format alone (blend_constant_colour).
+    uint32_t blend_color2 = 0;
+    // The other colour targets' state: SET_BLEND_ENABLE_MRT (bits 1-3: blending on surfaces B, C, D) and SET_COLOR_MASK_MRT
+    // (a nibble a target from bit 4: alpha bit 0, red 1, green 2, blue 3). Only surface A is drawn (a draw to others
+    // stops the game by name), whose blending and mask are SET_BLEND_ENABLE and SET_COLOR_MASK, so these are kept only for
+    // the renderer's census of state the game uses (renderer_report).
+    uint32_t blend_enable_mrt = 0, color_mask_mrt = 0;
     bool logic = false;      // a logic operation in place of blending (SET_LOGIC_OP_ENABLE)
     uint32_t logic_op = 0;   // OpenGL's CLEAR 0x1500 to SET 0x150F (SET_LOGIC_OP)
     bool cull = false;

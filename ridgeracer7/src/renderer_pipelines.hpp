@@ -101,6 +101,18 @@ struct DynamicState {
 };
 // Whether a blend factor (OpenGL's, as the RSX takes them) reads the blend constants.
 constexpr bool constant_blend_factor(uint32_t f) { return f >= 0x8001 && f <= 0x8004; }
+// Whether a draw's blending reads the blend constants (a factor of its colour's or alpha's, source's or destination's).
+bool blends_with_constant(const Draw& d);
+// The blend constants (R, G, B, A) as the RSX takes them for a colour surface of `surface_format` (SET_SURFACE_FORMAT's low
+// five bits): on F_W16Z16Y16X16 (11) four halves, red and green in SET_BLEND_COLOR's low and high half, blue and alpha in
+// SET_BLEND_COLOR2's; on the others SET_BLEND_COLOR's A, R, G, B bytes, high to low, over 255.
+std::array<float, 4> blend_constant_colour(uint32_t color, uint32_t color2, uint32_t surface_format);
+// The Vulkan operation for an RSX blend equation (OpenGL's FUNC_ADD 0x8006 ... FUNC_REVERSE_SUBTRACT 0x800B, and NV's
+// signed FUNC_REVERSE_SUBTRACT_SIGNED 0xF005, FUNC_ADD_SIGNED 0xF006, FUNC_REVERSE_ADD_SIGNED 0xF007). The signed three
+// treat each colour as a signed value biased by a half (x - 0.5), which Vulkan's fixed blending can't add or take away: they
+// are drawn by the unsigned operation of the same direction, and `approximated` set. An equation the RSX doesn't have
+// stops the game by name.
+VkBlendOp blend_equation_op(uint32_t equation, bool& approximated);
 // A draw's dynamic state; what Vulkan or the GPU can't do stops the game by name.
 DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Rasterisation& rasterising, bool gpu_depth_bounds);
 // How a depth bias's constant is given to the GPU. The RSX's polygon offset units are its 24-bit depth's: 2^-24 each,

@@ -25,8 +25,8 @@ jobs:
           - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
           - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
-          - { name: macos-arm64,       os: avrea-macos-latest-8-vcpu }
-          - { name: macos-x64,         os: avrea-macos-latest-8-vcpu }
+          - { name: macos-arm64,       os: macos-15 }
+          - { name: macos-x64,         os: macos-15-intel }
           - { name: windows-x64,       os: windows-2022 }
           # The game's preferred compiler on Windows (docs/toolchain.md): Visual Studio's own Clang, through its ClangCL toolset.
           - { name: windows-x64-clang-cl, os: windows-2022, toolset: ClangCL }
@@ -34,14 +34,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      # Avrea has Apple-silicon Macs only: the Intel build runs there through Rosetta 2, and
-      # CMake (this build's and the tests' own) takes the processor for an Intel one.
-      - name: Intel code through Rosetta
-        if: matrix.name == 'macos-x64'
-        run: |
-          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
-          arch -x86_64 /usr/bin/uname -m
-          echo "CMAKE_APPLE_SILICON_PROCESSOR=x86_64" >> "$GITHUB_ENV"
       # Compiler errors and warnings become annotations on the commit (file,
       # line and message), readable on GitHub without opening the log.
       - name: Annotate compiler messages

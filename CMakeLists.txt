@@ -205,6 +205,12 @@ target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src run
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_memory_import_test COMMAND ridgeracer7_memory_import_test)
 set_tests_properties(ridgeracer7_memory_import_test PROPERTIES TIMEOUT 15)
+# The heap index against the walk it shortens, on a synthetic heap (heap_index_test.cpp).
+add_executable(ridgeracer7_heap_index_test ridgeracer7/tests/heap_index_test.cpp ridgeracer7/src/heap_index.cpp runtime/src/report.cpp)
+target_include_directories(ridgeracer7_heap_index_test PRIVATE runtime/include ridgeracer7/src)
+target_link_libraries(ridgeracer7_heap_index_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_heap_index_test COMMAND ridgeracer7_heap_index_test)
+set_tests_properties(ridgeracer7_heap_index_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
@@ -574,6 +580,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/gamedata.cpp
     ridgeracer7/src/gcm.cpp
     ridgeracer7/src/guest_thread.cpp
+    ridgeracer7/src/heap_index.cpp
     ridgeracer7/src/host_profile.cpp
     ridgeracer7/src/imports.cpp
     ridgeracer7/src/kernel.cpp

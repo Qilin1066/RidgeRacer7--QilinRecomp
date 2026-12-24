@@ -10,6 +10,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- Course loads stall less: the game's heap finds a new or freed block's place in its list of blocks in use through an index, not by walking the list (thousands long) from its start. The lifted code still makes the walk's last step, so every result is the game's own. In three runs each, the first course load's longest frame went from 33.6, 27.3 and 33.4 ms to 28.0 ms and two under 25 ms, and the heap left that frame's profile (4 to 7 of about 20 samples before). `RR7_HEAP_INDEX=0` turns it off; `RR7_HEAP_CHECK=1` also walks each list and compares.
 - The RSX's memory is made resident when the game sets the RSX up (about 25 ms, while it first loads), instead of a 4 KB page at a time where the game first writes it: the first course load had about 8,900 page faults in its longest frame, now about 700. That frame was no shorter in the one run measured: the time is spent elsewhere there. `RR7_PREFAULT=0` turns it off.
 - An F9 capture's pictures are made into PNGs on the file thread with the archive, no longer on the main loop's thread (it polls and presents): each of the four took about 66 ms there at 1920x1080, between the frames being captured. The archive is the same, byte for byte. The pictures kept for it are held to 96 MB; past that the rest are made into PNGs as they are taken, as before, and the log says so once.
 

@@ -55,6 +55,11 @@ struct LiftInput {
     // (qilin/rt/native_calls.hpp), the lifted body kept for a call whose two ranges overlap.
     bool native_copy = false;
     std::vector<uint32_t> rr7_distance_loads;
+    // Host code run before the instruction at an address (main.cpp's heap index): put in after the lifter's own passes
+    // over the text, so it may only set locals the lifted code has already written there (and writes again on every
+    // way on), and `declarations` goes before the function.
+    std::vector<std::pair<uint32_t, std::string>> host_before;
+    std::string declarations;
 };
 
 struct Lifted {

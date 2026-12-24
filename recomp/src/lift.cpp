@@ -149,6 +149,8 @@ public:
             // A loop's head: guest memory read again each time round (another thread, an SPU or the RSX may change
             // it), and a loop that only reads memory is not one the compiler may take to end or drop.
             if (loop_heads_.contains(f_.insns[k].first)) body += "std::atomic_signal_fence(std::memory_order_seq_cst);\n";
+            for (const auto& [before, code] : f_.host_before)
+                if (before == f_.insns[k].first) body += code;
             body += text_[k];
         }
         body = expand(body);
@@ -164,6 +166,7 @@ public:
             out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
         if (!f_.rr7_distance_loads.empty())
             out.code.insert(0, "namespace rr7 { uint64_t read_draw_distance(const uint8_t*, uint32_t); }\n");
+        if (!f_.declarations.empty()) out.code.insert(0, f_.declarations);
         out.ok = true;
         out.catches = !f_.landing_pads.empty();
         out.eh_returns = eh_returns_;

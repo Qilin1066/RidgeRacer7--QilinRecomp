@@ -680,8 +680,9 @@ add_executable(ridgeracer7_draw_state_test ridgeracer7/tests/draw_state_test.cpp
     ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp)
 target_include_directories(ridgeracer7_draw_state_test PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_draw_state_test PRIVATE qilin_host qilin_rt qilin_warnings)
+# Vulkan structures written {sType}: on the source, so it comes after qilin_warnings' -Wextra (a target option comes before it).
 if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_draw_state_test PRIVATE -Wno-missing-field-initializers)
+    set_source_files_properties(ridgeracer7/tests/draw_state_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
@@ -692,8 +693,9 @@ set_tests_properties(ridgeracer7_draw_state_fallback PROPERTIES ENVIRONMENT QILI
 add_executable(ridgeracer7_texture_native_test ridgeracer7/tests/texture_native_test.cpp ridgeracer7/src/textures.cpp)
 target_include_directories(ridgeracer7_texture_native_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_texture_native_test PRIVATE qilin_host qilin_rt qilin_warnings)
+# Vulkan structures written {sType}: on the source, so it comes after qilin_warnings' -Wextra (a target option comes before it).
 if(NOT QILIN_REAL_MSVC)
-    target_compile_options(ridgeracer7_texture_native_test PRIVATE -Wno-missing-field-initializers)
+    set_source_files_properties(ridgeracer7/tests/texture_native_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_texture_native_test COMMAND ridgeracer7_texture_native_test)
 set_tests_properties(ridgeracer7_texture_native_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)

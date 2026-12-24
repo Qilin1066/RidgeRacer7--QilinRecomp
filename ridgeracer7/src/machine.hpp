@@ -153,6 +153,8 @@ bool profile_in_window();
 void host_profile_report();
 // A host address's function and source line, where the program has symbols (Windows on x64); else empty.
 std::string host_place(uintptr_t pc);
+// The process's page faults so far (the host's count: soft ones too, a first touch of committed memory among them), or 0.
+uint64_t process_page_faults();
 // SPURS tasks: how many started, the time spent starting them, and each program's time running (spu.cpp; logged with
 // the profile).
 void spu_report();

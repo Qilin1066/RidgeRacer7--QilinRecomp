@@ -41,6 +41,18 @@
 #include <windows.h>
 #include <dbghelp.h>
 #endif
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
 
 namespace rr7 {
 
@@ -215,6 +227,17 @@ void profile_host_thread([[maybe_unused]] const char* name) {
         t.name = name, t.handle = handle;
     }
     std::call_once(g_started, [] { std::thread(sample).detach(); });
+#endif
+}
+
+uint64_t process_page_faults() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS counters{};
+    counters.cb = sizeof counters;
+    return GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters) ? counters.PageFaultCount : 0;
+#else
+    rusage usage{};
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? static_cast<uint64_t>(usage.ru_minflt) + static_cast<uint64_t>(usage.ru_majflt) : 0;
 #endif
 }
 

@@ -209,6 +209,7 @@ struct Hitch {
     uint64_t flip = 0;
     int64_t from = 0, to = 0;
     RendererFaults faults;
+    uint64_t page_faults = 0;  // the host's, the process's (process_page_faults)
 };
 std::vector<Hitch> g_hitches;  // to be summed (g_profile_mutex)
 unsigned g_hitches_told = 0;
@@ -275,9 +276,10 @@ void sum_hitch(const Hitch& h) {
     for (const Sample& s : g_ring)
         if (s.at >= h.from && s.at <= h.to && s.thread) ++samples[s.thread], ++places[s.thread][s.place];
     const double ms = static_cast<double>(h.to - h.from) / 1e6;
-    qilin::rt::log("profile: hitch at flip %llu (%.1f ms since the last): %llu writes to the textures' read-only pages, %llu surfaces written back when touched (%.2f ms)",
+    qilin::rt::log("profile: hitch at flip %llu (%.1f ms since the last): %llu writes to the textures' read-only pages, %llu surfaces written back when touched (%.2f ms), "
+                   "%llu page faults in the host's process",
                    static_cast<unsigned long long>(h.flip), ms, static_cast<unsigned long long>(h.faults.watch_faults),
-                   static_cast<unsigned long long>(h.faults.writebacks), static_cast<double>(h.faults.writeback_ns) / 1e6);
+                   static_cast<unsigned long long>(h.faults.writebacks), static_cast<double>(h.faults.writeback_ns) / 1e6, static_cast<unsigned long long>(h.page_faults));
     for (const auto& [thread, by_place] : places) {
         // (Only threads that spent most of the gap in the game's own code: the rest waited. An SPU thread has no place
         // known, and a thread found at one instruction throughout is waiting outside the game's code, as a call through
@@ -355,14 +357,16 @@ void profile_hitch_flip(uint64_t flip) {
     // (The gap since the flip before, and the renderer's faults in it.)
     static int64_t last = 0;
     static RendererFaults last_faults;
+    static uint64_t last_page_faults = 0;
     const int64_t now = steady_ns();
     const RendererFaults faults = renderer_faults();
+    const uint64_t page_faults = process_page_faults();
     if (last && flip > 2 && now - last >= int64_t{hitch_ms()} * 1000000) {
         const RendererFaults in_gap{faults.watch_faults - last_faults.watch_faults, faults.writebacks - last_faults.writebacks, faults.writeback_ns - last_faults.writeback_ns};
         const std::lock_guard lock(g_profile_mutex);
-        if (g_hitches_told + g_hitches.size() < kHitchesTold) g_hitches.push_back({flip, last, now, in_gap});
+        if (g_hitches_told + g_hitches.size() < kHitchesTold) g_hitches.push_back({flip, last, now, in_gap, page_faults - last_page_faults});
     }
-    last = now, last_faults = faults;
+    last = now, last_faults = faults, last_page_faults = page_faults;
 }
 
 void start_profile() {

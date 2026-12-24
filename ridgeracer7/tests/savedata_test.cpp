@@ -72,6 +72,10 @@ uint32_t file_answer = 1;
 uint32_t recreate_mode = 0, write_room = 0x1000;
 bool try_nested_load = false;
 uint64_t nested_result = 0;
+// The core token (kernel_sched.hpp), as the scheduler would see it: held by the calling thread, given up and taken
+// back around a save's disk work.
+bool core_held = true;
+uint32_t cores_given_up = 0, cores_taken_back = 0;
 
 uint64_t call(std::string_view name, std::initializer_list<uint64_t> args);
 uint32_t opd(Function f);
@@ -216,6 +220,18 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) {
     guarded_writes.emplace_back(address, bytes);
 }
 RendererGuestWrite::~RendererGuestWrite() { guard_bytes = 0; }
+bool holds_core() { return core_held; }
+void give_up_core() {
+    check(core_held, "the core token is given up only by its holder");
+    check(!guard_bytes, "the core token isn't given up inside a renderer write guard");
+    core_held = false;
+    ++cores_given_up;
+}
+void take_core() {
+    check(!core_held, "the core token is taken back only once given up");
+    core_held = true;
+    ++cores_taken_back;
+}
 const GameInfo& game() {
     static const GameInfo info{"BLUS30001", 7, {}, {}, hdd};
     return info;
@@ -438,6 +454,11 @@ int main() {
         check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
               "a save missing the file the game reads is an access error, not the end of the game");
     }
+
+    // Every save's disk work was done with the core token given up (other guest threads ran meanwhile), and the
+    // token was back before the call returned to the game.
+    check(cores_given_up > 0 && cores_given_up == cores_taken_back && core_held,
+          "a save gives the core token up for its disk work and takes it back");
 
     std::error_code ignored;
     stdfs::remove_all(hdd.parent_path(), ignored);

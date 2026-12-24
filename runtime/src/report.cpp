@@ -157,19 +157,19 @@ void fatal(const char* format, ...) {
     va_end(copy);
     if (length < 0) text[0] = '\0';
 #endif
-    {
-        const auto lock = try_log_lock();
-        if (lock.owns_lock()) {
+    // The lock stays held until the exit: let go here, a second thread stopping at the same moment took it and
+    // wrote a second "stopped:" block (and build lines) after the first. It now waits until the process ends.
+    const auto lock = try_log_lock();
+    if (lock.owns_lock()) {
 #if defined(QILIN_IOS)
-            if (g_build[0] && length >= 0 && static_cast<std::size_t>(length) < sizeof text)
-                std::snprintf(text + length, sizeof text - static_cast<std::size_t>(length), "\n\n%s", g_build);
+        if (g_build[0] && length >= 0 && static_cast<std::size_t>(length) < sizeof text)
+            std::snprintf(text + length, sizeof text - static_cast<std::size_t>(length), "\n\n%s", g_build);
 #endif
-            put_build(stderr);
-            put_build(g_log);
-            write_lines("stopped: ", format, arguments);
-        } else {
-            write_crash_stderr("stopped: ", format, arguments);
-        }
+        put_build(stderr);
+        put_build(g_log);
+        write_lines("stopped: ", format, arguments);
+    } else {
+        write_crash_stderr("stopped: ", format, arguments);
     }
     va_end(arguments);
 #if defined(QILIN_IOS)

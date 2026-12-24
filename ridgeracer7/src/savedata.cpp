@@ -569,8 +569,17 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             return;
         }
         const auto from = std::chrono::steady_clock::now();
-        const std::lock_guard writing(save_commit_lock());
-        if (std::string why; !changes.commit(game().hdd.parent_path() / "save-history" / name, &why)) {
+        std::string why;
+        bool written = false;
+        {
+            // The disk's part (the history's copy, the files, their syncs: 130 ms seen on a hard disk) blocks as a
+            // console's save does, so the core token is given up for it, as a file read gives it up: before the
+            // lock, so it is taken back after it. Nothing here touches guest memory or calls the game.
+            const ScopedBlocking blocking;
+            const std::lock_guard writing(save_commit_lock());
+            written = changes.commit(game().hdd.parent_path() / "save-history" / name, &why);
+        }
+        if (!written) {
             qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
             c.r[3] = kErrorAccess;
             return;

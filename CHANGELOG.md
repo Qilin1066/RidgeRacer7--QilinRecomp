@@ -10,6 +10,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- Writing a save (its history copy, its files and their syncs to the disk) no longer holds one of the two PPU threads for its whole length: the game's other threads, its sound and films among them, run meanwhile, as on the console.
+- Two threads stopping at the same moment no longer write two "stopped:" reports one after the other into the log: the first one holds the log to the end.
 - The pipeline cache is written as the program ends (the window closed, the menu's quit, the game's own exit). It was written only once the game had made no new pipeline for three seconds, so those of a race quit soon after it began were compiled again, stuttering, at the next start.
 - Music and films in 5.1 sound had their channels in the wrong places: the subwoofer got the right surround and the left surround the bass. They are in the right order now, in stereo downmixes too.
 - Films no longer use up the game's working memory a little at each play: a long attract loop no longer ends in a stop.

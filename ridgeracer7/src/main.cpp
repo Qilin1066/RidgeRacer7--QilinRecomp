@@ -912,7 +912,9 @@ int main(int argc, char** argv) {
     if (quiet) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
     catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
 #endif
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
     bool away = false;                          // (pause_unfocused holds the game)
+#endif
     unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
     while (display.poll() && !g_host_quit.load(std::memory_order_relaxed)) {
         main_passes.fetch_add(1, std::memory_order_relaxed);

@@ -889,7 +889,14 @@ int main(int argc, char** argv) {
     check(plain_path(L"C:\\Games") == fs::path(L"C:\\Games"), "plain_path changed a plain path");
 #endif
     // The launcher's own crash: a report for the next start, once; none for a crash as it closes.
-    for (const auto& [way, left] : {std::pair{"crash", "called from:"}, {"exception", "nobody caught: the test's"}, {"abort", "gave up (abort)"}, {"closing", ""}, {"none", ""}}) {
+#if defined(_MSC_VER) && defined(__clang__)
+    // (clang-cl: Microsoft's runtime ends another thread's exception without saying which it was.
+    // The downloads' launcher is LLVM-MinGW's, whose runtime does say.)
+    constexpr const char* uncaught = "gave up (abort)";
+#else
+    constexpr const char* uncaught = "nobody caught: the test's";
+#endif
+    for (const auto& [way, left] : {std::pair{"crash", "called from:"}, {"exception", uncaught}, {"abort", "gave up (abort)"}, {"closing", ""}, {"none", ""}}) {
         const auto folder = root / "own crash";
         fs::remove_all(folder);
         fs::create_directories(folder);

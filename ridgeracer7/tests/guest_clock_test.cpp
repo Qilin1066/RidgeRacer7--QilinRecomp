@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -82,34 +84,40 @@ int main() {
         // timeout. Woken waiters run at once, so this tests the reads, not the scheduler.
         constexpr int kReaders = 4;
         std::atomic<int64_t> host{0};
-        std::atomic<int> stage{0};
-        std::atomic<int> done[kReaders] = {};
+        // (A mutex and a condition variable: std::atomic's own wait needs macOS 11, and this is built for 10.15.)
+        std::mutex mutex;
+        std::condition_variable asked, answered;
+        int stage = 0, waiting = 0;  // the step asked for, and how many readers haven't done it
         std::atomic<bool> backwards{false};
         std::vector<std::thread> readers;
         for (int t = 0; t < kReaders; ++t)
-            readers.emplace_back([&, t] {
+            readers.emplace_back([&] {
                 int64_t last = 0;
                 for (int seen = 0; seen >= 0;) {
-                    stage.wait(seen, std::memory_order_acquire);
-                    const int now = stage.load(std::memory_order_acquire);
+                    int now;
+                    {
+                        std::unique_lock lock(mutex);
+                        asked.wait(lock, [&] { return stage != seen; });
+                        now = stage;
+                    }
                     for (int k = 0; k < 4; ++k) {  // a few reads a step, the others reading meanwhile
                         const int64_t g = c.read([&] { return host.load(std::memory_order_relaxed); });
                         if (g < last) backwards.store(true);
                         last = g;
                     }
                     seen = now;
-                    done[t].store(now, std::memory_order_release);
-                    done[t].notify_one();
+                    std::lock_guard lock(mutex);
+                    if (--waiting == 0) answered.notify_one();
                 }
             });
         int at = 0;
         const auto step = [&](int64_t by, bool last_step = false) {
             host.fetch_add(by);
-            stage.store(last_step ? -1 : ++at, std::memory_order_release);
-            stage.notify_all();
-            if (last_step) return;
-            for (auto& d : done)
-                for (int now; (now = d.load(std::memory_order_acquire)) != at;) d.wait(now, std::memory_order_acquire);
+            std::unique_lock lock(mutex);
+            stage = last_step ? -1 : ++at;
+            waiting = kReaders;
+            asked.notify_all();
+            if (!last_step) answered.wait(lock, [&] { return waiting == 0; });
         };
         for (int i = 0; i < 300; ++i) step(10'000);  // 10 us steps
         step(100 * s);                              // once 100 s

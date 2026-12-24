@@ -15,6 +15,7 @@
 
 #include "import_names.hpp"
 #include "kernel.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/rt/dispatch.hpp"
 #include "qilin/rt/memory.hpp"
 #include "qilin/rt/report.hpp"
@@ -215,6 +216,8 @@ bool camera_aspect_known(const qilin::Elf& elf) {
 }
 
 void exit_process(int code) {
+    // The settings and an F9 capture asked of the file worker (menu.cpp), written before the end.
+    if (!qilin::host::wait_for_files()) log("files were still being written after five seconds: ending anyway");
     // (Not released: the process ends holding it, so no save starts after.)
     if (!save_commit_lock().try_lock_for(std::chrono::seconds(2))) log("a save was still being written after two seconds: ending anyway");
     // The pipelines made since the cache was last written (it is written once the game has made none for three seconds:

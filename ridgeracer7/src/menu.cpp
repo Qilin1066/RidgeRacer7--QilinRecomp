@@ -25,6 +25,7 @@
 #include "machine.hpp"
 #include "pause.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/path.hpp"
 #include "renderer.hpp"
@@ -208,15 +209,28 @@ bool Menu::take_controls_changed() {
     return was;
 }
 
+namespace {
+constexpr uint32_t kSettingsJob = 1;  // (the file worker's key for ridgeracer7.ini: the newest asked wins)
+}
+
+void save_settings_later(const std::filesystem::path& folder, const Settings& s, std::function<void(const std::string& where)> failed) {
+    qilin::host::file_worker().post_latest(kSettingsJob, [folder, settings = s, on_failure = std::move(failed)] {
+        if (save_settings(folder, settings)) return;
+        const std::string where = qilin::utf8_path(settings_file(folder));
+        qilin::rt::log("the settings can't be saved to %s", where.c_str());
+        if (on_failure) on_failure(where);
+    });
+}
+
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
-    if (!save_settings(folder_, s_)) {
-        const std::string where = qilin::utf8_path(settings_file(folder_));
-        qilin::rt::log("the settings can't be saved to %s", where.c_str());
-        // On screen too: a full disk, or the file held by a sync client or a virus scanner, and the player thought the
-        // changes kept (as Toy Commander's).
-        notify("The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.");
-    }
+    // On screen too, when it fails: a full disk, or the file held by a sync client or a virus scanner, and the player
+    // thought the changes kept (as Toy Commander's).
+    save_settings_later(folder_, s_, [mail = mail_](const std::string& where) {
+        const std::lock_guard hold(mail->mutex);
+        mail->text = "The settings couldn't be saved to " + where + ": they last until the game closes. Change one again to retry.";
+        mail->ms = 20000;
+    });
 }
 
 bool Menu::handle(const void* event) {
@@ -346,6 +360,16 @@ void Menu::bind(const Binding& b) {
 
 void Menu::tick() {
     if (!ok_) return;
+    {
+        std::string said;
+        uint64_t said_ms = 0;
+        {
+            const std::lock_guard hold(mail_->mutex);
+            said.swap(mail_->text);
+            said_ms = mail_->ms;
+        }
+        if (!said.empty()) notify(said, said_ms);
+    }
     if (opening_) {
         const bool stopped = frames_held();
         if (stopped || SDL_GetTicks() - opening_since_ >= kPauseWaitMs) {
@@ -469,23 +493,8 @@ bool Menu::take_capture_frame() {
 // program knows of the machine.
 void Menu::finish_capture() {
     frames_wanted_ = 0;
-    qilin::rt::flush_log();  // (the log, as far as it has got: its own thread writes the lines)
-    std::fflush(nullptr);
-    char stamp[32] = "unknown";
-    const std::time_t now = std::time(nullptr);
-    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
-    const std::filesystem::path dir = folder_ / "captures";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    // (A second F9 in the same second found the name taken, and said the capture couldn't be written: -2, -3... then.)
-    std::string name = std::string("capture-") + stamp;
-    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = std::string("capture-") + stamp + "-" + std::to_string(n);
-    const std::filesystem::path file = dir / (name + ".tar");
-    qilin::host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
-    const std::string settings = settings_text(s_);
-    tar.add_text(name + "/ridgeracer7.ini", settings);
-    tar.add_text_file(name + "/ridgeracer7.log", folder_ / "ridgeracer7.log");
+    // What the capture holds is gathered here; the archive is written on the file worker's thread: the frames' PNGs
+    // (megabytes), the log read back and the sync stopped the main loop's polling and presenting while they were written.
     std::string info = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\n";
     info += "graphics device: " + display_.device_name() + "\n";
     info += "render resolution: " + std::to_string(s_.render_resolution) + "x (as set; it takes effect at a start)\n";
@@ -499,12 +508,33 @@ void Menu::finish_capture() {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(frames_shown_) + "\n";
-    tar.add_text(name + "/info.txt", info);
-    const bool ok = tar.close();
-    frames_.clear();
-    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
-    banner_until_ = SDL_GetTicks() + kBannerMs;
-    qilin::rt::log("%s", banner_.c_str());
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    qilin::host::file_worker().post([folder = folder_, when = std::string(stamp), frames = std::move(frames_), ini = settings_text(s_),
+                                     text = std::move(info), mail = mail_] {
+        qilin::rt::flush_log();  // (the log, as far as it has got: its own thread writes the lines)
+        std::fflush(nullptr);
+        const std::filesystem::path dir = folder / "captures";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        // (A second F9 in the same second found the name taken, and said the capture couldn't be written: -2, -3... then.)
+        std::string name = "capture-" + when;
+        for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = "capture-" + when + "-" + std::to_string(n);
+        const std::filesystem::path file = dir / (name + ".tar");
+        qilin::host::TarWriter tar(file);
+        for (size_t i = 0; i < frames.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        tar.add_text(name + "/ridgeracer7.ini", ini);
+        tar.add_text_file(name + "/ridgeracer7.log", folder / "ridgeracer7.log");
+        tar.add_text(name + "/info.txt", text);
+        const bool ok = tar.close();
+        std::string said = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+        qilin::rt::log("%s", said.c_str());
+        const std::lock_guard hold(mail->mutex);
+        mail->text = std::move(said);
+        mail->ms = kBannerMs;
+    });
+    frames_.clear();  // (moved from: emptied for the next)
 }
 
 // Where F9's capture went, bottom left, for a few seconds.

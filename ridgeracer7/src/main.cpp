@@ -46,6 +46,7 @@
 #include <SDL3/SDL.h>
 
 #include "qilin/host/display.hpp"
+#include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
@@ -352,6 +353,8 @@ int main(int argc, char** argv) {
     }
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
+    // A fatal stop waits (briefly) for the settings and a capture being written: they were lost half written.
+    qilin::rt::set_before_fatal([] { (void)qilin::host::wait_for_files(std::chrono::seconds(3)); });
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
@@ -733,7 +736,7 @@ int main(int argc, char** argv) {
             return;
         if (static_cast<unsigned>(window_width) == settings.window_width && static_cast<unsigned>(window_height) == settings.window_height) return;
         settings.window_width = static_cast<unsigned>(window_width), settings.window_height = static_cast<unsigned>(window_height);
-        if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
+        rr7::save_settings_later(data_folder, settings);  // (exit_process waits for it)
     };
     while (display.poll()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
@@ -770,7 +773,7 @@ int main(int argc, char** argv) {
         // Full screen as last left (F11, Alt+Enter), kept for the next start.
         if (display.take_fullscreen_changed() && display.fullscreen() != settings.fullscreen) {
             settings.fullscreen = display.fullscreen();
-            if (!rr7::save_settings(data_folder, settings)) qilin::rt::log("the settings can't be saved");
+            rr7::save_settings_later(data_folder, settings);
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
         const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};

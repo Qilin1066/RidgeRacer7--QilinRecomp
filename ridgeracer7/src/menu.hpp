@@ -13,13 +13,15 @@
 // Dear ImGui (MIT) with its SDL3 backend for input and its Vulkan backend
 // drawing over the picture (display.hpp's overlay, inside the window's
 // presentation, which the main loop calls holding the GPU's queue).
-// Everything here runs on the main thread. Runtime code: no std::format.
+// Everything here runs on the main thread, but the files it writes (the settings, F9's capture): those are written by
+// qilin::host::file_worker()'s thread, and what it says of them comes back through a mailbox. Runtime code: no std::format.
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
 #include <vector>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -27,6 +29,11 @@
 #include "settings.hpp"
 
 namespace rr7 {
+
+// The settings written on the file worker's thread (qilin/host/file_worker.hpp), not the caller's: the main loop polls
+// the window and presents, and the write's sync stopped the picture each time F3, F11, the window's size or closing the
+// menu saved. Asked again before it began, only the newest is written. `failed` is given the file's name, on the worker.
+void save_settings_later(const std::filesystem::path& folder, const Settings& s, std::function<void(const std::string& where)> failed = {});
 
 class Menu {
 public:
@@ -99,6 +106,13 @@ private:
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
+    // What the file worker's jobs have to say (a failed save, where a capture went), shown by tick().
+    struct Mailbox {
+        std::mutex mutex;
+        std::string text;
+        uint64_t ms = 0;
+    };
+    std::shared_ptr<Mailbox> mail_ = std::make_shared<Mailbox>();
 };
 
 }  // namespace rr7

@@ -54,6 +54,7 @@ char g_build[192] = "";
 #if defined(QILIN_IOS)
 void (*g_fatal_hook)(const char*) = nullptr;
 #endif
+std::atomic<void (*)()> g_before_fatal{nullptr};
 
 void write_lines(const char* prefix, const char* format, std::va_list arguments) {
     for (std::FILE* out : {stderr, g_log}) {
@@ -254,7 +255,11 @@ void crash_line(const char* format, ...) {
     va_end(arguments);
 }
 
+void set_before_fatal(void (*wait)()) { g_before_fatal.store(wait, std::memory_order_release); }
+
 void fatal(const char* format, ...) {
+    // (Taken, so a fatal from inside the wait, or a second thread's, doesn't wait again.)
+    if (void (*const wait)() = g_before_fatal.exchange(nullptr, std::memory_order_acq_rel)) wait();
     std::va_list arguments;
     va_start(arguments, format);
 #if defined(QILIN_IOS)

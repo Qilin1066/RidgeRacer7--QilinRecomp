@@ -46,6 +46,9 @@ void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);
 
 // The build's line and one line, then exit code 70. A busy log falls back to standard error.
 [[noreturn]] void fatal(const char* format, ...) QILIN_PRINTF(1, 2);
+// Called once, first, by fatal (before it takes the log): the host waits there for the files it was asked to write
+// (the settings, an F9 capture), which ended half written or not at all when fatal came while they were queued.
+void set_before_fatal(void (*wait)());
 
 #if defined(QILIN_IOS)
 // iPadOS and iOS: nobody sees an app's stderr, so `show` is given fatal's message before the process ends (a message box).

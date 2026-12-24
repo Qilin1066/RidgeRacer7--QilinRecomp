@@ -10,6 +10,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The settings (F3, F11 or Alt+Enter, closing the menu, the window's size) and F9's capture archive are written on a thread of their own. Each write ended with a disk sync on the thread that polls the window and presents, so the picture stopped for as long as the disk took (tens of milliseconds, far longer for a capture's frames on a busy disk). A failed save or capture still says so on screen. The game's exit, a quit from the menu and a fatal stop wait for what is being written.
+
 - Loading a course stalls less. The game's memory copy (its C library's `memcpy`, called from 882 places) runs as the computer's own instead of instruction by instruction; a texture's memory rewritten by the game is made writable all at once, not one 4 KB page per fault (1,355 faults in one 33 ms frame of a course's load, now 12); and render targets whose memory holds a single colour (all of a race's first nine) are cleared on the GPU instead of being copied in. Over the same route, frames more than 25 ms apart went from ten to three; the course's own load gap from 39 ms to 28 ms (one run each).
 - A course's first frame no longer spends about a millisecond on each new render target's memory (nine for a race's start, 8 ms): render targets now take their memory from large blocks, as textures do. A race effect's pipeline is built in too (476 ms when a draw first needed it); the list holds 114.
 - Points drawn by a vertex program that writes no point size are one pixel wide on GPUs with `VK_KHR_maintenance5` (nearly all), as on the console; their size was undefined in Vulkan, a validation error.

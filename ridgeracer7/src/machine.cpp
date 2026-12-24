@@ -217,6 +217,9 @@ bool camera_aspect_known(const qilin::Elf& elf) {
 void exit_process(int code) {
     // (Not released: the process ends holding it, so no save starts after.)
     if (!save_commit_lock().try_lock_for(std::chrono::seconds(2))) log("a save was still being written after two seconds: ending anyway");
+    // The pipelines made since the cache was last written (it is written once the game has made none for three seconds:
+    // a race quit soon after its first corners kept none of them, and they were compiled again, stuttering, next time).
+    renderer_pipelines_save();
     trace::write();
     audio_report();
     log("the process ended with code %d", code);

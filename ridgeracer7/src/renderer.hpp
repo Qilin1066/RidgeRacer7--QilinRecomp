@@ -238,7 +238,8 @@ std::string renderer_vulkan_calls(double flips);
 // The calling thread is the RSX's (for renderer_times).
 void renderer_on_rsx_thread();
 // Waits until the pipelines recorded by an earlier run are made (a development aid, for the bench); writes the pipelines
-// to disk now (they are written by themselves when the game has made none for a while).
+// to disk now (they are written by themselves when the game has made none for a while, and by exit_process as the program
+// ends; any thread, after a save the cache's worker has begun).
 void renderer_pipelines_wait();
 void renderer_pipelines_save();
 

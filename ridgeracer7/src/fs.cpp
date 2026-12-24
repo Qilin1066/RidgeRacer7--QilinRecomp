@@ -160,7 +160,7 @@ public:
         const std::lock_guard lock(mutex_);
         if (path != path_ || now - last_ > 1s) path_ = path, count_ = 0, first_ = now, read_error_.clear();
         last_ = now;
-        if (++count_ < 100 || now - first_ < 10s) return;
+        if (++count_ < kTries || now - first_ < 10s) return;
         std::error_code error;
         const auto size = stdfs::file_size(host, error);
         const std::string name = qilin::utf8_path(host);
@@ -185,6 +185,8 @@ public:
     }
 
 private:
+    // Far more than a look for an optional file once a picture comes to in ten seconds (600 at 60, 2,400 at 240).
+    static constexpr uint64_t kTries = 10000;
     std::mutex mutex_;
     std::string path_, read_error_;
     uint64_t count_ = 0;

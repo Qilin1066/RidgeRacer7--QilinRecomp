@@ -138,6 +138,8 @@ public:
     bool fsr_available() const;
     // Whether the window has the keyboard's focus (headless: always).
     bool focused() const;
+    // The mouse cursor hidden after three idle seconds over this window, or captured; the mouse brings it back.
+    bool cursor_hidden() const;
     // The sticks' dead zone, as a percentage of their travel from the centre (analog.hpp: round, not per axis).
     void set_stick_deadzone(unsigned percent);
     // Show the last picture again: between a slow game's pictures, or for a

@@ -415,6 +415,9 @@ void Menu::tick() {
         return;
     }
     ImGui_ImplVulkan_NewFrame();
+    // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
+    if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_NewFrame();
     // The menu confirms with the button the game does: circle (the pad's right face) on a console set so, where the
     // menu took cross and went back with circle, the game's opposite (a "back" could press Quit).

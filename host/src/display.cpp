@@ -191,6 +191,24 @@ struct Display::Impl {
     Options options;
     Picture picture;
     SDL_Window* window = nullptr;
+    // The system's cursor hides after three seconds without the mouse over the focused window.
+    uint64_t cursor_activity_at = 0;
+    bool cursor_idle_hidden = false;
+    void show_idle_cursor(bool hidden) {
+        if (hidden == cursor_idle_hidden) return;
+        if (hidden ? SDL_HideCursor() : SDL_ShowCursor()) cursor_idle_hidden = hidden;
+    }
+    void cursor_activity() {
+        cursor_activity_at = SDL_GetTicks();
+        show_idle_cursor(false);
+    }
+    void update_idle_cursor(bool has_focus) {
+        const uint64_t now = SDL_GetTicks();
+        const bool over = has_focus && SDL_GetMouseFocus() == window;
+        const bool held = SDL_GetMouseState(nullptr, nullptr) != 0;
+        if (!over || held || mouse_captured) cursor_activity_at = now;
+        show_idle_cursor(over && !held && !mouse_captured && now - cursor_activity_at >= 3000);
+    }
     Gpu gpu;
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -779,6 +797,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
+        d.cursor_activity_at = SDL_GetTicks();
 #if defined(QILIN_IOS)
         static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
         d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
@@ -848,6 +867,7 @@ Display::~Display() {
 #endif
     d.gpu.destroy();
     if (d.window) {
+        d.show_idle_cursor(false);
         SDL_DestroyWindow(d.window);
         // Only what this display started: SDL_Quit would also end the sound
         // output's audio subsystem, which it owns and quits itself.
@@ -871,6 +891,11 @@ bool Display::poll() {
     const SDL_WindowID window_id = SDL_GetWindowID(d.window);
     while (SDL_PollEvent(&e)) {
         if (!accepts_event(e, window_id)) continue;
+        if ((e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.xrel != 0 || e.motion.yrel != 0)) ||
+            e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+            e.type == SDL_EVENT_MOUSE_WHEEL || e.type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
+            e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+            d.cursor_activity();
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
             d.tapped_keys.fill(false);
@@ -977,6 +1002,7 @@ bool Display::poll() {
             d.moved = true;
         }
     }
+    d.update_idle_cursor(focused());
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
     d.left_trigger = d.right_trigger = 0;
     d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
@@ -1431,6 +1457,7 @@ void Display::set_picture(const Picture& p) {
 }
 bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 void Display::set_stick_deadzone(unsigned percent) { impl_->deadzone = std::min(percent, 50u); }
+bool Display::cursor_hidden() const { return impl_->cursor_idle_hidden || impl_->mouse_captured; }
 bool Display::focused() const { return !impl_->window || (SDL_GetWindowFlags(impl_->window) & SDL_WINDOW_INPUT_FOCUS) != 0; }
 const Picture& Display::picture() const { return impl_->picture; }
 

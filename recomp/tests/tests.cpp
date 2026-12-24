@@ -143,6 +143,71 @@ void test_native_copy() {
     CHECK(!call(0x400, 0x410, 0x40) && !call(0x410, 0x400, 0x40) && !call(0x500, 0x500, 1));
     CHECK(!call(0xFFFFFFF0u, 0x600, 0x20) && !call(0x600, 0xFFFFFFF0u, 0x20) && !call(0x600, 0x700, uint64_t{1} << 33));
     CHECK(memory == now);
+    // None at the very end of the 4 GiB, or from there: nothing touched, `to` returned (as the lifted body's first
+    // return does, for a count of 0).
+    CHECK(call(0xFFFFFFFFu, 0x10, 0) && c.r[3] == 0xFFFFFFFFu && call(0x10, 0xFFFFFFFFu, 0) && memory == now);
+    // Every alignment of both ends and every count to 70, then a few long ones, against a byte at a time: the bytes
+    // between the ranges and past them untouched, `to` in r3 and nothing else of the Cpu changed.
+    std::vector<uint64_t> counts;
+    for (uint64_t n = 0; n <= 70; ++n) counts.push_back(n);
+    counts.push_back(451), counts.push_back(1015);
+    bool same = true;
+    for (uint32_t to_at = 0; to_at < 8; ++to_at)
+        for (uint32_t from_at = 0; from_at < 8; ++from_at)
+            for (const uint64_t n : counts) {
+                std::vector<uint8_t> want = before;
+                for (uint64_t i = 0; i < n; ++i) want[0x800 + to_at + i] = before[0x10 + from_at + i];
+                memory = before;
+                c.r[6] = 0x6666, c.r[12] = 0x1212, c.ctr = 0x77, c.cr = 0x12345678;
+                const bool copied = call(0x800 + to_at, 0x10 + from_at, n);
+                same = same && copied && memory == want && c.r[3] == 0x800 + to_at && c.r[4] == 0x10 + from_at && c.r[5] == n && c.r[6] == 0x6666 &&
+                       c.r[12] == 0x1212 && c.ctr == 0x77 && c.cr == 0x12345678;
+            }
+    CHECK(same);
+}
+
+// What follows each call of a function run as the host's copy (lift.hpp's read_after_return): a caller that reads a
+// register the lifted body would leave changed is found, one that writes it first, or calls something that always
+// writes it, is not; one whose next call might be passed it unset, or whose return passes it as a result, has it in
+// `live` but not `read`.
+void test_read_after_return() {
+    const auto input = [](uint32_t at, std::vector<uint32_t> words) {
+        LiftInput in;
+        in.start = at;
+        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(at + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
+        in.is_function = [](uint32_t a) { return a >= 0x20000 && a % 0x100 == 0; };
+        return in;
+    };
+    const auto bl = [](uint32_t from, uint32_t to) { return 0x48000001u | ((to - from) & 0x03FFFFFCu); };
+    constexpr uint32_t kBlr = 0x4e800020, kLi4 = 0x38800000, kLi6 = 0x38c00001, kMr3r6 = 0x7cc33378, kMr3r4 = 0x7c832378;
+    const std::vector<LiftInput> program = {
+        input(0x20000, {kLi4, kLi6, kBlr}),  // the "copy": writes r4 and r6
+        input(0x20100, {kLi6, kBlr}),        // always writes r6
+        input(0x20200, {kBlr}),              // writes nothing
+        input(0x20300, {kMr3r4, kBlr}),      // reads r4 (an argument)
+        input(0x10000, {bl(0x10000, 0x20000), kMr3r6, kBlr}),                          // reads r6 after it
+        input(0x10100, {bl(0x10100, 0x20000), kLi6, kMr3r6, kBlr}),                    // writes r6 first
+        input(0x10200, {bl(0x10200, 0x20000), bl(0x10204, 0x20100), kMr3r6, kBlr}),    // a call that always writes r6
+        input(0x10300, {bl(0x10300, 0x20000), bl(0x10304, 0x20200), kMr3r6, kBlr}),    // a call that leaves r6
+        input(0x10400, {bl(0x10400, 0x20000), bl(0x10404, 0x20300), kBlr}),            // passes r4 on, unset
+        input(0x10500, {0x48000000u | ((0x20000 - 0x10500) & 0x03FFFFFCu)}),           // b copy: a tail call
+    };
+    std::bitset<kRegisterSlots> watched;
+    watched.set(4).set(6);
+    const ReadAfter after = read_after_return(program, 0x20000, watched, true);
+    CHECK(after.sites.size() == 6 && after.unread.empty());
+    const auto site = [&](uint32_t at) -> const ReadAfter::Site* {
+        for (const ReadAfter::Site& s : after.sites)
+            if (s.at == at) return &s;
+        return nullptr;
+    };
+    const ReadAfter::Site* reads = site(0x10000);
+    CHECK(reads && reads->read.count() == 1 && reads->read[6] && reads->where.find("slot 6 read at 00010004") != std::string::npos);
+    CHECK(site(0x10100) && site(0x10100)->read.none());
+    CHECK(site(0x10200) && site(0x10200)->read.none());
+    CHECK(site(0x10300) && site(0x10300)->read.count() == 1 && site(0x10300)->read[6]);
+    CHECK(site(0x10400) && site(0x10400)->read.none() && site(0x10400)->live[4] && site(0x10400)->where.find("slot 4 passed to 00020300") != std::string::npos);
+    CHECK(site(0x10500) && site(0x10500)->read.none() && site(0x10500)->live[4]);  // (a tail call's return passes r3 and r4 on)
 }
 
 // ---------------------------------------------------------------- SHA-256
@@ -1712,6 +1777,7 @@ int main(int argc, char** argv) {
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();
+    test_read_after_return();
     test_sha256();
     test_ppu();
     test_spu();

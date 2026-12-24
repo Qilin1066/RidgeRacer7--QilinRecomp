@@ -295,6 +295,12 @@ add_executable(qilin_tests recomp/tests/tests.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_game qilin_recomp qilin_warnings)
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The host's copy standing in for the guest's memcpy, through a read-only and an unreadable page (the renderer's
+# guards): it faults as the lifted body would, is let through and finishes (recomp/tests/native_copy_fault_test.cpp).
+add_executable(qilin_native_copy_fault_test recomp/tests/native_copy_fault_test.cpp)
+target_link_libraries(qilin_native_copy_fault_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_native_copy_fault_test COMMAND qilin_native_copy_fault_test)
+set_tests_properties(qilin_native_copy_fault_test PROPERTIES SKIP_RETURN_CODE 77)
 # qilin identify, the players' launcher's check of their game folder (recomp/src/identify.hpp), on synthetic folders.
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
 target_include_directories(qilin_identify_test PRIVATE recomp/tests)

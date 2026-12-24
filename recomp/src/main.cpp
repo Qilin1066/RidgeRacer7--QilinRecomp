@@ -1107,6 +1107,37 @@ int cmd_lift(const Args& a) {
         }
     }
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
+    // A function run as the host's copy leaves the registers its lifted body would change (all but r3, which it sets)
+    // as they were: volatile ones, which compiled code doesn't read after a call without writing them first. Each of
+    // its calls is checked for that (lift.hpp's read_after_return), and a function any of whose callers might read
+    // one keeps its lifted body alone.
+    size_t native_dropped = 0;
+    const EffectsTable own_effects = a.keep_registers && native_copies ? register_effects(inputs) : EffectsTable{};
+    const EffectsTable& body_effects = a.keep_registers ? own_effects : effects;
+    for (LiftInput& input : inputs) {
+        if (!input.native_copy) continue;
+        const auto it = body_effects.find(input.start);
+        std::bitset<kRegisterSlots> left = it == body_effects.end() ? ~std::bitset<kRegisterSlots>{} : it->second.writes;
+        left.reset(3);
+        const bool explain = std::getenv("QILIN_LIFT_READ_AFTER") != nullptr;  // (a development aid: every call, and where)
+        const ReadAfter after = read_after_return(inputs, input.start, left, explain);
+        size_t reading = 0, passing = 0;
+        for (const ReadAfter::Site& site : after.sites) {
+            reading += site.read.any();
+            passing += (site.live & left).any();
+            if (explain && (site.read.any() || (site.live & left).any())) {
+                std::string read;
+                for (size_t slot = 0; slot < kRegisterSlots; ++slot)
+                    if (site.read[slot]) read += std::format(" {}", slot);
+                std::println("function {:08X}, its call at {:08X}{}{}:{}", input.start, site.at, read.empty() ? "" : ", read after it:", read, site.where);
+            }
+        }
+        std::println("function {:08X} as the host's copy: {} calls, {} of them followed by reading what its lifted body leaves, {} by passing it on unset",
+                     input.start, after.sites.size(), reading, passing);
+        if (!reading && after.unread.empty()) continue;
+        std::println("function {:08X} kept lifted: {} callers read what it leaves, {} callers' code unread", input.start, reading, after.unread.size());
+        input.native_copy = false, --native_copies, ++native_dropped;
+    }
     size_t narrowed = 0, calls_known = 0;
     for (const auto& [address, e] : effects) calls_known += e.reads.count() < kRegisterSlots || e.writes.count() < kRegisterSlots;
     size_t which = 0;
@@ -1150,7 +1181,7 @@ int cmd_lift(const Args& a) {
     std::println("{} of {} functions lifted ({} of {} instructions)", lifted, cfg->functions().size(), lifted_words, words);
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
-    std::println("the C library's memcpy found {} times, each run as the host's", native_copies);
+    std::println("the C library's memcpy found {} times run as the host's, {} kept lifted for what its callers read", native_copies, native_dropped);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

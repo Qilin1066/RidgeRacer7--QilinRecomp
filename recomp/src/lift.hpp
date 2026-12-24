@@ -83,4 +83,26 @@ LiftInput lift_input(const Cfg& cfg, const Function& f);
 // what it would read is nobody's.) Functions that aren't lifted have no entry.
 EffectsTable register_effects(const std::vector<LiftInput>& functions);
 
+// Each call of `of` (a function lifted as the host's own, lift.hpp's native_copy) and what follows it reading of the
+// `watched` registers (those its lifted body would change and the host's leaves as they were) before writing them:
+// - `read`: what the caller's own code reads, forward from the call to its returns, through its later calls (a callee
+//   may leave a register as it was);
+// - `live`: what is read before the caller's next call or return, counting what that call passes of the argument
+//   registers (r3-r10, f1-f13, v2-v13) its callee may read (register_effects' reads, but with a call through a
+//   register reading the argument registers rather than everything) and the result registers (r3, r4, f1-f4, v2) a
+//   return passes. A register the caller didn't set holds nothing under the ABI there, so only `read` is a reliance
+//   on what the callee leaves;
+// - with `explain`, `where` says where each is first read, passed or returned.
+// `unread`: callers whose lifted text the lifter couldn't read (taken to read everything), not in `sites`.
+struct ReadAfter {
+    struct Site {
+        uint32_t at;
+        std::bitset<kRegisterSlots> live, read;
+        std::string where;
+    };
+    std::vector<Site> sites;
+    std::vector<uint32_t> unread;
+};
+ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of, const std::bitset<kRegisterSlots>& watched, bool explain = false);
+
 }  // namespace qilin

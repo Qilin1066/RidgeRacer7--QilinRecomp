@@ -115,10 +115,14 @@ struct FactEvent {
     Slots uses, defs;
     bool call = false;
     uint32_t callee = 0;
+    // For read_after_return only (register_effects reads none of these): the event is where the function leaves (a
+    // return or a trap, or with `call` a tail call), or a call or leave whose callee isn't known (`unknown`).
+    bool leaves = false, unknown = false;
 };
 struct FunctionFacts {
     uint32_t start = 0;
     bool everything = false;
+    bool unread = false;  // a local declared that the text wasn't seen to read or write (everything for read_after_return too)
     std::vector<std::vector<FactEvent>> events;
     std::vector<std::vector<size_t>> succ;
     std::vector<uint32_t> callees;
@@ -186,8 +190,14 @@ public:
                 } else {
                     if (e.reload) continue;
                     const Site& site = sites_[static_cast<size_t>(e.site)];
-                    if (site.reach == Site::kAll && site.kind != Site::kFlush) out.everything = true;
-                    if (site.reach != Site::kDirect) continue;
+                    if (site.kind == Site::kFlush) continue;
+                    if (site.reach == Site::kAll) out.everything = true;
+                    fe.leaves = site.kind == Site::kLeave;
+                    if (site.reach != Site::kDirect) {
+                        fe.unknown = site.reach == Site::kAll;
+                        if (fe.leaves || fe.unknown) out.events[k].push_back(fe);
+                        continue;
+                    }
                     fe.call = true;
                     fe.callee = site.callee;
                     out.callees.push_back(site.callee);
@@ -196,7 +206,7 @@ public:
             }
         // Every local the function declares must be one its text was seen to read or write: else the reading of the
         // text above has missed something, and the function is taken to read and write everything.
-        if ((declared() & ~mentioned).any()) out.everything = true;
+        if ((declared() & ~mentioned).any()) out.everything = out.unread = true;
         std::ranges::sort(out.callees);
         out.callees.erase(std::ranges::unique(out.callees).begin(), out.callees.end());
         return true;
@@ -1576,6 +1586,182 @@ EffectsTable register_effects(const std::vector<LiftInput>& functions) {
                 }
     }
     return table;
+}
+
+ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of, const Slots& watched, bool wanted_where) {
+    Slots args, results, all;
+    all.set();
+    for (unsigned r = 3; r <= 10; ++r) args.set(r);
+    for (unsigned f = 1; f <= 13; ++f) args.set(32 + f);
+    for (unsigned v = 2; v <= 13; ++v) args.set(64 + v);
+    results.set(3).set(4).set(64 + 2);
+    // What a call the lifter can't see into may change (through a register, a system call, which gives results in
+    // r3-r10, a hook): the ABI's volatile registers, r0 r3-r12 f0-f13 v0-v19 cr0 cr1 cr5-cr7 ctr and XER's bits.
+    Slots volatiles;
+    volatiles.set(0);
+    for (unsigned r = 3; r <= 12; ++r) volatiles.set(r);
+    for (unsigned f = 0; f <= 13; ++f) volatiles.set(32 + f);
+    for (unsigned v = 0; v <= 19; ++v) volatiles.set(64 + v);
+    for (const unsigned field : {0u, 1u, 5u, 6u, 7u}) volatiles.set(96 + field);
+    for (unsigned x = 105; x < kRegisterSlots; ++x) volatiles.set(x);
+    for (unsigned f = 1; f <= 4; ++f) results.set(32 + f);
+    std::vector<FunctionFacts> facts;
+    std::vector<const LiftInput*> inputs;
+    facts.reserve(functions.size());
+    for (const LiftInput& f : functions) {
+        FunctionFacts one;
+        if (Emitter(f).facts(one)) facts.push_back(std::move(one)), inputs.push_back(&f);
+    }
+    // What each function may read before writing it, as register_effects has it, but with a call or leave whose
+    // callee isn't known reading the argument registers (not everything), and a landing pad reading nothing (it is
+    // entered from the unwinder, with what that sets).
+    std::unordered_map<uint32_t, Slots> reads;
+    for (const FunctionFacts& f : facts) reads[f.start];
+    const auto reads_of = [&](uint32_t callee) {
+        const auto it = reads.find(callee);
+        return it == reads.end() ? all : it->second;
+    };
+    // One function's backward pass: what is read at each instruction's start; `at_call` sees each direct call (and
+    // tail call) with the instruction and what is read after it. Mode `own`: a call reads only the arguments its
+    // callee may read, and a return the result registers.
+    const auto pass = [&](const FunctionFacts& f, bool own, const auto& at_call) {
+        const size_t n = f.events.size();
+        std::vector<Slots> live_in(n);
+        for (bool again = true; again;) {
+            again = false;
+            for (size_t k = n; k-- > 0;) {
+                Slots live;
+                for (const size_t s : f.succ[k]) live |= live_in[s];
+                for (size_t i = f.events[k].size(); i-- > 0;) {
+                    const FactEvent& ev = f.events[k][i];
+                    if (ev.call) {
+                        at_call(ev.callee, k, ev.leaves ? results : live);
+                        live |= own ? reads_of(ev.callee) & args : reads_of(ev.callee);
+                    } else if (ev.unknown) {
+                        live |= args;
+                    } else if (ev.leaves) {
+                        if (own) live |= results;
+                    } else {
+                        live = (live & ~ev.defs) | ev.uses;
+                    }
+                }
+                if (live != live_in[k]) live_in[k] = live, again = true;
+            }
+        }
+        return n ? live_in[0] : Slots{};
+    };
+    const auto ignore = [](uint32_t, size_t, const Slots&) {};
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const FunctionFacts& f : facts) {
+            const Slots r = f.unread ? all : pass(f, false, ignore);
+            Slots& old = reads[f.start];
+            if ((r & ~old).any()) old |= r, changed = true;
+        }
+    }
+    // What each function writes on every way through it to a return (all, where none returns: the code after a call of
+    // it isn't reached), its callees' included: the greatest fixed point, from everything down.
+    std::unordered_map<uint32_t, Slots> always;
+    for (const FunctionFacts& f : facts) always[f.start] = f.unread ? Slots{} : all;
+    const auto always_of = [&](uint32_t callee) {
+        const auto it = always.find(callee);
+        return it == always.end() ? Slots{} : it->second;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const FunctionFacts& f : facts) {
+            const size_t n = f.events.size();
+            if (!n || f.unread) continue;
+            std::vector<Slots> in(n, all);
+            in[0].reset();
+            Slots at_returns = all;
+            for (bool again = true; again;) {
+                again = false;
+                at_returns = all;
+                for (size_t k = 0; k < n; ++k) {
+                    Slots now = in[k];
+                    for (const FactEvent& ev : f.events[k]) {
+                        if (ev.call) {
+                            if (ev.leaves) at_returns &= now | always_of(ev.callee);
+                            else now |= always_of(ev.callee);
+                        } else if (ev.leaves) {
+                            at_returns &= now;
+                        } else {
+                            now |= ev.defs;
+                        }
+                    }
+                    for (const size_t next : f.succ[k])
+                        if (const Slots met = in[next] & now; met != in[next] && next != 0) in[next] = met, again = true;
+                }
+            }
+            Slots& old = always[f.start];
+            if (at_returns != old) old = at_returns, changed = true;
+        }
+    }
+    ReadAfter out;
+    std::map<uint32_t, Slots> sites;  // (a pass's sets only grow, so the union of what each round sees is the last)
+    for (size_t i = 0; i < facts.size(); ++i) {
+        if (facts[i].unread) continue;
+        pass(facts[i], true, [&](uint32_t callee, size_t k, const Slots& live) {
+            if (callee == of) sites[inputs[i]->insns[k].first] |= live;
+        });
+    }
+    // What the caller's own code reads of the call's set, forward from the call to its returns, through its later
+    // calls (which may leave a register as it was); and where each register is first read, passed or returned.
+    const auto walk_from = [&](const FunctionFacts& f, const LiftInput& in, size_t at, const Slots& wanted, ReadAfter::Site& site) {
+        std::vector<Slots> seen(f.events.size());
+        std::vector<std::pair<size_t, Slots>> work;
+        const auto say = [&](const Slots& which, size_t k, const std::string& how) {
+            for (size_t slot = 0; slot < kRegisterSlots && site.where.size() < 4000; ++slot)
+                if (which[slot]) site.where += std::format(" slot {} {} at {:08X};", slot, how, in.insns[k].first);
+        };
+        const auto walk = [&](size_t k, size_t from, Slots open) {
+            for (size_t i = from; i < f.events[k].size() && open.any(); ++i) {
+                const FactEvent& ev = f.events[k][i];
+                if (ev.call || ev.unknown) {
+                    const Slots passed = open & (ev.call ? reads_of(ev.callee) & args : args);
+                    if (passed.any() && wanted_where) say(passed, k, ev.call ? std::format("passed to {:08X}", ev.callee) : std::string("passed through a register"));
+                    if (ev.leaves && (open & results).any() && wanted_where) say(open & results, k, "returned by a tail call");
+                    open &= ev.call ? ~always_of(ev.callee) : ~volatiles;
+                    continue;
+                }
+                if (ev.leaves) {
+                    if ((open & results).any() && wanted_where) say(open & results, k, "returned");
+                    continue;
+                }
+                if ((open & ev.uses).any()) {
+                    site.read |= open & ev.uses;
+                    if (wanted_where) say(open & ev.uses, k, "read");
+                }
+                open &= ~(ev.uses | ev.defs);
+            }
+            for (const size_t next : f.succ[k])
+                if ((open & ~seen[next]).any()) seen[next] |= open, work.emplace_back(next, open);
+        };
+        size_t from = 0;
+        while (from < f.events[at].size() && !(f.events[at][from].call && f.events[at][from].callee == of)) ++from;
+        walk(at, from + 1, wanted);
+        while (!work.empty()) {
+            const auto [k, open] = work.back();
+            work.pop_back();
+            walk(k, 0, open);
+        }
+    };
+    for (size_t i = 0; i < facts.size(); ++i) {
+        if (facts[i].unread) continue;
+        for (size_t k = 0; k < facts[i].events.size(); ++k)
+            for (const FactEvent& ev : facts[i].events[k])
+                if (ev.call && ev.callee == of) {
+                    ReadAfter::Site site{inputs[i]->insns[k].first, {}, {}, {}};
+                    walk_from(facts[i], *inputs[i], k, watched, site);
+                    if (const auto it = sites.find(site.at); it != sites.end()) site.live = it->second;
+                    out.sites.push_back(std::move(site));
+                    break;
+                }
+    }
+    for (size_t i = 0; i < facts.size(); ++i)
+        if (facts[i].unread && std::ranges::find(facts[i].callees, of) != facts[i].callees.end()) out.unread.push_back(facts[i].start);
+    return out;
 }
 
 LiftInput lift_input(const Cfg& cfg, const Function& f) {

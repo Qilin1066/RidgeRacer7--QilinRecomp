@@ -448,6 +448,10 @@ bool holds_core() {
 }
 void give_up_core() {}
 void take_core() {}
+// (The waits' marks and records, which the test doesn't look at.)
+thread_local std::atomic<uint8_t>* t_wait_mark = nullptr;
+std::atomic<WaitHook> g_wait_hook{nullptr};
+int64_t wait_clock_ns() { return 0; }
 uint32_t trace::name(const char*) { return 1; }
 }  // namespace rr7
 

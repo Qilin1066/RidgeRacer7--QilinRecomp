@@ -125,6 +125,36 @@ private:
     uint8_t was_ = 0;
 };
 
+// RR7_PROFILE_HITCH's record of each wait that blocked, so that a hitch's waits can be told apart: guest ordering (a
+// thread waiting while the one it waits for works) from the host's (a wake that comes late, a token not to be had). What
+// was waited for (an object, a core token, a hold), whether its time ran out, who ended it (the guest thread that woke or
+// granted it; 0: a thread of the runtime's, a lent token, or the time), and when it began, was woken and went on (the
+// steady clock, ns; woken 0 when not known). The hook is null unless hitches are profiled: a wait then costs nothing more.
+enum class WaitKind : uint8_t { object, core, hold };
+struct WaitSpan {
+    WaitKind kind = WaitKind::object;
+    bool timed_out = false;
+    uint32_t waker = 0;
+    int64_t begun = 0, woken = 0, ended = 0;
+};
+using WaitHook = void (*)(const WaitSpan&);
+void set_wait_hook(WaitHook hook);
+extern std::atomic<WaitHook> g_wait_hook;
+inline WaitHook wait_hook() { return g_wait_hook.load(std::memory_order_acquire); }
+int64_t wait_clock_ns();
+
+// A wait on a condition variable of the runtime's own (a join, a task's wait for its signal, a mailbox): marked for
+// RR7_PROFILE's samples and recorded for RR7_PROFILE_HITCH as a wait on an object, as Waiter's are.
+template <class Lock, class Ready>
+void wait_marked(std::condition_variable& cv, Lock& lock, Ready&& ready) {
+    if (ready()) return;
+    const MarkWait mark(WaitMark::blocked);
+    const WaitHook hook = wait_hook();
+    const int64_t began = hook ? wait_clock_ns() : 0;
+    cv.wait(lock, ready);
+    if (hook) hook({WaitKind::object, false, 0, began, 0, wait_clock_ns()});
+}
+
 // A wait that may block: declared before the lock the wait is under, released (release()) just before waiting, so
 // that a call that doesn't wait keeps its token; the token is taken back by the destructor, after the lock is gone.
 class Blocking {
@@ -171,16 +201,20 @@ struct Waiter {
     bool woken = false;
     uint64_t status = 0;    // what the waker says (0, or the system's code for "cancelled")
     uint64_t data[4] = {};  // what it hands over (an event; a recursion count)
+    uint32_t waker = 0;     // who woke it, and when (only while RR7_PROFILE_HITCH records waits: WaitSpan)
+    int64_t woken_at = 0;
 
     // Waits under `lock` until woken, or for `timeout` microseconds if that isn't 0. False if the time ran out first.
     bool wait(std::unique_lock<std::mutex>& lock, uint64_t timeout);
     void wake() {
         woken = true;
+        if (wait_hook()) stamp_wake();
         cv.notify_one();
     }
 
 private:
     friend class WaitQueue;
+    void stamp_wake();
     // Waiters already live on the guest thread's host stack, so linking one does not allocate.
     Waiter* next_ = nullptr;
 };
@@ -389,11 +423,16 @@ public:
             if (!report_ && (word(address_) == value_) != equal_) return waited;
             wake();
             const auto since = std::chrono::steady_clock::now();
-            const MarkWait mark(WaitMark::blocked);
-            while (gone_.load(std::memory_order_acquire) < hold && begun_.load(std::memory_order_relaxed) == hold) {
-                cv_.wait_for(lock, std::chrono::milliseconds(100));
-                if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) stuck();
+            const WaitHook hook = wait_hook();
+            const int64_t began = hook ? wait_clock_ns() : 0;
+            {
+                const MarkWait mark(WaitMark::blocked);
+                while (gone_.load(std::memory_order_acquire) < hold && begun_.load(std::memory_order_relaxed) == hold) {
+                    cv_.wait_for(lock, std::chrono::milliseconds(100));
+                    if (std::chrono::steady_clock::now() - since > std::chrono::seconds(30)) stuck();
+                }
             }
+            if (hook) hook({WaitKind::hold, false, 0, began, 0, wait_clock_ns()});
             if (!waited) caught_up_.fetch_add(1, std::memory_order_relaxed);
             waited = true;  // (and a later hold, begun meanwhile, looked at in turn)
         }

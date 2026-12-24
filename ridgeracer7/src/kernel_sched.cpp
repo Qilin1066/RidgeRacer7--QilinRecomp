@@ -30,6 +30,14 @@
 namespace rr7 {
 
 thread_local std::atomic<uint8_t>* t_wait_mark = nullptr;
+std::atomic<WaitHook> g_wait_hook{nullptr};
+
+uint32_t current_thread();  // (kernel.cpp's: the calling thread's guest id, 0 on the runtime's own threads)
+
+void set_wait_hook(WaitHook hook) { g_wait_hook.store(hook, std::memory_order_release); }
+int64_t wait_clock_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 struct SchedThread {
     uint32_t id = 0;
@@ -40,6 +48,8 @@ struct SchedThread {
     std::chrono::steady_clock::time_point since;  // queued since
     // When it wakes to look at lending again if not given a token before (under g_mutex): the earliest it may borrow.
     std::chrono::steady_clock::time_point wake_at = std::chrono::steady_clock::time_point::max();
+    uint32_t granted_by = 0;  // who gave it its token, and when (under g_mutex; only while waits are recorded)
+    int64_t granted_at = 0;
     Parker parker;
 };
 
@@ -127,6 +137,7 @@ void dequeue(SchedThread* t) {
 void grant(SchedThread* t) {
     dequeue(t);
     t->granted = true;
+    if (wait_hook()) t->granted_by = t_self ? t_self->id : 0, t->granted_at = wait_clock_ns();
     t->parker.unpark();
 }
 
@@ -163,6 +174,9 @@ void hurry_waiters() {
 void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
     trace::note(trace::Kind::TokenWait);
     const MarkWait mark(WaitMark::core);
+    const WaitHook hook = wait_hook();
+    const int64_t began = hook ? wait_clock_ns() : 0;
+    bool parked = false;
     uint16_t lent_one = 0;
     while (!t->granted) {
         // (Asked before waiting at all, so that a thread outranking a holder runs at once, and again after each wait: it
@@ -174,6 +188,7 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
             lock.unlock();
             t->parker.park_until_precisely(when);  // (on time: the sound thread borrows at kPatience every 5.33 ms block)
             lock.lock();
+            parked = true;
             g_wakeups.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -202,6 +217,8 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
         break;
     }
     trace::note(trace::Kind::TokenGot, 0, 0, lent_one);
+    // (Only a wait that parked: a token lent at once, or a lookup, is no wait.)
+    if (hook && parked) hook({WaitKind::core, false, lent_one ? 0u : t->granted_by, began, lent_one ? 0 : t->granted_at, wait_clock_ns()});
     t->granted = false;
     t->wake_at = std::chrono::steady_clock::time_point::max();
     t->holding.store(true, std::memory_order_relaxed);
@@ -387,15 +404,24 @@ bool wake_order(uint32_t protocol, WakeOrder& order) {
     }
 }
 
+void Waiter::stamp_wake() {
+    waker = current_thread();
+    woken_at = wait_clock_ns();
+}
+
 bool Waiter::wait(std::unique_lock<std::mutex>& lock, uint64_t timeout) {
+    if (woken) return true;  // (handed over already: no wait, and none recorded)
     const MarkWait mark(WaitMark::blocked);
+    const WaitHook hook = wait_hook();
+    const int64_t began = hook ? wait_clock_ns() : 0;
+    waker = 0, woken_at = 0;
     // (A timeout of more than a year is for ever: the clock's arithmetic would overflow on the largest.)
     constexpr uint64_t kForever = uint64_t{366} * 24 * 3600 * 1000000;
-    if (timeout == 0 || timeout > kForever) {
-        cv.wait(lock, [this] { return woken; });
-        return true;
-    }
-    return cv.wait_for(lock, std::chrono::microseconds(timeout), [this] { return woken; });
+    bool came = true;
+    if (timeout == 0 || timeout > kForever) cv.wait(lock, [this] { return woken; });
+    else came = cv.wait_for(lock, std::chrono::microseconds(timeout), [this] { return woken; });
+    if (hook) hook({WaitKind::object, !came, came ? waker : 0u, began, came ? woken_at : 0, wait_clock_ns()});
+    return came;
 }
 
 void WaitQueue::push(Waiter& w) {

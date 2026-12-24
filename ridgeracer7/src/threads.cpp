@@ -219,7 +219,7 @@ void sys_ppu_thread_join(Cpu& c) {
         }
         it->second.joined = true;
         if (!it->second.finished) blocking.release();
-        g_finished.wait(lock, [&] { return g_threads[id].finished; });
+        wait_marked(g_finished, lock, [&] { return g_threads[id].finished; });
         value = g_threads[id].exit_value;
         host = std::move(g_threads[id].host);
         g_threads.erase(id);

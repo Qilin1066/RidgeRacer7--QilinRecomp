@@ -14,6 +14,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "events.hpp"
@@ -1166,6 +1167,131 @@ void hold() {
     check(!h.catch_up(word, [] {}), "no hold outstanding, no wait");
 }
 
+// RR7_PROFILE_HITCH's records of waits (WaitSpan): each wait that blocked is told once, as it ends, with who ended it and
+// when; one handed over before it began, or made with no hook set, is not.
+std::mutex g_spans_mutex;
+std::vector<rr7::WaitSpan> g_spans;
+void note_span(const rr7::WaitSpan& span) {
+    const std::lock_guard lock(g_spans_mutex);
+    g_spans.push_back(span);
+}
+std::vector<rr7::WaitSpan> take_spans() {
+    const std::lock_guard lock(g_spans_mutex);
+    return std::exchange(g_spans, {});
+}
+
+void wait_spans() {
+    rr7::configure_scheduler(1, false, false);
+    rr7::set_wait_hook(note_span);
+    constexpr uint32_t kWaker = 0x01000077u;
+    // An object's wait, ended by another guest thread's wake.
+    {
+        std::mutex m;
+        rr7::Waiter self;
+        std::atomic<bool> queued{false};
+        std::thread waker([&] {
+            thread_id = kWaker;
+            until([&] { return queued.load(); }, "the waiter queued");
+            std::this_thread::sleep_for(3ms);
+            const std::lock_guard lock(m);
+            self.wake();
+        });
+        std::unique_lock lock(m);
+        queued = true;
+        check(self.wait(lock, 0), "the wait was woken");
+        lock.unlock();
+        waker.join();
+        const auto spans = take_spans();
+        check(spans.size() == 1, "one wait, one record");
+        const rr7::WaitSpan& w = spans[0];
+        std::printf("wait-spans: blocked %lld us, from the wake to going on %lld us\n", static_cast<long long>((w.ended - w.begun) / 1000),
+                    static_cast<long long>((w.ended - w.woken) / 1000));
+        check(w.kind == rr7::WaitKind::object && !w.timed_out && w.waker == kWaker, "the record names the object's wait and its waker");
+        check(w.begun < w.woken && w.woken <= w.ended, "woken between its start and its end");
+        check(w.ended - w.begun >= 3'000'000, "blocked for the waker's 3 ms at least");
+        check(w.ended - w.woken < slack(50'000) * 1000, "going on soon after the wake");
+    }
+    // A wait whose time runs out: no waker, no wake.
+    {
+        std::mutex m;
+        rr7::Waiter self;
+        std::unique_lock lock(m);
+        check(!self.wait(lock, 2000), "the time ran out");
+        const auto spans = take_spans();
+        check(spans.size() == 1 && spans[0].timed_out && spans[0].waker == 0 && spans[0].woken == 0, "a wait that timed out is told so, with nobody's wake");
+        check(spans[0].ended - spans[0].begun >= 2'000'000, "it waited its 2 ms");
+        // Handed over before it began (sys_cond_wait's second wait): no wait, no record.
+        self.woken = true;
+        check(self.wait(lock, 0), "a wait handed over already");
+        check(take_spans().empty(), "a wait that never blocked is not recorded");
+    }
+    // The runtime's own waits (a join, a task's signal): recorded as an object's, woken by nobody named.
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        bool ready = false;
+        std::thread setter([&] {
+            std::this_thread::sleep_for(2ms);
+            {
+                const std::lock_guard lock(m);
+                ready = true;
+            }
+            cv.notify_all();
+        });
+        std::unique_lock lock(m);
+        rr7::wait_marked(cv, lock, [&] { return ready; });
+        lock.unlock();
+        setter.join();
+        const auto spans = take_spans();
+        check(spans.size() == 1 && spans[0].kind == rr7::WaitKind::object && spans[0].waker == 0 && spans[0].ended - spans[0].begun >= 2'000'000,
+              "a marked wait of the runtime's is recorded");
+        std::unique_lock again(m);
+        rr7::wait_marked(cv, again, [&] { return ready; });
+        check(take_spans().empty(), "a marked wait whose condition holds already is not recorded");
+    }
+    // A core token's wait, given by the thread that held it.
+    {
+        become_guest(1000);
+        std::atomic<bool> waiting{false};
+        std::thread second = guest(kWaker, 1000, [&] {
+            waiting = true;
+            rr7::take_core();
+        }, false);
+        until([&] { return waiting.load() && rr7::threads_waiting_for_core() == 1; }, "the second thread waits for the token");
+        std::this_thread::sleep_for(2ms);
+        rr7::give_up_core();
+        second.join();
+        const auto spans = take_spans();
+        check(spans.size() == 1 && spans[0].kind == rr7::WaitKind::core && spans[0].waker == rr7::kFirstThreadId, "the token's wait names the thread that gave it");
+        check(spans[0].woken > spans[0].begun && spans[0].woken <= spans[0].ended && spans[0].ended - spans[0].begun >= 2'000'000, "given after its 2 ms");
+        rr7::end_sched_thread();
+    }
+    // A hold: a wait for the RSX to go on.
+    {
+        rr7::Hold h;
+        std::atomic<uint32_t> word{0};
+        h.begin(0, 0, true);
+        std::thread rsx([&] {
+            std::this_thread::sleep_for(2ms);
+            h.gone_on();
+        });
+        check(h.catch_up([&](uint32_t) { return word.load(); }, [] {}), "the game waited at the hold");
+        rsx.join();
+        const auto spans = take_spans();
+        check(spans.size() == 1 && spans[0].kind == rr7::WaitKind::hold && spans[0].ended > spans[0].begun, "the hold's wait is recorded");
+    }
+    // No hook: nothing recorded, and a wake stamps nothing.
+    rr7::set_wait_hook(nullptr);
+    {
+        std::mutex m;
+        rr7::Waiter self;
+        std::unique_lock lock(m);
+        check(!self.wait(lock, 1000), "the time ran out");
+        self.wake();
+        check(take_spans().empty() && self.waker == 0 && self.woken_at == 0, "with no hook, no record and no stamp");
+    }
+}
+
 void video_modes() {
     const auto query = [](const char* name, std::initializer_list<uint64_t> args) {
         for (const auto& entry : rr7::video_imports()) {
@@ -1294,6 +1420,7 @@ int main(int argc, char** argv) {
     else if (name == "events-attributes") events_attributes();
     else if (name == "stress") stress();
     else if (name == "hold") hold();
+    else if (name == "wait-spans") wait_spans();
     else if (name == "video") video_modes();
     else check(false, "no such case");
     std::printf("scheduler case %s passed\n", name.c_str());

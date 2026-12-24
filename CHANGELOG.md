@@ -10,6 +10,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- An F9 capture's pictures are made into PNGs on the file thread with the archive, no longer on the main loop's thread (it polls and presents): each of the four took about 66 ms there at 1920x1080, between the frames being captured. The archive is the same, byte for byte. The pictures kept for it are held to 96 MB; past that the rest are made into PNGs as they are taken, as before, and the log says so once.
+
 - The settings (F3, F11 or Alt+Enter, closing the menu, the window's size) and F9's capture archive are written on a thread of their own. Each write ended with a disk sync on the thread that polls the window and presents, so the picture stopped for as long as the disk took (tens of milliseconds, far longer for a capture's frames on a busy disk). A failed save or capture still says so on screen. The game's exit, a quit from the menu and a fatal stop wait for what is being written.
 
 - Loading a course stalls less. The game's memory copy (its C library's `memcpy`, called from 882 places) runs as the computer's own instead of instruction by instruction; a texture's memory rewritten by the game is made writable all at once, not one 4 KB page per fault (1,355 faults in one 33 ms frame of a course's load, now 12); and render targets whose memory holds a single colour (all of a race's first nine) are cleared on the GPU instead of being copied in. Over the same route, frames more than 25 ms apart went from ten to three; the course's own load gap from 39 ms to 28 ms (one run each).

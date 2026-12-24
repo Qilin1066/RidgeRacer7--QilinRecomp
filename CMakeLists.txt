@@ -512,7 +512,7 @@ target_link_libraries(qilin_analog_test PRIVATE qilin_warnings)
 add_test(NAME qilin_analog_test COMMAND qilin_analog_test)
 add_executable(qilin_capture_test host/tests/capture_test.cpp host/src/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE host/include)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings qilin_paths Threads::Threads)  # (F9's PNGs made on a thread, as the file worker does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # The PowerShell scripts players start parse (no game files): on every machine that has PowerShell. Windows
 # PowerShell 5.1 first, as the .bat files run them (pwsh 7 takes syntax 5.1 refuses, ?? and && among it).

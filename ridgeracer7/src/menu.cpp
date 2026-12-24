@@ -483,10 +483,12 @@ bool Menu::take_capture_frame() {
     std::vector<uint8_t> rgba;
     uint32_t w = 0, h = 0;
     if (!frame_source_ || !frame_source_(rgba, w, h)) return false;
-    auto png = qilin::host::png_rgb(rgba, w, h);
-    if (png.empty()) return false;
-    frames_.push_back(std::move(png));
-    return true;
+    // Kept as read back: the PNG is made on the file worker's thread with the archive (capture.hpp's CaptureFrames).
+    const qilin::host::CaptureFrames::Kept kept = frames_.add(std::move(rgba), w, h);
+    if (kept == qilin::host::CaptureFrames::Kept::first_encoded)
+        qilin::rt::log("capture: the pictures are large: the rest are made into PNGs as they are taken (%zu MB kept raw)",
+                       frames_.raw_bytes() >> 20);
+    return kept != qilin::host::CaptureFrames::Kept::none;
 }
 
 // captures/capture-<date>-<time>.tar in the data folder: the pictures, the log so far, the settings, and what the
@@ -511,8 +513,8 @@ void Menu::finish_capture() {
     char stamp[32] = "unknown";
     const std::time_t now = std::time(nullptr);
     if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
-    qilin::host::file_worker().post([folder = folder_, when = std::string(stamp), frames = std::move(frames_), ini = settings_text(s_),
-                                     text = std::move(info), mail = mail_] {
+    qilin::host::file_worker().post([folder = folder_, when = std::string(stamp), frames = std::exchange(frames_, {}), ini = settings_text(s_),
+                                     text = std::move(info), mail = mail_]() mutable {
         qilin::rt::flush_log();  // (the log, as far as it has got: its own thread writes the lines)
         std::fflush(nullptr);
         const std::filesystem::path dir = folder / "captures";
@@ -522,8 +524,9 @@ void Menu::finish_capture() {
         std::string name = "capture-" + when;
         for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = "capture-" + when + "-" + std::to_string(n);
         const std::filesystem::path file = dir / (name + ".tar");
+        const std::vector<std::vector<uint8_t>> pngs = frames.take_pngs();
         qilin::host::TarWriter tar(file);
-        for (size_t i = 0; i < frames.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        for (size_t i = 0; i < pngs.size(); ++i) tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/ridgeracer7.ini", ini);
         tar.add_text_file(name + "/ridgeracer7.log", folder / "ridgeracer7.log");
         tar.add_text(name + "/info.txt", text);
@@ -534,7 +537,6 @@ void Menu::finish_capture() {
         mail->text = std::move(said);
         mail->ms = kBannerMs;
     });
-    frames_.clear();  // (moved from: emptied for the next)
 }
 
 // Where F9's capture went, bottom left, for a few seconds.

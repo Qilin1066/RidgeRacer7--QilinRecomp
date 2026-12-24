@@ -3,6 +3,7 @@
 // library, so a capture can't fail for want of one.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -17,6 +18,38 @@ namespace qilin::host {
 // compressed: a capture is a few frames, and the archive is what gets sent.
 // Returns an empty result if the dimensions or source buffer are invalid.
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
+
+// The pictures of an F9 capture as they were read back, made into PNGs by whoever writes the archive (the
+// file thread) rather than by the thread that presents, where each one held the next frame up. The raw
+// RGBA kept is bounded: a picture that would take it past `raw_limit` bytes is made into its PNG at once,
+// as before. The PNGs come out the same either way, in the order the pictures were added.
+class CaptureFrames {
+public:
+    static constexpr size_t kRawLimit = size_t{96} << 20;  // four 2560x1440 pictures; 4K ones past the second are encoded at once
+    // none: not kept (not a picture png_rgb takes, or no memory); raw: kept to be encoded later;
+    // encoded: made into its PNG now, past the limit; first_encoded: the same, the first time in this capture.
+    enum class Kept { none, raw, encoded, first_encoded };
+    CaptureFrames() = default;
+    explicit CaptureFrames(size_t raw_limit) : raw_limit_(raw_limit) {}
+    Kept add(std::vector<uint8_t>&& rgba, uint32_t width, uint32_t height);
+    size_t size() const { return frames_.size(); }
+    bool empty() const { return frames_.empty(); }
+    size_t raw_bytes() const { return raw_bytes_; }
+    // The PNGs, encoding those still raw on the calling thread (each picture's memory let go as it is
+    // done); a picture that runs out of memory is left out, as it was. Empties this.
+    std::vector<std::vector<uint8_t>> take_pngs();
+    void clear();
+
+private:
+    struct Frame {
+        std::vector<uint8_t> rgba;  // (empty once encoded)
+        std::vector<uint8_t> png;
+        uint32_t width = 0, height = 0;
+    };
+    std::vector<Frame> frames_;
+    size_t raw_limit_ = kRawLimit, raw_bytes_ = 0;
+    bool over_limit_ = false;
+};
 
 // Write and close a sibling temporary before publishing a new file. Never replace an existing entry.
 bool write_new_capture(const std::filesystem::path& file, const std::function<bool(std::FILE*)>& emit);

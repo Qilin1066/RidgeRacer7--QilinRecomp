@@ -92,5 +92,19 @@ struct ListedName {
     size_t index = 0;
 };
 std::vector<ListedName> content_listing(std::span<const std::string> names);
+// What a file's name says to the game, which reads only this much of it (0x1b3f8 to 0x1ba80 in the USA program): one of
+// three prefixes, then two digits: BGM00000000000NN (DISC 2's music, 0 to 19), STICKER0000000NN (0 to 79), EVENT000000000NN
+// (0 to 24). RPCS3's decrypted copies (X.edat.unedat) count as X.edat. `other`: a name the game passes over.
+enum class ContentKind { other, music, sticker, event };
+ContentKind content_kind(std::string_view name);
+// Whether the EDAT file (or its name's decrypted copy beside it) can be read as it is: false if only encrypted.
+bool content_readable(const std::filesystem::path& edat);
+// The downloadable content in this port's hard disk (`hdd`, its dev_hdd0), for the log and the player: how much the game
+// will be offered, and what is wrong with the rest (a sentence each; empty if nothing is, or there is no content).
+struct ContentReport {
+    size_t music = 0, stickers = 0, events = 0;
+    std::vector<std::string> problems;
+};
+ContentReport check_content(const std::filesystem::path& hdd);
 
 }  // namespace qilin

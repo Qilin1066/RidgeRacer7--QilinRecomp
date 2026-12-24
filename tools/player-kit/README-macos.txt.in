@@ -55,7 +55,9 @@ came with one), then run, from a terminal:
 /Applications, and --rpcs3 <program> names it elsewhere)
 
 It has RPCS3 decrypt each file and puts the copies where the game finds
-them by itself. Copying .edat files by hand does nothing more.
+them by itself. Copying .edat files by hand isn't enough: they are still
+encrypted, and the game leaves them out (it says so as it starts). Start the
+game again afterwards: DISC 2: Net DISC can then be chosen.
 
 
 Playing

@@ -149,7 +149,17 @@ int main() {
     { std::ofstream track(folder / "USRDIR" / "BGM0000000000003.nub.edat.unedat", std::ios::binary); track << "track"; }
     answer = 1;
     check(run_check() == 0 && callbacks == 6, "installed downloadable content passes the start-up check");
+    // Content copied by hand, without its package's PARAM.SFO or with another kind's: taken as game data, where a folder
+    // that holds none is broken data (issue 9).
+    type->text = "SD";
+    write_sfo(*sfo);
+    check(run_check() == 0 && callbacks == 7, "content beside another kind's description passes the start-up check");
+    std::filesystem::remove(folder / "PARAM.SFO");
+    check(run_check() == 0 && callbacks == 8 && !std::filesystem::exists(folder / "PARAM.SFO"), "content without a PARAM.SFO passes too, and nothing is written");
+    { std::ofstream bad(folder / "PARAM.SFO", std::ios::binary); bad << "not an SFO"; }
+    check(run_check() == 0 && callbacks == 9, "content beside an unreadable PARAM.SFO passes too");
     std::filesystem::remove(folder / "USRDIR" / "BGM0000000000003.nub.edat.unedat");
+    check(run_check() == 0x8002b606u && callbacks == 9, "without content it is broken data");
     answer = 0;
 
     std::filesystem::remove(folder / "PARAM.SFO");

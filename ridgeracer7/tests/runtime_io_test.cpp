@@ -398,6 +398,9 @@ void content() {
     write("BGM0000000000019.nub.edat.unedat", "track 19");
     write("STICKER000000007.edat.unedat", "sticker 7");
     write("readme.txt", "not content");
+    // Still encrypted, with no copy: left out, so that the game doesn't offer what could only stop it.
+    write("BGM0000000000004.nub.edat", std::string("NPD\0", 4) + "x");
+    write("BGM0000000000006.nub.edat.unedat", std::string("NPD\0", 4) + "x");
     constexpr uint32_t kPath = 0x1000, kFd = 0x2000, kEntry = 0x3000, kRead = 0x4000, kArgument = 0x4100, kKey = 0x4200, kBuffer = 0x4400;
     put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/");  // as the game's lister names it, with the slash
     check(call(rr7::fs_imports(), "cellFsOpendir", {kPath, kFd}) == rr7::kOk, "open the content folder");
@@ -441,6 +444,42 @@ void content() {
     close_file(fd);
     put(kPath, "/dev_hdd0/game/BLJS10001/USRDIR/BGM0000000000005.nub.edat");
     check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kEnoent, "a missing track can't be opened");
+}
+
+// The game asking for a disc file it won't take, again and again (GitHub issue 2): reads end the count, and ten seconds of
+// nothing but opens stop the run. The stop is `fatal`, below, which ends this case.
+const char* expected_fatal = nullptr;
+void disc_retries() {
+    info.usrdir = info.hdd / "PS3_GAME" / "USRDIR";
+    std::filesystem::create_directories(info.usrdir);
+    { std::ofstream output(info.usrdir / "RR7.DAT", std::ios::binary); output << "short"; }
+    std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), "/dev_bdvd/PS3_GAME/USRDIR/RR7.DAT");
+    const auto run = [](bool reading, std::chrono::seconds time) {
+        for (const auto end = std::chrono::steady_clock::now() + time; std::chrono::steady_clock::now() < end;) {
+            for (const auto& entry : rr7::fs_imports())
+                if (std::strcmp(entry.name, "cellFsOpen") == 0) {
+                    Cpu cpu{};
+                    cpu.r[3] = 0x1000, cpu.r[5] = 0x2000;
+                    entry.handler(cpu);
+                    check(cpu.r[3] == rr7::kOk, "open the disc file");
+                }
+            const uint32_t fd = rr7::load32(0x2000);
+            if (reading)
+                for (const auto& entry : rr7::fs_imports())
+                    if (std::strcmp(entry.name, "cellFsRead") == 0) {
+                        Cpu cpu{};
+                        cpu.r[3] = fd, cpu.r[4] = 0x3000, cpu.r[5] = 4, cpu.r[6] = 0x4000;
+                        entry.handler(cpu);
+                        check(cpu.r[3] == rr7::kOk && rr7::load64(0x4000) == 4, "read the disc file");
+                    }
+            close_file(fd);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    run(true, std::chrono::seconds(11));
+    expected_fatal = "the game won't take ";
+    run(false, std::chrono::seconds(12));
+    check(false, "ten seconds of opening a file and never reading it stop the run");
 }
 uint64_t request_thread(bool joinable, uint64_t stack_size) {
     rr7::store32(0x5000, 0x1234);
@@ -622,7 +661,14 @@ void log(const char* format, ...) {
     tty_messages.emplace_back(va_arg(args, const char*));
     va_end(args);
 }
-[[noreturn]] void fatal(const char* format, ...) { std::fprintf(stderr, "unexpected fatal: %s\n", format); std::abort(); }
+[[noreturn]] void fatal(const char* format, ...) {
+    if (expected_fatal && std::string_view(format).starts_with(expected_fatal)) {
+        std::puts("runtime I/O regression passed");
+        std::exit(0);
+    }
+    std::fprintf(stderr, "unexpected fatal: %s\n", format);
+    std::abort();
+}
 }  // namespace qilin::rt
 
 int main(int argc, char** argv) {
@@ -637,6 +683,7 @@ int main(int argc, char** argv) {
     else if (mode == "read-other") read_other();
     else if (mode == "files") file_semantics();
     else if (mode == "content") content();
+    else if (mode == "disc-retries") disc_retries();
     else if (mode == "threads") threads();
     else if (mode == "stack") stack();
     else if (mode == "tty") tty();

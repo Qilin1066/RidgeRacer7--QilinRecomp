@@ -1568,6 +1568,57 @@ void test_content() {
     // Each shown name stands for its file: the EDAT itself when both are there (the runtime opens the copy by itself).
     CHECK(listed.size() == 5 && listed[0].index == 2 && listed[1].index == 1 && listed[3].index == 5);
     CHECK(has(how_to_decrypt_content("X.edat"), "qilin dlc") && has(how_to_decrypt_content("X.edat"), "RPCS3"));
+    // What the game reads of a name: the prefix and two digits, in its range.
+    CHECK(content_kind("BGM0000000000019.nub.edat") == ContentKind::music && content_kind("BGM0000000000020.nub.edat") == ContentKind::other);
+    CHECK(content_kind("STICKER000000079.edat.unedat") == ContentKind::sticker && content_kind("EVENT00000000024.edat") == ContentKind::event);
+    CHECK(content_kind("bgm0000000000001.nub.edat") == ContentKind::other && content_kind("BGM000000000000x.nub.edat") == ContentKind::other &&
+          content_kind("BGM0000000000001.nub") == ContentKind::other);
+    {
+        // The hard disk's content as the player is told of it, and `qilin dlc` from what players have (no RPCS3 needed for
+        // content that is decrypted already).
+        namespace fs = std::filesystem;
+        const fs::path root = fs::temp_directory_path() / "qilin-rr7-content-test";
+        fs::remove_all(root);
+        const auto write = [](const fs::path& file, const std::string& bytes) {
+            fs::create_directories(file.parent_path());
+            std::ofstream(file, std::ios::binary) << bytes;
+        };
+        const std::string locked("NPD\0locked", 10);
+        const fs::path hdd = root / "hdd", right = hdd / "game" / "BLJS10001" / "USRDIR";
+        CHECK(check_content(hdd).problems.empty());
+        write(right / "BGM0000000000001.nub.edat", locked);
+        write(right / "BGM0000000000002.nub.edat", locked);
+        write(right / "BGM0000000000002.nub.edat.unedat", "track");
+        write(right / "STICKER000000003.edat.unedat", "sticker");
+        const ContentReport some = check_content(hdd);
+        CHECK(some.music == 1 && some.stickers == 1 && some.events == 0 && some.problems.size() == 1);
+        CHECK(has(some.problems[0], "1 downloadable content file(s)") && has(some.problems[0], "still encrypted") && has(some.problems[0], "qilin dlc"));
+        write(hdd / "game" / "BLUS30001" / "USRDIR" / "BGM0000000000004.nub.edat", locked);
+        write(right / "track one.edat", locked);
+        const ContentReport more = check_content(hdd);
+        CHECK(more.problems.size() == 3 && has(more.problems[1], "where the game doesn't look") && has(more.problems[2], "track one.edat"));
+
+        const auto install = [&](const fs::path& from, const fs::path& to) {
+            try {
+                return install_content(ContentOptions{from, {}, to});
+            } catch (const std::exception& e) {
+                return std::string("failed: ") + e.what();
+            }
+        };
+        // Under another game's name, with no PARAM.SFO, and a copy the player had RPCS3 decrypt beside the EDAT.
+        const fs::path rpcs3 = root / "rpcs3", there = rpcs3 / "dev_hdd0" / "game" / "BLUS30001" / "USRDIR";
+        write(there / "STICKER000000005.edat", locked);
+        write(there / "STICKER000000005.edat.unedat", "sticker 5");
+        CHECK(has(install(rpcs3, root / "one"), "1 file(s) decrypted"));
+        CHECK(fs::file_size(root / "one" / "game" / "BLJS10001" / "USRDIR" / "STICKER000000005.edat.unedat") == 9);
+        // A plain folder of files: only the content in it.
+        write(root / "files" / "EVENT00000000006.edat", "event 6");
+        write(root / "files" / "holiday.txt", "mine");
+        CHECK(has(install(root / "files", root / "two"), "1 file(s) decrypted"));
+        CHECK(!fs::exists(root / "two" / "game" / "BLJS10001" / "USRDIR" / "holiday.txt"));
+        CHECK(has(install(root / "nothing", root / "four"), "No Ridge Racer 7 content"));
+        fs::remove_all(root);
+    }
 
     // `qilin decrypt`: what it says without a game, or without RPCS3 (it decrypts nothing itself).
     {

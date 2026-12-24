@@ -465,6 +465,24 @@ int main(int argc, char** argv) {
             std::fclose(f);
         }
     }
+    // Downloadable content that is there and that the game can't be given (GitHub issue 9: DISC 2 greyed out, with nothing
+    // said on screen): each reason, in the log and over the window.
+    {
+        const qilin::ContentReport content = qilin::check_content(info.hdd);
+        if (content.music || content.stickers || content.events)
+            qilin::rt::log("downloadable content ready for the game: %zu music track(s) for DISC 2: Net DISC, %zu sticker(s), %zu event(s)", content.music,
+                           content.stickers, content.events);
+        for (const std::string& problem : content.problems) {
+            qilin::rt::log("downloadable content: %s", problem.c_str());
+            // (The banner draws lines as they come: broken at the spaces, as the other lines here are by hand.)
+            for (size_t at = 0; at < problem.size();) {
+                size_t end = problem.size();
+                if (end - at > 110) end = std::min(problem.find(' ', at + 100), problem.size());
+                settings_problems.push_back((at ? "  " : "") + problem.substr(at, end - at));
+                at = end + 1;
+            }
+        }
+    }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);

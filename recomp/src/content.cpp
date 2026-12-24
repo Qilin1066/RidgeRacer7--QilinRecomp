@@ -48,11 +48,39 @@ bool has_content(const fs::path& folder) {
     return fs::is_regular_file(folder / "PARAM.SFO", ec) && fs::is_directory(folder / "USRDIR", ec);
 }
 
-// The content's folder: <rpcs3>/dev_hdd0/game/BLJS10001, <rpcs3>/game/BLJS10001 (given dev_hdd0), or <rpcs3> itself.
-fs::path content_folder(const fs::path& rpcs3) {
+// Whether the folder itself holds files the game takes as content (title.hpp's content_kind).
+bool holds_content_files(const fs::path& folder) {
+    std::error_code ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (it->is_regular_file(entry_ec) && content_kind(utf8_path(it->path().filename())) != ContentKind::other) return true;
+    }
+    return false;
+}
+
+struct Source {
+    fs::path folder;  // the one whose PARAM.SFO and pictures go with the content; empty: only the files are there
+    fs::path usrdir;
+};
+
+// The content: in <rpcs3>/dev_hdd0/game/BLJS10001, <rpcs3>/game/BLJS10001 (given dev_hdd0) or <rpcs3> itself; else in
+// any other game folder there whose USRDIR holds files the game knows by name; else those files straight in <rpcs3>.
+Source content_source(const fs::path& rpcs3) {
     const std::string name(kContentFolder);
-    for (const fs::path& p : {rpcs3 / "dev_hdd0" / "game" / name, rpcs3 / "game" / name, rpcs3})
-        if (has_content(p)) return p;
+    std::vector<fs::path> folders = {rpcs3 / "dev_hdd0" / "game" / name, rpcs3 / "game" / name, rpcs3};
+    std::vector<fs::path> others;
+    for (const fs::path& games : {rpcs3 / "dev_hdd0" / "game", rpcs3 / "game"}) {
+        std::error_code list_ec;
+        for (fs::directory_iterator it(games, list_ec), end; !list_ec && it != end; it.increment(list_ec)) others.push_back(it->path());
+    }
+    std::ranges::sort(others);
+    folders.insert(folders.end(), others.begin(), others.end());
+    for (const fs::path& p : folders)
+        if (holds_content_files(p / "USRDIR")) return {p, p / "USRDIR"};
+    if (holds_content_files(rpcs3)) return {{}, rpcs3};
+    folders.resize(3);
+    for (const fs::path& p : folders)
+        if (has_content(p)) return {p, p / "USRDIR"};
     fail(std::format("No Ridge Racer 7 content was found in {}: RPCS3 installs it in dev_hdd0/game/{} (with a PARAM.SFO and a USRDIR "
                      "folder). Install the content's .pkg in RPCS3 first (File > Install Packages/Raps/Edats), then give the folder "
                      "holding RPCS3's dev_hdd0 (on Windows, the folder holding rpcs3.exe; on Linux ~/.config/rpcs3; on a Mac "
@@ -86,26 +114,41 @@ fs::path find_program(const ContentOptions& o) {
                      utf8_path(o.rpcs3)));
 }
 
-// Runs `<program> --decrypt <file>`; RPCS3 writes <file>.unedat beside it.
+// Runs `<program> --decrypt <file>`; RPCS3 writes <file>.unedat beside it. For a file whose key it hasn't got it asks for
+// one ("Enter KLIC of ...") on its input, which is empty here, so that it ends rather than wait for an answer nobody sees.
 void run_decrypt(const fs::path& program, const fs::path& file) {
 #if defined(_WIN32)
     // Started directly and waited for: rpcs3.exe is a windowed program, which cmd.exe wouldn't wait for.
     std::wstring line = L"\"" + program.native() + L"\" --decrypt \"" + file.native() + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof startup;
+    SECURITY_ATTRIBUTES inherited{sizeof inherited, nullptr, TRUE};
+    const HANDLE nothing = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, 0, nullptr);
+    if (nothing != INVALID_HANDLE_VALUE) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = startup.hStdOutput = startup.hStdError = nothing;
+    }
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process))
-        fail(std::format("{} couldn't be started (error {}).", utf8_path(program), GetLastError()));
-    WaitForSingleObject(process.hProcess, INFINITE);
+    const BOOL started = CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, nothing != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                        &startup, &process);
+    const DWORD error = GetLastError();
+    if (nothing != INVALID_HANDLE_VALUE) CloseHandle(nothing);
+    if (!started) fail(std::format("{} couldn't be started (error {}).", utf8_path(program), error));
+    const bool ended = WaitForSingleObject(process.hProcess, 10 * 60 * 1000) == WAIT_OBJECT_0;
+    if (!ended) {
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, 5000);
+    }
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    if (!ended) fail(std::format("{} was still at work on {} after 10 minutes, and was stopped.", utf8_path(program), utf8_path(file.filename())));
 #else
     const auto quoted = [](const std::string& s) {
         std::string out = "'";
         for (const char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
         return out + "'";
     };
-    const std::string line = quoted(program.string()) + " --decrypt " + quoted(file.string()) + " >/dev/null 2>&1";
+    const std::string line = quoted(program.string()) + " --decrypt " + quoted(file.string()) + " </dev/null >/dev/null 2>&1";
     if (std::system(line.c_str()) == -1) fail(std::format("{} couldn't be started.", utf8_path(program)));
 #endif
 }
@@ -202,7 +245,7 @@ std::string decrypt_program(const fs::path& game, const ContentOptions& o) {
 }
 
 std::string install_content(const ContentOptions& o) {
-    const fs::path source = content_folder(o.rpcs3);
+    const Source source = content_source(o.rpcs3);
     fs::path hdd = o.hdd;
     if (hdd.empty()) {
         const fs::path data = user_data_folder();
@@ -214,7 +257,10 @@ std::string install_content(const ContentOptions& o) {
     std::error_code ec;
 
     // The folder's own files (PARAM.SFO, its pictures): the game's game data check reads PARAM.SFO (gamedata.cpp).
-    for (fs::directory_iterator it(source, ec), end; !ec && it != end; it.increment(ec)) {
+    // (None there: the runtime takes the folder without one.)
+    fs::directory_iterator own;
+    if (!source.folder.empty()) own = fs::directory_iterator(source.folder, ec);
+    for (fs::directory_iterator& it = own; !ec && it != fs::directory_iterator{}; it.increment(ec)) {
         // (An entry's own error no longer ends the listing: it shared `ec`, and the files after it went uncopied.)
         if (std::error_code entry_ec; !it->is_regular_file(entry_ec)) continue;
         const fs::path to = target / it->path().filename();
@@ -224,18 +270,33 @@ std::string install_content(const ContentOptions& o) {
     }
 
     // USRDIR: each EDAT decrypted by RPCS3; anything else copied as it is.
-    const fs::path usrdir = source / "USRDIR";
+    const fs::path& usrdir = source.usrdir;
     std::vector<fs::path> files;
-    for (fs::recursive_directory_iterator it(usrdir, ec), end; !ec && it != end; it.increment(ec))
-        if (std::error_code entry_ec; it->is_regular_file(entry_ec)) files.push_back(it->path());
+    if (source.folder.empty()) {
+        // (A folder of the player's own: only the content in it, not whatever else it holds.)
+        for (fs::directory_iterator it(usrdir, ec), end; !ec && it != end; it.increment(ec))
+            if (std::error_code entry_ec; it->is_regular_file(entry_ec) && content_kind(utf8_path(it->path().filename())) != ContentKind::other)
+                files.push_back(it->path());
+    } else {
+        for (fs::recursive_directory_iterator it(usrdir, ec), end; !ec && it != end; it.increment(ec))
+            if (std::error_code entry_ec; it->is_regular_file(entry_ec)) files.push_back(it->path());
+    }
     if (ec) fail(std::format("{} can't be read: {}", utf8_path(usrdir), ec.message()));
     std::ranges::sort(files);
     fs::path program;
     size_t decrypted = 0, kept = 0;
-    for (const fs::path& file : files) {
-        const fs::path relative = fs::relative(file, usrdir, ec);
+    for (const fs::path& listed : files) {
+        // A copy the player had RPCS3 decrypt (X.edat.unedat) is dealt with at its X.edat, or stands for it if that is gone.
+        fs::path file = listed;
+        if (ends_with_nocase(listed, kDecryptedSuffix)) {
+            const std::string name = utf8_path(listed.filename());
+            file.replace_filename(native_path(name.substr(0, name.size() - kDecryptedSuffix.size())));
+            if (fs::exists(file, ec) || !is_edat_name(utf8_path(file.filename()))) continue;
+        }
+        const fs::path relative = file.lexically_relative(usrdir);
         const fs::path to = target / "USRDIR" / relative;
-        if (ends_with_nocase(file, kDecryptedSuffix)) continue;  // an earlier decryption's copy in RPCS3's folder: made again here
+        fs::path ready = file;
+        ready += std::string(kDecryptedSuffix);
         if (!is_edat_name(utf8_path(file.filename()))) {
             if (!fs::exists(to, ec)) copy_to(file, to);
             continue;
@@ -246,8 +307,11 @@ std::string install_content(const ContentOptions& o) {
             ++kept;
             continue;
         }
-        const bool already = !is_encrypted_edat(head_of(file));
-        if (already) {
+        const bool copied = check_plain(ready, file).empty();  // decrypted beside it already
+        const bool already = copied || !is_encrypted_edat(head_of(file));
+        if (copied) {
+            copy_to(ready, plain);
+        } else if (already) {
             // Decrypted already, under its own name.
             copy_to(file, plain);
         } else {
@@ -268,7 +332,9 @@ std::string install_content(const ContentOptions& o) {
             fs::remove(plain, ec);
             fail(std::format("{}: {}. RPCS3 decrypts content with the licence it holds: install the content's .rap in RPCS3 (File > "
                              "Install Packages/Raps/Edats) if it came with one, check that the game plays it in RPCS3, then run this "
-                             "again.",
+                             "again. If that isn't enough, RPCS3 is asking for the file's key (a KLIC), which this tool can't give it: decrypt the "
+                             "files in RPCS3's own window (Utilities > Decrypt PS3 Binaries), which asks you for it, leave the .unedat files it "
+                             "makes beside the .edat files, and run this again: they are used as they are.",
                              utf8_path(relative), problem));
         }
         ++decrypted;

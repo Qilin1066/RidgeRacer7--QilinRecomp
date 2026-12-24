@@ -148,6 +148,50 @@ private:
 std::set<std::string> g_unreadable;  // the read-only mounts' paths the game failed to open, each logged once (g_table)
 std::vector<Handle> g_handles(kDescriptors);  // by descriptor; 0 to 2 are never given (the console's own)
 
+// The game's way of waiting for a disc file that is missing, unreadable or not the size its program expects: it opens the
+// file again and again, for ever, behind a black window (0x15480 and 0x153ec in the USA program, thousands of times a
+// second; GitHub issue 2). Any read that brings something ends the count; after this long of nothing but opens the run stops
+// and says which file and why. (Ten seconds: a file another program holds for a moment is still waited for.)
+class DiscRetries {
+public:
+    void opened(const std::string& path, const stdfs::path& host, const std::string& why_not) {
+        using namespace std::chrono_literals;
+        const auto now = std::chrono::steady_clock::now();
+        const std::lock_guard lock(mutex_);
+        if (path != path_ || now - last_ > 1s) path_ = path, count_ = 0, first_ = now, read_error_.clear();
+        last_ = now;
+        if (++count_ < 100 || now - first_ < 10s) return;
+        std::error_code error;
+        const auto size = stdfs::file_size(host, error);
+        const std::string name = qilin::utf8_path(host);
+        if (!why_not.empty())
+            fatal("the game can't start: %s can't be opened (%s). Check that the file is there and can be read, and that no other program holds it; "
+                  "or copy PS3_GAME from your disc again.", name.c_str(), why_not.c_str());
+        if (!read_error_.empty())
+            fatal("%s can't be read (%s): the drive or the copy is damaged, or the drive was removed. Copy PS3_GAME from your disc again.", name.c_str(),
+                  read_error_.c_str());
+        fatal("the game won't take %s, which is %llu bytes: its program expects another size. The copy is incomplete, changed, or from another release "
+              "than EBOOT.elf. Copy PS3_GAME from your disc again, whole.", name.c_str(), static_cast<unsigned long long>(error ? 0 : size));
+    }
+    void read(const stdfs::path& host, size_t got, const std::string& error) {
+        if (error.empty() && !got) return;
+        const std::lock_guard lock(mutex_);
+        if (error.empty()) {
+            count_ = 0, path_.clear();
+            return;
+        }
+        read_error_ = error;
+        if (logged_.insert(host).second) qilin::rt::log("reading %s failed: %s", qilin::utf8_path(host).c_str(), error.c_str());
+    }
+
+private:
+    std::mutex mutex_;
+    std::string path_, read_error_;
+    uint64_t count_ = 0;
+    std::chrono::steady_clock::time_point first_, last_;
+    std::set<stdfs::path> logged_;
+} g_disc_retries;
+
 struct Resolved {
     stdfs::path host;
     bool read_only = true;
@@ -467,6 +511,7 @@ void cellFsOpen(Cpu& c) {
     }
     std::FILE* file = open_regular(where.host, flags);
     const int failed = errno;
+    if (where.read_only) g_disc_retries.opened(path, where.host, file ? std::string() : std::string(std::strerror(failed)));
     const FileLock table(g_table, "open", 0);
     Handle& h = g_handles[fd];
     h = Handle{};
@@ -543,8 +588,10 @@ void cellFsRead(Cpu& c) {
         const auto disk_to = std::chrono::steady_clock::now();
         g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
         if (std::ferror(file)) {
-            result = file_error(errno);
+            const int failed = errno;
+            result = file_error(failed);
             std::clearerr(file);
+            if (h->read_only) g_disc_retries.read(h->path, 0, std::strerror(failed));
         }
         if (read) {
             const uint32_t address = buffer + static_cast<uint32_t>(got);
@@ -555,6 +602,7 @@ void cellFsRead(Cpu& c) {
         }
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
+    if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
     ++g_lock_stats.reads, g_lock_stats.read_bytes += got;
     g_lock_stats.read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - reading).count());
     if (g_trace) {
@@ -693,7 +741,7 @@ void cellFsOpendir(Cpu& c) {
     // In the names' order: a host's own order is no console's, and this one is at least the same everywhere. A
     // decrypted copy of downloadable content is listed by its EDAT's name.
     std::string content;  // the downloadable content listed (title.hpp), for the log: what the game's DLC menus can offer
-    size_t contents = 0;
+    size_t contents = 0, encrypted = 0;
     // A console's directory lists "." and ".." first, as directories (type 1), as every lv2 file system does; the
     // host's iterator leaves them out.
     for (const char* dot : {".", ".."}) {
@@ -701,12 +749,20 @@ void cellFsOpendir(Cpu& c) {
         h.names.emplace_back(dot);
     }
     for (const qilin::ListedName& listed : qilin::content_listing(names)) {
+        // Content that is still encrypted is left out: listed, the game offers it, and choosing it could only stop the game.
+        if (qilin::content_kind(listed.shown) != qilin::ContentKind::other && !qilin::content_readable(where.host / qilin::native_path(listed.shown))) {
+            ++encrypted;
+            continue;
+        }
         h.entries.push_back(found[listed.index]);
         h.names.push_back(listed.shown);
         if (qilin::is_edat_name(listed.shown) && ++contents <= 8) content += (contents > 1 ? ", " : "") + listed.shown;
     }
     if (contents)
         qilin::rt::log("the game lists %s: %zu downloadable content file(s): %s%s", path.c_str(), contents, content.c_str(), contents > 8 ? ", ..." : "");
+    if (encrypted)
+        qilin::rt::log("%zu file(s) of downloadable content in %s are still encrypted, and left out of what the game is shown: run `qilin dlc <your RPCS3 folder>`",
+                       encrypted, path.c_str());
     const FileLock table(g_table, "opendir", 0);
     const uint32_t fd = reserve_descriptor();
     if (!fd) {

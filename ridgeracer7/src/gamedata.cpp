@@ -118,14 +118,9 @@ bool holds_content(const std::filesystem::path& folder) {
     return false;
 }
 
-// A folder the utility reports as broken. The game goes on without it: its downloadable content (the music of
-// DISC 2: Net DISC, the stickers, the events) is then never listed, so the log says so when the folder holds some.
+// A folder the utility reports as broken, which holds no downloadable content. The game goes on without it.
 void report_broken(const std::filesystem::path& folder, const std::string& why) {
     qilin::rt::log("the game's folder %s %s: reported as broken", qilin::utf8_path(folder).c_str(), why.c_str());
-    if (holds_content(folder))
-        qilin::rt::log("the game won't see the downloadable content in %s (DISC 2: Net DISC stays greyed out): install it again "
-                       "with `qilin dlc <your RPCS3 folder>`, which copies the content's own PARAM.SFO",
-                       qilin::utf8_path(folder / "USRDIR").c_str());
 }
 
 // The description, from the game's structure to a PARAM.SFO and back.
@@ -188,12 +183,33 @@ void cellGameDataCheckCreate2(Cpu& c) {
         ~CallScope() { g_in_utility = false; }
     } scope;
     const std::filesystem::path folder = game().hdd / "game" / name, description = folder / "PARAM.SFO";
+    qilin::Sfo metadata;
+    bool made_up = false;  // (its description made here, below)
+    if (name != qilin::kContentFolder && holds_content(game().hdd / "game" / std::string(qilin::kContentFolder)) && !holds_content(folder))
+        qilin::rt::log("this release of the game looks for downloadable content in %s, and it is in %s: move its USRDIR there",
+                       qilin::utf8_path(folder).c_str(), std::string(qilin::kContentFolder).c_str());
     std::error_code error;
-    const bool exists = std::filesystem::is_regular_file(description, error);
+    bool exists = std::filesystem::is_regular_file(description, error);
     if (error && error != std::errc::no_such_file_or_directory) { c.r[3] = kErrorAccess; return; }
     const bool folder_exists = !exists && std::filesystem::exists(folder, error);
     if (error) { c.r[3] = kErrorAccess; return; }
-    if (folder_exists) {
+    // Downloadable content put here by hand comes without its package's PARAM.SFO, or with another's: a console calls that
+    // broken data, and the game then never lists the content (DISC 2: Net DISC stays greyed out; GitHub issue 9). The game's
+    // own start-up check reads nothing of the description, so such a folder is taken, with a description made for it. *A
+    // choice of this runtime's, only for a folder that holds content.*
+    const auto stand_in = [&](const std::string& why) {
+        if (!holds_content(folder)) return false;
+        qilin::rt::log("the game's folder %s %s: it holds downloadable content, so it is taken as game data all the same", qilin::utf8_path(folder).c_str(),
+                       why.c_str());
+        metadata = {};
+        metadata.entries.push_back({"CATEGORY", false, 0, "GD"});
+        metadata.entries.push_back({"TITLE_ID", false, 0, name});
+        return true;
+    };
+    if (folder_exists && stand_in("is there without its PARAM.SFO")) {
+        exists = true;
+        made_up = true;
+    } else if (folder_exists) {
         // A folder with no description: broken data, on a console. The game's function isn't called.
         report_broken(folder, "is there without its PARAM.SFO");
         c.r[3] = kErrorBroken;
@@ -203,21 +219,26 @@ void cellGameDataCheckCreate2(Cpu& c) {
     const uint64_t free_kb = error || space.available == std::uintmax_t(-1) ? 0 : space.available / 1024;
     uint64_t system_kb = 1;
     uint32_t size_kb = 0;
-    qilin::Sfo metadata;
-    if (exists) {
+    if (made_up) {
+        size_kb = folder_kb(folder);
+    } else if (exists) {
         auto sfo = qilin::Sfo::load(description);
-        if (!sfo) {
-            report_broken(folder, "has a PARAM.SFO that can't be read (" + sfo.error() + ")");
+        if (sfo) {
+            metadata = std::move(*sfo);
+        } else if (const std::string why = "has a PARAM.SFO that can't be read (" + sfo.error() + ")"; !stand_in(why)) {
+            report_broken(folder, why);
             c.r[3] = kErrorBroken;
             return;
         }
-        metadata = std::move(*sfo);
         const auto category = metadata.text("CATEGORY");
         if (!category || (*category != "GD" && *category != "DG")) {
             // (Silent before: a description of another kind, such as a save's, is no game data.)
-            report_broken(folder, category ? "has a PARAM.SFO of category " + *category + ", not game data (GD)" : std::string("has a PARAM.SFO with no CATEGORY"));
-            c.r[3] = kErrorBroken;
-            return;
+            const std::string why = category ? "has a PARAM.SFO of category " + *category + ", not game data (GD)" : std::string("has a PARAM.SFO with no CATEGORY");
+            if (!stand_in(why)) {
+                report_broken(folder, why);
+                c.r[3] = kErrorBroken;
+                return;
+            }
         }
         const auto bytes = std::filesystem::file_size(description, error);
         system_kb = error ? 0 : std::min<uint64_t>(0x7fffffffu, bytes / 1024 + (bytes % 1024 != 0));

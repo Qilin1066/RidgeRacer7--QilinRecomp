@@ -354,6 +354,102 @@ std::vector<ListedName> content_listing(std::span<const std::string> names) {
     return out;
 }
 
+namespace {
+
+// Whether the file starts as an encrypted EDAT; false too if it can't be read (the open says why).
+bool encrypted_file(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    uint8_t head[4] = {};
+    in.read(reinterpret_cast<char*>(head), sizeof head);
+    return in.gcount() == static_cast<std::streamsize>(sizeof head) && is_encrypted_edat(head);
+}
+
+fs::path with_decrypted_suffix(fs::path edat) {
+    edat += std::string(kDecryptedSuffix);
+    return edat;
+}
+
+}  // namespace
+
+ContentKind content_kind(std::string_view name) {
+    if (name.size() > kDecryptedSuffix.size() && same_nocase(name.substr(name.size() - kDecryptedSuffix.size()), kDecryptedSuffix))
+        name.remove_suffix(kDecryptedSuffix.size());
+    if (!is_edat_name(name)) return ContentKind::other;
+    struct Prefix {
+        std::string_view text;
+        int count;
+        ContentKind kind;
+    };
+    for (const Prefix& p : {Prefix{"BGM00000000000", 20, ContentKind::music}, Prefix{"STICKER0000000", 80, ContentKind::sticker},
+                            Prefix{"EVENT000000000", 25, ContentKind::event}}) {
+        if (!name.starts_with(p.text) || name.size() < p.text.size() + 2) continue;
+        const char tens = name[p.text.size()], ones = name[p.text.size() + 1];
+        if (tens < '0' || tens > '9' || ones < '0' || ones > '9') continue;
+        if ((tens - '0') * 10 + (ones - '0') < p.count) return p.kind;
+    }
+    return ContentKind::other;
+}
+
+bool content_readable(const fs::path& edat) {
+    std::error_code ec;
+    const fs::path plain = with_decrypted_suffix(edat);
+    if (fs::is_regular_file(plain, ec)) return !encrypted_file(plain);
+    return !encrypted_file(edat);
+}
+
+ContentReport check_content(const fs::path& hdd) {
+    ContentReport report;
+    const fs::path right = hdd / "game" / std::string(kContentFolder) / "USRDIR";
+    std::error_code ec;
+    size_t encrypted = 0, unknown = 0, misplaced = 0;
+    std::string unknown_name;
+    fs::path misplaced_in;
+    // (Only as deep as a console's own folders go, and the folder the game reads told from the others by its path.)
+    for (fs::recursive_directory_iterator it(hdd, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it.depth() >= 4) it.disable_recursion_pending();
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec)) continue;
+        std::string name;
+        try {
+            name = utf8_path(it->path().filename());
+        } catch (const std::system_error&) {
+            continue;  // (a name with no UTF-8 spelling is none of the game's)
+        }
+        const bool copy = name.size() > kDecryptedSuffix.size() && same_nocase(std::string_view(name).substr(name.size() - kDecryptedSuffix.size()), kDecryptedSuffix);
+        fs::path edat = it->path();
+        if (copy) {
+            const std::string plain_name = name.substr(0, name.size() - kDecryptedSuffix.size());
+            edat.replace_filename(native_path(plain_name));
+            if (!is_edat_name(plain_name) || fs::exists(edat, entry_ec)) continue;  // (counted by its EDAT)
+        } else if (!is_edat_name(name)) {
+            continue;
+        }
+        const ContentKind kind = content_kind(name);
+        if (it->path().parent_path() != right) {
+            if (kind != ContentKind::other && ++misplaced == 1) misplaced_in = it->path().parent_path();
+        } else if (kind == ContentKind::other) {
+            if (++unknown == 1) unknown_name = name;
+        } else if (!content_readable(edat)) {
+            ++encrypted;
+        } else {
+            ++(kind == ContentKind::music ? report.music : kind == ContentKind::sticker ? report.stickers : report.events);
+        }
+    }
+    const std::string fix = " Run  qilin dlc <your RPCS3 folder>  (qilin is in the download's kit folder), then start the game again.";
+    if (encrypted)
+        report.problems.push_back(std::to_string(encrypted) + " downloadable content file(s) in " + utf8_path(right) +
+                                  " are still encrypted, and only RPCS3 can decrypt them (copying the .edat and .rap files isn't enough): the game leaves "
+                                  "them out, and DISC 2: Net DISC stays greyed out without any music." + fix);
+    if (misplaced)
+        report.problems.push_back(std::to_string(misplaced) + " downloadable content file(s) are in " + utf8_path(misplaced_in) +
+                                  ", where the game doesn't look: it reads only " + utf8_path(right) + "." + fix);
+    if (unknown)
+        report.problems.push_back(std::to_string(unknown) + " .edat file(s) in " + utf8_path(right) + " (" + unknown_name +
+                                  ") have names the game passes over: it takes BGM00000000000NN, STICKER0000000NN and EVENT000000000NN. Keep the "
+                                  "names the content's package gave them.");
+    return report;
+}
+
 std::expected<Elf, std::string> load_game_elf(const GameFiles& files) {
     if (files.elf.empty()) {
         if (files.self.empty()) return std::unexpected(std::string("no program to read"));

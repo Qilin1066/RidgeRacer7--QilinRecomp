@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -336,22 +337,41 @@ const std::chrono::steady_clock::time_point g_vblank_origin = std::chrono::stead
 // at the same nanosecond that next_vertical_blank() advances past it.
 constexpr int64_t kVblankCycleNs = 50'050'000;
 constexpr int64_t kBlanksPerCycle = 3;
-constexpr int64_t vblank_offset_ns(int64_t n) {
+constexpr int64_t vblank_offset_ns(int64_t n, int64_t cycle = kVblankCycleNs) {
     const int64_t cycles = n / kBlanksPerCycle;
     const int64_t remainder = n % kBlanksPerCycle;
-    return cycles * kVblankCycleNs + (remainder * kVblankCycleNs + kBlanksPerCycle - 1) / kBlanksPerCycle;
+    return cycles * cycle + (remainder * cycle + kBlanksPerCycle - 1) / kBlanksPerCycle;
 }
-constexpr uint64_t blank_after_ns(int64_t elapsed) {
-    const int64_t cycles = elapsed / kVblankCycleNs;
-    const int64_t remainder = elapsed % kVblankCycleNs;
-    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / kVblankCycleNs + 1);
+constexpr uint64_t blank_after_ns(int64_t elapsed, int64_t cycle = kVblankCycleNs) {
+    const int64_t cycles = elapsed / cycle;
+    const int64_t remainder = elapsed % cycle;
+    return static_cast<uint64_t>(cycles * kBlanksPerCycle + remainder * kBlanksPerCycle / cycle + 1);
 }
 static_assert(blank_after_ns(vblank_offset_ns(1) - 1) == 1 && blank_after_ns(vblank_offset_ns(1)) == 2);
 static_assert(blank_after_ns(vblank_offset_ns(2) - 1) == 2 && blank_after_ns(vblank_offset_ns(2)) == 3);
 static_assert(blank_after_ns(vblank_offset_ns(3) - 1) == 3 && blank_after_ns(vblank_offset_ns(3)) == 4);
+static_assert(blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2) - 1, kVblankCycleNs / 2) == 2 &&
+              blank_after_ns(vblank_offset_ns(2, kVblankCycleNs / 2), kVblankCycleNs / 2) == 3);
+
+// A development aid, never a way to play: in a timed run (RR7_SECONDS), RR7_VBLANK_SCALE=<2 to 4> makes the vertical
+// blanks come that many times as often, so a game that runs a frame a blank gets through its menus, countdowns and races
+// that much sooner (a scripted route to a race inside a short test run). Nothing else's clock changes: films, sound and
+// loads keep their own time. The scale is logged.
+int64_t vblank_cycle_ns() {
+    static const int64_t cycle = [] {
+        const char* text = std::getenv("RR7_VBLANK_SCALE");
+        if (!text || !*text || !std::getenv("RR7_SECONDS")) return kVblankCycleNs;
+        char* end = nullptr;
+        const long scale = std::strtol(text, &end, 10);
+        if (*end || scale < 1 || scale > 4) qilin::rt::fatal("RR7_VBLANK_SCALE: \"%s\" is not a whole number from 1 to 4", text);
+        qilin::rt::log("RR7_VBLANK_SCALE: vertical blanks %ld times as often (a test run's speed-up)", scale);
+        return static_cast<int64_t>(kVblankCycleNs / scale);
+    }();
+    return cycle;
+}
 
 std::chrono::steady_clock::time_point vblank_time(uint64_t n) {
-    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n)));
+    return g_vblank_origin + std::chrono::nanoseconds(vblank_offset_ns(static_cast<int64_t>(n), vblank_cycle_ns()));
 }
 
 // How late the vertical blank's calls of the handler ended (taken by take_vblank_times).
@@ -456,7 +476,7 @@ uint32_t flip_mode() {
 
 uint64_t next_vertical_blank() {
     const auto since = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_vblank_origin).count();
-    return blank_after_ns(since);
+    return blank_after_ns(since, vblank_cycle_ns());
 }
 
 void wait_for_vertical_blank(uint64_t n) {

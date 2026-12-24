@@ -789,6 +789,10 @@ struct Renderer {
     unsigned depth_ranges_logged = 0;
     std::array<uint32_t, 3> logged_depth_range{0, 0x3f800000u, 1};
     bool reported_missing_logic_op = false;
+    bool reported_blend_constants = false;  // (the first draw that blends with SET_BLEND_COLOR's colour: logged)
+    // The polygon offsets (factor, units) draws used, logged as they changed: the first 4.
+    unsigned biases_logged = 0;
+    std::array<float, 2> logged_bias{0.0f, 0.0f};
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
     float area_xk = 1.0f;  // the rendering instance's image pixels across to the game's
@@ -3822,7 +3826,11 @@ void renderer_draw(const Draw& d) {
     }
 
     // The viewport (as the translated programs take it) and the scissor, in the surface's pixels (render_state.hpp).
-    const WindowMapping window = window_mapping(d);
+    WindowMapping window = window_mapping(d);
+    // A development aid for comparing pictures: RR7_NO_DEPTH_RANGE=1 maps window z over [0, 1] whatever the game's depth
+    // range, as before the range was taken.
+    static const bool no_depth_range = std::getenv("RR7_NO_DEPTH_RANGE") != nullptr;
+    if (no_depth_range) window.push[4] = d.viewport_scale[2], window.push[5] = d.viewport_offset[2], window.depth_min = 0.0f, window.depth_max = 1.0f;
     if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
         r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
         ++r.depth_ranges_logged, r.logged_depth_range = range;
@@ -3905,6 +3913,15 @@ void renderer_draw(const Draw& d) {
         qilin::rt::log("renderer: draws continue with depth bounds disabled because this GPU doesn't support the test");
     }
     DynamicState dynamic = dynamic_state(d, topology, *raster, bounds_dynamic);
+    if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {
+        ++r.biases_logged, r.logged_bias = {dynamic.bias_slope, dynamic.bias_constant};
+        qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
+                       static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
+    }
+    if (dynamic.blend_constants != std::array<float, 4>{} && !r.reported_blend_constants) {
+        r.reported_blend_constants = true;
+        qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x", d.blend_src, d.blend_dst, d.blend_color);
+    }
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
     set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
     bound.dynamic = dynamic, bound.have_dynamic = true;

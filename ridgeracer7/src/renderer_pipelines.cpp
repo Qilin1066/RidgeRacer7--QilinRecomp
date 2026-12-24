@@ -5,6 +5,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -484,7 +485,9 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.lineWidth = 1.0f;
     // (Where the GPU has no depth clamp, clipped at the range: said once, by the renderer.)
-    raster.depthClampEnable = !depth_clipped && gpu_->depth_clamp ? VK_TRUE : VK_FALSE;
+    // (RR7_NO_DEPTH_CLAMP=1, a development aid for comparing pictures: clipped at the range whatever the game asks.)
+    static const bool no_depth_clamp = std::getenv("RR7_NO_DEPTH_CLAMP") != nullptr;
+    raster.depthClampEnable = !depth_clipped && gpu_->depth_clamp && !no_depth_clamp ? VK_TRUE : VK_FALSE;
     raster.polygonMode = mode == PolygonMode::line ? VK_POLYGON_MODE_LINE : mode == PolygonMode::point ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;

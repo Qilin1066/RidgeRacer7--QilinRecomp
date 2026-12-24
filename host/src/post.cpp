@@ -266,6 +266,28 @@ void Post::make_fsr() {
 Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa, bool fsr, uint32_t out_w, uint32_t out_h, float sharpness) {
     const Gpu& gpu = *gpu_;
     fsr = fsr && compute_ && out_w && out_h;
+    // Without the graphics memory for its images the picture is shown without the effect (it ended the game, and again at
+    // each start with the setting kept): made here, first, so that what follows has them.
+    const auto images = [&](Image* set, size_t count, uint32_t iw, uint32_t ih, VkImageUsageFlags usage, const char* what, uint32_t& short_w,
+                            uint32_t& short_h) {
+        if (short_w == iw && short_h == ih) return false;
+        if (set[0].image && set[0].width == iw && set[0].height == ih) return true;
+        for (size_t i = 0; i < count; ++i) set[i].destroy(gpu);
+        for (size_t i = 0; i < count; ++i) {
+            if (Image::try_create(set[i], gpu, iw, ih, kFormat, usage)) continue;
+            for (size_t j = 0; j < i; ++j) set[j].destroy(gpu);
+            short_w = iw, short_h = ih;
+            note("Vulkan: no graphics memory for %s at %ux%u: the picture is shown without it", what, iw, ih);
+            return false;
+        }
+        return true;
+    };
+    if (!smaa) smaa_short_w_ = smaa_short_h_ = 0;
+    if (!fsr) fsr_short_w_ = fsr_short_h_ = 0;
+    const uint32_t smaa_was_w = smaa_images_[0].width, smaa_was_h = smaa_images_[0].height;
+    const uint32_t fsr_was_w = fsr_images_[0].width, fsr_was_h = fsr_images_[0].height;
+    smaa = smaa && images(smaa_images_, 3, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "SMAA", smaa_short_w_, smaa_short_h_);
+    fsr = fsr && images(fsr_images_, 2, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "FSR", fsr_short_w_, fsr_short_h_);
     const bool same_input = fsr_ && w_ == w && h_ == h;
     const bool same_sharpness = fsr_ && sharpness_ == sharpness;
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;
@@ -276,12 +298,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (smaa) {
         make_smaa();
-        const bool resized = smaa_images_[0].width != w || smaa_images_[0].height != h;
-        if (resized)
-            for (Image& im : smaa_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, w, h, kFormat, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
+        const bool resized = smaa_was_w != w || smaa_was_h != h;
         if (resized || smaa_source_ != source) {
             ImageWrites<9> descriptors;
             descriptors.set(0, smaa_sets_[0], 0, sampled, linear_, source, read);
@@ -304,12 +321,7 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     }
     if (fsr) {
         make_fsr();
-        const bool resized = fsr_images_[0].width != out_w || fsr_images_[0].height != out_h;
-        if (resized)
-            for (Image& im : fsr_images_) {
-                im.destroy(gpu);
-                im = Image::create(gpu, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
-            }
+        const bool resized = fsr_was_w != out_w || fsr_was_h != out_h;
         if (resized || !same_input) fsr::easu_constants(w, h, out_w, out_h, fsr_push_[0]);
         if (!same_sharpness) fsr::rcas_constants(sharpness, fsr_push_[1]);
         if (resized) {

@@ -10,12 +10,17 @@
 #include "vulkan_list.hpp"
 #include "post.hpp"
 #include "qilin/host/analog.hpp"
+#include "qilin/host/display_names.hpp"
+#include "qilin/host/linux_pads.hpp"
+#include "qilin/host/show_watch.hpp"
+#include "qilin/host/wheel.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -28,6 +33,9 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include "qilin/host/layout.hpp"
 #include "qilin/host/vulkan.hpp"
@@ -119,20 +127,37 @@ void list_controllers() {
         const char* name = SDL_GetJoystickNameForID(ids[i]);
         say("controllers: \"%s\" (vendor %04x, product %04x)%s", name ? name : "?", SDL_GetJoystickVendorForID(ids[i]),
             SDL_GetJoystickProductForID(ids[i]),
-            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad");
+            SDL_IsGamepad(ids[i]) ? "" : ": SDL doesn't know its button layout, so it can't be used as a pad (a gamecontrollerdb.txt with a "
+                                         "line for it, put in the game's data folder, gives it one)");
     }
     SDL_free(ids);
 }
 
+// The displays by name, two of one name (a pair of the same monitor) told apart by a number: the second couldn't be
+// chosen, and the first was used for either.
+std::vector<std::string> display_names(std::vector<SDL_DisplayID>& ids) {
+    std::vector<std::string> names;
+    ids.clear();
+    int n = 0;
+    if (SDL_DisplayID* list = SDL_GetDisplays(&n)) {
+        for (int i = 0; i < n; ++i) {
+            const char* name = SDL_GetDisplayName(list[i]);
+            ids.push_back(list[i]);
+            names.emplace_back(name ? name : "");
+        }
+        SDL_free(list);
+    }
+    number_display_names(names, "Display");
+    return names;
+}
+
 SDL_DisplayID display_named(const std::string& name) {
     if (name.empty()) return SDL_GetPrimaryDisplay();
-    int n = 0;
     SDL_DisplayID found = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n && !found; ++i)
-            if (const char* d = SDL_GetDisplayName(ids[i]); d && name == d) found = ids[i];
-        SDL_free(ids);
-    }
+    std::vector<SDL_DisplayID> ids;
+    const std::vector<std::string> names = display_names(ids);
+    for (size_t i = 0; i < names.size() && !found; ++i)
+        if (names[i] == name) found = ids[i];
     if (!found) {
         note("the settings' display \"%s\" isn't connected: using the main one", name.c_str());
         return SDL_GetPrimaryDisplay();
@@ -168,7 +193,10 @@ static constexpr Map kGamepadButtons[] = {
     {SDL_GAMEPAD_BUTTON_START, kPadStart},        {SDL_GAMEPAD_BUTTON_BACK, kPadBack},
     {SDL_GAMEPAD_BUTTON_GUIDE, kPadGuide},        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kPadLB},
     {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kPadRB},  {SDL_GAMEPAD_BUTTON_LEFT_STICK, kPadL3},
-    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},
+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kPadR3},     {SDL_GAMEPAD_BUTTON_MISC1, kPadMisc},
+    {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, kPadP1},   {SDL_GAMEPAD_BUTTON_LEFT_PADDLE1, kPadP2},
+    {SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2, kPadP3},   {SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, kPadP4},
+    {SDL_GAMEPAD_BUTTON_TOUCHPAD, kPadTouchpad},
 };
 }  // namespace
 
@@ -237,6 +265,13 @@ struct Display::Impl {
     // otherwise cost a rebuild, with a wait for the GPU, every frame).
     unsigned suboptimal_rebuilds = 0;
     unsigned surfaces_lost = 0;  // in a row, without a present between
+    std::chrono::steady_clock::time_point surface_lost_at{}, losing_since{};  // the last loss, and the first of the row
+    bool acquire_stuck = false;  // the last acquire got no image in time (show)
+    ShowWatch show_watch;        // pictures that don't reach the window, said in the log
+    void not_shown(const char* why) {
+        if (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) return show_watch.idle();
+        if (const std::string said = show_watch.missed(std::chrono::steady_clock::now(), why); !said.empty()) note("window: %s", said.c_str());
+    }
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
     // iPadOS: the app isn't in front (in the background, or the system's view over it). Nothing is drawn or submitted.
     bool background = false;
@@ -251,6 +286,7 @@ struct Display::Impl {
         SDL_Gamepad* pad = nullptr;
         SDL_JoystickID id = 0;
         bool gyro = false;     // it has a gyroscope, and it is on
+        bool wheel = false;    // a steering wheel: no dead zone, its pedals apart from the triggers
         bool pressed = false;  // a button seen since it was opened (said once)
         uint32_t consumed_buttons = 0, menu_tapped = 0;
         uint32_t tapped = 0;  // pressed in this poll's events, for the game (a press and release within one poll was lost)
@@ -261,6 +297,44 @@ struct Display::Impl {
     uint64_t rumble_until = 0;  // SDL's ticks: when the rumble asked for is asked for again
     bool log_input = false;    // RIDGERACER7_INPUT_LOG: every change of the buttons
     uint32_t logged = 0;
+
+    // Wheels given a layout this run (wheel.hpp), by id: each is made once.
+    std::vector<SDL_JoystickID> mapped_wheels;
+    // A steering wheel SDL lists only as a joystick (it knows most by their makers' numbers, and gives none a layout: a
+    // wheel couldn't steer at all): its layout made from what it has, so that it is a pad like any other. True if it now
+    // is one.
+    bool map_wheel(SDL_JoystickID id) {
+        if (SDL_IsGamepad(id)) return true;
+        if (SDL_GetJoystickTypeForID(id) != SDL_JOYSTICK_TYPE_WHEEL) return false;
+        if (std::find(mapped_wheels.begin(), mapped_wheels.end(), id) != mapped_wheels.end()) return false;
+        mapped_wheels.push_back(id);
+        SDL_Joystick* j = SDL_OpenJoystick(id);
+        if (!j) {
+            say("controllers: can't open the steering wheel \"%s\": %s", SDL_GetJoystickNameForID(id) ? SDL_GetJoystickNameForID(id) : "?",
+                SDL_GetError());
+            return false;
+        }
+        const int axes = std::max(SDL_GetNumJoystickAxes(j), 0), button_count = std::max(SDL_GetNumJoystickButtons(j), 0);
+        const int hats = std::max(SDL_GetNumJoystickHats(j), 0);
+        std::vector<int16_t> rest(static_cast<size_t>(axes), 0);
+        for (int a = 0; a < axes; ++a) {
+            Sint16 v = 0;
+            rest[static_cast<size_t>(a)] = SDL_GetJoystickAxisInitialState(j, a, &v) ? v : SDL_GetJoystickAxis(j, a);
+        }
+        const char* name = SDL_GetJoystickName(j);
+        const std::string wheel_name = name ? name : "";
+        SDL_CloseJoystick(j);
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof guid);
+        const std::string line = wheel_mapping(guid, wheel_name, axes, button_count, hats, rest);
+        if (SDL_AddGamepadMapping(line.c_str()) < 0) {
+            say("controllers: the steering wheel \"%s\" can't be given a layout: %s", wheel_name.c_str(), SDL_GetError());
+            return false;
+        }
+        say("controllers: \"%s\" is a steering wheel (%d axes, %d buttons): the wheel steers, its pedals accelerate and brake",
+            wheel_name.c_str(), axes, button_count);
+        return SDL_IsGamepad(id);
+    }
 
     // Every controller is played with (the game has one player: they are read as one): the first SDL lists can be a
     // virtual pad or a wheel's base, which would leave the real controller doing nothing.
@@ -274,6 +348,7 @@ struct Display::Impl {
         }
         Pad entry;
         entry.pad = pad, entry.id = id;
+        entry.wheel = SDL_GetJoystickTypeForID(id) == SDL_JOYSTICK_TYPE_WHEEL;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
         entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
@@ -298,7 +373,14 @@ struct Display::Impl {
             for (int i = 0; i < n; ++i) open_pad(ids[i]);
             SDL_free(ids);
         }
+        if (SDL_JoystickID* ids = SDL_GetJoysticks(&n)) {  // (and the wheels, which aren't among SDL's gamepads until now)
+            for (int i = 0; i < n; ++i)
+                if (!SDL_IsGamepad(ids[i]) && map_wheel(ids[i])) open_pad(ids[i]);
+            SDL_free(ids);
+        }
     }
+    std::vector<std::string> refused;  // (refused_pads)
+    uint64_t refused_at = 0;
     bool any_gyro() const {
         return std::any_of(pads.begin(), pads.end(), [](const Pad& p) { return p.gyro; });
     }
@@ -309,6 +391,7 @@ struct Display::Impl {
     }
     float stick_x = 0, stick_y = 0, left_x = 0, left_y = 0;
     float left_trigger = 0, right_trigger = 0;
+    float gas = 0, brake = 0;  // a wheel's pedals
     bool stick_as_dpad = true;
     bool moved = false;
     float mouse_x = 0, mouse_y = 0;  // window pixels
@@ -319,6 +402,10 @@ struct Display::Impl {
     bool gyro_ready = false;
     float pic_x = 0, pic_y = 0, pic_w = 1, pic_h = 1;  // the picture's place, last present
     std::function<bool(const void*)> hook;
+    std::function<uint32_t(uint32_t, uint32_t)> pad_filter;
+    std::function<void()> live_step;
+    bool in_live_step = false;
+    SDL_EventFilter live_watch = nullptr;  // set_live_resize's event watch, once added
     std::function<void(VkCommandBuffer)> overlay;
 
     // The picture's drawing.
@@ -524,7 +611,18 @@ struct Display::Impl {
     // Retire the old surface and let the next present try to create another.
     // The window can be temporarily unavailable between these two steps.
     void recreate_surface() {
-        if (++surfaces_lost > 5) die("the window's Vulkan surface is lost again and again: the display driver may have stopped");
+        // Counted by time: a screen going to sleep, a driver restarting or a remote session taking over loses the surface
+        // several times within a second and then gives it back, and the fifth loss in a row stopped the game.
+        const auto now = std::chrono::steady_clock::now();
+        if (now - surface_lost_at > std::chrono::seconds(5)) surfaces_lost = 0;  // (minimised, or asleep, since the last try)
+        surface_lost_at = now;
+        if (surfaces_lost++ == 0) losing_since = now;
+        if (surfaces_lost > 5) {
+            if (now - losing_since > std::chrono::seconds(30))
+                die("the window's Vulkan surface was lost again and again for half a minute: the display driver may have stopped");
+            if (surfaces_lost == 6) say("the window's surface keeps being lost: trying for half a minute");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         {
             const auto q = lock_queue();
             check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before recreating the surface");
@@ -559,6 +657,13 @@ struct Display::Impl {
         std::this_thread::sleep_until(hidden_next);
     }
 
+    // Which way round the window is, in pixels (0, 0 where SDL can't say).
+    VkExtent2D window_shape() const {
+        int w = 0, h = 0;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) return {};
+        return {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+    }
+
     bool build_swapchain() {
         if (!surface && !restore_surface()) return false;
         VkSurfaceCapabilitiesKHR caps;
@@ -568,7 +673,7 @@ struct Display::Impl {
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
         int w = 0, h = 0;
         if (caps.currentExtent.width == UINT32_MAX && !SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
-        const VkExtent2D next_extent = detail::swapchain_extent(caps, w, h);
+        const VkExtent2D next_extent = detail::unturned_extent(caps, detail::swapchain_extent(caps, w, h), window_shape());
         if (next_extent.width == 0 || next_extent.height == 0) return false;
         std::vector<VkSurfaceFormatKHR> formats;
         const VkResult formats_result = detail::vulkan_list(formats, [&](uint32_t* count, VkSurfaceFormatKHR* entries) {
@@ -620,6 +725,7 @@ struct Display::Impl {
             const auto q = lock_queue();
             check(vkDeviceWaitIdle(gpu.device), "vkDeviceWaitIdle before replacing the swapchain");
         }
+        const bool remade = swapchain != VK_NULL_HANDLE;
         VkSwapchainKHR next = VK_NULL_HANDLE;
         const VkResult create_result = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
         // Passing oldSwapchain retires it even when creation of its replacement fails.
@@ -633,6 +739,10 @@ struct Display::Impl {
         if (swapchain_retry(images_result)) return false;
         check(images_result, "vkGetSwapchainImagesKHR");
         if (swap_images.empty()) die("the swapchain contains no images");
+        if (remade && next_extent.width == extent.width && next_extent.height == extent.height)
+            if (const std::string again = show_watch.made_again(std::chrono::steady_clock::now(), acquire_stuck ? "no image given back" : "out of date");
+                !again.empty())
+                note("window: %s", again.c_str());
         extent = next_extent;
         swap_format = chosen.format;
         vsync_built = picture.vsync;
@@ -652,6 +762,7 @@ struct Display::Impl {
         for (auto& s : rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &s), "vkCreateSemaphore");
         make_pipelines(swap_format);
         need_rebuild = false;
+        acquire_stuck = false;
         return true;
     }
 
@@ -753,6 +864,22 @@ struct Display::Impl {
     }
 };
 
+bool use_controller_db(const char* folder) {
+    if (!folder) return false;
+    const std::string path = std::string(folder) + "gamecontrollerdb.txt";
+    SDL_PathInfo info{};
+    if (!SDL_GetPathInfo(path.c_str(), &info)) return false;
+    // (SDL reads it whole; the community's list of every controller is under 1 MB.)
+    if (info.type != SDL_PATHTYPE_FILE || info.size > (16u << 20)) {
+        say("controllers: %s isn't a list of controllers (a folder, or far too large): left alone", path.c_str());
+        return false;
+    }
+    if (SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return true;  // (the environment's, which SDL reads itself)
+    SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
+    say("controllers: layouts from %s too", path.c_str());
+    return true;
+}
+
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     Impl& d = *impl_;
     d.options = options;
@@ -768,10 +895,14 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
+        if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) use_controller_db(SDL_GetBasePath());  // (the caller's folder first)
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("RIDGERACER7_INPUT_LOG") != nullptr;
-        list_controllers();
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
+        list_controllers();
+        for (const std::string& name : refused_pads())
+            say("controllers: \"%s\" is connected, but this account may not read it: install the steam-devices package (or its udev rules), "
+                "then connect it again", name.c_str());
         const SDL_DisplayID on = display_named(options.monitor);
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, options.title);
@@ -781,8 +912,17 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 #endif
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height);
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
-        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
+        // Where it was last left, if one display still shows that corner and the window's middle, and the monitor setting
+        // doesn't name another; else centred on the display.
+        bool placed = false;
+        if (options.x != Options::kCentered && options.y != Options::kCentered) {
+            const SDL_Point corner{options.x, options.y};
+            const SDL_Point middle{options.x + width / 2, options.y + height / 2};
+            const SDL_DisplayID at = SDL_GetDisplayForPoint(&corner);
+            placed = at != 0 && at == SDL_GetDisplayForPoint(&middle) && (options.monitor.empty() || at == on);
+        }
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, placed ? options.x : int(SDL_WINDOWPOS_CENTERED_DISPLAY(on)));
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, placed ? options.y : int(SDL_WINDOWPOS_CENTERED_DISPLAY(on)));
 #if defined(QILIN_IOS)
         // The whole screen, always (the status bar hidden with it), its surface from a Metal layer (make_metal_surface).
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_METAL_BOOLEAN, true);
@@ -793,6 +933,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, options.fullscreen);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, options.maximized && !options.fullscreen);
 #endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
@@ -867,6 +1008,7 @@ Display::~Display() {
 #endif
     d.gpu.destroy();
     if (d.window) {
+        if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
         d.show_idle_cursor(false);
         SDL_DestroyWindow(d.window);
         // Only what this display started: SDL_Quit would also end the sound
@@ -935,7 +1077,10 @@ bool Display::poll() {
             say("the app is in front again: the game goes on");
         }
 #endif
-        if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) list_controllers();  // say why it isn't used
+        if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
+            if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);
+            else list_controllers();  // say why it isn't used
+        }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
@@ -1004,7 +1149,7 @@ bool Display::poll() {
     }
     d.update_idle_cursor(focused());
     d.stick_x = d.stick_y = d.left_x = d.left_y = 0;
-    d.left_trigger = d.right_trigger = 0;
+    d.left_trigger = d.right_trigger = d.gas = d.brake = 0;
     d.gyro[0] = d.gyro[1] = d.gyro[2] = 0;
     d.gyro_ready = false;
     if (!focused()) {  // nothing is held while another window has the focus
@@ -1026,6 +1171,7 @@ bool Display::poll() {
         pad.consumed_buttons &= physical_buttons;
         d.menu_pad_buttons |= pad.menu_tapped | pad.consumed_buttons;
         held |= (physical_buttons | pad.tapped) & ~pad.consumed_buttons;
+        if (d.pad_filter) held = d.pad_filter(pad.id, held);
         // The triggers and the stick as a D-pad press at half travel and let go a little below it (analog.hpp), so an
         // axis resting near half travel doesn't chatter and skip a menu cursor along.
         const int x = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTX), y = SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_LEFTY);
@@ -1035,9 +1181,12 @@ bool Display::poll() {
         const auto axis_bit = [&](int value, uint32_t bit) {
             if (axis_pressed(value, 50, (pad.axis_held & bit) != 0)) axis |= bit;
         };
-        axis_bit(left_trigger, kPadLT);
-        axis_bit(right_trigger, kPadRT);
-        if (d.stick_as_dpad) {
+        if (!pad.wheel) {
+            axis_bit(left_trigger, kPadLT);
+            axis_bit(right_trigger, kPadRT);
+        }
+        // (A wheel half way round isn't a D-pad press: that would be all the way.)
+        if (d.stick_as_dpad && !pad.wheel) {
             axis_bit(-x, kPadLeft);
             axis_bit(x, kPadRight);
             axis_bit(-y, kPadUp);
@@ -1047,15 +1196,18 @@ bool Display::poll() {
         held |= axis;
         // Each stick through its dead zone (the settings', round: analog.hpp), y up; of the controllers', the one
         // pushed furthest.
-        const auto stick = [&](int sx, int sy, float& out_x, float& out_y) {
+        const auto stick = [&](int sx, int sy, float& out_x, float& out_y, unsigned zone) {
             float fx = std::clamp(sx / 32767.0f, -1.0f, 1.0f), fy = std::clamp(sy / 32767.0f, -1.0f, 1.0f);
-            stick_deadzone(fx, fy, d.deadzone);
+            stick_deadzone(fx, fy, zone);
             if (fx * fx + fy * fy > out_x * out_x + out_y * out_y) out_x = fx, out_y = -fy;
         };
-        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y);
-        stick(x, y, d.left_x, d.left_y);
-        d.left_trigger = std::max(d.left_trigger, std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f));
-        d.right_trigger = std::max(d.right_trigger, std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f));
+        stick(SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTX), SDL_GetGamepadAxis(p, SDL_GAMEPAD_AXIS_RIGHTY), d.stick_x, d.stick_y, d.deadzone);
+        // (A wheel has no dead zone: the first quarter of its turn did nothing.)
+        stick(x, y, d.left_x, d.left_y, pad.wheel ? 0 : d.deadzone);
+        float& left = pad.wheel ? d.brake : d.left_trigger;
+        float& right = pad.wheel ? d.gas : d.right_trigger;
+        left = std::max(left, std::clamp(left_trigger / 32767.0f, 0.0f, 1.0f));
+        right = std::max(right, std::clamp(right_trigger / 32767.0f, 0.0f, 1.0f));
         // Use the first controller with a readable, finite sample.
         if (pad.gyro && !d.gyro_ready) {
             float sample[3]{};
@@ -1124,6 +1276,39 @@ void Display::triggers(float& left, float& right) const {
     left = impl_->left_trigger;
     right = impl_->right_trigger;
 }
+void Display::pedals(float& gas, float& brake) const {
+    gas = impl_->gas;
+    brake = impl_->brake;
+}
+bool Display::has_wheel() const {
+    return std::any_of(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& p) { return p.wheel; });
+}
+unsigned Display::pad_count() const { return static_cast<unsigned>(impl_->pads.size()); }
+const std::vector<std::string>& Display::refused_pads() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // A controller only root may read isn't in SDL's list at all: "none connected" was said with it plugged in.
+    Impl& d = *impl_;
+    if (const uint64_t now = SDL_GetTicks(); d.refused_at && now - d.refused_at < 3000) return d.refused;
+    d.refused_at = std::max<uint64_t>(SDL_GetTicks(), 1);
+    d.refused.clear();
+    std::string list;
+    if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
+        char part[4096];
+        for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
+        std::fclose(f);
+    }
+    for (const ListedPad& pad : listed_pads(list))
+        if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES &&
+            std::find(d.refused.begin(), d.refused.end(), pad.name) == d.refused.end())
+            d.refused.push_back(pad.name);
+    if (d.refused.empty()) return d.refused;
+    int count = 0;  // (one SDL reads another way, through its hidraw device, is there all the same)
+    SDL_JoystickID* const sticks = SDL_GetJoysticks(&count);
+    if (count > 0) d.refused.clear();
+    SDL_free(sticks);
+#endif
+    return impl_->refused;
+}
 bool Display::mouse_moved(float& x, float& y) const {
     const Impl& d = *impl_;
     if (!d.moved) return false;
@@ -1189,11 +1374,13 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync ||
                              (!d.picture.vsync && d.variable_refresh_built != d.picture.variable_refresh) || !d.swapchain;
         if ((rebuild && !d.build_swapchain()) || !d.swapchain) {
+            d.not_shown("the window has no surface or size to draw into");
             d.wait_hidden();
             return false;
         }
         const auto waited_from = std::chrono::steady_clock::now();
-        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id) {
+        bool present_timed_out = false;
+        if (d.gpu.present_wait && d.vsync_built && d.picture.low_latency && d.waitable_id && !d.acquire_stuck) {
             // Bounded: a display that stops refreshing (asleep, covered) only costs 50 ms.
             const VkResult w = vkWaitForPresentKHR(d.gpu.device, d.swapchain, d.waitable_id, 50'000'000);
             if (w == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -1204,21 +1391,34 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
                 d.recreate_surface();
                 return false;
             }
-            if (w != VK_TIMEOUT && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
+            present_timed_out = w == VK_TIMEOUT;
+            if (!present_timed_out && w != VK_SUBOPTIMAL_KHR) check(w, "vkWaitForPresentKHR");
         }
         // Bounded too: a compositor that stops releasing images (a covered window on some
-        // Wayland ones, a display asleep) drops this picture instead of stopping the game.
-        const VkResult r = vkAcquireNextImageKHR(d.gpu.device, d.swapchain, 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
+        // Wayland ones, a display asleep) drops this picture instead of stopping the game. Once one has timed out, the
+        // next only ask (no wait, and none for the last present, which isn't shown either) until an image comes again,
+        // paced as a minimised window is: the quarter second is paid once, not by every pass of the main loop (four a
+        // second, and the controller read as seldom).
+        const VkResult r =
+            vkAcquireNextImageKHR(d.gpu.device, d.swapchain, d.acquire_stuck || present_timed_out ? 0 : 250'000'000, d.acquired, VK_NULL_HANDLE, &index);
         acquired_result = r;
+        const bool was_stuck = std::exchange(d.acquire_stuck, r == VK_TIMEOUT || r == VK_NOT_READY);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) {
             d.need_rebuild = true;
+            d.not_shown("the window's images are out of date each time one is asked for");
             return false;
         }
         if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            d.not_shown("the window's surface is lost");
             d.recreate_surface();
             return false;
         }
-        if (r == VK_TIMEOUT || r == VK_NOT_READY) return false;  // (the semaphore wasn't signalled: nothing to undo)
+        if (d.acquire_stuck) {  // (the semaphore wasn't signalled: nothing to undo)
+            d.not_shown("the display gives no image back (the window covered, or the screen asleep?)");
+            if (d.show_watch.remake(std::chrono::steady_clock::now())) d.need_rebuild = true;
+            if (was_stuck) d.wait_hidden();
+            return false;
+        }
         if (r != VK_SUBOPTIMAL_KHR) check(r, "vkAcquireNextImageKHR");
         ++d.present_stats.presents;
         d.present_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waited_from).count();
@@ -1309,7 +1509,12 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         if (detail::swapchain_needs_refresh(acquired_result, r, d.suboptimal_rebuilds)) d.need_rebuild = true;
         if (r != VK_ERROR_OUT_OF_DATE_KHR && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_SURFACE_LOST_KHR) check(r, "vkQueuePresentKHR");
         presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
-        if (presented) d.waitable_id = id, d.surfaces_lost = 0;
+        if (presented) {
+            d.waitable_id = id, d.surfaces_lost = 0;
+            if (const std::string said = d.show_watch.shown(std::chrono::steady_clock::now()); !said.empty()) note("window: %s", said.c_str());
+        } else {
+            d.not_shown(r == VK_ERROR_SURFACE_LOST_KHR ? "the window's surface is lost" : "the window's images are out of date as they are shown");
+        }
         surface_lost = r == VK_ERROR_SURFACE_LOST_KHR;
     } else {
         d.readback_current = false;
@@ -1532,15 +1737,9 @@ double Display::refresh_hz() const {
 }
 
 std::vector<std::string> Display::monitors() const {
-    std::vector<std::string> out;
-    if (!impl_->window) return out;
-    int n = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetDisplayName(ids[i])) out.push_back(name);
-        SDL_free(ids);
-    }
-    return out;
+    if (!impl_->window) return {};
+    std::vector<SDL_DisplayID> ids;
+    return display_names(ids);
 }
 void Display::move_to(const std::string& monitor) {
     SDL_Window* w = impl_->window;
@@ -1562,10 +1761,44 @@ void Display::move_to(const std::string& monitor) {
     if (full) impl_->fullscreen_on(true, id);
 }
 
+bool Display::window_geometry(int& x, int& y, int& width, int& height, bool& maximized) const {
+    SDL_Window* w = impl_->window;
+    if (!w) return false;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(w);
+    if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED)) return false;
+    maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    if (maximized) return true;
+    int px = 0, py = 0, pw = 0, ph = 0;
+    if (!SDL_GetWindowPosition(w, &px, &py) || !SDL_GetWindowSize(w, &pw, &ph) || pw <= 0 || ph <= 0) return false;
+    x = px, y = py, width = pw, height = ph;
+    return true;
+}
+
 void* Display::sdl_window() const { return impl_->window; }
 VkFormat Display::swap_format() const { return impl_->window ? impl_->swap_format : VK_FORMAT_UNDEFINED; }
 uint32_t Display::swap_image_count() const { return static_cast<uint32_t>(impl_->swap_images.size()); }
 void Display::set_event_hook(std::function<bool(const void*)> hook) { impl_->hook = std::move(hook); }
+void Display::set_pad_filter(std::function<uint32_t(uint32_t, uint32_t)> filter) { impl_->pad_filter = std::move(filter); }
+// Windows runs a window's move and resize in a loop of its own, inside the message pump: poll's SDL_PollEvent doesn't
+// return until the mouse is let go, so the picture stood still for as long as the window was held, while the game and its
+// sound went on. SDL ticks that loop (every 10 ms or so) with an expose event marked as a live resize, which an event
+// watch sees as it is sent: set_live_resize's step runs then.
+void Display::set_live_resize(std::function<void()> step) {
+    Impl& d = *impl_;
+    d.live_step = std::move(step);
+    if (d.live_watch || !d.window) return;
+    const SDL_EventFilter watch = [](void* user, SDL_Event* e) -> bool {
+        Impl& w = *static_cast<Impl*>(user);
+        if (e->type != SDL_EVENT_WINDOW_EXPOSED || e->window.data1 != 1 || !w.window || e->window.windowID != SDL_GetWindowID(w.window))
+            return true;
+        if (!w.live_step || w.in_live_step) return true;
+        w.in_live_step = true;
+        w.live_step();
+        w.in_live_step = false;
+        return true;
+    };
+    if (SDL_AddEventWatch(watch, &d)) d.live_watch = watch;
+}
 void Display::set_overlay(std::function<void(VkCommandBuffer)> overlay) { impl_->overlay = std::move(overlay); }
 
 }  // namespace qilin::host

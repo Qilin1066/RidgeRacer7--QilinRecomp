@@ -198,6 +198,39 @@ int main() {
     for (const auto& e : stdfs::directory_iterator(folder))
         if (e.path().filename() != "DATA.tmp.123.0") check(!SaveChanges::temporary(e.path().filename()), "no temporary left by a commit");
 
+    // An older copy put back at the next start: the one asked for, whatever is saved until then, the save it replaces kept.
+    {
+        const stdfs::path saves = root / "restore" / "savedata", histories = root / "restore" / "save-history";
+        const stdfs::path save = saves / "RACE";
+        stdfs::create_directories(save);
+        const auto put = [&](const char* data, bool extra) {
+            SaveChanges changes(save);
+            check(changes.write("DATA", 0, u8(data), std::strlen(data), true), "a save's file");
+            if (extra) check(changes.write("EXTRA", 0, u8("x"), 1, true), "another");
+            changes.describe(std::string("sfo ") + data);
+            check(changes.commit(histories / "RACE"), "a save");
+        };
+        check(rr7::save_copies(histories).empty() && rr7::apply_save_restores(saves, histories).empty(), "no copies, nothing asked");
+        put("one", false), put("two", true), put("three", true);
+        auto copies = rr7::save_copies(histories);
+        check(copies.size() == 2 && copies[0].number == 1 && copies[0].save == "RACE" && copies[0].label.starts_with("RACE, replaced 20"),
+              "two older copies, the newest first");
+        std::string why;
+        check(copies.size() == 2 && rr7::ask_save_restore(histories, copies[1], &why) && rr7::save_restores_asked(histories).size() == 1, "asked");
+        put("four", true);  // (the game goes on and saves: the copies move down)
+        const auto said = rr7::apply_save_restores(saves, histories);
+        check(said.size() == 1 && said[0].find("was put back") != std::string::npos, "said");
+        check(text(rr7::read_whole_file(save / "DATA")) == "one" && text(rr7::read_whole_file(save / "PARAM.SFO")) == "sfo one" &&
+                  !stdfs::exists(save / "EXTRA"),
+              "the save is the copy asked for, and nothing else");
+        check(text(rr7::read_whole_file(histories / "RACE" / "1" / "DATA")) == "four", "the save it replaced is the newest copy");
+        check(rr7::save_restores_asked(histories).empty() && rr7::apply_save_restores(saves, histories).empty(), "done once");
+        copies = rr7::save_copies(histories);
+        check(!copies.empty() && rr7::ask_save_restore(histories, copies[0]) && rr7::cancel_save_restore(histories, "RACE") &&
+                  rr7::apply_save_restores(saves, histories).empty() && text(rr7::read_whole_file(save / "DATA")) == "one",
+              "a restore cancelled isn't made");
+    }
+
     std::error_code ignored;
     stdfs::remove_all(root, ignored);
     if (failures) return 1;

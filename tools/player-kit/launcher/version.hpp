@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -95,14 +96,45 @@ struct Release {
     // when GitHub gave none. It catches a corrupt or swapped download; a
     // signature would also catch a release published by someone else.
     std::string asset_sha256;
+    std::string notes;  // what the release's page says is new, as plain text (plain_notes)
 };
+
+// Release notes as plain text to read in the window: no carriage returns or
+// control characters, Markdown's heading marks and bold gone, bullets kept,
+// cut at a line within `most` bytes.
+inline std::string plain_notes(std::string_view markdown, std::size_t most = 8192) {
+    std::string out;
+    while (!markdown.empty()) {
+        const std::size_t end = std::min(markdown.find('\n'), markdown.size());
+        std::string_view line = markdown.substr(0, end);
+        markdown.remove_prefix(std::min(end + 1, markdown.size()));
+        if (const std::size_t marks = line.find_first_not_of('#'); marks != 0 && marks != std::string_view::npos && line[marks] == ' ')
+            line.remove_prefix(marks + 1);  // "## Fixed"
+        std::string plain;
+        for (std::size_t i = 0; i < line.size(); ++i) {
+            if (line.substr(i).starts_with("**")) ++i;
+            else if (static_cast<unsigned char>(line[i]) >= 32 && line[i] != 127) plain += line[i];
+            else if (line[i] == '\t') plain += ' ';
+        }
+        if (const std::size_t text = plain.find_first_not_of(' '); text == std::string::npos) plain.clear();
+        else if (plain.compare(text, 2, "* ") == 0) plain[text] = '-';
+        if (out.size() + plain.size() + 1 > most) return out + "...\n";
+        if (plain.empty() && (out.empty() || out.ends_with("\n\n"))) continue;  // no run of empty lines
+        out += plain + "\n";
+    }
+    while (out.ends_with('\n')) out.pop_back();
+    return out;
+}
 
 // `tag_prefix` and `asset_prefix` are game.txt's release_tag_prefix
 // (`<game>-v` by default) and release_asset_prefix (`<package>-`).
+// `accept`: only versions it says yes to (the ones before this one, to go
+// back; this one, to repair it).
 inline std::expected<std::optional<Release>, std::string> newest_release(std::string_view releases_json, std::string_view tag_prefix,
                                                                          std::string_view asset_prefix,
                                                                          std::string_view suffix = "windows-x64.zip",
-                                                                         size_t* release_count = nullptr) {
+                                                                         size_t* release_count = nullptr,
+                                                                         const std::function<bool(const Version&)>& accept = {}) {
     auto doc = json::parse(releases_json);
     if (!doc) return std::unexpected(doc.error());
     if (!doc->is_array()) return std::unexpected(std::string("GitHub's answer isn't a list of releases"));
@@ -115,7 +147,7 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
         const std::string_view tag = r.string_or("tag_name", "");
         if (!tag.starts_with(prefix)) continue;
         const auto v = parse_version(tag.substr(prefix.size()), true);
-        if (!v || (best && *v <= best->version)) continue;
+        if (!v || (best && *v <= best->version) || (accept && !accept(*v))) continue;
         const std::string want = package + std::string(tag.substr(prefix.size())) + "-" + std::string(suffix);
         const json::Value* assets = r.find("assets");
         if (!assets || !assets->is_array()) continue;
@@ -151,6 +183,7 @@ inline std::expected<std::optional<Release>, std::string> newest_release(std::st
                 if (hex.size() != 64) continue;
                 found.asset_sha256 = std::move(hex);
             }
+            found.notes = plain_notes(r.string_or("body", ""));
             best = std::move(found);
             break;
         }

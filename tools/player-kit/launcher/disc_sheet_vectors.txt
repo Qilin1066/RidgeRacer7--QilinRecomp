@@ -1,0 +1,109 @@
+# The shared reading of a disc's track sheet (disc_sheet.hpp), one case a line, checked by the
+# launcher's test (launcher_test sheet) and the Android app's (DiscSheetsTest), so the two agree.
+# Fields, separated by a tab:
+#   kind     cue or gdi (the sheet's name in the tests: disc.cue, disc.gdi)
+#   parse    ! refused, or <tracks>:<file>|<file>... the files as the sheet names them, each once
+#   copy     what a copy to another device takes (disc_files' portable names, the app's import):
+#            ! refused, = the files as parsed, or <file>|<file>...
+#   sheet    the sheet's bytes: \n \r \t \\ and \xHH escapes, everything else as it is
+#   what     the case
+cue	3:Game (Track 1).bin|Game (Track 2).bin|Game (Track 3).bin	=	REM SINGLE-DENSITY AREA\r\nFILE "Game (Track 1).bin" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nFILE "Game (Track 2).bin" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\nREM HIGH-DENSITY AREA\r\nFILE "Game (Track 3).bin" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n	a Redump sheet: quoted names with spaces, CRLF, area remarks, INDEX 00 pregap
+cue	3:Game (Track 1).bin|Game (Track 2).bin|Game (Track 3).bin	=	REM SINGLE-DENSITY AREA\nFILE "Game (Track 1).bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "Game (Track 2).bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:02:00\nREM HIGH-DENSITY AREA\nFILE "Game (Track 3).bin" BINARY\n  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\n	LF line ends
+cue	3:Game (Track 1).bin|Game (Track 2).bin|Game (Track 3).bin	=	REM SINGLE-DENSITY AREA\rFILE "Game (Track 1).bin" BINARY\r  TRACK 01 MODE1/2352\r    INDEX 01 00:00:00\rFILE "Game (Track 2).bin" BINARY\r  TRACK 02 AUDIO\r    INDEX 00 00:00:00\r    INDEX 01 00:02:00\rREM HIGH-DENSITY AREA\rFILE "Game (Track 3).bin" BINARY\r  TRACK 03 MODE1/2352\r    INDEX 01 00:00:00\r	a CR alone ends a line (a classic Mac sheet)
+cue	3:Game (Track 1).bin|Game (Track 2).bin|Game (Track 3).bin	=	\xef\xbb\xbfREM SINGLE-DENSITY AREA\r\nFILE "Game (Track 1).bin" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nFILE "Game (Track 2).bin" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\nREM HIGH-DENSITY AREA\r\nFILE "Game (Track 3).bin" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n	a UTF-8 byte-order mark
+cue	3:Game (Track 1).bin|Game (Track 2).bin|Game (Track 3).bin	=	FILE "Game (Track 1).bin" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\nFILE "Game (Track 2).bin" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\nFILE "Game (Track 3).bin" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n	no area remarks
+cue	1:a.bin	=	file "a.bin" binary\n  track 01 mode1/2352\n    index 01 00:00:00\n	keywords, type and mode in lower case
+cue	1:a.bin	=	FILE\t"a.bin"\tBINARY\n\tTRACK\t01\tMODE1/2352\n\t\tINDEX\t01\t00:00:00\t\n	tabs between words
+cue	1:a.bin	=	\n\n  FILE "a.bin" BINARY  \n  TRACK 01 MODE1/2352  \n    INDEX 01 00:00:00  \n\n\n	blank lines and trailing spaces
+cue	1:Track One.bin	=	FILE Track One.bin BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a plain name with spaces: everything up to the type
+cue	1:a.bin	=	FILE a.bin BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a plain name
+cue	!	!	FILE "a.bin"\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a FILE without its type
+cue	!	!	FILE "a.bin" NONSENSE\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	an unknown file type
+cue	1:a.bin	=	FILE "a.bin" WAVE\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	another file type the sheet may name (a reader may refuse it)
+cue	!	!	FILE "a.bin"BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	no space after the quoted name
+cue	!	!	FILE "a.bin BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a quoted name never closed
+cue	!	!	FILE "a.bin" BINARY\n	a FILE without a TRACK
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "b.bin" BINARY\n	a last FILE without a TRACK
+cue	!	!	FILE "a.bin" BINARY\nFILE "b.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n	a FILE without a TRACK before another
+cue	!	!	TRACK 01 MODE1/2352\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a TRACK before any FILE
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n	a track without INDEX 01
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 00 00:00:00\nFILE "b.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n	a track with INDEX 00 only
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "b.bin" BINARY\n  TRACK 03 AUDIO\n    INDEX 01 00:00:00\n	track numbers with a gap
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 02 MODE1/2352\n    INDEX 01 00:00:00\n	a first track numbered 2
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "b.bin" BINARY\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n	a track number repeated
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352 extra\n    INDEX 01 00:00:00\n	a TRACK line with a third word
+cue	!	!	FILE "a.bin" BINARY\n  TRACK x1 MODE1/2352\n    INDEX 01 00:00:00\n	a track number that isn't one
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE3/2352\n    INDEX 01 00:00:00\n	an unknown track mode
+cue	1:a.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n	a Mode 2 track (the sheet is read; a reader may refuse it)
+cue	2:a.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 00:10:00\n	two tracks in one file
+cue	2:a.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 00 00:10:00\nINDEX 01 00:12:00\nINDEX 02 00:20:00\n	INDEX 00, 01 and 02
+cue	2:a.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "a.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:10:00\n	the same file named again for the next track: it goes on in it
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "b.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\nFILE "a.bin" BINARY\n  TRACK 03 AUDIO\n    INDEX 01 00:00:00\n	a file named again after another file
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 02 00:00:00\n	INDEX 02 first
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:10:00\nINDEX 03 00:12:00\n	INDEX numbers with a gap
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 00 00:12:00\nINDEX 01 00:10:00\n	INDEX positions going back
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:75\n	a frame past 74
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:60:00\n	a second past 59
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00\n	a time without frames
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00 x\n	a word after the INDEX time
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 100 00:00:00\n	an INDEX number past 99
+cue	1:a.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\nPOSTGAP 00:02:00\n	PREGAP before INDEX, POSTGAP after
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nPREGAP 00:02:00\n	PREGAP after INDEX
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    PREGAP 00:02:00\n    PREGAP 00:02:00\n    INDEX 01 00:00:00\n	PREGAP twice
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    POSTGAP 00:02:00\n    INDEX 01 00:00:00\n	POSTGAP before INDEX 01
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nPOSTGAP 00:02:00\nINDEX 02 00:03:00\n	INDEX after POSTGAP
+cue	1:a.bin	=	CATALOG 0000000000000\nTITLE "Game"\nPERFORMER "Maker"\nREM GENRE Racing\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    FLAGS DCP\n    ISRC ABCDE1234567\n    SONGWRITER "x"\n    INDEX 01 00:00:00\n	descriptive lines: CATALOG, TITLE, PERFORMER, FLAGS, ISRC, SONGWRITER, REM
+cue	1:a.bin	=	REM xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a very long line
+cue	!	!	FOO bar\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	an unknown keyword
+cue	!	!	; a comment\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a line that isn't a keyword
+cue	!	!	REM nothing\n	no tracks at all
+cue	!	!		an empty sheet
+cue	!	!	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nREM \x00\n	a NUL
+cue	!	!	FILE "a\x01.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a control character in a name
+cue	!	!	REM HIGH-DENSITY AREA\nFILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nREM SINGLE-DENSITY AREA\nFILE "b.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n	the single-density area after the high-density one
+cue	1:sub/a.bin	=	FILE "sub/a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a track in a subfolder
+cue	1:sub\\a.bin	sub/a.bin	FILE "sub\\a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a subfolder written with a backslash (Windows)
+cue	1:./a.bin	a.bin	FILE "./a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a name starting with ./
+cue	1:../a.bin	!	FILE "../a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a track in the folder above: read beside the sheet, never copied
+cue	1:sub/../../a.bin	!	FILE "sub/../../a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a track that leaves the folder on the way
+cue	1:/discs/a.bin	!	FILE "/discs/a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	an absolute path
+cue	1:C:\\a.bin	!	FILE "C:\\a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a drive letter
+cue	1:sub/	!	FILE "sub/" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a folder, not a file
+cue	1:disc.cue	!	FILE "disc.cue" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	the sheet itself as its track
+cue	1:A.BIN	=	FILE "A.BIN" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a name in another case than the file (found by a unique case match)
+cue	1:thr\xe9e.bin	!	FILE "thr\xe9e.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a name that isn't UTF-8 (a legacy code page's byte)
+cue	1:Pi\xc3\xa8ce \xe6\x97\xa5\xe6\x9c\xac.bin	=	FILE "Pi\xc3\xa8ce \xe6\x97\xa5\xe6\x9c\xac.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n	a UTF-8 name
+cue	3:a.bin|b.bin|c.bin	=	FILE "a.bin" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE "b.bin" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\nFILE "c.bin" BINARY\n  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\n	three files
+gdi	3:track01.bin|track02.raw|track03.bin	=	3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 track02.raw 0\n3 45000 4 2352 track03.bin 0\n	a .gdi
+gdi	3:track01.bin|track02.raw|track03.bin	=	3\r\n1 0 4 2352 track01.bin 0\r\n2 600 0 2352 track02.raw 0\r\n3 45000 4 2352 track03.bin 0\r\n	CRLF
+gdi	3:track01.bin|track02.raw|track03.bin	=	3\r1 0 4 2352 track01.bin 0\r2 600 0 2352 track02.raw 0\r3 45000 4 2352 track03.bin 0\r	a CR alone
+gdi	3:track01.bin|track02.raw|track03.bin	=	\xef\xbb\xbf\n\n3\n1\t0\t4\t2352\ttrack01.bin\t0\n2\t600\t0\t2352\ttrack02.raw\t0\n3\t45000\t4\t2352\ttrack03.bin\t0\n\n	a byte-order mark, blank lines, tabs
+gdi	3:track 01.bin|track 02.raw|track03.bin	=	3\n1 0 4 2352 "track 01.bin" 0\n2 600 0 2352 "track 02.raw" 0\n3 45000 4 2352 track03.bin 0\n	quoted names with spaces
+gdi	3:track01.bin|track 02.raw|Track Three.bin	=	3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 track 02.raw 0\n3 45000 4 2352 Track Three.bin 0\n	plain names with spaces: everything up to the offset
+gdi	3:track01.bin|track02.raw|track03.bin	=	3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 track02.raw 0\n3 45000 4 2048 track03.bin 0\n	a cooked data track (2048-byte sectors)
+gdi	3:a.bin|b.raw	=	3\n1 0 4 2352 a.bin 0\n2 600 0 2352 b.raw 0\n3 45000 4 2352 a.bin 1411200\n	two tracks in one file (by offset)
+gdi	1:t.bin	=	1\n1 0 4 2048 t.bin 4294967296\n	one track, a large offset
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n	says 3, lists 1
+gdi	!	!	2\n1 0 4 2352 t1.bin 0\n	says 2, lists 1
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n2 600 0 2352 track02.raw 0\n3 45000 4 2352 track03.bin 0\n4 45100 0 2352 track04.raw 0\n	more track lines than the count
+gdi	!	!	0\n	a count of 0
+gdi	!	!	100\n1 0 4 2352 t.bin 0\n2 0 4 2352 t.bin 0\n3 0 4 2352 t.bin 0\n4 0 4 2352 t.bin 0\n5 0 4 2352 t.bin 0\n6 0 4 2352 t.bin 0\n7 0 4 2352 t.bin 0\n8 0 4 2352 t.bin 0\n9 0 4 2352 t.bin 0\n10 0 4 2352 t.bin 0\n11 0 4 2352 t.bin 0\n12 0 4 2352 t.bin 0\n13 0 4 2352 t.bin 0\n14 0 4 2352 t.bin 0\n15 0 4 2352 t.bin 0\n16 0 4 2352 t.bin 0\n17 0 4 2352 t.bin 0\n18 0 4 2352 t.bin 0\n19 0 4 2352 t.bin 0\n20 0 4 2352 t.bin 0\n21 0 4 2352 t.bin 0\n22 0 4 2352 t.bin 0\n23 0 4 2352 t.bin 0\n24 0 4 2352 t.bin 0\n25 0 4 2352 t.bin 0\n26 0 4 2352 t.bin 0\n27 0 4 2352 t.bin 0\n28 0 4 2352 t.bin 0\n29 0 4 2352 t.bin 0\n30 0 4 2352 t.bin 0\n31 0 4 2352 t.bin 0\n32 0 4 2352 t.bin 0\n33 0 4 2352 t.bin 0\n34 0 4 2352 t.bin 0\n35 0 4 2352 t.bin 0\n36 0 4 2352 t.bin 0\n37 0 4 2352 t.bin 0\n38 0 4 2352 t.bin 0\n39 0 4 2352 t.bin 0\n40 0 4 2352 t.bin 0\n41 0 4 2352 t.bin 0\n42 0 4 2352 t.bin 0\n43 0 4 2352 t.bin 0\n44 0 4 2352 t.bin 0\n45 0 4 2352 t.bin 0\n46 0 4 2352 t.bin 0\n47 0 4 2352 t.bin 0\n48 0 4 2352 t.bin 0\n49 0 4 2352 t.bin 0\n50 0 4 2352 t.bin 0\n51 0 4 2352 t.bin 0\n52 0 4 2352 t.bin 0\n53 0 4 2352 t.bin 0\n54 0 4 2352 t.bin 0\n55 0 4 2352 t.bin 0\n56 0 4 2352 t.bin 0\n57 0 4 2352 t.bin 0\n58 0 4 2352 t.bin 0\n59 0 4 2352 t.bin 0\n60 0 4 2352 t.bin 0\n61 0 4 2352 t.bin 0\n62 0 4 2352 t.bin 0\n63 0 4 2352 t.bin 0\n64 0 4 2352 t.bin 0\n65 0 4 2352 t.bin 0\n66 0 4 2352 t.bin 0\n67 0 4 2352 t.bin 0\n68 0 4 2352 t.bin 0\n69 0 4 2352 t.bin 0\n70 0 4 2352 t.bin 0\n71 0 4 2352 t.bin 0\n72 0 4 2352 t.bin 0\n73 0 4 2352 t.bin 0\n74 0 4 2352 t.bin 0\n75 0 4 2352 t.bin 0\n76 0 4 2352 t.bin 0\n77 0 4 2352 t.bin 0\n78 0 4 2352 t.bin 0\n79 0 4 2352 t.bin 0\n80 0 4 2352 t.bin 0\n81 0 4 2352 t.bin 0\n82 0 4 2352 t.bin 0\n83 0 4 2352 t.bin 0\n84 0 4 2352 t.bin 0\n85 0 4 2352 t.bin 0\n86 0 4 2352 t.bin 0\n87 0 4 2352 t.bin 0\n88 0 4 2352 t.bin 0\n89 0 4 2352 t.bin 0\n90 0 4 2352 t.bin 0\n91 0 4 2352 t.bin 0\n92 0 4 2352 t.bin 0\n93 0 4 2352 t.bin 0\n94 0 4 2352 t.bin 0\n95 0 4 2352 t.bin 0\n96 0 4 2352 t.bin 0\n97 0 4 2352 t.bin 0\n98 0 4 2352 t.bin 0\n99 0 4 2352 t.bin 0\n100 0 4 2352 t.bin 0\n	a count past 99
+gdi	!	!	three\n1 0 4 2352 t.bin 0\n	a count that isn't a number
+gdi	!	!	18446744073709551617\n1 0 4 2048 t.bin 0\n	a count past 64 bits
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n3 600 0 2352 track02.raw 0\n3 45000 4 2352 track03.bin 0\n	tracks not numbered in order
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n2 600 9 2352 track02.raw 0\n3 45000 4 2352 track03.bin 0\n	an unknown track type
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n2 600 0 2048 track02.raw 0\n3 45000 4 2352 track03.bin 0\n	an audio track with 2048-byte sectors
+gdi	!	!	3\n1 0 4 2352 track01.bin 0\n2 600 0 2336 track02.raw 0\n3 45000 4 2352 track03.bin 0\n	a sector size neither 2352 nor 2048
+gdi	!	!	1\n1 0 4 2352 t.bin\n	no offset
+gdi	!	!	1\n1 0 4 2352 t.bin junk\n	an offset that isn't a number
+gdi	!	!	1\n1 0 4 2352 t.bin 0 extra\n	a word after the offset
+gdi	!	!	1\n1 0 4\n	a short line
+gdi	!	!	1\n1 x 4 2352 t.bin 0\n	a start sector that isn't a number
+gdi	!	!	1\n1 4294967296 4 2352 t.bin 0\n	a start sector past 32 bits
+gdi	!	!	1\n"1" 0 4 2352 t.bin 0\n	a quoted number
+gdi	!	!	1\n1 0 4 2352 "t.bin 0\n	a quote never closed
+gdi	!	!	1\n1 0 4 2352 t.bin 0\x00\n	a NUL
+gdi	!	!		an empty .gdi
+gdi	1:sub\\t.bin	sub/t.bin	1\n1 0 4 2352 sub\\t.bin 0\n	a subfolder with a backslash
+gdi	1:../t.bin	!	1\n1 0 4 2352 ../t.bin 0\n	a track in the folder above
+gdi	1:..	!	1\n1 0 4 2352 .. 0\n	a track named ..

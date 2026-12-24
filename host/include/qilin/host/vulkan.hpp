@@ -26,6 +26,13 @@ void set_fatal_handler(void (*handler)(const char* message));
 // Where note's lines go (the program's log); unset, to stderr.
 void set_log_handler(void (*handler)(const char* line));
 void note(const char* format, ...);
+// Asked (once) when the graphics memory has run out and the program is about to stop for it: what it did about the next
+// start, as a sentence added to the message, or null.
+void set_memory_out_handler(const char* (*handler)());
+// Memory for an image: the GPU's own, or where that is full any other the image may be in (the computer's: slower, but
+// the game goes on). VK_SUCCESS, or what refused the last try.
+struct Gpu;
+VkResult image_memory(const Gpu& gpu, const VkMemoryRequirements& need, VkDeviceMemory& memory);
 // Waits for a fence the program submitted, as vkWaitForFences with no time limit would, but a GPU that never finishes
 // is said: in the log after 5 s, and after 30 s the program stops with a message naming the wait (`what`) and what to
 // do (a hung driver, or a Vulkan layer of another program's that holds the queue), instead of a window that never
@@ -126,6 +133,9 @@ struct Image {
     // Depth formats get a depth view; others a colour view of every level.
     static Image create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
                         uint32_t levels = 1);
+    // The same, but false (and nothing made) where there is no memory for it: for what the game can go on without.
+    static bool try_create(Image& out, const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format,
+                           VkImageUsageFlags usage, uint32_t levels = 1);
     void destroy(const Gpu& gpu);
 };
 

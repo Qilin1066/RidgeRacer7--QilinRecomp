@@ -3,10 +3,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <limits>
+#include <optional>
 #include <set>
 #include <system_error>
 
+#include "extras.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 
@@ -23,36 +24,16 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// Use the manifest's separators and Windows' Unicode filename comparison.
-#if defined(_WIN32)
-using PathKey = std::wstring;
-using PathKeys = std::set<PathKey, WindowsFilenameLess>;
-
-PathKey key(const fs::path& relative) {
-    auto value = relative.generic_wstring();
-    if (value.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-        !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr))
-        return {};
-    return value;
-}
-#else
-using PathKey = std::string;
-using PathKeys = std::set<PathKey>;
-
-PathKey key(const fs::path& relative) {
-    std::u8string text;
-    try {
-        text = relative.generic_u8string();
-    } catch (const std::system_error&) {
-        return {};
-    }
+// A path as files.txt writes it ('/' separators), compared without case
+// where the system's file names have none (Windows, macOS).
+std::string key(const fs::path& relative) {
+    const std::u8string text = relative.generic_u8string();
     std::string s(text.begin(), text.end());
-#if defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__)
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 #endif
     return s;
 }
-#endif
 
 
 // Cleanup paths must remain below the download and must not traverse links.
@@ -103,18 +84,14 @@ bool migrate_disc(const Kit& kit, const fs::path& old, Tidied& out) {
     if (fs::exists(status)) {
         if (!fs::is_regular_file(status)) { out.problems.push_back("remembered disc destination is not a regular file"); return false; }
         if (fs::equivalent(long_path(old), long_path(destination), ec)) return false;
-        const auto remembered = read_file(destination, 64 * 1024);
+        const auto remembered = read_file(destination);
         if (!remembered) { out.problems.push_back(remembered.error()); return false; }
-        if (parse_remembered_disc(*remembered)) return true;
+        if (!remembered_line(*remembered).empty()) return true;
     }
-    const auto text = read_file(old, 64 * 1024);
+    const auto text = read_file(old);
     if (!text) { out.problems.push_back(text.error()); return false; }
     const auto line = remembered_line(*text);
     if (line.empty()) return true;
-    if (!parse_remembered_disc(line)) {
-        out.problems.push_back(show(old) + ": invalid remembered disc path");
-        return false;
-    }
     if (const auto result = write_file(destination, line); !result) {
         out.problems.push_back(result.error()); return false;
     }
@@ -130,9 +107,44 @@ void remove_file(const fs::path& top, const fs::path& p, Tidied& out) {
     else if (ec) out.problems.push_back(show(p) + ": " + ec.message());
 }
 
-// Removes what files.txt doesn't name under top\<folder>, then the folders
-// left empty.
-void keep_listed(const fs::path& top, const fs::path& folder, const PathKeys& listed, Tidied& out) {
+// The files this release holds (kit\files.txt), by key(). A list that doesn't
+// name the files the launcher is reading from is the wrong one (or damaged):
+// then none, and nothing is removed. Paths are the download's (macOS: the
+// app's), so the kit is Contents/Resources/kit there; LICENSES is beside the kit.
+std::set<std::string> release_files(const Kit& kit) {
+    std::set<std::string> listed;
+    const auto text = read_file(kit.kit / "files.txt");
+    if (!text) return listed;
+    std::string_view rest = *text;
+    if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
+    while (!rest.empty()) {
+        const size_t end = std::min(rest.find('\n'), rest.size());
+        auto line = rest.substr(0, end);
+        rest.remove_prefix(end < rest.size() ? end + 1 : end);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (line.empty()) continue;
+        const auto path = from_utf8(line);
+        if (line.contains('\0') || path.empty() || path.has_root_path() ||
+            std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; }))
+            return {};
+        listed.insert(key(path.lexically_normal()));
+    }
+    const fs::path kit_rel = kit.kit.lexically_relative(kit.top);
+    for (const fs::path& needed : {fs::path("game.txt"), fs::path("files.txt"), from_utf8("qilin" + std::string(executable_suffix()))})
+        if (!listed.contains(key(kit_rel / needed))) return {};
+    return listed;
+}
+
+// A disc the player keeps in a folder of the release's.
+std::optional<std::vector<fs::path>> kept_discs(const std::vector<Kit>& kits, const fs::path& folder, const std::set<std::string>& listed) {
+    const fs::path& top = kits.front().top;
+    return discs_kept_in(kits, folder, [&](const fs::path& path) { return listed.contains(key(path.lexically_relative(top))); });
+}
+
+// Removes what files.txt doesn't name under top\<folder> and isn't part of the
+// player's discs, then the folders left empty.
+void keep_listed(const std::vector<Kit>& kits, const fs::path& folder, const std::set<std::string>& listed, Tidied& out) {
+    const fs::path& top = kits.front().top;
     std::error_code ec;
     if (!cleanup_path(top, folder) || !fs::is_directory(fs::symlink_status(long_path(folder), ec))) return;
     std::vector<fs::path> files, folders;
@@ -151,24 +163,89 @@ void keep_listed(const fs::path& top, const fs::path& folder, const PathKeys& li
         }
         const auto path = folder / it->path().lexically_relative(native);
         if (fs::is_directory(st)) folders.push_back(path);
-        else if (fs::is_regular_file(st)) {
-            const auto entry = key(path.lexically_relative(top));
-            if (!entry.empty() && !listed.contains(entry)) files.push_back(path);
-        }
+        else if (fs::is_regular_file(st) && !listed.contains(key(path.lexically_relative(top)))) files.push_back(path);
     }
-    for (const fs::path& f : files) remove_file(top, f, out);
+    // (With nothing to remove, a disc there needn't be looked for.)
+    const auto discs = files.empty() ? std::optional(std::vector<fs::path>{}) : kept_discs(kits, folder, listed);
+    if (!discs) return;  // which disc is in use can't be read: at the next start
+    const auto of_a_disc = [&discs](const fs::path& p) { return std::ranges::any_of(*discs, [&p](const fs::path& disc) { return part_of_disc(p, disc); }); };
+    for (const fs::path& f : files)
+        if (!of_a_disc(f)) remove_file(top, f, out);
     // Deepest first, so a folder emptied by its children goes too.
     std::ranges::sort(folders, [](const fs::path& a, const fs::path& b) { return a.native().size() > b.native().size(); });
     for (const fs::path& d : folders) {
         std::error_code e;
+        if (of_a_disc(d / "any")) continue;  // an extracted disc's own empty folder
         if (cleanup_path(top, d) && fs::is_empty(long_path(d), e) && !e && fs::remove(long_path(d), e)) out.removed.push_back(d);
     }
 }
 
 // What older downloads of one game left behind (below).
-void tidy_game(const Kit& kit, const PathKeys& listed, Tidied& out);
+void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out);
 
 }  // namespace
+
+std::string disc_in_kit(const Kit& kit) {
+    const auto discs = kept_discs({kit}, kit.kit, release_files(kit));
+    if (!discs) return "It can't be read which disc a game uses: try again in a moment.";
+    if (discs->empty()) return {};
+    return "Your " + kit.input_noun + " " + show(discs->front()) + " is inside " + show(kit.kit) + ", which an update replaces: move it somewhere else first.";
+}
+
+bool remove_stale_folder(const fs::path& folder, std::chrono::seconds idle) {
+    std::error_code ec;
+    const auto native = long_path(folder);
+    const auto plain = [](const fs::path& p, const fs::file_status& st) {
+        if (fs::is_symlink(st)) return false;
+#if defined(_WIN32)
+        const DWORD attributes = GetFileAttributesW(p.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+#else
+        (void)p;
+#endif
+        return true;
+    };
+    const fs::file_status top = fs::symlink_status(native, ec);
+    if (ec || !fs::is_directory(top) || !plain(native, top)) return false;
+    const auto now = fs::file_time_type::clock::now();
+    const auto recent = [&](const fs::path& p) {
+        std::error_code e;
+        const auto when = fs::last_write_time(p, e);
+        return e || now - when < idle;  // (unreadable: taken as in use)
+    };
+    if (recent(native)) return false;
+    for (fs::recursive_directory_iterator it(native, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        const fs::file_status st = it->symlink_status(e);
+        if (e || !plain(it->path(), st) || recent(it->path())) return false;  // a link in it, or written lately: left
+    }
+    if (ec) return false;
+    fs::remove_all(native, ec);
+    return !ec;
+}
+
+size_t sweep_stale(const fs::path& parent, std::string_view prefix, std::chrono::seconds idle, bool files) {
+    size_t gone = 0;
+    std::error_code ec;
+    std::vector<fs::path> found;
+    for (fs::directory_iterator it(long_path(parent), ec), end; !ec && it != end; it.increment(ec))
+        if (show(it->path().filename()).starts_with(prefix)) found.push_back(parent / it->path().filename());
+    const auto now = fs::file_time_type::clock::now();
+    for (const fs::path& p : found) {
+        std::error_code e;
+        const fs::file_status st = fs::symlink_status(long_path(p), e);
+        if (e) continue;
+        if (!files) {
+            if (fs::is_directory(st) && remove_stale_folder(p, idle)) ++gone;
+            continue;
+        }
+        if (!fs::is_regular_file(st)) continue;
+        const auto when = fs::last_write_time(long_path(p), e);
+        if (e || now - when < idle) continue;
+        if (fs::remove(long_path(p), e)) ++gone;
+    }
+    return gone;
+}
 
 Tidied tidy_folder(const Kit& kit) { return tidy_folder(std::vector<Kit>{kit}); }
 
@@ -177,39 +254,11 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
     if (kits.empty()) return out;
     const Kit& kit = kits.front();  // the download's folder and kit, the same for every game
 
-    // kit\ and LICENSES\: exactly what this release holds.
-    PathKeys listed;
-    if (const auto text = read_file(kit.kit / "files.txt")) {
-        bool valid = true;
-        std::string_view rest = *text;
-        if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
-        while (!rest.empty()) {
-            const size_t end = std::min(rest.find('\n'), rest.size());
-            auto line = rest.substr(0, end);
-            rest.remove_prefix(end < rest.size() ? end + 1 : end);
-            if (line.ends_with('\r')) line.remove_suffix(1);
-            if (line.empty()) continue;
-            const auto path = from_utf8(line);
-            if (line.contains('\0') || path.empty() || show(path) != line || path.has_root_path() ||
-                std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; })) {
-                valid = false;
-                break;
-            }
-            listed.insert(key(path.lexically_normal()));
-        }
-        // A list that doesn't name the files the launcher is reading from is
-        // the wrong one (or damaged): then nothing is removed. Paths are the
-        // download's (macOS: the app's), so the kit is Contents/Resources/kit
-        // there; LICENSES is beside the kit.
-        const fs::path kit_rel = kit.kit.lexically_relative(kit.top);
-        if (valid && listed.contains(key(kit_rel / "game.txt")) && listed.contains(key(kit_rel / "files.txt")) &&
-            listed.contains(key(kit_rel / from_utf8("qilin" + std::string(executable_suffix()))))) {
-            keep_listed(kit.top, kit.kit, listed, out);
-            keep_listed(kit.top, kit.kit.parent_path() / "LICENSES", listed, out);
-        } else {
-            listed.clear();
-        }
-    }
+    // kit\ and LICENSES\: exactly what this release holds, and a disc the player put there.
+    const std::set<std::string> listed = release_files(kit);
+    if (!listed.empty())
+        for (const fs::path& folder : {kit.kit, kit.kit.parent_path() / "LICENSES"})
+            keep_listed(kits, folder, listed, out);
 
     // Then each game's own.
     for (const Kit& game : kits) tidy_game(game, listed, out);
@@ -218,17 +267,17 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
 
 namespace {
 
-void tidy_game(const Kit& kit, const PathKeys& listed, Tidied& out) {
-    PathKeys retained;
+void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out) {
+    std::set<std::string> retained;
     const auto absolute_key = [](const fs::path& path) {
         std::error_code ec;
         const auto absolute = fs::absolute(path, ec);
-        return ec ? PathKey{} : key(absolute.lexically_normal());
+        return ec ? std::string{} : key(absolute.lexically_normal());
     };
-    const PathKeys protected_disc{absolute_key(kit.disc_file())};
+    const auto disc = absolute_key(kit.disc_file());
     const auto protected_file = [&](const fs::path& file) {
         const auto absolute = absolute_key(file);
-        return absolute.empty() || protected_disc.contains(absolute) ||
+        return absolute.empty() || absolute == disc ||
                listed.contains(key(file.lexically_normal().lexically_relative(kit.top.lexically_normal())));
     };
     const auto remove_legacy = [&](const fs::path& file) {
@@ -250,9 +299,8 @@ void tidy_game(const Kit& kit, const PathKeys& listed, Tidied& out) {
         const auto path = kit.work / name;
         remove_legacy(path);
     }
-    const auto objects = kit.work / "obj";
-    for (fs::directory_iterator it(long_path(objects), ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().extension() == ".d") remove_legacy(objects / it->path().filename());  // Ninja's dependency files
+    for (fs::directory_iterator it(kit.work / "obj", ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().extension() == ".d") remove_legacy(it->path());  // Ninja's dependency files
 #endif
 
     // This project's own leftovers, as its game.txt names them: where an
@@ -266,6 +314,42 @@ void tidy_game(const Kit& kit, const PathKeys& listed, Tidied& out) {
     for (const std::string& rel : kit.old_files) {
         const auto old = kit.top / from_utf8(rel);
         remove_legacy(old);
+    }
+
+    // Scratch an earlier launcher made and never removed (it was killed, or the power went): shader
+    // preparation's scratch disks in work, and write_file's temporaries (<name>.tmp.<pid>.<n>) in
+    // work and the data folder. Only what nothing has written for an hour: another launcher's,
+    // still at work, is left alone.
+    constexpr auto kIdle = std::chrono::hours(1);
+    const size_t scratch = sweep_stale(kit.work, "shader-prep-", kIdle, false);
+    if (scratch) out.removed.push_back(kit.work / ("shader-prep-* (" + std::to_string(scratch) + ")"));
+    const auto temporary = [](const std::string& name) {
+        // <name>.tmp.<digits>.<digits>
+        const size_t last = name.rfind('.');
+        if (last == std::string::npos || last + 1 == name.size()) return false;
+        const size_t middle = name.rfind('.', last - 1);
+        if (middle == std::string::npos || middle + 1 == last || middle < 4 || name.compare(middle - 4, 4, ".tmp") != 0) return false;
+        const auto digits = [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i)
+                if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+            return true;
+        };
+        return digits(middle + 1, last) && digits(last + 1, name.size());
+    };
+    for (const fs::path& folder : {kit.work, kit.user}) {
+        std::error_code e;
+        std::vector<fs::path> stale;
+        const auto now = fs::file_time_type::clock::now();
+        for (fs::directory_iterator it(long_path(folder), e), end; !e && it != end; it.increment(e)) {
+            std::error_code f;
+            if (!temporary(show(it->path().filename())) || !fs::is_regular_file(it->symlink_status(f)) || f) continue;
+            const auto when = it->last_write_time(f);
+            if (!f && now - when >= kIdle) stale.push_back(folder / it->path().filename());
+        }
+        for (const fs::path& p : stale) {
+            std::error_code f;
+            if (fs::remove(long_path(p), f)) out.removed.push_back(p);
+        }
     }
 }
 

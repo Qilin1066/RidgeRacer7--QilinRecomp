@@ -63,7 +63,7 @@ jobs:
           echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; sh tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key

@@ -1,0 +1,44 @@
+package io.github.qilin1066.ridgeracer7;
+
+import java.io.IOException;
+
+// The space a copy or a build needs, in words the player can act on (tested on a desktop JVM: LauncherRulesTest).
+final class Room {
+    // The build's own needs: its compiler unpacked, the game's code and what is compiled from it.
+    static final long BUILD = 768L << 20;
+
+    private Room() {}
+
+    // Whether there is room for `size` bytes with `free` usable (either -1 or 0: not known, so not refused).
+    static String problem(String what, long size, long free) {
+        if (size <= 0 || free <= 0 || size <= free) return null;
+        return "This device has " + (free >> 20) + " MB free, and " + what + " needs " + (size >> 20)
+            + " MB. Free some space, then try again.";
+    }
+
+    // Whether `e` (or what caused it) is the storage being full: ENOSPC, or a quota's EDQUOT.
+    static boolean full(Throwable e) {
+        for (int depth = 0; e != null && depth < 8; e = e.getCause(), ++depth) {
+            String text = String.valueOf(e.getMessage());
+            if (text.contains("ENOSPC") || text.contains("No space left") || text.contains("EDQUOT") || text.contains("quota exceeded"))
+                return true;
+        }
+        return false;
+    }
+
+    // What to say of a copy or build that failed.
+    static String explain(Exception e) {
+        if (full(e)) return "The device ran out of space. Free some, then try again: what is already compiled is kept.";
+        String message = e.getMessage();
+        return e instanceof IOException && message != null && !message.isEmpty() ? message : e.toString();
+    }
+
+    // Whether a tool's exit code is Android ending it (SIGKILL): memory ran short.
+    static boolean killed(int code) { return code == 128 + 9; }
+
+    // How many compilers run at once: one per core, no more than fit in the memory Android can still give before it
+    // starts closing apps (this one among them), and no more than there are files.
+    static int compilers(long available, long each, int cores, int files) {
+        return (int) Math.max(1, Math.min(Math.min(available / each, files), cores));
+    }
+}

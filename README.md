@@ -51,6 +51,7 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Settings menu in the game** — F1, Esc or Back + Start opens it over the game, which pauses
 - **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
+- **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
 In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The internal render resolution and widescreen layout are selected at launch.
@@ -178,7 +179,7 @@ Any gamepad works as the DualShock 3 (several at once all play it, together). On
 
 F1 or Esc (a controller: Back and Start together) opens the settings menu over the game, which pauses: every button can be set there by pressing the key or pad button for it, and the picture (its render resolution, its scaling, anisotropic filtering, SMAA anti-aliasing, AMD FSR 1 upscaling and its sharpness, a CRT look), the display (vsync and low latency, the refresh), the sound (its volume, the device, silence while another window is in front) and the console's language and confirming button changed. F11 or Alt+Enter is full screen, F3 shows the frame times, and F9 captures the next frames, the log and the settings into `captures/` for a bug report. The settings are kept in `ridgeracer7.ini`.
 
-In the game, the F1 menu's Controls page shows every control, and the start shows a hint, both for the controller configuration in your save (the game's Options, Controller). A new save uses configuration A: accelerate with Cross (key Z), brake with Square (key A); configurations D and E accelerate with R2 and brake with L2.
+In the game, the F1 menu's Controls page shows every control, and the first start shows a hint, both for the controller configuration in your save (the game's Options, Controller). A new save uses configuration A: accelerate with Cross (key Z), brake with Square (key A); configurations D and E accelerate with R2 and brake with L2.
 
 Saves go in `qilin/ridgeracer7` in your per-user application data, or in `RIDGERACER7_SAVE_DIR`, or else `QILIN_SAVE_DIR` (the launcher's).
 
@@ -188,12 +189,13 @@ The data folder is `%LOCALAPPDATA%\qilin\ridgeracer7` on Windows (paste it into 
 
 | What | Where in the data folder |
 |---|---|
-| Settings | `ridgeracer7.ini` (a file that doesn't read is kept as `ridgeracer7.ini.bad`, the lines that read kept) |
+| Settings | `ridgeracer7.ini` (a file that doesn't read is kept as `ridgeracer7.ini.bad`, the lines that read kept; one edited while the game ran as `ridgeracer7.ini.edited`) |
 | The log, for bug reports | `ridgeracer7.log`, and `ridgeracer7.old.log` from the run before (start again after a crash and its log is still there) |
 | Your saves | `dev_hdd0/home/00000001/savedata/` |
-| The five versions of each save before its latest, the most recent first | `save-history/<save>/1` to `5`: to go back, close the game and copy one's files over the save's folder |
+| The five versions of each save before its latest, the most recent first | `save-history/<save>/1` to `5`: to go back, choose one under Save recovery on the menu's Game page, or close the game and copy one's files over the save's folder |
 | Texture packs | `textures/load/` (PNG files named `<width>x<height>_<hash>.png`, in folders there if you like; `dump_textures` saves the textures drawn so named to `textures/dump/`); the log says how many were found, and names a PNG whose name isn't of that form. A replacement larger than the GPU's images is left out (said in the log); up to 1 GB of replacements is kept read, those drawn longest ago read again when next drawn; a texture the game keeps changing (a film, a reflection) stops being dumped after a few |
 | F9's bug-report captures | `captures/` |
+| F12's screenshots | `screenshots/` |
 | The graphics pipelines made ahead | `pipelines.keys` and `pipelines.cache` (safe to delete: they are made again) |
 
 Only one copy of the game runs on a data folder at a time.
@@ -293,7 +295,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. The libraries CMake fetches keep their own licences, as does AMD FSR 3 (MIT: its shaders, compiled to SPIR-V, and AMD's licence are fetched when CMake configures, pinned in `ridgeracer7/src/fsr3/third_party.txt`, and the licence ships in the downloads' `LICENSES/FidelityFX-FSR3`); FFmpeg's libavcodec is LGPL-2.1-or-later.
+All rights reserved. No licence is granted for this project's own code or documentation: nobody may use, copy, change or distribute it without the owner's explicit written permission ([LICENSE](LICENSE)). Previously released versions remain subject to the licenses under which they were distributed. The libraries CMake fetches keep their own licences, as does AMD FSR 3 (MIT: its shaders, compiled to SPIR-V, and AMD's licence are fetched when CMake configures, pinned in `ridgeracer7/src/fsr3/third_party.txt`, and the licence ships in the downloads' `LICENSES/FidelityFX-FSR3`); FFmpeg's libavcodec is LGPL-2.1-or-later.
 
 The game itself is Bandai Namco's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 

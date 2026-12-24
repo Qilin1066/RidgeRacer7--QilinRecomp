@@ -192,11 +192,7 @@ static_assert(kilobytes(1025) == 2);
 static_assert(kilobytes(std::numeric_limits<uintmax_t>::max()) == kMaxSizeKb);
 
 // The hard disk's folder of saves (the console's first user's).
-stdfs::path savedata_folder() {
-    char user[16];
-    std::snprintf(user, sizeof user, "%08u", kUser);
-    return game().hdd / "home" / user / "savedata";
-}
+stdfs::path savedata_folder() { return rr7::savedata_folder(game().hdd); }
 
 // The block, cleared, for one call of the utility.
 void clear_block() {
@@ -658,6 +654,12 @@ constexpr NativeImport kImports[] = {
 };
 
 }  // namespace
+
+stdfs::path savedata_folder(const stdfs::path& hdd) {
+    char user[16];
+    std::snprintf(user, sizeof user, "%08u", kUser);
+    return hdd / "home" / user / "savedata";
+}
 
 std::span<const NativeImport> savedata_imports() { return kImports; }
 

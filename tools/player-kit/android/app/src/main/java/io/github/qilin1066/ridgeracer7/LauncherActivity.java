@@ -1,19 +1,21 @@
 package io.github.qilin1066.ridgeracer7;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.storage.StorageManager;
 import android.provider.DocumentsContract;
-import android.provider.DocumentsContract.Document;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -29,20 +31,22 @@ import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 
 // Import the player's PS3 disc and system fonts before building on the device.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT = 1, EXPORT_BUILD_LOG = 2, EXPORT_GAME_LOG = 3, EXPORT_PREVIOUS_GAME_LOG = 4, NOTIFICATIONS = 5;
+    private static final int IMPORT = 1, EXPORT_BUILD_LOG = 2, EXPORT_GAME_LOG = 3, EXPORT_PREVIOUS_GAME_LOG = 4, NOTIFICATIONS = 5,
+        BACK_UP = 6, RESTORE = 7;
     // The worker can outlive an Activity. Keep its state on the main thread and send updates to the visible launcher.
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static WeakReference<LauncherActivity> visible = new WeakReference<>(null);
     private static String workStatus, resultStatus, errorTitle, errorText;
-    private Button play, choose, log;
+    // The copy or build the player may stop, and the signal that reaches the app a copied file is in.
+    private static Thread worker;
+    private static CancellationSignal copying;
+    private Button play, choose, stop, log, backUp, restore;
     private TextView status;
     private boolean gameStopped;
     private static File discDestination(Context context) {
@@ -62,10 +66,10 @@ public final class LauncherActivity extends Activity {
         return active.toFile();
     }
 
-    private boolean hasVulkan13() {
+    private int vulkanVersion() {
         for (FeatureInfo f : getPackageManager().getSystemAvailableFeatures())
-            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name) && f.version >= 0x00403000) return true;
-        return false;
+            if (PackageManager.FEATURE_VULKAN_HARDWARE_VERSION.equals(f.name)) return f.version;
+        return 0;
     }
     private String title() { return getString(R.string.app_name); }
     @Override public void onCreate(Bundle state) {
@@ -104,6 +108,8 @@ public final class LauncherActivity extends Activity {
                 startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.DISC_FOLDER, disc.getAbsolutePath()));
             } else buildGame();
         });
+        stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
+        stop.setOnClickListener(v -> stopWork());
         Button help = new Button(this);
         help.setText("Setup help");
         view.addView(help);
@@ -112,6 +118,19 @@ public final class LauncherActivity extends Activity {
             + "dev_flash fonts. Import that folder here and connect a game controller to play."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> chooseLog());
+        backUp = new Button(this); backUp.setText("Back up saves"); backUp.setAllCaps(false); view.addView(backUp);
+        backUp.setOnClickListener(v -> {
+            if (workStatus != null) return;
+            if (!SaveBackup.exists(SaveBackup.home(getFilesDir()))) { message("No saves yet", "The game hasn't saved anything on this device."); return; }
+            pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_TITLE, "Ridge Racer 7 saves.zip"), BACK_UP);
+        });
+        restore = new Button(this); restore.setText("Restore saves"); restore.setAllCaps(false); view.addView(restore);
+        restore.setOnClickListener(v -> {
+            if (workStatus != null) return;
+            if (gameRunning()) { message("The game is running", "Leave the game first, then restore your saves."); return; }
+            pick(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), RESTORE);
+        });
         ScrollView scroll = new ScrollView(this);
         scroll.setOnApplyWindowInsetsListener((window, insets) -> {
             Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -127,13 +146,33 @@ public final class LauncherActivity extends Activity {
     }
     @Override protected void onResume() {
         super.onResume();
+        // (A restore the system ended half way: the saves it had set aside go back.)
+        if (workStatus == null && !gameRunning()) {
+            try {
+                SaveBackup.recover(SaveBackup.home(getFilesDir()));
+            } catch (IOException ignored) {}  // (tried again before the next restore)
+        }
         gameStopped = lastGameStopped(logFile(EXPORT_GAME_LOG));
+        WorkService.seen(this);
+        MAIN.postDelayed(this::tellGameExit, 1000);  // (Android notes a process's end a moment after it)
         visible = new WeakReference<>(this);
         refresh();
     }
     @Override protected void onPause() {
         if (visible.get() == this) visible.clear();
         super.onPause();
+    }
+    // A game that has just been ended by Android or by an error, said once.
+    private void tellGameExit() {
+        if (visible.get() != this) return;
+        List<ApplicationExitInfo> runs = GameExit.last(this);
+        if (runs.isEmpty()) return;
+        ApplicationExitInfo run = runs.get(0);
+        android.content.SharedPreferences told = getSharedPreferences("launcher", MODE_PRIVATE);
+        if (run.getTimestamp() <= told.getLong("exit", 0)) return;
+        told.edit().putLong("exit", run.getTimestamp()).apply();
+        String text = GameExit.text(run.getReason(), run.getStatus(), run.getImportance());
+        if (!text.isEmpty() && System.currentTimeMillis() - run.getTimestamp() < 10 * 60 * 1000) message("The game stopped", text);
     }
     private static void refresh() {
         LauncherActivity launcher = visible.get();
@@ -156,16 +195,31 @@ public final class LauncherActivity extends Activity {
         WorkService.start(getApplicationContext(), status);
         return true;
     }
+    private void stopWork() {
+        if (worker == null) return;
+        workStatus = "Stopping…";
+        if (copying != null) copying.cancel();
+        worker.interrupt();
+        worker = null;
+        update();
+    }
     private static void progress(String status) {
         MAIN.post(() -> {
+            if (worker == null && "Stopping…".equals(workStatus)) return;
             workStatus = status;
             WorkService.progress(status);
             refresh();
         });
     }
-    private static void finishWork(String status, String title, String details) {
+    private static void finishWork(String status, String title, String details) { finishWork(null, status, title, details, null); }
+    // `done`: what a player in another app is told when it went well (null: nothing).
+    private static void finishWork(Context app, String status, String title, String details, String done) {
         MAIN.post(() -> {
             WorkService.stop();
+            worker = null;
+            copying = null;
+            if (app != null && visible.get() == null && (title != null || done != null))
+                WorkService.done(app, title != null ? title : app.getString(R.string.app_name), title != null ? details : done);
             workStatus = null;
             resultStatus = status;
             errorTitle = title;
@@ -270,17 +324,21 @@ public final class LauncherActivity extends Activity {
     private void update() {
         choose.setEnabled(workStatus == null);
         log.setEnabled(workStatus == null);
+        backUp.setEnabled(workStatus == null);
+        restore.setEnabled(workStatus == null);
+        stop.setVisibility(worker != null ? android.view.View.VISIBLE : android.view.View.GONE);
         if (workStatus != null) {
             choose.setText("Choose game folder");
             play.setEnabled(false);
             status.setText(workStatus);
             return;
         }
-        boolean supported = hasVulkan13();
+        int vulkan = vulkanVersion();
+        boolean supported = VulkanSupport.enough(vulkan);
         File disc = gameFolder(this);
         boolean imported = DiscImport.complete(disc.toPath());
         boolean ready = imported && DeviceBuild.ready(this, disc);
-        status.setText(resultStatus != null ? resultStatus : !supported ? "This device needs a Vulkan 1.3 driver to play."
+        status.setText(resultStatus != null ? resultStatus : !supported ? VulkanSupport.status(vulkan)
             : ready && gameStopped ? "The game stopped unexpectedly. Save the latest game session log for details."
             : ready ? "Ready to play" : imported ? "Ready to build on this device" : "Choose your disc folder to get started");
         choose.setText(imported ? "Change game folder" : "Choose game folder");
@@ -290,82 +348,110 @@ public final class LauncherActivity extends Activity {
     private void buildGame() {
         if (!beginWork("Preparing the build…")) return;
         Context context = getApplicationContext();
-        new Thread(() -> {
+        worker = new Thread(() -> {
             try {
+                String problem = Room.problem("the build", DeviceBuild.spaceNeeded(context), freeSpace(context, context.getFilesDir()));
+                if (problem != null) throw new IOException(problem);
                 DeviceBuild.build(context, LauncherActivity::progress);
-                finishWork(null, null, null);
+                finishWork(context, null, null, null, "The game is built and ready to play.");
             } catch (Exception e) {
-                finishWork(null, "Could not build the game", e.toString());
+                if (stopped(e)) finishWork("The build was stopped. It goes on from there when you build again.", null, null);
+                else finishWork(context, null, "Could not build the game", Room.explain(e), null);
             }
-        }, "game-build").start();
+        }, "game-build");
+        worker.start();
+        update();
     }
 
+    // Whether the player's Stop ended it.
+    private static boolean stopped(Throwable e) {
+        return e instanceof InterruptedException || e instanceof java.io.InterruptedIOException
+            || e instanceof java.nio.channels.ClosedByInterruptException || e instanceof android.os.OperationCanceledException;
+    }
+    // What can be written beside `folder`, with what Android can free from other apps' caches; 0 where it doesn't say.
+    private static long freeSpace(Context context, File folder) {
+        long now = folder.getUsableSpace();
+        try {
+            StorageManager storage = context.getSystemService(StorageManager.class);
+            return Math.max(now, storage.getAllocatableBytes(storage.getUuidForPath(folder)));
+        } catch (IOException | RuntimeException e) {
+            return now;
+        }
+    }
+    // Has Android free it, where less than that is free at once.
+    private static void makeRoom(Context context, File folder, long bytes) {
+        if (bytes <= 0 || folder.getUsableSpace() >= bytes) return;
+        try {
+            StorageManager storage = context.getSystemService(StorageManager.class);
+            storage.allocateBytes(storage.getUuidForPath(folder), bytes);
+        } catch (IOException | RuntimeException e) {
+            android.util.Log.w("QilinLauncher", "Android couldn't make room", e);  // (the copy says so if it runs out)
+        }
+    }
     private void message(String title, String text) {
         if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
-    // Copy the chosen tree with one directory cursor open at a time. Skip hidden entries and names with separators.
-    private static long copyTree(Context context, Uri tree, String id, Path into, byte[] buffer) throws IOException {
-        final class Folder {
-            final String id;
-            final Path path;
-            final Folder parent;
-
-            Folder(String id, Path path, Folder parent) {
-                this.id = id;
-                this.path = path;
-                this.parent = parent;
-            }
-        }
-        ArrayDeque<Folder> pending = new ArrayDeque<>();
-        pending.push(new Folder(id, into, null));
-        long copied = 0;
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE };
-        while (!pending.isEmpty()) {
-            Folder folder = pending.pop();
-            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder.id);
-            try (Cursor c = context.getContentResolver().query(children, columns, null, null, null)) {
-                if (c == null) throw new IOException("Cannot read " + folder.path.getFileName() + ".");
-                while (c.moveToNext()) {
-                    String child = c.getString(0), name = c.getString(1), mime = c.getString(2);
-                    if (name == null || name.isEmpty() || name.startsWith(".") || name.contains("/")) continue;
-                    Path target = folder.path.resolve(name);
-                    if (Document.MIME_TYPE_DIR.equals(mime)) {
-                        for (Folder parent = folder; parent != null; parent = parent.parent) {
-                            if (parent.id.equals(child)) throw new IOException("A folder points back to one of its parents: " + name);
-                        }
-                        Files.createDirectory(target);
-                        pending.push(new Folder(child, target, folder));
-                        continue;
+    private boolean gameRunning() {
+        List<ActivityManager.RunningAppProcessInfo> all = getSystemService(ActivityManager.class).getRunningAppProcesses();
+        if (all != null)
+            for (ActivityManager.RunningAppProcessInfo process : all)
+                if (process.processName.endsWith(":game")) return true;
+        return false;
+    }
+    // The saves' zip written to the file chosen, or read from it.
+    private void moveSaves(Uri uri, boolean back) {
+        if (back && gameRunning()) { message("The game is running", "Leave the game first, then restore your saves."); return; }
+        if (!beginWork(back ? "Restoring your saves…" : "Backing up your saves…")) return;
+        Context context = getApplicationContext();
+        new Thread(() -> {
+            File home = SaveBackup.home(context.getFilesDir());
+            try {
+                if (back) {
+                    try (InputStream in = context.getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("Cannot open the chosen file.");
+                        SaveBackup.restore(home, in);
                     }
-                    try (InputStream in = context.getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, child));
-                         OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-                        if (in == null) throw new IOException("Cannot open " + name);
-                        int n;
-                        long shown = copied / (64L << 20);
-                        while ((n = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, n);
-                            copied += n;
-                            if (copied / (64L << 20) != shown) {
-                                shown = copied / (64L << 20);
-                                progress("Preparing your game… " + (copied >> 20) + " MB copied");
-                            }
-                        }
+                    finishWork("Your saves are restored.", null, null);
+                } else {
+                    // Made here first: a save that can't be read, or no room, would end the backup after the file chosen,
+                    // often the last backup, had been emptied for it.
+                    File made = new File(context.getCacheDir(), "saves.zip");
+                    try {
+                        try (OutputStream out = Files.newOutputStream(made.toPath())) { SaveBackup.write(home, out); }
+                        try (OutputStream out = openOutput(context, uri)) { Files.copy(made.toPath(), out); }
+                    } finally {
+                        Files.deleteIfExists(made.toPath());
                     }
+                    finishWork("Your saves are backed up. Keep a copy of the file somewhere other than this device.", null, null);
                 }
+            } catch (Exception e) {
+                finishWork(null, back ? "Could not restore the saves" : "Could not back up the saves", String.valueOf(e.getMessage()));
             }
+        }, "saves").start();
+    }
+    private static OutputStream openOutput(Context context, Uri uri) throws IOException {
+        // "wt" empties a file chosen over an old one; a provider that refuses that mode is given "w".
+        OutputStream opened;
+        try {
+            opened = context.getContentResolver().openOutputStream(uri, "wt");
+        } catch (IllegalArgumentException | UnsupportedOperationException | java.io.FileNotFoundException refused) {
+            opened = context.getContentResolver().openOutputStream(uri, "w");
         }
-        return copied;
+        if (opened == null) throw new IOException("Cannot write the chosen file.");
+        return opened;
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request < IMPORT || request > EXPORT_PREVIOUS_GAME_LOG ||
-                result != RESULT_OK || data == null || data.getData() == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == BACK_UP || request == RESTORE) { moveSaves(data.getData(), request == RESTORE); return; }
+        if (request < IMPORT || request > EXPORT_PREVIOUS_GAME_LOG) return;
         if (!beginWork(request == IMPORT ? "Copying the game…" : "Exporting log…")) return;
         Uri uri = data.getData();
         Context context = getApplicationContext();
         File sourceLog = request == IMPORT ? null : logFile(request);
-        new Thread(() -> {
+        CancellationSignal signal = new CancellationSignal();
+        Thread copy = new Thread(() -> {
             try {
                 if (request == IMPORT) {
                     Path disc = discDestination(context).toPath();
@@ -373,7 +459,14 @@ public final class LauncherActivity extends Activity {
                     DiscImport.remove(temporary);
                     Files.createDirectory(temporary);
                     try {
-                        copyTree(context, uri, DocumentsContract.getTreeDocumentId(uri), temporary, new byte[1024 * 1024]);
+                        String folder = DocumentsContract.getTreeDocumentId(uri);
+                        progress("Looking through the folder…");
+                        long size = DocumentTree.size(context.getContentResolver(), uri, folder);
+                        String problem = Room.problem("the copy of the disc", size, freeSpace(context, temporary.toFile()));
+                        if (problem != null) throw new IOException(problem);
+                        makeRoom(context, temporary.toFile(), size);
+                        DocumentTree.copy(context.getContentResolver(), uri, folder, temporary, signal,
+                            copied -> progress("Preparing your game… " + (copied >> 20) + (size >= copied ? " of " + (size >> 20) : "") + " MB copied"));
                         if (!DiscImport.complete(temporary))
                             throw new IOException("The disc folder needs PS3_GAME/USRDIR/EBOOT.elf and both PS3 fonts "
                                 + "(SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF) in dev_flash/data/font.");
@@ -388,23 +481,22 @@ public final class LauncherActivity extends Activity {
                         throw failure;
                     }
                 } else {
-                    // "wt" empties a file chosen over an old one; a provider that refuses that mode is given "w".
-                    OutputStream opened;
-                    try {
-                        opened = context.getContentResolver().openOutputStream(uri, "wt");
-                    } catch (IllegalArgumentException | UnsupportedOperationException | java.io.FileNotFoundException refused) {
-                        opened = context.getContentResolver().openOutputStream(uri, "w");
-                    }
-                    try (OutputStream out = opened; InputStream in = new FileInputStream(sourceLog)) {
-                        if (out == null) throw new IOException("Cannot write the log.");
+                    try (OutputStream out = openOutput(context, uri); InputStream in = new FileInputStream(sourceLog)) {
                         byte[] buffer = new byte[65536]; int n;
                         while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
                     }
                 }
-                finishWork(null, null, null);
+                finishWork(request == IMPORT ? context : null, null, null, null, "The disc is copied. The game can be built now.");
             } catch (Exception e) {
-                finishWork(null, "Could not complete the copy", e.toString());
+                if (request == IMPORT && stopped(e)) finishWork("The copy was stopped.", null, null);
+                else finishWork(request == IMPORT ? context : null, null, "Could not complete the copy", Room.explain(e), null);
             }
-        }, "disc-copy").start();
+        }, "disc-copy");
+        if (request == IMPORT) {
+            worker = copy;
+            copying = signal;
+        }
+        copy.start();
+        update();
     }
 }

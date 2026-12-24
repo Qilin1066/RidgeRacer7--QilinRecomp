@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
-#include <sstream>
+#include <map>
+#include <mutex>
 #include <set>
+#include <sstream>
 #include <system_error>
 
 #include "qilin/host/cache_file.hpp"
@@ -60,6 +62,8 @@ constexpr PadName kPadNames[] = {
     {"Back", "Pad Back", host::kPadBack}, {"Guide", "Pad Guide", host::kPadGuide},
     {"LB", "Pad LB", host::kPadLB},       {"RB", "Pad RB", host::kPadRB},        {"LT", "Pad LT", host::kPadLT},
     {"RT", "Pad RT", host::kPadRT},       {"L3", "Pad L3", host::kPadL3},        {"R3", "Pad R3", host::kPadR3},
+    {"Misc", "Pad Share", host::kPadMisc}, {"P1", "Pad paddle P1", host::kPadP1}, {"P2", "Pad paddle P2", host::kPadP2},
+    {"P3", "Pad paddle P3", host::kPadP3}, {"P4", "Pad paddle P4", host::kPadP4}, {"Touchpad", "Pad touchpad", host::kPadTouchpad},
 };
 
 // SDL names containing the settings file's list separator or comment marker.
@@ -97,7 +101,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
                 b = {Binding::kPad, p.bit, {}};
                 return true;
             }
-        why = "'" + name + "' isn't a pad button (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3)";
+        why = "'" + name + "' isn't a pad button (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3 Misc P1 P2 P3 P4 Touchpad)";
         return false;
     }
     if (kind == "key") {
@@ -461,8 +465,8 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
-        // (stick_deadzone too, the one setting of [controls] that isn't a control: set twice, the last one was taken unsaid.)
-        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone")) {
+        // (stick_deadzone and pause_on_disconnect too, the settings of [controls] that aren't controls: set twice, the last one was taken unsaid.)
+        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect")) {
             setting = section + "." + name;
             if (scalar_seen.contains(setting)) return fail("'" + name + "' is set twice");
         }
@@ -495,6 +499,26 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(s.window_width, 0, 8192)) return false;
             } else if (name == "window_height") {
                 if (!number(s.window_height, 0, 8192)) return false;
+            } else if (name == "window_x" || name == "window_y") {
+                int& to = name == "window_x" ? s.window_x : s.window_y;
+                if (v == "center") {
+                    to = kWindowCentered;
+                } else {
+                    // A whole number, maybe negative (a display left of or above the main one).
+                    const bool negative = !v.empty() && v.front() == '-';
+                    const std::string digits = negative ? v.substr(1) : v;
+                    bool good = !digits.empty() && digits.size() <= 5;
+                    int x = 0;
+                    for (char ch : digits) good = good && std::isdigit(static_cast<unsigned char>(ch)), x = x * 10 + (ch - '0');
+                    if (!good || x > 32767) return fail(name + " is center or a whole number from -32767 to 32767");
+                    to = negative ? -x : x;
+                }
+            } else if (name == "window_maximized") {
+                if (!boolean(s.window_maximized)) return false;
+            } else if (name == "pause_unfocused") {
+                if (!boolean(s.pause_unfocused)) return false;
+            } else if (name == "pause_asleep") {
+                if (!boolean(s.pause_asleep)) return false;
             } else if (name == "scaling") {
                 if (v == "integer") s.scaling = host::Scaling::integer;
                 else if (v == "fit") s.scaling = host::Scaling::fit;
@@ -568,7 +592,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
-                            "' (fullscreen monitor window_width window_height scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
+                            "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
                             "variable_refresh gpu "
                             "performance_overlay)");
             }
@@ -618,6 +642,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             if (!number(s.stick_deadzone, 0, 50)) return false;
             return true;
         }
+        if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
@@ -713,6 +738,14 @@ std::string settings_text(const Settings& s) {
         "# The window's size as last left, in the desktop's units (0: 1280 by 720; fitted to the display).\n"
         "window_width = " + std::to_string(s.window_width) + "\n"
         "window_height = " + std::to_string(s.window_height) + "\n"
+        "# Its place on the desktop (center, or the top left corner's), and whether it was maximized.\n"
+        "window_x = " + (s.window_x == kWindowCentered ? std::string("center") : std::to_string(s.window_x)) + "\n"
+        "window_y = " + (s.window_y == kWindowCentered ? std::string("center") : std::to_string(s.window_y)) + "\n"
+        "window_maximized = " + b(s.window_maximized) + "\n"
+        "# pause_unfocused: pause the game while another window has the focus (it goes on when this one has it again).\n"
+        "# pause_asleep: after the computer slept, the settings menu is open and the game waits.\n"
+        "pause_unfocused = " + b(s.pause_unfocused) + "\n"
+        "pause_asleep = " + b(s.pause_asleep) + "\n"
         "# The picture's size: integer (whole multiples of the game's, the sharpest), fit (the largest that\n"
         "# keeps its shape) or stretch (the whole window). smooth: filtered; false: nearest pixel.\n"
         "scaling = " + scaling_name(s.scaling) + "\n"
@@ -779,14 +812,17 @@ std::string settings_text(const Settings& s) {
         "[controls]\n"
         "# The sticks' dead zone: this much of their travel from the centre, 0 to 50, reads as the centre.\n"
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
+        "# pause_on_disconnect: the settings menu opens, pausing the game, when a controller is unplugged or its battery ends.\n"
+        "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
         "# The DualShock 3. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
-        "#                 Guide LB RB LT RT L3 R3 (LT and RT give L2 and R2 their pressure: the brake and throttle in the game's controller configurations D and E)\n"
+        "#                 Guide LB RB LT RT L3 R3 Misc (Share) P1 P2 P3 P4 (paddles) Touchpad (LT and RT give L2 and R2 their pressure: the brake and throttle in the game's controller configurations D and E)\n"
         "#   key:<name>    a key, as SDL names it: A-Z, 0-9, Up, Down, Left, Right, Space, Return, Backspace,\n"
         "#                 Tab, Left Shift, Keypad 8 ... (not Escape, F1, F3, F9 or F11: they're the program's)\n"
         "#                 Use comma, keypad comma, hash or keypad hash for the corresponding punctuation keys.\n"
         "#   mouse         the mouse's left button\n"
+        "# A steering wheel's pedals need no line here: they accelerate and brake in every configuration of the game's.\n"
         "# The face buttons are where they sit on the DualShock: cross at the bottom (an Xbox pad's A), circle on\n"
         "# the right (B). A controller's sticks are the DualShock's sticks; the left_stick_ and right_stick_ lines\n"
         "# are keys for them, each pushing its stick all the way.\n";
@@ -822,8 +858,75 @@ std::string settings_text(const Settings& s) {
 
 std::filesystem::path settings_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.ini"; }
 
+// Each settings file's bytes as this program last read or wrote them, to tell another program's change.
+static std::mutex g_seen_mutex;
+static std::map<std::filesystem::path, std::string> g_seen;
+
+static bool file_bytes(const std::filesystem::path& file, std::string& bytes) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return false;
+    bytes.clear();
+    char block[4096];
+    while (in.read(block, sizeof block)) bytes.append(block, sizeof block);
+    bytes.append(block, static_cast<size_t>(in.gcount()));
+    return in.eof() && !in.bad();
+}
+
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
-    return host::cache_file::write(settings_file(folder), settings_text(s));
+    const std::filesystem::path file = settings_file(folder);
+    const std::string text = settings_text(s);
+    const std::lock_guard lock(g_seen_mutex);
+    std::string there;
+    if (file_bytes(file, there)) {
+        if (there == text) {  // (nothing to write: no sync of the disk for a menu opened and closed)
+            g_seen[file] = text;
+            return true;
+        }
+        // Edited by hand while the game ran: the menu's save wrote over the player's changes with nothing said.
+        if (const auto at = g_seen.find(file); at != g_seen.end() && at->second != there) {
+            std::filesystem::path aside = file;
+            aside += ".edited";
+            const bool kept = host::cache_file::write(aside, there);
+            qilin::rt::log("settings: %s was changed by another program while the game ran: %s", qilin::utf8_path(file).c_str(),
+                           kept ? "that version is kept as ridgeracer7.ini.edited" : "that version couldn't be kept (a full disk?)");
+        }
+    }
+    if (!host::cache_file::write(file, text)) return false;
+    g_seen[file] = text;
+    return true;
+}
+
+std::vector<std::string> settings_changed(const Settings& s) {
+    // (Not the names of the player's own things: a display's, a sound device's, theirs; nor the window's place.)
+    static const std::set<std::string> kPrivate = {"monitor", "device", "nickname", "user_name", "window_x", "window_y"};
+    const auto lines = [](const Settings& of) {
+        std::vector<std::pair<std::string, std::string>> out;
+        std::istringstream in(settings_text(of));
+        std::string section;
+        for (std::string line; std::getline(in, line);) {
+            if (line.empty() || line.front() == '#') continue;
+            if (line.front() == '[') { section = line; continue; }
+            if (const size_t eq = line.find(" ="); eq != std::string::npos)
+                out.emplace_back(line.substr(0, eq), trim(line.substr(eq + 2)));
+        }
+        return out;
+    };
+    std::vector<std::string> out;
+    const auto now = lines(s), usual = lines(default_settings());  // (the same names in the same order)
+    for (size_t i = 0; i < now.size() && i < usual.size(); ++i)
+        if (now[i].second != usual[i].second && !kPrivate.contains(now[i].first)) out.push_back(now[i].first + " = " + now[i].second);
+    return out;
+}
+
+std::string lower_render_resolution(const std::filesystem::path& folder) {
+    std::string bytes;
+    if (!file_bytes(settings_file(folder), bytes)) return {};
+    std::vector<std::string> errors;
+    Settings s = parse_settings_keeping_going(settings_text_from_file(bytes), errors);
+    if (!errors.empty() || s.render_resolution <= 1) return {};
+    --s.render_resolution;
+    if (!save_settings(folder, s)) return {};
+    return "The next start draws at " + std::to_string(s.render_resolution) + "x the game's resolution, which needs less.";
 }
 
 float fsr3_ratio(const Settings& s) {
@@ -896,6 +999,10 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         }
     }
     if (read) {
+        const std::lock_guard lock(g_seen_mutex);
+        g_seen[file] = raw;
+    }
+    if (read) {
         Settings s;
         std::string error;
         if (parse_settings(text, s, error)) {
@@ -938,7 +1045,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
                          "check that your user may read it, or move it away to start again with the defaults",
                          name.c_str(), reason.c_str());
     }
-    const Settings s = default_settings();
+    Settings s = default_settings();
+    s.first_start = true;
     // A folder that can't be written (read-only, full) needn't stop the game: the defaults, said so.
     if (!save_settings(folder, s))
         qilin::rt::log("settings: %s can't be written (a read-only or full folder?): playing with the defaults, and changes "
@@ -971,8 +1079,8 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     const auto trigger = [](float value) { return std::isfinite(value) && value > kHeld ? std::min(value, 1.0f) : 0.0f; };
     const float left_pull = trigger(in.left_trigger), right_pull = trigger(in.right_trigger);
     const uint32_t pressed_triggers = (left_pull > 0 ? host::kPadLT : 0u) | (right_pull > 0 ? host::kPadRT : 0u);
-    // How far each control is pressed, 0 to 1.
-    const auto amount = [&](unsigned c) {
+    // How far its bound inputs press each control, 0 to 1.
+    const auto bound = [&](unsigned c) {
         const ControlTable::Entry& e = t.entries[c];
         if (e.pad & in.buttons & ~kTriggers) return 1.0f;
         if (e.mouse && (in.buttons & host::kPadClick)) return 1.0f;
@@ -981,6 +1089,14 @@ PadState compose(const ControlTable& t, const HostInput& in) {
                 if (in.key_down(code)) return 1.0f;
         if (!(e.pad & pressed_triggers)) return 0.0f;
         return std::max((e.pad & host::kPadLT) ? left_pull : 0.0f, (e.pad & host::kPadRT) ? right_pull : 0.0f);
+    };
+    // A wheel's pedals: the game reads no pedal, so they press whichever buttons its configuration has for them.
+    const GameLayout& layout = layout_of(in.game_config);
+    const float gas = trigger(in.gas), brake = trigger(in.brake);
+    // How far each control is pressed, 0 to 1.
+    const auto amount = [&](unsigned c) {
+        const float pedal = c == static_cast<unsigned>(layout.accelerate) ? gas : c == static_cast<unsigned>(layout.brake) ? brake : 0.0f;
+        return std::max(pedal, bound(c));
     };
     PadState pad;
     for (unsigned c = 0; c < kButtonCount; ++c) {

@@ -31,6 +31,9 @@ struct InputCheck {
     int code = -1;                   // identify's exit code (0, 3 or 2), -1 when it didn't answer
 };
 
+// What a file browser leaves in a folder it opened (Finder's .DS_Store and ._ files, Explorer's
+// desktop.ini and Thumbs.db): not the disc's, so not part of what an unpacked disc is.
+bool browser_clutter(const std::filesystem::path& file);
 // Whether `path` has one of game.txt's extensions (any, if it names none).
 bool input_name_ok(const Kit& kit, const std::filesystem::path& path);
 
@@ -43,6 +46,7 @@ std::optional<std::filesystem::path> input_folder_for(const Kit& kit, const std:
 // Runs game.txt's `identify` on `input` (in work/, its answer kept in
 // work/logs/identify.json). A disc image of a kit with dolphin_images is
 // given to identify too (it may read the image's header: refused_image).
+// `cancel`: the player's Stop ends identify (not ok, kPreparationStopped).
 InputCheck check_input(const Kit& kit, const std::filesystem::path& input, const std::atomic<bool>* cancel = nullptr);
 
 // Which of a download's games `input` is (several games, or one): each
@@ -57,15 +61,18 @@ struct Routed {
     int game = -1;
     InputCheck check;
 };
-Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path& input, int preferred = -1);
+Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path& input, int preferred = -1,
+                      const std::atomic<bool>* cancel = nullptr);
 // A disc image (dolphin_images) before Dolphin unpacks it, which takes
 // minutes and needs Dolphin: identify reads its header where it can (disc ID,
 // region, revision, format), and an image that every game of `kits` says is
 // readable but not its own (exit 3) is refused at once with what it is.
 // Nothing when any game takes it, or when its header can't be read (a
 // compressed image, or a recompiler that reads only folders): then it is
-// unpacked and the folder identified as before.
-std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const std::filesystem::path& image, int preferred = -1);
+// unpacked and the folder identified as before. With identify_images, any file:
+// what identify can't read as a disc image (exit 2) is refused with its words too.
+std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const std::filesystem::path& image, int preferred = -1,
+                                        const std::atomic<bool>* cancel = nullptr);
 
 // The message for a dropped disc that none of `kits` builds from, given
 // what one game's identify said it is (title, id, version); `kind` what

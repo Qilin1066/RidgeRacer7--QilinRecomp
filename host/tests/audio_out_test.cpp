@@ -93,6 +93,21 @@ int main() {
         check(out.playing() && out.device().empty(), "a device that isn't connected: the system's default");
     }
     {
+        // The menu's list of devices starts and stops SDL's sound while outputs open and close on another thread.
+        std::atomic<bool> stop{false};
+        std::thread lister([&] {
+            while (!stop.load()) (void)AudioOut::playback_devices();
+        });
+        bool all = true;
+        for (int i = 0; i < 10; ++i) {
+            AudioOut out(48000);
+            all &= out.playing();
+        }
+        stop = true;
+        lister.join();
+        check(all, "outputs open while another thread lists the devices");
+    }
+    {
         AudioOut out(48000);
         out.put(block.data(), kBlock);
         std::atomic<bool> coherent{true}, underrun{false};
@@ -201,9 +216,11 @@ int main() {
         check(out.playing() && out.take_notes().empty(), "a playing device isn't taken for lost");
         out.stop_device_for_test();
         std::vector<std::string> notes;
-        for (int i = 0; i < 800 && notes.empty(); ++i) {
+        for (int i = 0; i < 800 && !said(notes, "playing again"); ++i) {  // (the next is opened on a thread of its own)
+            const Uint64 before = SDL_GetTicks();
             out.put(nullptr, 0);
-            notes = out.take_notes();
+            if (SDL_GetTicks() - before > 1000) ++g_failures, std::puts("FAIL a put waited for the device to open");
+            for (std::string& note : out.take_notes()) notes.push_back(std::move(note));
             SDL_Delay(5);
         }
         check(said(notes, "stopped taking sound"), "a device that goes silent is noticed within a few seconds");
@@ -245,6 +262,7 @@ int main() {
         }
         check(said(notes, "was disconnected"), "a device SDL says was removed is noticed at once, though it still asks");
         check(said(notes, "playing again") && out.playing(), "and another is opened in its place");
+        out.take_notes();
         if (out.stream_device_for_test() != device) {
             SDL_PushEvent(&removed);
             out.put(block.data(), kBlock);

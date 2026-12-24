@@ -19,7 +19,8 @@ import android.os.PowerManager;
 // Everything here runs on the main thread (LauncherActivity's beginWork, progress and finishWork).
 public final class WorkService extends Service {
     private static final String CHANNEL = "work";
-    private static final int NOTIFICATION = 1;
+    private static final String DONE_CHANNEL = "done";
+    private static final int NOTIFICATION = 1, DONE = 2;
     private static WorkService running;
     private static boolean wanted;
     private static String text = "";
@@ -47,6 +48,26 @@ public final class WorkService extends Service {
         if (running != null) running.end();
         // (Not started yet: onStartCommand ends it at once, after the startForeground Android requires.)
     }
+    // How the work ended, for a player in another app: the notification of its progress went without a word, after what may
+    // be an hour's build. (Android drops it where notifications aren't allowed.)
+    static void done(Context app, String title, String what) {
+        NotificationManager notifications = app.getSystemService(NotificationManager.class);
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, "Finished", NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle(title)
+            .setContentText(what)
+            .setStyle(new Notification.BigTextStyle().bigText(what))
+            .setContentIntent(open(app))
+            .setAutoCancel(true)
+            .build());
+    }
+    static void seen(Context app) { app.getSystemService(NotificationManager.class).cancel(DONE); }
+
+    private static PendingIntent open(Context context) {
+        Intent open = new Intent(context, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_IMMUTABLE);
+    }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
@@ -65,14 +86,13 @@ public final class WorkService extends Service {
         return START_NOT_STICKY;
     }
     private Notification notification() {
-        Intent open = new Intent(this, LauncherActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(text.isEmpty() ? "Working…" : text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(open(this))
             .build();
     }
     private void show() { getSystemService(NotificationManager.class).notify(NOTIFICATION, notification()); }

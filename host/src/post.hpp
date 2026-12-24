@@ -61,6 +61,9 @@ private:
     VkDescriptorSet fsr_sets_[2] = {};
     Image fsr_images_[2];
     VkImageView fsr_source_ = VK_NULL_HANDLE;
+    // The picture's size SMAA's, and FSR's, images were refused memory at: left off until it is another, or it is turned off
+    // and on again.
+    uint32_t smaa_short_w_ = 0, smaa_short_h_ = 0, fsr_short_w_ = 0, fsr_short_h_ = 0;
     // The next record().
     bool smaa_ = false, fsr_ = false;
     uint32_t w_ = 0, h_ = 0;

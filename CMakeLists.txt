@@ -172,7 +172,25 @@ enable_testing()
     target_link_libraries(qilin_cache_file_test PRIVATE qilin_warnings)
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
+# A steering wheel's layout, the sound's cushion and the controller's way into the menu: no window, no device.
+foreach(name wheel audio_cushion menu_shortcut)
+    add_executable(qilin_${name}_test host/tests/${name}_test.cpp)
+    target_include_directories(qilin_${name}_test PRIVATE host/include)
+    target_link_libraries(qilin_${name}_test PRIVATE qilin_warnings)
+    add_test(NAME qilin_${name}_test COMMAND qilin_${name}_test)
+endforeach()
+
 find_package(Threads REQUIRED)
+# How the runtime stops, and the memory and threads it asks for again.
+add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
+target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
+set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 30)
+# The guest's clock: time the computer slept left out of it.
+add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
+target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_guest_clock_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_guest_clock_test COMMAND ridgeracer7_guest_clock_test)
 add_executable(ridgeracer7_trace_test ridgeracer7/tests/trace_test.cpp ridgeracer7/src/trace.cpp host/src/cache_file.cpp)
 target_include_directories(ridgeracer7_trace_test PRIVATE recomp/src ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_trace_test PRIVATE qilin_rt qilin_game qilin_warnings Threads::Threads)
@@ -341,6 +359,10 @@ qilin_cli_test(qilin_extract_without_out 2 "needs --out" extract no-such-image.i
 qilin_cli_test(qilin_extract_missing 1 "isn't a file" extract no-such-image.iso --out no-such-folder)
 qilin_cli_test(qilin_identify_bad_argument 2 "ok.: false.*run wrongly: unknown argument --nonsense" identify no-such-folder --json --nonsense)
 
+# The pinned sources' downloads (cmake/pinned_sources.cmake), with files of this computer: tried again, checked, stopped.
+add_test(NAME qilin_pinned_sources_test COMMAND ${CMAKE_COMMAND} "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/pinned-sources-test"
+         -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pinned_sources_test.cmake)
+
 # ---- The game ----
 # Its machine (memory, the first thread, the boundary with the system) is
 # built always, so that CI compiles it. The executable itself needs the lifted
@@ -466,6 +488,12 @@ if(QILIN_HOST)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
+    # The host layer's small rules: names, Linux's device list, turned screens, FSR 3's needs. No window, no GPU.
+    add_executable(qilin_host_rules_test host/tests/host_rules_test.cpp)
+    target_include_directories(qilin_host_rules_test PRIVATE host/include host/src ridgeracer7/src)
+    target_link_libraries(qilin_host_rules_test PRIVATE qilin_volk qilin_warnings)
+    add_test(NAME qilin_host_rules_test COMMAND qilin_host_rules_test)
+
     # A controller reaches the game (SDL's virtual gamepad). Needs a window:
     # skips where there's no display (CI's Linux jobs run it under Xvfb, required).
     add_executable(qilin_padtest host/tests/padtest.cpp)
@@ -574,6 +602,7 @@ set_tests_properties(ridgeracer7_film_test PROPERTIES TIMEOUT 20)
 add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
     ridgeracer7/src/audio.cpp
+    ridgeracer7/src/computer.cpp
     ridgeracer7/src/fault.cpp
     ridgeracer7/src/font.cpp
     ridgeracer7/src/fs.cpp

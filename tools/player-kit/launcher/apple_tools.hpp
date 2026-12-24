@@ -29,13 +29,15 @@ constexpr int kOldestAppleClang = 16;
 int apple_clang_major(std::string_view version_text);
 
 struct AppleToolsCheck {
-    enum class Result { Ready, Missing, Licence, TooOld, Broken };
+    // Moved: the folder macOS looks in is gone. Unknown: it couldn't be asked.
+    enum class Result { Ready, Missing, Moved, Licence, TooOld, Broken, Unknown };
     Result result = Result::Broken;
     std::string message;  // plain words for the player (empty when Ready)
 };
 
-// Runs `xcode-select -p`, then the kit's compiler with --version.
-AppleToolsCheck check_apple_tools(const Kit& kit);
+// Runs `xcode-select -p`, then the kit's compiler with --version. `cancel`
+// ends them: Apple's tools can wait for good (a network drive that is gone).
+AppleToolsCheck check_apple_tools(const Kit& kit, const std::atomic<bool>* cancel = nullptr);
 
 // What the game is started with so that its Vulkan loader (volk) and SDL
 // both load the app's own MoltenVK, the same library: SDL from the path
@@ -53,11 +55,14 @@ public:
     ~AppleTools();
 
     // Whether the compiler is known to be ready. If not, `then` is kept and
-    // run by draw() (on the main thread) as soon as it is.
-    bool ready(const Kit& kit, std::function<void()> then);
+    // run by draw() (on the main thread) as soon as it is, or `given_up` when
+    // the player goes back instead.
+    bool ready(const Kit& kit, std::function<void()> then, std::function<void()> given_up);
     // Draws what's missing and its buttons (Dear ImGui, in the current
     // window) while a build waits; true if it drew, false if nothing waits.
     bool draw(const Kit& kit);
+    // The window is closing: ends a check and waits for it.
+    void stop();
 
 private:
     enum class State { Unknown, Checking, Done };
@@ -65,10 +70,13 @@ private:
     std::mutex mutex_;
     AppleToolsCheck last_;              // the check's result (State::Done)
     std::function<void()> then_;        // the build waiting for the compiler
+    std::function<void()> given_up_;    // what is done when it waits no more
+    std::atomic<bool> cancel_{false};   // the check running isn't wanted any more
     std::thread worker_;
     std::string install_error_;
 
     void start_check(const Kit& kit);
+    void give_up();
 };
 
 }  // namespace qilin::launcher

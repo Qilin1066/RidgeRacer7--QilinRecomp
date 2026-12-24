@@ -20,6 +20,7 @@
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace rr7 {
 
@@ -144,7 +145,7 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
     return true;
 }
 
-TexturePacks::TexturePacks() : thread_([this] { run(); }) {}
+TexturePacks::TexturePacks() : thread_(qilin::rt::needed_thread("texture packs", [this] { return std::thread([this] { run(); }); })) {}
 
 TexturePacks::~TexturePacks() {
     {

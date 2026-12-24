@@ -42,6 +42,25 @@ namespace qilin::launcher::ios {
 
 using qilin::launcher::disc_files;
 
+// Whether `text` says `what`, case-blind: Apple's messages change their capitals between versions.
+inline bool says(std::string_view text, std::string_view what) {
+    const auto lower = [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); };
+    return std::search(text.begin(), text.end(), what.begin(), what.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
+}
+
+// The path a tool printed: its last line that is one. What it warns of comes on lines of its own
+// before it (both its streams are read as one text).
+inline std::string printed_path(std::string_view text) {
+    std::string_view found;
+    while (!text.empty()) {
+        const std::size_t nl = text.find('\n');
+        const std::string_view line = trim(text.substr(0, nl));
+        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        if (line.starts_with('/')) found = line;
+    }
+    return std::string(found);
+}
+
 // ---- The iOS kit's layout (Contents/Resources/ios-kit) ----
 
 // Where the parts are, from ios-kit/build-flags.txt's optional keys (the
@@ -107,7 +126,6 @@ public:
         std::string name;
         bool empty = false;
         if (!open_tag(name, empty) || name != "plist") return std::unexpected(std::string("plist: no <plist> element"));
-        if (empty) return std::unexpected(std::string("plist: missing root value"));
         json::Value v;
         if (empty) return std::unexpected(std::string("plist: missing root value"));
         if (!value(v, 0)) return std::unexpected(error_);
@@ -130,18 +148,14 @@ private:
     void space() {
         while (at_ < s_.size() && (s_[at_] == ' ' || s_[at_] == '\t' || s_[at_] == '\n' || s_[at_] == '\r')) ++at_;
     }
-    bool skip_comment() {
-        const auto end = s_.find("-->", at_ + 4);
-        if (end == std::string_view::npos) return stop("unterminated XML comment");
-        at_ = end + 3;
-        return true;
-    }
     // Spaces, comments, <?...?> and <!DOCTYPE ...>.
     void skip_prolog() {
         for (;;) {
             space();
             if (s_.substr(at_, 4) == "<!--") {
-                if (!skip_comment()) { at_ = s_.size(); return; }
+                const std::size_t end = s_.find("-->", at_ + 4);
+                if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
+                at_ = end + 3;
             } else if (s_.substr(at_, 2) == "<?") {
                 const std::size_t end = s_.find("?>", at_ + 2);
                 if (end == std::string_view::npos) { at_ = s_.size(); stop("unterminated XML declaration or comment"); return; }
@@ -196,17 +210,8 @@ private:
             out += static_cast<char>(0x80 | (cp & 0x3F));
         }
     }
-    // Comments can occur between text runs. Keep the whitespace on both sides.
+    // The text up to the next '<', entities decoded.
     bool text(std::string& out) {
-        for (;;) {
-            if (!text_run(out)) return false;
-            if (s_.substr(at_, 4) != "<!--") return true;
-            if (!skip_comment()) return false;
-        }
-    }
-
-    // A run up to the next markup, with entities decoded.
-    bool text_run(std::string& out) {
         const std::size_t end = s_.find('<', at_);
         if (end == std::string_view::npos) return stop("text that never ends");
         const std::string_view raw = s_.substr(at_, end - at_);
@@ -402,6 +407,17 @@ inline std::optional<std::int64_t> parse_iso8601(std::string_view s) {
     return days * 86400 + static_cast<std::int64_t>(*h) * 3600 + static_cast<std::int64_t>(*mi) * 60 + *sec - offset;
 }
 
+// "Saturday 5 December 2026 at 14:03" (English whatever the system's language: the window
+// translates it with the sentence it stands in). As std::tm counts: months and weekdays from 0.
+inline std::string date_text(int year, int month, int day, int weekday, int hour, int minute) {
+    static constexpr const char* days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static constexpr const char* months[] = {"January", "February", "March", "April", "May", "June",
+                                             "July", "August", "September", "October", "November", "December"};
+    if (weekday < 0 || weekday > 6 || month < 0 || month > 11) return "an unknown date";
+    const auto two = [](int n) { return (n < 10 ? "0" : "") + std::to_string(n); };
+    return std::string(days[weekday]) + " " + std::to_string(day) + " " + months[month] + " " + std::to_string(year) + " at " + two(hour) + ":" + two(minute);
+}
+
 // ---- The provisioning profile ----
 
 struct Profile {
@@ -467,7 +483,20 @@ struct Device {
     // Developer Mode came with iOS 16: before it there is none to turn on.
     bool developer_mode_on() const { return developer_mode == "enabled" || (developer_mode.empty() && os_major() > 0 && os_major() < 16); }
     bool ready() const { return reachable() && paired() && developer_mode_on(); }
+    // Older than `oldest` (oldest_ios); a version that isn't known isn't.
+    bool too_old(int oldest) const { return os_major() > 0 && os_major() < oldest; }
 };
+
+// The oldest iOS the kit's app runs on, from the target its flags name
+// ("-target arm64-apple-ios16.0"); 0 if they name none.
+inline int oldest_ios(std::string_view cxxflags) {
+    constexpr std::string_view kTarget = "-apple-ios";
+    const std::size_t at = cxxflags.find(kTarget);
+    if (at == std::string_view::npos) return 0;
+    Device target;
+    target.os_version = std::string(cxxflags.substr(at + kTarget.size(), 8));
+    return target.os_major();
+}
 
 // The iPhones and iPads (physical, iOS or iPadOS) in devicectl's JSON;
 // Apple TVs, watches, Vision Pros and simulators are left out.
@@ -518,6 +547,13 @@ inline std::expected<std::vector<Device>, std::string> parse_devices(std::string
     return out;
 }
 
+// The device to install on: the first of `wanted` that is listed, else the first (parse_devices' order).
+inline std::string choose_device(const std::vector<Device>& devices, const std::vector<std::string>& wanted) {
+    for (const std::string& id : wanted)
+        if (std::any_of(devices.begin(), devices.end(), [&](const Device& d) { return d.identifier == id; })) return id;
+    return devices.empty() ? std::string() : devices[0].identifier;
+}
+
 // ---- Files already on the device (devicectl device info files) ----
 
 struct RemoteFile {
@@ -533,9 +569,6 @@ inline std::vector<RemoteFile> parse_remote_files(std::string_view text) {
     std::vector<RemoteFile> out;
     const auto doc = json::parse(text);
     if (!doc) return out;
-    const auto* info = doc->find("info");
-    const auto* outcome = info ? info->find("outcome") : nullptr;
-    if (outcome && (!outcome->is_string() || outcome->string != "success")) return out;
     const json::Value* result = doc->find("result");
     if (!result) return out;
     const auto walk = [&](const auto& self, const json::Value& v, int depth) -> void {
@@ -546,15 +579,14 @@ inline std::vector<RemoteFile> parse_remote_files(std::string_view text) {
             if (name.empty()) name = v.string_or("name", "");
             const json::Value* size = v.find("size");
             if (!size || !size->is_number()) size = v.find("fileSize");
-            if (v.string_or("type", "") != "directory" && !name.empty() && size && size->is_number() &&
-                std::isfinite(size->number) && size->number >= 0 &&
+            if (!name.empty() && size && size->is_number() && std::isfinite(size->number) && size->number >= 0 &&
                 size->number <= 9007199254740991.0 && std::floor(size->number) == size->number) {
                 std::string p(name);
                 while (p.starts_with("./")) p.erase(0, 2);
                 while (p.starts_with('/')) p.erase(0, 1);
-                const bool parent_reference = p == ".." || p.starts_with("../") || p.ends_with("/..") || p.find("/../") != std::string::npos;
-                if (!p.empty() && p != "." && !parent_reference && !std::ranges::any_of(p, [](unsigned char c) { return c < 32; }))
-                    out.push_back({std::move(p), static_cast<std::uint64_t>(size->number)});
+                if (p.empty() || p == ".." || p.starts_with("../") || p.ends_with("/..") || p.find("/../") != std::string::npos ||
+                    std::ranges::any_of(p, [](unsigned char c) { return c < 32; })) return;
+                out.push_back({std::move(p), static_cast<std::uint64_t>(size->number)});
             }
             for (const json::Member& m : v.members) self(self, m.value, depth + 1);
         } else if (v.is_array()) {
@@ -773,6 +805,13 @@ inline void add_team(std::vector<Team>& teams, Team t) {
     teams.push_back(std::move(t));
 }
 
+// The team to sign with: the first of `wanted` that is listed, else the only one there is.
+inline std::string choose_team(const std::vector<Team>& teams, const std::vector<std::string>& wanted) {
+    for (const std::string& id : wanted)
+        if (std::any_of(teams.begin(), teams.end(), [&](const Team& t) { return t.id == id; })) return id;
+    return teams.size() == 1 ? teams[0].id : std::string();
+}
+
 // Teams from Xcode's settings (`defaults export com.apple.dt.Xcode`, as XML).
 // Assumed format: Xcode keeps its accounts' teams under
 // IDEProvisioningTeams (older) or IDEProvisioningTeamByIdentifier (newer) as
@@ -892,6 +931,62 @@ inline bool entitlement_refused(std::string_view text, const std::vector<std::st
     return false;
 }
 
+// ---- Plain messages for what xcodebuild and devicectl say ----
+
+constexpr const char* kDiskFull = "No space left on device";  // the system's words for it (ENOSPC), of the Mac's disk too
+constexpr const char* kMacFull = "This Mac's disk is full. Free some space, then try again: what is compiled is kept.";
+
+constexpr const char* kAppLimit =
+    "Apple's limit for free Apple IDs has been reached (a few apps per device, and 10 new app identifiers a week). Delete another app you "
+    "installed from Xcode from the iPad, or wait a few days, then try again.";
+
+// The app's identifier belongs to another team: Apple gives each to one only, the first that signs with it.
+inline bool identifier_taken(std::string_view text) { return says(text, "cannot be registered to your development team"); }
+
+inline std::string build_failure(std::string_view text, const std::string& team, const std::string& device) {
+    if (says(text, kDiskFull)) return kMacFull;
+    // Asked for by name: gone since the checks (the first build compiles for many minutes), or of an
+    // iOS this Xcode hasn't the platform for.
+    if (says(text, "Unable to find a destination") || says(text, "Timed out waiting for all destinations")) {
+        if (says(text, "is not installed"))
+            return "Xcode hasn't the iOS platform it needs for " + device + ". Open Xcode, install it in Settings > Components, then try again.";
+        return "Xcode can't reach " + device + ". Plug it into this Mac, unlock it and keep it unlocked, then try again: what is compiled is kept.";
+    }
+    if (says(text, "maximum App ID limit") || says(text, "maximum number of apps"))
+        return kAppLimit;
+    if (says(text, "has no devices") || says(text, "register the device") || says(text, "device registration"))
+        return "Xcode couldn't register the iPad with your team. Keep it plugged in and unlocked, then try again.";
+    // The developer programme's own agreement, renewed now and then: not Xcode's, and not agreed to in Xcode.
+    if (says(text, "Program License Agreement"))
+        return "Apple has a new Program License Agreement for team " + team + ". Its owner signs in at developer.apple.com/account and agrees to "
+               "it; then try again.";
+    if (says(text, "No Account for Team") || says(text, "No signing certificate") || says(text, "requires a development team") ||
+        says(text, "not signed in") || says(text, "session has expired"))
+        return "Xcode couldn't sign with team " + team + ". Open Xcode > Settings > Accounts, check that your Apple ID is there and "
+               "signed in (sign in again if it asks), then try again.";
+    if (says(text, "Xcode license") || says(text, "Xcode/iOS license") || says(text, "xcodebuild -license"))
+        return "Xcode's licence hasn't been agreed to yet. Open Xcode once and agree to it, then try again.";
+    // codesign wasn't let at the key (Apple's "Resolving errSecInternalComponent errors during code signing").
+    if (says(text, "errSecInternalComponent"))
+        return "macOS didn't let Xcode use your signing key. Try again, and when macOS asks for your keychain's password, enter your Mac's "
+               "password and click Always Allow.";
+    return "Building the iPad app failed. Try again; if it fails again, send build.log with a problem report.";
+}
+
+inline std::string install_failure(std::string_view text, const std::string& device) {
+    if (says(text, "maximum number of apps")) return kAppLimit;
+    if (says(text, "Developer Mode"))
+        return "Developer Mode is off on " + device + ": Settings > Privacy & Security > Developer Mode, then try again.";
+    if (says(text, "locked")) return "Unlock " + device + " and keep it unlocked while the game installs, then try again.";
+    if (says(text, "not paired") || says(text, "pairing") || says(text, "trust"))
+        return "Unlock " + device + " and tap Trust when it asks whether to trust this computer, then try again.";
+    if (says(text, "not enough space") || says(text, "insufficient") || says(text, "storage") || says(text, kDiskFull))
+        return device + " hasn't enough free space for the game and its data. Free some, then try again.";
+    if (says(text, "unavailable") || says(text, "not connected") || says(text, "disconnected"))
+        return device + " isn't connected any more. Plug it in, unlock it, then try again.";
+    return "Installing on " + device + " failed. Unplug it, plug it in again and unlock it, then try again.";
+}
+
 // ---- What is remembered ----
 
 // The bundle identifier made once per player and game: Apple's rules allow
@@ -939,34 +1034,32 @@ inline bool matches_transfer(const Install& before, std::string_view fingerprint
     return !fingerprint.empty() && before.transfer_fingerprint == fingerprint;
 }
 
-inline std::string format_install(const Install& i) {
-    const std::string_view fields[] = {i.team, i.device, i.device_name, i.bundle_id, i.app, i.disc, i.transfer_fingerprint, i.without};
-    const bool quoted = std::ranges::any_of(fields, [](std::string_view value) {
-        return trim(value) != value || std::ranges::any_of(value, [](unsigned char c) { return c < 32; });
+// The record of an install just made over `before`: the app opens until its new date whatever comes of
+// the copy after it, and what the same app on the same device had in Documents stays there.
+inline Install installed_over(Install now, const std::optional<Install>& before) {
+    if (before && before->device == now.device && before->bundle_id == now.bundle_id) {
+        now.disc = before->disc;
+        now.transfer_fingerprint = before->transfer_fingerprint;
+    }
+    return now;
+}
+
+// Whether something of `source` (a file or folder copied before, not here any more) is in Documents:
+// deleting the app from the device deletes that too.
+inline bool copy_still_there(const std::vector<RemoteFile>& files, std::string_view source) {
+    while (source.ends_with('/')) source.remove_suffix(1);
+    const std::string_view name = source.substr(source.rfind('/') + 1);
+    return !name.empty() && std::ranges::any_of(files, [&](const RemoteFile& file) {
+        std::string_view path = file.path;
+        if (path.starts_with("Documents/")) path.remove_prefix(10);
+        return path == name || (path.starts_with(name) && path.substr(name.size()).starts_with('/'));
     });
-    // Use quoted fields when a value would change during line parsing.
-    const auto field = [quoted](std::string_view value) {
-        if (!quoted) return std::string(value);
-        constexpr std::string_view hex = "0123456789abcdef";
-        std::string out = "\"";
-        for (const unsigned char c : value) {
-            if (c < 32) {
-                out += "\\u00";
-                out += hex[c >> 4];
-                out += hex[c & 15];
-            } else {
-                if (c == '"' || c == '\\') out += '\\';
-                out += static_cast<char>(c);
-            }
-        }
-        out += '"';
-        return out;
-    };
-    const std::string prefix = quoted ? "format=2\ninstalled=" : "installed=";
-    return prefix + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
-           "\nteam=" + field(i.team) + "\ndevice=" + field(i.device) + "\ndevice_name=" + field(i.device_name) +
-           "\nbundle_id=" + field(i.bundle_id) + "\napp=" + field(i.app) + "\ndisc=" + field(i.disc) +
-           "\ntransfer_fingerprint=" + field(i.transfer_fingerprint) + "\nwithout=" + field(i.without) + "\n";
+}
+
+inline std::string format_install(const Install& i) {
+    return "installed=" + std::to_string(i.installed) + "\nexpires=" + std::to_string(i.expires) + "\nshort_lived=" + (i.short_lived ? "1" : "0") +
+           "\nteam=" + i.team + "\ndevice=" + i.device + "\ndevice_name=" + i.device_name + "\nbundle_id=" + i.bundle_id + "\napp=" + i.app +
+           "\ndisc=" + i.disc + "\ntransfer_fingerprint=" + i.transfer_fingerprint + "\nwithout=" + i.without + "\n";
 }
 
 inline std::optional<Install> parse_install(std::string_view text) {
@@ -974,17 +1067,6 @@ inline std::optional<Install> parse_install(std::string_view text) {
     const auto get = [&](std::string_view key) {
         const auto it = v.find(key);
         return it == v.end() ? std::string() : it->second;
-    };
-    const std::string format = get("format");
-    if (!format.empty() && format != "2") return std::nullopt;
-    bool valid = true;
-    const auto field = [&](std::string_view key) -> std::string {
-        std::string value = get(key);
-        if (format.empty() || value.empty()) return value;
-        auto decoded = json::parse(value);
-        if (decoded && decoded->is_string()) return std::move(decoded->string);
-        valid = false;
-        return {};
     };
     const auto number = [&](std::string_view key) -> std::optional<std::int64_t> {
         const std::string s = get(key);
@@ -1000,15 +1082,14 @@ inline std::optional<Install> parse_install(std::string_view text) {
     i.installed = *installed;
     i.expires = *expires;
     i.short_lived = get("short_lived") == "1";
-    i.team = field("team");
-    i.device = field("device");
-    i.device_name = field("device_name");
-    i.bundle_id = field("bundle_id");
-    i.app = field("app");
-    i.disc = field("disc");
-    i.transfer_fingerprint = field("transfer_fingerprint");
-    i.without = field("without");
-    if (!valid) return std::nullopt;
+    i.team = get("team");
+    i.device = get("device");
+    i.device_name = get("device_name");
+    i.bundle_id = get("bundle_id");
+    i.app = get("app");
+    i.disc = get("disc");
+    i.transfer_fingerprint = get("transfer_fingerprint");
+    i.without = get("without");
     return i;
 }
 

@@ -22,6 +22,7 @@
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as the runs made while making this build left it (tools/make_pipeline_seed.py)
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 
 namespace rr7 {
 
@@ -694,8 +695,10 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
         if (seen.insert(k).second) ahead_.push_back(k);
     qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run), with %zu bytes of the driver's cache",
                    ahead_.size(), seeded, ahead_.size() - seeded, data.size());
-    thread_ = std::thread([this] { worker(); });
-    thread_.detach();  // (for the process's life: it ends without unwinding)
+    qilin::rt::wanted_thread("making pipelines ahead", [this] {
+        thread_ = std::thread([this] { worker(); });
+        thread_.detach();  // (for the process's life: it ends without unwinding)
+    });
 }
 
 void PipelineCache::worker() {

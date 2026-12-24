@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace rr7 {
 
@@ -54,5 +55,23 @@ std::optional<std::string> read_whole_file(const std::filesystem::path& path);
 // copy is made whole beside them first). False if it can't be made or put in place, with `why` (if given) saying what
 // and the system's reason; the folder itself is only read.
 bool keep_save_history(const std::filesystem::path& folder, const std::filesystem::path& history, int copies, std::string* why = nullptr);
+
+// ---- An older copy of a save put back (the settings menu's Save recovery) ----
+// `histories`: the data folder's save-history, which has a folder for each save (<name>/1 to 5).
+struct SaveCopy {
+    std::string save;   // the save's folder's name
+    int number = 0;     // 1 the newest
+    std::string label;  // "BLUS30001-SYSTEM, replaced 2026-12-22 18:04:05"
+    std::filesystem::path folder;
+};
+std::vector<SaveCopy> save_copies(const std::filesystem::path& histories);
+// Asks for `copy` at the next start, before the game: it is copied aside now (<name>/restore), since the copies move
+// down one at each save the game makes until then. False with `why` if it can't be.
+bool ask_save_restore(const std::filesystem::path& histories, const SaveCopy& copy, std::string* why = nullptr);
+std::vector<std::string> save_restores_asked(const std::filesystem::path& histories);  // the saves' names
+bool cancel_save_restore(const std::filesystem::path& histories, const std::string& save);
+// At the start, before the game runs: each copy asked for takes its save's place in `saves` (dev_hdd0's savedata
+// folder), the save as it was kept as the newest copy first. What was done, or why not, a line each.
+std::vector<std::string> apply_save_restores(const std::filesystem::path& saves, const std::filesystem::path& histories);
 
 }  // namespace rr7

@@ -27,7 +27,9 @@ AF4 FsrEasuGF(AF2 p) { return textureGather(source, p, 1); }
 AF4 FsrEasuBF(AF2 p) { return textureGather(source, p, 2); }
 #elif defined(RCAS)
 #define FSR_RCAS_F 1
-AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(source, p, 0); }
+// (Clamped to the picture: RCAS reads the pixels round each one, and past the edge a fetch gives black, or anything, which
+// drew a dark or bright line along the picture's borders.)
+AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(source, clamp(p, ASU2(0), textureSize(source, 0) - ASU2(1)), 0); }
 void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
 #endif
 #include "ffx_fsr1.h"

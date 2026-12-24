@@ -13,12 +13,24 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
 
+#include "bring_forward.hpp"
+#include "download_tries.hpp"
 #include "kit.hpp"
 #include "process.hpp"
 #include "hash.hpp"
@@ -31,11 +43,6 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(widen(utf8)); }
 
 std::string show(const fs::path& path) { return narrow(path.wstring()); }
 
-bool WindowsFilenameLess::operator()(const std::wstring& a, const std::wstring& b) const {
-    const int order = CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE);
-    return order ? order == CSTR_LESS_THAN : a < b;
-}
-
 fs::path long_path(const fs::path& path) {
     // Some filesystem implementations normalize away the verbatim path prefix.
     if (path.native().starts_with(L"\\\\?\\")) return path;
@@ -47,6 +54,67 @@ fs::path long_path(const fs::path& path) {
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
     return fs::path(L"\\\\?\\" + text);
+}
+
+namespace {
+
+// `at` and, unless it is a link, all in it; what the folder's list says of it is
+// `entry`. 0, or the first error. (OneDrive's folders carry a mark as links do,
+// but stand for no other place.)
+DWORD remove_entry(const std::wstring& at, const WIN32_FIND_DATAW& entry) {
+    const bool folder = entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    const bool link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(entry.dwReserved0);
+    if (folder && !link) {
+        WIN32_FIND_DATAW inner{};
+        const HANDLE list = FindFirstFileW((at + L"\\*").c_str(), &inner);
+        if (list == INVALID_HANDLE_VALUE) return GetLastError();
+        DWORD failed = 0;
+        do {
+            const std::wstring_view name = inner.cFileName;
+            if (name != L"." && name != L"..") failed = remove_entry(at + L"\\" + inner.cFileName, inner);
+        } while (!failed && FindNextFileW(list, &inner));
+        if (!failed && GetLastError() != ERROR_NO_MORE_FILES) failed = GetLastError();
+        FindClose(list);
+        if (failed) return failed;
+    }
+    if (folder ? RemoveDirectoryW(at.c_str()) : DeleteFileW(at.c_str())) return 0;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : error;  // (gone meanwhile)
+}
+
+}  // namespace
+
+void remove_tree(const fs::path& path, std::error_code& ec) {
+    ec.clear();
+    std::wstring at = long_path(path).native();
+    while (at.ends_with(L'\\')) at.pop_back();
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW(at.c_str(), &entry);
+    DWORD failed = 0;
+    if (found == INVALID_HANDLE_VALUE) {
+        failed = GetLastError();
+        if (failed == ERROR_FILE_NOT_FOUND || failed == ERROR_PATH_NOT_FOUND) return;
+    } else {
+        FindClose(found);
+        failed = remove_entry(at, entry);
+    }
+    if (!failed) return;
+    ec = std::make_error_code(failed == ERROR_ACCESS_DENIED || failed == ERROR_SHARING_VIOLATION || failed == ERROR_LOCK_VIOLATION ? std::errc::permission_denied
+                              : failed == ERROR_DIR_NOT_EMPTY ? std::errc::directory_not_empty
+                                                              : std::errc::io_error);
+}
+
+fs::path path_for_tools(const fs::path& path, std::size_t room) {
+    constexpr std::size_t kMost = MAX_PATH - 1, kFolders = 100;  // (nothing in a game's folder is as far down as that)
+    std::error_code ec;
+    const std::size_t length = fs::absolute(path, ec).native().size();
+    if (ec || length + std::max(room, kFolders) <= kMost) return path;
+    const fs::path whole = long_path(path);
+    if (length + room > kMost) return whole;
+    const std::size_t prefix = whole.native().size() - length;
+    for (fs::recursive_directory_iterator it(whole, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().native().size() - prefix > kMost) return whole;
+    return path;
 }
 
 fs::path plain_path(const fs::path& path) {
@@ -91,10 +159,8 @@ std::string environment(const char* name) {
 }
 
 fs::path user_data_base() {
-    if (const std::string local = environment("LOCALAPPDATA"); !local.empty()) return from_utf8(local);
-    if (const std::string profile = environment("USERPROFILE"); !profile.empty())
-        return from_utf8(profile) / "AppData" / "Local";
-    return {};
+    const std::string base = environment("LOCALAPPDATA");
+    return base.empty() ? fs::path() : from_utf8(base);
 }
 
 fs::path system_fonts_folder() {
@@ -103,6 +169,31 @@ fs::path system_fonts_folder() {
     if (n == 0 || n >= buffer.size()) return {};
     buffer.resize(n);
     return fs::path(buffer) / L"Fonts";
+}
+
+int system_text_percent() {
+    // Settings, Accessibility, Text size (100 to 225): only the registry says it to a program without the Windows Runtime.
+    DWORD percent = 0;
+    DWORD size = sizeof percent;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", RRF_RT_REG_DWORD, nullptr, &percent, &size) !=
+            ERROR_SUCCESS ||
+        percent < 100 || percent > 225)
+        return 100;
+    return static_cast<int>(percent);
+}
+
+bool smart_app_control_on() {
+    DWORD state = 0;  // 0 off, 1 on, 2 evaluating
+    DWORD size = sizeof state;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", RRF_RT_REG_DWORD,
+                        nullptr, &state, &size) == ERROR_SUCCESS &&
+           state == 1;
+}
+
+bool system_high_contrast() {
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof contrast;
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON);
 }
 
 fs::path own_path() {
@@ -117,14 +208,33 @@ fs::path own_path() {
     }
 }
 
+namespace {
+// MoveFileExW, tried again for half a second while an antivirus or the search
+// indexer has one of the two open: the file was only just written. 0, or the error.
+DWORD move_file(const fs::path& from, const fs::path& to, DWORD flags) {
+    for (const DWORD wait_ms : {20ul, 40ul, 80ul, 160ul, 200ul, 0ul}) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return 0;
+        const DWORD error = GetLastError();
+        // (A folder in the file's place answers "access denied" too, and always will.)
+        const DWORD there = GetFileAttributesW(to.c_str());
+        const bool held = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
+                          (error == ERROR_ACCESS_DENIED && !(there != INVALID_FILE_ATTRIBUTES && (there & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))));
+        if (!held || !wait_ms) return error;
+        Sleep(wait_ms);
+    }
+    return ERROR_ACCESS_DENIED;
+}
+}  // namespace
+
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
-    return std::unexpected(system_message(GetLastError()));
+    const DWORD error = move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!error) return {};
+    return std::unexpected(system_message(error));
 }
 
 std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
-    const DWORD error = GetLastError();
+    const DWORD error = move_file(from, to, MOVEFILE_WRITE_THROUGH);
+    if (!error) return true;
     if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ||
         GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
     return std::unexpected(system_message(error));
@@ -144,8 +254,9 @@ std::expected<void, std::string> swap_in(const fs::path& target, const fs::path&
     // ReplaceFileW can fail halfway: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, the old file already
     // moved to the backup and the new one left where it was (an antivirus holding it). Put the
     // old one back, so a failure leaves `target` as it was.
-    if (had && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !fs::exists(destination, ec))
-        MoveFileExW(backup.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (had && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !fs::exists(destination, ec) &&
+        !MoveFileExW(backup.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return std::unexpected(system_message(error) + "; the previous version couldn't be put back and is at " + show(previous));
     return std::unexpected(system_message(error));
 }
 
@@ -156,16 +267,70 @@ std::string host_architecture() { return "x86_64"; }  // the Windows download is
 bool claim_folder(const Kit& kit) {
     std::error_code ec;
     std::wstring folder = fs::canonical(long_path(kit.top), ec).wstring();
-    if (ec) return false;
+    if (ec) folder = long_path(kit.top.lexically_normal()).wstring();  // (a drive that can't say its final path, as some RAM disks)
     for (wchar_t& c : folder) c = static_cast<wchar_t>(towlower(c));
     const std::string key = narrow(folder);
     const std::string name = "Local\\QilinRecomp-launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
     // Kept until the launcher ends.
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, widen(name).c_str());
-    if (!mutex) return false;
+    if (!mutex) return GetLastError() != ERROR_ACCESS_DENIED;  // (denied: another has it, started as administrator)
     if (GetLastError() != ERROR_ALREADY_EXISTS) return true;
     CloseHandle(mutex);
     return false;
+}
+
+bool on_network(const fs::path& path) {
+    const std::wstring text = plain_path(path).wstring();
+    if (text.starts_with(L"\\\\") && !text.starts_with(L"\\\\?\\") && !text.starts_with(L"\\\\.\\")) return true;  // \\server\share
+    std::error_code ec;
+    const fs::path root = fs::absolute(path, ec).root_path();
+    return !ec && GetDriveTypeW(plain_path(root).c_str()) == DRIVE_REMOTE;
+}
+
+std::string programs_off_note(const fs::path&) { return {}; }
+
+bool same_drive(const fs::path& a, const fs::path& b) {
+    // (Not by the letter: a folder can be another drive's mount point.)
+    const auto volume = [](const fs::path& path) {
+        std::wstring out(32768, L'\0');
+        if (!GetVolumePathNameW(long_path(path).c_str(), out.data(), static_cast<DWORD>(out.size()))) return std::wstring();
+        out.resize(std::wcslen(out.c_str()));
+        for (wchar_t& c : out) c = static_cast<wchar_t>(towlower(c));
+        return out;
+    };
+    const std::wstring first = volume(a);
+    return !first.empty() && first == volume(b);
+}
+
+std::int64_t awake_ms() {
+    ULONGLONG ticks = 0;  // of 100 ns, without the time asleep
+    QueryUnbiasedInterruptTime(&ticks);
+    return static_cast<std::int64_t>(ticks / 10000);
+}
+
+StayAwake::StayAwake() { before_ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
+StayAwake::~StayAwake() { SetThreadExecutionState(before_ ? static_cast<EXECUTION_STATE>(before_) : ES_CONTINUOUS); }
+
+bool bring_window_forward(const fs::path& exe) { return bring_forward(exe); }
+
+std::optional<FileLock> FileLock::try_hold(const fs::path& path) {
+    // Unshared: a second opening fails (ERROR_SHARING_VIOLATION) while this one is open, and so
+    // does deleting the file, which keeps its folder too.
+    const HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    return FileLock(reinterpret_cast<std::intptr_t>(file));
+}
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
+        handle_ = std::exchange(other.handle_, -1);
+    }
+    return *this;
+}
+
+FileLock::~FileLock() {
+    if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
 }
 
 std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }
@@ -176,13 +341,58 @@ std::uint64_t available_memory() {
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
 }
 
+unsigned usable_processors() {
+    // Every processor group's (a computer with more than 64 logical processors has several,
+    // and the compilers, each a process of its own, are spread over them), where the C++
+    // library may count only the group this process started in.
+    unsigned count = static_cast<unsigned>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    if (count == 0) count = std::max(1u, std::thread::hardware_concurrency());
+    // Started with fewer (start /affinity, a tool that limits it): the compilers inherit that.
+    DWORD_PTR process = 0, system = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process != 0) {
+        unsigned allowed = 0;
+        for (DWORD_PTR bits = process; bits; bits &= bits - 1) ++allowed;
+        count = std::min(count, allowed);
+    }
+    return std::max(1u, count);
+}
+
+std::string system_description() {
+    // RtlGetVersion: GetVersionEx says 6.2 to a program whose manifest doesn't list Windows 10.
+    using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof info;
+    std::string out = "Windows";
+    if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+        if (const auto get = reinterpret_cast<GetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))); get && get(&info) == 0)
+            out += " " + std::to_string(info.dwMajorVersion) + "." + std::to_string(info.dwMinorVersion) + "." + std::to_string(info.dwBuildNumber);
+    // The processor Windows runs on: an x64 launcher on an ARM PC runs emulated.
+    USHORT process_machine = 0, native_machine = 0;
+    using IsWow64Process2 = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    const auto wow = kernel ? reinterpret_cast<IsWow64Process2>(reinterpret_cast<void*>(GetProcAddress(kernel, "IsWow64Process2"))) : nullptr;
+    if (wow && wow(GetCurrentProcess(), &process_machine, &native_machine) && native_machine == IMAGE_FILE_MACHINE_ARM64) out += " ARM64 (x64 emulated)";
+    else out += " x64";
+    return out;
+}
+
 std::expected<void, std::string> open_with_system(const fs::path& path) {
     std::error_code ec;
     if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
-    // ShellExecute's own result: above 32 is success, anything else an error code.
+    // ShellExecute's own result: above 32 is success, anything else an error code of its own,
+    // most of which mean something else as a Windows code.
     const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
     if (result > 32) return {};
-    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+    unsigned long code = static_cast<unsigned long>(result);
+    switch (result) {
+        case SE_ERR_NOASSOC: case SE_ERR_ASSOCINCOMPLETE: code = ERROR_NO_ASSOCIATION; break;
+        case SE_ERR_SHARE: code = ERROR_SHARING_VIOLATION; break;
+        case SE_ERR_DDETIMEOUT: case SE_ERR_DDEFAIL: case SE_ERR_DDEBUSY: code = ERROR_DDE_FAIL; break;
+        case SE_ERR_DLLNOTFOUND: code = ERROR_DLL_NOT_FOUND; break;
+        case SE_ERR_OOM: case 0: code = ERROR_NOT_ENOUGH_MEMORY; break;
+        default: break;  // 2, 3, 5, 8, 11: the same as the Windows codes
+    }
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(code));
 }
 
 namespace {
@@ -215,10 +425,22 @@ std::string network_error(DWORD code) {
     return out;
 }
 
+// Why a request failed, and whether the connection did (`lost`: another try may get
+// further) rather than the server saying no.
+struct Failure {
+    std::string why;
+    bool lost = false;
+};
+
 // An HTTPS GET; the body goes to `sink` piece by piece (false from it stops).
 // Redirects (GitHub's downloads go to its file servers) are followed.
-std::expected<void, std::string> http_get(const std::string& url, const std::vector<std::string>& headers,
-                                          const std::function<bool(const char*, std::size_t)>& sink) {
+// `resumed`: for a request with a Range header, whether the answer is that
+// range (206) rather than the whole file again (200).
+std::expected<void, Failure> http_get(const std::string& url, const std::vector<std::string>& headers,
+                                      const std::function<bool(const char*, std::size_t)>& sink,
+                                      const std::function<bool(bool resumed)>& begin = {}) {
+    const auto broken = [] { return std::unexpected(Failure{network_error(GetLastError()), true}); };
+    const auto refused = [](std::string why) { return std::unexpected(Failure{std::move(why), false}); };
     const std::wstring wide = widen(url);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof parts;
@@ -226,7 +448,7 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
     parts.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
-        return std::unexpected("not an https address: " + url);
+        return refused("not an https address: " + url);
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
     std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
@@ -235,83 +457,192 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     Internet session(WinHttpOpen(L"QilinRecomp-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session.h)  // before Windows 8.1
         session.h = WinHttpOpen(L"QilinRecomp-launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.h) return std::unexpected(network_error(GetLastError()));
+    if (!session.h) return broken();
     WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
     const Internet connection(WinHttpConnect(session.h, host.c_str(), parts.nPort, 0));
-    if (!connection.h) return std::unexpected(network_error(GetLastError()));
+    if (!connection.h) return broken();
     const Internet request(WinHttpOpenRequest(connection.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                               WINHTTP_FLAG_SECURE));
-    if (!request.h) return std::unexpected(network_error(GetLastError()));
+    if (!request.h) return broken();
     std::wstring header_text;
     for (const std::string& h : headers) header_text += widen(h) + L"\r\n";
     if (!WinHttpSendRequest(request.h, header_text.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : header_text.c_str(),
                             header_text.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr))
-        return std::unexpected(network_error(GetLastError()));
+        return broken();
 
     DWORD status = 0;
     DWORD size = sizeof status;
     if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
                              WINHTTP_NO_HEADER_INDEX))
-        return std::unexpected(network_error(GetLastError()));
+        return broken();
     if (status == 403 || status == 429) {
         // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
         const bool github = host == L"github.com" || host.ends_with(L".github.com") || host.ends_with(L".githubusercontent.com");
-        if (github) return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
-        return std::unexpected("the server turned the request away (" + std::to_string(status) + "): try again later");
+        if (github) return refused("GitHub is turning away too many requests just now: try again in an hour");
+        return refused("the server turned the request away (" + std::to_string(status) + "): try again later");
     }
-    if (status == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
-    if (status >= 500 && status < 600) return std::unexpected("the server is having trouble (" + std::to_string(status) + "): try again later");
-    if (status != 200) return std::unexpected("the server answered " + std::to_string(status));
+    if (status == 404) return refused("the server has no such page or file (404)");
+    if (status >= 500 && status < 600)
+        return std::unexpected(Failure{"the server is having trouble (" + std::to_string(status) + "): try again later", true});
+    if (status != 200 && !(begin && status == 206)) return refused("the server answered " + std::to_string(status));
+    if (begin && !begin(status == 206)) return refused("stopped");
 
     std::vector<char> buffer(1 << 16);
     for (;;) {
         DWORD got = 0;
-        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got)) return std::unexpected(network_error(GetLastError()));
+        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got)) return broken();
         if (got == 0) break;
-        if (!sink(buffer.data(), got)) return std::unexpected(std::string("stopped"));
+        if (!sink(buffer.data(), got)) return refused("stopped");
     }
     return {};
+}
+
+// http_get on a thread of its own, so that `cancel` is answered at once: WinHTTP's calls
+// return only after up to a minute on a connection that has gone quiet (a lost network, a
+// sleep). What arrives is handed over piece by piece, and `sink` and `begin` run here; left
+// behind, the thread touches nothing but what it shares, and ends by itself.
+std::expected<void, Failure> http_get_until(const std::atomic<bool>* cancel, const std::string& url, const std::vector<std::string>& headers,
+                                            const std::function<bool(const char*, std::size_t)>& sink,
+                                            const std::function<bool(bool resumed)>& begin = {}) {
+    enum class Handed { Nothing, Begin, Piece };
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable changed;
+        Handed handed = Handed::Nothing;
+        const char* piece = nullptr;  // (the thread's own buffer: it waits until the piece is taken)
+        std::size_t size = 0;
+        bool resumed = false, accepted = false, left = false, done = false;
+        std::expected<void, Failure> result;
+
+        bool hand_over(Handed what, const char* p, std::size_t n, bool range) {
+            std::unique_lock lock(mutex);
+            if (left) return false;
+            handed = what, piece = p, size = n, resumed = range;
+            changed.notify_all();
+            changed.wait(lock, [&] { return left || handed == Handed::Nothing; });
+            return !left && accepted;
+        }
+    };
+    const auto shared = std::make_shared<Shared>();
+    std::thread([shared, url, headers, begins = static_cast<bool>(begin)] {
+        std::function<bool(bool)> first;
+        if (begins) first = [&](bool range) { return shared->hand_over(Handed::Begin, nullptr, 0, range); };
+        auto got = http_get(url, headers, [&](const char* p, std::size_t n) { return shared->hand_over(Handed::Piece, p, n, false); }, first);
+        const std::lock_guard lock(shared->mutex);
+        shared->result = std::move(got);
+        shared->done = true;
+        shared->changed.notify_all();
+    }).detach();
+    std::unique_lock lock(shared->mutex);
+    for (;;) {
+        shared->changed.wait_for(lock, std::chrono::milliseconds(100), [&] { return shared->done || shared->handed != Handed::Nothing; });
+        if (cancel && *cancel) {
+            shared->left = true;
+            shared->changed.notify_all();
+            return std::unexpected(Failure{"stopped", false});
+        }
+        if (shared->handed != Handed::Nothing) {
+            shared->accepted = shared->handed == Handed::Begin ? begin(shared->resumed) : sink(shared->piece, shared->size);
+            shared->handed = Handed::Nothing;
+            shared->changed.notify_all();
+        } else if (shared->done) {
+            return shared->result;
+        }
+    }
 }
 
 fs::path system_tool(const wchar_t* name) {
     wchar_t dir[MAX_PATH] = {};
     const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
-    return fs::path(std::wstring(dir, n < MAX_PATH ? n : 0)) / name;
+    // (No system folder: nothing, rather than a bare name the current folder could answer for.)
+    if (n == 0 || n >= MAX_PATH) return {};
+    return fs::path(std::wstring(dir, n)) / name;
 }
 
 }  // namespace
 
-std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
+bool has_companion(const Kit& kit) {
+    std::error_code ec;
+    return !kit.companion.empty() && fs::is_regular_file(long_path(kit.kit / from_utf8(kit.companion)), ec);
+}
+
+std::expected<void, std::string> open_companion(const Kit& kit) {
+    if (!has_companion(kit)) return std::unexpected("its files are missing. Extract the full download and try again");
+    const fs::path powershell = system_tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    std::error_code ec;
+    if (!fs::is_regular_file(powershell, ec)) return std::unexpected("Windows PowerShell wasn't found");
+    // A console of its own for its menu. PowerShell directly, so a percent sign in the
+    // download's path is never expanded by cmd.exe. -PauseOnError: the console stays until
+    // the player has read why it stopped.
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File " +
+                              quote_argument((kit.kit / from_utf8(kit.companion)).make_preferred().wstring()) + L" -PauseOnError";
+    // ShellExecuteEx, for the Win32 error itself (ShellExecute's SE_ERR_ codes read as other errors).
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"open";
+    info.lpFile = powershell.c_str();
+    info.lpParameters = args.c_str();
+    info.lpDirectory = kit.top.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) return {};
+    return std::unexpected(system_message(GetLastError()));
+}
+
+std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     std::string body;
     bool oversized = false;
-    const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
+    const auto got = http_get_until(cancel, url, headers, [&](const char* p, std::size_t n) {
         oversized = n > kMaxFetchedTextBytes - body.size();
         if (oversized) return false;
         body.append(p, n);
         return true;
     });
+    if (cancel && cancel->load()) return std::unexpected(std::string("stopped"));
     if (oversized) return std::unexpected("the server's response exceeds the size limit");
-    if (!got) return std::unexpected(got.error());
+    if (!got) return std::unexpected(got.error().why);
     return body;
 }
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
-                                          const std::atomic<bool>& cancel) {
+                                          const std::atomic<bool>& cancel, std::atomic<bool>* waiting) {
     if (cancel.load()) return std::unexpected("stopped");
     std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
-    const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
-        if (cancel) return false;
-        out.write(p, static_cast<std::streamsize>(n));
-        if (!out) return false;
-        received += n;
-        return true;
-    });
+    std::uint64_t written = 0;
+    std::expected<void, Failure> got;
+    DownloadTries tries;
+    // A connection broken on the way: the rest is asked for (a Range).
+    for (;;) {
+        std::vector<std::string> headers;
+        if (written) headers.push_back("Range: bytes=" + std::to_string(written) + "-");
+        got = http_get_until(&cancel, url, headers, [&](const char* p, std::size_t n) {
+            if (waiting) *waiting = false;
+            out.write(p, static_cast<std::streamsize>(n));
+            if (!out) return false;
+            written += n;
+            received = written;
+            return true;
+        }, [&](bool resumed) {
+            if (!resumed && written) {  // the whole file again
+                out.close();
+                out.open(long_path(to), std::ios::binary | std::ios::trunc);
+                written = 0;
+                received = 0;
+            }
+            return static_cast<bool>(out);
+        });
+        if (got || cancel || !out || !got.error().lost) break;
+        const auto wait = tries.again(written, awake_ms());
+        if (!wait) break;
+        if (waiting) *waiting = true;
+        for (std::int64_t passed = 0; passed < *wait && !cancel; passed += 100) Sleep(100);
+    }
     out.close();
     if (cancel) return std::unexpected(std::string("stopped"));
     if (!out) return std::unexpected(std::string("can't write the download (is the drive full?)"));
-    if (!got) return std::unexpected(got.error());
+    if (!got) return std::unexpected(got.error().why);
     return {};
 }
 
@@ -322,14 +653,12 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     const fs::path tar = system_tool(L"tar.exe");
     std::error_code ec;
     if (!fs::is_regular_file(tar, ec)) return std::unexpected(std::string("this Windows has no tar.exe to unpack it (Windows 10 1803 or later has it)"));
+    // tar.exe takes its arguments in the ANSI code page: a path with other
+    // characters (a Cyrillic or Japanese user name) can't be opened. So it
+    // runs in `into` (its working folder is given as UTF-16) with the archive
+    // relative to it, which beside it is only its own (ASCII) name.
     const fs::path relative = archive.lexically_relative(into);
-    const fs::path& argument = relative.empty() ? archive : relative;
-    // The system tar reads path arguments in the ANSI code page. Open paths that
-    // may lose characters in the launcher and pass the file as standard input.
-    const bool use_input = std::any_of(argument.native().begin(), argument.native().end(), [](wchar_t ch) { return ch > 0x7f; });
-    Command command = tool(tar, {"-xf", use_input ? "-" : show(argument), "-C", "."}, into, log);
-    if (use_input) command.in = archive;
-    const auto code = run(command, cancel);
+    const auto code = run(tool(tar, {"-xf", show(relative.empty() ? archive : relative), "-C", "."}, into, log), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};

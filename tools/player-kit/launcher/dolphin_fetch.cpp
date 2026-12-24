@@ -25,6 +25,7 @@
 #include "kit.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
+#include "tidy.hpp"
 #include "process.hpp"
 
 #if defined(_WIN32)
@@ -61,7 +62,7 @@ constexpr Release kRelease{"https://dl.dolphin-emu.org/releases/2609/dolphin-260
 
 void remove_quietly(const fs::path& p) {
     std::error_code ec;
-    fs::remove_all(long_path(p), ec);
+    remove_tree(p, ec);
 }
 
 // A folder of this launcher's own beside the final one: two launchers
@@ -71,12 +72,38 @@ fs::path private_stage(const fs::path& folder) {
     const unsigned long long salt = std::random_device{}();
     return folder.parent_path() / (show(folder.filename()) + ".part-" + std::to_string(now) + "-" + std::to_string(salt));
 }
+
+#if defined(__APPLE__)
+// Stages of fetches that never finished (the launcher killed, the computer switched off: the
+// cleanup below never ran), each a copy of the archive and what was unpacked of it, piled up in
+// the shared tools folder for good. Removed once a day old: one that young may be another
+// launcher's fetch under way.
+void sweep_stale_stages(const fs::path& tools) {
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(long_path(tools), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = show(it->path().filename());
+        if (!name.starts_with("dolphin-") || name.find(".part-") == std::string::npos) continue;
+        std::error_code age;
+        const auto written = it->last_write_time(age);
+        if (age || now - written < std::chrono::hours(24)) continue;
+        // One whose disk image may still be mounted in it is left (removing it would reach into the volume).
+        bool mount = false;
+        std::error_code inner;
+        for (fs::directory_iterator in(it->path(), inner), stop; !inner && in != stop; in.increment(inner))
+            mount = mount || show(in->path().filename()).starts_with("mount-");
+        if (mount) continue;
+        remove_quietly(it->path());
+    }
+}
+#endif
 #endif
 
 #if defined(_WIN32)
 // Writes the files `wanted` (paths in the archive, '/' between names) into
 // `into`, each under its own name.
-std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::vector<std::string_view>& wanted, const fs::path& into) {
+std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::vector<std::string_view>& wanted, const fs::path& into,
+                                           const std::atomic<bool>* cancel) {
     ISzAlloc alloc{SzAlloc, SzFree};
     CFileInStream stream{};
     CLookToRead2 look{};
@@ -103,6 +130,10 @@ std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::v
     Byte* out = nullptr;
     std::size_t out_size = 0;
     for (UInt32 i = 0; res == SZ_OK && error.empty() && i < db.NumFiles; ++i) {
+        if (cancel && cancel->load()) {  // Stop, between files (each is decoded whole)
+            error = "stopped";
+            break;
+        }
         if (SzArEx_IsDir(&db, i)) continue;
         std::vector<UInt16> name(SzArEx_GetFileNameUtf16(&db, i, nullptr));
         SzArEx_GetFileNameUtf16(&db, i, name.data());
@@ -140,7 +171,8 @@ std::expected<void, std::string> unpack_7z(const fs::path& archive, const std::v
 // on a mount point made for it alone (mkdtemp: never one already there, or
 // a volume left mounted by an earlier try). `mounted`: set while the image
 // may still be attached, so the stage isn't removed through it.
-std::expected<void, std::string> unpack_dmg(const fs::path& dmg, const fs::path& into, const fs::path& stage, bool& mounted) {
+std::expected<void, std::string> unpack_dmg(const fs::path& dmg, const fs::path& into, const fs::path& stage, bool& mounted,
+                                            const std::atomic<bool>* cancel) {
     const fs::path log = stage / "unpack.log";
     std::string pattern = (stage / "mount-XXXXXX").string();
     if (!mkdtemp(pattern.data())) return std::unexpected("can't make a mount point in " + show(stage) + ": " + std::strerror(errno));
@@ -159,7 +191,8 @@ std::expected<void, std::string> unpack_dmg(const fs::path& dmg, const fs::path&
     Command copy = tool("/usr/bin/ditto", {show(mount / "Dolphin.app"), show(into / "Dolphin.app")}, stage, log);
     copy.append = true;
     copy.build_tool = false;
-    const auto copied = run(copy);
+    // Stop ends the copy (Dolphin.app is large; it ran on to the end): the image is still ejected.
+    const auto copied = run(copy, cancel);
     // Detached, forced if the first try fails (Spotlight or a virus scanner
     // still reading it); only then is the mount point (and the stage) removed.
     for (const bool force : {false, true}) {
@@ -210,6 +243,13 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool(const std::atomic<boo
     std::error_code ec;
     fs::create_directories(long_path(folder.parent_path()), ec);
     if (ec) return std::unexpected("can't make " + show(folder.parent_path()) + ": " + ec.message());
+#if defined(_WIN32)
+    // Stages an earlier launcher left (closed during the download): gone once nothing has written to
+    // them for six hours.
+    (void)sweep_stale(folder.parent_path(), show(folder.filename()) + ".part-", std::chrono::hours(6), false);
+#else
+    sweep_stale_stages(folder.parent_path());
+#endif
     const fs::path stage = private_stage(folder);
     remove_quietly(stage);
     fs::create_directories(long_path(stage), ec);
@@ -246,20 +286,28 @@ std::expected<DolphinTool, std::string> fetch_dolphin_tool(const std::atomic<boo
 
     const fs::path unpacked = stage / "dolphin";
     fs::create_directories(long_path(unpacked), ec);
+    if (ec) return std::unexpected("can't make " + show(unpacked) + " (" + ec.message() + ")");
 #if defined(_WIN32)
     if (const auto done = unpack_7z(archive,
                                     {"Dolphin-x64/DolphinTool.exe", "Dolphin-x64/COPYING", "Dolphin-x64/Licenses/GPL-2.0-or-later.txt",
                                      "Dolphin-x64/Licenses/BSD-3-Clause.txt", "Dolphin-x64/Licenses/MIT.txt", "Dolphin-x64/Licenses/CC0-1.0.txt"},
-                                    unpacked); !done)
+                                    unpacked, cancel); !done) {
+        if (stopped()) return stopped_message();
         return std::unexpected("unpacking it failed: " + done.error());
+    }
 #else
-    if (const auto done = unpack_dmg(archive, unpacked, stage, cleanup.keep); !done) return std::unexpected("unpacking it failed: " + done.error());
+    if (const auto done = unpack_dmg(archive, unpacked, stage, cleanup.keep, cancel); !done) {
+        if (stopped() && !cleanup.keep) return stopped_message();
+        return std::unexpected("unpacking it failed: " + done.error());
+    }
 #endif
     (void)write_file(unpacked / "SOURCE.txt",
                      "Dolphin's disc tool, downloaded by the QilinRecomp launcher to read disc images on this computer.\n"
                      "Dolphin " + std::string(kDolphinVersion) + ", from " + std::string(kRelease.url) + "\nSHA-256 " +
                          std::string(kRelease.sha256) + "\nDolphin is free software under the GNU GPL, version 2 or later (COPYING, GPL-2.0-or-later.txt); "
                          "its source: https://github.com/dolphin-emu/dolphin\n");
+    // Stopped while it unpacked: not put in place (the stage goes with the cleanup).
+    if (stopped()) return stopped_message();
     // Into place in one rename; another launcher's copy that got there first is as good.
     fs::rename(long_path(unpacked), long_path(folder), ec);
     if (auto there = fetched_dolphin_tool()) return *there;

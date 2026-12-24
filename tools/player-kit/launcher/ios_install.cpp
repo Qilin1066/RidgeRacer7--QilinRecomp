@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <expected>
+#include <optional>
 #include <random>
 #include <system_error>
 #include <thread>
@@ -12,6 +14,7 @@
 #include "ios_archive.hpp"
 #include "ios_transfer.hpp"
 #include "kit_text.hpp"
+#include "launcher_widgets.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 
@@ -50,23 +53,14 @@ std::int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-std::string first_line(std::string_view text) {
-    text = trim(text);
-    return std::string(trim(text.substr(0, text.find('\n'))));
-}
-
 std::string remembered(const fs::path& file) { return std::string(trim(read_file(file).value_or(""))); }
 
-// "Saturday 5 December 2026 at 14:03", in the Mac's own time zone.
+// In the Mac's own time zone.
 std::string show_time(std::int64_t when) {
     const auto t = static_cast<std::time_t>(when);
     std::tm local{};
     if (!localtime_r(&t, &local)) return "an unknown date";
-    char day[32] = {}, month[32] = {}, clock[16] = {};
-    std::strftime(day, sizeof day, "%A", &local);
-    std::strftime(month, sizeof month, "%B", &local);
-    std::strftime(clock, sizeof clock, "%H:%M", &local);
-    return std::string(day) + " " + std::to_string(local.tm_mday) + " " + month + " " + std::to_string(local.tm_year + 1900) + " at " + clock;
+    return ios::date_text(local.tm_year + 1900, local.tm_mon, local.tm_mday, local.tm_wday, local.tm_hour, local.tm_min);
 }
 
 // ---- Running Apple's tools ----
@@ -80,9 +74,10 @@ struct Ran {
     std::string describe() const { return started ? describe_exit(code) : why; }
 };
 
-// Runs a tool in `cwd`, its output into `log` (and returned).
+// Runs a tool in `cwd`, its output into `log` (and returned). `cancel` ends it, or keeps it from
+// starting: a devicectl that never answers would otherwise hold the panel, and the window as it closes.
 Ran run_tool(const fs::path& exe, std::vector<std::string> args, const fs::path& cwd, const Environment& env, BuildLog& log,
-             bool build_tool = true) {
+             const std::atomic<bool>& cancel, bool build_tool = true) {
     static std::atomic<unsigned> n{0};
     std::error_code ec;
     fs::create_directories(cwd / "logs", ec);
@@ -91,20 +86,19 @@ Ran run_tool(const fs::path& exe, std::vector<std::string> args, const fs::path&
     c.environment = env;
     c.build_tool = build_tool;
     Ran r;
-    const auto code = launcher::run(c);
+    const auto code = launcher::run(c, &cancel);
     r.started = code.has_value();
     if (code) r.code = *code;
     else r.why = code.error();
-    r.text = read_file(out).value_or("");
+    // At most 8 MiB of it, else its end (where a tool says what stopped it): an archive's xcodebuild
+    // output can run to hundreds of megabytes, all of which was read into memory.
+    r.text = read_file(out, std::size_t{8} << 20).value_or("");
+    if (r.text.empty()) r.text = tail(out, 4000);
     log.tool(c, out, r.describe());
     return r;
 }
 
-bool says(std::string_view text, std::string_view what) {
-    // Case-blind: Apple's messages change their capitals between versions.
-    const auto lower = [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); };
-    return std::search(text.begin(), text.end(), what.begin(), what.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
-}
+using ios::says;
 
 // Starts `open`, waited for on a thread of its own (as open_with_system does), so each click of
 // a button that opens something doesn't leave a zombie until the launcher ends.
@@ -146,15 +140,22 @@ std::vector<fs::path> xcode_apps() {
     return out;
 }
 
+// Next to the last button if `label`'s fits there (main.cpp's same_line_if_fits).
+void beside(const char* label) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float right = ImGui::GetItemRectMax().x + style.ItemSpacing.x + widgets::CalcTextSize(label).x + style.FramePadding.x * 2.0f;
+    if (right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
+}
+
 // ---- The checks ----
 
-void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log) {
+void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log, const std::atomic<bool>& cancel) {
     using S = IosInstall::XcodeState;
     Environment env;
-    const auto sdk = [&] { return run_tool("/usr/bin/xcrun", {"--sdk", "iphoneos", "--show-sdk-path"}, cwd, env, log, false); };
+    const auto sdk = [&] { return run_tool("/usr/bin/xcrun", {"--sdk", "iphoneos", "--show-sdk-path"}, cwd, env, log, cancel, false); };
     Ran found = sdk();
     std::error_code ec;
-    const auto sdk_ok = [&](const Ran& r) { return r.ok() && fs::is_directory(fs::path(first_line(r.text)), ec); };
+    const auto sdk_ok = [&](const Ran& r) { return r.ok() && fs::is_directory(fs::path(ios::printed_path(r.text)), ec); };
     if (!sdk_ok(found)) {
         // The Command Line Tools have no iOS SDK: Xcode may be there but not
         // the selected developer folder. Then every Apple tool here is run
@@ -188,15 +189,15 @@ void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log) {
                                 "then click Check again.";
         return;
     }
-    c.sdk_path = first_line(found.text);
+    c.sdk_path = ios::printed_path(found.text);
     // The licence and Xcode's first-launch setup (its components).
-    const Ran licence = run_tool("/usr/bin/xcodebuild", {"-license", "check"}, cwd, env, log, false);
+    const Ran licence = run_tool("/usr/bin/xcodebuild", {"-license", "check"}, cwd, env, log, cancel, false);
     if (!licence.ok()) {
         c.xcode = S::Licence;
         c.xcode_message = "Xcode's licence hasn't been agreed to yet. Open Xcode once and agree to it, then click Check again.";
         return;
     }
-    const Ran first = run_tool("/usr/bin/xcodebuild", {"-checkFirstLaunchStatus"}, cwd, env, log, false);
+    const Ran first = run_tool("/usr/bin/xcodebuild", {"-checkFirstLaunchStatus"}, cwd, env, log, cancel, false);
     if (!first.ok()) {
         c.xcode = S::FirstLaunch;
         c.xcode_message = "Xcode hasn't finished setting itself up. Open Xcode once and let it install what it asks to, then click "
@@ -204,7 +205,7 @@ void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log) {
         return;
     }
     // devicectl came with Xcode 15.
-    const Ran devicectl = run_tool("/usr/bin/xcrun", {"--find", "devicectl"}, cwd, env, log, false);
+    const Ran devicectl = run_tool("/usr/bin/xcrun", {"--find", "devicectl"}, cwd, env, log, cancel, false);
     if (!devicectl.ok()) {
         c.xcode = S::TooOld;
         c.xcode_message = "This Xcode is too old to install on an iPad from here (it needs Xcode 15 or newer, for devicectl). Update "
@@ -219,7 +220,9 @@ void check_xcode(IosInstall::Checked& c, const fs::path& cwd, BuildLog& log) {
 // build-flags.txt says of them (ios_text.hpp's KitLayout).
 void check_entitlements(IosInstall::Checked& c, const Kit& kit, BuildLog& log) {
     const fs::path kit_dir = ios_kit(kit);
-    const ios::KitLayout layout = ios::kit_layout(parse_settings(read_file(kit_dir / "build-flags.txt").value_or("")), kit.game);
+    const auto flags = parse_settings(read_file(kit_dir / "build-flags.txt").value_or(""));
+    if (const auto cxxflags = flags.find("cxxflags"); cxxflags != flags.end()) c.oldest_ios = ios::oldest_ios(cxxflags->second);
+    const ios::KitLayout layout = ios::kit_layout(flags, kit.game);
     const fs::path project_rel = from_utf8(layout.project);
     const fs::path folder = project_rel.has_parent_path() ? kit_dir / *project_rel.begin() : kit_dir;
     c.entitlements_setting = layout.entitlements_setting;
@@ -254,26 +257,26 @@ std::string paid_team_needed(const std::vector<std::string>& keys, const std::st
 // the kit says the game needs entitlements.
 bool team_usable(const IosInstall::Checked& c, const ios::Team& t) { return c.entitlements.empty() || !c.entitlements_required || !t.likely_free(); }
 
-void check_teams(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log) {
+void check_teams(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log, const std::atomic<bool>& cancel) {
     std::vector<ios::Team> teams;
     // Xcode's accounts (its settings, exported as XML).
     const fs::path exported = cwd / "xcode-settings.plist";
     std::error_code ec;
     fs::remove(exported, ec);
-    if (run_tool("/usr/bin/defaults", {"export", "com.apple.dt.Xcode", exported.string()}, cwd, env, log, false).ok() &&
-        run_tool("/usr/bin/plutil", {"-convert", "xml1", exported.string()}, cwd, env, log, false).ok()) {
+    if (run_tool("/usr/bin/defaults", {"export", "com.apple.dt.Xcode", exported.string()}, cwd, env, log, cancel, false).ok() &&
+        run_tool("/usr/bin/plutil", {"-convert", "xml1", exported.string()}, cwd, env, log, cancel, false).ok()) {
         for (ios::Team& t : ios::xcode_teams(read_file(exported).value_or(""))) ios::add_team(teams, std::move(t));
     }
     fs::remove(exported, ec);
     // The keychain's development identities, and their certificates' teams.
-    const Ran listed = run_tool("/usr/bin/security", {"find-identity", "-v", "-p", "codesigning"}, cwd, env, log, false);
+    const Ran listed = run_tool("/usr/bin/security", {"find-identity", "-v", "-p", "codesigning"}, cwd, env, log, cancel, false);
     const std::vector<ios::Identity> identities = ios::parse_identities(listed.text);
     std::vector<ios::Subject> subjects;
     std::vector<std::string> asked;
     for (const ios::Identity& id : identities) {
         if (std::find(asked.begin(), asked.end(), id.name) != asked.end()) continue;
         asked.push_back(id.name);
-        const Ran pem = run_tool("/usr/bin/security", {"find-certificate", "-a", "-p", "-c", id.name}, cwd, env, log, false);
+        const Ran pem = run_tool("/usr/bin/security", {"find-certificate", "-a", "-p", "-c", id.name}, cwd, env, log, cancel, false);
         for (ios::Subject& s : ios::pem_subjects(pem.text)) subjects.push_back(std::move(s));
     }
     for (ios::Team& t : ios::identity_teams(identities, subjects)) ios::add_team(teams, std::move(t));
@@ -286,11 +289,11 @@ void check_teams(IosInstall::Checked& c, const fs::path& cwd, const Environment&
                          "Apple ID (" + std::string(which) + "), then click Check again.";
 }
 
-void check_devices(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log) {
+void check_devices(IosInstall::Checked& c, const fs::path& cwd, const Environment& env, BuildLog& log, const std::atomic<bool>& cancel) {
     const fs::path json = cwd / "devices.json";
     std::error_code ec;
     fs::remove(json, ec);
-    const Ran listed = run_tool("/usr/bin/xcrun", {"devicectl", "list", "devices", "--json-output", json.string()}, cwd, env, log, false);
+    const Ran listed = run_tool("/usr/bin/xcrun", {"devicectl", "list", "devices", "--json-output", json.string()}, cwd, env, log, cancel, false);
     const auto text = read_file(json);
     fs::remove(json, ec);
     if (!listed.ok() || !text) {
@@ -299,13 +302,17 @@ void check_devices(IosInstall::Checked& c, const fs::path& cwd, const Environmen
     }
     auto devices = ios::parse_devices(*text);
     if (!devices) {
-        c.device_message = "Xcode's device tool gave an answer the launcher can't read (" + devices.error() + ").";
+        c.device_message = "Xcode's device tool gave an answer the launcher can't read (" + devices.error() + "). Look for an update of this download, or "
+                           "click Check again.";
         return;
     }
     c.devices = std::move(*devices);
 }
 
-std::string device_advice(const ios::Device& d) {
+std::string device_advice(const ios::Device& d, int oldest_ios) {
+    if (d.too_old(oldest_ios))
+        return d.name + " has iOS " + d.os_version + ", and the game needs iOS " + std::to_string(oldest_ios) + " or newer. Update it under Settings > "
+               "General > Software Update; if no newer version is offered there, it can't run the game.";
     if (!d.reachable())
         return d.name + " isn't connected. Plug it into this Mac with a cable and unlock it. (Once it has been set up over a cable, being "
                         "on the same Wi-Fi network as this Mac is enough.)";
@@ -313,7 +320,7 @@ std::string device_advice(const ios::Device& d) {
         return "Unlock " + d.name + " and tap Trust when it asks whether to trust this computer, then enter its passcode.";
     if (!d.developer_mode_on())
         return "Turn on Developer Mode on " + d.name + ": Settings > Privacy & Security > Developer Mode (near the bottom). It restarts; "
-               "after it restarts, unlock it and choose Turn On. If Developer Mode isn't listed, open Xcode with " + d.name +
+               "after that, unlock it and confirm. If Developer Mode isn't listed, open Xcode with " + d.name +
                " plugged in (Window > Devices and Simulators), then look again.";
     return {};
 }
@@ -331,35 +338,6 @@ std::string describe_team(const ios::Team& t) {
     std::string s = t.name.empty() ? t.id : t.name + " (" + t.id + ")";
     if (t.known_free) s += t.free ? ", free: apps last 7 days" : ", paid membership";
     return s;
-}
-
-// ---- Plain messages for what xcodebuild and devicectl say ----
-
-std::string signing_failure(const std::string& text, const std::string& team) {
-    if (says(text, "maximum App ID limit") || says(text, "maximum number of apps"))
-        return "Apple's limit for free Apple IDs has been reached (a few apps per device, and 10 new app identifiers a week). Delete "
-               "another app you installed from Xcode from the iPad, or wait a few days, then try again.";
-    if (says(text, "has no devices") || says(text, "register the device") || says(text, "device registration"))
-        return "Xcode couldn't register the iPad with your team. Keep it plugged in and unlocked, then try again.";
-    if (says(text, "No Account for Team") || says(text, "No signing certificate") || says(text, "requires a development team") ||
-        says(text, "not signed in") || says(text, "session has expired"))
-        return "Xcode couldn't sign with team " + team + ". Open Xcode > Settings > Accounts, check that your Apple ID is there and "
-               "signed in (sign in again if it asks), then try again.";
-    if (says(text, "license")) return "Xcode's licence hasn't been agreed to yet. Open Xcode once and agree to it, then try again.";
-    return "Building the iPad app failed.";
-}
-
-std::string install_failure(const std::string& text, const std::string& device) {
-    if (says(text, "Developer Mode"))
-        return "Developer Mode is off on " + device + ": Settings > Privacy & Security > Developer Mode, then try again.";
-    if (says(text, "locked")) return "Unlock " + device + " and keep it unlocked while the game installs, then try again.";
-    if (says(text, "not paired") || says(text, "pairing") || says(text, "trust"))
-        return "Unlock " + device + " and tap Trust when it asks whether to trust this computer, then try again.";
-    if (says(text, "not enough space") || says(text, "insufficient") || says(text, "storage"))
-        return device + " hasn't enough free space for the game and its data. Free some, then try again.";
-    if (says(text, "unavailable") || says(text, "not connected") || says(text, "disconnected"))
-        return device + " isn't connected any more. Plug it in, unlock it, then try again.";
-    return "Installing on " + device + " failed.";
 }
 
 // The bundle identifier, made once per player and game.
@@ -399,7 +377,13 @@ void IosInstall::open(const Kit& kit, const fs::path& disc) {
         result_.clear();
         failed_ = false;
     }
-    run(kit, Task::Checking);
+    check_due_ = true;  // (draw() starts it: one left with Back may still be ending)
+}
+
+void IosInstall::look_again() {
+    if (!open_ || working()) return;
+    const std::lock_guard lock(mutex_);
+    if (checked_.done && (checked_.xcode != XcodeState::Ready || checked_.teams.empty())) check_due_ = true;
 }
 
 void IosInstall::run(const Kit& kit, Task task) {
@@ -409,7 +393,11 @@ void IosInstall::run(const Kit& kit, Task task) {
     task_ = task;
     worker_ = std::thread([this, kit, task] {
         if (task == Task::Checking || task == Task::Devices) check(kit, task == Task::Devices);
-        else build(kit, task == Task::Reinstalling);
+        else {
+            build(kit, task == Task::Reinstalling);
+            const std::lock_guard lock(mutex_);
+            devices_due_ = failed_;
+        }
         if (task == Task::Checking || task == Task::Devices) devices_checked_ = steady_ms();
         task_ = Task::None;
     });
@@ -428,28 +416,32 @@ void IosInstall::check(const Kit& kit, bool devices_only) {
         c.device_message.clear();
     } else {
         check_entitlements(c, kit, log);
-        check_xcode(c, cwd, log);
+        check_xcode(c, cwd, log, cancel_);
     }
     const Environment env = c.developer_dir.empty() ? Environment{} : Environment{{"DEVELOPER_DIR", c.developer_dir}};
     if (c.xcode == XcodeState::Ready) {
-        if (!devices_only) check_teams(c, cwd, env, log);
-        check_devices(c, cwd, env, log);
+        if (!devices_only) check_teams(c, cwd, env, log, cancel_);
+        check_devices(c, cwd, env, log, cancel_);
     }
+    if (cancel_) return;  // (left with Back, or closing: what was found is only half of it)
     c.done = true;
+    const std::string saved_team = remembered(team_file(kit)), saved_device = remembered(device_file(kit));
     const std::lock_guard lock(mutex_);
     checked_ = std::move(c);
-    // The remembered choices, if they're still there; else the only team and the first ready device.
-    if (std::none_of(checked_.teams.begin(), checked_.teams.end(), [&](const ios::Team& t) { return t.id == team_; }))
-        team_ = checked_.teams.size() == 1 ? checked_.teams[0].id : std::string();
-    if (std::none_of(checked_.devices.begin(), checked_.devices.end(), [&](const ios::Device& d) { return d.identifier == device_; }))
-        device_ = !checked_.devices.empty() ? checked_.devices[0].identifier : std::string();
+    // What is chosen, was chosen before, or was installed with, if it's there; else the only team and
+    // the first ready device. (A check that found nothing for once doesn't lose the choice.)
+    team_ = ios::choose_team(checked_.teams, {team_, saved_team, install_ ? install_->team : std::string()});
+    device_ = ios::choose_device(checked_.devices, {device_, saved_device, install_ ? install_->device : std::string()});
 }
 
 void IosInstall::build(const Kit& kit, bool reinstall) {
+    const StayAwake awake;
+    step_ = Step::Preparing;
     std::error_code ec;
     const fs::path work = kit.work;
     const fs::path here = ios_work(kit);
     fs::create_directories(here / "logs", ec);
+    ios::remove_stale_archive_stages(here);
     BuildLog log(ios_log(kit));
     Checked c;
     std::string team, device_id;
@@ -510,6 +502,9 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     const bool same_target = before && ios::same_transfer_target(*before, device.identifier, bundle, selected_disc);
     const auto local = fs::status(disc_, ec);
     const bool source_missing = ec == std::errc::no_such_file_or_directory || (!ec && local.type() == fs::file_type::not_found);
+    if (source_missing && !(reinstall && same_target) && !disc_.empty())
+        return finish("Your " + kit.input_noun + " isn't at " + selected_disc + " any more. Connect its drive, or go back and choose it again; then try again.",
+                      true, false);
     std::optional<ios::TransferPlan> transfer;
     if (!reinstall || !same_target || !source_missing) {
         auto plan = ios::plan_transfer(disc_);
@@ -518,7 +513,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     }
     if (cancel_) return finish("The build was stopped.", true, false);
     const fs::path archive = lifted_archive(kit);
-    const auto versions = run_tool("/usr/bin/xcrun", {"--sdk", "iphoneos", "clang++", "--version"}, here, env, log);
+    const auto versions = run_tool("/usr/bin/xcrun", {"--sdk", "iphoneos", "clang++", "--version"}, here, env, log, cancel_);
     if (cancel_) return finish("The build was stopped.", true, false);
     if (!versions.ok() || trim(versions.text).empty())
         return finish("The iOS compiler didn't start (" + versions.describe() + ")." + kSeeLog, true, true);
@@ -563,7 +558,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         job.cwd = work;
         job.obj = "ios/obj";
         job.logs = here / "logs";
-        job.cache = kit.user / "build-cache-ios";
+        job.cache = kit.ios_cache();
         job.compiler = "/usr/bin/xcrun";
         job.compiler_args = {"--sdk", "iphoneos", "clang++"};
         job.cxxflags = cxxflags;
@@ -586,8 +581,9 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         std::vector<std::string> args = {"libtool", "-static", "-no_warning_for_no_symbols", "-o", staged.string()};
         args.insert(args.end(), objects->begin(), objects->end());
         if (!game_library.empty()) args.push_back(game_library.string());  // the game's own part, merged in (KitLayout's game_lib)
-        const Ran archived = run_tool("/usr/bin/xcrun", args, work, env, log);
+        const Ran archived = run_tool("/usr/bin/xcrun", args, work, env, log, cancel_);
         if (cancel_) return finish("The build was stopped.", true, false);
+        if (says(archived.text, ios::kDiskFull)) return finish(ios::kMacFull, true, true);
         if (!archived.ok())
             return finish("Making the game's library for iOS failed (" + archived.describe() + ")." + kSeeLog, true, true);
         const auto final_sources = ios::archive_tree_digest(work / "gen");
@@ -623,7 +619,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     // several games names each one's app here).
     args.insert(args.end(), kit.ios_settings.begin(), kit.ios_settings.end());
     args.push_back("build");
-    Ran built = run_tool("/usr/bin/xcodebuild", args, here, env, log);
+    Ran built = run_tool("/usr/bin/xcodebuild", args, here, env, log, cancel_);
     if (cancel_) return finish("The build was stopped.", true, false);
     const auto built_app = [&] {
         fs::path found;
@@ -648,13 +644,22 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             again.insert(again.end() - 1, c.entitlements_setting + "=");
             fs::remove_all(products, ec);
             if (ec) return finish("Can't clear the iOS build products before retrying: " + ec.message() + ".", true, false);
-            built = run_tool("/usr/bin/xcodebuild", again, here, env, log);
+            built = run_tool("/usr/bin/xcodebuild", again, here, env, log, cancel_);
             if (cancel_) return finish("The build was stopped.", true, false);
             app = built_app();
             if (built.ok() && !app.empty()) without = ios::entitlement_names(c.entitlements);
         }
     }
-    if (!built.ok() || app.empty()) return finish(signing_failure(built.text, team) + kSeeLog, true, true);
+    if (!built.ok() && ios::identifier_taken(built.text)) {
+        if (!before || before->bundle_id != bundle) {  // nothing installed with it, so no saves to lose
+            fs::remove(bundle_file(kit), ec);
+            return finish(std::string("The app's identifier belongs to another Apple ID already. Try again: a new one is made for you.") + kSeeLog, true, true);
+        }
+        if (before->team != team)
+            return finish("The game was installed with team " + before->team + ", and Apple lets no other team sign that app. Choose that team above; if it "
+                          "isn't there, add its Apple ID in Xcode > Settings > Accounts, then click Check again." + kSeeLog, true, true);
+    }
+    if (!built.ok() || app.empty()) return finish(ios::build_failure(built.text, team, device.name) + kSeeLog, true, true);
 
     // The profile Xcode made: until when the app opens.
     ios::Install record;
@@ -669,7 +674,7 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         const fs::path decoded = here / "profile.plist";
         fs::remove(decoded, ec);
         const Ran cms = run_tool("/usr/bin/security", {"cms", "-D", "-i", (app / "embedded.mobileprovision").string(), "-o", decoded.string()}, here,
-                                 env, log);
+                                 env, log, cancel_);
         const auto profile = ios::parse_profile(read_file(decoded).value_or(""));
         if (cms.ok() && profile) {
             record.expires = profile->expires;
@@ -683,22 +688,38 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
     // Installed (over an earlier one: its Documents, the disc and saves, stay).
     step_ = Step::Installing;
     const Ran installed = run_tool("/usr/bin/xcrun", {"devicectl", "device", "install", "app", "--device", device.identifier, app.string()}, here,
-                                   env, log);
+                                   env, log, cancel_);
     if (cancel_) return finish("The build was stopped.", true, false);
-    if (!installed.ok()) return finish(install_failure(installed.text, device.name) + kSeeLog, true, true);
-    if (transfer) {
-        step_ = Step::CheckingFiles;
-        const auto transfer_fingerprint = ios::transfer_contents(*transfer, &cancel_);
-        if (cancel_) return finish("The copy was stopped.", true, false);
-        if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
+    if (!installed.ok()) return finish(ios::install_failure(installed.text, device.name) + kSeeLog, true, true);
+    // Said and kept at once: it opens until its new date though the copy below fails or is stopped.
+    const auto keep = [&]() -> std::expected<void, std::string> {
+        {
+            const std::lock_guard lock(mutex_);
+            install_ = record;
+        }
+        return write_file(install_file(kit), ios::format_install(record));
+    };
+    record = ios::installed_over(std::move(record), before);
+    if (const auto kept = keep(); !kept) log.line("The install's record can't be saved yet: " + kept.error());
+    const auto in_documents = [&]() -> std::optional<std::vector<ios::RemoteFile>> {
         const fs::path json = here / "documents.json";
         fs::remove(json, ec);
         const Ran there = run_tool("/usr/bin/xcrun", {"devicectl", "device", "info", "files", "--device", device.identifier, "--domain-type",
                                                       "appDataContainer", "--domain-identifier", bundle, "--subdirectory", "Documents",
                                                       "--json-output", json.string()},
-                                   here, env, log);
-        const std::vector<ios::RemoteFile> remote = there.ok() ? ios::parse_remote_files(read_file(json).value_or("")) : std::vector<ios::RemoteFile>{};
+                                   here, env, log, cancel_);
+        const auto answer = read_file(json);
         fs::remove(json, ec);
+        if (!there.ok() || !answer) return std::nullopt;
+        return ios::parse_remote_files(*answer);
+    };
+    std::string without_disc;
+    if (transfer) {
+        step_ = Step::CheckingFiles;
+        const auto transfer_fingerprint = ios::transfer_contents(*transfer, &cancel_);
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!transfer_fingerprint) return finish(transfer_fingerprint.error(), true, false);
+        const std::vector<ios::RemoteFile> remote = in_documents().value_or(std::vector<ios::RemoteFile>{});
         const bool previously_copied = same_target && ios::matches_transfer(*before, *transfer_fingerprint);
         copy_count_ = static_cast<int>(transfer->files.size());
         copy_total_ = transfer->total;
@@ -716,25 +737,22 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
             if (previously_copied && ios::already_there(remote, file.destination, file.size)) {
                 log.line("Already on the device: Documents/" + file.destination);
             } else {
-                if (before && before->device == device.identifier && before->bundle_id == bundle &&
-                    (!before->disc.empty() || !before->transfer_fingerprint.empty())) {
+                if (!record.disc.empty() || !record.transfer_fingerprint.empty()) {
                     // A copy can leave partial data even when repairing a previously copied transfer.
-                    before->disc.clear();
-                    before->transfer_fingerprint.clear();
-                    const auto invalidated = write_file(install_file(kit), ios::format_install(*before));
+                    record.disc.clear();
+                    record.transfer_fingerprint.clear();
+                    const auto invalidated = keep();
                     if (!invalidated) return finish("Can't update the previous transfer record (" + invalidated.error() + ").", true, true);
-                    const std::lock_guard lock(mutex_);
-                    install_ = before;
                 }
                 if (cancel_) return finish("The copy was stopped.", true, false);
                 const Ran copied = run_tool("/usr/bin/xcrun", {"devicectl", "device", "copy", "to", "--device", device.identifier, "--domain-type",
                                                                "appDataContainer", "--domain-identifier", bundle, "--source",
                                                                file.source.string(), "--destination", "Documents/" + file.destination},
-                                           here, env, log);
+                                           here, env, log, cancel_);
                 if (cancel_) return finish("The copy was stopped.", true, false);
                 if (!copied.ok()) {
-                    std::string why = install_failure(copied.text, device.name);
-                    if (why.starts_with("Installing")) why = "Copying " + kit.the_input() + " to " + device.name + " failed.";
+                    std::string why = ios::install_failure(copied.text, device.name);
+                    if (why.starts_with("Installing")) why = "Copying the " + kit.input_noun + " to " + device.name + " failed. Unplug it, plug it in again and unlock it, then try again.";
                     return finish(why + kSeeLog, true, true);
                 }
             }
@@ -752,16 +770,24 @@ void IosInstall::build(const Kit& kit, bool reinstall) {
         record.disc = selected_disc;
         record.transfer_fingerprint = *transfer_fingerprint;
     } else {
-        record.disc = before->disc;
-        record.transfer_fingerprint = before->transfer_fingerprint;
+        // The game's files aren't here to be copied: those copied before serve, unless the app was deleted, and they with it.
+        step_ = Step::CheckingFiles;
+        const auto remote = in_documents();
+        if (cancel_) return finish("The copy was stopped.", true, false);
+        if (!remote || !ios::copy_still_there(*remote, selected_disc)) {
+            // (An empty list may only be one that can't be read: the record stays then.)
+            if (remote && !remote->empty()) {
+                record.disc.clear();
+                record.transfer_fingerprint.clear();
+            }
+            without_disc = " But the " + kit.input_noun + " wasn't seen on it (deleting the app deletes that too), and isn't at " + selected_disc +
+                           " any more to be copied. If the game asks for it, connect its drive or choose it again, then install once more.";
+        }
     }
 
-    const auto saved = write_file(install_file(kit), ios::format_install(record));
+    const auto saved = keep();
     if (!saved) return finish("The game is installed, but its install record couldn't be saved (" + saved.error() + ").", true, true);
-    {
-        const std::lock_guard lock(mutex_);
-        install_ = record;
-    }
+    if (!without_disc.empty()) return finish("The game is installed on " + device.name + "." + without_disc, true, false);
     if (without.empty()) return finish("The game is installed on " + device.name + ".", false, false);
     finish("The game is installed on " + device.name + ", without the capabilities its app asks for (" + without + "): Xcode couldn't sign them "
            "with team " + team + " (Apple may offer them only to a paid Apple Developer Program team). " + without_entitlements(c.entitlements),
@@ -774,6 +800,7 @@ void IosInstall::draw_progress(const Kit& kit) {
     switch (step_.load()) {
         case Step::Idle:
         case Step::Done: return;
+        case Step::Preparing: label = "Getting ready"; break;
         case Step::Compiling: {
             const int done = compile_.done, total = compile_.total;
             label = total ? "Compiling for iPad: " + std::to_string(done) + " of " + std::to_string(total) : std::string("Compiling for iPad");
@@ -793,7 +820,7 @@ void IosInstall::draw_progress(const Kit& kit) {
             fraction = 0.72f;
             break;
         case Step::CheckingFiles:
-            label = "Checking " + kit.the_input() + " files";
+            label = "Checking the " + kit.input_noun + "'s files";
             fraction = 0.75f;
             break;
         case Step::Copying: {
@@ -803,47 +830,43 @@ void IosInstall::draw_progress(const Kit& kit) {
                 name = copying_;
             }
             const std::uint64_t done = copy_done_, total = copy_total_;
-            label = "Copying " + kit.the_input() + ": " + name + " (" + std::to_string(copy_index_.load()) + " of " + std::to_string(copy_count_.load()) + ", " +
+            label = "Copying the " + kit.input_noun + ": " + name + " (" + std::to_string(copy_index_.load()) + " of " + std::to_string(copy_count_.load()) + ", " +
                     show_bytes(done) + " of " + show_bytes(total) + ")";
             fraction = 0.76f + 0.22f * (total ? static_cast<float>(static_cast<double>(done) / static_cast<double>(total)) : 0.0f);
             break;
         }
         case Step::VerifyingFiles:
-            label = "Verifying " + kit.the_input() + " files";
+            label = "Checking the " + kit.input_noun + "'s files once more";
             fraction = 0.99f;
             break;
     }
-    ImGui::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
-    ImGui::TextColored(kQuiet, "Keep the device plugged in and unlocked. Closing this window stops it.");
+    widgets::ProgressBar(fraction, ImVec2(-1, 0), label.c_str());
+    widgets::TextColored(kQuiet, "Keep the device plugged in and unlocked. Closing this window stops it.");
+    if (step_ == Step::Signing)
+        widgets::TextColored(kQuiet, "If macOS asks for your keychain's password (for codesign), enter your Mac's password and click Always Allow.");
+    if (cancel_) widgets::Text("Stopping...");
+    else if (widgets::Button("Stop")) cancel_ = true;
 }
 
-void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string& team, const std::string& device, bool idle) {
+void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string& team, const std::string& device, bool settled) {
     const auto status = [](bool ok, const char* what) {
-        ImGui::TextColored(ok ? kGood : kWarning, "%s %s", ok ? "[ready]" : "[to do]", what);
+        widgets::TextColored(ok ? kGood : kWarning, "%s %s", ok ? "[ready]" : "[to do]", what);
     };
-    const auto warn = [](const std::string& text) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
-        ImGui::TextWrapped("%s", text.c_str());
-        ImGui::PopStyleColor();
-    };
+    const auto warn = [](const std::string& text) { widgets::TextColored(kWarning, "%s", text.c_str()); };
 
     // 1. Xcode.
     status(c.xcode == XcodeState::Ready, "Xcode");
     ImGui::Indent();
     if (c.xcode == XcodeState::Ready) {
-        ImGui::TextColored(kQuiet, "The iOS SDK: %s", c.sdk_path.c_str());
+        widgets::TextColored(kQuiet, "The iOS SDK: %s", c.sdk_path.c_str());
     } else {
         warn(c.xcode_message);
-        if (c.xcode == XcodeState::Missing && ImGui::Button("Install Xcode from the App Store")) open_url(kXcodeStore);
-        if ((c.xcode == XcodeState::FirstLaunch || c.xcode == XcodeState::Licence || c.xcode == XcodeState::Broken) && ImGui::Button("Open Xcode"))
+        if (c.xcode == XcodeState::Missing && widgets::Button("Install Xcode from the App Store")) open_url(kXcodeStore);
+        if ((c.xcode == XcodeState::FirstLaunch || c.xcode == XcodeState::Licence || c.xcode == XcodeState::Broken) && widgets::Button("Open Xcode"))
             open_xcode(c.developer_dir);
-        if (c.xcode == XcodeState::TooOld && ImGui::Button("Update Xcode in the App Store")) open_url(kXcodeStore);
+        if (c.xcode == XcodeState::TooOld && widgets::Button("Update Xcode in the App Store")) open_url(kXcodeStore);
     }
-    if (!c.xcode_note.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
-        ImGui::TextWrapped("%s", c.xcode_note.c_str());
-        ImGui::PopStyleColor();
-    }
+    if (!c.xcode_note.empty()) widgets::TextColored(kQuiet, "%s", c.xcode_note.c_str());
     ImGui::Unindent();
     if (c.xcode != XcodeState::Ready) return;
 
@@ -854,15 +877,15 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
     ImGui::Indent();
     if (c.teams.empty()) {
         warn(c.team_message);
-        if (ImGui::Button("Open Xcode")) open_xcode(c.developer_dir);
+        if (widgets::Button("Open Xcode")) open_xcode(c.developer_dir);
     } else if (c.teams.size() == 1) {
-        ImGui::TextWrapped("%s", describe_team(c.teams[0]).c_str());
+        widgets::Text("%s", describe_team(c.teams[0]).c_str());
     } else {
-        if (chosen_team == c.teams.end()) ImGui::TextWrapped("Choose the team to sign the game with:");
-        ImGui::BeginDisabled(!idle);
+        if (chosen_team == c.teams.end()) widgets::Text("Choose the team to sign the game with:");
+        ImGui::BeginDisabled(!settled);
         for (const ios::Team& t : c.teams) {
             ImGui::PushID(t.id.c_str());
-            if (ImGui::RadioButton(describe_team(t).c_str(), t.id == team)) {
+            if (widgets::RadioButton(describe_team(t).c_str(), t.id == team)) {
                 const std::lock_guard lock(mutex_);
                 team_ = t.id;
                 (void)write_file(team_file(kit), t.id + "\n");
@@ -876,20 +899,17 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
         const std::string asked = ios::entitlement_names(c.entitlements);
         if (c.entitlements_required) {
             warn(paid_team_needed(c.entitlements, chosen_team->id));
-            if (ImGui::Button("Open Xcode")) open_xcode(c.developer_dir);
+            if (widgets::Button("Open Xcode")) open_xcode(c.developer_dir);
         } else {
-            ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
-            ImGui::TextWrapped("%s", ("This game's iPad app asks for capabilities (" + asked + ") that a free team may not be able to sign. If "
-                                      "Xcode refuses them, the app is built again without them. " + without_entitlements(c.entitlements))
-                                         .c_str());
-            ImGui::PopStyleColor();
+            widgets::TextColored(kQuiet, "%s", ("This game's iPad app asks for capabilities (" + asked + ") that a free team may not be able to sign. If "
+                                                "Xcode refuses them, the app is built again without them. " + without_entitlements(c.entitlements)).c_str());
         }
     }
     ImGui::Unindent();
 
     // 3. The device.
     const auto chosen = std::find_if(c.devices.begin(), c.devices.end(), [&](const ios::Device& d) { return d.identifier == device; });
-    const bool device_ok = chosen != c.devices.end() && chosen->ready();
+    const bool device_ok = chosen != c.devices.end() && chosen->ready() && !chosen->too_old(c.oldest_ios);
     status(device_ok, "Your iPad (or iPhone)");
     ImGui::Indent();
     if (!c.device_message.empty()) {
@@ -899,10 +919,10 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
              "this computer.");
     } else {
         if (c.devices.size() > 1) {
-            ImGui::BeginDisabled(!idle);
+            ImGui::BeginDisabled(!settled);
             for (const ios::Device& d : c.devices) {
                 ImGui::PushID(d.identifier.c_str());
-                if (ImGui::RadioButton(describe_device(d).c_str(), d.identifier == device)) {
+                if (widgets::RadioButton(describe_device(d).c_str(), d.identifier == device)) {
                     const std::lock_guard lock(mutex_);
                     device_ = d.identifier;
                     (void)write_file(device_file(kit), d.identifier + "\n");
@@ -911,17 +931,22 @@ void IosInstall::draw_checks(const Kit& kit, const Checked& c, const std::string
             }
             ImGui::EndDisabled();
         } else {
-            ImGui::TextWrapped("%s", describe_device(c.devices[0]).c_str());
+            widgets::Text("%s", describe_device(c.devices[0]).c_str());
         }
-        if (chosen != c.devices.end() && !chosen->ready()) warn(device_advice(*chosen));
+        if (chosen != c.devices.end() && !device_ok) warn(device_advice(*chosen, c.oldest_ios));
     }
     ImGui::Unindent();
 }
 
-bool IosInstall::draw(const Kit& kit) {
+bool IosInstall::draw(const Kit& kit, const fs::path& disc) {
     if (!open_) return false;
+    if (task_ == Task::None) {
+        if (!disc.empty()) disc_ = disc;  // (another may have been dropped on the window since)
+        if (std::exchange(check_due_, false)) run(kit, Task::Checking);
+    }
     const bool idle = task_ == Task::None;
-    // While a device is missing, it's looked for again every few seconds.
+    // While a device is missing, it's looked for again every few seconds: nothing in the panel waits for that.
+    const bool settled = idle || task_ == Task::Devices;
     Checked c;
     std::string team, device, result;
     std::optional<ios::Install> install;
@@ -937,85 +962,92 @@ bool IosInstall::draw(const Kit& kit) {
         details = show_log_;
     }
     const auto chosen = std::find_if(c.devices.begin(), c.devices.end(), [&](const ios::Device& d) { return d.identifier == device; });
-    const bool device_ready = chosen != c.devices.end() && chosen->ready();
+    const bool device_ready = chosen != c.devices.end() && chosen->ready() && !chosen->too_old(c.oldest_ios);
     const bool team_ready = std::any_of(c.teams.begin(), c.teams.end(), [&](const ios::Team& t) { return t.id == team && team_usable(c, t); });
     const bool all_ready = c.done && c.xcode == XcodeState::Ready && team_ready && device_ready;
-    if (idle && c.done && c.xcode == XcodeState::Ready && !device_ready && steady_ms() - devices_checked_ > 4000) run(kit, Task::Devices);
+    if (idle && c.done && c.xcode == XcodeState::Ready && (devices_due_ || (!device_ready && steady_ms() - devices_checked_ > 4000))) {
+        devices_due_ = false;
+        run(kit, Task::Devices);
+    }
 
     const ImGuiStyle& style = ImGui::GetStyle();
     ImGui::PushFont(nullptr, style.FontSizeBase * 1.25f);
-    ImGui::TextUnformatted("Play on iPad");
+    widgets::Text("Play on iPad");
     ImGui::PopFont();
-    ImGui::TextWrapped("%s", ("This Mac builds the game for your iPad or iPhone, signs it with your own Apple ID, and installs it over the "
-                             "cable with a copy of your " + kit.input_noun + ". Your game files stay on your devices.").c_str());
+    widgets::Text("%s", ("This Mac builds the game for your iPad or iPhone, signs it with your own Apple ID, and installs it over the "
+                         "cable with a copy of your " + kit.input_noun + ". Your game files stay on your devices.").c_str());
     ImGui::Spacing();
     if (!c.done) {
-        ImGui::TextWrapped("Checking Xcode, your Apple ID and your devices...");
+        widgets::Text("Checking Xcode, your Apple ID and your devices...");
     } else {
-        draw_checks(kit, c, team, device, idle);
+        draw_checks(kit, c, team, device, settled);
     }
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
-    const bool working = task_ == Task::Building || task_ == Task::Reinstalling;
+    const bool working = this->working();
     if (working) {
         draw_progress(kit);
     } else if (!result.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, failed ? kWarning : kGood);
-        ImGui::TextWrapped("%s", result.c_str());
-        ImGui::PopStyleColor();
+        widgets::TextColored(failed ? kWarning : kGood, "%s", result.c_str());
     }
     // Until when it works (a free team's 7-day profile).
     if (!working && install && install->expires > 0) {
         const bool gone = install->expires <= unix_now();
         const std::string where = install->device_name.empty() ? std::string("your iPad") : install->device_name;
-        if (install->short_lived || gone) {
+        if (gone && !install->short_lived) {
+            widgets::TextColored(kWarning, "The game on %s stopped opening on %s. Reinstall it (your saves stay).", where.c_str(), show_time(install->expires).c_str());
+        } else if (install->short_lived) {
             const std::string text = gone ? "The game on " + where + " stopped opening on " + show_time(install->expires) +
                                                 ": a free Apple ID's apps work for 7 days. Reinstall it (your saves stay)."
                                           : "Works on " + where + " until " + show_time(install->expires) +
                                                 " (a free Apple ID's apps work for 7 days; then reinstall it: your saves stay).";
-            ImGui::PushStyleColor(ImGuiCol_Text, gone ? kWarning : kQuiet);
-            ImGui::TextWrapped("%s", text.c_str());
-            ImGui::PopStyleColor();
+            widgets::TextColored(gone ? kWarning : kQuiet, "%s", text.c_str());
         } else {
-            ImGui::TextColored(kQuiet, "Works on %s until %s.", where.c_str(), show_time(install->expires).c_str());
+            widgets::TextColored(kQuiet, "Works on %s until %s.", where.c_str(), show_time(install->expires).c_str());
         }
     }
     // Built without the entitlements its app asked for (shown again after the build's own message is gone).
-    if (!working && install && !install->without.empty() && result.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
-        ImGui::TextWrapped("%s", ("Installed without " + install->without + ", which Xcode couldn't sign with that team.").c_str());
-        ImGui::PopStyleColor();
-    }
+    if (!working && install && !install->without.empty() && result.empty())
+        widgets::TextColored(kQuiet, "Installed without %s, which Xcode couldn't sign with that team.", install->without.c_str());
     if (!working && !failed && result.starts_with("The game is installed"))
-        ImGui::TextColored(kQuiet, "The first time: on the device, Settings > General > VPN & Device Management, tap your Apple ID and Trust it.");
+        widgets::TextColored(kQuiet, "The first time: on the device, Settings > General > VPN & Device Management, tap your Apple ID and Trust it.");
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(!idle);
-    ImGui::BeginDisabled(!all_ready);
-    if (ImGui::Button(install ? "Build again and install" : "Build and install")) run(kit, Task::Building);
+    ImGui::BeginDisabled(!settled);
+    ImGui::BeginDisabled(!all_ready || !idle);
+    if (widgets::Button(install ? "Build again and install" : "Build and install")) run(kit, Task::Building);
     // Renew the signature, reusing the compiled game when its inputs match.
     std::error_code ec;
     if (install && fs::is_regular_file(lifted_archive(kit), ec)) {
-        ImGui::SameLine();
-        if (ImGui::Button("Reinstall on iPad")) run(kit, Task::Reinstalling);
+        beside("Reinstall on iPad");
+        if (widgets::Button("Reinstall on iPad")) run(kit, Task::Reinstalling);
     }
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Check again")) run(kit, Task::Checking);
+    beside("Check again");
+    if (widgets::Button("Check again")) {
+        check_due_ = true;
+        if (task_ == Task::Devices) cancel_ = true;  // (that check looks for them too)
+    }
     if (details) {
-        ImGui::SameLine();
-        if (ImGui::Button("Show build.log"))
+        beside("Show build.log");
+        if (widgets::Button("Show build.log"))
             if (const auto opened = open_with_system(ios_log(kit)); !opened) {
                 const std::lock_guard lock(mutex_);
                 if (result_.find("build.log can't be opened") == std::string::npos) result_ += " (build.log can't be opened: " + opened.error() + ".)";
             }
     }
-    ImGui::SameLine();
-    if (ImGui::Button("Back")) open_ = false;
     ImGui::EndDisabled();
-    if (!all_ready && c.done && idle) ImGui::TextColored(kQuiet, "Each step above needs to be ready first.");
+    beside("Back");
+    // (During a check too: one runs every few seconds while a device is missing, and a tool may never answer.)
+    ImGui::BeginDisabled(working);
+    if (widgets::Button("Back")) {
+        open_ = false;
+        if (task_ != Task::None) cancel_ = true;
+    }
+    ImGui::EndDisabled();
+    if (!all_ready && c.done && !working) widgets::TextColored(kQuiet, "Each step above needs to be ready first.");
     return true;
 }
 

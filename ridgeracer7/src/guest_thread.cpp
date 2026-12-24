@@ -23,6 +23,7 @@
 #include <process.h>
 #else
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 namespace rr7 {
@@ -86,14 +87,25 @@ GuestThread::GuestThread(std::function<void()> fn) {
         fn();
     });
 #if defined(_WIN32)
-    const uintptr_t h = _beginthreadex(nullptr, static_cast<unsigned>(kGuestStackBytes), entry, arg.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
+    uintptr_t h = 0;
+    for (int tries = 0; tries <= 20 && !h; ++tries) {
+        if (tries) Sleep(100);
+        h = _beginthreadex(nullptr, static_cast<unsigned>(kGuestStackBytes), entry, arg.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    }
     if (!h) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(errno));
     handle_ = reinterpret_cast<void*>(h);
 #else
     pthread_attr_t attr;
     if (const int e = pthread_attr_init(&attr)) qilin::rt::fatal("pthread_attr_init: %s", std::strerror(e));
     int e = pthread_attr_setstacksize(&attr, kGuestStackBytes);
-    if (!e) e = pthread_create(&handle_, &attr, entry, arg.get());
+    // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
+    if (!e)
+        for (int tries = 0; tries <= 20; ++tries) {
+            if (tries) usleep(100'000);
+            e = pthread_create(&handle_, &attr, entry, arg.get());
+            if (e != EAGAIN && e != ENOMEM) break;
+        }
     pthread_attr_destroy(&attr);
     if (e) qilin::rt::fatal("the host won't start a thread with a %zu-byte stack: %s", kGuestStackBytes, std::strerror(e));
 #endif

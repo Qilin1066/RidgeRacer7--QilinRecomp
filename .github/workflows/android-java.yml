@@ -1,0 +1,82 @@
+name: Android app
+
+# Compiles the Android app's Java (tools/player-kit/android) when it changes,
+# runs its tests (tools/tests/android), and links the game's library as the
+# app does: the APK itself is only built for a release (android-apk.yml), so a
+# mistake there showed first when a release failed.
+on:
+  push:
+    branches: ['**']
+    paths:
+      - 'tools/player-kit/android/**'
+      - 'tools/player-kit/*android*'
+      - 'tools/player-kit/link_check.cpp'
+      - 'tools/tests/android/**'
+      - '.github/workflows/android-java.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'host/**'
+      - 'runtime/**'
+      - 'ridgeracer7/**'
+  pull_request:
+    paths:
+      - 'tools/player-kit/android/**'
+      - 'tools/player-kit/*android*'
+      - 'tools/player-kit/link_check.cpp'
+      - 'tools/tests/android/**'
+      - '.github/workflows/android-java.yml'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'host/**'
+      - 'runtime/**'
+      - 'ridgeracer7/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  java:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile and test the app's Java
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          tag="$(sed -nE 's/.*libsdl-org\/SDL GIT_TAG (release-[0-9.]+) .*/\1/p' CMakeLists.txt)"
+          work="$RUNNER_TEMP/java" && mkdir -p "$work"
+          tools/player-kit/try-again.sh git clone -q --depth 1 --branch "$tag" https://github.com/libsdl-org/SDL "$work/sdl"
+          platform="$ANDROID_HOME/platforms/android-35/android.jar"
+          bash tools/tests/android/run.sh "$work/sdl" "$platform" "$work/tests"
+          # The manifest: a permission or an attribute Android doesn't know failed only a release's build.
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/aapt2" compile --dir tools/player-kit/android/app/src/main/res -o "$work/res.zip"
+          sed 's/<manifest /<manifest package="io.github.qilin1066.ridgeracer7" /' tools/player-kit/android/app/src/main/AndroidManifest.xml > "$work/AndroidManifest.xml"
+          "$tools/aapt2" link --manifest "$work/AndroidManifest.xml" -I "$platform" --min-sdk-version 33 --target-sdk-version 35 -o "$work/app.apk" "$work/res.zip"
+
+  # The game's program built with the NDK the APK is built with, and linked
+  # with a stand-in for the lifted code into the library the app loads.
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and check the game's library
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+          ndk="$(sed -nE 's/^ *NDK_VERSION: ([0-9.]+)$/\1/p' .github/workflows/android-apk.yml)"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+          tools/player-kit/try-again.sh cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+          cmake --build build-android --target ridgeracer7_kit_link_check qilin --parallel "$(nproc)"
+          python3 tools/player-kit/check-android-lib.py --ndk "$ANDROID_HOME/ndk/$ndk" build-android/libridgeracer7_kit_link_check.so

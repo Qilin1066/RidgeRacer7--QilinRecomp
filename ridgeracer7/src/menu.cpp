@@ -178,8 +178,9 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
     display.set_event_hook([this](const void* e) { return handle(e); });
+    display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
     ok_ = true;
-    hint_ = true;
+    hint_ = std::exchange(s_.first_start, false);  // (every start had it over the picture, for those who know it too)
     hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
 }
@@ -187,6 +188,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
 Menu::~Menu() {
     display_.set_overlay(nullptr);
     display_.set_event_hook(nullptr);
+    display_.set_pad_filter(nullptr);
     if (vulkan_backend_) {
         const std::lock_guard q(queue_);
         vkDeviceWaitIdle(display_.gpu().device);
@@ -233,9 +235,41 @@ void Menu::save() {
     });
 }
 
+// What the game may see of a controller's Back and Start: not the press that opens or closes the menu (menu_shortcut.hpp),
+// which the game took as START and SELECT, pausing itself under the menu.
+uint32_t Menu::game_pad_buttons(uint32_t controller, uint32_t buttons) {
+    using qilin::MenuShortcut;
+    constexpr uint32_t back = host::kPadBack, start = host::kPadStart;
+    const unsigned physical = ((buttons & back) ? MenuShortcut::kBack : 0u) | ((buttons & start) ? MenuShortcut::kStart : 0u);
+    const unsigned shown = menu_shortcut_.game_buttons(controller, physical, SDL_GetTicks());
+    return (buttons & ~(back | start)) | ((shown & MenuShortcut::kBack) ? back : 0u) | ((shown & MenuShortcut::kStart) ? start : 0u);
+}
+
+bool Menu::key_bound(const char* name) const {
+    for (const auto& list : s_.controls)
+        for (const Binding& b : list)
+            if (b.kind == Binding::kKey && SDL_strcasecmp(b.key.c_str(), name) == 0) return true;
+    return false;
+}
+
+void Menu::pause_for(const std::string& why) {
+    if (!ok_ || open_ || opening_) return;
+    qilin::rt::log("%s", why.c_str());
+    toggle();
+    notify(why);
+}
+
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) menu_shortcut_.clear();
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED) menu_shortcut_.remove(e.gdevice.which);
+    bool pad_shortcut = false;
+    if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
+        pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
+                                             e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
+                                             display_.focused() && !peek_ && capture_ < 0 && !wait_release_, SDL_GetTicks());
     // Not while another window has the keyboard: controllers send their events whichever window has it, so Back and
     // Start pressed in another program would open this menu and pause the game.
     if (!display_.focused() && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
@@ -282,6 +316,11 @@ bool Menu::handle(const void* event) {
                 request_capture();
                 return true;
             }
+            // F12: a screenshot of the game's picture, unless the player has F12 as a control.
+            if (!e.key.repeat && e.key.key == SDLK_F12 && !key_bound("F12")) {
+                screenshot();
+                return true;
+            }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame-time readout, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
                 save();
@@ -291,10 +330,7 @@ bool Menu::handle(const void* event) {
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             if (capture_ >= 0) break;
             // Back and Start together (alone they're SELECT and START); with the menu open, Start alone closes it too.
-            SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
-            const bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
-            const bool start = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-            if ((back && start) || (open_ && e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+            if (pad_shortcut) {
                 toggle();
                 return true;
             }
@@ -378,6 +414,8 @@ void Menu::tick() {
                                "it is held at its next",
                                static_cast<unsigned long long>(kPauseWaitMs));
             opening_ = false, open_ = true, hint_ = false;
+            save_copies_read_ = false;  // (the game may have saved since)
+            restore_note_.clear(), data_note_.clear();
             ImGui::GetIO().ClearInputKeys();
         }
     }
@@ -473,6 +511,87 @@ void Menu::request_capture() {
     frames_wanted_ = kCaptureFrames;
     frames_.clear();
     capture_last_frame_ms_ = SDL_GetTicks();
+}
+
+// F12: the game's last picture, at the size it was drawn (the render resolution's), as a PNG in the data folder's
+// screenshots, named for the moment ("Ridge Racer 7 2026-12-22 18-04-05.png", with " (2)" and on for more in a second).
+void Menu::screenshot() {
+    std::vector<uint8_t> rgba;
+    uint32_t w = 0, h = 0;
+    if (!frame_source_ || !frame_source_(rgba, w, h)) {
+        notify("No picture to take a screenshot of yet.", 4000);
+        return;
+    }
+    char stamp[32] = "unknown time";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H-%M-%S", local);
+    // (Written on the file worker's thread, as F9's capture is: the picture stopped for as long as the disk took.)
+    qilin::host::file_worker().post([folder = folder_ / "screenshots", name = std::string("Ridge Racer 7 ") + stamp, pixels = std::move(rgba), w, h, mail = mail_] {
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        std::filesystem::path file = folder / (name + ".png");
+        for (int n = 2; n < 100 && std::filesystem::exists(file, ec); ++n) file = folder / (name + " (" + std::to_string(n) + ").png");
+        const std::vector<uint8_t> png = qilin::host::png_rgb(pixels, w, h);
+        const bool ok = !png.empty() && qilin::host::write_new_capture(file, [&](std::FILE* f) { return std::fwrite(png.data(), 1, png.size(), f) == png.size(); });
+        std::string said = (ok ? "Screenshot: " : "The screenshot couldn't be written to ") + qilin::utf8_path(file);
+        qilin::rt::log("%s", said.c_str());
+        const std::lock_guard hold(mail->mutex);
+        mail->text = std::move(said);
+        mail->ms = kBannerMs;
+    });
+}
+
+// The program, the computer and the settings that aren't at their defaults, for a report. No folders, and no names of the
+// player's own or of their devices.
+void Menu::copy_details() {
+    std::string text = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\nSystem: " + SDL_GetPlatform() + "\nGraphics: " +
+                       display_.device_name() + " (" + display_.gpu().driver + ")\n";
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(static_cast<SDL_Window*>(display_.sdl_window()), &w, &h);
+    text += "Window: " + std::to_string(w) + "x" + std::to_string(h) + (display_.fullscreen() ? ", full screen, " : ", ") +
+            std::to_string(static_cast<int>(display_.refresh_hz() + 0.5)) + " Hz\nSettings not at their defaults:\n";
+    for (const std::string& line : settings_changed(s_)) text += "  " + line + "\n";
+    data_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
+}
+
+void Menu::save_recovery() {
+    const std::filesystem::path histories = folder_ / "save-history";
+    ImGui::SeparatorText("Save recovery");
+    ImGui::TextWrapped("The five latest previous copies of each save are kept. One you restore takes the save's place the next time the game "
+                       "starts; the save as it is then is kept as a copy first.");
+    if (ImGui::TreeNode("Previous saves")) {
+        if (!save_copies_read_ || ImGui::Button("Refresh previous saves"))
+            save_copies_ = save_copies(histories), restores_asked_ = save_restores_asked(histories), save_copies_read_ = true;
+        if (save_copies_.empty()) ImGui::TextDisabled("No previous saves yet.");
+        for (size_t i = 0; i < save_copies_.size(); ++i) {
+            ImGui::PushID(int(i));
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(save_copies_[i].label.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Restore at the next start")) {
+                std::string why;
+                restore_note_ = ask_save_restore(histories, save_copies_[i], &why)
+                                    ? "Asked: quit the game and start it again. What you save until then is kept as a copy too."
+                                    : "It couldn't be asked: " + why + ".";
+                restores_asked_ = save_restores_asked(histories);
+            }
+            ImGui::PopID();
+        }
+        for (size_t i = 0; i < restores_asked_.size(); ++i) {
+            ImGui::PushID(int(1000 + i));
+            ImGui::AlignTextToFramePadding();
+            ImGui::Text("A restore of %s waits for the next start.", restores_asked_[i].c_str());
+            ImGui::SameLine();
+            const bool cancelled = ImGui::Button("Cancel it");
+            ImGui::PopID();
+            if (!cancelled) continue;
+            restore_note_ = cancel_save_restore(histories, restores_asked_[i]) ? "Cancelled." : "It couldn't be cancelled (another program has its files open?).";
+            restores_asked_ = save_restores_asked(histories);
+            break;
+        }
+        ImGui::TreePop();
+    }
+    if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 }
 
 void Menu::frame_shown() {
@@ -625,7 +744,7 @@ void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    if (n == 0) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
+    if (n == 0 && !display_.has_wheel()) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
     // (Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.)
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
@@ -643,6 +762,14 @@ void Menu::controls_page() {
     // (Every one plays, together: it said only the first did.)
     if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
+    ImGui::PushTextWrapPos(0.0f);
+    if (display_.has_wheel())
+        ImGui::BulletText("A steering wheel: it steers as the left stick, and its pedals accelerate and brake in every configuration of the game's.");
+    for (const std::string& name : display_.refused_pads())
+        ImGui::BulletText("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then connect it again.",
+                          name.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Checkbox("Pause when a controller is disconnected", &s_.pause_on_disconnect);
     ImGui::BeginDisabled();
     bool rumble = false;
     ImGui::Checkbox("Rumble", &rumble);
@@ -744,7 +871,7 @@ void Menu::controls_page() {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("The face buttons are where they sit on the DualShock (cross is an Xbox pad's A). LT and RT give L2 and R2 "
                         "their pressure (throttle and brake held part way in the game's configurations D and E). An input added to one control moves there from another.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen. F12: a screenshot.");
     ImGui::PopTextWrapPos();
 }
 
@@ -786,6 +913,8 @@ void Menu::display_page() {
             ImGui::EndCombo();
         }
     }
+    ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
+    ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep);
 #endif
 
     ImGui::SeparatorText("Picture");
@@ -988,6 +1117,8 @@ void Menu::game_page() {
     if (ImGui::InputInt("Time zone (minutes from UTC)", &zone, 15, 60)) s_.time_zone = std::clamp(zone, -720, 840);
     ImGui::TextDisabled("-300: New York, 0: London, 540: Tokyo.");
 
+    save_recovery();
+
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Ridge Racer 7 QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        RIDGERACER7_VERSION);
@@ -996,6 +1127,29 @@ void Menu::game_page() {
                        "console's fonts drawn with FreeType (the FreeType Licence). Their licences are in the download's LICENSES folder.");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_file(folder_)).c_str());
     ImGui::TextWrapped("Saves: %s", qilin::utf8_path(folder_ / "dev_hdd0").c_str());
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (ImGui::Button("Open the data folder")) {
+        // (Saves, screenshots, captures and texture packs are all in it.)
+        std::string url = "file://";
+        const std::u8string generic = folder_.generic_u8string();
+        if (generic.empty() || generic.front() != u8'/') url += '/';
+        for (const char8_t c8 : generic) {
+            const auto c = static_cast<unsigned char>(c8);
+            if ((c < 0x80 && SDL_isalnum(c)) || c == '/' || c == ':' || c == '-' || c == '_' || c == '.' || c == '~') {
+                url += static_cast<char>(c);
+            } else {
+                char hex[4];
+                std::snprintf(hex, sizeof hex, "%%%02X", c);
+                url += hex;
+            }
+        }
+        if (SDL_OpenURL(url.c_str())) data_note_.clear();
+        else data_note_ = "The system couldn't open the folder.";
+    }
+    ImGui::SameLine();
+#endif
+    if (ImGui::Button("Copy details for a report")) copy_details();
+    if (!data_note_.empty()) ImGui::TextWrapped("%s", data_note_.c_str());
 }
 
 }  // namespace rr7

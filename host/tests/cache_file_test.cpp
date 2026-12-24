@@ -97,6 +97,17 @@ int main() {
               (fs::status(target).permissions() & fs::perms::all) == (fs::perms::owner_read | fs::perms::owner_write),
           "a replaced file keeps its permissions");
 #endif
+    // What a write that never finished left goes at a later write, once it is old; a new one (another game's, writing
+    // now) and files of other names stay.
+    {
+        const auto old = root / ".qilin.tmp.cache.123.4", young = root / ".qilin.tmp.cache.123.5", other = root / ".qilin.tmp.cache.notes";
+        for (const auto& p : {old, young, other}) std::ofstream(p) << "x";
+        for (const auto& p : {old, other}) fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(3), ec);
+        check(!ec && cache::write(target, "again") && !fs::exists(old) && fs::exists(young) && fs::exists(other),
+              "an abandoned temporary is removed, a new one and other files are left");
+        fs::remove(young, ec);
+        fs::remove(other, ec);
+    }
     fs::remove(target, ec);
     fs::remove(path, ec);
     fs::remove(blocked, ec);

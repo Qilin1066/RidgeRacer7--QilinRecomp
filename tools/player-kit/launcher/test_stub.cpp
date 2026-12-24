@@ -101,27 +101,19 @@ fs::path kit_folder() {
     return fs::is_directory("../kit", ec) ? fs::path("../kit") : fs::path("../../kit");
 }
 
-void delay_build_stage(std::string_view stage) {
-    const char* delayed = std::getenv("QILIN_STUB_DELAY_STAGE");
-    if (!delayed || stage != delayed) return;
-    std::ofstream("stage-ready") << stage;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-    while (!fs::exists("stage-release") && std::chrono::steady_clock::now() < deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-}
-
 // qilin identify's contract (ADOPTING.md), answered from the input's text (a
 // folder's identity.txt): "right", "wrong", "liar" (says ok, exits 3),
 // "for:<build>" (right for `--build <build>`, else that build, which isn't
 // the one wanted), or anything else (unreadable).
 int identify(const fs::path& input, const std::string& build) {
     std::error_code ec;
-    const auto identity = fs::is_directory(input, ec) ? input / "identity.txt" : input;
-    std::string text = read_all(identity);
+    std::string text = read_all(fs::is_directory(input, ec) ? input / "identity.txt" : input);
+    // A whole sheet carries its answer in a remark first ("REM right"), which the launcher reads past.
+    if (text.starts_with("REM ")) text.erase(0, 4);
     // A sheet, `FILE "<track>" BINARY`: answered from its track's text, as a disc is read from its tracks.
     if (text.starts_with("FILE \"")) {
         const std::size_t end = text.find('"', 6);
-        if (end != std::string::npos) text = read_all(identity.parent_path() / text.substr(6, end - 6));
+        if (end != std::string::npos) text = read_all(input.parent_path() / text.substr(6, end - 6));
     }
     if (text.starts_with("for:")) {
         std::string is = text.substr(4);
@@ -152,21 +144,9 @@ int identify(const fs::path& input, const std::string& build) {
         std::printf("%s{\"ok\":true}\n", padding.c_str());
         return 0;
     }
-    if (text == "identify external requirement")
-        text = fs::is_regular_file(input.parent_path() / "optional-fonts.ready", ec) ? "right" : "wrong";
     if (text.starts_with("right")) {
         std::printf("{\"ok\": true, \"title\": \"Fixture (World)\", \"id\": \"T-0\", \"version\": \"1.000\", "
                     "\"message\": \"This is Fixture (World), T-0 version 1.000: the right one.\"}\n");
-        if (text == "right delayed") {
-            std::fflush(stdout);
-            const auto folder = input.parent_path();
-            std::ofstream(folder / "identify-ready") << "ready";
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (!fs::exists(folder / "identify-resume")) {
-                if (std::chrono::steady_clock::now() >= deadline) return 2;
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-        }
         return 0;
     }
     if (text.starts_with("wrong")) {
@@ -273,13 +253,6 @@ int library(const fs::path& folder) {
         std::printf("{\"message\": \"That folder can't be read.\", \"discs\": []}\n");
         return 2;
     }
-    if (fs::exists(folder / "delay-scan")) {
-        std::ofstream(folder / "scan-ready") << "ready";
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (!fs::exists(folder / "scan-release") && std::chrono::steady_clock::now() < deadline)
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (!fs::exists(folder / "scan-release")) return 2;
-    }
     std::vector<std::pair<std::string, std::string>> found;
     for (const auto& entry : fs::directory_iterator(folder))
         if (entry.path().extension() == ".disc") {
@@ -316,32 +289,27 @@ int main(int argc, char** argv) {
         return 2;  // emulate a runner that cannot prepare shaders
     }
     if (n == 2 && args[1] == "--version") {
-        delay_build_stage("version");
         // The test changes the "compiler" by changing what it says it is.
         const char* version = std::getenv("QILIN_STUB_COMPILER");
         std::printf("stub clang version %s\n", version ? version : "1");
         return 0;
     }
-    if (n == 2 && args[1] == "--test-output") {
-        std::fputs("stdout\n", stdout);
-        std::fflush(stdout);
-        std::fputs("stderr\n", stderr);
-        return 0;
-    }
     if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
         return extract(native(args[3]), native(args[5]));
+    if (n == 4 && args[1] == "extract" && args[3] == "--size") {
+        const std::string text = read_all(native(args[2]));
+        if (!text.starts_with("xboximage sized")) return 1;  // (a recompiler that can't say)
+        std::printf("18\n");
+        return 0;
+    }
     if (n == 5 && args[1] == "extract" && args[3] == "--out") return kit_extract(native(args[2]), native(args[4]));
     if (n == 4 && args[1] == "library" && args[3] == "--json") return library(native(args[2]));
-    if (n >= 4 && args[1] == "identify" && args[3] == "--json") {
-        delay_build_stage("identify");
-        return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
-    }
+    if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
     if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
-        delay_build_stage("lift");
         if (std::getenv("QILIN_STUB_MUTATE_LIFT_INPUT")) {
             std::ofstream changed(native(args[2]), std::ios::binary | std::ios::app);
-            if (!(changed << " changed during lift")) return 7;
+            if (!(changed << "\nREM changed during lift\n")) return 7;
         }
         const fs::path dir = native(args[4]);
         fs::create_directories(dir);
@@ -374,13 +342,24 @@ int main(int argc, char** argv) {
         else if (arg.ends_with(".o")) objects.push_back(arg);
     }
     if (!output.empty()) {
-        delay_build_stage(compile ? "compile" : "link");
         if (!record(compile ? "compile" : "link")) return 6;
         const fs::path target = native(output);
         if (compile) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
             if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
+            if (std::getenv("QILIN_STUB_COMPILE_ERROR")) {  // as clang says it, and what follows
+                std::fprintf(stderr, "a note first\ngen/a.cpp:3:5: error: use of undeclared identifier 'x'\n    3 | x;\n1 error generated.\n");
+                return 1;
+            }
+            if (std::getenv("QILIN_STUB_OUT_OF_MEMORY")) {  // each file's first compile, as LLVM says it
+                const fs::path asked = native(output + ".asked");
+                if (!fs::exists(asked)) {
+                    std::ofstream(asked, std::ios::binary) << "asked";
+                    std::fprintf(stderr, "LLVM ERROR: out of memory\nAllocation failed\n");
+                    return 1;
+                }
+            }
             if (std::getenv("QILIN_STUB_DISK_FULL")) {  // as clang says it when the drive fills up mid-build
                 std::fprintf(stderr, "error: unable to open output file '%s': 'No space left on device'\n", output.c_str());
                 return 1;

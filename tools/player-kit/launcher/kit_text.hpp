@@ -228,18 +228,15 @@ inline std::string list_extensions(const std::vector<std::string>& extensions) {
     return out;
 }
 
-// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=).
+// A freedesktop.org desktop entry's string value (Name=, Path=, Icon=): its
+// escapes for a backslash and the characters that would end the line.
 inline std::string desktop_entry_value(std::string_view text) {
     std::string out;
-    const auto first = text.find_first_not_of(" \t\r\n");
-    const auto last = text.find_last_not_of(" \t\r\n");
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        const char c = text[i];
+    for (const char c : text) {
         if (c == '\\') out += "\\\\";
         else if (c == '\n') out += "\\n";
         else if (c == '\r') out += "\\r";
         else if (c == '\t') out += "\\t";
-        else if (c == ' ' && (i < first || i > last)) out += "\\s";
         else out += c;
     }
     return out;
@@ -275,6 +272,208 @@ inline std::string shortcut_file_name(std::string_view title, std::string_view f
     }
     while (!out.empty() && (out.back() == '.' || out.back() == ' ')) out.pop_back();
     return portable_plain_name(out) ? out : std::string(fallback);
+}
+
+// A path as people type, paste or drop it: quotes around it (Windows' "Copy
+// as path"), a file manager's file:// address with its %20s, and `~` for
+// `home` ("" where there is none). Only the first line of several.
+inline std::string path_from_text(std::string_view text, std::string_view home = {}) {
+    text = trim(text);
+    text = trim(text.substr(0, text.find('\n')));
+    if (text.size() > 1 && (text.front() == '"' || text.front() == '\'') && text.back() == text.front()) text = text.substr(1, text.size() - 2);
+    if (text.starts_with("file://")) {
+        text.remove_prefix(7);
+        if (text.starts_with("localhost/")) text.remove_prefix(9);
+        const auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+        std::string out;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '%' && i + 2 < text.size() && digit(text[i + 1]) >= 0 && digit(text[i + 2]) >= 0) {
+                const char c = static_cast<char>(digit(text[i + 1]) * 16 + digit(text[i + 2]));
+                if (c == '\0') return {};
+                out += c;
+                i += 2;
+            } else {
+                out += text[i];
+            }
+        }
+        // file:///C:/Games: the drive, without the slash before it.
+        if (out.size() > 2 && out[0] == '/' && out[2] == ':') out.erase(0, 1);
+        // file://server/share/...: another computer's folder.
+        else if (!out.empty() && out[0] != '/' && !(out.size() > 1 && out[1] == ':')) out.insert(0, "//");
+        return out;
+    }
+    if (!home.empty() && (text == "~" || text.starts_with("~/"))) return std::string(home) + std::string(text.substr(1));
+    return std::string(text);
+}
+
+// game.txt's `run_options`: what the launcher offers as switches for the
+// game's own options, "In full screen:--fullscreen / In a window:--windowed;
+// Without sound:--mute". `;` between switches, ` / ` between those of which
+// only one can be on. Each option is one word.
+struct RunOption {
+    std::string label, option;
+};
+inline std::expected<std::vector<std::vector<RunOption>>, std::string> parse_run_options(std::string_view text) {
+    std::vector<std::vector<RunOption>> out;
+    while (!text.empty()) {
+        const std::size_t end = std::min(text.find(';'), text.size());
+        std::string_view group = text.substr(0, end);
+        text.remove_prefix(std::min(end + 1, text.size()));
+        if (trim(group).empty()) continue;
+        out.emplace_back();
+        while (!group.empty()) {
+            const std::size_t next = std::min(group.find(" / "), group.size());
+            const std::string_view one = trim(group.substr(0, next));
+            group.remove_prefix(std::min(next + 3, group.size()));
+            const std::size_t colon = one.rfind(':');
+            const std::string_view label = trim(one.substr(0, colon)), option = colon == std::string_view::npos ? std::string_view() : trim(one.substr(colon + 1));
+            if (label.empty() || !option.starts_with('-') || option.find_first_of(" \t\"'") != std::string_view::npos)
+                return std::unexpected("needs a label, : and one option in \"" + std::string(one) + "\"");
+            out.back().push_back({std::string(label), std::string(option)});
+        }
+    }
+    return out;
+}
+
+// The words of a line of options as they are written, quotes and all
+// (split_command gives them without).
+inline std::vector<std::string_view> written_words(std::string_view text) {
+    std::vector<std::string_view> out;
+    for (std::size_t at = 0; at < text.size();) {
+        if (text[at] == ' ' || text[at] == '\t') {
+            ++at;
+            continue;
+        }
+        const std::size_t start = at;
+        while (at < text.size() && text[at] != ' ' && text[at] != '\t') {
+            if (text[at] == '"' || text[at] == '\'') at = std::min(text.find(text[at], at + 1), text.size() - 1);
+            ++at;
+        }
+        out.push_back(text.substr(start, at - start));
+    }
+    return out;
+}
+inline bool has_option(std::string_view line, std::string_view option) { return std::ranges::contains(written_words(line), option); }
+// `line` with `option` in it, or without it; everything else stays as written.
+inline std::string with_option(std::string_view line, std::string_view option, bool on) {
+    std::string out;
+    for (const std::string_view word : written_words(line))
+        if (word != option) out += (out.empty() ? "" : " ") + std::string(word);
+    if (on) out += (out.empty() ? "" : " ") + std::string(option);
+    return out;
+}
+
+// A split disc image's part n: NAME.1.iso, NAME.2.iso ... The part's number
+// in a file's name (1 to 9), or 0, and the name with another number in it.
+inline int split_number(std::string_view name) {
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string_view::npos || dot < 3 || dot + 1 == name.size() || name[dot - 2] != '.') return 0;
+    return name[dot - 1] >= '1' && name[dot - 1] <= '9' ? name[dot - 1] - '0' : 0;
+}
+inline std::string split_name(std::string_view name, int number) {
+    std::string out(name);
+    if (split_number(name) && number >= 1 && number <= 9) out[name.rfind('.') - 1] = static_cast<char>('0' + number);
+    return out;
+}
+
+// "40 seconds", "6 minutes", "1 hour 5 minutes": how long something took.
+inline std::string duration_text(std::int64_t seconds) {
+    const auto some = [](std::int64_t n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); };
+    if (seconds < 90) return some(std::max<std::int64_t>(seconds, 1), "second");
+    const std::int64_t minutes = (seconds + 30) / 60;
+    if (minutes < 60) return some(minutes, "minute");
+    return some(minutes / 60, "hour") + (minutes % 60 ? " " + some(minutes % 60, "minute") : std::string());
+}
+
+// The backups in what the game's --list-saves prints ("  3: 2026-12-22
+// 14:25", newest first), by their number. One it can't use says so after
+// its time, and is left out.
+struct SavesBackup {
+    int number = 0;
+    std::string when;
+};
+inline std::vector<SavesBackup> parse_saves_backups(std::string_view text) {
+    std::vector<SavesBackup> out;
+    while (!text.empty()) {
+        const std::size_t end = std::min(text.find('\n'), text.size());
+        const std::string_view line = trim(text.substr(0, end));
+        text.remove_prefix(std::min(end + 1, text.size()));
+        int number = 0;
+        const auto [at, error] = std::from_chars(line.data(), line.data() + line.size(), number);
+        const auto used = static_cast<std::size_t>(at - line.data());
+        if (error != std::errc{} || number < 1 || !line.substr(used).starts_with(": ")) continue;
+        const std::string_view when = line.substr(used + 2);
+        // Only a time and nothing after it: "2026-12-22 14:25".
+        if (when.size() == 16 && when.find_first_not_of("0123456789-: ") == std::string_view::npos) out.push_back({number, std::string(when)});
+    }
+    return out;
+}
+
+// "about 3 minutes left", for a build or a download.
+inline std::string time_left_text(double seconds) {
+    if (!(seconds >= 0)) return {};
+    if (seconds < 50) return "less than a minute left";
+    const auto minutes = static_cast<long long>(std::min(seconds, 360000.0) / 60 + 0.5);
+    const auto some = [](long long n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); };
+    if (minutes < 60) return "about " + some(minutes, "minute") + " left";
+    // Over an hour, to the nearest five minutes: it is no better known than that.
+    const long long fives = (minutes + 2) / 5 * 5;
+    return "about " + some(fives / 60, "hour") + (fives % 60 ? " " + some(fives % 60, "minute") : std::string()) + " left";
+}
+
+// How long a build's compiling still takes, in seconds: what a byte of
+// source has cost so far (`busy` seconds of compiling for `done` bytes), for
+// all `total` bytes, shared by `jobs` compilers, less what has passed.
+// Nothing until a file is finished.
+inline std::optional<double> compile_time_left(std::uint64_t done, std::uint64_t total, double busy, unsigned jobs, double elapsed) {
+    if (!done || !total || !(busy > 0) || !jobs) return std::nullopt;
+    const double all = busy / static_cast<double>(done) * static_cast<double>(total) / jobs;
+    return std::max(all - elapsed, 0.0);
+}
+
+// What a program's end by an error means to a player and what to do about
+// it ("" for one with nothing to add): Windows' exception codes and, on
+// Linux and macOS, 128 + the signal.
+inline std::string exit_advice(unsigned long code) {
+    const bool windows = code > 0xFFFF;
+    const unsigned long signal = !windows && code > 128 ? code - 128 : 0;
+    if (code == 0xC0000005ul || code == 0xC00000FDul || signal == 11 || signal == 7 || signal == 10)
+        return "It crashed. If it happens again at the same place, please report it.";
+    if (code == 0xC000001Dul || signal == 4)
+        return "It met an instruction this processor doesn't have, as after a new processor or a changed virtual machine: "
+               "build the game again from scratch.";
+    if (code == 0xC0000135ul || code == 0xC0000139ul || code == 0xC000007Bul)
+        return "A file it needs is missing or damaged; an antivirus may have taken it. Build the game again.";
+    if (code == 0xC0000017ul || code == 0xC000012Dul || signal == 9)
+        return "It was stopped, most likely because the computer ran out of memory: close other programs and play again.";
+    if (code == 0xC0000142ul) return "Windows couldn't start it: restart the computer and play again.";
+    return {};
+}
+
+// Why Windows didn't start a program, for the reasons its own message leaves a
+// player alone with ("" for the others): an application control policy (Smart
+// App Control of Windows 11 refuses programs nobody signed or has seen, which
+// a game built here always is) and an antivirus. winerror.h's numbers.
+inline constexpr std::string_view kRefusedByPolicy = "Windows refuses it (Smart App Control, or a rule of whoever manages this computer)";
+inline constexpr std::string_view kRefusedByAntivirus = "Windows found a virus or unwanted software in it";
+inline std::string_view start_refusal(unsigned long error) {
+    if (error == 4551 || (error >= 4556 && error <= 4559) || (error >= 4580 && error <= 4582)) return kRefusedByPolicy;
+    if (error == 225 || error == 226) return kRefusedByAntivirus;
+    return {};
+}
+
+// What Smart App Control leaves to do.
+inline constexpr std::string_view kAboutSmartAppControl =
+    "It has no exception for a single program: it can only be turned off as a whole, in Windows Security, App & browser control. "
+    "It protects the whole computer, so that is for you to decide.";
+
+// What to add to a message that says so.
+inline std::string start_advice(std::string_view message) {
+    if (message.find(kRefusedByPolicy) != std::string_view::npos)
+        return " Smart App Control refuses programs it doesn't know, and a game built on this computer is new to it. " + std::string(kAboutSmartAppControl);
+    if (message.find(kRefusedByAntivirus) != std::string_view::npos)
+        return " A program made on this computer is new to every antivirus: in its settings, leave this folder alone, then try again.";
+    return {};
 }
 
 // "disc" as "Disc".

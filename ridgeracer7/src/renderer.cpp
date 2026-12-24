@@ -40,6 +40,7 @@
 #include "machine.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "qilin/rt/shaders.hpp"
 
 namespace rr7 {
@@ -156,9 +157,8 @@ public:
                 }
             }
         }
-        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &own), "vkAllocateMemory");
+        // (Where the GPU's own memory is full, the computer's: slower, but the game goes on.)
+        host::check(host::image_memory(gpu, req, own), "vkAllocateMemory");
         host::check(vkBindImageMemory(gpu.device, image, own, 0), "vkBindImageMemory");
         return {};
     }
@@ -661,6 +661,7 @@ struct Fsr3State {
     // scene's depth, kept from the scene's end to the flip.
     host::Image hudless, with_hud, made, depth_copy;
     bool have_hudless = false;  // this frame's scene ended with its copy kept
+    bool fg_no_memory = false;  // the graphics memory for them was refused (until it is turned off for a while: fsr3_release)
     uint32_t fg_render_w = 0, fg_render_h = 0;
     float fg_jitter_x = 0.0f, fg_jitter_y = 0.0f, fg_dt = 16.7f;
     bool fg_reset = true;
@@ -974,12 +975,18 @@ public:
         std::call_once(started_, [this] {
             const unsigned cores = std::thread::hardware_concurrency();
             const unsigned n = worker_option("RR7_VERTEX_JOBS", cores <= 2 ? 0u : std::clamp(cores / 4, 1u, 3u));
-            for (unsigned i = 0; i < n; ++i) std::thread([this] {
-                profile_host_thread("vertex jobs");
-                raise_frame_thread("vertex jobs");
-                work();
-            }).detach();
-            workers_ = n;
+            for (unsigned i = 0; i < n; ++i) {
+                // (Fewer, or none, where the system gives no more: each run is then converted at once.)
+                const bool started = qilin::rt::wanted_thread("converting vertices", [this] {
+                    std::thread([this] {
+                        profile_host_thread("vertex jobs");
+                        raise_frame_thread("vertex jobs");
+                        work();
+                    }).detach();
+                });
+                if (!started) break;
+                ++workers_;
+            }
         });
         return workers_ != 0;
     }
@@ -3129,6 +3136,7 @@ void fsr3_release(Renderer& r, bool upscaler) {
     if (f.fg_ready == 1) fsr3_fg_release();
     f.hudless.destroy(gpu), f.with_hud.destroy(gpu), f.made.destroy(gpu);
     f.fg_reset = true;
+    f.fg_no_memory = false;
     if (upscaler) {
         fsr3_upscale_release();
         f.inputs.release_images();
@@ -3498,9 +3506,11 @@ void fsr3_end_scene(Renderer& r) {
 // from the game's textures after the scene's end, kept in `hudless` (made the size of its image).
 // Frame generation's images (the picture without the 2D, with it, and the frame made: RGBA8, in GENERAL), `width` by
 // `height`: made (again) where they aren't that size, their layouts set in `cmd`.
-void fsr3_fg_images(Renderer& r, VkCommandBuffer cmd, uint32_t width, uint32_t height) {
+// False without the graphics memory for them: frame generation then does nothing until it has been turned off a while.
+bool fsr3_fg_images(Renderer& r, VkCommandBuffer cmd, uint32_t width, uint32_t height) {
     Fsr3State& f = r.fsr3;
     const host::Gpu& gpu = *r.gpu;
+    if (f.fg_no_memory) return false;
     if (f.hudless.image && (f.hudless.width != width || f.hudless.height != height)) {
         {
             const std::lock_guard lock(*r.queue);
@@ -3509,20 +3519,25 @@ void fsr3_fg_images(Renderer& r, VkCommandBuffer cmd, uint32_t width, uint32_t h
         f.hudless.destroy(gpu), f.with_hud.destroy(gpu), f.made.destroy(gpu);
         f.fg_reset = true;
     }
-    if (f.hudless.image) return;
+    if (f.hudless.image) return true;
     const VkImageUsageFlags use = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     for (host::Image* im : {&f.hudless, &f.with_hud, &f.made}) {
-        *im = host::Image::create(gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use);
-        host::transition(cmd, im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        if (host::Image::try_create(*im, gpu, width, height, VK_FORMAT_R8G8B8A8_UNORM, use)) continue;
+        f.hudless.destroy(gpu), f.with_hud.destroy(gpu), f.made.destroy(gpu);  // (nothing recorded uses them yet)
+        f.fg_no_memory = true;
+        qilin::rt::log("FSR 3 frame generation is off: no graphics memory for its pictures at %ux%u", width, height);
+        return false;
     }
+    for (host::Image* im : {&f.hudless, &f.with_hud, &f.made}) host::transition(cmd, im->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     f.fg_reset = true;
+    return true;
 }
 
 void fsr3_keep_hudless(Renderer& r, SurfaceEntry& display) {
     Fsr3State& f = r.fsr3;
     f.have_hudless = true;
     const VkCommandBuffer cmd = r.cmd;
-    fsr3_fg_images(r, cmd, display.image.width, display.image.height);
+    if (!fsr3_fg_images(r, cmd, display.image.width, display.image.height)) return;
     end_rendering(r);
     host::transition(cmd, display.image.image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageCopy copy{};
@@ -3539,7 +3554,7 @@ void fsr3_keep_hudless(Renderer& r, SurfaceEntry& display) {
 // and its motion. Into `made`: true if a frame was made (not after a cut, a reset or a new size).
 bool fsr3_make_between(Renderer& r, const SurfaceEntry& display, uint32_t width, uint32_t height) {
     Fsr3State& f = r.fsr3;
-    if (!f.fg || !f.ran || f.ready != 1) return false;
+    if (!f.fg || !f.ran || f.ready != 1 || f.fg_no_memory) return false;
     const auto depth_it = r.surfaces.find(f.depth);
     if (depth_it == r.surfaces.end() || !depth_it->second.image.image) return false;
     const host::Gpu& gpu = *r.gpu;
@@ -3553,7 +3568,7 @@ bool fsr3_make_between(Renderer& r, const SurfaceEntry& display, uint32_t width,
     if (!f.have_hudless) {
         // (No 2D told apart: the whole picture serves for both.)
         f.fg_render_w = f.render_w, f.fg_render_h = f.render_h, f.fg_jitter_x = f.jitter_x, f.fg_jitter_y = f.jitter_y;
-        fsr3_fg_images(r, cmd, display.image.width, display.image.height);
+        if (!fsr3_fg_images(r, cmd, display.image.width, display.image.height)) return false;
     }
     if (width != f.hudless.width || height != f.hudless.height) return false;
     VkImageCopy copy{};

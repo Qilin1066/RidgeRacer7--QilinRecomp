@@ -5,6 +5,8 @@
 #include <cctype>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -14,6 +16,7 @@
 #include <set>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #include <process.h>
@@ -22,11 +25,13 @@
 #endif
 
 #include "disc_files.hpp"
+#include "files_folder.hpp"
 #include "hash.hpp"
 #include "input.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
+#include "profile_redaction.hpp"
 
 #ifndef QILIN_LAUNCHER_VERSION
 #define QILIN_LAUNCHER_VERSION "unknown"
@@ -42,6 +47,7 @@ namespace {
 std::string definition_name(const Kit& kit) { return kit.one_of_several() ? "kit/games/" + show(kit.definition.filename()) : "kit/game.txt"; }
 
 constexpr const char* kSeeLog = " The details are in build.log (Show build.log opens it).";
+constexpr const char* kTaken = " An antivirus has probably taken it: in its settings, leave this folder alone, then try again.";
 
 // A game.txt command as a Command: the program first (a relative one is in
 // the kit), run in work/.
@@ -50,7 +56,7 @@ std::expected<Command, std::string> kit_command(const Kit& kit, std::string_view
     if (!words) return std::unexpected(words.error());
     fs::path exe = from_utf8(words->front());
     if (exe.is_relative()) exe = kit.kit / exe;
-    return tool(exe, {words->begin() + 1, words->end()}, kit.work, out);
+    return for_build(tool(exe, {words->begin() + 1, words->end()}, kit.work, out));
 }
 
 std::string hash_text(std::string_view text) {
@@ -65,37 +71,21 @@ std::string lower(std::string s) {
 
 // Every regular file under root, by portable relative name, sorted.
 using FileList = std::vector<std::pair<std::string, fs::path>>;
-constexpr auto kFollowDirectoryLinks = fs::directory_options::follow_directory_symlink;
-
-std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false, const std::atomic<bool>* cancel = nullptr,
-                                                fs::directory_options options = fs::directory_options::none) {
-    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
+std::expected<FileList, std::string> files_under(const fs::path& root, bool optional = false, bool recursive = true) {
     if (optional && root.empty()) return FileList{};
     const fs::path native = long_path(root);
     FileList out;
     std::error_code ec;
-    auto it = fs::recursive_directory_iterator(native, options, ec);
+    auto it = fs::recursive_directory_iterator(native, ec);
     if (optional && ec == std::errc::no_such_file_or_directory) return out;
-    const bool follow = options == kFollowDirectoryLinks;
-    std::vector<fs::path> ancestors;
-    if (follow && !ec) ancestors.push_back(fs::canonical(native, ec));
     for (const fs::recursive_directory_iterator end; !ec && it != end; it.increment(ec)) {
-        if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
+        if (!recursive) it.disable_recursion_pending();
         const auto status = it->status(ec);
         if (ec == std::errc::no_such_file_or_directory) ec.clear();
         if (ec) break;
-        if (follow && fs::is_directory(status)) {
-            ancestors.resize(static_cast<std::size_t>(it.depth()) + 1);
-            const auto resolved = fs::canonical(it->path(), ec);
-            if (ec) break;
-            if (std::ranges::find(ancestors, resolved) != ancestors.end())
-                return std::unexpected("Can't list " + show(root) + ": directory link cycles back through " + show(it->path()) + ".");
-            ancestors.push_back(resolved);
-        }
         if (!fs::is_regular_file(status)) continue;
-        auto name = generic_path_text(it->path().lexically_relative(native));
-        if (!name) return std::unexpected("Can't list " + show(root) + ": a filename has no UTF-8 spelling.");
-        out.emplace_back(std::move(*name), it->path());
+        const auto name = it->path().lexically_relative(native).generic_u8string();
+        out.emplace_back(std::string(name.begin(), name.end()), it->path());
     }
     if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
     std::sort(out.begin(), out.end());
@@ -104,7 +94,7 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
 
 }  // namespace
 
-FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
+FileDigests::FileDigests(fs::path file, bool reuse) : file_(std::move(file)), reuse_(reuse) {
     const auto text = read_file(file_, 16 * 1024 * 1024);
     if (!text) return;
     for (std::string_view rest = *text; !rest.empty();) {
@@ -119,20 +109,36 @@ FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
     }
 }
 
-std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel) {
-    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
+std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* read) {
     std::error_code ec;
+    const auto known = [&](const std::string& digest) {
+        if (const auto size = read ? fs::file_size(long_path(path), ec) : 0; read && !ec) *read += size;
+        return digest;
+    };
     const auto absolute = fs::absolute(path, ec);
     const auto before = ec ? std::nullopt : file_stamp(path);
     const std::string key = before ? show(absolute) + "|" + before->key : std::string();
+    // Where the drive keeps no change time (FAT, some network drives): for as long as this object lasts,
+    // a build, its size and write time. The next start reads it again whatever they say, so what
+    // hid behind them only means another build then.
+    const auto size = before || ec ? 0 : fs::file_size(long_path(path), ec);
+    const auto written = before || ec ? fs::file_time_type{} : fs::last_write_time(long_path(path), ec);
+    std::string plain;
+    if (!before && !ec) plain = show(absolute) + "|" + std::to_string(size) + "|" + file_timestamp(written.time_since_epoch());
+    if (const auto it = this_run_.find(plain); it != this_run_.end()) return known(it->second);
     if (!key.empty() && key.find('\n') == std::string::npos) {
-        if (const auto it = used_.find(key); it != used_.end()) return it->second;
-        if (const auto it = known_.find(key); it != known_.end()) {
+        if (const auto it = used_.find(key); it != used_.end()) return known(it->second);
+        if (const auto it = known_.find(key); reuse_ && it != known_.end()) {
             used_.emplace(key, it->second);
-            return it->second;
+            return known(it->second);
         }
     }
-    auto digest = sha256_file(path, cancel);
+    auto digest = sha256_file(path, cancel, read);
+    if (digest && !plain.empty() && written + std::chrono::seconds(4) < fs::file_time_type::clock::now()) {
+        std::error_code gone;
+        if (fs::file_size(long_path(path), gone) == size && !gone && fs::last_write_time(long_path(path), gone) == written && !gone)
+            this_run_.emplace(plain, *digest);
+    }
     if (!digest || key.empty() || key.find('\n') != std::string::npos) return digest;
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto after = file_stamp(path);
@@ -159,23 +165,24 @@ void FileDigests::save() const {
     (void)write_file(file_, text);
 }
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests) {
-    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
+                                                             std::atomic<std::uint64_t>* read, std::string_view parent_set) {
     if (input.empty()) return std::unexpected("No build input was specified.");
-    if (!generic_path_text(input)) return std::unexpected("The build input has no UTF-8 spelling: " + show(input) + ".");
     std::error_code ec;
-    const auto root = fs::weakly_canonical(long_path(input), ec);
+    // (A folder or image is known by what is in it, not by where it is: moved, nothing is made again.)
+    auto root = fs::weakly_canonical(long_path(input), ec);
+    // (A drive that can't say a file's final path, as some RAM disks and network drives: its path as it was given.)
+    if (std::error_code there; ec && fs::exists(long_path(input), there)) root = long_path(fs::absolute(input, ec).lexically_normal());
     if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
     const auto status = fs::status(long_path(root), ec);
     if (ec) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
     Sha256 fingerprint;
-    fingerprint.add(hash_text(show(root)));
     const auto add_digest = [&](std::string_view name, std::string_view digest) {
         fingerprint.add(hash_text(name));
         fingerprint.add(digest);
     };
     const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
-        const auto digest = digests ? digests->digest(path, cancel) : sha256_file(path, cancel);
+        const auto digest = digests ? digests->digest(path, cancel, read) : sha256_file(path, cancel, read);
         if (!digest) return std::unexpected(digest.error());
         add_digest(name, *digest);
         return {};
@@ -183,6 +190,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
     if (fs::is_regular_file(status)) {
         const auto extension = lower(show(input.extension()));
         if (extension == ".cue" || extension == ".gdi") {
+            fingerprint.add(hash_text(show(root)));  // (its tracks are found from where it is)
             const auto descriptor = read_file(root, 1 << 20);
             if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
             const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
@@ -201,17 +209,27 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             return std::unexpected(added.error());
         }
     } else if (fs::is_directory(status)) {
-        // The game can load files through a directory link, so changes there invalidate the build too.
-        const auto files = files_under(root, false, cancel, kFollowDirectoryLinks);
+        const auto files = files_under(root);
         if (!files) return std::unexpected(files.error());
+        // (Not a browser's own files: Finder opening the folder after a build had it built again, and
+        // one written during a build failed it as "the build input changed".)
         for (const auto& [name, path] : *files)
-            if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
+            if (browser_clutter(path)) continue;
+            else if (auto added = add_file(name, path); !added) return std::unexpected(added.error());
+        if (const fs::path parent = input_parent_folder(parent_set, plain_path(input)); !parent.empty()) {
+            const auto shared = files_under(parent, false, false);
+            if (!shared) return std::unexpected(shared.error());
+            for (const auto& [name, path] : *shared)
+                if (browser_clutter(path)) continue;
+                else if (auto added = add_file("../" + std::string(parent_set) + "/" + name, path); !added) return std::unexpected(added.error());
+        }
     } else {
         return std::unexpected(show(input) + " is not a file or folder.");
     }
-    if (cancel && *cancel) return std::unexpected(std::string("The build was stopped."));
     return fingerprint.hex();
 }
+
+std::string_view launcher_version() { return QILIN_LAUNCHER_VERSION; }
 
 namespace {
 
@@ -323,16 +341,21 @@ unsigned memory_job_limit(unsigned jobs, std::uint64_t available, std::uint64_t 
     return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, 1, jobs));
 }
 
-std::uintmax_t size_under(const fs::path& root) {
-    std::uintmax_t total = 0;
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code file_error;
-        if (!it->is_regular_file(file_error)) continue;
-        const auto size = it->file_size(file_error);
-        if (!file_error) total += size;
-    }
-    return total;
+// How many compilers may run at once, now that `finished` of them (the
+// largest files' first) have shown what they need: game.txt's figure is a
+// guess for the worst, and on a computer with little memory it left most of
+// the cores idle. Never fewer than that guess gave (`fit`); a quarter more
+// than the most seen is kept for each, and the first full set must be done.
+unsigned measured_job_limit(unsigned jobs, unsigned fit, std::size_t finished, std::uint64_t available, std::uint64_t peak) {
+    if (finished < fit || !peak || !available) return fit;
+    const std::uint64_t each = std::max<std::uint64_t>(peak + peak / 4, std::uint64_t{64} << 20);
+    return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, fit, jobs));
+}
+
+// "1 min 20 s" since `start` (awake_ms), for the log.
+std::string took(std::int64_t start) {
+    const std::int64_t seconds = (awake_ms() - start + 500) / 1000;
+    return (seconds >= 60 ? std::to_string(seconds / 60) + " min " : std::string()) + std::to_string(seconds % 60) + " s";
 }
 
 // This process and thread: two launchers may share one object cache (two
@@ -349,35 +372,109 @@ std::string unique_suffix() {
 
 }  // namespace
 
-BuildLog::BuildLog(const fs::path& path) : file_(long_path(path), std::ios::binary | std::ios::trunc) {}
+std::optional<double> BuildProgress::time_left() const {
+    if (stage != Stage::Compiling || !compile_started) return std::nullopt;
+    return compile_time_left(compiled_bytes, compile_bytes, static_cast<double>(compiler_ms) / 1000.0, compilers,
+                             static_cast<double>(awake_ms() - compile_started) / 1000.0);
+}
+
+std::uintmax_t folder_size(const fs::path& root) {
+    std::uintmax_t total = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(long_path(root), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file_error;
+        if (!it->is_regular_file(file_error)) continue;
+        const auto size = it->file_size(file_error);
+        if (!file_error) total += size;
+    }
+    return total;
+}
+
+namespace {
+// The home folder's path left out, the account's name with it: "Show
+// build.log" opens the file itself, and players attach it as it is.
+std::string for_the_log(std::string text) {
+    static const ProfileRedaction privacy;
+    privacy.redact(text);
+    return text;
+}
+}  // namespace
+
+std::string error_lines(std::string_view printed, std::size_t most) {
+    std::vector<std::string_view> lines;
+    std::optional<std::size_t> first;
+    while (!printed.empty()) {
+        const std::size_t end = std::min(printed.find('\n'), printed.size());
+        std::string_view line = printed.substr(0, end);
+        printed.remove_prefix(std::min(end + 1, printed.size()));
+        while (line.ends_with('\r') || line.ends_with(' ')) line.remove_suffix(1);
+        if (line.empty()) continue;
+        if (!first && lower(std::string(line)).contains("error")) first = lines.size();
+        lines.push_back(line);
+    }
+    std::size_t at = first.value_or(lines.size() > most ? lines.size() - most : 0);
+    std::string out;
+    for (std::size_t n = 0; at < lines.size() && n < most; ++at, ++n) {
+        std::size_t keep = std::min<std::size_t>(lines[at].size(), 400);
+        while (keep < lines[at].size() && keep > 0 && (static_cast<unsigned char>(lines[at][keep]) & 0xC0) == 0x80) --keep;  // (a whole letter)
+        out += (out.empty() ? "" : "\n") + std::string(lines[at].substr(0, keep));
+    }
+    return out;
+}
+
+namespace {
+// The same of a tool's own log file, before BuildLog::tool takes it away: its first 4 MiB, without the home folder's path.
+std::string cause_in(const fs::path& output) {
+    std::ifstream in(long_path(output), std::ios::binary);
+    std::string text(in ? std::size_t{4} << 20 : 0, '\0');
+    in.read(text.data(), static_cast<std::streamsize>(text.size()));
+    text.resize(static_cast<std::size_t>(std::max<std::streamsize>(in.gcount(), 0)));
+    return for_the_log(error_lines(text));
+}
+}  // namespace
+
+std::string failure_report(const Kit& kit, const std::string& error, const BuildProgress& progress) {
+    std::string text;
+    if (!progress.cause.empty()) text = progress.cause + "\n";
+    text += error;
+    if (!progress.cause.empty()) text += " It said: " + progress.cause.substr(0, progress.cause.find('\n'));
+    std::error_code ec;
+    if (fs::exists(long_path(kit.build_log()), ec)) text += " (build.log: " + show(kit.build_log()) + ")";
+    return text;
+}
 
 void BuildLog::line(std::string_view text) {
+    const std::string shown = for_the_log(std::string(text));
     const std::lock_guard lock(mutex_);
-    file_ << text << "\r\n";
+    file_ << shown << "\r\n";
     file_.flush();
 }
 
 void BuildLog::tool(const Command& command, const fs::path& output, std::string_view result) {
-    const std::string text = "> " + describe_command(command);
+    const std::string text = for_the_log("> " + describe_command(command));
     // At most its first 4 MiB (a compiler's first errors are what matter): a
     // tool that prints gigabytes would otherwise be read into memory whole.
     constexpr std::size_t kMost = std::size_t{4} << 20;
     std::string printed;
     std::uintmax_t more = 0;
-    const fs::path native = output.empty() ? output : long_path(output);
+    // (Through long_path, as the tool wrote it: a compiler's errors past 260 characters were
+    // left out of build.log, and its compile-N.log was never removed.)
+    const fs::path output_path = long_path(output);
     {
-        std::ifstream in(native, std::ios::binary);
+        std::ifstream in(output_path, std::ios::binary);
         if (in) {
             printed.resize(kMost);
             in.read(printed.data(), static_cast<std::streamsize>(kMost));
             printed.resize(static_cast<std::size_t>(in.gcount()));
             std::error_code size_ec;
-            const std::uintmax_t size = fs::file_size(native, size_ec);
+            const std::uintmax_t size = fs::file_size(output_path, size_ec);
             if (!size_ec && size > printed.size()) more = size - printed.size();
         }
     }
     std::error_code ec;
-    fs::remove(native, ec);
+    fs::remove(output_path, ec);
+    printed = for_the_log(std::move(printed));
+    const std::string ended = for_the_log(std::string(result));
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
     if (!printed.empty()) {
@@ -385,7 +482,7 @@ void BuildLog::tool(const Command& command, const fs::path& output, std::string_
         if (printed.back() != '\n') file_ << "\r\n";
     }
     if (more) file_ << "(" << more << " more bytes of its output left out)\r\n";
-    if (!result.empty()) file_ << "(" << result << ")\r\n";
+    if (!ended.empty()) file_ << "(" << ended << ")\r\n";
     file_.flush();
 }
 
@@ -430,7 +527,8 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
 std::string show_bytes(std::uintmax_t bytes) {
     char text[32];
     if (bytes >= (1ull << 30)) std::snprintf(text, sizeof text, "%.1f GB", static_cast<double>(bytes) / (1ull << 30));
-    else std::snprintf(text, sizeof text, "%.0f MB", static_cast<double>(bytes) / (1ull << 20));
+    else if (bytes >= (1ull << 20)) std::snprintf(text, sizeof text, "%.0f MB", static_cast<double>(bytes) / (1ull << 20));
+    else std::snprintf(text, sizeof text, "%.0f KB", std::ceil(static_cast<double>(bytes) / 1024));  // (a little isn't "0 MB")
     return text;
 }
 
@@ -466,7 +564,40 @@ std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
            make_room_advice();
 }
 
-std::expected<std::string, std::string> build_identity(const Kit& kit) {
+// Whether a compiler that failed ran out of memory: its log says so (Clang's
+// and GCC's words, or their report of the system killing a part of them), or
+// how it ended does (SIGKILL; Windows: no quota or commit left).
+constexpr const char* kNoMemory = " This computer ran out of memory: close other programs, then try again.";
+bool out_of_memory(const fs::path& tool_log, unsigned long code) {
+#if defined(_WIN32)
+    if (code == 0xC0000017ul || code == 0xC000012Dul) return true;
+#else
+    if (code == 128 + 9) return true;
+#endif
+    std::string said = tail(tool_log, 40);
+    for (char& c : said) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return std::ranges::any_of(std::array{"out of memory", "outofmemory", "bad_alloc", "cannot allocate memory", "not enough memory",
+                                          "paging file is too small", "execute command: killed", "killed signal terminated"},
+                               [&](const char* words) { return said.contains(words); });
+}
+
+// Whether a program ended by a crash, not by its own word.
+bool crashed(unsigned long code) {
+#if defined(_WIN32)
+    return code >= 0xC0000000ul;
+#else
+    return code > 128 && code != 128 + 9 && code != 128 + 15;
+#endif
+}
+
+// The disc can't be read (any more) while the game is built from it: why, and what to do.
+std::string unreadable_input(const Kit& kit, std::string_view why) {
+    while (why.ends_with('.')) why.remove_suffix(1);
+    return "Can't read the whole " + kit.input_noun + " (" + std::string(why) + "). If its drive was taken out, connect it again and try again; else choose your " +
+           kit.input_noun + " again.";
+}
+
+std::expected<std::string, std::string> build_identity(const Kit& kit, const std::atomic<bool>* cancel) {
     // What the link reads (the library, the flags), what decides the lifted
     // code (qilin.exe), the compiler and headers, game.txt and this launcher.
     std::vector<std::pair<std::string, fs::path>> parts = {
@@ -482,7 +613,7 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // another game's archive in lib/ still counts as the kit's.
     if (!kit.runner_lib.empty()) parts.emplace_back("runner_lib", kit.kit / from_utf8(kit.runner_lib));
     for (const char* directory : {"lib", "include"}) {
-        auto files = files_under(kit.kit / directory, true, nullptr, kFollowDirectoryLinks);
+        auto files = files_under(kit.kit / directory, true);
         if (!files) return std::unexpected(files.error());
         for (auto& [rel, path] : *files) parts.emplace_back(std::string(directory) + "/" + rel, std::move(path));
     }
@@ -537,7 +668,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
         if (const auto it = known.find(key); it != known.end()) {
             hash = it->second;
         } else {
-            const auto h = sha256_file(path);
+            const auto h = sha256_file(path, cancel);
+            if (!h && cancel && *cancel) return h;
             if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
             hash = *h;
             changed = true;
@@ -556,21 +688,37 @@ std::optional<std::string> built_with(const Kit& kit) {
     return std::string(stamp.kit);
 }
 
-bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input, const std::atomic<bool>* cancel) {
     const auto recorded = read_file(kit.work / "built-with.txt", 8192);
     if (!recorded) return false;
     const auto stamp = parse_build_stamp(*recorded);
     if (stamp.kit != identity || stamp.executable.size() != 64) return false;
     // At every start and every Play: remembered digests, not gigabytes read again.
     FileDigests digests(kit.user / "input-hashes.txt");
-    const auto executable = digests.digest(kit.game_exe());
+    const auto executable = digests.digest(kit.game_exe(), cancel);
     bool current = executable && *executable == stamp.executable;
     if (current && !input.empty()) {
-        const auto input_identity = build_input_identity(input, nullptr, &digests);
+        const auto input_identity = build_input_identity(input, cancel, &digests, nullptr, kit.input_parent);
         current = input_identity && *input_identity == stamp.input;
     }
     digests.save();
     return current;
+}
+
+bool built_from(const Kit& kit, const fs::path& input) {
+    const auto recorded = read_file(kit.work / "built-with.txt", 8192);
+    if (!recorded || input.empty()) return false;
+    const auto stamp = parse_build_stamp(*recorded);
+    if (stamp.input.size() != 64 || stamp.executable.size() != 64) return false;
+    FileDigests digests(kit.user / "input-hashes.txt");
+    const auto executable = digests.digest(kit.game_exe());
+    bool same = executable && *executable == stamp.executable;
+    if (same) {
+        const auto input_identity = build_input_identity(input, nullptr, &digests, nullptr, kit.input_parent);
+        same = input_identity && *input_identity == stamp.input;
+    }
+    digests.save();
+    return same;
 }
 
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
@@ -582,9 +730,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     const fs::path gen = work / from_utf8(job.gen);
     const fs::path obj = work / from_utf8(job.obj);
     const auto compiler_tool = [&](const std::vector<std::string>& args, const fs::path& out) {
-        Command c = tool(job.compiler, job.compiler_args, work, out);
+        Command c = for_build(tool(job.compiler, job.compiler_args, work, out));
         c.args.insert(c.args.end(), args.begin(), args.end());
-        c.environment = job.environment;
+        c.environment.insert(c.environment.end(), job.environment.begin(), job.environment.end());
         return c;
     };
     fs::create_directories(long_path(job.logs), ec);
@@ -600,7 +748,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::size_t index = 0;   // its compiler's own log: logs/compile-<index>.log
     };
     std::vector<Source> sources;
-    const auto generated = files_under(gen, false, &cancel);
+    const auto generated = files_under(gen);
     if (!generated) return std::unexpected(generated.error() + job.see_log);
     for (const auto& [rel, path] : *generated) {
         if (lower(show(path.extension())) != ".cpp") continue;
@@ -619,14 +767,18 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v4";
+    std::string common = "object-cache-v5";
     const auto key_part = [&](std::string_view value) {
         common += std::to_string(value.size());
         common += ':';
         common += value;
     };
     key_part(job.target);
-    key_part(show(job.compiler));
+    // (A compiler in the toolchain by its place there: its contents are hashed
+    // below, and the whole path made every object miss once the download's
+    // folder was moved or renamed, or a new download unpacked beside it.)
+    const fs::path in_toolchain = job.toolchain.empty() ? fs::path() : job.compiler.lexically_relative(job.toolchain);
+    key_part(in_toolchain.empty() || *in_toolchain.begin() == ".." ? show(job.compiler) : "toolchain/" + show(in_toolchain));
     const auto compiler_content = sha256_file(job.compiler, &cancel);
     if (cancel) return stopped();
     if (!compiler_content) return std::unexpected("Can't fingerprint the compiler: " + compiler_content.error() + "." + job.see_log);
@@ -642,10 +794,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     }
     {
         const Command version = compiler_tool({"--version"}, job.logs / "compiler-version.txt");
-        const auto code = run(version, &cancel);
+        const auto code = run(version);
         const auto text = read_file(version.out, 4 * 1024 * 1024);
+        if (!code || *code != 0) progress.cause = cause_in(version.out);
         log.tool(version, version.out, code ? describe_exit(*code) : code.error());
-        if (cancel) return stopped();
         if (!code || *code != 0 || !text)
             return std::unexpected("The compiler doesn't start (" + (code ? describe_exit(*code) : code.error()) + ")." + job.see_log);
         key_part(*text);
@@ -660,7 +812,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         key_part("gen/" + rel);
         key_part(*h);
     }
-    const auto headers = files_under(job.include, true, &cancel, kFollowDirectoryLinks);
+    const auto headers = files_under(job.include, true);
     if (!headers) return std::unexpected(headers.error() + job.see_log);
     for (const auto& [rel, path] : *headers) {
         if (cancel) return stopped();
@@ -684,7 +836,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         add("compiler", job.compiler);
         if (!job.toolchain.empty()) {
-            const auto tools = files_under(job.toolchain, false, &cancel, kFollowDirectoryLinks);
+            const auto tools = files_under(job.toolchain);
             if (!tools) return std::unexpected(tools.error() + job.see_log);
             for (const auto& [rel, path] : *tools) {
                 if (cancel) return stopped();
@@ -698,13 +850,13 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
     progress.total = static_cast<int>(sources.size());
     progress.stage = Stage::Compiling;
-    // The cache is in the data folder, whose path the player doesn't choose:
+    // The cache is in the data folder, or in the player's (files_folder.hpp):
     // past Windows' 260-character limit it still works (platform.hpp).
     const fs::path cache = long_path(job.cache);
     fs::create_directories(long_path(obj), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(obj) + ": " + ec.message() + "." + job.see_log);
     // Without a cache folder the build still works (every file is compiled), but says why it is slow.
-    fs::create_directories(cache, ec);
+    fs::create_directories(long_path(cache), ec);
     if (ec) log.line("No object cache (" + show(job.cache) + ": " + ec.message() + "): every file is compiled.");
     std::vector<const Source*> misses;
     for (Source& s : sources) {
@@ -731,7 +883,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
     // Compile the rest: one worker per core, each taking the next largest.
     if (!misses.empty()) {
-        unsigned jobs = job.jobs ? job.jobs : std::max(1u, std::thread::hardware_concurrency());
+        // One per processor this launcher may use (a container's, or a taskset's), not per one the
+        // computer has: past them, more compilers at once only take turns, each holding its memory.
+        unsigned jobs = job.jobs ? job.jobs : usable_processors();
         // No more at once than memory allows: game.txt's compile_memory_mb a
         // compiler at its peak (with 1.2 GB, a Raspberry Pi with 2 GB
         // compiles one file at a time).
@@ -745,20 +899,65 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 }
             }
         }
+        const unsigned cores = static_cast<unsigned>(
+            std::min<std::size_t>(job.jobs ? jobs : usable_processors(), misses.size()));
         jobs = static_cast<unsigned>(std::min<std::size_t>(jobs, misses.size()));
+        // `jobs` run at first; when the first of them have shown that they need
+        // less memory than game.txt allows for, up to `cores` (measured_job_limit).
+        const unsigned fit = jobs;
+        const std::uint64_t room = job.jobs ? 0 : available_memory();
+        std::mutex turn_mutex;
+        std::condition_variable turn;
+        unsigned limit = fit, running = 0;    // (with turn_mutex)
+        std::size_t finished = 0;             // (with turn_mutex)
+        std::uint64_t most_memory = 0;        // (with turn_mutex)
+        const std::int64_t started = awake_ms();
+        std::uint64_t bytes = 0;
+        for (const Source* s : misses) bytes += s->size;
+        progress.compile_bytes = bytes;
+        progress.compiled_bytes = 0;
+        progress.compiler_ms = 0;
+        progress.compilers = jobs;
+        progress.compile_started = started;
         std::atomic<std::size_t> next{0};
         std::atomic<bool> broken{false};
         std::mutex error_mutex;
         std::string error;
+        // Files whose compiler ran out of memory beside the others: compiled
+        // again after them, one at a time, with the memory to itself.
+        std::vector<const Source*> starved;
+        std::atomic<bool> alone{cores == 1};
         const auto worker = [&] {
             for (;;) {
                 if (broken || cancel) return;
+                {
+                    std::unique_lock lock(turn_mutex);
+                    turn.wait(lock, [&] { return running < limit || broken || cancel || next >= misses.size(); });
+                    if (broken || cancel) return;
+                    ++running;
+                }
+                // Its turn passes on however this file ends.
+                struct Turn {
+                    std::mutex& mutex;
+                    std::condition_variable& changed;
+                    unsigned& running;
+                    ~Turn() {
+                        {
+                            const std::lock_guard lock(mutex);
+                            --running;
+                        }
+                        changed.notify_all();
+                    }
+                } const my_turn{turn_mutex, turn, running};
                 const std::size_t i = next++;
                 if (i >= misses.size()) return;
                 const Source& s = *misses[i];
+                bool no_memory = false, odd_end = false;
+                std::uint64_t peak = 0;
+                const std::int64_t compile_start = awake_ms();
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
-                std::string disk_full;  // read from the compiler's output before the log takes it
+                std::string disk_full, said;  // read from the compiler's output before the log takes it
                 settled([&] {
                     rm.clear();
                     fs::remove(long_path(object), rm);
@@ -769,20 +968,56 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                    const auto result = run(cc, &cancel);
-                    if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
+                    // Ended by Stop or another file's failure, even one started just after it.
+                    const auto result = run_until(cc, [&] { return cancel.load() || broken.load(); }, &peak);
+                    if (!result || *result != 0) disk_full = disk_full_note(work, cc.out), said = cause_in(cc.out);
+                    no_memory = result && *result != 0 && disk_full.empty() && out_of_memory(cc.out, *result);
+                    odd_end = disk_full.empty() && !no_memory && (!result || crashed(*result));
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
                 }();
                 if (!code || *code != 0 || !nonempty_file(object)) {
-                    if (cancel) return;
+                    if (cancel || broken) return;  // (stopped with the rest: not this file's own failure)
                     const std::lock_guard lock(error_mutex);
+                    // (A compiler that crashed or couldn't start, once, too: an antivirus looking at it, a computer short of something.)
+                    if ((no_memory || odd_end) && !alone && starved.size() < 8) {
+                        // (And no more at once than the first guess allowed.)
+                        if (no_memory) {
+                            const std::lock_guard turns(turn_mutex);
+                            limit = std::min(limit, fit);
+                            progress.compilers = limit;
+                            most_memory = UINT64_MAX / 2;
+                        }
+                        log.line((no_memory ? "Out of memory: " : "The compiler didn't run to its end: ") + s.name + " is compiled again on its own after the others.");
+                        starved.push_back(&s);
+                        continue;
+                    }
                     if (!broken.exchange(true)) {
                         const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
-                        error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full + job.see_log;
+                        error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full +
+                                (no_memory ? kNoMemory : "") + job.see_log;
+                        progress.cause = said;
+                        // The others' compiles in flight (the largest files, sorted first) ran on to
+                        // the end before the failure was shown, minutes later: stopped now.
+                        stop_build_tools();
                     }
                     return;
                 }
+                {
+                    const std::lock_guard turns(turn_mutex);
+                    ++finished;
+                    most_memory = std::max(most_memory, peak);
+                    if (!job.jobs && !alone) {
+                        const unsigned now = measured_job_limit(cores, limit, finished, room, most_memory);
+                        if (now > limit) {
+                            log.line("Compiling " + std::to_string(now) + " at a time: the largest compiler needed " + show_bytes(most_memory) + ".");
+                            limit = now;
+                            progress.compilers = now;
+                        }
+                    }
+                }
+                progress.compiler_ms += static_cast<std::uint64_t>(std::max<std::int64_t>(0, awake_ms() - compile_start));
+                progress.compiled_bytes += s.size;
                 // Into the cache: written beside, then renamed, so a half-written object is never taken.
                 // A failure costs only a recompile next time, but is logged: a cache that never fills
                 // otherwise just looks like slow builds.
@@ -807,9 +1042,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         // std::thread, joined here: the Intel Macs' Apple Clang has no std::jthread.
         std::vector<std::thread> pool;
-        pool.reserve(jobs);
+        const unsigned threads = alone ? 1 : cores;
+        pool.reserve(threads);
         std::error_code worker_error;
-        for (unsigned j = 0; j < jobs; ++j) {
+        for (unsigned j = 0; j < threads; ++j) {
             try {
                 pool.emplace_back(worker);
             } catch (const std::system_error& e) {
@@ -822,6 +1058,17 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         if (worker_error)
             log.line("Could not start all compiler workers (" + worker_error.message() + "). Used " +
                      std::to_string(std::max<std::size_t>(1, pool.size())) + " instead.");
+        if (!starved.empty() && !broken && !cancel) {
+            misses = std::exchange(starved, {});
+            next = 0;
+            alone = true;
+            limit = 1;
+            progress.compilers = 1;
+            worker();
+        }
+        if (!cancel && !broken)
+            log.line("Compiled " + std::to_string(finished) + (finished == 1 ? " file in " : " files in ") + took(started) + ", up to " + std::to_string(limit) + " at a time" +
+                     (most_memory && most_memory < UINT64_MAX / 2 ? "; the largest compiler used " + show_bytes(most_memory) : std::string()) + ".");
         if (cancel) return std::unexpected(std::string("The build was stopped."));
         if (broken) return std::unexpected(error);
     }
@@ -833,10 +1080,7 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     return objects;
 }
 
-std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& selection) {
-    std::error_code input_error;
-    const fs::path input = selection.empty() || selection.is_absolute() ? selection : fs::absolute(selection, input_error);
-    if (input_error) return std::unexpected("Can't resolve " + show(selection) + ": " + input_error.message() + ".");
+std::expected<Command, std::string> game_command(const Kit& kit, const fs::path& input) {
     auto words = expand_command(kit, "game " + kit.run_args, input);
     if (!words) return std::unexpected(definition_name(kit) + "'s run_args can't be used (" + words.error() + "). Unpack the download again.");
     Command c;
@@ -846,6 +1090,10 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
     c.out = kit.run_log();
     c.err = kit.run_errors();
     c.build_tool = false;
+    // restarts = 1: the game knows the launcher started it: it leaves showing a stop to the
+    // launcher's own screen (no second message box over it), and asks it, by exit status 5, to
+    // start it again for a restart (the HOME Menu's Reset, OSRestart) instead of starting itself.
+    if (kit.restarts) c.environment.emplace_back("QILIN_LAUNCHED", "1");
     // Propagate the game's resolved directory, including the per-game name
     // added by a multi-game launcher after reading a parent override.
     bool save_override = !environment("QILIN_SAVE_DIR").empty();
@@ -857,6 +1105,13 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
         const auto directory = fs::absolute(kit.user, ec);
         if (ec) return std::unexpected("Can't resolve " + show(kit.user) + ": " + ec.message());
         c.environment.emplace_back("QILIN_SAVE_DIR", show(directory));
+    }
+    // The game's own variable (kit.save_env), which it reads first, names the same folder, whole.
+    if (!kit.save_env.empty() && !environment(kit.save_env.c_str()).empty()) {
+        std::error_code ec;
+        const auto directory = fs::absolute(kit.user, ec);
+        if (ec) return std::unexpected("Can't resolve " + show(kit.user) + ": " + ec.message());
+        c.environment.emplace_back(kit.save_env, show(directory));
     }
     return c;
 }
@@ -892,7 +1147,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
     const auto disk = scratch / "disk";
     if (!fs::create_directory(long_path(disk), ec)) {
         const std::string why = ec ? ec.message() : "directory already exists";
-        fs::remove_all(long_path(scratch), ec);
+        remove_tree(scratch, ec);
         return skipped("couldn't make a scratch disk: " + why);
     }
     command->args.insert(command->args.begin(), {"--prepare-shaders", show(disk)});
@@ -920,7 +1175,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
         result = process.error();
     }
     log.tool(*command, command->out, result);
-    fs::remove_all(long_path(scratch), ec);  // only the folder claimed above, after the game exited
+    remove_tree(scratch, ec);  // only the folder claimed above, after the game exited
     if (ec) log.line("Couldn't remove shader preparation scratch files: " + ec.message());
     if (!ready) return skipped(result);
     log.line("Shader preparation finished.");
@@ -929,17 +1184,24 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
 
 }  // namespace
 
-std::expected<void, std::string> build_game(const Kit& kit, const fs::path& selection, BuildProgress& progress,
+std::expected<void, std::string> build_game(const Kit& kit, const fs::path& input, BuildProgress& progress,
                                             const std::atomic<bool>& cancel, const BuildOptions& options) {
     progress.stage = Stage::Checking;
     progress.done = 0;
     progress.total = 0;
     progress.cached = 0;
+    progress.check_bytes = 0;
+    progress.check_total = 0;
+    progress.compile_bytes = 0;
+    progress.compiled_bytes = 0;
+    progress.compiler_ms = 0;
+    progress.compile_started = 0;
+    progress.seconds = 0;
     progress.shaders = ShaderPreparation::NotRequested;
+    progress.cause.clear();
+    const StayAwake awake;
     if (cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
-    const fs::path input = selection.empty() ? selection : fs::absolute(selection, ec);
-    if (ec) return std::unexpected("Can't resolve " + show(selection) + ": " + ec.message() + ".");
     const fs::path& work = kit.work;
     fs::create_directories(long_path(work / "logs"), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(work) + ": " + ec.message() + ".");
@@ -948,21 +1210,33 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     if (!log.ok()) return std::unexpected("Can't write " + show(kit.build_log()) + ". Is the drive full or read-only?");
     log.line(kit.title + " QilinRecomp " + kit.version + " (launcher " QILIN_LAUNCHER_VERSION ")");
     log.line(capitalised(kit.input_noun) + ": " + show(input));
+    {
+        // What a report of a slow or failed build needs to know about the computer.
+        const fs::space_info disk = fs::space(work, ec);
+        log.line("This computer: " + std::to_string(std::max(1u, std::thread::hardware_concurrency())) + " cores (" + host_architecture() + "), " +
+                 show_bytes(available_memory()) + " of memory free, " + (ec ? std::string("?") : show_bytes(disk.available)) + " free on the disk.");
+    }
+    const std::int64_t build_start = awake_ms();
     const auto failed = [&](std::string message) -> std::unexpected<std::string> {
         log.line("Stopped: " + message);
         return std::unexpected(std::move(message));
     };
     const auto stopped = [&] { return failed("The build was stopped."); };
+    // (Its cache is in the folder the player chose, whose drive may be out: made anew it would be on another one.)
+    if (const std::string note = files_folder_note(kit); !note.empty()) return failed(note);
+    for (const fs::path& p : {kit.kit, work})
+        if (const std::string note = programs_off_note(p); !note.empty()) return failed(note);
     // The compiler, with what the kit puts before its arguments (zig's "c++").
     const auto compiler_tool = [&](const std::vector<std::string>& args, const fs::path& out) {
-        Command c = tool(kit.compiler(), kit.compiler_args, work, out);
+        Command c = for_build(tool(kit.compiler(), kit.compiler_args, work, out));
         c.args.insert(c.args.end(), args.begin(), args.end());
         return c;
     };
+    for (const auto& [name, value] : compiler_tool({}, {}).environment)
+        log.line("The compiler can't keep its own files in the home folder: " + name + " is " + value + ".");
 
     if (options.check_input) {
-        const InputCheck check = check_input(kit, input, &cancel);
-        if (cancel) return stopped();
+        const InputCheck check = check_input(kit, input);
         if (!check.ok) return failed(check.message);
         log.line("Identified: " + check.message);
     }
@@ -970,14 +1244,16 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
-    const auto input_identity = build_input_identity(input, &cancel);
+    FileDigests digests(kit.user / "input-hashes.txt", false);
+    if (fs::is_directory(long_path(input), ec)) progress.check_total = folder_size(input);
+    const auto input_identity = build_input_identity(input, &cancel, &digests, &progress.check_bytes, kit.input_parent);
     if (cancel) return stopped();
-    if (!input_identity) return failed(input_identity.error());
+    if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
     const fs::space_info space = fs::space(work, ec);
     if (!ec) {
-        const std::uintmax_t have = size_under(work / "gen") + size_under(work / "obj");
+        const std::uintmax_t have = folder_size(work / "gen") + folder_size(work / "obj");
         const std::uintmax_t want = options.need_bytes.value_or(kit.build_space_mb << 20);
         const std::uintmax_t need = want > have ? want - have : 0;
         if (space.available < need)
@@ -991,12 +1267,15 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     // objects come from the cache.)
     progress.stage = Stage::Recompiling;
     progress.total = static_cast<int>(kit.steps.size());
+    log.line("Checked in " + took(build_start) + ".");
+    const std::int64_t lift_start = awake_ms();
     for (std::size_t i = 0; i < kit.steps.size(); ++i) {
         const auto command = kit_command(kit, kit.steps[i], input, work / "logs" / ("step-" + std::to_string(i + 1) + ".log"));
         if (!command)
             return failed(definition_name(kit) + "'s step." + std::to_string(i + 1) + " can't be used (" + command.error() + "). Unpack the download again.");
         const auto code = run(*command, &cancel);
         const std::string disk_full = code && *code != 0 ? disk_full_note(work, command->out) : std::string();
+        if (code && *code != 0) progress.cause = cause_in(command->out);
         log.tool(*command, command->out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         const std::string which = kit.steps.size() == 1 ? std::string()
@@ -1015,6 +1294,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
         const auto marker = read_file(work / "gen" / "lift-game.txt", 4096);
         if (!marker || trim(*marker) != kit.game) return failed("The recompiler didn't complete a lift for " + kit.title + "." + kSeeLog);
     }
+    log.line("Recompiled in " + took(lift_start) + ".");
     progress.done = 0;
     progress.total = 0;
 
@@ -1027,8 +1307,9 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     // (work/<game>/ for a game of several: ../../kit.)
     std::error_code same_ec;
     std::string kit_dir = show(kit.kit);
-    if (fs::equivalent(kit.kit, work.parent_path() / "kit", same_ec)) kit_dir = "../kit";
-    else if (fs::equivalent(kit.kit, work.parent_path().parent_path() / "kit", same_ec)) kit_dir = "../../kit";
+    // As the compiler, started in work, finds it: not beside the link where work is one to another drive.
+    if (fs::equivalent(kit.kit, work / ".." / "kit", same_ec)) kit_dir = "../kit";
+    else if (fs::equivalent(kit.kit, work / ".." / ".." / "kit", same_ec)) kit_dir = "../../kit";
     // A universal kit (macOS's) adds each processor's own after the shared
     // ones: `ldflags.arm64` after `ldflags` (host_architecture()).
     const std::string arch = host_architecture();
@@ -1078,8 +1359,17 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
 
     // Link.
     progress.stage = Stage::Linking;
+    const std::int64_t link_start = awake_ms();
     const fs::path linked = work / "obj" / from_utf8(kit.exe);  // moved to work/<exe> below
-    fs::remove(long_path(linked), ec);
+    // A build stopped while a slow drive took its game: that file is let go first.
+    static std::shared_future<void> still_writing;  // (one build at a time)
+    while (still_writing.valid() && still_writing.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
+        if (cancel) return stopped();
+    settled([&] {
+        ec.clear();
+        fs::remove(long_path(linked), ec);
+        return !ec;
+    }, cancel);
     if (ec) return failed("Can't remove the previous linker output " + show(linked) + ": " + ec.message() + ".");
     {
         Command link = compiler_tool(ldflags, work / "logs" / "link.log");
@@ -1090,17 +1380,23 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
         link.args.insert(link.args.end(), libs.begin(), libs.end());
         const auto code = run(link, &cancel);
         const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
+        if (code && *code != 0) progress.cause = cause_in(link.out);
+        const bool memory_out = code && *code != 0 && out_of_memory(link.out, *code);  // (log.tool takes the output away)
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         if (!code || *code != 0 || !nonempty_file(linked)) {
+            if (code && *code == 0 && disk_full.empty()) return failed("The game was put together, but its program is gone again." + std::string(kTaken) + kSeeLog);
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
-            return failed("Linking the game failed (" + reason + ")." + disk_full + kSeeLog);
+            return failed("Linking the game failed (" + reason + ")." + disk_full +
+                          (disk_full.empty() && memory_out ? kNoMemory : "") + kSeeLog);
         }
+        log.line("Linked in " + took(link_start) + ".");
     }
 
-    const auto final_input_identity = build_input_identity(input, &cancel);
+    // (what hasn't changed since it was read above, by its stamp, isn't read again)
+    const auto final_input_identity = build_input_identity(input, &cancel, &digests, nullptr, kit.input_parent);
     if (cancel) return stopped();
-    if (!final_input_identity) return failed(final_input_identity.error());
+    if (!final_input_identity) return failed(unreadable_input(kit, final_input_identity.error()));
     if (*final_input_identity != *input_identity)
         return failed("The build input changed during the build. Choose it again and rebuild.");
     const auto executable_identity = sha256_file(linked, &cancel);
@@ -1108,6 +1404,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     if (!executable_identity) return failed(executable_identity.error());
 
     // Stage beside the old one and swap: a failure leaves the old game working.
+    const Settling settling = settle_on_disk(linked, 0, &cancel);  // (before built-with.txt vouches for it)
+    still_writing = settling.writing;
+    if (cancel) return stopped();
+    if (!settling.failed.empty()) return failed("Can't write " + show(linked) + ". Is the drive full or read-only?");
     const fs::path game = kit.game_exe();
     const bool had_game = fs::exists(long_path(game), ec);
     if (ec) return failed("Can't check " + show(game) + ": " + ec.message() + ".");
@@ -1115,19 +1415,34 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
     staged += ".new";
     fs::path previous = game;
     previous += ".previous";
-    fs::remove(long_path(staged), ec);
-    fs::rename(long_path(linked), long_path(staged), ec);
+    // Each step tried again for a moment (settled): a virus scanner reads the
+    // new program as soon as it is there.
+    settled([&] {
+        fs::remove(long_path(staged), ec);
+        fs::rename(long_path(linked), long_path(staged), ec);
+        return !ec;
+    }, cancel);
     if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + ".");
     if (cancel) {
         fs::remove(long_path(staged), ec);
         return stopped();
     }
-    if (const auto replaced = swap_in(game, staged, previous); !replaced) {
+    std::expected<void, std::string> replaced;
+    settled([&] {
+        replaced = swap_in(game, staged, previous);
+        return replaced.has_value();
+    }, cancel);
+    if (!replaced) {
         fs::remove(long_path(staged), ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
     const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
-    if (const auto stamp = write_file(work / "built-with.txt", record); !stamp) {
+    std::expected<void, std::string> stamp;
+    settled([&] {
+        stamp = write_file(work / "built-with.txt", record);
+        return stamp.has_value();
+    }, cancel);
+    if (!stamp) {
         if (had_game) {
             const auto restored = rename_over(long_path(previous), long_path(game));
             if (!restored)
@@ -1138,9 +1453,16 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& sele
         }
         return failed(stamp.error());
     }
+    digests.save();  // the next start needn't read the disc again
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
-    log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
-             " files from the cache.");
+    // The objects are in the cache, which the next build takes them from: a second copy of them all only takes room.
+    remove_tree(work / "obj", ec);
+    log.line("Built " + kit.exe + " in " + took(build_start) + ": " + std::to_string(progress.cached.load()) + " of " +
+             std::to_string(progress.total.load()) + " files from the cache.");
+    progress.seconds = std::max<std::int64_t>((awake_ms() - build_start + 500) / 1000, 1);
+    // What a whole build takes here, for the next one (not one the cache did most of).
+    if (progress.cached * 10 <= progress.total)
+        (void)write_file(kit.user / "launcher-build-time.txt", std::to_string(progress.seconds.load()) + "\n");
     if (kit.prepare_shaders && options.prepare_shaders) {
         progress.stage = Stage::PreparingShaders;
         progress.shaders = prepare_shaders(kit, input, options, cancel, log);

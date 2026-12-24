@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "kit.hpp"
+#include "platform.hpp"
 #include "process.hpp"
 
 namespace qilin::launcher {
@@ -36,8 +37,27 @@ struct BuildProgress {
     std::atomic<int> done{0};   // files compiled (or taken from the cache); while Recompiling, steps done
     std::atomic<int> total{0};  // files to compile; while Recompiling, steps
     std::atomic<int> cached{0};
+    std::atomic<std::uint64_t> check_bytes{0}, check_total{0};  // while Checking: a disc's folder read, of its size
+    // The files that have to be compiled (none from the cache), by their
+    // size, for a bar and a time left that mean something: the largest go
+    // first, and one can take as long as fifty small ones.
+    std::atomic<std::uint64_t> compile_bytes{0}, compiled_bytes{0};
+    std::atomic<std::uint64_t> compiler_ms{0};      // the compilers' own time so far, for compiled_bytes
+    std::atomic<unsigned> compilers{0};             // how many run at once
+    std::atomic<std::int64_t> compile_started{0};   // awake_ms (platform.hpp)
+    std::atomic<std::int64_t> seconds{0};           // Done: how long it all took
+    // Seconds until everything is compiled, once that can be told.
+    std::optional<double> time_left() const;
     std::atomic<ShaderPreparation> shaders{ShaderPreparation::NotRequested};
+    std::string cause;  // once it has failed: what the tool that failed printed (error_lines), "" where none did. Not to be read before
 };
+
+// What a failed tool printed that says why: from its first line with an error on, at most
+// `most` lines, or its last ones where none says "error".
+std::string error_lines(std::string_view printed, std::size_t most = 12);
+// A failed build for a frontend or a terminal, which have no log to show: what the tool
+// printed, then in one line `error`, the first of those lines and where the log is.
+std::string failure_report(const Kit& kit, const std::string& error, const BuildProgress& progress);
 
 struct BuildOptions {
     bool check_input = true;                      // run game.txt's identify first
@@ -52,8 +72,9 @@ struct BuildOptions {
 
 // What the game's .exe is built from: the kit's version, the CPU and the
 // SHA-256 of everything the build reads from the kit (and of this launcher).
-// A different one at start-up means the build is out of date.
-std::expected<std::string, std::string> build_identity(const Kit& kit);
+// A different one at start-up means the build is out of date. `cancel` stops
+// the hashing (an error then).
+std::expected<std::string, std::string> build_identity(const Kit& kit, const std::atomic<bool>* cancel = nullptr);
 // The SHA-256 of the player's files (the input, the game's program),
 // remembered in a file by each file's path and file_stamp: checking whether
 // the game is up to date then reads only what changed, not gigabytes of disc
@@ -61,30 +82,46 @@ std::expected<std::string, std::string> build_identity(const Kit& kit);
 // write time back still changes the file's change time, so it is read again.
 // A digest is remembered only for a file last changed more than two seconds
 // before it was read (the change time's resolution: an edit in the same tick
-// as the reading can't hide), and never where file_stamp knows nothing.
-// Builds don't use it: they read everything.
+// as the reading can't hide), and never where file_stamp knows nothing: there
+// size and write time do, but only for this object, so within one build.
+// A build reads everything once (reuse = false: nothing remembered from
+// before is believed), then only what changed during it.
 class FileDigests {
 public:
-    explicit FileDigests(std::filesystem::path file);
-    std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
+    explicit FileDigests(std::filesystem::path file, bool reuse = true);
+    std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
+                                                  std::atomic<std::uint64_t>* read = nullptr);
     // Writes the entries used since loading, and those loaded for other
     // files that are still there, if that differs from what was loaded.
     void save() const;
 
 private:
     std::filesystem::path file_;
+    bool reuse_;
     std::map<std::string, std::string, std::less<>> known_, used_;  // "path|stamp" -> digest
+    std::map<std::string, std::string, std::less<>> this_run_;       // "path|size|write time" -> digest, where there is no stamp
 };
 
 // The selected input and its contents, including tracks named by a disc
 // descriptor. `digests`: remembered digests used where they still hold.
+// `parent_set`: game.txt's input_parent.
+// `read`: counts the bytes read (and those of files whose digest is remembered).
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
                                                              const std::atomic<bool>* cancel = nullptr,
-                                                             FileDigests* digests = nullptr);
+                                                             FileDigests* digests = nullptr,
+                                                             std::atomic<std::uint64_t>* read = nullptr,
+                                                             std::string_view parent_set = {});
+// LAUNCHER_VERSION's number.
+std::string_view launcher_version();
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
-bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
+// `cancel` stops the reading (false then): on a drive without change times (FAT) that is the whole disc.
+bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {}, const std::atomic<bool>* cancel = nullptr);
+// Whether the game in work/ is the one built-with.txt records and was built from `input`,
+// whatever kit built it: the previous build, which can still be played from that input after a
+// rebuild failed (not from another disc chosen since, another region's or revision's).
+bool built_from(const Kit& kit, const std::filesystem::path& input);
 
 // Builds; the error is a plain message for the player (pointing to
 // build.log where there's more). `cancel` stops it between steps and during input hashing.
@@ -95,14 +132,19 @@ std::expected<void, std::string> build_game(const Kit& kit, const std::filesyste
 // from the download's folder, its output to work/run.log and run-errors.log.
 std::expected<Command, std::string> game_command(const Kit& kit, const std::filesystem::path& input);
 
-// "1.4 GB"
+// "1.4 GB", "35 MB", "12 KB"
 std::string show_bytes(std::uintmax_t bytes);
+// The size of a folder's files (0 if there is none).
+std::uintmax_t folder_size(const std::filesystem::path& root);
 
 // A build's log (work\build.log; the iPad's work/ios/build.log): what every
-// tool printed, one tool after another. Safe from several threads.
+// tool printed, one tool after another, without the home folder's path (it is
+// sent with reports). Safe from several threads.
 class BuildLog {
 public:
-    explicit BuildLog(const std::filesystem::path& path);
+    // (Through long_path: a data folder deep enough put build.log past 260 characters, and every
+    // build refused with "Is the drive full or read-only?".)
+    explicit BuildLog(const std::filesystem::path& path) : file_(long_path(path), std::ios::binary | std::ios::trunc) {}
     // Whether the log could be made (a full or read-only drive: no).
     bool ok() const { return file_.is_open() && file_.good(); }
     void line(std::string_view text);
@@ -140,7 +182,7 @@ struct CompileJob {
     std::filesystem::path toolchain;
     bool use_cache = true;
     unsigned jobs = 0;                       // 0: one per core (no more than memory allows)
-    std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb)
+    std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb), until the first ones have shown theirs
     std::string see_log;                    // added to a failure's message
 };
 

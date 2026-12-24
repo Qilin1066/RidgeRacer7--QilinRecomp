@@ -6,11 +6,47 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Added
 
+- Steering wheels: a PC wheel that SDL has no gamepad layout for steers as the left stick with no dead zone, its buttons and paddles work as a pad's, and its pedals accelerate and brake, part way too, in every controller configuration of the game's (A to E). Made from the layouts wheels report and tested without one: reports are welcome.
+- **Save recovery** on the menu's Game page: each save's five latest previous copies, with their dates, and a button to put one back at the next start. The save it replaces is kept as a copy first.
+- F12 saves a screenshot of the game's picture, at the resolution it is drawn, in the data folder's `screenshots` (unless you use F12 as a control).
+- The menu's Game page has **Open the data folder** and **Copy details for a report** (the version, the graphics card, and the settings you changed; none of your names).
+- After the computer slept, the game waits with the settings menu open; the Display page can turn that off. Two more pauses can be turned on there and on the Controls page: while another window has the focus, and when a controller is disconnected.
+- The window opens where you left it, maximized if it was.
+- Share, the four paddles and the touchpad of controllers that have them can be bound to controls.
+- A `gamecontrollerdb.txt` in the data folder is read, for controllers SDL doesn't know.
+- Android: **Back up saves** and **Restore saves** in the app, to and from a zip that also takes a PC's saves.
+- Linux: a controller that is connected but that your account may not read is named on the Controls page, with what to install.
+- Android: the disc's copy and the game's build have a **Stop** button, a build that was stopped goes on where it was, and a notification says when either is done.
+- Android: why the game ended is said when Android closed it for want of memory, it stopped answering, or it failed. The app has an icon, and a device without Vulkan 1.3 is told the version it has.
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later ones recompile only what changed.
+- The log says which system, processor and memory the computer has, and which settings aren't at their defaults.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - The launcher takes a decrypted PS3 disc image as well as the disc's folder (asked for in #46): an `.iso`, or one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`). It is unpacked once, with `EBOOT.elf` made by RPCS3 and the fonts copied from it when RPCS3 is beside the image. `qilin extract <disc image> --out <folder>` does the same from a command line. An image that is still encrypted is recognised and refused.
 
+### Changed
+
+- Android: the game's code is compiled several files at a time, as the device's cores and free memory allow, and an app update compiles only what it changed.
+- The downloads are smaller: no debug information in the Linux one's libraries, no symbols in the Windows one's programs.
+- The hint with the driving keys is shown at the first start only; the Controls page has it at any time.
+
 ### Fixed
 
+- Android: a disc folder in an online app (Drive, OneDrive) is waited for until its list is whole, and a file that came through cut short is said instead of being kept.
+- Android: too little free space is said before the disc is copied or the game built, not after; a compiler Android ended for want of memory is run again on its own.
+- Windows: the game opens files in folders deeper than 260 characters where Windows allows long paths.
+- After the computer slept, the game's clock no longer jumps by the hours it slept, and the vertical blanks of that time no longer come all at once.
+- The game's picture and sound go on while its window is dragged or resized on Windows.
+- Pressing Back and Start together opens the menu without the game seeing either press, and Start closing the menu isn't seen by the game.
+- Sound: a device unplugged or changed is noticed within half a second, and opening the new one no longer holds the game up; after a stall the sound keeps a little more in hand for a while instead of stalling again.
+- Two displays, sound devices or graphics cards of the same name are numbered in the menu, and each can be chosen.
+- Closing the game's console window, Ctrl+C, or logging out ends the game as closing its window does: the settings, the save being written and the pipelines made are kept.
+- The settings file is only written when something changed, and one you edited while the game ran is kept as `ridgeracer7.ini.edited` instead of being written over.
+- Out of graphics memory: the game stops with what to do, and the next start draws at one step less of the render resolution.
+- Memory or a thread the system refuses for a moment is asked for again for two seconds before the game stops for it.
+- A stop shows a message box when the game was started without a console, saying why and where the log is; a second thread's crash no longer mixes into the first's report.
+- AMD FSR 3 is offered only where the graphics card can run its passes, and FSR 1 keeps to its limits; a driver without them could crash.
+- A window whose picture stops reaching the screen is noticed, said in the log, and its images made again.
+- Temporary files left by a write that never finished are removed from the data folder.
 - The frame rate's 120 (interpolated frames) draws a frame between each two of a race's: it did for about one in twenty, and the rest of the race was at 60. The game shows two surfaces in turn, and what it drew on the one wasn't taken for the same thing on the other.
 - With interpolated frames (120), wheels and whatever else turns fast keep their size in the frames between the game's own. Each number of a model's matrices was averaged with the last frame's, which shrinks what turns: a wheel to 0.71 of its size at a quarter of a turn a frame, to nearly nothing at half a turn. It is now turned by half the angle.
 - A start with an `RR7.DAT` of the wrong size, or one that can't be opened or read (a cut-off or changed copy, a drive removed), stops after ten seconds and says which file and why. The game asks for the file for ever, so the window stayed black, and the log said nothing after its "game data" line (#2).

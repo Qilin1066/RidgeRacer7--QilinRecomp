@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -41,6 +42,36 @@ bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
 
+constexpr std::string_view kTemporary = ".qilin.tmp.cache.";
+
+// "<kTemporary><digits>.<digits>", as replace() names them.
+bool is_temporary(const std::filesystem::path& path) {
+    const std::filesystem::path::string_type name = path.filename().native();
+    size_t at = 0;
+    for (const char c : kTemporary)
+        if (at >= name.size() || name[at++] != static_cast<std::filesystem::path::value_type>(c)) return false;
+    const auto digits = [&] {
+        const size_t from = at;
+        while (at < name.size() && name[at] >= '0' && name[at] <= '9') ++at;
+        return at > from;
+    };
+    return digits() && at < name.size() && name[at++] == '.' && digits() && at == name.size();
+}
+
+// The temporaries of programs that ended while writing (a crash, a closed console): nothing else
+// would ever remove them, and a cache's is some 80 MB. Only those older than an hour: a younger
+// one may be another running game's.
+void remove_abandoned(const std::filesystem::path& folder) {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    for (std::filesystem::directory_iterator it(folder.empty() ? std::filesystem::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code each;
+        if (!is_temporary(it->path()) || !std::filesystem::is_regular_file(it->symlink_status(each)) || each) continue;
+        const auto written = std::filesystem::last_write_time(it->path(), each);
+        if (!each && now - written > std::chrono::hours(1)) std::filesystem::remove(it->path(), each);
+    }
+}
+
 // Road Rage's checked replacement: a unique sibling temporary, synced and
 // closed before replacing the last complete cache. No game data belongs here.
 template <typename Write>
@@ -58,6 +89,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         if (link_ec) break;
         destination = target.is_absolute() ? target : destination.parent_path() / target;
     }
+    remove_abandoned(destination.parent_path());
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -67,7 +99,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
     std::filesystem::path temporary;
     std::FILE* file = nullptr;
     for (unsigned attempt = 0; attempt < 32 && !file; ++attempt) {
-        temporary = destination.parent_path() / (".qilin.tmp.cache." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1)));
+        temporary = destination.parent_path() / (std::string(kTemporary) + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1)));
 #ifdef _WIN32
         file = _wfopen(temporary.c_str(), L"wbx");
 #else

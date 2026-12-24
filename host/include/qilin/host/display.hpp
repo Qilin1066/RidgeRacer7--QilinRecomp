@@ -32,6 +32,9 @@ public:
         bool headless = false;
         bool fullscreen = false;              // borderless, at the desktop's mode
         std::string monitor;                  // the display's name; empty or missing: the main one
+        static constexpr int kCentered = INT32_MIN;
+        int x = kCentered, y = kCentered;     // the window's corner on the desktop, where a display still shows it; else centred
+        bool maximized = false;
         bool stick_as_dpad = true;            // the left stick also presses the D-pad's bits past half way
         Picture picture;
     };
@@ -77,6 +80,15 @@ public:
     void left_stick(float& x, float& y) const;
     // The triggers, 0 (let go) to 1 (pulled all the way), as of the last poll.
     void triggers(float& left, float& right) const;
+    // A steering wheel's pedals, 0 (let go) to 1 (down), as of the last poll: apart from the triggers, and from the
+    // pads' LT and RT, so that the game's own accelerator and brake can be given them whichever buttons those are.
+    void pedals(float& gas, float& brake) const;
+    bool has_wheel() const;
+    // The controllers connected now.
+    unsigned pad_count() const;
+    // Linux: controllers the kernel lists that this account may not read, by name (asked again every three seconds, while
+    // no controller is there). Always empty elsewhere.
+    const std::vector<std::string>& refused_pads();
     // If the mouse moved over the window since the last poll: where, over the
     // picture last presented, -1 to 1 each way (y up; beyond 1 off the picture).
     bool mouse_moved(float& x, float& y) const;
@@ -182,6 +194,9 @@ public:
     const Picture& picture() const;
     bool fullscreen() const;
     void set_fullscreen(bool on);
+    // The window as it is now, for the next start: false (nothing set) without a window, in full screen or minimised.
+    // Maximised, only `maximized` is set: its place and size then aren't the ones to come back to.
+    bool window_geometry(int& x, int& y, int& width, int& height, bool& maximized) const;
     // Whether the window went into or out of full screen since the last call
     // (F11, Alt+Enter, the window system's own way): for the settings to keep.
     bool take_fullscreen_changed();
@@ -197,6 +212,12 @@ public:
     // Called with every SDL event (an SDL_Event*) before the display's own
     // handling; true: taken, the display ignores it.
     void set_event_hook(std::function<bool(const void* sdl_event)> hook);
+    // What the game may see of a controller's buttons (its SDL id, the PadButton bits held): for a menu that keeps the
+    // buttons that open it from the game.
+    void set_pad_filter(std::function<uint32_t(uint32_t id, uint32_t buttons)> filter);
+    // Called while the window is being moved or resized where the system holds the message pump meanwhile (Windows: poll
+    // doesn't return until the mouse is let go), about every 10 ms, to keep presenting then. Never re-entered.
+    void set_live_resize(std::function<void()> step);
     // Called inside each present's drawing (dynamic rendering into the window
     // image, after the picture), to draw over it.
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
@@ -205,5 +226,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Before the display is made: a gamecontrollerdb.txt in `folder` (a UTF-8 path ending in its separator, as SDL_GetBasePath
+// gives) is read as SDL starts. Its lines (SDL_GameControllerDB's, or a mapping tool's) give controllers SDL has no layout
+// for one, so they can play. SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins. True if there is one.
+bool use_controller_db(const char* folder);
 
 }  // namespace qilin::host

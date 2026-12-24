@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -237,6 +238,144 @@ bool SaveChanges::commit(const stdfs::path& history, std::string* why) const {
         }
     }
     return refuse(why, reason);
+}
+
+namespace {
+const char* const kAsked = "restore";    // <name>/restore: the copy asked for
+const char* const kTaken = ".restored";  // it, once in the save's place (so that half of it deleted is never put back)
+
+// The folder's own files, temporaries left out.
+std::vector<stdfs::path> files_of(const stdfs::path& folder, std::error_code& error) {
+    std::vector<stdfs::path> files;
+    for (stdfs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (stdfs::is_regular_file(it->symlink_status(kind)) && !SaveChanges::temporary(it->path().filename())) files.push_back(it->path());
+    }
+    return files;
+}
+// The folders in save-history, one for each save.
+std::vector<stdfs::path> histories_in(const stdfs::path& histories) {
+    std::vector<stdfs::path> found;
+    std::error_code error;
+    for (stdfs::directory_iterator it(histories, error), end; !error && it != end; it.increment(error)) {
+        std::error_code kind;
+        if (it->is_directory(kind)) found.push_back(it->path());
+    }
+    std::ranges::sort(found);
+    return found;
+}
+std::string when(stdfs::file_time_type time) {
+    // (Through the difference from now: C++20's clock_cast isn't in every library this is built with.)
+    const auto ago = std::chrono::duration_cast<std::chrono::seconds>(stdfs::file_time_type::clock::now() - time);
+    const std::time_t at = std::time(nullptr) - static_cast<std::time_t>(ago.count());
+    std::tm local{};
+#if defined(_WIN32)
+    if (localtime_s(&local, &at) != 0) return "at an unknown time";
+#else
+    if (!localtime_r(&at, &local)) return "at an unknown time";
+#endif
+    char text[32];
+    return std::strftime(text, sizeof text, "%Y-%m-%d %H:%M:%S", &local) ? text : "at an unknown time";
+}
+}  // namespace
+
+std::vector<SaveCopy> save_copies(const stdfs::path& histories) {
+    std::vector<SaveCopy> found;
+    for (const stdfs::path& save : histories_in(histories))
+        for (int n = 1; n <= SaveChanges::kHistory; ++n) {
+            const stdfs::path folder = save / std::to_string(n);
+            std::error_code error;
+            const auto files = files_of(folder, error);
+            if (error || files.empty()) continue;
+            stdfs::file_time_type newest = stdfs::file_time_type::min();
+            for (const auto& file : files)
+                if (const auto t = stdfs::last_write_time(file, error); !error) newest = std::max(newest, t);
+            const std::string name = qilin::utf8_path(save.filename());
+            // (A copy is written as the game saves over it: its files' time is when that was.)
+            found.push_back({name, n, name + ", replaced " + (newest == stdfs::file_time_type::min() ? std::string("at an unknown time") : when(newest)), folder});
+        }
+    return found;
+}
+
+bool ask_save_restore(const stdfs::path& histories, const SaveCopy& copy, std::string* why) {
+    const stdfs::path save = histories / qilin::native_path(copy.save), asked = save / kAsked, stage = save / ".restore-new";
+    std::error_code error;
+    stdfs::remove_all(stage, error);
+    const auto files = files_of(copy.folder, error);
+    if (error || files.empty()) return refuse(why, "the copy can't be read", error);
+    if (!stdfs::create_directory(stage, error)) return refuse(why, "can't create " + qilin::utf8_path(stage), error);
+    for (const auto& file : files) {
+        const auto bytes = read_whole_file(file);
+        if (bytes && qilin::host::cache_file::write(stage / file.filename(), *bytes)) continue;
+        stdfs::remove_all(stage, error);
+        return refuse(why, "the copy can't be made (a full disk?)");
+    }
+    stdfs::remove_all(asked, error);
+    if (!error) stdfs::rename(stage, asked, error);
+    if (!error) return true;
+    const std::error_code failed = error;
+    stdfs::remove_all(stage, error);
+    return refuse(why, "can't create " + qilin::utf8_path(asked), failed);
+}
+
+std::vector<std::string> save_restores_asked(const stdfs::path& histories) {
+    std::vector<std::string> names;
+    for (const stdfs::path& save : histories_in(histories)) {
+        std::error_code error;
+        if (stdfs::is_directory(save / kAsked, error)) names.push_back(qilin::utf8_path(save.filename()));
+    }
+    return names;
+}
+
+bool cancel_save_restore(const stdfs::path& histories, const std::string& save) {
+    const stdfs::path folder = histories / qilin::native_path(save);
+    std::error_code error;
+    stdfs::remove_all(folder / kTaken, error);
+    stdfs::rename(folder / kAsked, folder / kTaken, error);
+    if (error) return false;
+    stdfs::remove_all(folder / kTaken, error);
+    return true;
+}
+
+std::vector<std::string> apply_save_restores(const stdfs::path& saves, const stdfs::path& histories) {
+    std::vector<std::string> said;
+    for (const std::string& name : save_restores_asked(histories)) {
+        const stdfs::path history = histories / qilin::native_path(name), folder = saves / qilin::native_path(name);
+        const auto failed = [&](const std::string& reason) {
+            said.push_back("The older copy of the save " + name + " couldn't be put back (" + reason + "): the save is as it was. It is tried again at the next start.");
+        };
+        std::error_code error;
+        const auto files = files_of(history / kAsked, error);
+        if (error || files.empty()) {
+            cancel_save_restore(histories, name);
+            said.push_back("The older copy of the save " + name + " couldn't be read: the save is as it was.");
+            continue;
+        }
+        stdfs::create_directories(folder, error);
+        if (error) {
+            failed(error.message());
+            continue;
+        }
+        SaveChanges changes(folder);
+        bool read = true;
+        std::vector<std::string> kept;
+        for (const auto& file : files) {
+            auto bytes = read_whole_file(file);
+            const std::string filename = qilin::utf8_path(file.filename());
+            kept.push_back(filename);
+            if (!bytes) read = false;
+            else if (filename == "PARAM.SFO") changes.describe(std::move(*bytes));
+            else read = read && changes.write(filename, 0, reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size(), true);
+        }
+        for (const auto& file : files_of(folder, error))  // (what the older save didn't have)
+            if (const std::string filename = qilin::utf8_path(file.filename()); std::ranges::find(kept, filename) == kept.end()) changes.remove(filename);
+        std::string why;
+        if (!read) failed("a file of it can't be read");
+        else if (!changes.commit(history, &why)) failed(why);
+        else if (cancel_save_restore(histories, name)) said.push_back("The older copy of the save " + name + " was put back. The save it replaced is kept as the newest copy.");
+        else failed("its folder " + qilin::utf8_path(history / kAsked) + " can't be removed: remove it yourself");
+    }
+    return said;
 }
 
 }  // namespace rr7

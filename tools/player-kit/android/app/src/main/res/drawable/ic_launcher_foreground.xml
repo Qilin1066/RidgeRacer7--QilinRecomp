@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Of the 108 units, the middle 72 show: make_icon.py's 0 to 1 is 18 to 90 here. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#F4F7FF" android:pathData="M44.64,36.72 L72.72,54 L44.64,71.28 Z" />
+</vector>

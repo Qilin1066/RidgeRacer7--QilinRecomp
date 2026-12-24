@@ -11,7 +11,8 @@ name: Linux downloads
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/player-kit/android/**', 'tools/player-kit/*android*', 'tools/tests/android/**']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -80,7 +81,7 @@ jobs:
         env:
           ARCH: ${{ matrix.target.arch }}
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; sh tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tarball="$PACKAGE-$version-linux-$ARCH.tar.gz"

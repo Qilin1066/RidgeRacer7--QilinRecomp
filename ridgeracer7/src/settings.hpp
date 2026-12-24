@@ -13,6 +13,7 @@
 #pragma once
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <memory>
 #include <filesystem>
@@ -90,7 +91,12 @@ struct ConsoleSettings {
 void set_console_settings(const ConsoleSettings& c);
 const ConsoleSettings& console_settings();
 
+// Settings::window_x and window_y for a window centred on its display.
+inline constexpr int kWindowCentered = INT_MIN;
+
 struct Settings {
+    // The settings file wasn't there: a first start (the menu's hint is shown on one). Not kept in the file.
+    bool first_start = false;
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or with match_refresh, where the
@@ -98,6 +104,10 @@ struct Settings {
     bool fullscreen = false;
     std::string monitor;              // the display's name (empty: the main one)
     unsigned window_width = 0, window_height = 0;  // the window's size as last left (0: 1280 by 720)
+    int window_x = kWindowCentered, window_y = kWindowCentered;  // and its place on the desktop
+    bool window_maximized = false;
+    bool pause_unfocused = false;     // the game paused while another window has the focus
+    bool pause_asleep = true;         // the menu opens (pausing) after the computer slept
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel
     unsigned draw_distance = 1;       // game camera and scene depth limit, from the next start
@@ -141,6 +151,7 @@ struct Settings {
     bool mute_unfocused = false;      // silent while another window has the keyboard
     std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
     // [controls]
+    bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     std::array<std::vector<Binding>, kControlCount> controls;
     // [console]: what the game reads as the console's own settings (from the next start)
@@ -195,7 +206,15 @@ std::string settings_text_from_file(const std::string& bytes);
 // Write it back (through a temporary file, flushed to the disk before it
 // takes the old one's place, so a failure leaves the old one); false if it
 // can't be written.
+// Nothing is written when the file already says so; one changed by another program since it was last read or written
+// here is kept beside it first, as ridgeracer7.ini.edited.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The settings that aren't at their defaults, one "name = value" each, with no names of the player's devices or their own:
+// for the log and a report.
+std::vector<std::string> settings_changed(const Settings& s);
+// What to do when the graphics card's memory was not enough: the render resolution one step down in the settings file,
+// for the next start. What was done, in a sentence; empty if it is at 1x already or the file can't be written.
+std::string lower_render_resolution(const std::filesystem::path& folder);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 // ---- The controller, from the bindings ----
@@ -220,6 +239,10 @@ struct HostInput {
     std::function<bool(int)> key_down;     // by code; may be empty (no keyboard)
     float left_x = 0, left_y = 0, right_x = 0, right_y = 0;  // -1 to 1, y up
     float left_trigger = 0, right_trigger = 0;               // 0 to 1
+    // A steering wheel's pedals, 0 to 1: they press the buttons that accelerate and brake in the game's own controller
+    // configuration `game_config` (1 to 5, A to E; 0: not known, taken as A), whichever those are.
+    float gas = 0, brake = 0;
+    int game_config = 0;
 };
 // The DualShock 3 as the game reads it (pad.cpp's PadState). A control bound
 // to a trigger (pad:LT, pad:RT) is held from a sixteenth of its pull and

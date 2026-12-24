@@ -33,7 +33,7 @@ here=$root/tools/player-kit
 builds=${QILIN_ANDROID_BUILD:-$root/build-android}
 
 # This project's part: the archive of the runtime and the programs the APK carries.
-kit_targets="ridgeracer7_kit qilin"
+kit_targets="ridgeracer7_kit ridgeracer7_kit_link_check qilin"
 
 . "$here/games.sh"
 . "$here/licenses.sh"
@@ -60,12 +60,13 @@ trap 'rm -rf "$stage"' EXIT
 build_apk() {
     abi=$1; zig=$2; shift 2
     build=$builds/$abi
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
     # shellcheck disable=SC2086
     cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+    python3 "$here/check-android-lib.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build/libridgeracer7_kit_link_check.so"
     rm -rf "$stage/licences-$abi"
     project_licenses "$stage/licences-$abi"
     project=$stage/project-$abi
@@ -82,7 +83,7 @@ build_apk() {
     fi
     cp "$build/_deps/sdl3-src/android-project/gradlew" "$project/"
     chmod +x "$project/gradlew"
-    (cd "$project" && ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
+    (cd "$project" && "$here/try-again.sh" ./gradlew --no-daemon --max-workers 2 -PqilinVersion="$version" -PqilinVersionCode="$code" \
         -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
 }
 

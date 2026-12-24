@@ -99,8 +99,12 @@ public:
     struct Pulls;  // what the card's thread sees (audio.cpp)
 
 private:
-    bool open();
-    bool unavailable(const char* why);
+    struct Opening;  // a device being opened, on a thread of its own once the game plays (audio.cpp)
+    void open_aside(bool named_only);
+    bool take_opened();
+    bool adopt(Opening& opening);
+    bool start_audio();
+    bool unavailable(const char* why, const std::string& error);
     void lost(const char* why, bool sdl_failed = true);
     bool ready();
     const int16_t* gained(const int16_t* lr, size_t frames);
@@ -121,6 +125,7 @@ private:
     std::chrono::steady_clock::time_point retry_at_{}, checked_{}, wanted_checked_{};
     std::vector<std::string> notes_;
     std::unique_ptr<Pulls> pulls_;
+    std::unique_ptr<Opening> opening_;
     size_t device_frames_ = 0;
     std::array<int16_t, 2> last_{};  // the last frame put
     bool started_ = false;

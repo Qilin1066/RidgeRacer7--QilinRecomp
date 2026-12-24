@@ -11,6 +11,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <random>
 #include <string>
 #include <thread>
 
@@ -460,6 +461,86 @@ int main() {
         request_pause(false);
         flip.join();
         check(through && waited && !frames_held(), "let go when it ends, saying it waited");
+    }
+
+    // Two who ask for the pause: it lasts until neither does.
+    {
+        request_pause(true, PauseFor::unfocused);
+        request_pause(true);
+        request_pause(false);
+        check(pause_requested(), "the menu closed while the window hasn't the focus: still paused");
+        request_pause(false, PauseFor::unfocused);
+        check(!pause_requested(), "and on with it back");
+    }
+
+    // The window's place, the pauses, the new pad buttons: read back as written, refused when wrong.
+    {
+        Settings s = default_settings();
+        check(s.window_x == kWindowCentered && !s.window_maximized && !s.pause_unfocused && !s.pause_on_disconnect && s.pause_asleep,
+              "the defaults: the middle of the display, no pause of its own but after sleep");
+        s.window_x = -1200, s.window_y = 40, s.window_maximized = true, s.pause_unfocused = true, s.pause_asleep = false, s.pause_on_disconnect = true;
+        s.controls[kCtlR1] = {Binding{Binding::kPad, host::kPadP1, {}}, Binding{Binding::kPad, host::kPadMisc, {}}, Binding{Binding::kPad, host::kPadTouchpad, {}}};
+        Settings again;
+        std::string why;
+        check(parse_settings(settings_text(s), again, why) && again.window_x == -1200 && again.window_y == 40 && again.window_maximized &&
+                  again.pause_unfocused && !again.pause_asleep && again.pause_on_disconnect && again.controls[kCtlR1] == s.controls[kCtlR1],
+              "they read back as written");
+        check(parse_settings("[display]\nwindow_x = center\n", again, why) && again.window_x == kWindowCentered, "center");
+        for (const char* wrong : {"window_x = 40000", "window_y = -", "window_x = left", "window_maximized = 2", "pause_asleep = maybe"})
+            check(!parse_settings(std::string("[display]\n") + wrong + "\n", again, why), wrong);
+        const std::vector<std::string> differ = settings_changed(s);
+        const auto said = [&](const char* line) { return std::find(differ.begin(), differ.end(), line) != differ.end(); };
+        s.nickname = "Somebody", s.sound_device = "Somebody's headset";
+        check(said("pause_unfocused = true") && said("r1 = pad:P1, pad:Misc, pad:Touchpad") && !said("window_x = -1200") &&
+                  settings_changed(s).size() == differ.size() && settings_changed(default_settings()).empty(),
+              "the changed settings, without the player's own names or the window's place");
+    }
+
+    // A steering wheel's pedals press the buttons that drive in the game's configuration, with their pressure.
+    {
+        std::vector<std::string> unknown;
+        const ControlTable table = control_table(default_settings(), [](const std::string&) { return -1; }, unknown);
+        HostInput in;
+        in.gas = 0.5f, in.brake = 1.0f;
+        const auto pressure = [&](int config, size_t which) { in.game_config = config; return compose(table, in).pressure[which]; };
+        // (Pressures: cross 6, circle 5, square 7, L2 10, R2 11.)
+        check(pressure(0, 6) == 128 && pressure(0, 7) == 255 && pressure(0, 11) == 0, "A, or not known: cross and square");
+        check(pressure(2, 6) == 128 && pressure(2, 5) == 255 && pressure(2, 7) == 0, "B: cross and circle");
+        check(pressure(3, 5) == 128 && pressure(3, 6) == 255, "C: circle and cross");
+        check(pressure(5, 11) == 128 && pressure(5, 10) == 255 && pressure(5, 6) == 0, "E: R2 and L2");
+        in.gas = 0.02f, in.brake = 0;
+        check(compose(table, in) == PadState{}, "a pedal at rest that isn't quite at zero presses nothing");
+        in.gas = 0.5f, in.buttons = host::kPadA;
+        check(pressure(1, 6) == 255, "the button itself pressed too: all the way");
+    }
+
+    // Saving: nothing written when the file says it already, another program's change kept beside it, a first start known.
+    {
+        const auto dir = std::filesystem::temp_directory_path() / ("rr7_settings_save_test_" + std::to_string(std::random_device{}()));
+        std::filesystem::create_directories(dir);
+        const auto file = settings_file(dir);
+        const auto read = [](const std::filesystem::path& path) {
+            std::ifstream f(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        Settings s = load_settings(dir);
+        check(s.first_start, "no settings file: a first start");
+        check(!load_settings(dir).first_start, "with one: not");
+        const auto old = std::filesystem::file_time_type::clock::now() - std::chrono::hours(2);
+        std::filesystem::last_write_time(file, old);
+        const auto stamp = std::filesystem::last_write_time(file);
+        check(save_settings(dir, s) && std::filesystem::last_write_time(file) == stamp, "the same settings aren't written again");
+        s.render_resolution = 3;
+        check(save_settings(dir, s) && !std::filesystem::exists(dir / "ridgeracer7.ini.edited"), "a change is, with nothing kept aside");
+        { std::ofstream(file, std::ios::binary) << "[sound]\nvolume = 12\n"; }
+        s.volume = 50;
+        check(save_settings(dir, s) && read(dir / "ridgeracer7.ini.edited") == "[sound]\nvolume = 12\n" && read(file) == settings_text(s),
+              "a file edited meanwhile is kept as .edited");
+        check(!lower_render_resolution(dir).empty() && load_settings(dir).render_resolution == 2 && !lower_render_resolution(dir).empty() &&
+                  lower_render_resolution(dir).empty() && load_settings(dir).render_resolution == 1 && load_settings(dir).volume == 50,
+              "too little graphics memory: one step down each time, to 1x");
+        std::error_code ignored;
+        std::filesystem::remove_all(dir, ignored);
     }
 
     // How to drive (the Controls page and the start hint): the game's own controller configuration (its Options,

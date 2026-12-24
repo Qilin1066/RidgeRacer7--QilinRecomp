@@ -9,7 +9,8 @@ name: Windows download
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/player-kit/android/**', 'tools/player-kit/*android*', 'tools/tests/android/**']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -32,7 +33,7 @@ concurrency:
 jobs:
   package:
     timeout-minutes: 90
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -54,7 +55,7 @@ jobs:
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; sh tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
@@ -130,3 +131,22 @@ jobs:
             fi
           }
           attach || { sleep 20; attach; }
+
+  # The download on Windows itself: its compiler, the link and the program it
+  # makes, from a folder with a space and an accented letter in its name.
+  check:
+    needs: package
+    timeout-minutes: 30
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
+      - name: Smoke test (the unpacked download)
+        shell: bash
+        run: |
+          set -- "$PACKAGE"-*-windows-x64.zip
+          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one $PACKAGE zip, found: $*" >&2; exit 1; }
+          bash tools/player-kit/smoke-windows.sh "$1"

@@ -16,6 +16,19 @@ inline VkExtent2D swapchain_extent(const VkSurfaceCapabilitiesKHR& caps, int wid
             std::clamp(static_cast<uint32_t>(height), caps.minImageExtent.height, caps.maxImageExtent.height)};
 }
 
+// Android gives a turned surface's size as the screen's own (a phone's portrait) way round: drawn unturned (an identity
+// pre-transform), the images are the window's way round (landscape), or the compositor squeezes a portrait picture into
+// the landscape window. Which way the window is decides, so a system that already gives it turned is left as it is.
+inline VkExtent2D unturned_extent(const VkSurfaceCapabilitiesKHR& caps, VkExtent2D extent, VkExtent2D window) {
+    constexpr VkSurfaceTransformFlagsKHR kTurned = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR |
+                                                   VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR |
+                                                   VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
+    if (!(caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) || !(caps.currentTransform & kTurned)) return extent;
+    if (!window.width || !window.height || (window.width > window.height) == (extent.width > extent.height)) return extent;
+    if (extent.height > caps.maxImageExtent.width || extent.width > caps.maxImageExtent.height) return extent;
+    return {extent.height, extent.width};
+}
+
 // One more than the least, and for mailbox at least three: with two (a driver whose least is one), mailbox has no
 // image to replace and waits as FIFO does, which is what vsync off was meant to avoid.
 inline uint32_t swapchain_image_count(const VkSurfaceCapabilitiesKHR& caps, VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR) {

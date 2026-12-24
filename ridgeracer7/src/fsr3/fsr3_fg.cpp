@@ -19,10 +19,12 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "device_rules.hpp"
 #include "fsr3_spirv_types.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -872,6 +874,15 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
             if (why) *why = "format " + std::to_string(int(f)) + " can't be a storage image";
             return false;
         }
+    const ComputeLimits has = compute_limits(gpu);
+    for (const PassCode& p : kPasses) {
+        const std::span bindings(p.bindings, p.count);
+        const auto images = std::ranges::count_if(bindings, [](const Fsr3Binding& b) { return b.kind == FSR3_STORAGE_IMAGE; });
+        const std::string lacks = compute_lacks({p.code, p.bytes / sizeof *p.code}, static_cast<uint32_t>(images), has.limits, has.subgroup);
+        if (lacks.empty()) continue;
+        if (why) *why = "this device has " + lacks;
+        return false;
+    }
     auto fail = [&] {
         fsr3_fg_shutdown();
         return false;

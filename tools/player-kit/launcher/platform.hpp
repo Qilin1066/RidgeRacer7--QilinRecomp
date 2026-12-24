@@ -13,7 +13,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <vector>
 
 namespace qilin::launcher {
@@ -21,33 +20,21 @@ namespace qilin::launcher {
 // A UTF-8 path as the system's path, and back (kit.hpp's show()).
 std::filesystem::path from_utf8(std::string_view utf8);
 
-// A portable name with slash separators, without substituting characters.
-inline std::optional<std::string> generic_path_text(const std::filesystem::path& path) {
-    try {
-        const auto name = path.generic_u8string();
-        return std::string(name.begin(), name.end());
-    } catch (const std::system_error&) {
-        return std::nullopt;
-    }
-}
-
 // `path`, usable past Windows' 260-character limit even where long paths
 // aren't switched on: absolute, with Windows' \\?\ prefix when it's long.
-// Unchanged on Linux and macOS. Only for the launcher's own file operations,
-// never for paths handed to other programs.
+// Unchanged on Linux and macOS. Only for the launcher's own file operations:
+// what other programs are given is path_for_tools'.
 std::filesystem::path long_path(const std::filesystem::path& path);
+// A file or folder as another program is told it: as it is, or as long_path
+// where Windows would otherwise not find it, or something in the folder
+// (`room`: how much longer what will be written in it may be).
+std::filesystem::path path_for_tools(const std::filesystem::path& path, std::size_t room = 0);
 // `path` without Windows' \\?\ prefix (\\?\C:\x as C:\x, \\?\UNC\server\share
 // as \\server\share); unchanged otherwise, and on Linux and macOS. A program
 // started by such a path (a frontend may start the launcher that way) gets
 // its own path in that form, and paths built on it go into the commands the
 // launcher runs, where '/' is no separator in a \\?\ path (RidgeRacer7 #13).
 std::filesystem::path plain_path(const std::filesystem::path& path);
-
-#if defined(_WIN32)
-struct WindowsFilenameLess {
-    bool operator()(const std::wstring& a, const std::wstring& b) const;
-};
-#endif
 
 // libc++ can represent file-clock ticks with a 128-bit integer. Preserve
 // the full seconds and fractional ticks for the fingerprint on those builds.
@@ -77,7 +64,7 @@ std::optional<FileStamp> file_stamp(const std::filesystem::path& path);
 std::string environment(const char* name);
 
 // Where per-user data lives, before "qilin\<game>": %LOCALAPPDATA% on
-// Windows (or AppData\Local under USERPROFILE), ~/Library/Application Support on macOS, an absolute $XDG_DATA_HOME or
+// Windows, ~/Library/Application Support on macOS, an absolute $XDG_DATA_HOME or
 // ~/.local/share on Linux (as host/src/paths.cpp has it). Empty if unknown.
 std::filesystem::path user_data_base();
 
@@ -85,6 +72,54 @@ std::filesystem::path user_data_base();
 // needs no environment: a launcher started from Git Bash or MSYS has
 // SYSTEMROOT and WINDIR in capitals). Empty elsewhere.
 std::filesystem::path system_fonts_folder();
+
+// The system's own settings for people who read with difficulty: how large
+// it draws text (percent; 100 where it has no such setting) and whether its
+// high contrast mode is on. Windows, and the contrast of GNOME and its
+// relatives; elsewhere the launcher's own do it.
+int system_text_percent();
+bool system_high_contrast();
+
+// Whether Windows 11's Smart App Control is on (not only evaluating), which
+// refuses programs nobody signed, as a game built here is.
+bool smart_app_control_on();
+
+// Whether `path` is on another computer (a network share, a mounted one).
+bool on_network(const std::filesystem::path& path);
+// Whether two folders that are there are on the same drive.
+bool same_drive(const std::filesystem::path& a, const std::filesystem::path& b);
+
+// Why no program can be started from `folder` (or the nearest one above it that is there): its
+// drive is mounted with that turned off (noexec). "" where it can; Linux and macOS only.
+std::string programs_off_note(const std::filesystem::path& folder);
+
+// Milliseconds the computer was awake: a build that slept half the night in
+// the middle took no longer for it (Windows' and macOS's steady_clock count the sleep).
+std::int64_t awake_ms();
+
+// The computer kept from falling asleep by itself while this lives, on the
+// thread that made it: a build or an unpacking takes minutes with nobody at
+// the keyboard. The screen may still go dark. Windows and macOS; on Linux the
+// desktop is asked by the launcher's window (SDL).
+class StayAwake {
+public:
+    StayAwake();
+    ~StayAwake();
+    StayAwake(const StayAwake&) = delete;
+    StayAwake& operator=(const StayAwake&) = delete;
+
+private:
+    [[maybe_unused]] std::uint64_t before_ = 0;
+};
+
+// Brings forward the window of the running program at `exe` (bring_forward.hpp).
+bool bring_window_forward(const std::filesystem::path& exe);
+
+// Removes a file, or a folder with all in it, as std::filesystem's remove_all,
+// but on Windows never what a link in it leads to: libc++'s, which the
+// downloads are built with, goes into a junction (a folder the player keeps
+// on another drive, say) and empties it. The link itself goes.
+void remove_tree(const std::filesystem::path& path, std::error_code& ec);
 
 // Replaces `to` with `from` in one step (a rename over it).
 std::expected<void, std::string> rename_over(const std::filesystem::path& from, const std::filesystem::path& to);
@@ -107,10 +142,15 @@ std::string host_architecture();
 
 // HTTPS, sending only a generic program name: a short answer as text...
 inline constexpr std::size_t kMaxFetchedTextBytes = 64u << 20;
-std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers);
+// (`cancel` ends it at once.)
+std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers,
+                                                   const std::atomic<bool>* cancel = nullptr);
 // ...or a download to a file. `received` counts as it goes; `cancel` stops it.
+// A connection that breaks on the way is taken up again where it stopped, for
+// some minutes (download_tries.hpp), so a large download needn't start over
+// after a sleep or a lost network. `waiting`: set from the break until more arrives.
 std::expected<void, std::string> download(const std::string& url, const std::filesystem::path& to, std::atomic<std::uint64_t>& received,
-                                          const std::atomic<bool>& cancel);
+                                          const std::atomic<bool>& cancel, std::atomic<bool>* waiting = nullptr);
 // A release download unpacked into `into` (a .zip, .tar.gz or .dmg).
 std::expected<void, std::string> unpack(const std::filesystem::path& archive, const std::filesystem::path& into,
                                         const std::filesystem::path& log, const std::atomic<bool>* cancel = nullptr);
@@ -121,9 +161,46 @@ std::expected<void, std::string> pack_staged(const std::filesystem::path& archiv
 // how many compilers can run at once without running out (a Raspberry Pi
 // with 2 GB has room for one).
 std::uint64_t available_memory();
+// How many processors this launcher's programs may run on at once (at least
+// 1): the CPUs it is allowed (Linux: its affinity mask and its cgroup's CPU
+// quota, as a container or a systemd slice sets them; Windows: every
+// processor group, or the affinity it was started with), not only how many
+// the computer has.
+unsigned usable_processors();
+// The system and its version for a problem report ("Windows 10.0.26100 x64",
+// "Linux 6.8.0 x86_64", "macOS 15.1 arm64").
+std::string system_description();
+
+// A lock on the file `path` (made if it isn't there) held by this object for its life, and by one
+// process at a time: another's try_hold fails while it is held (flock on Linux and macOS; on
+// Windows the file is opened unshared, which also keeps it, and so its folder, from being removed).
+// Empty if it is held elsewhere or can't be made.
+class FileLock {
+public:
+    static std::optional<FileLock> try_hold(const std::filesystem::path& path);
+    FileLock(FileLock&& other) noexcept : handle_(other.handle_) { other.handle_ = -1; }
+    FileLock& operator=(FileLock&& other) noexcept;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    ~FileLock();
+
+private:
+    explicit FileLock(std::intptr_t handle) : handle_(handle) {}
+    std::intptr_t handle_ = -1;  // a file descriptor, or a Windows HANDLE
+};
 
 // Opens a file or folder with what the system opens it with; or why it
 // can't (no such file, nothing to open it with), for the window to say.
 std::expected<void, std::string> open_with_system(const std::filesystem::path& path);
+
+#if defined(__linux__)
+// The interface font fontconfig names (fc-match), for a system that keeps it
+// in none of the places the launcher knows. Empty if there is none it can read.
+std::filesystem::path system_interface_font();
+// SteamOS and the systems made like it: their own way to put a program in
+// Steam's library, given its desktop entry (shortcut.hpp).
+bool steam_adds_games();
+std::expected<void, std::string> add_to_steam(const std::filesystem::path& entry);
+#endif
 
 }  // namespace qilin::launcher

@@ -28,6 +28,8 @@
 
 #include "qilin/host/capture.hpp"
 #include "qilin/host/display.hpp"
+#include "qilin/host/menu_shortcut.hpp"
+#include "save_files.hpp"
 #include "settings.hpp"
 
 namespace rr7 {
@@ -56,6 +58,8 @@ public:
     // the frame times') drawing.
     void tick();
     bool quit_requested() const { return quit_; }
+    // The menu opened by the program, pausing the game, with `why` beside it (a controller unplugged, the computer slept).
+    void pause_for(const std::string& why);
     // Text shown in the window's corner for a while (what the settings file had wrong, at the start).
     void notify(const std::string& text, uint64_t ms = 20000);
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
@@ -79,6 +83,11 @@ private:
     void game_page();
     void draw_hint();
     void draw_banner();
+    void save_recovery();
+    void screenshot();
+    void copy_details();
+    bool key_bound(const char* name) const;
+    uint32_t game_pad_buttons(uint32_t controller, uint32_t buttons);
     bool take_capture_frame();
     void finish_capture();
     void draw_frame_times();
@@ -106,6 +115,11 @@ private:
     int capture_ = -1;           // the Control being set, or -1
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
+    qilin::MenuShortcut menu_shortcut_;  // Back and Start together
+    std::vector<SaveCopy> save_copies_;
+    std::vector<std::string> restores_asked_;
+    bool save_copies_read_ = false;
+    std::string restore_note_, data_note_;
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
     std::string note_;           // said under the table (what moved where)
     // What the file worker's jobs have to say (a failed save, where a capture went), shown by tick().

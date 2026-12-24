@@ -18,10 +18,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <iterator>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -39,7 +42,7 @@
 #define NOMINMAX
 #include <windows.h>
 #else
-#include <csignal>
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #if __has_include(<execinfo.h>)
@@ -132,6 +135,7 @@ bool to_guest(uintptr_t address, uint32_t& guest) {
     return true;
 }
 
+std::string module_place(uintptr_t address);  // (below: "game.exe+0x1234")
 // Prints the lifted functions these host addresses are in, innermost first (each line to the console and the log:
 // report.hpp's crash_line).
 void print_guest_stack(const uintptr_t* frames, size_t count) {
@@ -179,13 +183,61 @@ void print_guest_stack(const uintptr_t* frames, size_t count) {
         qilin::rt::crash_line("  (not in the game's code: in the runtime's own)");
         // (Its functions, where the program has symbols for them.)
         for (size_t i = 0; i < count && i < 12; ++i)
-            if (const std::string place = host_place(frames[i]); !place.empty()) qilin::rt::crash_line("  %s %s", i ? "called from" : "in", place.c_str());
+        {
+            const std::string place = host_place(frames[i]);
+            qilin::rt::crash_line("  %s %s%s%s", i ? "called from" : "in", module_place(frames[i]).c_str(), place.empty() ? "" : ": ", place.c_str());
+        }
     }
+}
+
+// One report at a time, whole (report.hpp's begin_stop). Something going wrong inside the report ends the process at once:
+// the report would only fail again.
+void begin_report() {
+    if (!qilin::rt::begin_stop()) return;
+    std::fputs("(crashed again while reporting a crash)\n", stderr);
+    std::_Exit(70);
+}
+
+// What stopped the game, kept for the box shown at the end (report.hpp's show_stop).
+char g_stop_reason[512] = "";
+[[noreturn]] void end_report() {
+    qilin::rt::show_stop(g_stop_reason);
+    std::_Exit(70);
+}
+
+// A host code address as module+offset ("ridgeracer7.exe+0x1a2b3c"): the modules load at another base each run, so the bare
+// address was nothing a map file or a debugger could look up.
+std::string module_place(uintptr_t address) {
+    char text[384];
+#if defined(_WIN32)
+    HMODULE module = nullptr;
+    char path[MAX_PATH];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &module) &&
+        module && GetModuleFileNameA(module, path, sizeof path) > 0) {
+        const char* name = path;
+        for (const char* p = path; *p; ++p)
+            if (*p == '\\' || *p == '/') name = p + 1;
+        std::snprintf(text, sizeof text, "%s+0x%llx", name, static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(module)));
+        return text;
+    }
+#else
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(address), &info) && info.dli_fname && info.dli_fbase) {
+        const char* const slash = std::strrchr(info.dli_fname, '/');
+        std::snprintf(text, sizeof text, "%s+0x%llx", slash ? slash + 1 : info.dli_fname,
+                      static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(info.dli_fbase)));
+        return text;
+    }
+#endif
+    std::snprintf(text, sizeof text, "%p", reinterpret_cast<void*>(address));
+    return text;
 }
 
 // The report's first lines: the build (report.hpp's build_line: a report pasted on its own says what produced it), then
 // what stopped the game.
 void describe(const char* what, uintptr_t address, bool has_address) {
+    std::snprintf(g_stop_reason, sizeof g_stop_reason, "Ridge Racer 7 met a fault it couldn't go on from: %s.", what);
     if (const char* build = qilin::rt::build_line(); *build) qilin::rt::crash_line("%s", build);
     if (has_address && address >= g_guest_base && address - g_guest_base < (uint64_t{1} << 32))
         qilin::rt::crash_line("stopped: %s at guest address %08x, which is not memory the game has (thread %08x)", what, static_cast<uint32_t>(address - g_guest_base),
@@ -213,7 +265,42 @@ LONG WINAPI on_first_chance(EXCEPTION_POINTERS* info) {
     return renderer_fault(guest) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// An MSVC C++ exception nothing caught (code E06D7363): this filter takes the place of the runtime library's, which would
+// have called std::terminate, so it was reported as a bare code. Its record holds a magic number, the object thrown, its
+// ThrowInfo and (64-bit) the module the ThrowInfo's offsets count from: the type's decorated name, and the message when it
+// derives from std::exception without a virtual base.
+bool cxx_exception([[maybe_unused]] const EXCEPTION_RECORD& r, [[maybe_unused]] char* out, [[maybe_unused]] size_t n) {
+#if defined(_MSC_VER)
+    if (r.ExceptionCode != 0xE06D7363u || r.NumberParameters < 4) return false;
+    const ULONG_PTR magic = r.ExceptionInformation[0];
+    if (magic != 0x19930520u && magic != 0x19930521u && magic != 0x19930522u) return false;
+    const auto* object = reinterpret_cast<const char*>(r.ExceptionInformation[1]);
+    const auto* info = reinterpret_cast<const int*>(r.ExceptionInformation[2]);
+    const auto* image = reinterpret_cast<const char*>(r.ExceptionInformation[3]);
+    if (!info || !image) return false;
+    const auto* types = reinterpret_cast<const int*>(image + info[3]);  // ThrowInfo: attributes, unwind, forward, types
+    const char* name = nullptr;
+    const char* message = nullptr;
+    for (int i = 0; i < types[0] && i < 64; ++i) {
+        // CatchableType: properties, type, this-displacement (member, virtual base, its offset), size, copy.
+        const auto* type = reinterpret_cast<const int*>(image + types[1 + i]);
+        const char* decorated = image + type[1] + 2 * sizeof(void*);  // TypeDescriptor: vtable, spare, name
+        if (!name) name = decorated;
+        if (object && type[3] == -1 && std::strcmp(decorated, ".?AVexception@std@@") == 0)
+            message = reinterpret_cast<const std::exception*>(object + type[2])->what();
+    }
+    if (!name) return false;
+    char memory[160] = "";
+    if (std::strstr(name, "bad_alloc")) qilin::rt::describe_memory(memory, sizeof memory);
+    std::snprintf(out, n, "an exception nothing caught (%s)%s%s%s", name, message ? ": " : "", message ? message : "", memory);
+    return true;
+#else
+    return false;
+#endif
+}
+
 LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
+    begin_report();
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     switch (record.ExceptionCode) {
     case EXCEPTION_ACCESS_VIOLATION:
@@ -223,9 +310,12 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
     case EXCEPTION_STACK_OVERFLOW: describe("the host's stack is used up (the game's calls are too deep for it)", 0, false); break;
     case EXCEPTION_ILLEGAL_INSTRUCTION: describe("the host met an instruction it can't run", 0, false); break;
     case EXCEPTION_INT_DIVIDE_BY_ZERO: describe("a division by zero in host code", 0, false); break;
+    case EXCEPTION_IN_PAGE_ERROR:
+        describe("a page that couldn't be read in (the program's file or a mapped one, on a drive that went away?)", 0, false);
+        break;
     default: {
-        char what[48];
-        std::snprintf(what, sizeof what, "the host raised exception %08lx", static_cast<unsigned long>(record.ExceptionCode));
+        char what[640];
+        if (!cxx_exception(record, what, sizeof what)) std::snprintf(what, sizeof what, "the host raised exception %08lx", static_cast<unsigned long>(record.ExceptionCode));
         describe(what, 0, false);
         break;
     }
@@ -250,8 +340,18 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* info) {
         RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, pc, function, &context, &handler_data, &establisher, nullptr);
     }
     print_guest_stack(frames, count);
-    std::_Exit(70);
+    end_report();
 }
+
+void report_from_here(const char* what);
+
+// What Microsoft's C library does past the exception filter, each of which ended the program with no report: std::abort (a
+// library's failed check) shows its own box or none and exits with code 3; an invalid argument to it (a closed file, a null
+// format) and a pure virtual call end the program at once (a fast fail, which no exception filter sees).
+void __cdecl on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    report_from_here("an invalid argument to the C library (a closed or null file, a null format, a size past a buffer)");
+}
+[[maybe_unused]] void __cdecl on_purecall() { report_from_here("a pure virtual function called (an object used while it was being made or destroyed)"); }
 
 void install() {
     if (!AddVectoredExceptionHandler(1, on_first_chance)) qilin::rt::fatal("the host refused an exception handler");
@@ -270,11 +370,30 @@ size_t capture_frames(uintptr_t* frames, size_t room) {
 
 #else
 
+// What si_code adds to the signal: for a fault on memory, whether nothing was mapped there or the mapping refused the
+// access, which tells a stray pointer from a write to read-only data.
+const char* signal_text(int signal, int code) {
+    switch (signal) {
+    case SIGSEGV: return code == SEGV_MAPERR ? "an access (nothing mapped there)" : code == SEGV_ACCERR ? "an access (the mapping refuses it)" : "an access";
+    case SIGBUS:
+        return code == BUS_ADRALN   ? "a misaligned access"
+               : code == BUS_OBJERR ? "an access (the object behind the mapping failed: a mapped file cut short?)"
+                                    : "an access";
+    case SIGILL:
+        return code == ILL_ILLOPC || code == ILL_ILLOPN ? "the host met an instruction it can't run (a build for a newer processor?)"
+                                                        : "the host met an instruction it can't run";
+    case SIGFPE: return code == FPE_INTDIV ? "a division by zero in host code" : "an arithmetic fault in host code";
+    case SIGTRAP: return "a trap instruction (a check compiled into the program failed)";
+    default: return "an abort (std::abort: a check in the program or a library failed)";
+    }
+}
+
 void on_signal(int signal, siginfo_t* info, void*) {
     // (A page the renderer made unreadable: its to resolve, and the access is made again when this returns.)
     if (uint32_t guest = 0; (signal == SIGSEGV || signal == SIGBUS) && to_guest(reinterpret_cast<uintptr_t>(info->si_addr), guest) && (watch_fault(guest) || renderer_fault(guest)))
         return;
-    describe(signal == SIGSEGV || signal == SIGBUS ? "an access" : signal == SIGILL ? "the host met an instruction it can't run" : "an arithmetic fault in host code",
+    begin_report();
+    describe(signal_text(signal, info->si_code),
              reinterpret_cast<uintptr_t>(info->si_addr), signal == SIGSEGV || signal == SIGBUS);
 #if defined(QILIN_HAS_BACKTRACE)
     void* raw[256];
@@ -283,7 +402,7 @@ void on_signal(int signal, siginfo_t* info, void*) {
     for (int i = 0; i < count; ++i) frames[i] = reinterpret_cast<uintptr_t>(raw[i]);
     print_guest_stack(frames, static_cast<size_t>(count));
 #endif
-    std::_Exit(70);
+    end_report();
 }
 
 size_t capture_frames([[maybe_unused]] uintptr_t* frames, [[maybe_unused]] size_t room) {
@@ -305,7 +424,10 @@ void install() {
     action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     use_signal_stack();
-    for (const int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(signal, &action, nullptr);
+    // (Not reset after the first: another thread crashing meanwhile waits in begin_report. SIGTRAP too: on ARM64 a trap a
+    // compiler or a library puts in is a brk instruction, which raises it, and it ended the program with no report. SIGABRT:
+    // std::abort, a library's failed check.)
+    for (const int signal : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) sigaction(signal, &action, nullptr);
 }
 
 #endif
@@ -314,12 +436,18 @@ void install() {
 // convert): what it says, where the thread was, and the end, where the C++ runtime alone would end the program without
 // a word in the log.
 [[noreturn]] void on_terminate() {
+    begin_report();
     std::string what = "an error nothing caught (std::terminate)";
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
             what = std::string("an exception nothing caught: ") + x.what();
+            if (dynamic_cast<const std::bad_alloc*>(&x)) {
+                char memory[160] = "";
+                qilin::rt::describe_memory(memory, sizeof memory);
+                what += memory;
+            }
         } catch (...) {
             what = "an exception nothing caught";
         }
@@ -327,12 +455,34 @@ void install() {
     describe(what.c_str(), 0, false);
     uintptr_t frames[62];
     print_guest_stack(frames, capture_frames(frames, std::size(frames)));
-    std::_Exit(70);
+    end_report();
 }
+
+#if defined(_WIN32)
+// A stop told by the C library, on the thread that met it.
+void report_from_here(const char* what) {
+    begin_report();
+    describe(what, 0, false);
+    uintptr_t frames[62];
+    print_guest_stack(frames, capture_frames(frames, std::size(frames)));
+    end_report();
+}
+void __cdecl on_abort(int) { report_from_here("an abort (std::abort: a check in the program or a library failed)"); }
+#endif
 
 }  // namespace
 
-void report_uncaught() { std::set_terminate(on_terminate); }
+void report_uncaught() {
+    std::set_terminate(on_terminate);
+#if defined(_WIN32)
+#if defined(_MSC_VER)
+    (void)_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    (void)_set_purecall_handler(on_purecall);
+#endif
+    (void)std::signal(SIGABRT, on_abort);
+    (void)_set_invalid_parameter_handler(on_invalid_parameter);
+#endif
+}
 
 void report_faults(std::span<const qilin::rt::LiftedFunction> functions) {
     g_guest_base = reinterpret_cast<uintptr_t>(guest_memory());

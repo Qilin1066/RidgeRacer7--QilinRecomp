@@ -6,7 +6,7 @@ The requirements and scope are the same as the other Qilin recomps' (GBTGhoulies
 
 ## Targets
 - **Game:** *Ridge Racer 7* (Namco Bandai Games, 2006), the **USA** disc (`BLUS30001`, version 01.02; Redump: "Ridge Racer 7 (USA) (En,Ja)"), recognised by SHA-256 (`elf-analysis.md`). Other regions, later patches and the "3D License Version" are other binaries and out of scope for now.
-- **Controller:** the PS3's own (Sixaxis / DualShock 3), from any gamepad SDL knows and the keyboard. **Open:** steering wheels (the program links the USB library, so it probably drives wheels itself: what it expects, and whether SDL's wheels can stand in, is for the analysis).
+- **Controller:** the PS3's own (Sixaxis / DualShock 3), from any gamepad SDL knows and the keyboard. A PC steering wheel plays as that controller: it steers as the left stick, and its pedals press whichever buttons accelerate and brake in the game's own configuration. **Open:** the game's own wheel support (it links the USB library: what it expects, and whether SDL's wheels can stand in there, is for the analysis).
 - **Platforms:** 64-bit Windows, Linux and macOS (Intel and Apple Silicon), on x86-64 or ARM64, with Vulkan. See *Hardware scope* below.
 - **Language:** **C++23** throughout (recompiler, generated code and runtime). Minimum compilers: GCC 14, Clang 19, Xcode 16, Visual Studio 2022 17.10.
 - **Graphics API:** **Vulkan 1.3, and only Vulkan.** We require the 1.3 core API, and only the optional features and limits that Mesa's v3dv driver on a Pi 4 provides, so one render path works everywhere (MoltenVK on macOS). See *Vulkan baseline* below.

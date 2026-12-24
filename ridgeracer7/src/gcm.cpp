@@ -422,6 +422,8 @@ void vblank_thread() {
     for (uint64_t n = next_vertical_blank();; ++n) {
         // Held while the settings menu pauses the game (pause.hpp), then on from the next blank, not catching up.
         if (hold_while_paused(HoldPoint::vertical_blank)) n = next_vertical_blank();
+        // (Nor after the computer slept: every blank of those hours came at once, the game running at full speed through them.)
+        if (std::chrono::steady_clock::now() - vblank_time(n) > std::chrono::seconds(1)) n = next_vertical_blank();
         sleep_until_precisely(vblank_time(n));  // (a plain sleep on Windows is late by up to a millisecond or more)
         rsx_poke();  // (a RSX parked waiting for put, which the game moves by its own stores, looks at least once a blank)
         g_vblanks.store(n, std::memory_order_relaxed);

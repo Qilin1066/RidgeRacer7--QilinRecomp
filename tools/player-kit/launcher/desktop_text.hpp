@@ -1,0 +1,181 @@
+// What the launcher reads from Linux's and macOS's own texts and says about
+// them: /proc/cpuinfo, os-release, a path of Gatekeeper's. Portable (no
+// platform headers), tested by launcher_test.cpp on every system.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "kit_text.hpp"
+
+namespace qilin::launcher {
+
+// Of /proc/cpuinfo's flags (Features on ARM), those a compiler writes
+// instructions for by itself, in one order. The line also has the kernel's
+// own words (a mitigation's name, "cpuid", "evtstrm"), which come and go with
+// its updates: hashed whole, the processor looked like another one after such
+// an update and every file of the game was compiled again.
+inline std::string compiled_features(std::string_view line) {
+    static constexpr std::string_view kStarts[] = {"avx", "sse", "ssse", "amx", "sve", "sme", "asimd", "bmi"};
+    static constexpr std::string_view kNames[] = {
+        // x86-64, as the kernel spells them
+        "pni", "popcnt", "cx16", "lahf_lm", "movbe", "aes", "pclmulqdq", "vaes", "vpclmulqdq", "fma", "fma4", "xop", "tbm", "f16c", "abm", "adx",
+        "sha_ni", "gfni", "3dnowprefetch", "movdiri", "movdir64b", "cmpccxadd", "apx_f", "sha512", "sm3", "sm4",
+        // ARM64
+        "fp", "pmull", "sha1", "sha2", "sha3", "crc32", "atomics", "fphp", "jscvt", "fcma", "lrcpc", "ilrcpc", "lrcpc3", "uscat", "flagm", "flagm2",
+        "frint", "i8mm", "bf16", "lse128", "cssc", "mops"};
+    std::vector<std::string_view> kept;
+    for (std::size_t at = 0; at < line.size();) {
+        const std::size_t end = std::min(line.find(' ', at), line.size());
+        const std::string_view word = line.substr(at, end - at);
+        at = end + 1;
+        if (word.empty()) continue;
+        const bool wanted = std::ranges::find(kNames, word) != std::end(kNames) ||
+                            std::ranges::any_of(kStarts, [&](std::string_view start) { return word.starts_with(start); });
+        if (wanted) kept.push_back(word);
+    }
+    std::ranges::sort(kept);
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    std::string out;
+    for (const std::string_view word : kept) out += (out.empty() ? "" : " ") + std::string(word);
+    return out;
+}
+
+// What this computer has to draw with, as Linux says it.
+struct GraphicsFacts {
+    std::string system;    // os-release's ID and ID_LIKE: "ubuntu debian"
+    bool nvidia = false, amd = false, intel = false;  // the cards' makers (PCI)
+    bool refused = false;  // the card's device file is there, and this account may not open it
+};
+
+// os-release's ID and ID_LIKE, without their quotes, one after the other.
+inline std::string system_family(std::string_view os_release) {
+    const auto values = parse_settings(os_release);
+    std::string out;
+    for (const char* key : {"ID", "ID_LIKE"})
+        if (const auto it = values.find(key); it != values.end()) {
+            std::string value = it->second;
+            std::erase_if(value, [](char c) { return c == '"' || c == '\''; });
+            if (!value.empty()) out += (out.empty() ? "" : " ") + value;
+        }
+    return out;
+}
+
+enum class DriverFault {
+    NoLoader,  // there is no Vulkan at all
+    NoDriver,  // Vulkan is there, but nothing of the card's
+    TooOld,    // the card's driver has an older Vulkan
+};
+
+// What to do about it on this computer: the packages by the names its system
+// has for them, or NVIDIA's own driver where that is the card.
+inline std::string driver_advice(const GraphicsFacts& facts, DriverFault fault) {
+    if (facts.refused && fault != DriverFault::NoLoader)
+        return "This account may not use the graphics card: add it to the groups \"render\" and \"video\", then sign out and in again.";
+    if (fault == DriverFault::TooOld)
+        return "Update this system's graphics driver: Mesa 22 and NVIDIA's 510, or later, have Vulkan 1.3 where the graphics card can do it.";
+    const auto words = split_names(facts.system);
+    const auto like = [&](std::string_view name) {
+        return std::ranges::any_of(words, [&](const std::string& word) { return word == name || word.starts_with(std::string(name) + "-"); });
+    };
+    if (facts.nvidia && !facts.amd && !facts.intel)
+        return "Install NVIDIA's driver from this system's own software or driver settings, then restart the computer.";
+    const bool loader = fault == DriverFault::NoLoader;
+    std::string command;
+    if (like("arch")) {
+        command = std::string("sudo pacman -S") + (loader ? " vulkan-icd-loader" : "");
+        if (facts.amd || !facts.intel) command += " vulkan-radeon";
+        if (facts.intel || !facts.amd) command += " vulkan-intel";
+    } else if (like("debian") || like("ubuntu")) {
+        command = std::string("sudo apt install") + (loader ? " libvulkan1" : "") + " mesa-vulkan-drivers";
+    } else if (like("fedora") || like("rhel")) {
+        command = std::string("sudo dnf install") + (loader ? " vulkan-loader" : "") + " mesa-vulkan-drivers";
+    } else if (like("suse") || like("opensuse")) {
+        command = std::string("sudo zypper install") + (loader ? " libvulkan1" : "");
+        if (facts.amd || !facts.intel) command += " libvulkan_radeon";
+        if (facts.intel || !facts.amd) command += " libvulkan_intel";
+    }
+    if (command.empty())
+        return "Install your graphics driver's Vulkan support (Mesa's mesa-vulkan-drivers, or your NVIDIA driver's), then start this again.";
+    return "In a terminal: " + command + " - then start this again.";
+}
+
+// Where macOS runs an app from when it was opened without having been moved
+// out of the disk image or the downloads folder: a read-only copy with
+// another path each time ("App Translocation"), or the disk image itself.
+inline bool translocated_app(std::string_view path) { return path.find("/AppTranslocation/") != std::string_view::npos; }
+inline bool app_on_disk_image(std::string_view path) { return path.starts_with("/Volumes/"); }
+
+// Whether the environment is Steam's for its games: its own libraries before
+// the system's (LD_LIBRARY_PATH) and its overlay in every program (LD_PRELOAD).
+inline bool steam_libraries(std::string_view library_path) {
+    return library_path.find("steam-runtime") != std::string_view::npos || library_path.find("/ubuntu12_") != std::string_view::npos;
+}
+
+// Whether an environment variable (`NAME=value`, or its name) puts libraries of somebody else's
+// choice into every program started: a Flatpak's, an AppImage's or Steam's own are for itself.
+inline bool loader_variable(std::string_view entry) {
+    const std::string_view name = entry.substr(0, entry.find('='));
+    return name == "LD_LIBRARY_PATH" || name == "LD_PRELOAD" || name == "LD_AUDIT" || name == "DYLD_LIBRARY_PATH" ||
+           name == "DYLD_FRAMEWORK_PATH" || name == "DYLD_INSERT_LIBRARIES";
+}
+
+// Where zig keeps its own cache (its C++ library, compiled for this computer): the folder it
+// is told, else in $XDG_CACHE_HOME, else in the home folder. "": nowhere, and it stops.
+inline std::string zig_cache_folder(std::string_view told, std::string_view xdg_cache, std::string_view home) {
+    if (!told.empty()) return std::string(told);
+    if (!xdg_cache.empty()) return std::string(xdg_cache) + "/zig";
+    return home.empty() ? std::string() : std::string(home) + "/.cache/zig";
+}
+
+// Steam's game mode: gamescope shows one window at a time, over the whole
+// screen, and no file chooser of the system's ever comes up.
+inline bool game_mode(std::string_view current_desktop, std::string_view gamescope_display) {
+    return current_desktop == "gamescope" || !gamescope_display.empty();
+}
+
+inline char small_letter(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+
+// Whether a file's name ends with one of `extensions` (lower case, no dot), in any case.
+inline bool has_extension(std::string_view name, const std::vector<std::string>& extensions) {
+    return std::ranges::any_of(extensions, [&](const std::string& extension) {
+        if (name.size() <= extension.size() + 1 || name[name.size() - extension.size() - 1] != '.') return false;
+        return std::ranges::equal(name.substr(name.size() - extension.size()), extension, [](char a, char b) { return small_letter(a) == b; });
+    });
+}
+
+// /proc/self/mounts: where the drives a player plugs in are (an SD card, a
+// USB stick, a second disk), without the system's own mounts.
+inline std::vector<std::string> mounted_drives(std::string_view mounts) {
+    std::vector<std::string> out;
+    for (std::size_t at = 0; at < mounts.size();) {
+        const std::size_t end = std::min(mounts.find('\n', at), mounts.size());
+        const std::string_view line = mounts.substr(at, end - at);
+        at = end + 1;
+        const std::size_t from = line.find(' ');
+        if (from == std::string_view::npos) continue;
+        const std::string_view field = line.substr(from + 1, line.find(' ', from + 1) - from - 1);
+        std::string place;
+        for (std::size_t i = 0; i < field.size(); ++i) {
+            // A space, tab, newline or backslash in it is written \040, \011, \012, \134.
+            const auto digit = [&](std::size_t k) { return k < field.size() && field[k] >= '0' && field[k] <= '7'; };
+            if (field[i] == '\\' && digit(i + 1) && digit(i + 2) && digit(i + 3)) {
+                place += static_cast<char>((field[i + 1] - '0') * 64 + (field[i + 2] - '0') * 8 + (field[i + 3] - '0'));
+                i += 3;
+            } else {
+                place += field[i];
+            }
+        }
+        for (const std::string_view base : {std::string_view("/run/media/"), std::string_view("/media/"), std::string_view("/mnt/")})
+            if (place.starts_with(base) && place.size() > base.size() && std::ranges::find(out, place) == out.end()) {
+                out.push_back(place);
+                break;
+            }
+    }
+    return out;
+}
+
+}  // namespace qilin::launcher

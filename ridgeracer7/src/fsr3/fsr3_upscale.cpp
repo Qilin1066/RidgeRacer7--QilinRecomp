@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "fsr_constants.hpp"  // (host/src: FSR 1's RCAS, which FSR 3 runs alike)
+#include "device_rules.hpp"
 #include "fsr3_spirv_types.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -746,6 +747,17 @@ bool fsr3_upscale_available() {
         if (kRes[i].size != Size::Lut) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
         if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
         ok = (fp.optimalTilingFeatures & need) == need;
+    }
+    if (ok) {
+        const fsr3::ComputeLimits has = fsr3::compute_limits(g.dev.gpu);
+        for (const auto& passes : kPasses)
+            for (const PassCode& p : passes) {
+                const auto images = std::ranges::count_if(p.bindings, [](const Fsr3Binding& b) { return b.kind == fsr3::FSR3_STORAGE_IMAGE; });
+                const std::string lacks = fsr3::compute_lacks(p.code, static_cast<uint32_t>(images), has.limits, has.subgroup);
+                if (lacks.empty() || !ok) continue;
+                ok = false;
+                qilin::rt::log("FSR 3: this device has %s", lacks.c_str());
+            }
     }
     g.available = ok ? 1 : 0;
     return ok;

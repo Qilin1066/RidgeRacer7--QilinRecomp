@@ -29,6 +29,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -48,8 +49,29 @@ struct DolphinTool {
 // Whether `path` is a file with one of the kit's dolphin_images extensions
 // (with extract_disc_images: one of its input_extensions).
 bool is_disc_image(const Kit& kit, const std::filesystem::path& path);
+// A split image's first part, "game.iso.001" (7-Zip's, HJSplit's and most file
+// splitters' parts .001, .002 ...): the whole it is part of, "game.iso"; empty for
+// any other name. is_split_image: such a first part, a file, whose whole the kit
+// takes (its input_extensions, or its dolphin_images). prepare_input joins the
+// parts into the data folder's discs (checked, reused while the parts are
+// unchanged) and goes on with the whole as if it had been chosen.
+std::filesystem::path split_image_whole(const std::filesystem::path& path);
+bool is_split_image(const Kit& kit, const std::filesystem::path& path);
 // Whether it is one of those the kit's own recompiler reads (native_images).
 bool is_native_image(const Kit& kit, const std::filesystem::path& path);
+
+// The files gone from an unpacked disc's folder, or shorter than they were
+// written (its .files.txt beside it has their sizes): deleted, cleaned away,
+// or taken by an antivirus. Empty for a whole one, and for a folder without
+// that note (the player's own, or one an earlier launcher unpacked).
+std::vector<std::string> disc_damage(const std::filesystem::path& disc);
+
+// The files of an image that is split into several (NAME.1.iso, NAME.2.iso
+// ..., as the FAT drives of an Xbox needed), in order, for its first one;
+// just the image itself for any other.
+std::vector<std::filesystem::path> image_parts(const std::filesystem::path& image);
+// The first part, for a later one with it beside it; else the path as it is.
+std::filesystem::path first_part(const std::filesystem::path& chosen);
 
 // The DolphinTool that `path` shows: DolphinTool.exe or dolphin-tool itself,
 // Dolphin.exe (or dolphin-emu) with it beside it, the folder holding it, or
@@ -77,6 +99,12 @@ std::expected<void, std::string> check_unpacked(const std::filesystem::path& fol
 std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
                                                                   const std::filesystem::path& image, bool frontend = false,
                                                                   const std::atomic<bool>* cancel = nullptr);
+
+// An image that can't be read to its end (its drive taken out, a bad sector): `why`, and what to do.
+std::string image_unreadable(const std::filesystem::path& image, std::string_view why);
+// The kit's extractor failed on `image` with `said` (the end of its errors): what to do, where that tells
+// it: the image can't be read, or what comes out of it can't be written to `place`, which needs `bytes` free. Else "".
+std::string extraction_advice(const std::filesystem::path& image, std::string_view said, const std::filesystem::path& place, std::uint64_t bytes);
 
 // What a disc's preparation stopped by the player says.
 inline constexpr std::string_view kPreparationStopped = "Stopped: nothing was kept. Choose it again to start over.";
@@ -112,6 +140,16 @@ std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view exte
 // remembered, and the player is asked for the image (`input` empty, `ok`).
 // A disc image: unpacked, and `input` is its folder (`unpacked`), or empty
 // with what went wrong. Anything else: the path as it is.
+// How far preparing an image is, for a bar (extract_disc_images only).
+struct PrepareProgress {
+    // Settling: what was unpacked goes onto the drive itself (settle_on_disk). Checking: the image read
+    // once more, where nothing else says whether it changed (written just before, or its details changed meanwhile).
+    enum class Step { None, Joining, Reading, Extracting, Checking, Settling };
+    std::atomic<Step> step{Step::None};
+    std::atomic<std::uint64_t> done{0};   // in bytes
+    std::atomic<std::uint64_t> total{0};  // 0: not known (Extracting, from a recompiler that can't say)
+};
+
 struct Prepared {
     std::filesystem::path input;
     bool unpacked = false;
@@ -121,7 +159,7 @@ struct Prepared {
 // `dolphin`: the DolphinTool to use (RecompLauncher's --dolphin), else it is found.
 // `cancel`: the player's Stop (not ok, kPreparationStopped, nothing kept).
 Prepared prepare_input(const Kit& kit, const std::filesystem::path& chosen, const std::optional<DolphinTool>& dolphin = std::nullopt,
-                       bool frontend = false, const std::atomic<bool>* cancel = nullptr);
+                       bool frontend = false, const std::atomic<bool>* cancel = nullptr, PrepareProgress* progress = nullptr);
 
 // "a .wbfs, .iso or .rvz file": the kit's dolphin_images, for messages.
 // (native_images are among them.)

@@ -18,10 +18,13 @@ std::array<bool, static_cast<size_t>(HoldPoint::count)> g_held{};
 
 }  // namespace
 
-void request_pause(bool on) {
+void request_pause(bool on, PauseFor who) {
     {
         const std::lock_guard lock(g_mutex);
-        g_requested.store(on, std::memory_order_release);
+        static unsigned asking = 0;
+        if (on) asking |= static_cast<unsigned>(who);
+        else asking &= ~static_cast<unsigned>(who);
+        g_requested.store(asking != 0, std::memory_order_release);
     }
     g_changed.notify_all();
 }

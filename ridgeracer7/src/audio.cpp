@@ -54,6 +54,7 @@
 #include "kernel.hpp"
 #include "pause.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/audio_cushion.hpp"
 #include "qilin/host/audio_pacer.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -192,7 +193,12 @@ void mixer() {
             qilin::rt::log("sound: could not open host audio: %s", error.what());
         }
     }
-    const auto target_for = [](size_t frames) { return double(frames) / 2 + kCushionBlocks * kBlockSamples; };
+    // (More of it while the card keeps running dry: qilin/host/audio_cushion.hpp.)
+    qilin::host::AudioCushion cushion;
+    int cushion_ms = 0;
+    const auto target_for = [&cushion_ms](size_t frames) {
+        return double(frames) / 2 + kCushionBlocks * kBlockSamples + double(cushion_ms) * kRate / 1000.0;
+    };
     size_t pull = out ? out->pull_frames() : 0;
     uint32_t volume = g_volume.load(std::memory_order_relaxed);
     if (out) out->set_volume(volume & 0xff, (volume >> 8) != 0);
@@ -275,6 +281,20 @@ void mixer() {
         if (out) {
             const qilin::host::AudioOut::PacedStats o = out->take_paced_stats();
             second.underruns = o.underruns, second.short_frames = o.short_frames;
+            // The card ran dry in this second: with the game's blocks on time, or only a little late, more is kept queued,
+            // and less again after a calm minute (a slow or power-saving computer crackled for good).
+            const auto now_ms = static_cast<uint64_t>(now / 1'000'000);
+            // (A block given up on, or the schedule restarted: a load or a stall, which no cushion covers.)
+            const bool stalled = second.forced || second.resyncs;
+            const double latest_ms = stalled ? qilin::host::AudioCushion::kStallMs * 2 : double(std::max(second.max_wait_ns, second.max_late_ns)) / 1e6;
+            for (uint32_t i = 0; i < std::min(o.underruns, 3u); ++i) cushion.dry(now_ms, latest_ms);
+            if (const int now_cushion = cushion.ms(now_ms); now_cushion != cushion_ms) {
+                qilin::rt::log("sound: %s: %d ms more than usual are kept queued", now_cushion > cushion_ms ? "the card keeps running dry" : "a calm minute",
+                               now_cushion);
+                cushion_ms = now_cushion;
+                config.target_frames = target_for(pull);
+                pacer.set_target_frames(config.target_frames);
+            }
             // The card's request, once it has made some (its buffer's size was only a guess): the target follows it (not
             // the few frames a resampler's margin may add or take).
             if (const size_t now_pull = out->pull_frames(); now_pull > pull + 32 || now_pull + 32 < pull) {

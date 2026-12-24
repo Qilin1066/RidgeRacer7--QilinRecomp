@@ -262,12 +262,17 @@ struct TlsImage {
     uint32_t address = 0, file_size = 0, memory_size = 0;
 };
 TlsImage tls_image();
-// Microseconds since the machine started: the system's own clock.
+// Microseconds since the machine started, less any time the computer slept (guest_clock.hpp): the system's own clock.
 uint64_t system_time();
+// Reads that clock, so that it knows the program runs: from the window's loop and the watchdog, at least once a second
+// (a game that sits in a wait may not read it for longer than that).
+void clock_beat();
 // Ends the process with this code, at once, from any thread (it doesn't return).
 // Held while a save is written to the disk (savedata.cpp): exit_process waits for it (two seconds at most), where
 // quitting or closing the window in the middle of one left a save of new files with the old description.
 std::recursive_timed_mutex& save_commit_lock();
+// The folder of saves on the console's hard disk, `hdd` (dev_hdd0).
+std::filesystem::path savedata_folder(const std::filesystem::path& hdd);
 [[noreturn]] void exit_process(int code);
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);

@@ -20,5 +20,17 @@ std::filesystem::path desktop_shortcut(const Kit& kit);
 bool has_desktop_shortcut(const Kit& kit);
 // Makes (or remakes) it.
 std::expected<void, std::string> make_desktop_shortcut(const Kit& kit);
+// Removes the one that starts this folder's launcher (another folder's stays).
+void remove_desktop_shortcut(const Kit& kit);
+// One made before the download's folder was moved or renamed, whose launcher
+// is no longer there, is made again for this one; so is this folder's own
+// (Linux) when a newer launcher writes more into it.
+void repair_desktop_shortcut(const Kit& kit);
+#if defined(__linux__)
+// The name a desktop knows this game's windows by (Wayland's app_id, X11's
+// class): its menu entry's, so they get its icon and group with it. The game
+// gives its own window the same one.
+std::string window_name(const Kit& kit);
+#endif
 
 }  // namespace qilin::launcher

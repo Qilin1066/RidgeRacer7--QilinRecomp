@@ -12,6 +12,7 @@
 // data is read from your copy each time; nothing of the game is in this
 // repository.
 #include <cerrno>
+#include <csignal>
 #include <charconv>
 #include <cstdio>
 #include <chrono>
@@ -34,12 +35,14 @@
 #include <thread>
 #include <vector>
 
+#include "computer.hpp"
 #include "gcm.hpp"
 #include "guest_thread.hpp"
 #include "kernel_sched.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
+#include "save_files.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
 #include "qilin/host/capture.hpp"
@@ -54,11 +57,24 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/lifted.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "sfo.hpp"
 #include "title.hpp"
 #include "trace.hpp"
 #if defined(__ANDROID__)
 #include <SDL3/SDL_main.h>
+#endif
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#include <unistd.h>
 #endif
 
 #if defined(QILIN_IOS)
@@ -144,7 +160,9 @@ std::mutex g_saves_mutex;
 std::vector<std::thread> g_saves;
 void write_bmp_later(uint64_t n, std::vector<uint8_t> rgba, uint32_t width, uint32_t height, const char* what = "frame") {
     const std::lock_guard lock(g_saves_mutex);
-    g_saves.emplace_back([n, pixels = std::move(rgba), width, height, what] { write_bmp(n, pixels, width, height, what); });
+    const auto pixels = std::make_shared<const std::vector<uint8_t>>(std::move(rgba));
+    const auto write = [=] { write_bmp(n, *pixels, width, height, what); };
+    if (!qilin::rt::wanted_thread("writing a picture", [&] { g_saves.emplace_back(write); })) write();
 }
 void finish_saves() {
     std::vector<std::thread> saves;
@@ -187,6 +205,8 @@ rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTa
     display.left_stick(in.left_x, in.left_y);
     display.right_stick(in.right_x, in.right_y);
     display.triggers(in.left_trigger, in.right_trigger);
+    display.pedals(in.gas, in.brake);
+    in.game_config = rr7::game_controller_config();
     rr7::PadState pad = rr7::compose(controls, in);
     if (pressed.digital1 || pressed.digital2) {
         pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
@@ -277,6 +297,50 @@ std::vector<Press> presses_asked() {
     return out;
 }
 
+// The host asking the program to end other than at the window's close button: Ctrl+C, Ctrl+Break, the console window
+// closed, the session ending (Windows), or SIGINT, SIGTERM or SIGHUP where SDL doesn't turn them into its quit event. They
+// ended the process on the spot: a save being written was cut off, the settings and the pipelines made were lost. Counted
+// here, and taken by the main loop as the window's close is.
+std::atomic<int> g_host_quit{0};
+#if defined(_WIN32)
+BOOL WINAPI on_console_event(DWORD event) {
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) {
+        if (g_host_quit.fetch_add(1) >= 2) return FALSE;  // (a third: the main loop isn't answering)
+        return TRUE;
+    }
+    g_host_quit.fetch_add(1);
+    // Windows ends the process as soon as this returns: wait for the main loop to end it (it doesn't return from that),
+    // within the 5 s the system gives.
+    Sleep(4800);
+    return TRUE;
+}
+#elif !defined(QILIN_IOS) && !defined(__ANDROID__)
+void on_quit_signal(int) {
+    if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
+}
+void catch_quit_signal(int number) {
+    struct sigaction action {};
+    action.sa_handler = on_quit_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(number, &action, nullptr);
+}
+#endif
+
+// Seconds on a clock that counts the time the computer sleeps (Linux's steady clock doesn't).
+double clock_with_sleep() {
+#if defined(_WIN32)
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#else
+    timespec t{};
+#if defined(__APPLE__)
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#else
+    clock_gettime(CLOCK_BOOTTIME, &t);
+#endif
+    return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) / 1e9;
+#endif
+}
+
 #if defined(QILIN_IOS)
 // iPadOS: the app in the background (the display saw it at its last poll). The game is paused as the settings menu pauses
 // it (pause.hpp: its frames, vertical blanks and sound held; its clock isn't), nothing is drawn, and it goes on once the app
@@ -309,6 +373,10 @@ int main(int argc, char** argv) {
     qilin::rt::set_build("Ridge Racer 7", RIDGERACER7_VERSION);  // the log's first line: which build this is
 #endif
     rr7::report_uncaught();  // (an exception nothing catches: said, in the log too)
+    qilin::rt::ask_again_for_memory();
+#if !defined(_WIN32) && !defined(QILIN_IOS)
+    std::signal(SIGPIPE, SIG_IGN);  // (the launcher or terminal reading our lines gone: the next line ended the game)
+#endif
     // Windows: the arguments in UTF-8 from the UTF-16 command line, not the ANSI code page (a game folder named in
     // Japanese, or one with accents the code page lacks).
     const qilin::CommandLine command_line(argc, argv);
@@ -424,7 +492,7 @@ int main(int argc, char** argv) {
         // (By its wide name on Windows: a narrow one is read in the code page, and a user's folder may be outside it.)
         if (std::FILE* f = qilin::open_file(log, append ? "a" : "w")) {
             if (append) std::fputc('\n', f);
-            qilin::rt::set_log_file(f);  // open until the process ends
+            qilin::rt::set_log_file(f, qilin::utf8_path(log).c_str());  // open until the process ends
         } else {
             std::fprintf(stderr, "ridgeracer7: the log %s can't be written: only here\n", qilin::utf8_path(log).c_str());
         }
@@ -483,7 +551,27 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // An older copy of a save the player asked back (the settings menu's Save recovery), before the game reads its saves.
+    for (const std::string& said : rr7::apply_save_restores(rr7::savedata_folder(info.hdd), data_folder / "save-history")) {
+        qilin::rt::log("%s", said.c_str());
+        settings_problems.push_back(said);
+    }
     static rr7::Settings settings = rr7::load_settings(data_folder, &settings_problems);
+    {
+        int percent = -1;
+        const SDL_PowerState power = SDL_GetPowerInfo(nullptr, &percent);
+        qilin::rt::log("computer: %s, %s, %d threads, %d MB of memory%s", rr7::system_name().c_str(), rr7::processor_name().c_str(),
+                       SDL_GetNumLogicalCPUCores(), SDL_GetSystemRAM(), power == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
+        std::string changed;
+        for (const std::string& line : rr7::settings_changed(settings)) changed += (changed.empty() ? "" : ", ") + line;
+        qilin::rt::log("settings not at their defaults: %s", changed.empty() ? "none" : changed.c_str());
+    }
+    // The graphics card's memory not enough: the next start asks for less, where it can.
+    qilin::host::set_memory_out_handler([]() -> const char* {
+        static std::string said;
+        said = rr7::lower_render_resolution(qilin::host::user_folder());
+        return said.empty() ? nullptr : said.c_str();
+    });
     rr7::set_console_settings(rr7::console_of(settings));
     rr7::renderer_set_anisotropy(settings.anisotropy);
     rr7::renderer_set_render_scale(settings.render_resolution);
@@ -515,6 +603,9 @@ int main(int argc, char** argv) {
     // The window as the player last left it (a size too large for the display is fitted to it: display.cpp).
     if (settings.window_width >= 320 && settings.window_height >= 200)
         o.width = static_cast<int>(settings.window_width), o.height = static_cast<int>(settings.window_height);
+    o.x = settings.window_x == rr7::kWindowCentered ? o.kCentered : settings.window_x;
+    o.y = settings.window_y == rr7::kWindowCentered ? o.kCentered : settings.window_y;
+    o.maximized = settings.window_maximized;
     // A development aid: RR7_SHOWN_SIZE=<w>x<h> sizes the picture a headless run shows (as a window that size would), and
     // RR7_SAVE_SHOWN=<n>[,<n>...] writes it, as shown (scaled, SMAA, FSR, the look), to shown-<n>.bmp after the nth flip.
     if (const char* size = std::getenv("RR7_SHOWN_SIZE"); quiet && size) {
@@ -530,6 +621,8 @@ int main(int argc, char** argv) {
     o.monitor = settings.monitor;
     o.picture = rr7::picture_of(settings);
     host::Gpu::prefer(settings.gpu);
+    if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
+        qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
     host::Display display(o);
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     {
@@ -710,11 +803,15 @@ int main(int argc, char** argv) {
     // threads is, and on screen, which stayed black with nothing said (GitHub issue 2). A dialog of the system's left
     // unanswered for 20 s is said in the log too: it is a window of its own, which another may hide.
     static std::atomic<bool> no_picture{false};
-    std::thread([] {
+    static std::atomic<bool> slept{false};  // (it woke more than ten seconds late: the computer slept)
+    const auto watch = [] {
         uint64_t seen_flips = flips.load(), seen_passes = main_passes.load();
         unsigned game_still = 0, main_still = 0, waiting = 0, dialog_open = 0;
         for (;;) {
+            const double before = clock_with_sleep();
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (clock_with_sleep() - before > 10.0) slept = true;
+            rr7::clock_beat();
             if (in_dialog.load()) {
                 if (++dialog_open == 20)
                     qilin::rt::log("watchdog: the system's dialog has waited 20 s for an answer (a message box of its own: if it can't be seen, "
@@ -741,23 +838,98 @@ int main(int argc, char** argv) {
                 qilin::rt::log("watchdog: the main loop (input, the menu, presenting) has been stopped for 5 s");
             }
         }
-    }).detach();
+    };
+    qilin::rt::wanted_thread("the watchdog", [&] { std::thread(watch).detach(); });
     rr7::PadState published_pad;
-    // The window's size kept for the next start as the game ends (not full screen, maximised or headless: the size the
-    // player dragged it to). It opened at 1280 by 720 every time.
-    const auto remember_window_size = [&] {
-        auto* window = static_cast<SDL_Window*>(display.sdl_window());
-        if (quiet || !window || display.fullscreen() || (SDL_GetWindowFlags(window) & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))) return;
-        int window_width = 0, window_height = 0;
-        if (!SDL_GetWindowSize(window, &window_width, &window_height) || window_width < 320 || window_height < 200 ||
-            window_width > 8192 || window_height > 8192)
+    // The window as it is left (its size and place, and whether maximized), kept for the next start as the game ends. It
+    // opened at 1280 by 720 in the middle every time.
+    const auto remember_window = [&] {
+        int x = settings.window_x, y = settings.window_y;
+        int w = static_cast<int>(settings.window_width), h = static_cast<int>(settings.window_height);
+        bool maximized = settings.window_maximized;
+        if (quiet || !display.window_geometry(x, y, w, h, maximized)) return;
+        if (!maximized && (w < 320 || h < 200 || w > 8192 || h > 8192)) return;
+        const auto place = [](int v) { return v == rr7::kWindowCentered ? v : std::clamp(v, -32767, 32767); };
+        x = place(x), y = place(y);
+        const auto width_now = static_cast<unsigned>(w), height_now = static_cast<unsigned>(h);
+        if (x == settings.window_x && y == settings.window_y && width_now == settings.window_width && height_now == settings.window_height &&
+            maximized == settings.window_maximized)
             return;
-        if (static_cast<unsigned>(window_width) == settings.window_width && static_cast<unsigned>(window_height) == settings.window_height) return;
-        settings.window_width = static_cast<unsigned>(window_width), settings.window_height = static_cast<unsigned>(window_height);
+        settings.window_x = x, settings.window_y = y, settings.window_maximized = maximized;
+        settings.window_width = width_now, settings.window_height = height_now;
         rr7::save_settings_later(data_folder, settings);  // (exit_process waits for it)
     };
-    while (display.poll()) {
+    // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
+    // (which holds that loop on Windows).
+    const auto show_picture = [&] {
+        if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
+        {
+            // (A flip held back after an interpolated frame, once due.)
+            const std::lock_guard lock(frame_mutex);
+            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
+                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
+        }
+        if (pictures != shown) {
+            int on_gpu = -1;
+            {
+                const std::lock_guard lock(frame_mutex);
+                on_gpu = gpu_frame;
+                if (on_gpu < 0) picture = frame;
+                width = frame_width, height = frame_height;
+                shown = pictures;
+            }
+            shown_gpu_frame = on_gpu;
+            if (shown_gpu_frame >= 0) {
+                present_gpu_frame(true);
+            } else {
+                display.present(width, height, picture.data(), 16.0f / 9.0f, height);
+            }
+            menu.frame_shown();  // (F9: a capture takes it)
+            // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
+            // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
+            if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
+                const std::vector<uint8_t> pixels = display.read_back();
+                write_bmp(*save_shown.begin(), pixels, o.width, o.height, "shown");
+                save_shown.erase(save_shown.begin());
+            }
+        } else if (shown_gpu_frame >= 0) {
+            // The renderer may have replaced the image stored for this frame slot.
+            present_gpu_frame(false);
+        } else {
+            display.present_again();
+        }
+    };
+    if (!quiet)
+        display.set_live_resize([&] {
+            main_passes.fetch_add(1, std::memory_order_relaxed);
+            show_picture();
+        });
+    // The host's other ways of asking the program to end (g_host_quit): from now, the loop below takes them.
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#elif !defined(QILIN_IOS) && !defined(__ANDROID__)
+    // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
+    if (quiet) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
+    catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
+#endif
+    bool away = false;                          // (pause_unfocused holds the game)
+    unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
+    while (display.poll() && !g_host_quit.load(std::memory_order_relaxed)) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
+        rr7::clock_beat();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
+        if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
+        if (const bool gone = !quiet && settings.pause_unfocused && !display.focused(); gone != away) {
+            away = gone;
+            qilin::rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");
+            rr7::request_pause(away, rr7::PauseFor::unfocused);
+        }
+#endif
+        if (const unsigned pads = display.pad_count(); pads != pads_there) {
+            if (pads < pads_there && !quiet && settings.pause_on_disconnect)
+                menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
+            pads_there = pads;
+        }
 #if defined(QILIN_IOS)
         if (display.in_background()) {
             park_in_background(display, queue);
@@ -783,7 +955,7 @@ int main(int argc, char** argv) {
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
             finish_saves();
-            remember_window_size();
+            remember_window();
             std::fflush(nullptr);
             rr7::exit_process(0);
         }
@@ -896,47 +1068,12 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
-        {
-            // (A flip held back after an interpolated frame, once due.)
-            const std::lock_guard lock(frame_mutex);
-            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
-                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
-        }
-        if (pictures != shown) {
-            int on_gpu = -1;
-            {
-                const std::lock_guard lock(frame_mutex);
-                on_gpu = gpu_frame;
-                if (on_gpu < 0) picture = frame;
-                width = frame_width, height = frame_height;
-                shown = pictures;
-            }
-            shown_gpu_frame = on_gpu;
-            if (shown_gpu_frame >= 0) {
-                present_gpu_frame(true);
-            } else {
-                display.present(width, height, picture.data(), 16.0f / 9.0f, height);
-            }
-            menu.frame_shown();  // (F9: a capture takes it)
-            // (The first picture shown at or after each flip asked for: the window shows the newest, so may pass one by.)
-            // (By the flips: `shown` counts the interpolated and generated frames too, and wrote shown-600 at flip 300.)
-            if (quiet && !save_shown.empty() && flips.load() >= *save_shown.begin()) {
-                const std::vector<uint8_t> pixels = display.read_back();
-                write_bmp(*save_shown.begin(), pixels, o.width, o.height, "shown");
-                save_shown.erase(save_shown.begin());
-            }
-        } else if (shown_gpu_frame >= 0) {
-            // The renderer may have replaced the image stored for this frame slot.
-            present_gpu_frame(false);
-        } else {
-            display.present_again();
-        }
+        show_picture();
     }
-    qilin::rt::log("the window was closed");
+    qilin::rt::log(g_host_quit.load() ? "asked to end (Ctrl+C, the console closed or the session ending)" : "the window was closed");
     finish_saves();
     menu.save_if_open();
-    remember_window_size();
+    remember_window();
     rr7::exit_process(0);
 }
 

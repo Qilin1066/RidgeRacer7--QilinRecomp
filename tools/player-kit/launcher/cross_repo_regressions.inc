@@ -41,8 +41,9 @@ void test_cross_repo_regressions() {
     CHECK(!disc_files("disc.gdi", "1\n1 0 4 2048 track.bin 0 extra\n"));
     CHECK(!disc_files("disc.cue", "FILE \"track.bin\"\n"));
     CHECK(!disc_files("disc.cue", "FILE \"track.bin\" NONSENSE\n"));
-    CHECK(!disc_files("disc.cue", "FILE \"track:stream.bin\" BINARY\n"));
-    CHECK(!disc_files("disc.cue", std::string("FILE \"track") + char(0) + ".bin\" BINARY\n"));
+    CHECK(!disc_files("disc.cue", one_track("FILE \"track:stream.bin\" BINARY\n")));
+    CHECK(!disc_files("disc.cue", one_track(std::string("FILE \"track") + char(0) + ".bin\" BINARY\n")));
+    CHECK(!disc_files("disc.cue", one_track(std::string("FILE \"track") + char(1) + ".bin\" BINARY\n")));
     CHECK(valid_bundle_id(make_bundle_id(std::string(1000, 'a'), 1)));
 
     CHECK(base64_decode("TQ==") == std::vector<uint8_t>({'M'}));
@@ -113,7 +114,7 @@ void test_cross_repo_regressions() {
                               {"com.apple.developer.kernel.increased-memory-limit"}));
     CHECK(!entitlement_refused("error: Personal teams do not support this capability.", {}));
     for (const char* name : {".", "./", "dir/", "disc.cue"})
-        CHECK(!disc_files("disc.cue", std::string("FILE \"") + name + "\" BINARY\n"));
+        CHECK(!disc_files("disc.cue", one_track(std::string("FILE \"") + name + "\" BINARY\n")));
     CHECK(!disc_files("", ""));
     CHECK(!disc_files("/discs/", ""));
     for (const char* track : {"x 0 4 2352 t.bin 0", "1 junk 4 2352 t.bin 0", "1 0 9 2352 t.bin 0",

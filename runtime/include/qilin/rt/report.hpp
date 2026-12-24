@@ -28,8 +28,9 @@ void set_build(const char* title, const char* version);
 // That line ("" until set_build).
 const char* build_line();
 
-// Mirror the messages to `file` (open for writing; nullptr: stderr only). The build's line is its first.
-void set_log_file(std::FILE* file);
+// Mirror the messages to `file` (open for writing; nullptr: stderr only). The build's line is its first. `name`: the
+// file's path in UTF-8, for show_stop to say where to look.
+void set_log_file(std::FILE* file, const char* name = nullptr);
 
 // One line (the newline is added). Handed to the log's own thread, which writes it (a write to a busy disk can take
 // seconds, and the caller may be the RSX's or the sound's thread): in order, and always before fatal's and crash_line's.
@@ -44,7 +45,26 @@ void log_write_report();
 // One line from a terminal crash handler. Give a busy log one short wait per thread and fall back to standard error.
 void crash_line(const char* format, ...) QILIN_PRINTF(1, 2);
 
-// The build's line and one line, then exit code 70. A busy log falls back to standard error.
+// One stop at a time. The first thread to call it returns and has the rest to itself: its report, then the end. Another
+// thread waits for that end (some seconds, or as long as show_stop's box is up) and then ends the process itself: a
+// second thread that crashed meanwhile mixed its lines into the first's report, or ended the process half way through
+// it. True if this thread had already begun one (it went wrong inside its own report).
+bool begin_stop();
+
+// Windows: a box with `why`, the build and the log's place, where nobody can read stderr (the game started by a double
+// click, its console closing with it): it vanished with nothing said. Returns once the box is closed; at once elsewhere,
+// or when stderr is a file, a pipe or a console that stays.
+void show_stop(const char* why);
+bool stderr_seen();
+
+// From now on memory the system refuses is asked for again for up to two seconds before `new` throws (a loaded PC often
+// has some again within a moment: Windows refuses while it makes its page file larger). Once that has been in vain, the
+// next ten seconds don't wait. describe_memory: what a report of a bad_alloc adds, how much the system has left.
+void ask_again_for_memory();
+void describe_memory(char* text, unsigned room);
+
+// The build's line and one line, then exit code 70. A busy log is waited for up to 5 s (a slow disk's write), then it
+// falls back to standard error.
 [[noreturn]] void fatal(const char* format, ...) QILIN_PRINTF(1, 2);
 // Called once, first, by fatal (before it takes the log): the host waits there for the files it was asked to write
 // (the settings, an F9 capture), which ended half written or not at all when fatal came while they were queued.

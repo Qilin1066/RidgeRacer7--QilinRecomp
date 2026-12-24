@@ -41,6 +41,7 @@
 #include "machine.hpp"
 #include "qilin/host/frame_times.hpp"
 #include "qilin/rt/report.hpp"
+#include "qilin/rt/thread.hpp"
 #include "trace.hpp"
 
 namespace rr7 {
@@ -119,7 +120,7 @@ public:
     void start() {
         on = true;
         rsx_waits_mark(false);  // (the render thread marks the blank, in turn: mark)
-        std::thread([this] { run(); }).detach();
+        qilin::rt::needed_thread("drawing", [this] { return std::thread([this] { run(); }); }).detach();
     }
     // Where the next draw is gathered (waiting while every slot is a draw not yet done), and its vertex constants: a copy
     // of the state's, made again only when they have changed (the state goes on changing while the draw waits).
@@ -1105,6 +1106,6 @@ void serve() {
 
 }  // namespace
 
-void start_rsx() { std::thread(serve).detach(); }
+void start_rsx() { qilin::rt::needed_thread("the graphics chip", [] { return std::thread(serve); }).detach(); }
 
 }  // namespace rr7

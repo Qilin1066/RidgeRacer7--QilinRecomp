@@ -10,10 +10,14 @@
 #                             cross-compiling); QILIN_LAUNCHER_QILIN names the
 #                             project's recompiler target (default qilin), whose
 #                             `identify` the test runs too
-#   qilin_launcher_program(IMGUI_DIR <imgui source> LIBRARIES <imgui> <volk> <SDL3> ...)
+#   qilin_launcher_program(IMGUI_DIR <imgui source> LIBRARIES <imgui> <volk> <SDL3> ... [SPEECH <speech.cpp>])
 #       qilin_launcher        the program (Windows: launcher.rc where the
 #                             option QILIN_WINDOWS_RESOURCES, defined here, is
-#                             on; macOS: the Apple side and "Play on iPad")
+#                             on; macOS: the Apple side and "Play on iPad").
+#                             SPEECH: the project's speech.cpp, its speech.hpp
+#                             beside it (qilin::platform::say, stop_saying,
+#                             can_say, screen_reader_runs), for "Read this
+#                             window aloud"; without it that isn't offered
 #
 # Optional from the project: a qilin_warnings target (linked to each target)
 # and a qilin_tool(<target>) function (called for each).
@@ -50,10 +54,14 @@ endfunction()
 # kit's text files and commands, SHA-256, what "Play on iPad" reads from
 # Apple's tools), tested everywhere.
 add_executable(qilin_launcher_test ${QILIN_LAUNCHER_DIR}/launcher_test.cpp)
+target_compile_definitions(qilin_launcher_test PRIVATE QILIN_LAUNCHER_SOURCE="${QILIN_LAUNCHER_DIR}")  # its sources, for the translations
 qilin_launcher_target(qilin_launcher_test)
-foreach(part IN ITEMS json version kit ios)
+foreach(part IN ITEMS json version kit ios words)
     add_test(NAME qilin_launcher_${part}_test COMMAND qilin_launcher_test ${part})
 endforeach()
+# The track sheet cases every reader of a .cue or .gdi is held to (disc_sheet.hpp; the Android
+# app's test reads the same file).
+add_test(NAME qilin_launcher_sheet_test COMMAND qilin_launcher_test sheet ${QILIN_LAUNCHER_DIR}/disc_sheet_vectors.txt)
 
 # The build engine, process handling, input check and updates, on every
 # desktop system: what the system provides is platform_win.cpp,
@@ -66,13 +74,16 @@ else()
 endif()
 add_library(qilin_launcher_core STATIC ${QILIN_LAUNCHER_DIR}/kit.cpp ${QILIN_LAUNCHER_DIR}/input.cpp ${QILIN_LAUNCHER_DIR}/build.cpp
                                        ${QILIN_LAUNCHER_DIR}/disc_image.cpp ${QILIN_LAUNCHER_DIR}/dolphin_fetch.cpp
-                                       ${QILIN_LAUNCHER_DIR}/crash_report.cpp
+                                       ${QILIN_LAUNCHER_DIR}/crash_report.cpp ${QILIN_LAUNCHER_DIR}/extras.cpp ${QILIN_LAUNCHER_DIR}/files_folder.cpp
                                        ${QILIN_LAUNCHER_DIR}/update.cpp ${QILIN_LAUNCHER_DIR}/tidy.cpp
+                                       ${QILIN_LAUNCHER_DIR}/own_crash.cpp
                                        ${QILIN_LAUNCHER_DIR}/platform_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/process_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/shortcut_${qilin_launcher_system}.cpp)
 target_include_directories(qilin_launcher_core PUBLIC ${QILIN_LAUNCHER_DIR})
-target_compile_definitions(qilin_launcher_core PRIVATE QILIN_LAUNCHER_VERSION="${QILIN_LAUNCHER_VERSION}")
+# PUBLIC: every target built on the core (the program, its tests) has the same number,
+# and the build test checks build.log and the crash report carry it (not "unknown").
+target_compile_definitions(qilin_launcher_core PUBLIC QILIN_LAUNCHER_VERSION="${QILIN_LAUNCHER_VERSION}")
 if(WIN32)
     target_link_libraries(qilin_launcher_core PUBLIC winhttp ole32 uuid shell32)
     # The 7z decoder of the LZMA SDK (public domain: the C folder of 7-Zip
@@ -128,7 +139,7 @@ endif()
 # The program, `Play <Title>` (Windows: .exe; macOS: the app's program): Dear
 # ImGui over SDL_Renderer (its Vulkan or software driver).
 function(qilin_launcher_program)
-    cmake_parse_arguments(L "" "IMGUI_DIR" "LIBRARIES" ${ARGN})
+    cmake_parse_arguments(L "" "IMGUI_DIR;SPEECH" "LIBRARIES" ${ARGN})
     if(NOT L_IMGUI_DIR OR NOT EXISTS "${L_IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp")
         message(FATAL_ERROR "qilin_launcher_program needs IMGUI_DIR, Dear ImGui's source folder")
     endif()
@@ -142,6 +153,12 @@ function(qilin_launcher_program)
     add_executable(qilin_launcher WIN32 ${QILIN_LAUNCHER_DIR}/main.cpp ${QILIN_LAUNCHER_DIR}/vulkan_check.cpp)
     target_link_libraries(qilin_launcher PRIVATE qilin_launcher_core qilin_imgui_sdlrenderer ${L_LIBRARIES})
     qilin_launcher_target(qilin_launcher)
+    if(L_SPEECH)
+        get_filename_component(speech_dir "${L_SPEECH}" DIRECTORY)
+        target_sources(qilin_launcher PRIVATE ${L_SPEECH})
+        target_include_directories(qilin_launcher PRIVATE ${speech_dir})
+        target_compile_definitions(qilin_launcher PRIVATE QILIN_LAUNCHER_SPEECH)
+    endif()
     if(WIN32 AND QILIN_WINDOWS_RESOURCES)
         # Its icon, file details and manifest.
         target_sources(qilin_launcher PRIVATE ${QILIN_LAUNCHER_DIR}/launcher.rc)

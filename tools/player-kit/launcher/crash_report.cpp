@@ -2,20 +2,23 @@
 #include "crash_report.hpp"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <optional>
+#include <vector>
 #include <ctime>
 #include <fstream>
-#include <optional>
 
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "profile_redaction.hpp"
+
+#ifndef QILIN_LAUNCHER_VERSION
+#define QILIN_LAUNCHER_VERSION "unknown"
+#endif
 
 namespace qilin::launcher {
 namespace fs = std::filesystem;
@@ -38,7 +41,12 @@ std::expected<void, std::string> stage_log(const fs::path& source, const fs::pat
     std::string tail(static_cast<std::size_t>(count), '\0');
     if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
     privacy.redact(tail);
-    if (tail.size() > static_cast<std::size_t>(limit)) tail.erase(0, tail.size() - static_cast<std::size_t>(limit));
+    if (tail.size() > static_cast<std::size_t>(limit)) {
+        std::size_t start = tail.size() - static_cast<std::size_t>(limit);
+        // (Not from the middle of a character: some readers then take the whole file for another encoding.)
+        for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;
+        tail.erase(0, start);
+    }
     return write_file(long_path(stage / source.filename()), tail);
 }
 
@@ -68,29 +76,20 @@ struct CaptureOrder {
     auto operator<=>(const CaptureOrder&) const = default;
 };
 
-std::optional<CaptureOrder> capture_order(std::string_view stamp) {
-    if (!capture_timestamp(stamp.substr(0, 15))) return std::nullopt;
+CaptureOrder capture_order(std::string_view stamp) {
     CaptureOrder order{std::string(stamp.substr(0, 15))};
-    if (stamp.size() == 15) return order;
-    if (stamp[15] != '-') return std::nullopt;
-    std::array<std::uint64_t, 3> fields{};
-    size_t count = 0;
-    std::string_view rest = stamp.substr(16);
-    for (;;) {
-        if (rest.empty() || count == fields.size()) return std::nullopt;
-        const auto dash = rest.find('-');
-        const auto number = rest.substr(0, dash);
-        const auto end = number.data() + number.size();
-        const auto parsed = std::from_chars(number.data(), end, fields[count++]);
-        if (parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
-        if (dash == rest.npos) break;
-        rest.remove_prefix(dash + 1);
+    std::vector<std::uint64_t> fields;
+    for (std::string_view rest = stamp.size() > 16 ? stamp.substr(16) : std::string_view(); !rest.empty();) {
+        const std::size_t dash = std::min(rest.find('-'), rest.size());
+        std::uint64_t value = 0;
+        for (const char c : rest.substr(0, dash)) value = c >= '0' && c <= '9' && value < UINT64_MAX / 10 ? value * 10 + std::uint64_t(c - '0') : value;
+        fields.push_back(value);
+        rest.remove_prefix(std::min(dash + 1, rest.size()));
     }
-    if (count == 1) order.serial = fields[0];
-    else if (count == 3) {
+    if (fields.size() == 3) {
         order.tick = fields[1];
         order.serial = fields[2];
-    } else return std::nullopt;
+    }
     return order;
 }
 
@@ -158,8 +157,12 @@ std::expected<void, std::string> stage_capture(const fs::path& captures, const f
         std::string stamp = show(archive ? entry.path().stem() : entry.path().filename());
         if (stamp.starts_with("capture-")) stamp.erase(0, 8);
         // A directory beside a TAR means the runtime did not finish packing it.
-        const auto order = capture_order(stamp);
-        if (!order || (latest_time && (*order < *latest_time || (*order == *latest_time && archive)))) continue;
+        // The host's names go on after the time (capture-<date>-<time>-<process>-<tick>-<serial>,
+        // host/src/capture.cpp): only the time is checked, so those count too (none did).
+        const bool timed = capture_timestamp(std::string_view(stamp).substr(0, 15)) && (stamp.size() == 15 || stamp[15] == '-');
+        if (!timed) continue;
+        const CaptureOrder order = capture_order(stamp);
+        if (latest_time && (order < *latest_time || (order == *latest_time && archive))) continue;
         std::error_code item_error;
         if (archive) {
             const auto size = entry.file_size(item_error);
@@ -209,7 +212,7 @@ struct ReportStage {
     fs::path directory;
     ~ReportStage() {
         std::error_code ec;
-        fs::remove_all(long_path(directory), ec);
+        remove_tree(directory, ec);
     }
 };
 
@@ -261,7 +264,10 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
     const ProfileRedaction privacy;
     std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
-                                 "\nHost: " + release_asset_suffix() + "\nArchitecture: " + host_architecture() +
+                                 "\nLauncher: " QILIN_LAUNCHER_VERSION "\nHost: " + release_asset_suffix() +
+                                 // The system's own version: a crash that only one Windows build or
+                                 // one distribution's drivers show is found by it.
+                                 "\nSystem: " + system_description() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
                                  "\nExit: " + describe_exit(exit_code) + "\n";
     for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {

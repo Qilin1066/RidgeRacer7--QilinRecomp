@@ -1,5 +1,6 @@
 // Running programs without console windows, on Windows (process.hpp).
 #include "process.hpp"
+#include "kit_text.hpp"
 #include "platform.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -73,6 +74,9 @@ std::wstring quote_argument(std::wstring_view arg) {
     return out;
 }
 
+Command for_system(Command command) { return command; }
+Command for_build(Command command) { return command; }
+
 std::string describe_command(const Command& command) {
     std::string text = narrow(quote_argument(command.exe.filename().wstring()));
     for (const std::string& a : command.args) text += " " + narrow(quote_argument(widen(a)));
@@ -83,7 +87,28 @@ std::string describe_exit(unsigned long code) {
     if (code <= 0xFFFF) return "exit code " + std::to_string(code);
     char text[32];
     std::snprintf(text, sizeof text, "exit code 0x%08lX", code);
-    return text;
+    // What Windows ended it for, in words: the bare NTSTATUS told the player nothing.
+    const char* why = nullptr;
+    switch (code) {
+        case 0xC0000005ul: why = "it read or wrote memory it doesn't own (an access violation)"; break;
+        case 0xC000001Dul: why = "an instruction this processor doesn't have (an illegal instruction)"; break;
+        case 0xC0000096ul: why = "a privileged instruction"; break;
+        case 0xC00000FDul: why = "its stack overflowed"; break;
+        case 0xC0000374ul: why = "its memory heap was corrupted"; break;
+        case 0xC0000409ul: why = "it stopped itself on a failed check (a stack buffer overrun or fail-fast)"; break;
+        case 0xC0000135ul: why = "a DLL it needs is missing"; break;
+        case 0xC0000139ul: why = "a DLL it needs is a different version"; break;
+        case 0xC0000142ul: why = "a DLL it needs failed to start"; break;
+        case 0xC000013Aul: why = "it was closed with Ctrl+C or Ctrl+Break"; break;
+        case 0xC0000017ul:
+        case 0xC000012Dul: why = "the computer ran out of memory"; break;
+        case 0xC0000094ul: why = "an integer division by zero"; break;
+        case 0x40010004ul: why = "it was ended because Windows was shutting down or the user signed out"; break;
+        case 0xC000007Bul: why = "it or a DLL it needs is for another processor, or damaged"; break;
+        case 0xC0000006ul: why = "its files couldn't be read from the drive"; break;
+        default: break;
+    }
+    return why ? std::string(text) + ": " + why : std::string(text);
 }
 
 namespace {
@@ -102,13 +127,18 @@ struct Handle {
 
 std::mutex job_mutex;
 std::atomic<uint64_t> job_generation{0};
+bool no_more_tools = false;  // stop_build_tools(true) (job_mutex)
 std::set<HANDLE> build_jobs;
 
 std::expected<HANDLE, std::string> make_build_job() {
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // DIE_ON_UNHANDLED_EXCEPTION: a tool that crashes (a compiler out of memory, a damaged
+    // download's recompiler) ends with its exception code at once. Without it, Windows Error
+    // Reporting could hold the crashed process open behind a "stopped working" dialog that
+    // nobody sees (the tools have no window), and the build waited on it for good.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if (!SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
         return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
     return job.release();
@@ -183,13 +213,8 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     auto block = environment_block(command);
     if (!block) return std::unexpected(block.error());
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    const auto input = command.in.empty() ? std::filesystem::path(L"NUL") : long_path(command.in);
-    const DWORD input_share = command.in.empty() ? FILE_SHARE_READ | FILE_SHARE_WRITE : FILE_SHARE_READ;
-    const Handle in(CreateFileW(input.c_str(), GENERIC_READ, input_share, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!in.h) {
-        const auto error = GetLastError();
-        return std::unexpected("can't open " + narrow(input.wstring()) + ": " + system_message(error));
-    }
+    const Handle in(CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!in.h) return std::unexpected("can't open NUL: " + system_message(GetLastError()));
     const auto out_path = command.out.empty() ? std::filesystem::path{} : long_path(command.out);
     const Handle out(open_output(out_path, command.append, &sa));
     if (!out.h) {
@@ -243,11 +268,11 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         job.h = *made;
     }
     PROCESS_INFORMATION pi{};
-    // CreateProcessW resolves a relative application path from the launcher's directory, even with a child cwd.
-    auto exe = command.exe.is_relative() && !command.cwd.empty() ? command.cwd / command.exe : command.exe;
-    if (exe.native().size() >= MAX_PATH) exe = long_path(exe);
+    const auto exe = command.exe.native().size() >= MAX_PATH ? long_path(command.exe) : command.exe;
     auto cwd = command.cwd.native();
-    if (cwd.size() >= MAX_PATH) {
+    // A working directory holds MAX_PATH - 2 characters (Windows adds its own backslash): one of
+    // 259 passed here, then failed with only "The directory name is invalid".
+    if (cwd.size() >= MAX_PATH - 1) {
         // The process's working directory must fit the legacy limit. Use the
         // filesystem's existing short spelling where one is available.
         wchar_t buffer[MAX_PATH + 8];
@@ -257,18 +282,19 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             if (short_cwd.starts_with(L"\\\\?\\UNC\\")) short_cwd.replace(0, 8, L"\\\\");
             else if (short_cwd.starts_with(L"\\\\?\\") && short_cwd.size() >= 7 && short_cwd[5] == L':')
                 short_cwd.erase(0, 4);
-            if (short_cwd.size() < MAX_PATH) cwd = std::move(short_cwd);
+            if (short_cwd.size() < MAX_PATH - 1) cwd = std::move(short_cwd);
         }
         // No short spelling (8.3 names are off on many drives): Windows would say only
         // "The directory name is invalid".
-        if (cwd.size() >= MAX_PATH)
+        if (cwd.size() >= MAX_PATH - 1)
             return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": its folder's path is longer than Windows allows (" +
                                    std::to_string(cwd.size()) + " characters): move the download to a folder with a shorter path, such as C:\\Games");
     }
     if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
                         cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi)) {
         const DWORD error = GetLastError();
-        return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + system_message(error));
+        const std::string_view refused = start_refusal(error);
+        return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + (refused.empty() ? system_message(error) : std::string(refused)));
     }
     Handle child(pi.hProcess), thread(pi.hThread);
     const auto failed = [&](std::string reason) -> std::expected<Process, std::string> {
@@ -280,7 +306,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     std::unique_lock lock(job_mutex, std::defer_lock);
     if (job.h) {
         lock.lock();
-        if (generation != job_generation.load()) return failed("the build was stopped");
+        if (no_more_tools || generation != job_generation.load()) return failed("the build was stopped");
         if (!AssignProcessToJobObject(job.h, child.h))
             return failed("can't put it in the build's job object: " + system_message(GetLastError()));
     }
@@ -326,6 +352,10 @@ void Process::close() {
     if (handle_) CloseHandle(std::exchange(handle_, nullptr));
 }
 
+void Process::wait_a_little() {
+    if (handle_) WaitForSingleObject(handle_, 50);
+}
+
 bool Process::running() { return handle_ && WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT; }
 
 unsigned long Process::wait() {
@@ -335,19 +365,29 @@ unsigned long Process::wait() {
     return code;
 }
 
+std::uint64_t Process::peak_memory() const {
+    // The build tool's job: zig runs Clang as a child of its own, whose memory is the build's.
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!job_ || !QueryInformationJobObject(job_, JobObjectExtendedLimitInformation, &limits, sizeof limits, nullptr)) return 0;
+    return limits.PeakJobMemoryUsed;
+}
+
 void Process::terminate() {
     if (job_) TerminateJobObject(job_, 1);
     else if (handle_) TerminateProcess(handle_, 1);
 }
 
-std::expected<unsigned long, std::string> run(const Command& command) {
+std::expected<unsigned long, std::string> run(const Command& command, std::uint64_t* peak) {
     auto p = Process::start(command);
     if (!p) return std::unexpected(p.error());
-    return p->wait();
+    const unsigned long code = p->wait();
+    if (peak) *peak = p->peak_memory();
+    return code;
 }
 
-void stop_build_tools() {
+void stop_build_tools(bool for_good) {
     const std::lock_guard lock(job_mutex);
+    no_more_tools = no_more_tools || for_good;
     ++job_generation;
     for (const auto job : build_jobs) TerminateJobObject(job, 1);
 }

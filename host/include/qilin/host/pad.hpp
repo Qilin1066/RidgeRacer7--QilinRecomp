@@ -16,6 +16,9 @@ enum PadButton : uint32_t {
     kPadLB = 1u << 12, kPadRB = 1u << 13,  // the shoulder buttons
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers, past half way
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
+    // What only some controllers have: a Share or capture button, up to four paddles at the back (P1 and P3 the right
+    // hand's, P2 and P4 the left's, as an Xbox Elite pad numbers them), and a touchpad that clicks.
+    kPadMisc = 1u << 26, kPadP1 = 1u << 27, kPadP2 = 1u << 28, kPadP3 = 1u << 29, kPadP4 = 1u << 30, kPadTouchpad = 1u << 31,
 };
 
 }  // namespace qilin::host

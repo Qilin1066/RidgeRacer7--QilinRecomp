@@ -13,6 +13,7 @@
 #include <string_view>
 #include <vector>
 
+#include "guest_clock.hpp"
 #include "import_names.hpp"
 #include "kernel.hpp"
 #include "qilin/host/file_worker.hpp"
@@ -128,10 +129,17 @@ void on_system_call(Cpu& c, uint32_t pc) {
 
 void on_trap(Cpu& c, uint32_t pc, const char* why) { fatal("at %08x: %s (LR %08x)", pc, why, static_cast<uint32_t>(c.lr)); }
 
+// The game's clock: nanoseconds since the machine started, less the time the computer slept (guest_clock.hpp).
+GuestClock g_clock;
+uint64_t game_nanoseconds() {
+    return static_cast<uint64_t>(g_clock.read([] {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_machine->started).count());
+    }));
+}
+
 // The time base counts 79,800,000 to the second on a PS3.
 uint64_t on_time_base(Cpu&) {
-    const auto elapsed = std::chrono::steady_clock::now() - g_machine->started;
-    const uint64_t nanoseconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    const uint64_t nanoseconds = game_nanoseconds();
     return nanoseconds / 1000 * 798 / 10 + nanoseconds % 1000 * 798 / 10000;
 }
 
@@ -150,8 +158,10 @@ uint8_t* guest_memory() { return g_machine->space.base(); }
 
 const GameInfo& game() { return g_machine->info; }
 
-uint64_t system_time() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_machine->started).count());
+uint64_t system_time() { return game_nanoseconds() / 1000; }
+std::atomic<bool> g_clock_runs{false};
+void clock_beat() {
+    if (g_clock_runs.load(std::memory_order_acquire)) (void)game_nanoseconds();
 }
 
 #if defined(QILIN_PGO_GENERATE) && defined(__clang__)
@@ -331,6 +341,10 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     machine.functions = functions;
     machine.function_index = qilin::rt::FunctionIndex(functions);
     machine.started = std::chrono::steady_clock::now();
+    g_clock.on_gap = [](int64_t ns) {
+        qilin::rt::log("the game didn't run for %.0f s (the computer slept?): that time is left out of its clock", static_cast<double>(ns) / 1e9);
+    };
+    g_clock_runs.store(true, std::memory_order_release);
     if (!machine.space.base()) fatal("the host refused the 4 GiB of address space the guest's memory needs");
     uint8_t* const memory = machine.space.base();
     report_faults(functions);

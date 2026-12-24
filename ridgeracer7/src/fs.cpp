@@ -557,7 +557,16 @@ void cellFsRead(Cpu& c) {
     } while (got < bytes);
     ++g_lock_stats.reads, g_lock_stats.read_bytes += got;
     g_lock_stats.read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - reading).count());
-    if (g_trace) qilin::rt::log("(files) thread %08x read %u: %llu bytes at %lld to %08x, got %zu", current_thread(), static_cast<uint32_t>(c.r[3]), static_cast<unsigned long long>(bytes), static_cast<long long>(from), buffer, got);
+    if (g_trace) {
+        // (With the read's time and the time since this thread's last read ended: what a read ahead could overlap.)
+        thread_local std::chrono::steady_clock::time_point last_end{};
+        const auto end = std::chrono::steady_clock::now();
+        const double took = std::chrono::duration<double, std::milli>(end - reading).count();
+        const double gap = last_end.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(reading - last_end).count() : -1.0;
+        last_end = end;
+        qilin::rt::log("(files) thread %08x read %u: %llu bytes at %lld to %08x, got %zu, %.2f ms, %.2f ms after its last", current_thread(), static_cast<uint32_t>(c.r[3]),
+                       static_cast<unsigned long long>(bytes), static_cast<long long>(from), buffer, got, took, gap);
+    }
     if (out) store64(out, got);
     c.r[3] = result;
 }

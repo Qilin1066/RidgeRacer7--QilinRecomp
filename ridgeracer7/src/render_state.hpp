@@ -95,6 +95,11 @@ std::optional<uint32_t> logic_op(uint32_t gl);
 // origin on the surface: it moves the viewport and the scissor alike*).
 struct WindowMapping {
     std::array<float, 8> push{};  // clip_xy, then clip_z
+    // The Vulkan viewport's depth range: the RSX's clip range (SET_CLIP_MIN, CLIP_MAX), within [0, 1]. Vulkan clips z to
+    // [0, 1] before its viewport maps it to this range, so clip_z maps the window z the game's scale and offset give into
+    // [0, 1] over the range: what reaches the depth test is the same window z, and what lies past the range is clipped
+    // there, as on the RSX, not at 0 and 1. An empty range (or one never set: both 0) is taken as [0, 1].
+    float depth_min = 0.0f, depth_max = 1.0f;
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // the scissor: [x0, x1) by [y0, y1)
 };
 WindowMapping window_mapping(const Draw& d);

@@ -55,12 +55,20 @@ struct Draw {
     std::vector<uint8_t> fragment_program;    // likewise, as the RSX reads it (halves exchanged), with its constants
     // The viewport: the RSX's scale and offset, its clip rectangle, the window's height and origin.
     std::array<float, 4> viewport_scale{}, viewport_offset{};
+    // The depth range primitives are clipped to, in window z (SET_CLIP_MIN, CLIP_MAX: cellGcmSetViewport's min and max).
+    float clip_min = 0.0f, clip_max = 1.0f;
+    // SET_ZMIN_MAX_CONTROL (cellGcmSetZMinMaxControl): bits 0-3 cull at the near and far planes, 4-7 clamp the depth, 8-11
+    // ignore w in that cull. Primitives are clipped at the depth range only where the first is on and the second off; else
+    // their depth is clamped to it (Vulkan's depth clamp).
+    uint32_t zmin_max_control = 1;
+    bool depth_clipped() const { return (zmin_max_control & 0xf) != 0 && (zmin_max_control & 0xf0) == 0; }
     uint32_t clip_x = 0, clip_y = 0, clip_width = 0, clip_height = 0, window_height = 0;
     bool origin_bottom = false;
     uint32_t window_offset_x = 0, window_offset_y = 0;  // the window's origin on the surface (SET_WINDOW_OFFSET)
     uint32_t scissor_x = 0, scissor_y = 0, scissor_width = 0, scissor_height = 0;
     bool blend = false;
     uint32_t blend_src = 0, blend_dst = 0, blend_equation = 0;
+    uint32_t blend_color = 0;  // SET_BLEND_COLOR: the constant colour's A, R, G, B bytes, high to low (for 8-bit surfaces)
     bool logic = false;      // a logic operation in place of blending (SET_LOGIC_OP_ENABLE)
     uint32_t logic_op = 0;   // OpenGL's CLEAR 0x1500 to SET 0x150F (SET_LOGIC_OP)
     bool cull = false;

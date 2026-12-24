@@ -57,6 +57,10 @@ VkBlendFactor blend_factor(uint32_t f) {
     case 0x306: return VK_BLEND_FACTOR_DST_COLOR;
     case 0x307: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
     case 0x308: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    case 0x8001: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    case 0x8002: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 0x8003: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    case 0x8004: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
     default: fatal("blend factor %#x, which the renderer doesn't take yet", f);
     }
 }
@@ -334,10 +338,29 @@ DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Ra
         s.stencil_test = VK_TRUE;
         s.stencil_front = stencil_state(d.stencil_front), s.stencil_back = stencil_state(d.stencil_back);
     }
+    // (Unblended draws, and blending with no constant factor, leave them 0, so that they aren't set again for nothing.)
+    if (d.blend && (constant_blend_factor(d.blend_src & 0xffff) || constant_blend_factor(d.blend_src >> 16) ||
+                    constant_blend_factor(d.blend_dst & 0xffff) || constant_blend_factor(d.blend_dst >> 16))) {
+        const auto byte = [&](unsigned shift) { return static_cast<float>((d.blend_color >> shift) & 0xff) / 255.0f; };
+        s.blend_constants = {byte(16), byte(8), byte(0), byte(24)};
+    }
     return s;
 }
 
-void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic) {
+void set_depth_bias(VkCommandBuffer cmd, float constant, float slope, const DepthBiasForm& form) {
+    if (!form.unorm) {
+        vkCmdSetDepthBias(cmd, constant, 0.0f, slope);
+        return;
+    }
+    VkDepthBiasRepresentationInfoEXT representation{VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT};
+    representation.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+    representation.depthBiasExact = form.exact ? VK_TRUE : VK_FALSE;
+    VkDepthBiasInfoEXT info{VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT, &representation};
+    info.depthBiasConstantFactor = constant, info.depthBiasClamp = 0.0f, info.depthBiasSlopeFactor = slope;
+    vkCmdSetDepthBias2EXT(cmd, &info);
+}
+
+void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic, const DepthBiasForm& bias_form) {
     if (!have || have->topology != want.topology) vkCmdSetPrimitiveTopology(cmd, want.topology);
     if (!have || have->restart != want.restart) vkCmdSetPrimitiveRestartEnable(cmd, want.restart);
     if (!have || have->cull != want.cull) vkCmdSetCullMode(cmd, want.cull);
@@ -350,8 +373,9 @@ void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const Dyna
         if (!have || have->bounds_min != want.bounds_min || have->bounds_max != want.bounds_max) vkCmdSetDepthBounds(cmd, want.bounds_min, want.bounds_max);
     }
     if (!have || have->bias != want.bias) vkCmdSetDepthBiasEnable(cmd, want.bias);
-    if (!have || have->bias_constant != want.bias_constant || have->bias_slope != want.bias_slope) vkCmdSetDepthBias(cmd, want.bias_constant, 0.0f, want.bias_slope);
+    if (!have || have->bias_constant != want.bias_constant || have->bias_slope != want.bias_slope) set_depth_bias(cmd, want.bias_constant, want.bias_slope, bias_form);
     if (!have || have->stencil_test != want.stencil_test) vkCmdSetStencilTestEnable(cmd, want.stencil_test);
+    if (!have || have->blend_constants != want.blend_constants) vkCmdSetBlendConstants(cmd, want.blend_constants.data());
     // Each face's operations, masks and reference, the two faces in one command where they agree.
     const auto faces = [&](auto same, auto set) {
         const bool front = !have || !same(have->stencil_front, want.stencil_front), back = !have || !same(have->stencil_back, want.stencil_back);
@@ -396,7 +420,7 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     PipelineKey k{};
     k[0] = static_cast<uint32_t>(vs.key), k[1] = static_cast<uint32_t>(vs.key >> 32), k[2] = static_cast<uint32_t>(fs.key), k[3] = static_cast<uint32_t>(fs.key >> 32);
     k[4] = forms.vertex | forms.fragment << 8 | topology_class(topology) << 16 | static_cast<uint32_t>(rasterising.mode) << 20 | uint32_t{d.depth_surface} << 24 |
-           uint32_t{blend} << 25 | uint32_t{hardware_logic} << 26;
+           uint32_t{blend} << 25 | uint32_t{hardware_logic} << 26 | uint32_t{d.depth_clipped()} << 27;
     k[5] = forms.vertex == 1 ? d.clip_planes : 0;
     k[6] = static_cast<uint32_t>(format);
     k[7] = suppress_writes ? 0u : write_mask;
@@ -419,7 +443,7 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     const qilin::rt::TranslatedShader* fs = shader(k[2], k[3], false);
     const unsigned vertex_form = k[4] & 0xff, fragment_form = (k[4] >> 8) & 0xff, topology = (k[4] >> 16) & 0xf;
     const auto mode = static_cast<PolygonMode>((k[4] >> 20) & 0xf);
-    const bool depth_attachment = (k[4] >> 24) & 1, blend_on = (k[4] >> 25) & 1, logic_on = (k[4] >> 26) & 1;
+    const bool depth_attachment = (k[4] >> 24) & 1, blend_on = (k[4] >> 25) & 1, logic_on = (k[4] >> 26) & 1, depth_clipped = (k[4] >> 27) & 1;
     if (recorded) {
         // (A key written by an earlier run, perhaps on another device: made only if this one can.)
         if (!vs || !fs || vertex_form > 3 || fragment_form > 3 || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
@@ -459,6 +483,8 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     viewport.viewportCount = 1, viewport.scissorCount = 1;
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.lineWidth = 1.0f;
+    // (Where the GPU has no depth clamp, clipped at the range: said once, by the renderer.)
+    raster.depthClampEnable = !depth_clipped && gpu_->depth_clamp ? VK_TRUE : VK_FALSE;
     raster.polygonMode = mode == PolygonMode::line ? VK_POLYGON_MODE_LINE : mode == PolygonMode::point ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -480,7 +506,8 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     for (const VkDynamicState s : {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE, VK_DYNAMIC_STATE_CULL_MODE,
                                    VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
                                    VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
-                                   VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE})
+                                   VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+                                   VK_DYNAMIC_STATE_BLEND_CONSTANTS})
         dynamic_states[dynamic_count++] = s;
     if (bounds_dynamic()) dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, dynamic_states[dynamic_count++] = VK_DYNAMIC_STATE_DEPTH_BOUNDS;
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};

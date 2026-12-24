@@ -52,6 +52,8 @@ struct Gpu {
     bool fill_non_solid = false;
     // Clip distances written by shaders (shaderClipDistance), for user clip planes: likewise.
     bool clip_distance = false;
+    // Depth clamping (depthClamp): primitives not clipped at the near and far planes, their depth clamped to the range.
+    bool depth_clamp = false;
     // Storage images read and written without a format in the shader (shaderStorageImageReadWithoutFormat and
     // ...WriteWithoutFormat, both): AMD FSR 3's compute passes need them.
     bool storage_without_format = false;
@@ -63,6 +65,10 @@ struct Gpu {
     // in (no pipeline to build when the game uses a new one). dynamic_logic:
     // the logic op too (with VK_EXT_extended_dynamic_state2's). QILIN_NO_DYNAMIC_BLEND=1: off.
     bool dynamic_blend = false, dynamic_logic = false;
+    // VK_EXT_depth_bias_control's forced UNORM representation: a depth bias's constant counted in units of 2^-24 on a
+    // D32_SFLOAT attachment too (where Vulkan's own unit follows each primitive's largest depth exponent: half of it below
+    // 0.5, a quarter below 0.25). depth_bias_exact: exactly 2^-24 (otherwise at most twice that). QILIN_NO_DEPTH_BIAS_CONTROL=1: off.
+    bool depth_bias_unorm = false, depth_bias_exact = false;
     // Anisotropic texture filtering: the most the device allows, or 1 without it.
     float max_anisotropy = 1.0f;
     // Every device here that could draw (the settings menu offers them).

@@ -134,6 +134,7 @@ struct GpuState {
     float bounds_min = 0, bounds_max = 0;
     VkBool32 stencil = VK_FALSE;
     VkStencilOpState stencil_front{}, stencil_back{};
+    std::array<float, 4> blend_constants{};
 };
 void digest_stencil(const VkStencilOpState& s) {
     digest_value(s.failOp), digest_value(s.passOp), digest_value(s.depthFailOp), digest_value(s.compareOp);
@@ -145,12 +146,14 @@ void digest_state(const GpuState& s) {
     digest_value(s.depth_test), digest_value(s.depth_write), digest_value(s.depth_compare);
     digest_value(s.bounds), digest_value(s.bounds_min), digest_value(s.bounds_max);
     digest_value(s.stencil), digest_stencil(s.stencil_front), digest_stencil(s.stencil_back);
+    for (const float c : s.blend_constants) digest_value(c);
 }
 // The dynamic states the renderer may use, as bits.
 enum Dynamic : uint32_t {
     kCull = 1u << 0, kFront = 1u << 1, kTopology = 1u << 2, kRestart = 1u << 3, kDepthTest = 1u << 4, kDepthWrite = 1u << 5, kDepthCompare = 1u << 6,
     kBoundsTest = 1u << 7, kStencilTest = 1u << 8, kStencilOp = 1u << 9, kBiasEnable = 1u << 10, kBias = 1u << 11, kBounds = 1u << 12,
     kStencilCompareMask = 1u << 13, kStencilWriteMask = 1u << 14, kStencilReference = 1u << 15, kViewport = 1u << 16, kScissor = 1u << 17,
+    kBlendConstants = 1u << 18,
 };
 uint32_t dynamic_bit(VkDynamicState d) {
     switch (d) {
@@ -172,6 +175,7 @@ uint32_t dynamic_bit(VkDynamicState d) {
     case VK_DYNAMIC_STATE_STENCIL_REFERENCE: return kStencilReference;
     case VK_DYNAMIC_STATE_VIEWPORT: return kViewport;
     case VK_DYNAMIC_STATE_SCISSOR: return kScissor;
+    case VK_DYNAMIC_STATE_BLEND_CONSTANTS: return kBlendConstants;
     default: qilin::rt::fatal("the bench's stubs don't know dynamic state %d", static_cast<int>(d));
     }
 }
@@ -320,6 +324,7 @@ void digest_draw(uint32_t vertices) {
     }
     if (p.dynamic & kBiasEnable) s.bias = d.bias;
     if (p.dynamic & kBias) s.bias_constant = d.bias_constant, s.bias_clamp = d.bias_clamp, s.bias_slope = d.bias_slope;
+    if (p.dynamic & kBlendConstants) s.blend_constants = d.blend_constants;
     const std::pair<VkStencilOpState*, const VkStencilOpState*> faces[2] = {{&s.stencil_front, &d.stencil_front}, {&s.stencil_back, &d.stencil_back}};
     for (const auto& [face, set] : faces) {
         if (p.dynamic & kStencilOp) face->failOp = set->failOp, face->passOp = set->passOp, face->depthFailOp = set->depthFailOp, face->compareOp = set->compareOp;
@@ -528,6 +533,7 @@ void stub_vulkan() {
         g_bound.dynamic.bounds_min = lo, g_bound.dynamic.bounds_max = hi;
     };
     vkCmdSetStencilTestEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.stencil = v; };
+    vkCmdSetBlendConstants = [](VkCommandBuffer, const float c[4]) { std::memcpy(g_bound.dynamic.blend_constants.data(), c, 16); };
     vkCmdSetDepthBiasEnable = [](VkCommandBuffer, VkBool32 v) { g_bound.dynamic.bias = v; };
     vkCmdSetDepthBias = [](VkCommandBuffer, float constant, float clamp, float slope) {
         g_bound.dynamic.bias_constant = constant, g_bound.dynamic.bias_clamp = clamp, g_bound.dynamic.bias_slope = slope;

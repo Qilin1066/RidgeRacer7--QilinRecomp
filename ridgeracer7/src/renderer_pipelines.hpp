@@ -95,11 +95,25 @@ struct DynamicState {
     VkStencilOpState stencil_front{}, stencil_back{};
     VkBool32 bias = VK_FALSE;
     float bias_constant = 0, bias_slope = 0;
+    // The blend constants (OpenGL's CONSTANT_COLOR 0x8001 to ONE_MINUS_CONSTANT_ALPHA 0x8004 factors read them): SET_BLEND_COLOR's,
+    // where a factor of the draw's blending uses them, else 0.
+    std::array<float, 4> blend_constants{};
 };
+// Whether a blend factor (OpenGL's, as the RSX takes them) reads the blend constants.
+constexpr bool constant_blend_factor(uint32_t f) { return f >= 0x8001 && f <= 0x8004; }
 // A draw's dynamic state; what Vulkan or the GPU can't do stops the game by name.
 DynamicState dynamic_state(const Draw& d, VkPrimitiveTopology topology, const Rasterisation& rasterising, bool gpu_depth_bounds);
+// How a depth bias's constant is given to the GPU. The RSX's polygon offset units are its 24-bit depth's: 2^-24 each,
+// wherever the depth is. Vulkan's unit on a D32_SFLOAT attachment follows each primitive's largest depth exponent instead
+// (2^(e-23): 2^-24 only for depths from 0.5 to 1, half of it below 0.5, a quarter below 0.25 ...), so near geometry got
+// less bias than the game asked for. With VK_EXT_depth_bias_control (`unorm`, Gpu::depth_bias_unorm) the unit is forced to
+// 2^-24 (a float's mantissa and one, 24 bits), exactly so where the GPU has depthBiasExact (`exact`).
+struct DepthBiasForm {
+    bool unorm = false, exact = false;
+};
+void set_depth_bias(VkCommandBuffer cmd, float constant, float slope, const DepthBiasForm& form);
 // Sets on the command buffer what of `want` differs from `have` (everything when `have` is null: a command buffer begun).
-void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic);
+void set_dynamic_state(VkCommandBuffer cmd, const DynamicState& want, const DynamicState* have, bool bounds_dynamic, const DepthBiasForm& bias_form);
 
 class PipelineCache {
 public:

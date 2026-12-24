@@ -10,6 +10,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- Polygon offset (decals, road markings, shadows laid on the track) is as strong near the camera as far from it: on GPUs whose depth buffer is a float one (most), Vulkan counts the game's offset in units that halve at each halving of the depth, so close-up surfaces got half, a quarter or less of the offset the console gives them and could flicker through. Where the driver has `VK_EXT_depth_bias_control` the unit is the console's 24-bit one everywhere; where it hasn't, the log says so.
+- The depth range the game sets with its viewport (`cellGcmSetViewport`'s min and max) clips what lies beyond it, as on the console, instead of everything up to the depth buffer's limits being drawn.
+- Draws the game asks not to be clipped at the near and far planes (it turns that clipping off for every draw) are no longer clipped there: their depth is clamped, as on the console, where the GPU can (nearly all).
+- Blending by a constant colour (`CONSTANT_COLOR`, `CONSTANT_ALPHA` and their "one minus" forms, with the game's blend colour) is drawn; such a draw stopped the game.
 - A film or the music no longer waits for the game's loading of another file: each file has its own lock now, where one lock over every file held a film's read behind a 2 MB load for 1.5 s on a busy disk. Opening a file no longer holds up the other files' reads either.
 - The log is written by a thread of its own: a line written to a busy disk could hold the thread that said it for seconds (the picture stopped for about 3 s at regular points, and the sound's thread once woke 3 s late).
 - The first Arcade race on Rave City Riverfront, and the menus before it, no longer compile 24 pipelines while they draw (up to 16 ms each): the built-in list the game makes ahead at its start holds 107 now.

@@ -68,8 +68,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         d.depth = Surface{};
     }
     // Polygon offset (SET_POLY_OFFSET_POINT_ENABLE, LINE, FILL, SCALE_FACTOR, BIAS): Vulkan's depth bias, the slope factor and the
-    // constant, for polygons drawn in a mode whose enable is on (render_state.hpp). *With D32S8 a unit of bias follows the depth's
-    // exponent rather than 2^-24: a stated difference.*
+    // constant, for polygons drawn in a mode whose enable is on (render_state.hpp). The units are 2^-24 as on the RSX's 24-bit
+    // depth, on D32S8 too where the GPU can force that (renderer_pipelines.hpp's DepthBiasForm).
     d.offset_point = state(0x0a60) != 0, d.offset_line = state(0x0a64) != 0, d.offset_fill = state(0x0a68) != 0;
     d.bias_factor = state_float(0x0a78), d.bias_units = state_float(0x0a7c);
     // Polygons' modes (SET_FRONT_POLYGON_MODE, BACK_POLYGON_MODE) and the edge flag (SET_EDGE_FLAG), which a polygon drawn as lines
@@ -229,6 +229,8 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     }
     // The viewport and the window.
     for (unsigned i = 0; i < 4; ++i) d.viewport_offset[i] = state_float(0x0a20 + 4 * i), d.viewport_scale[i] = state_float(0x0a30 + 4 * i);
+    d.clip_min = state_float(0x0394), d.clip_max = state_float(0x0398);
+    d.zmin_max_control = state(0x1d78);
     d.clip_x = state(0x0a00) & 0xffff, d.clip_width = state(0x0a00) >> 16, d.clip_y = state(0x0a04) & 0xffff, d.clip_height = state(0x0a04) >> 16;
     const uint32_t window = state(0x1d88);
     d.window_height = window & 0xfff;
@@ -242,6 +244,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.scissor_x = state(0x08c0) & 0xffff, d.scissor_width = state(0x08c0) >> 16, d.scissor_y = state(0x08c4) & 0xffff, d.scissor_height = state(0x08c4) >> 16;
     d.blend = state(0x0310) != 0;
     d.blend_src = state(0x0314), d.blend_dst = state(0x0318), d.blend_equation = state(0x0320);
+    d.blend_color = state(0x031c);
     d.cull = state(0x183c) != 0;
     // The enabled texture units and where their texels are (location 1: RSX memory, 2: main memory).
     for (uint32_t u = 0; u < 16; ++u) {

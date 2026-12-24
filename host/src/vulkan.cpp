@@ -381,6 +381,8 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     f2.features.fillModeNonSolid = have.fillModeNonSolid;
     g.fill_non_solid = have.fillModeNonSolid;
     f2.features.shaderClipDistance = have.shaderClipDistance;
+    f2.features.depthClamp = have.depthClamp;
+    g.depth_clamp = have.depthClamp;
     g.clip_distance = have.shaderClipDistance;
     g.storage_without_format = have.shaderStorageImageReadWithoutFormat && have.shaderStorageImageWriteWithoutFormat;
     f2.features.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat = g.storage_without_format ? VK_TRUE : VK_FALSE;
@@ -444,6 +446,24 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
                 dext.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
                 fwait.pNext = f13.pNext;
                 f13.pNext = &fid;  // into the device's feature chain
+            }
+        }
+    }
+    // Optional: a depth bias counted in units of 2^-24 on a float depth attachment (see Gpu::depth_bias_unorm).
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT fbias{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT};
+    {
+        const char* off = std::getenv("QILIN_NO_DEPTH_BIAS_CONTROL");
+        if (!(off && *off && *off != '0') && has_extension(g.physical, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+            VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fbias};
+            vkGetPhysicalDeviceFeatures2(g.physical, &q);
+            if (fbias.depthBiasControl && fbias.leastRepresentableValueForceUnormRepresentation) {
+                g.depth_bias_unorm = true;
+                g.depth_bias_exact = fbias.depthBiasExact == VK_TRUE;
+                // Enable only what's used.
+                fbias.floatRepresentation = VK_FALSE;
+                fbias.pNext = f13.pNext;
+                f13.pNext = &fbias;
+                dext.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
             }
         }
     }

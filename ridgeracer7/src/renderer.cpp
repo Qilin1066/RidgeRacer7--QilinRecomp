@@ -785,6 +785,9 @@ struct Renderer {
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     bool depth_sampled = false;                   // and the GPU samples it (FSR 3 reads the scene's depth)
     bool reported_missing_depth_bounds = false;
+    // The depth ranges (SET_CLIP_MIN, MAX) and SET_ZMIN_MAX_CONTROL words logged as they changed from [0, 1] and 1: the first 8.
+    unsigned depth_ranges_logged = 0;
+    std::array<uint32_t, 3> logged_depth_range{0, 0x3f800000u, 1};
     bool reported_missing_logic_op = false;
     uint32_t scale = 1;  // the render resolution: surfaces' images this many times the game's size each way (renderer_set_render_scale)
     float wide = 1.0f;   // widescreen: display-sized surfaces' images this many times wider again (renderer_set_widescreen)
@@ -1522,6 +1525,10 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     r->packs.set_most_side(gpu.properties.limits.maxImageDimension2D);
     g_renderer = r;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
+    if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
+        qilin::rt::log("renderer: this GPU has no VK_EXT_depth_bias_control, so polygon offset on the float depth buffer is smaller than the console's for near geometry");
+    if (!gpu.depth_clamp)
+        qilin::rt::log("renderer: this GPU has no depth clamp, so draws the game asks not to be clipped at the near and far planes are clipped there");
 }
 
 bool renderer_started() { return g_renderer != nullptr; }
@@ -3012,7 +3019,7 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
         vkCmdSetCullMode(cmd, m.dynamic.cull);
         vkCmdSetFrontFace(cmd, m.dynamic.front);
         vkCmdSetDepthBiasEnable(cmd, m.dynamic.bias);
-        vkCmdSetDepthBias(cmd, m.dynamic.bias_constant, 0.0f, m.dynamic.bias_slope);
+        set_depth_bias(cmd, m.dynamic.bias_constant, m.dynamic.bias_slope, DepthBiasForm{r.gpu->depth_bias_unorm, r.gpu->depth_bias_exact});
         if (m.indexed) {
             vkCmdBindIndexBuffer(cmd, r.arena.buffer, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(cmd, m.count, 1, m.first_index, 0, 0);
@@ -3816,6 +3823,12 @@ void renderer_draw(const Draw& d) {
 
     // The viewport (as the translated programs take it) and the scissor, in the surface's pixels (render_state.hpp).
     const WindowMapping window = window_mapping(d);
+    if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
+        r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
+        ++r.depth_ranges_logged, r.logged_depth_range = range;
+        qilin::rt::log("renderer: a draw's depth range %g to %g, zmin/max control %#x, viewport z scale %g offset %g", static_cast<double>(d.clip_min),
+                       static_cast<double>(d.clip_max), d.zmin_max_control, static_cast<double>(d.viewport_scale[2]), static_cast<double>(d.viewport_offset[2]));
+    }
     const uint32_t k = r.scale;  // (the render resolution: the surface's pixels are k by k of the image's)
     const float xk = r.area_xk;   // (and across, xk: k, or more when the surface is made wide)
     const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); };
@@ -3893,9 +3906,9 @@ void renderer_draw(const Draw& d) {
     }
     DynamicState dynamic = dynamic_state(d, topology, *raster, bounds_dynamic);
     dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
-    set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic);
+    set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
     bound.dynamic = dynamic, bound.have_dynamic = true;
-    VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), 0.0f, 1.0f};
+    VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
     if (scene) {
         // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
         const Fsr3State& f = r.fsr3;
@@ -3905,7 +3918,7 @@ void renderer_draw(const Draw& d) {
         scissor = fsr3_rect(f, scissor);
     }
     if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
-        bound.viewport.height != viewport.height) {
+        bound.viewport.height != viewport.height || bound.viewport.minDepth != viewport.minDepth || bound.viewport.maxDepth != viewport.maxDepth) {
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         bound.viewport = viewport;
     }

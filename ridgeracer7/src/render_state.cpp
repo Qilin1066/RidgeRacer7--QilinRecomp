@@ -1,6 +1,7 @@
 #include "render_state.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -436,6 +437,12 @@ WindowMapping window_mapping(const Draw& d) {
         w.push[3] = (d.viewport_offset[1] + oy) * 2.0f / height - 1.0f;
     }
     w.push[4] = d.viewport_scale[2], w.push[5] = d.viewport_offset[2];
+    const float near_z = std::clamp(d.clip_min, 0.0f, 1.0f), far_z = std::clamp(d.clip_max, 0.0f, 1.0f);  // (NaN stays NaN)
+    if (std::isfinite(near_z) && std::isfinite(far_z) && std::fabs(far_z - near_z) > 1e-6f && (near_z != 0.0f || far_z != 1.0f)) {
+        const float span = far_z - near_z;
+        w.push[4] = d.viewport_scale[2] / span, w.push[5] = (d.viewport_offset[2] - near_z) / span;
+        w.depth_min = near_z, w.depth_max = far_z;
+    }
     // The scissor, in the same window coordinates, moved by the offset and clipped to the surface.
     int64_t x0 = d.scissor_x, y0 = d.scissor_y;
     if (d.origin_bottom) y0 = int64_t{d.window_height} - (int64_t{d.scissor_y} + d.scissor_height);

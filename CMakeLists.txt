@@ -667,6 +667,20 @@ endif()
 if(NOT QILIN_REAL_MSVC)
     target_compile_options(ridgeracer7_rsx_bench PRIVATE -Wno-missing-field-initializers)
 endif()
+# Blend constants (on the CPU), then polygon offset drawn on the GPU into a float depth image and read back
+# (tests/draw_state_test.cpp): with and without
+# VK_EXT_depth_bias_control. Skipped where there's no Vulkan 1.3 GPU (CI).
+add_executable(ridgeracer7_draw_state_test ridgeracer7/tests/draw_state_test.cpp ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/render_formats.cpp
+    ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp)
+target_include_directories(ridgeracer7_draw_state_test PRIVATE recomp/src ridgeracer7/src)
+target_link_libraries(ridgeracer7_draw_state_test PRIVATE qilin_host qilin_rt qilin_warnings)
+if(NOT QILIN_REAL_MSVC)
+    target_compile_options(ridgeracer7_draw_state_test PRIVATE -Wno-missing-field-initializers)
+endif()
+add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
+add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
+set_tests_properties(ridgeracer7_draw_state_test ridgeracer7_draw_state_fallback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+set_tests_properties(ridgeracer7_draw_state_fallback PROPERTIES ENVIRONMENT QILIN_NO_DEPTH_BIAS_CONTROL=1)
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)

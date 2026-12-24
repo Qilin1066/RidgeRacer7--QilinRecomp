@@ -898,6 +898,37 @@ void test_window() {
     CHECK(w.x0 == 200 && w.x1 == 200);
 }
 
+void test_depth_range() {
+    rr7::Draw d;
+    d.color.width = 100, d.color.height = 50;
+    d.scissor_width = 100, d.scissor_height = 50, d.window_height = 50;
+    // cellGcmSetViewport's default: z scale and offset 0.5 over a range of [0, 1], as before.
+    d.viewport_scale = {50, 25, 0.5f, 0}, d.viewport_offset = {50, 25, 0.5f, 0};
+    rr7::WindowMapping w = rr7::window_mapping(d);
+    CHECK(w.depth_min == 0.0f && w.depth_max == 1.0f && w.push[4] == 0.5f && w.push[5] == 0.5f);
+    // A range never set (both 0) and an empty one: taken as [0, 1].
+    d.clip_min = d.clip_max = 0.0f;
+    w = rr7::window_mapping(d);
+    CHECK(w.depth_min == 0.0f && w.depth_max == 1.0f && w.push[4] == 0.5f && w.push[5] == 0.5f);
+    // A range of [0.25, 0.75] with the frustum mapped into it (scale 0.25, offset 0.5): Vulkan's viewport takes the range,
+    // and clip_z maps window z over it to [0, 1], so a vertex at the near plane (z/w -1) lands on window z 0.25 and one
+    // at the far plane on 0.75, and nothing beyond them is drawn past the range (clipped at 0 and 1 of clip_z).
+    d.clip_min = 0.25f, d.clip_max = 0.75f;
+    d.viewport_scale[2] = 0.25f, d.viewport_offset[2] = 0.5f;
+    w = rr7::window_mapping(d);
+    CHECK(w.depth_min == 0.25f && w.depth_max == 0.75f);
+    const auto window_z = [&](float ndc) { return w.depth_min + (ndc * w.push[4] + w.push[5]) * (w.depth_max - w.depth_min); };
+    CHECK(std::abs(window_z(-1.0f) - 0.25f) < 1e-6f && std::abs(window_z(1.0f) - 0.75f) < 1e-6f && std::abs(window_z(0.0f) - 0.5f) < 1e-6f);
+    CHECK(std::abs((-1.0f * w.push[4] + w.push[5]) - 0.0f) < 1e-6f && std::abs((1.0f * w.push[4] + w.push[5]) - 1.0f) < 1e-6f);
+    // A range past [0, 1] is clamped to it (Vulkan's viewport takes no more without an extension); NaN is ignored.
+    d.clip_min = -1.0f, d.clip_max = 2.0f, d.viewport_scale[2] = 0.5f, d.viewport_offset[2] = 0.5f;
+    w = rr7::window_mapping(d);
+    CHECK(w.depth_min == 0.0f && w.depth_max == 1.0f && w.push[4] == 0.5f && w.push[5] == 0.5f);
+    d.clip_min = std::nanf(""), d.clip_max = 0.5f;
+    w = rr7::window_mapping(d);
+    CHECK(w.depth_min == 0.0f && w.depth_max == 1.0f);
+}
+
 void test_logic_op() {
     // OpenGL's CLEAR to SET are Vulkan's VkLogicOp in the same order: COPY 0x1503 is 3, XOR 0x1506 6, SET 0x150F 15.
     CHECK(rr7::logic_op(0x1500) == 0u && rr7::logic_op(0x1503) == 3u && rr7::logic_op(0x1506) == 6u && rr7::logic_op(0x150f) == 15u);
@@ -1133,6 +1164,7 @@ int main() {
     test_assembly();
     test_rasterisation();
     test_window();
+    test_depth_range();
     test_logic_op();
     test_provoking();
     test_vertex_constant_packets();

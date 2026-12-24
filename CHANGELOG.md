@@ -11,6 +11,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The frame rate's 120 (interpolated frames) draws a frame between each two of a race's: it did for about one in twenty, and the rest of the race was at 60. The game shows two surfaces in turn, and what it drew on the one wasn't taken for the same thing on the other.
+- With interpolated frames (120), wheels and whatever else turns fast keep their size in the frames between the game's own. Each number of a model's matrices was averaged with the last frame's, which shrinks what turns: a wheel to 0.71 of its size at a quarter of a turn a frame, to nearly nothing at half a turn. It is now turned by half the angle.
 - A start with an `RR7.DAT` of the wrong size, or one that can't be opened or read (a cut-off or changed copy, a drive removed), stops after ten seconds and says which file and why. The game asks for the file for ever, so the window stayed black, and the log said nothing after its "game data" line (#2).
 - Downloadable content (#9): music copied into `dev_hdd0/game/BLJS10001/USRDIR` without the package's `PARAM.SFO` no longer leaves **DISC 2: Net DISC** greyed out for that reason alone. Files that are still encrypted, or in a folder the game doesn't read, are named on screen and in the log at the start, with what to do. An encrypted track is no longer offered: choosing it stopped the game.
 - `qilin dlc` finds the content under any game's folder in RPCS3, or in a plain folder of `.edat` files, uses copies already decrypted with RPCS3 (`.edat.unedat`), and no longer waits for ever when RPCS3 asks for a file's key.

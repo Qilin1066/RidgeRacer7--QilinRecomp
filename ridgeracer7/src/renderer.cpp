@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -32,6 +33,7 @@
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
 #include "texture_packs.hpp"
+#include "turns.hpp"
 #include "fsr3/fsr3_fg.hpp"
 #include "fsr3/fsr3_inputs.hpp"
 #include "fsr3/fsr3_upscale.hpp"
@@ -886,6 +888,9 @@ struct Renderer {
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
     uint64_t replays = 0;
+    uint64_t not_replayed = 0;  // flips too unlike the last for one
+    uint64_t turned = 0;       // matrices given half a turn in them (turns.hpp), and the least size any of those models would
+    double turned_least = 1;   // have been drawn at halfway number by number
     uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
@@ -2790,6 +2795,10 @@ void renderer_report() {
                        static_cast<unsigned long long>(f.scenes), static_cast<unsigned long long>(f.resets), f.render_w, f.render_h, f.out_w, f.out_h,
                        static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.frames_made));
     }
+    if (g_renderer && g_renderer->replays)
+        qilin::rt::log("renderer: %llu interpolated frames (%llu flips too unlike the last for one); %llu matrices in them turned by half what the game turned them (number by number, the model at its "
+                       "smallest would have shrunk to %.2f of its size)",
+                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
     if (g_renderer) {
         const auto& c = g_renderer->census;
         const auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
@@ -2908,6 +2917,7 @@ struct FrameRecord {
     size_t constant_count = 0;
     uint64_t version = 0;  // the game's constants_version for the last of them
     bool whole = true;     // none left out
+    uint32_t shown = 0;    // the surface its flip showed
     void reset() { count = 0, constant_count = 0, whole = true; }
     Item* add() {
         if (count >= kMostRecorded) return whole = false, nullptr;
@@ -2918,10 +2928,10 @@ struct FrameRecord {
 FrameRecord g_records[2];
 unsigned g_record_now = 0;  // this frame's
 
-uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs) {
+uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, uint32_t surface) {
     uint64_t h = 1469598103934665603ull;
     const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-    mix(vs.address), mix(fs.address), mix(d.color.address), mix(d.primitive), mix(d.first), mix(d.count), mix(d.indices.size());
+    mix(vs.address), mix(fs.address), mix(surface), mix(d.primitive), mix(d.first), mix(d.count), mix(d.indices.size());
     for (uint32_t a = 0; a < 16; ++a)
         if (vs.inputs & (1u << a)) mix(d.attribute_address[a]);
     for (uint32_t u = 0; u < 16; ++u)
@@ -2939,7 +2949,7 @@ void record_draw(const Draw& d, const qilin::rt::TranslatedShader& vs, const qil
     item->clear = false;
     item->draw = d;
     item->draw.vertex_constants = nullptr;  // (given at its replay)
-    item->key = draw_key(d, vs, fs);
+    item->key = draw_key(d, vs, fs, 0);  // (and its surface: replay_frame's kinds)
     // The constants the program reads, copied once for each of the game's versions of them.
     const uint32_t first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
     const uint32_t end = vs.constants_end ? std::min<uint32_t>(vs.constants_end, kVertexConstants) : kVertexConstants;
@@ -2964,19 +2974,49 @@ void record_clear(const Clear& c) {
     if (FrameRecord::Item* item = g_records[g_record_now].add()) item->clear = true, item->cleared = c;
 }
 
+// The constants that are whole matrices by the programs' own names, four columns each: mWV, mWVP, mWorld, mWIT, mShadow,
+// mLight (turns.hpp).
+constexpr uint32_t kMatricesEnd = 24;
+
+// Whether a draw's model has its own origin in it, or no further out than its size: what is turned about that origin (a
+// wheel, a car). What lies far from it (the track, in the world's own coordinates) is seen turning because the camera does,
+// and is nearest its place halfway number by number.
+bool origin_within(const Draw& d) {
+    const uint32_t format = d.attribute_format[0], stride = (format >> 8) & 0xff, step = d.count / 64 + 1, count = (d.count + step - 1) / step;
+    std::array<float, 4 * 64> at;  // (some of its vertices, up to 64 of them; the cars' are halves)
+    if (((format >> 4) & 15) < 3 || d.count == 0 ||
+        !decode_attributes(format, guest_memory() + d.attribute_address[0] + size_t{d.first} * stride, size_t{stride} * step, count, at.data()))
+        return false;
+    std::array<float, 3> low, high;
+    low.fill(std::numeric_limits<float>::max()), high.fill(std::numeric_limits<float>::lowest());
+    for (size_t v = 0; v < count; ++v)
+        for (size_t k = 0; k < 3; ++k) low[k] = std::min(low[k], at[4 * v + k]), high[k] = std::max(high[k], at[4 * v + k]);
+    float size = 0;
+    for (size_t k = 0; k < 3; ++k) size = std::max(size, high[k] - low[k]);
+    for (size_t k = 0; k < 3; ++k)
+        if (!(low[k] <= size && high[k] >= -size)) return false;
+    return true;
+}
+
 // The frame between the last and this one, drawn (true); or not: either not recorded whole, or too little of this one like
 // the last (a new scene, nothing to move halfway).
 bool replay_frame(Renderer& r) {
     FrameRecord& now = g_records[g_record_now];
     const FrameRecord& before = g_records[g_record_now ^ 1];
-    if (!now.whole || !before.whole || now.count == 0 || before.count == 0) return false;
+    if (!now.whole || !before.whole) return false;
+    if (now.count == 0 || before.count == 0) return false;
     // Counterparts: each frame's draws by kind, then order; the nth of a kind in this frame to the nth in the last.
     static std::vector<std::pair<uint64_t, uint32_t>> ours, theirs;
     static std::vector<int32_t> match;
     const auto kinds = [](const FrameRecord& f, std::vector<std::pair<uint64_t, uint32_t>>& out) {
         out.clear();
         for (uint32_t i = 0; i < f.count; ++i)
-            if (!f.items[i].clear) out.emplace_back(f.items[i].key, i);
+            if (!f.items[i].clear) {
+                // (The game shows two surfaces in turn: what it draws on one is the other's counterpart. Told apart, a race's
+                // frame was too unlike the last nineteen times in twenty, and no frame was drawn between them.)
+                const uint32_t surface = f.items[i].draw.color.address;
+                out.emplace_back((f.items[i].key ^ (surface == f.shown ? 1u : surface)) * 1099511628211ull, i);
+            }
         std::ranges::sort(out);
     };
     kinds(now, ours), kinds(before, theirs);
@@ -2987,7 +3027,7 @@ bool replay_frame(Renderer& r) {
         else if (theirs[j].first < ours[i].first) ++j;
         else match[ours[i].second] = static_cast<int32_t>(theirs[j].second), ++matched, ++i, ++j;
     }
-    if (matched * 2 < ours.size()) return false;
+    if (matched * 2 < ours.size()) return ++r.not_replayed, false;
     r.replaying = true;
     ++r.replays;
     // The constants a draw is given: halfway, made again when the pair of versions differs from the draw before's (each
@@ -3011,6 +3051,15 @@ bool replay_frame(Renderer& r) {
                 for (uint32_t c = a.first; c < a.end; ++c)
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
                         halfway[k] = c >= b.first && c < b.end ? 0.5f * (a.values[k] + b.values[k]) : a.values[k];
+                // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
+                for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
+                    if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end) continue;
+                    const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
+                    Turn turn;
+                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn) || !origin_within(d)) continue;
+                    turn_halfway(was, is, turn, halfway.data() + 4 * c);
+                    ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
+                }
             }
         }
         d.vertex_constants = theirs_at >= 0 ? halfway.data() : a.values.data();
@@ -3274,7 +3323,7 @@ void fsr3_keep(Renderer& r, const Draw& d, const qilin::rt::TranslatedShader& vs
     Fsr3State& f = r.fsr3;
     const uint32_t first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
     const uint32_t end = vs.constants_end ? std::min<uint32_t>(vs.constants_end, kVertexConstants) : kVertexConstants;
-    uint64_t key = draw_key(d, vs, fs);
+    uint64_t key = draw_key(d, vs, fs, d.color.address);
     key = (key ^ f.seen[key]++) * 1099511628211ull;
     const auto at = static_cast<uint32_t>(f.now_values.size());
     const float* values = d.vertex_constants + 4 * first;
@@ -4581,6 +4630,7 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         Renderer& r;
         ~Next() { g_record_now ^= 1, g_records[g_record_now].reset(), fsr3_turn(r); }
     } next{r};
+    g_records[g_record_now].shown = address;
     // (FSR 3's scene not ended by a draw after it: ended now.)
     if (r.fsr3.active && r.fsr3.drawn && !r.fsr3.ended) {
         fsr3_end_scene(r);

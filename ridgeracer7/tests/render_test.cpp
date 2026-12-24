@@ -21,6 +21,7 @@
 #include "rsx_state.hpp"
 #include "render_pool.hpp"
 #include "textures.hpp"
+#include "turns.hpp"
 
 namespace {
 
@@ -1139,6 +1140,71 @@ void test_draw_ranges() {
     }
 }
 
+// Halfway between two frames (turns.hpp): a wheel keeps its size, seen through a camera and a lens, whichever way it is scaled;
+// what isn't a turn is left alone.
+using Matrix4 = std::array<double, 16>;  // by rows
+
+Matrix4 product(const Matrix4& a, const Matrix4& b) {
+    Matrix4 m{};
+    for (size_t i = 0; i < 4; ++i)
+        for (size_t j = 0; j < 4; ++j)
+            for (size_t k = 0; k < 4; ++k) m[4 * i + j] += a[4 * i + k] * b[4 * k + j];
+    return m;
+}
+
+std::array<float, 16> columns(const Matrix4& m) {
+    std::array<float, 16> c{};
+    for (size_t i = 0; i < 16; ++i) c[4 * (i % 4) + i / 4] = static_cast<float>(m[i]);
+    return c;
+}
+
+Matrix4 spin(double degrees) {  // about x, a wheel's axle
+    const double a = degrees * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
+    return {1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0, 0, 0, 1};
+}
+
+void test_turns() {
+    const auto yaw = [](double degrees, double x, double y, double z) {
+        const double a = degrees * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
+        return Matrix4{c, 0, s, x, 0, 1, 0, y, -s, 0, c, z, 0, 0, 0, 1};
+    };
+    const Matrix4 lens{1.3, 0, 0, 0, 0, 2.3, 0, 0, 0, 0, -1.001, -0.5, 0, 0, -1, 0};
+    const Matrix4 scale{0.9, 0, 0, 0, 0, 1.4, 0, 0, 0, 0, 1.1, 0, 0, 0, 0, 1};
+    const Matrix4 one = spin(0);
+    for (const Matrix4& outside : {product(lens, yaw(25, 1, -0.5, -8)), yaw(25, 1, -0.5, -8)})  // (mWVP, and mWV or mWorld)
+        for (const Matrix4& shape : {one, scale})
+            for (const double degrees : {5.0, 36.0, 90.0, 125.0, 170.0, -90.0}) {
+                const Matrix4 place = product(outside, shape);
+                const auto was = columns(product(place, spin(10))), is = columns(product(place, spin(10 + degrees)));
+                const auto wanted = columns(product(place, spin(10 + degrees / 2)));
+                std::array<float, 16> halfway{};
+                for (size_t i = 0; i < 16; ++i) halfway[i] = 0.5f * (was[i] + is[i]);
+                rr7::Turn turn;
+                CHECK(rr7::turn_between(was.data(), is.data(), turn));
+                CHECK(std::fabs(turn.cosine - std::cos(degrees * 3.14159265358979 / 180)) < 1e-3);
+                rr7::turn_halfway(was.data(), is.data(), turn, halfway.data());
+                for (size_t i = 0; i < 16; ++i) CHECK(std::fabs(halfway[i] - wanted[i]) < 2e-3f);
+            }
+    const auto turns = [](const Matrix4& a, const Matrix4& b) {
+        const auto was = columns(a), is = columns(b);
+        rr7::Turn turn;
+        return rr7::turn_between(was.data(), is.data(), turn);
+    };
+    CHECK(!turns(yaw(10, 0, 0, 0), yaw(10, 5, 0, 0)));                  // moved, not turned
+    CHECK(!turns(yaw(10, 0, 0, 0), yaw(12, 0, 0, 0)));                  // hardly turned
+    CHECK(!turns(yaw(10, 0, 0, 0), product(yaw(60, 0, 0, 0), scale)));  // resized as well
+    CHECK(!turns(Matrix4{}, yaw(60, 0, 0, 0)));                         // no matrix
+    CHECK(!turns(Matrix4{1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7}, Matrix4{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}));  // other numbers
+    CHECK(!turns(yaw(10, 0, 0, 0), product(yaw(60, 0, 0, 0), Matrix4{-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1})));             // mirrored
+    // Half a revolution: no way round is nearer, and nothing may collapse.
+    const auto was = columns(spin(0)), is = columns(spin(180));
+    std::array<float, 16> halfway{};
+    rr7::Turn turn;
+    CHECK(rr7::turn_between(was.data(), is.data(), turn));
+    rr7::turn_halfway(was.data(), is.data(), turn, halfway.data());
+    CHECK(std::fabs(std::hypot(halfway[5], halfway[6]) - 1) < 1e-3f);
+}
+
 }  // namespace
 
 int main() {
@@ -1169,6 +1235,7 @@ int main() {
     test_provoking();
     test_vertex_constant_packets();
     test_draw_ranges();
+    test_turns();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

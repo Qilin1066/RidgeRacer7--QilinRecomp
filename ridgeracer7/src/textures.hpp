@@ -56,10 +56,13 @@ inline constexpr uint32_t kMostTextureLevels = 16;
 inline constexpr uint32_t kTextureX32Float = 28;
 // How the texels go to the GPU: RGBA8 (decoded on the CPU), native-endian float32 (X32_FLOAT), or as guest memory holds
 // them, where the GPU samples that itself: B8's one byte a texel (as R8), DXT1/3/5's blocks (as BC1 with its 1-bit alpha, BC2,
-// BC3). For those the channel remap is the image view's (texture_components), not applied to the texels.
-enum class TexelForm : uint8_t { rgba8, float32, r8, bc1, bc2, bc3 };
-// The native forms the GPU takes, for texture_layout_validated: B8 as R8, DXT as BC (textureCompressionBC).
-inline constexpr uint32_t kNativeR8 = 1, kNativeBc = 2;
+// BC3), linear A8R8G8B8's bytes as they are (argb8: the image's R, G, B, A hold the texel's A, R, G, B, in a B8G8R8A8 image
+// so that its format tells it from a decoded RGBA8 one). For those the channel remap is the image view's
+// (texture_components), not applied to the texels.
+enum class TexelForm : uint8_t { rgba8, float32, r8, bc1, bc2, bc3, argb8 };
+// The native forms the GPU takes, for texture_layout_validated: B8 as R8, DXT as BC (textureCompressionBC), linear
+// A8R8G8B8 copied (rows put together) rather than each texel's bytes turned round.
+inline constexpr uint32_t kNativeR8 = 1, kNativeBc = 2, kNativeArgb = 4;
 struct TextureLayout {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level

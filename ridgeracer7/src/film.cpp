@@ -1206,8 +1206,11 @@ void write_picture(const AVFrame& p, uint32_t type, uint32_t matrix, uint8_t alp
         if (type == 3) {
             bytes = std::min(room, luma_bytes);
             if (bytes == 0) return;
-            const RendererGuestWrite write(out, bytes);
-            copy_picture_plane(p, 0, width, static_cast<size_t>(bytes), guest_memory() + out);
+            {
+                const RendererGuestWrite write(out, bytes);
+                copy_picture_plane(p, 0, width, static_cast<size_t>(bytes), guest_memory() + out);
+            }
+            renderer_film_picture_written(out, bytes);
             return;
         }
         rows = static_cast<uint32_t>(room / (uint64_t{width} * 4));
@@ -1218,19 +1221,23 @@ void write_picture(const AVFrame& p, uint32_t type, uint32_t matrix, uint8_t alp
     // watched read-only or overlap a surface still on the GPU. Do this outside
     // the decoder's lock.
     if (bytes == 0) return;
-    const RendererGuestWrite write(out, bytes);
-    if (type == 3) {
-        // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
-        uint8_t* to = guest_memory() + out;
-        const uint32_t chroma_width = (width + 1) / 2;
-        const size_t chroma_bytes = size_t{chroma_width} * ((height + 1) / 2);
-        const auto y_bytes = static_cast<size_t>(luma_bytes);
-        copy_picture_plane(p, 0, width, y_bytes, to);
-        copy_picture_plane(p, 1, chroma_width, chroma_bytes, to + y_bytes);
-        copy_picture_plane(p, 2, chroma_width, chroma_bytes, to + y_bytes + chroma_bytes);
-        return;
+    {
+        const RendererGuestWrite write(out, bytes);
+        if (type == 3) {
+            // YUV 4:2:0 planar: Y, then U, then V, rows packed (*U before V as I420 has them: stated, to be held to the picture*).
+            uint8_t* to = guest_memory() + out;
+            const uint32_t chroma_width = (width + 1) / 2;
+            const size_t chroma_bytes = size_t{chroma_width} * ((height + 1) / 2);
+            const auto y_bytes = static_cast<size_t>(luma_bytes);
+            copy_picture_plane(p, 0, width, y_bytes, to);
+            copy_picture_plane(p, 1, chroma_width, chroma_bytes, to + y_bytes);
+            copy_picture_plane(p, 2, chroma_width, chroma_bytes, to + y_bytes + chroma_bytes);
+        } else {
+            to_argb(p, rows, matrix, alpha, guest_memory() + out);
+        }
     }
-    to_argb(p, rows, matrix, alpha, guest_memory() + out);
+    // (Once written: the planes drawn from it are known to have changed without hashing them.)
+    renderer_film_picture_written(out, bytes);
 }
 
 // cellVdecGetPicture(handle, const CellVdecPicFormat* {format, colour matrix, alpha}, buffer): the next picture, converted.

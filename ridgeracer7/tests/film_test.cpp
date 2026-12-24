@@ -26,6 +26,7 @@ size_t page = 0, memory_size = 0;
 uint32_t destination = 0;
 uint64_t capacity = UINT64_MAX, expected_bytes = 0;
 unsigned prepared = 0;
+unsigned announced = 0;  // pictures the renderer was told were written (renderer_film_picture_written)
 std::mutex write_mutex;
 bool no_access = false;
 std::function<void(rr7::Cpu&, uint32_t)> descriptor_hook;
@@ -67,7 +68,7 @@ void protect_output(bool writable) {
 void picture(uint32_t format, uint64_t room = UINT64_MAX, uint32_t width = 64, uint32_t height = 64) {
     using namespace rr7;
     capacity = room;
-    prepared = 0;
+    prepared = 0, announced = 0;
     const uint64_t y_bytes = uint64_t{width} * height, uv_bytes = uint64_t{(width + 1) / 2} * ((height + 1) / 2);
     const uint64_t row_bytes = uint64_t{width} * 4;
     expected_bytes = format == 3 ? y_bytes + 2 * uv_bytes : y_bytes * 4;
@@ -91,6 +92,7 @@ void picture(uint32_t format, uint64_t room = UINT64_MAX, uint32_t width = 64, u
     check(prepared == (expected_bytes != 0 ? 1u : 0u), "native writer must guard nonempty output only");
     check(write_mutex.try_lock(), "native write guard must be released on return");
     write_mutex.unlock();
+    check(announced == prepared, "each picture written is told to the renderer once, after its write");
     check(memory[destination - 1] == 0xcc && memory[destination + expected_bytes] == 0xcc, "output stays within its bounds");
     for (uint64_t i = 0; i < expected_bytes; ++i) {
         const uint8_t expected = format == 3 ? (i < y_bytes ? 16 : 128) : (i % 4 == 0 ? 255 : 0);
@@ -828,6 +830,12 @@ RendererGuestWrite::RendererGuestWrite(uint32_t address, uint64_t bytes) : lock_
     protect_output(true);
 }
 RendererGuestWrite::~RendererGuestWrite() = default;
+void renderer_film_picture_written(uint32_t address, uint64_t bytes) {
+    check(address == destination && bytes == expected_bytes, "the picture's exact range is told to the renderer");
+    check(write_mutex.try_lock(), "the picture is told to the renderer after its native write has ended");
+    write_mutex.unlock();
+    ++announced;
+}
 void become_guest_thread(Cpu&, uint32_t, int32_t) { check(run_decoder_worker, "unexpected guest thread"); }
 void leave_guest_thread() {}
 void call_descriptor(Cpu& cpu, uint32_t function) {

@@ -32,7 +32,7 @@ int g_failures = 0;
         }                                                                \
     } while (0)
 
-constexpr uint32_t kB8 = 1, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8;
+constexpr uint32_t kB8 = 1, kA8R8G8B8 = 5, kDxt1 = 6, kDxt23 = 7, kDxt45 = 8;
 constexpr uint32_t kLinear = 1u << 13;
 constexpr uint32_t kAsStored = 0xaae4;  // each output its own input
 
@@ -134,6 +134,38 @@ void check_layouts() {
             const size_t n = size_t{std::max(1u, l->width >> level)} * std::max(1u, l->height >> level);
             for (size_t i = 0; i < n; ++i) CHECK(out[l->level_offset[level] + i] == expect[rgba->level_offset[level] + 4 * i]);
         }
+    }
+    // Linear A8R8G8B8 copied as it is (argb8): rows put together without the pitch, each texel's bytes A, R, G, B unturned;
+    // through the components (B8G8R8A8's channels), for each remap, exactly the RGBA8 decode with the remap. Swizzled, and not
+    // asked for: decoded as before.
+    for (const uint32_t remap : {0xaae4u, 0xaa1bu, 0xa5e4u, 0x5ae4u, 0x96c6u, 0x0000u, 0x55ffu}) {
+        const auto t = unit(kA8R8G8B8, 7, 5, 1, 36, remap);
+        const auto l = rr7::texture_layout_validated(t, *rr7::texture_extent(t), rr7::kNativeArgb);
+        const auto rgba = rr7::texture_layout(t);
+        CHECK(l && rgba && l->form == rr7::TexelForm::argb8 && l->bytes == 7 * 5 * 4);
+        if (!l || !rgba) continue;
+        const auto guest = guest_bytes(t, l->guest_bytes);
+        std::vector<uint8_t> out(l->bytes), expect(rgba->bytes);
+        rr7::decode_texels(*l, guest.data(), out.data());
+        rr7::decode_texels(*rgba, guest.data(), expect.data());
+        if (remap == kAsStored)
+            for (uint32_t row = 0; row < 5; ++row) CHECK(std::memcmp(out.data() + row * 28, guest.data() + row * 36, 28) == 0);
+        // The image's channels R, G, B, A are a B8G8R8A8 texel's bytes 2, 1, 0, 3.
+        const auto c = rr7::texture_components(*l);
+        static constexpr unsigned kByte[4] = {2, 1, 0, 3};
+        bool same = true;
+        for (size_t i = 0; i < out.size(); i += 4)
+            for (unsigned k = 0; k < 4; ++k) same = same && expect[i + k] == (c[k] < 4 ? out[i + kByte[c[k]]] : c[k] == 4 ? 0 : 255);
+        if (!same) std::printf("A8R8G8B8 remap %04x: the copy and its components (%u %u %u %u) don't give the decode\n", remap, c[0], c[1], c[2], c[3]);
+        CHECK(same);
+    }
+    {
+        const auto swizzled = unit(kA8R8G8B8, 8, 8, 4, 0, kAsStored, false);
+        const auto l = rr7::texture_layout_validated(swizzled, *rr7::texture_extent(swizzled), rr7::kNativeArgb);
+        CHECK(l && l->form == rr7::TexelForm::rgba8);
+        const auto linear = unit(kA8R8G8B8, 7, 5, 1, 36);
+        const auto plain = rr7::texture_layout_validated(linear, *rr7::texture_extent(linear), rr7::kNativeR8 | rr7::kNativeBc);
+        CHECK(plain && plain->form == rr7::TexelForm::rgba8);
     }
     // The components: for remaps reading each channel, zero and one, decoding with the remap gives the decode as stored with
     // the components applied (as the image view applies them to what the GPU decodes).
@@ -269,10 +301,23 @@ void compare(Gpu& g, const char* name, const rr7::TextureUnit& t, uint32_t nativ
     rr7::decode_texels(*l, guest.data(), texels.data());
     rr7::decode_texels(*rgba, guest.data(), expect.data());
     const std::vector<uint8_t> got = upload_and_read(g, *l, format, texels);
-    const bool r8 = l->form == rr7::TexelForm::r8;
+    const bool r8 = l->form == rr7::TexelForm::r8, argb8 = l->form == rr7::TexelForm::argb8;
+    const auto components = rr7::texture_components(*l);
     int worst_colour = 0, worst_alpha = 0;
     uint64_t wrong = 0, transparent = 0;
     for (size_t i = 0; i + 3 < got.size() && i + 3 < expect.size(); i += 4) {
+        if (argb8) {
+            // The B8G8R8A8 image blitted to RGBA8, its channels then taken as the view's components take them: exactly the
+            // decode with the remap.
+            for (unsigned k = 0; k < 4; ++k) {
+                const uint8_t c = components[k];
+                if (expect[i + k] != (c < 4 ? got[i + c] : c == 4 ? 0 : 255)) {
+                    ++wrong;
+                    break;
+                }
+            }
+            continue;
+        }
         if (r8) {
             // R8 blitted to RGBA8: R the byte, G and B 0, A 1 (the view's components aren't the blit's).
             if (got[i] != expect[i] || got[i + 1] != 0 || got[i + 2] != 0 || got[i + 3] != 255) ++wrong;
@@ -288,8 +333,8 @@ void compare(Gpu& g, const char* name, const rr7::TextureUnit& t, uint32_t nativ
         worst_alpha = std::max(worst_alpha, std::abs(int{got[i + 3]} - int{expect[i + 3]}));
     }
     // (3% of the full range and one more step, as the BC formats' decoders are allowed.)
-    const int colour_slack = r8 ? 0 : 9, alpha_slack = l->form == rr7::TexelForm::bc3 ? 9 : 1;
-    const bool ok = !wrong && worst_colour <= colour_slack && worst_alpha <= (r8 ? 0 : alpha_slack);
+    const int colour_slack = r8 || argb8 ? 0 : 9, alpha_slack = l->form == rr7::TexelForm::bc3 ? 9 : 1;
+    const bool ok = !wrong && worst_colour <= colour_slack && worst_alpha <= (r8 || argb8 ? 0 : alpha_slack);
     std::printf("%s %ux%u, %u levels: %s (largest difference colour %d, alpha %d; %llu transparent texels; %llu wrong)\n", name, l->width, l->height,
                 l->levels, ok ? "as the CPU decodes it" : "DIFFERENT", worst_colour, worst_alpha, static_cast<unsigned long long>(transparent),
                 static_cast<unsigned long long>(wrong));
@@ -318,6 +363,9 @@ int main() {
 
     compare(g, "B8 as R8 (linear, pitch 40)", unit(kB8, 33, 17, 1, 40, 0xaaff), rr7::kNativeR8, VK_FORMAT_R8_UNORM);
     compare(g, "B8 as R8 (swizzled)", unit(kB8, 32, 16, 6, 0, 0xaaff, false), rr7::kNativeR8, VK_FORMAT_R8_UNORM);
+    // Linear A8R8G8B8 copied as it is into B8G8R8A8: as stored with a pitch, and with a remap that moves every channel.
+    compare(g, "A8R8G8B8 copied (linear, pitch 132)", unit(kA8R8G8B8, 31, 9, 1, 132), rr7::kNativeArgb, VK_FORMAT_B8G8R8A8_UNORM);
+    compare(g, "A8R8G8B8 copied (remap 1b)", unit(kA8R8G8B8, 16, 8, 1, 64, 0xaa1b), rr7::kNativeArgb, VK_FORMAT_B8G8R8A8_UNORM);
     bool bc = gpu.texture_bc;
     for (const VkFormat f : {VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK}) {
         VkFormatProperties p{};

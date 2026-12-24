@@ -443,6 +443,10 @@ void FrameTimes::report(uint64_t flips) {
                    static_cast<double>(now.arena_kinds[0] - was.arena_kinds[0]) / 1e6 / count, static_cast<double>(now.arena_kinds[1] - was.arena_kinds[1]) / 1e6 / count,
                    static_cast<double>(now.arena_kinds[2] - was.arena_kinds[2]) / 1e6 / count, static_cast<double>(now.arena_kinds[3] - was.arena_kinds[3]) / 1e6 / count,
                    per(now.constant_ns - was.constant_ns), static_cast<double>(now.watched_bytes - was.watched_bytes) / 1e6 / count, each(now.watch_faults - was.watch_faults));
+    qilin::rt::log("frames:   surfaces' images made %.2f (%.2f ms, of which staging buffers %.2f ms), grown %.2f (%.2f ms), flushed for an overlap %.2f (%.2f ms)",
+                   each(now.surface_images - was.surface_images), per(now.surface_image_ns - was.surface_image_ns),
+                   per(now.surface_staging_ns - was.surface_staging_ns), each(now.surface_grows - was.surface_grows), per(now.surface_grow_ns - was.surface_grow_ns),
+                   each(now.overlap_flushes - was.overlap_flushes), per(now.overlap_flush_ns - was.overlap_flush_ns));
     qilin::rt::log("frames:   Vulkan calls a flip: %s", renderer_vulkan_calls(count).c_str());
     qilin::rt::log("frames:   %.1f flushes %.2f ms (waiting for the GPU %.2f; %.1f textures let go, %.2f ms); written back when touched, by the RSX %.1f (%.2f ms), by others %.1f (%.2f ms); GPU %.2f ms",
                    each(now.flushes - was.flushes), per(now.flush_ns - was.flush_ns), per(now.gpu_wait_ns - was.gpu_wait_ns), each(now.evicted - was.evicted),

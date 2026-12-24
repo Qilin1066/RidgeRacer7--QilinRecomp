@@ -818,6 +818,8 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     else if (compressed(out.format) && (native & kNativeBc))
         out.form = out.format == kDxt1 ? TexelForm::bc1 : out.format == kDxt23 ? TexelForm::bc2 : TexelForm::bc3;
     out.linear = (t.format >> 13) & 1;
+    // (Linear only: a swizzled texture's texels still need moving, which the decode does as it turns them.)
+    if (out.format == kA8R8G8B8 && out.linear && (native & kNativeArgb)) out.form = TexelForm::argb8;
     // (Checked by texture_extent.)
     out.width = t.rect >> 16, out.height = t.rect & 0xffff, out.levels = (t.format >> 16) & 0xffff, out.pitch = t.control3 & 0xfffff;
     out.faces = (t.format & 4) ? 6 : 1;
@@ -842,7 +844,7 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
         const uint32_t w = std::max(1u, out.width >> l), h = std::max(1u, out.height >> l);
         out.level_offset[l] = face_bytes;
         switch (out.form) {
-        case TexelForm::rgba8: case TexelForm::float32: face_bytes += size_t{w} * h * 4; break;
+        case TexelForm::rgba8: case TexelForm::float32: case TexelForm::argb8: face_bytes += size_t{w} * h * 4; break;
         // (Each level of a native form begins on 16 bytes: a block's size, a multiple of 4 as copies to images want.)
         case TexelForm::r8: face_bytes += (size_t{w} * h + 15) & ~size_t{15}; break;
         case TexelForm::bc1: face_bytes += size_t{(w + 3) / 4} * ((h + 3) / 4) * 8; face_bytes = (face_bytes + 15) & ~size_t{15}; break;
@@ -858,6 +860,10 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     return out;
 }
 
+// Where a B8G8R8A8 image holding A8R8G8B8's bytes as they are has each of the texel's A, R, G, B: its bytes A, R, G, B are
+// the image's B, G, R, A.
+static constexpr uint8_t kArgbChannel[4] = {2, 1, 0, 3};
+
 std::array<uint8_t, 4> texture_components(const TextureLayout& layout) {
     // pick: an index into {A, R, G, B, 0, 1} of the guest's texel. R8 holds B8's B in its R; BC's R, G, B, A are DXT's.
     std::array<uint8_t, 4> out{};
@@ -865,6 +871,7 @@ std::array<uint8_t, 4> texture_components(const TextureLayout& layout) {
         const uint8_t p = layout.pick[c];
         if (p >= 4) out[c] = p;
         else if (layout.form == TexelForm::r8) out[c] = 0;  // (B8's remap reads only B: texture_layout_validated)
+        else if (layout.form == TexelForm::argb8) out[c] = kArgbChannel[p];
         else out[c] = p == 0 ? 3 : static_cast<uint8_t>(p - 1);
     }
     return out;
@@ -969,6 +976,13 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
                 if (layout.form == TexelForm::r8) {
                     copy_b8_level(level, to, w, h, layout.pitch, layout.linear);
                     at += layout.linear ? size_t{layout.pitch} * h : size_t{w} * h;
+                } else if (layout.form == TexelForm::argb8) {
+                    // (Linear: every level's rows `pitch` apart, as the decode reads them.)
+                    const size_t row = size_t{w} * 4;
+                    if (layout.pitch == row) std::memcpy(to, level, row * h);
+                    else
+                        for (uint32_t y = 0; y < h; ++y) std::memcpy(to + y * row, level + size_t{y} * layout.pitch, row);
+                    at += size_t{layout.pitch} * h;
                 } else {
                     const uint32_t stride = layout.linear && l == 0 ? layout.pitch : 0;
                     at += copy_blocks_level(level, to, w, h, stride, layout.form == TexelForm::bc1 ? 8 : 16);

@@ -191,6 +191,10 @@ void renderer_vertices_read();
 // drawn in it overlaps them (so the bytes land after what was drawn); otherwise textures the batch has read from them
 // are read again at their next use.
 void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why);
+// The film decoder has written a picture to these guest bytes (after its RendererGuestWrite has ended): a texture wholly
+// inside them is decoded at its next use without its bytes being hashed to see that they changed, and watched from then
+// (its pages read-only) so that any other write to it is still seen. Any thread.
+void renderer_film_picture_written(uint32_t address, uint64_t bytes);
 // Host code is about to read or write these guest bytes through the host's system (a file read or write): any surface
 // still to be written back there is written back first, since the system can't take a fault for it as code can.
 void renderer_guest_access(uint32_t address, uint64_t bytes);
@@ -245,6 +249,10 @@ struct RendererTimes {
     std::array<uint64_t, 4> arena_kinds{};  // ...of which vertices, indices, constants, texels
     uint64_t evicted = 0, evict_ns = 0;  // textures let go at flushes (a few a flush, once the cache is past its size), and the time
     uint64_t images = 0, image_ns = 0;  // new textures' images made (vkCreateImage, its memory and view), and the time (part of draw_ns)
+    // Surfaces' images made (the image, a smaller one at a larger render scale, the staging buffer), and the time, of which
+    // the staging buffers'; surfaces grown (the batch flushed and the GPU waited for); flushes for a surface that overlaps
+    // one drawn in the batch: the draw step "surfaces"'s parts.
+    uint64_t surface_images = 0, surface_image_ns = 0, surface_staging_ns = 0, surface_grows = 0, surface_grow_ns = 0, overlap_flushes = 0, overlap_flush_ns = 0;
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();

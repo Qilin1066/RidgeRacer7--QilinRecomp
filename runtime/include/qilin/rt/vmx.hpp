@@ -284,6 +284,8 @@ QILIN_INLINE Vec vsubfp(const Vec& a, const Vec& b) {
 QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return fused_vec(a, c, b, false, false); }
 // vD = -(vA * vC - vB)
 QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return fused_vec(a, c, b, true, true); }
+// vD = vA * vC + (+0), where the lifter knows vB to be a zeroed register.
+QILIN_INLINE Vec vmaddfp_zero(const Vec& a, const Vec& c) { return vmaddfp(a, c, Vec{}); }
 }  // namespace exact
 // ---- the estimates (see the top of the file) ----
 // 1/x. A double holds more than twice a single's digits and two more, so its quotient rounds to the single's correctly.
@@ -405,6 +407,7 @@ QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) {
 QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) {
     return {{nmsub(a.w[0], c.w[0], b.w[0]), nmsub(a.w[1], c.w[1], b.w[1]), nmsub(a.w[2], c.w[2], b.w[2]), nmsub(a.w[3], c.w[3], b.w[3])}};
 }
+QILIN_INLINE Vec vmaddfp_zero(const Vec& a, const Vec& c) { return vmaddfp(a, c, Vec{}); }
 QILIN_INLINE Vec vrefp(const Vec& b) { return {{u(1.0f / f(b.w[0])), u(1.0f / f(b.w[1])), u(1.0f / f(b.w[2])), u(1.0f / f(b.w[3]))}}; }
 QILIN_INLINE Vec vrsqrtefp(const Vec& b) {
     return {{u(1.0f / std::sqrt(f(b.w[0]))), u(1.0f / std::sqrt(f(b.w[1]))), u(1.0f / std::sqrt(f(b.w[2]))), u(1.0f / std::sqrt(f(b.w[3])))}};
@@ -440,81 +443,101 @@ QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) {
 
 // The host's vector unit, where it has one; else the portable twin.
 namespace relaxed {
+// (On the host's own vector type, `Host`, as the lifted code holds a register, and on Vecs round it.)
 #if QILIN_VMX_SSE
-QILIN_INLINE __m128 ps(const Vec& v) { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.w))); }
-QILIN_INLINE Vec vec(__m128 x) {
+using Host = __m128i;
+QILIN_INLINE Host host(const Vec& v) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.w)); }
+QILIN_INLINE Vec words(Host x) {
     Vec r;
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(r.w), _mm_castps_si128(x));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(r.w), x);
     return r;
 }
-QILIN_INLINE Vec vaddfp(const Vec& a, const Vec& b) { return vec(_mm_add_ps(ps(a), ps(b))); }
-QILIN_INLINE Vec vsubfp(const Vec& a, const Vec& b) { return vec(_mm_sub_ps(ps(a), ps(b))); }
+QILIN_INLINE __m128 ps(Host x) { return _mm_castsi128_ps(x); }
+QILIN_INLINE Host bits(__m128 x) { return _mm_castps_si128(x); }
+QILIN_INLINE Host vaddfp(Host a, Host b) { return bits(_mm_add_ps(ps(a), ps(b))); }
+QILIN_INLINE Host vsubfp(Host a, Host b) { return bits(_mm_sub_ps(ps(a), ps(b))); }
 #if defined(__FMA__) || defined(__AVX2__)
-QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(QILIN_VMX_FMA(ps(a), ps(c), ps(b))); }
-QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(_mm_xor_ps(QILIN_VMX_FMS(ps(a), ps(c), ps(b)), _mm_set1_ps(-0.0f))); }
+QILIN_INLINE Host vmaddfp(Host a, Host c, Host b) { return bits(QILIN_VMX_FMA(ps(a), ps(c), ps(b))); }
+QILIN_INLINE Host vnmsubfp(Host a, Host c, Host b) { return bits(_mm_xor_ps(QILIN_VMX_FMS(ps(a), ps(c), ps(b)), _mm_set1_ps(-0.0f))); }
+QILIN_INLINE Host vmaddfp_zero(Host a, Host c) { return vmaddfp(a, c, _mm_setzero_si128()); }
 #else
 // a * c + b (or minus) in doubles, two elements at a time: the product is exact, the sum rounded twice.
 QILIN_INLINE __m128 fused(__m128 a, __m128 c, __m128 b, bool subtract) {
     const __m128d lo = _mm_mul_pd(_mm_cvtps_pd(a), _mm_cvtps_pd(c)), hi = _mm_mul_pd(_mm_cvtps_pd(_mm_movehl_ps(a, a)), _mm_cvtps_pd(_mm_movehl_ps(c, c)));
     const __m128d blo = _mm_cvtps_pd(b), bhi = _mm_cvtps_pd(_mm_movehl_ps(b, b));
     const __m128d slo = subtract ? _mm_sub_pd(lo, blo) : _mm_add_pd(lo, blo), shi = subtract ? _mm_sub_pd(hi, bhi) : _mm_add_pd(hi, bhi);
-    return _mm_movelh_ps(_mm_cvtpd_ps(slo), _mm_cvtpd_ps(shi));
+    // (Not _mm_movelh_ps: MSVC 19.44 drops its first operand where element 0 of the result is then splatted.)
+    return _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(_mm_cvtpd_ps(slo)), _mm_castps_pd(_mm_cvtpd_ps(shi))));
 }
-QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(fused(ps(a), ps(c), ps(b), false)); }
-QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(_mm_xor_ps(fused(ps(a), ps(c), ps(b), true), _mm_set1_ps(-0.0f))); }
+QILIN_INLINE Host vmaddfp(Host a, Host c, Host b) { return bits(fused(ps(a), ps(c), ps(b), false)); }
+QILIN_INLINE Host vnmsubfp(Host a, Host c, Host b) { return bits(_mm_xor_ps(fused(ps(a), ps(c), ps(b), true), _mm_set1_ps(-0.0f))); }
+// a * c + 0, as most of the game's products are written: the exact product rounded once is what a single multiply gives,
+// but for a zero's sign. An exact zero (an operand is one) plus +0 is +0; a product too small for a single rounds to a
+// zero that keeps its sign.
+QILIN_INLINE Host vmaddfp_zero(Host a, Host c) {
+    const __m128 x = ps(a), y = ps(c), product = _mm_mul_ps(x, y), zero = _mm_setzero_ps();
+    const __m128 exact_zero = _mm_and_ps(_mm_cmpeq_ps(product, zero), _mm_or_ps(_mm_cmpeq_ps(x, zero), _mm_cmpeq_ps(y, zero)));
+    return bits(_mm_andnot_ps(exact_zero, product));
+}
 #endif
-QILIN_INLINE Vec vrefp(const Vec& b) { return vec(_mm_div_ps(_mm_set1_ps(1.0f), ps(b))); }
-QILIN_INLINE Vec vrsqrtefp(const Vec& b) { return vec(_mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(ps(b)))); }
+QILIN_INLINE Host vrefp(Host b) { return bits(_mm_div_ps(_mm_set1_ps(1.0f), ps(b))); }
+QILIN_INLINE Host vrsqrtefp(Host b) { return bits(_mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(ps(b)))); }
 // maxps/minps give b for equal operands: of zeros whose signs differ, the sign bits are ANDed (max) or ORed (min).
-QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) {
+QILIN_INLINE Host vmaxfp(Host a, Host b) {
     const __m128 x = ps(a), y = ps(b), same = _mm_cmpeq_ps(x, y);
-    return vec(_mm_or_ps(_mm_andnot_ps(same, _mm_max_ps(x, y)), _mm_and_ps(same, _mm_and_ps(x, y))));
+    return bits(_mm_or_ps(_mm_andnot_ps(same, _mm_max_ps(x, y)), _mm_and_ps(same, _mm_and_ps(x, y))));
 }
-QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) {
+QILIN_INLINE Host vminfp(Host a, Host b) {
     const __m128 x = ps(a), y = ps(b), same = _mm_cmpeq_ps(x, y);
-    return vec(_mm_or_ps(_mm_andnot_ps(same, _mm_min_ps(x, y)), _mm_and_ps(same, _mm_or_ps(x, y))));
+    return bits(_mm_or_ps(_mm_andnot_ps(same, _mm_min_ps(x, y)), _mm_and_ps(same, _mm_or_ps(x, y))));
 }
-QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) { return vec(_mm_cmpeq_ps(ps(a), ps(b))); }
+QILIN_INLINE Host vcmpeqfp(Host a, Host b) { return bits(_mm_cmpeq_ps(ps(a), ps(b))); }
 // cvttps2dq gives 0x80000000 for a NaN and past either end: the top end is turned into 0x7fffffff, a NaN into 0.
-QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) {
+QILIN_INLINE Host vctsxs(Host b, unsigned scale) {
     const __m128 v = _mm_mul_ps(ps(b), _mm_set1_ps(static_cast<float>(uint32_t{1} << scale)));
     const __m128i w = _mm_xor_si128(_mm_cvttps_epi32(v), _mm_castps_si128(_mm_cmpge_ps(v, _mm_set1_ps(2147483648.0f))));
-    return vec(_mm_and_ps(_mm_castsi128_ps(w), _mm_cmpord_ps(v, v)));
+    return _mm_and_si128(w, bits(_mm_cmpord_ps(v, v)));
 }
 #elif QILIN_VMX_NEON
-QILIN_INLINE float32x4_t ps(const Vec& v) { return vreinterpretq_f32_u32(vld1q_u32(v.w)); }
-QILIN_INLINE Vec vec(float32x4_t x) {
-    Vec r;
-    vst1q_u32(r.w, vreinterpretq_u32_f32(x));
-    return r;
-}
-QILIN_INLINE Vec vec(uint32x4_t x) {
+using Host = uint32x4_t;
+QILIN_INLINE Host host(const Vec& v) { return vld1q_u32(v.w); }
+QILIN_INLINE Vec words(Host x) {
     Vec r;
     vst1q_u32(r.w, x);
     return r;
 }
-QILIN_INLINE Vec vaddfp(const Vec& a, const Vec& b) { return vec(vaddq_f32(ps(a), ps(b))); }
-QILIN_INLINE Vec vsubfp(const Vec& a, const Vec& b) { return vec(vsubq_f32(ps(a), ps(b))); }
+QILIN_INLINE float32x4_t ps(Host x) { return vreinterpretq_f32_u32(x); }
+QILIN_INLINE Host bits(float32x4_t x) { return vreinterpretq_u32_f32(x); }
+QILIN_INLINE Host vaddfp(Host a, Host b) { return bits(vaddq_f32(ps(a), ps(b))); }
+QILIN_INLINE Host vsubfp(Host a, Host b) { return bits(vsubq_f32(ps(a), ps(b))); }
 // The host's fused single multiply-add: one rounding, as the guest's.
-QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(vfmaq_f32(ps(b), ps(a), ps(c))); }
-QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(vnegq_f32(vfmaq_f32(vnegq_f32(ps(b)), ps(a), ps(c)))); }
-QILIN_INLINE Vec vrefp(const Vec& b) { return vec(vdivq_f32(vdupq_n_f32(1.0f), ps(b))); }
-QILIN_INLINE Vec vrsqrtefp(const Vec& b) { return vec(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(ps(b)))); }
-QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) {
-    const uint32x4_t x = vld1q_u32(a.w), y = vld1q_u32(b.w), same = vceqq_f32(ps(a), ps(b));
-    return vec(vbslq_u32(same, vandq_u32(x, y), vbslq_u32(vcgtq_f32(ps(a), ps(b)), x, y)));
-}
-QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) {
-    const uint32x4_t x = vld1q_u32(a.w), y = vld1q_u32(b.w), same = vceqq_f32(ps(a), ps(b));
-    return vec(vbslq_u32(same, vorrq_u32(x, y), vbslq_u32(vcltq_f32(ps(a), ps(b)), x, y)));
-}
-QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) { return vec(vceqq_f32(ps(a), ps(b))); }
+QILIN_INLINE Host vmaddfp(Host a, Host c, Host b) { return bits(vfmaq_f32(ps(b), ps(a), ps(c))); }
+QILIN_INLINE Host vnmsubfp(Host a, Host c, Host b) { return bits(vnegq_f32(vfmaq_f32(vnegq_f32(ps(b)), ps(a), ps(c)))); }
+QILIN_INLINE Host vmaddfp_zero(Host a, Host c) { return vmaddfp(a, c, vdupq_n_u32(0)); }
+QILIN_INLINE Host vrefp(Host b) { return bits(vdivq_f32(vdupq_n_f32(1.0f), ps(b))); }
+QILIN_INLINE Host vrsqrtefp(Host b) { return bits(vdivq_f32(vdupq_n_f32(1.0f), vsqrtq_f32(ps(b)))); }
+QILIN_INLINE Host vmaxfp(Host a, Host b) { return vbslq_u32(vceqq_f32(ps(a), ps(b)), vandq_u32(a, b), vbslq_u32(vcgtq_f32(ps(a), ps(b)), a, b)); }
+QILIN_INLINE Host vminfp(Host a, Host b) { return vbslq_u32(vceqq_f32(ps(a), ps(b)), vorrq_u32(a, b), vbslq_u32(vcltq_f32(ps(a), ps(b)), a, b)); }
+QILIN_INLINE Host vcmpeqfp(Host a, Host b) { return vceqq_f32(ps(a), ps(b)); }
 // fcvtzs saturates, and gives 0 for a NaN: the guest's rule.
-QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) {
-    return vec(vreinterpretq_u32_s32(vcvtq_s32_f32(vmulq_f32(ps(b), vdupq_n_f32(static_cast<float>(uint32_t{1} << scale))))));
+QILIN_INLINE Host vctsxs(Host b, unsigned scale) {
+    return vreinterpretq_u32_s32(vcvtq_s32_f32(vmulq_f32(ps(b), vdupq_n_f32(static_cast<float>(uint32_t{1} << scale)))));
 }
+#endif
+#if QILIN_VMX_SSE || QILIN_VMX_NEON
+QILIN_INLINE Vec vaddfp(const Vec& a, const Vec& b) { return words(vaddfp(host(a), host(b))); }
+QILIN_INLINE Vec vsubfp(const Vec& a, const Vec& b) { return words(vsubfp(host(a), host(b))); }
+QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return words(vmaddfp(host(a), host(c), host(b))); }
+QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return words(vnmsubfp(host(a), host(c), host(b))); }
+QILIN_INLINE Vec vmaddfp_zero(const Vec& a, const Vec& c) { return words(vmaddfp_zero(host(a), host(c))); }
+QILIN_INLINE Vec vrefp(const Vec& b) { return words(vrefp(host(b))); }
+QILIN_INLINE Vec vrsqrtefp(const Vec& b) { return words(vrsqrtefp(host(b))); }
+QILIN_INLINE Vec vmaxfp(const Vec& a, const Vec& b) { return words(vmaxfp(host(a), host(b))); }
+QILIN_INLINE Vec vminfp(const Vec& a, const Vec& b) { return words(vminfp(host(a), host(b))); }
+QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) { return words(vcmpeqfp(host(a), host(b))); }
+QILIN_INLINE Vec vctsxs(const Vec& b, unsigned scale) { return words(vctsxs(host(b), scale)); }
 #else
-using portable::vaddfp, portable::vsubfp, portable::vmaddfp, portable::vnmsubfp, portable::vrefp, portable::vrsqrtefp, portable::vmaxfp, portable::vminfp,
+using portable::vaddfp, portable::vsubfp, portable::vmaddfp, portable::vnmsubfp, portable::vmaddfp_zero, portable::vrefp, portable::vrsqrtefp, portable::vmaxfp, portable::vminfp,
     portable::vcmpeqfp, portable::vctsxs;
 #endif
 }  // namespace relaxed
@@ -524,5 +547,150 @@ using namespace exact;
 #else
 using namespace relaxed;
 #endif
+
+// ---- the lifted code's own form of all this: a vector register held in a host's ----
+// A lifted function's vector locals are `Reg`s: the host's vector type itself where the host has byte shuffles, else a
+// Vec. (A Vec is four words in memory to MSVC, which then stores and loads one for nearly every operation, and four
+// words one at a time for a splat, a merge or a shift.) `get` and `put` read and write a register of the Cpu's. The
+// operations have the names and the results of those on Vecs above, bit for bit, in both modes; an immediate is a
+// template argument, as the host's shuffles need it.
+#if QILIN_VMX_SHUFFLE || QILIN_VMX_NEON
+#if QILIN_VMX_SHUFFLE
+using Reg = __m128i;
+QILIN_INLINE Reg get(const Vec& v) { return si(v); }
+QILIN_INLINE void put(Vec& v, Reg x) { _mm_storeu_si128(reinterpret_cast<__m128i*>(v.w), x); }
+QILIN_INLINE Reg every(uint32_t w) { return _mm_set1_epi32(static_cast<int32_t>(w)); }
+QILIN_INLINE Reg load_reg(const uint8_t* at) { return swapped_words(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at))); }
+QILIN_INLINE void store_reg(uint8_t* at, Reg v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(at), swapped_words(v)); }
+QILIN_INLINE Reg consecutive_reg(uint32_t first) { return _mm_add_epi32(every(0x01010101u * first), _mm_set_epi32(0x0C0D0E0F, 0x08090A0B, 0x04050607, 0x00010203)); }
+QILIN_INLINE Reg vand(Reg a, Reg b) { return _mm_and_si128(a, b); }
+QILIN_INLINE Reg vandc(Reg a, Reg b) { return _mm_andnot_si128(b, a); }
+QILIN_INLINE Reg vor(Reg a, Reg b) { return _mm_or_si128(a, b); }
+QILIN_INLINE Reg vxor(Reg a, Reg b) { return _mm_xor_si128(a, b); }
+QILIN_INLINE Reg vnor(Reg a, Reg b) { return _mm_xor_si128(_mm_or_si128(a, b), _mm_set1_epi32(-1)); }
+QILIN_INLINE Reg vsel(Reg a, Reg b, Reg c) { return _mm_or_si128(_mm_andnot_si128(c, a), _mm_and_si128(c, b)); }
+QILIN_INLINE Reg vperm(Reg a, Reg b, Reg c) {  // (as the one on Vecs)
+    const __m128i pick = _mm_xor_si128(_mm_and_si128(c, _mm_set1_epi8(31)), _mm_set1_epi8(3));
+    const __m128i from_a = _mm_shuffle_epi8(a, _mm_add_epi8(pick, _mm_set1_epi8(0x70)));
+    const __m128i from_b = _mm_shuffle_epi8(b, _mm_add_epi8(_mm_xor_si128(pick, _mm_set1_epi8(16)), _mm_set1_epi8(0x70)));
+    return _mm_or_si128(from_a, from_b);
+}
+template <unsigned Word>
+QILIN_INLINE Reg from_word(Reg a, Reg b) {  // four words of a and b end to end, from word 0 to 4
+    if constexpr (Word == 4) return b;
+    else return _mm_alignr_epi8(b, a, 4 * Word);
+}
+template <unsigned Shift>
+QILIN_INLINE Reg vsldoi(Reg a, Reg b) {
+    static_assert(Shift < 16);
+    constexpr unsigned kWord = Shift / 4, kBits = 8 * (Shift % 4);
+    if constexpr (kBits == 0) return from_word<kWord>(a, b);
+    else return _mm_or_si128(_mm_slli_epi32(from_word<kWord>(a, b), static_cast<int>(kBits)), _mm_srli_epi32(from_word<kWord + 1>(a, b), static_cast<int>(32 - kBits)));
+}
+QILIN_INLINE Reg vmrghw(Reg a, Reg b) { return _mm_unpacklo_epi32(a, b); }
+QILIN_INLINE Reg vmrglw(Reg a, Reg b) { return _mm_unpackhi_epi32(a, b); }
+template <unsigned Element>
+QILIN_INLINE Reg vspltw(Reg b) {
+    static_assert(Element < 4);
+    return _mm_shuffle_epi32(b, static_cast<int>(Element * 0x55));
+}
+QILIN_INLINE Reg vadduwm(Reg a, Reg b) { return _mm_add_epi32(a, b); }
+QILIN_INLINE Reg vcmpequw(Reg a, Reg b) { return _mm_cmpeq_epi32(a, b); }
+QILIN_INLINE uint32_t cr6(Reg mask) {  // (of a compare's result: each element all ones or all zeros)
+    const int signs = _mm_movemask_ps(_mm_castsi128_ps(mask));
+    return (signs == 15 ? 8u : 0u) | (signs == 0 ? 2u : 0u);
+}
+#else
+using Reg = uint32x4_t;
+QILIN_INLINE Reg get(const Vec& v) { return vld1q_u32(v.w); }
+QILIN_INLINE void put(Vec& v, Reg x) { vst1q_u32(v.w, x); }
+QILIN_INLINE Reg every(uint32_t w) { return vdupq_n_u32(w); }
+QILIN_INLINE Reg load_reg(const uint8_t* at) { return vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(at))); }
+QILIN_INLINE void store_reg(uint8_t* at, Reg v) { vst1q_u8(at, vrev32q_u8(vreinterpretq_u8_u32(v))); }
+QILIN_INLINE Reg consecutive_reg(uint32_t first) { return get(consecutive(first)); }
+QILIN_INLINE Reg vand(Reg a, Reg b) { return vandq_u32(a, b); }
+QILIN_INLINE Reg vandc(Reg a, Reg b) { return vbicq_u32(a, b); }
+QILIN_INLINE Reg vor(Reg a, Reg b) { return vorrq_u32(a, b); }
+QILIN_INLINE Reg vxor(Reg a, Reg b) { return veorq_u32(a, b); }
+QILIN_INLINE Reg vnor(Reg a, Reg b) { return vmvnq_u32(vorrq_u32(a, b)); }
+QILIN_INLINE Reg vsel(Reg a, Reg b, Reg c) { return vbslq_u32(c, b, a); }
+QILIN_INLINE Reg vperm(Reg a, Reg b, Reg c) {
+    const uint8x16x2_t from = {{vreinterpretq_u8_u32(a), vreinterpretq_u8_u32(b)}};
+    return vreinterpretq_u32_u8(vqtbl2q_u8(from, veorq_u8(vandq_u8(vreinterpretq_u8_u32(c), vdupq_n_u8(31)), vdupq_n_u8(3))));
+}
+template <unsigned Word>
+QILIN_INLINE Reg from_word(Reg a, Reg b) {
+    if constexpr (Word == 4) return b;
+    else return vextq_u32(a, b, Word);
+}
+template <unsigned Shift>
+QILIN_INLINE Reg vsldoi(Reg a, Reg b) {
+    static_assert(Shift < 16);
+    constexpr unsigned kWord = Shift / 4, kBits = 8 * (Shift % 4);
+    if constexpr (kBits == 0) return from_word<kWord>(a, b);
+    else return vorrq_u32(vshlq_n_u32(from_word<kWord>(a, b), kBits), vshrq_n_u32(from_word<kWord + 1>(a, b), 32 - kBits));
+}
+QILIN_INLINE Reg vmrghw(Reg a, Reg b) { return vzip1q_u32(a, b); }
+QILIN_INLINE Reg vmrglw(Reg a, Reg b) { return vzip2q_u32(a, b); }
+template <unsigned Element>
+QILIN_INLINE Reg vspltw(Reg b) {
+    static_assert(Element < 4);
+    return vdupq_laneq_u32(b, Element);
+}
+QILIN_INLINE Reg vadduwm(Reg a, Reg b) { return vaddq_u32(a, b); }
+QILIN_INLINE Reg vcmpequw(Reg a, Reg b) { return vceqq_u32(a, b); }
+QILIN_INLINE uint32_t cr6(Reg mask) { return (vminvq_u32(mask) == 0xffffffffu ? 8u : 0u) | (vmaxvq_u32(mask) == 0 ? 2u : 0u); }
+#endif
+#if QILIN_VMX_SHUFFLE
+QILIN_INLINE Reg vcfsx(Reg b, unsigned scale) {
+    return _mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(b), _mm_set1_ps(1.0f / static_cast<float>(uint32_t{1} << scale))));
+}
+#else
+QILIN_INLINE Reg vcfsx(Reg b, unsigned scale) {
+    return vreinterpretq_u32_f32(vmulq_f32(vcvtq_f32_s32(vreinterpretq_s32_u32(b)), vdupq_n_f32(1.0f / static_cast<float>(uint32_t{1} << scale))));
+}
+#endif
+#if QILIN_FP_EXACT  // (the relaxed mode's take a Reg themselves)
+QILIN_INLINE Vec from_reg(Reg x) {
+    Vec v;
+    put(v, x);
+    return v;
+}
+QILIN_INLINE Reg vaddfp(Reg a, Reg b) { return get(vaddfp(from_reg(a), from_reg(b))); }
+QILIN_INLINE Reg vsubfp(Reg a, Reg b) { return get(vsubfp(from_reg(a), from_reg(b))); }
+QILIN_INLINE Reg vmaddfp(Reg a, Reg c, Reg b) { return get(vmaddfp(from_reg(a), from_reg(c), from_reg(b))); }
+QILIN_INLINE Reg vnmsubfp(Reg a, Reg c, Reg b) { return get(vnmsubfp(from_reg(a), from_reg(c), from_reg(b))); }
+QILIN_INLINE Reg vmaddfp_zero(Reg a, Reg c) { return get(vmaddfp_zero(from_reg(a), from_reg(c))); }
+QILIN_INLINE Reg vrefp(Reg b) { return get(vrefp(from_reg(b))); }
+QILIN_INLINE Reg vrsqrtefp(Reg b) { return get(vrsqrtefp(from_reg(b))); }
+QILIN_INLINE Reg vmaxfp(Reg a, Reg b) { return get(vmaxfp(from_reg(a), from_reg(b))); }
+QILIN_INLINE Reg vminfp(Reg a, Reg b) { return get(vminfp(from_reg(a), from_reg(b))); }
+QILIN_INLINE Reg vcmpeqfp(Reg a, Reg b) { return get(vcmpeqfp(from_reg(a), from_reg(b))); }
+QILIN_INLINE Reg vctsxs(Reg b, unsigned scale) { return get(vctsxs(from_reg(b), scale)); }
+#endif
+#else
+using Reg = Vec;
+QILIN_INLINE Reg get(const Vec& v) { return v; }
+QILIN_INLINE void put(Vec& v, const Reg& x) { v = x; }
+QILIN_INLINE Reg every(uint32_t w) { return {{w, w, w, w}}; }
+QILIN_INLINE Reg load_reg(const uint8_t* at) { return lvx(at, 0u); }
+QILIN_INLINE void store_reg(uint8_t* at, const Reg& v) { stvx(at, 0u, v); }
+QILIN_INLINE Reg consecutive_reg(uint32_t first) { return consecutive(first); }
+template <unsigned Shift>
+QILIN_INLINE Reg vsldoi(const Reg& a, const Reg& b) { return vsldoi(a, b, Shift); }
+template <unsigned Element>
+QILIN_INLINE Reg vspltw(const Reg& b) { return vspltw(b, Element); }
+#endif
+// lvx, and both at a register and a displacement that is a multiple of 16 (so that it may be added after the low bits
+// are cut off): not wrapped to 32 bits again, as cpu.hpp's place() has it, so that the host's compiler sees which two
+// are one place.
+QILIN_INLINE Reg lvx_reg(const uint8_t* m, uint32_t ea) { return load_reg(m + (ea & ~15u)); }
+QILIN_INLINE Reg lvx_reg(const uint8_t* m, uint64_t base, int32_t disp) { return load_reg(m + (static_cast<uint32_t>(base) & ~15u) + disp); }
+QILIN_INLINE void stvx(uint8_t* m, uint64_t base, int32_t disp, Reg v) { store_reg(m + (static_cast<uint32_t>(base) & ~15u) + disp, v); }
+#if QILIN_VMX_SHUFFLE || QILIN_VMX_NEON
+QILIN_INLINE void stvx(uint8_t* m, uint32_t ea, Reg v) { store_reg(m + (ea & ~15u), v); }
+#endif
+QILIN_INLINE Reg lvsl_reg(uint32_t ea) { return consecutive_reg(ea & 15); }
+QILIN_INLINE Reg lvsr_reg(uint32_t ea) { return consecutive_reg(16 - (ea & 15)); }
 
 }  // namespace qilin::rt::vmx

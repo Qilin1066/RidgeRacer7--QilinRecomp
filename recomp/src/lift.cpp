@@ -392,6 +392,151 @@ private:
             }
             text_[k] = std::move(line);
         }
+        return known_addresses();
+    }
+
+    // ---- what is known of the registers at each instruction, whatever way led there ----
+    //
+    // Compiled guest code makes nearly every address anew: `li r0,880; stvx v21,r1,r0`, `addi r9,r1,272; lvx v0,0,r9`,
+    // `clrldi r9,r9,32; lwz r0,4(r9)`. Taken as written, each access has an address of its own to the host's compiler,
+    // which must add it up, and can't tell that two are one place (a vector kept in the stack frame and read back) or
+    // two (a store there, and a load from the matrix beside it). So each is written from the register it was made of and
+    // a displacement, where that is the same on every way to it and the register hasn't changed since.
+    //
+    // Only the low 32 bits are spoken of: all that an address uses. The sum isn't wrapped to 32 bits again, for
+    // cpu.hpp's place() and its reason, so displacements are kept to the 16 signed bits it allows.
+    struct Low {
+        enum Kind : uint8_t { kUnknown, kConstant, kFrom } kind = kUnknown;  // `plus`; the register `reg`'s value and `plus`
+        unsigned reg = 0;
+        int32_t plus = 0;
+        bool operator==(const Low&) const = default;
+    };
+    struct Known {
+        std::array<Low, 32> low{};
+        uint32_t zeroed = 0;  // the vector registers that hold zero
+    };
+    // `x` and a displacement, in terms of what `x`'s register was made of; or unknown.
+    Low sum(Low x, int64_t plus) const {
+        if (x.kind == Low::kFrom && known_ && known_->low[x.reg].kind != Low::kUnknown) {
+            const Low of = known_->low[x.reg];
+            if (of.kind == Low::kFrom || x.plus == 0) x = {of.kind, of.reg, of.plus + x.plus};
+        }
+        const int64_t all = int64_t{x.plus} + plus;
+        if (x.kind == Low::kUnknown || all < -32768 || all > 32767) return {};
+        x.plus = static_cast<int32_t>(all);
+        return x;
+    }
+    // rA + rB, where one of them is a known constant.
+    Low added(unsigned a, unsigned b) const {
+        const Low y = sum({Low::kFrom, b, 0}, 0);
+        const Low x = sum({Low::kFrom, a, 0}, 0);
+        if (y.kind == Low::kConstant && x.kind != Low::kConstant) return sum({Low::kFrom, a, 0}, y.plus);
+        if (x.kind == Low::kConstant && y.kind != Low::kConstant) return sum({Low::kFrom, b, 0}, x.plus);
+        return {};
+    }
+    // An indexed access's address: rA|0 + rB. (Only there does r0 as rA mean zero: `add r0,r0,r6` adds r0.)
+    Low indexed(unsigned a, unsigned b) const { return a ? added(a, b) : sum({Low::kFrom, b, 0}, 0); }
+    // What instruction `k` leaves known.
+    void leaves_known(size_t k, Known& s) {
+        const Insn& in = f_.insns[k].second;
+        const unsigned d = in.rd(), a = in.ra(), b = in.rb();
+        // A call may change any register, and what is read again after it is the Cpu's.
+        if (text_[k].find("@L") != std::string::npos) {
+            s = {};
+            return;
+        }
+        for (const auto& [before, code] : f_.host_before)  // (it runs first, and may change some)
+            if (before == f_.insns[k].first) forget(s, assigned(code));
+        Low made;
+        unsigned to = 32;
+        known_ = &s;
+        if (in.op == Op::addi) {
+            to = d;
+            made = a ? sum({Low::kFrom, a, 0}, in.simm()) : Low{Low::kConstant, 0, in.simm()};
+        } else if (in.op == Op::add && d != 1) {
+            to = d;
+            made = added(a, b);
+        } else if (in.op == Op::or_ && d == b) {
+            to = a;
+            made = sum({Low::kFrom, d, 0}, 0);
+        } else if (in.op == Op::rldicl && in.sh6() == 0 && in.mb6() <= 32) {  // (clrldi: the low word as it was)
+            to = a;
+            made = sum({Low::kFrom, d, 0}, 0);
+        }
+        known_ = nullptr;
+        const bool zero = (in.op == Op::vxor && a == b) || (in.op == Op::vor && a == b && ((s.zeroed >> a) & 1u) != 0);
+        const Slots& changed = known_defs_[k];
+        forget(s, changed);
+        if (zero) s.zeroed |= 1u << d;
+        if (to < 32 && !(made.kind == Low::kFrom && changed[made.reg])) s.low[to] = made;
+    }
+    static void forget(Known& s, const Slots& changed) {
+        for (unsigned n = 0; n < 32; ++n) {
+            if (changed[kVrAt + n]) s.zeroed &= ~(1u << n);
+            if (!changed[n]) continue;
+            s.low[n] = {};
+            for (Low& x : s.low)
+                if (x.kind == Low::kFrom && x.reg == n) x = {};
+        }
+    }
+    bool host_code_at(uint32_t a) const {
+        return std::ranges::any_of(f_.host_before, [&](const auto& code) { return code.first == a; });
+    }
+    // To a fixed point over the function, from everything known down; then the accesses' texts again with it.
+    bool known_addresses() {
+        const size_t n = f_.insns.size();
+        if (!n || f_.keep_pc) return true;
+        known_defs_.resize(n);
+        for (size_t k = 0; k < n; ++k) known_defs_[k] = assigned(text_[k]);
+        std::vector<Known> in(n);
+        std::vector<bool> reached(n), queued(n);
+        std::vector<size_t> work;
+        const auto enter = [&](size_t k) {
+            reached[k] = true;
+            if (!queued[k]) queued[k] = true, work.push_back(k);
+        };
+        for (const uint32_t pad : f_.landing_pads) enter(index(pad));
+        enter(0);
+        while (!work.empty()) {
+            const size_t k = work.back();
+            work.pop_back();
+            queued[k] = false;
+            Known s = in[k];
+            leaves_known(k, s);
+            for (const size_t to : successors(k)) {
+                if (to >= n) {
+                    error_ = "a branch to an instruction that isn't there (a fault in the lifter)";
+                    return false;
+                }
+                Known met = in[to];
+                if (!reached[to]) {
+                    met = s;
+                } else {
+                    for (unsigned r = 0; r < 32; ++r)
+                        if (met.low[r] != s.low[r]) met.low[r] = {};
+                    met.zeroed &= s.zeroed;
+                    if (met.low == in[to].low && met.zeroed == in[to].zeroed) continue;
+                }
+                in[to] = met;
+                enter(to);
+            }
+        }
+        for (size_t k = 0; k < n; ++k) {
+            const auto& [a, op] = f_.insns[k];
+            if (!reached[k] || text_[k].find('@') != std::string::npos || host_code_at(a)) continue;
+            const bool access = text_[k].find("(m, ") != std::string::npos;
+            if (!access && !(op.op == Op::vmaddfp && in[k].zeroed)) continue;
+            if (access && text_[k].find("return;") != std::string::npos) continue;
+            known_ = &in[k];
+            zeroed_ = in[k].zeroed;
+            k_ = k;
+            std::string line;
+            const bool ok = insn(a, op, line);
+            known_ = nullptr;
+            zeroed_ = 0;
+            if (!ok) return false;
+            text_[k] = std::move(line);
+        }
         return true;
     }
 
@@ -468,7 +613,7 @@ private:
         for (const unsigned n : gprs_) p += std::format("    uint64_t r{0} = c.r[{0}];\n", n);
         for (const unsigned n : crs_) p += std::format("    uint32_t cr{0} = (c.cr >> {1}) & 15u;\n", n, 28 - 4 * n);
         for (const unsigned n : fprs_) p += std::format("    double f{0} = c.f[{0}];\n", n);
-        for (const unsigned n : vrs_) p += std::format("    Vec v{0} = c.v[{0}];\n", n);
+        for (const unsigned n : vrs_) p += std::format("    vmx::Reg v{0} = vmx::get(c.v[{0}]);\n", n);
         if (specials_.contains("lr")) p += "    uint64_t lr = c.lr;\n";
         if (specials_.contains("ctr")) p += "    uint64_t ctr = c.ctr;\n";
         if (specials_.contains("so")) p += "    uint32_t so = c.xer_so;\n";
@@ -686,6 +831,23 @@ private:
     size_t index(uint32_t a) const {
         return static_cast<size_t>(std::ranges::lower_bound(f_.insns, a, {}, &std::pair<uint32_t, Insn>::first) - f_.insns.begin());
     }
+    // Where execution may go from an instruction, within the function.
+    std::vector<size_t> successors(size_t k) const {
+        const size_t n = f_.insns.size();
+        const auto& [a, in] = f_.insns[k];
+        std::vector<size_t> next;
+        if (const auto it = tables_.find(a); it != tables_.end()) {
+            for (const uint32_t t : it->second->targets) next.push_back(index(t));
+        } else if (const InlineCopy* const copy = copy_for(a)) {
+            next.push_back(index(copy->at));
+        } else {
+            if (!terminator(in) && k + 1 < n && f_.insns[k + 1].first == a + 4) next.push_back(k + 1);
+            const bool branch = in.op == Op::b || in.op == Op::bc, leaves = in.op == Op::bclr || in.op == Op::bcctr;
+            if (branch && !in.lk() && goes_to(a, in).inside) next.push_back(index(goes_to(a, in).to));
+            else if ((branch || leaves) && !in.lk() && goes_back(a)) next.push_back(index(goes_back(a)));
+        }
+        return next;
+    }
     // Successors, and each instruction's text cut at its sync sites (what each piece reads and assigns).
     bool cut() {
         const size_t n = f_.insns.size();
@@ -696,17 +858,8 @@ private:
         std::vector<Locals>& assigns = assigns_;
         assigns.assign(n, {});
         for (size_t k = 0; k < n; ++k) {
-            const auto& [a, in] = f_.insns[k];
-            if (const auto it = tables_.find(a); it != tables_.end()) {
-                for (const uint32_t t : it->second->targets) succ[k].push_back(index(t));
-            } else if (const InlineCopy* const copy = copy_for(a)) {
-                succ[k].push_back(index(copy->at));
-            } else {
-                if (!terminator(in) && k + 1 < n && f_.insns[k + 1].first == a + 4) succ[k].push_back(k + 1);
-                const bool branch = in.op == Op::b || in.op == Op::bc, leaves = in.op == Op::bclr || in.op == Op::bcctr;
-                if (branch && !in.lk() && goes_to(a, in).inside) succ[k].push_back(index(goes_to(a, in).to));
-                else if ((branch || leaves) && !in.lk() && goes_back(a)) succ[k].push_back(index(goes_back(a)));
-            }
+            const uint32_t a = f_.insns[k].first;
+            succ[k] = successors(k);
             const std::string_view t = text_[k];
             for (const auto& [before, code] : f_.host_before)  // (what the host's code there reads is read)
                 if (before == a) events[k].push_back({-1, assigned(code), used(code)});
@@ -993,7 +1146,7 @@ private:
             for (const unsigned n : fprs_)
                 if (d[kFprAt + n]) s += std::format("c.f[{0}] = f{0}; ", n);
             for (const unsigned n : vrs_)
-                if (d[kVrAt + n]) s += std::format("c.v[{0}] = v{0}; ", n);
+                if (d[kVrAt + n]) s += std::format("vmx::put(c.v[{0}], v{0}); ", n);
             uint32_t keep = 0xFFFFFFFFu;
             std::string merged;
             for (const unsigned n : crs_)
@@ -1031,7 +1184,7 @@ private:
             for (const unsigned n : fprs_)
                 if (d[kFprAt + n]) s += std::format("f{0} = c.f[{0}]; ", n);
             for (const unsigned n : vrs_)
-                if (d[kVrAt + n]) s += std::format("v{0} = c.v[{0}]; ", n);
+                if (d[kVrAt + n]) s += std::format("v{0} = vmx::get(c.v[{0}]); ", n);
             for (const unsigned n : crs_)
                 if (d[kCrAt + n]) s += std::format("cr{0} = (c.cr >> {1}) & 15u; ", n, 28 - 4 * n);
             for (unsigned n = 0; n < 8; ++n)
@@ -1174,7 +1327,22 @@ private:
         const auto addr = [](const std::string& ea) { return std::format("static_cast<uint32_t>({})", ea); };
         // Loads: `wrap` turns what was read into the register's value ("{}" is the read).
         // With a displacement (_d), the base register and the displacement apart: cpu.hpp's read32(m, base, disp).
-        const auto place = [&](int32_t disp) { return a ? std::format("{}, {}", R(a), disp) : addr(imm64(disp)); };
+        // (From the register it was made of, where that is known: known_addresses.)
+        const auto place = [&](int32_t disp) {
+            if (!a) return addr(imm64(disp));
+            const Low from = sum({Low::kFrom, a, 0}, disp);
+            return from.kind == Low::kFrom ? std::format("{}, {}", R(from.reg), from.plus) : std::format("{}, {}", R(a), disp);
+        };
+        // Of two registers: the one and a displacement where the other's value is known, else their sum as an address.
+        const auto place_x = [&] {
+            const Low from = indexed(a, b);
+            return from.kind == Low::kFrom ? std::format("{}, {}", R(from.reg), from.plus) : addr(ea_x());
+        };
+        // For a vector, whose address loses its low four bits after the sum: only a displacement that has none.
+        const auto place_v = [&] {
+            const Low from = indexed(a, b);
+            return from.kind == Low::kFrom && from.plus % 16 == 0 ? std::format("{}, {}", R(from.reg), from.plus) : addr(ea_x());
+        };
         const auto moved = [&](int32_t disp) { return std::format("{0} = {0}{1};", R(a), plus(disp)); };
         const auto load_d = [&](const char* read, int32_t disp, bool update, const char* wrap = "$") {
             const std::string value = fill(wrap, std::format("{}({}, {})", read, mem(), place(disp)));
@@ -1189,14 +1357,14 @@ private:
                 line(std::format("{{ const uint64_t ea = {}; {} = {}; {} = ea; }}", ea, R(d),
                                  fill(wrap, std::format("{}({}, static_cast<uint32_t>(ea))", read, mem())), R(a)));
             } else {
-                const std::string value = std::format("{}({}, {})", read, mem(), addr(ea));
+                const std::string value = std::format("{}({}, {})", read, mem(), place_x());
                 line(std::format("{} = {};", R(d), fill(wrap, value)));
             }
         };
         const auto store = [&](const char* write, const std::string& ea, bool update, const char* wrap = "$") {
             const std::string value = fill(wrap, R(d));
             if (update) line(std::format("{{ const uint64_t ea = {}; {}({}, static_cast<uint32_t>(ea), {}); {} = ea; }}", ea, write, mem(), value, R(a)));
-            else line(std::format("{}({}, {}, {});", write, mem(), addr(ea), value));
+            else line(std::format("{}({}, {}, {});", write, mem(), place_x(), value));
         };
         const char* const kSext8 = "static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>($)))";
         const char* const kSext16 = "static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>($)))";
@@ -1221,13 +1389,13 @@ private:
             else line(std::format("if (trap_on({}u, {}, {})) {{ {} c.hooks->trap(c, {}, \"trap\"); return; }}", d, x, y, leave, hex32(real(pc))));
         };
         // Floating-point loads, stores and operations: the helpers are cpu.hpp's fp:: functions.
-        const auto fload = [&](const char* read, const std::string& ea, bool update, const char* wrap) {
+        const auto fload = [&](const char* read, const std::string& ea, bool update, const char* wrap, bool distance = false) {
             if (update) line(std::format("{{ const uint64_t ea = {}; {} = {}; {} = ea; }}", ea, F(d), fill(wrap, std::format("{}({}, static_cast<uint32_t>(ea))", read, mem())), R(a)));
-            else line(std::format("{} = {};", F(d), fill(wrap, std::format("{}({}, {})", read, mem(), addr(ea)))));
+            else line(std::format("{} = {};", F(d), fill(wrap, std::format("{}({}, {})", read, mem(), distance ? addr(ea) : place_x()))));
         };
         const auto fstore = [&](const char* write, const std::string& ea, bool update, const char* wrap) {
             if (update) line(std::format("{{ const uint64_t ea = {}; {}({}, static_cast<uint32_t>(ea), {}); {} = ea; }}", ea, write, mem(), fill(wrap, F(d)), R(a)));
-            else line(std::format("{}({}, {}, {});", write, mem(), addr(ea), fill(wrap, F(d))));
+            else line(std::format("{}({}, {}, {});", write, mem(), place_x(), fill(wrap, F(d))));
         };
         const auto fload_d = [&](const char* read, int32_t disp, bool update, const char* wrap) {
             const std::string s = std::format("{} = {};", F(d), fill(wrap, std::format("{}({}, {})", read, mem(), place(disp))));
@@ -1456,7 +1624,7 @@ private:
 
         // ---------------------------------------------------------------- floating point (cpu.hpp's fp::)
         case Op::lfs:
-            if (std::ranges::find(f_.rr7_distance_loads, pc) != f_.rr7_distance_loads.end()) fload("rr7::read_draw_distance", ea_d(in.simm()), false, "fp::load_single($)");
+            if (std::ranges::find(f_.rr7_distance_loads, pc) != f_.rr7_distance_loads.end()) fload("rr7::read_draw_distance", ea_d(in.simm()), false, "fp::load_single($)", true);
             else fload_d("read32", in.simm(), false, "fp::load_single($)");
             return true;
         case Op::lfsu: fload_d("read32", in.simm(), true, "fp::load_single($)"); return true;
@@ -1519,14 +1687,17 @@ private:
             return true;
 
         // ---------------------------------------------------------------- VMX (vmx.hpp)
-        case Op::lvx: line(std::format("{} = vmx::lvx({}, {});", V(d), mem(), addr(ea_x()))); return true;
-        case Op::stvx: line(std::format("vmx::stvx({}, {}, {});", mem(), addr(ea_x()), V(d))); return true;
-        case Op::lvsl: line(std::format("{} = vmx::lvsl({});", V(d), addr(ea_x()))); return true;
-        case Op::lvsr: line(std::format("{} = vmx::lvsr({});", V(d), addr(ea_x()))); return true;
+        case Op::lvx: line(std::format("{} = vmx::lvx_reg({}, {});", V(d), mem(), place_v())); return true;
+        case Op::stvx: line(std::format("vmx::stvx({}, {}, {});", mem(), place_v(), V(d))); return true;
+        case Op::lvsl: line(std::format("{} = vmx::lvsl_reg({});", V(d), addr(ea_x()))); return true;
+        case Op::lvsr: line(std::format("{} = vmx::lvsr_reg({});", V(d), addr(ea_x()))); return true;
         case Op::vand: vx2("vand"); return true;
         case Op::vandc: vx2("vandc"); return true;
         case Op::vor: vx2("vor"); return true;
-        case Op::vxor: vx2("vxor"); return true;
+        case Op::vxor:  // (of a register with itself: zero, whatever it held, and so not a read of it)
+            if (a == b) line(std::format("{} = vmx::every(0u);", V(d)));
+            else vx2("vxor");
+            return true;
         case Op::vnor: vx2("vnor"); return true;
         case Op::vmrghw: vx2("vmrghw"); return true;
         case Op::vmrglw: vx2("vmrglw"); return true;
@@ -1539,11 +1710,14 @@ private:
         case Op::vcmpeqfp: vx2("vcmpeqfp", true); return true;
         case Op::vsel: line(std::format("{} = vmx::vsel({}, {}, {});", V(d), V(a), V(b), V(in.rc_reg()))); return true;
         case Op::vperm: line(std::format("{} = vmx::vperm({}, {}, {});", V(d), V(a), V(b), V(in.rc_reg()))); return true;
-        case Op::vsldoi: line(std::format("{} = vmx::vsldoi({}, {}, {}u);", V(d), V(a), V(b), in.shb())); return true;
-        case Op::vmaddfp: line(std::format("{} = vmx::vmaddfp({}, {}, {});", V(d), V(a), V(in.rc_reg()), V(b))); return true;
+        case Op::vsldoi: line(std::format("{} = vmx::vsldoi<{}>({}, {});", V(d), in.shb(), V(a), V(b))); return true;
+        case Op::vmaddfp:
+            if (zeroed_ & (1u << b)) line(std::format("{} = vmx::vmaddfp_zero({}, {});", V(d), V(a), V(in.rc_reg())));
+            else line(std::format("{} = vmx::vmaddfp({}, {}, {});", V(d), V(a), V(in.rc_reg()), V(b)));
+            return true;
         case Op::vnmsubfp: line(std::format("{} = vmx::vnmsubfp({}, {}, {});", V(d), V(a), V(in.rc_reg()), V(b))); return true;
-        case Op::vspltw: line(std::format("{} = vmx::vspltw({}, {}u);", V(d), V(b), a & 3)); return true;
-        case Op::vspltisw: line(std::format("{} = vmx::vspltisw({});", V(d), in.vsimm())); return true;
+        case Op::vspltw: line(std::format("{} = vmx::vspltw<{}>({});", V(d), a & 3, V(b))); return true;
+        case Op::vspltisw: line(std::format("{} = vmx::every({});", V(d), hex32(static_cast<uint32_t>(in.vsimm())))); return true;
         case Op::vrefp: line(std::format("{} = vmx::vrefp({});", V(d), V(b))); return true;
         case Op::vrsqrtefp: line(std::format("{} = vmx::vrsqrtefp({});", V(d), V(b))); return true;
         case Op::vcfsx: line(std::format("{} = vmx::vcfsx({}, {}u);", V(d), V(b), a)); return true;
@@ -1714,6 +1888,9 @@ private:
     std::vector<Locals> assigns_;                 // what each instruction assigns
     std::vector<Locals> site_write_, site_read_;  // what each sync site writes back (of what has changed) and reads again
     unsigned narrowed_ = 0;                       // calls whose sync the callee's effects narrowed
+    const Known* known_ = nullptr;                // what is known where the instruction being emitted stands, once it is
+    uint32_t zeroed_ = 0;                         // ... and the vector registers that hold zero there
+    std::vector<Locals> known_defs_;              // what each instruction assigns, before that
     bool memory_ = false;
     size_t k_ = 0;                                // the instruction being emitted
     std::set<uint32_t> present_, labels_, loop_heads_;

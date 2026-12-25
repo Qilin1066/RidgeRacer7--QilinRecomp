@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -248,6 +249,8 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out = 0);
 uint32_t spurs_port_queue(uint32_t spurs, uint32_t port);
 void spurs_task_exited(const SpuTaskSetup& task, uint32_t status);
 void spurs_task_wait_signal(const SpuTaskSetup& task);
+// How long cellSpursCreateTask waits for a free id in a full taskset before it answers AGAIN (5 s; tests shorten it).
+void spurs_set_full_wait(std::chrono::milliseconds wait);
 // Woken whenever an SPU program's atomic put succeeds (with spu_atomic_mutex), for native code waiting on a line to change.
 std::condition_variable& spu_atomic_changed();
 // Called (without the lock) after each atomic put an SPU program makes, with the line's address: how SPURS sees what the

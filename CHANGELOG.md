@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- A game that gets ahead of its SPU work no longer stops: on a slow or hot phone the course select piled up more than 32 SPU tasks at once and the game closed with "a 33rd task" (#42, "crashes only when not screen recording"). v0.17.7 made room for 128; now a new task waits for one of them to end instead of being refused, and the log says when that happens.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

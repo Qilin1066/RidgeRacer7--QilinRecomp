@@ -1,5 +1,6 @@
 // Exercise task allocation and the SPU atomic-put callback with a worker that holds tasks open.
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
@@ -152,9 +153,27 @@ int main() {
         check(launches.size() == id + 1 && launches.back().id == id && launches.back().image == kElf, "launch each PPU task once");
     }
     check(launches.front().r3[0] == 0x10203040u, "an argument overlapping its task record survives initialization");
+    // Full (GitHub issue 42): a new task waits for one to end, and takes its id; refused (AGAIN) only if none ends in time.
+    rr7::spurs_set_full_wait(std::chrono::seconds(30));
+    {
+        std::thread ender([ending = launches[5]] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            rr7::spurs_task_exited(ending, 0);
+        });
+        check(create_task() == rr7::kOk && rr7::load32(kIdOut) == 5 && launches.size() == kTaskCount + 1 && launches.back().id == 5,
+              "a full taskset's new task waits for one to end and takes its id");
+        ender.join();
+    }
+    launches[5] = launches.back();
+    launches.pop_back();
+    rr7::spurs_set_full_wait(std::chrono::milliseconds(20));
     rr7::store32(kIdOut, 0xfeedu);
     check(create_task() == 0x80410901u && rr7::load32(kIdOut) == 0xfeedu && launches.size() == kTaskCount,
-          "a full taskset returns AGAIN without writing an ID or launching work");
+          "a full taskset none of whose tasks ends returns AGAIN without writing an ID or launching work");
+    {
+        const std::lock_guard lock(join_mutex);
+        join_waiting = false;  // (the waits above gave the core up: the join below is told apart by this)
+    }
 
     constexpr std::array high_ids{32u, 64u, 127u};
     for (const uint32_t id : high_ids) {

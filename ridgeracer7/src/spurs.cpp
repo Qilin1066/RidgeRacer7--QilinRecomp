@@ -7,6 +7,7 @@
 // what it runs is the game's own SPU programs, lifted.
 #include <array>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,7 @@ struct Taskset {
     bool shut_down = false;
     bool joining = false;
     uint32_t most_logged = 0;  // the most tasks at once already said in the log (note_crowd)
+    uint64_t full_waits = 0;   // new tasks that waited for a free id (cellSpursCreateTask), for the log
 };
 
 // A taskset's first 128 bytes, as the SDK's code in the tasks reads and changes them (docs/runtime.md): masks of one bit a
@@ -91,6 +93,8 @@ void set_task_bit(uint32_t taskset, uint32_t mask, uint32_t id, bool on) {
     b = on ? static_cast<uint8_t>(b | bit) : static_cast<uint8_t>(b & ~bit);
 }
 std::condition_variable g_changed;  // a task exited (under g_mutex)
+// How long a new task waits for a free id in a full taskset before it is refused (cellSpursCreateTask; tests shorten it).
+std::chrono::milliseconds g_full_wait{5000};
 // An SPU program's atomic put to a taskset's line (watch_atomic_put), with spu_atomic_mutex: what a task waiting to be
 // signalled waits for, since only such a put sets its signalled bit. (Not spu_atomic_changed, which every atomic put to
 // any line wakes: every waiting task would wake for each.)
@@ -334,24 +338,46 @@ void cellSpursCreateTask(Cpu& c) {
     }
     uint32_t id = 0;
     {
-        const std::lock_guard lock(g_mutex);
+        Blocking blocking;  // (the core token while it waits for a free id: the tasks that end may need it)
+        std::unique_lock lock(g_mutex);
+        const auto deadline = std::chrono::steady_clock::now() + g_full_wait;
+        bool waited = false;
+        std::unique_lock<std::mutex> atomic;
+        for (;;) {
+            const auto it = g_tasksets.find(taskset);
+            if (it == g_tasksets.end()) {
+                c.r[3] = kTaskStat;
+                return;
+            }
+            if (it->second.shut_down) {
+                c.r[3] = kTaskShutdown;
+                return;
+            }
+            atomic = std::unique_lock(spu_atomic_mutex());
+            // The first id free, as the SDK's code in the tasks picks one (the first not enabled).
+            id = 0;
+            while (id < kTaskCount && task_bit(taskset, kEnabled, id)) ++id;
+            note_crowd(it->second, taskset, id);  // (every id below this one is in use)
+            if (id < kTaskCount) break;
+            atomic.unlock();
+            // Full. A console's SPUs (four for this taskset) keep up with the game, so it never meets this; here each task
+            // runs on a host thread of its own, and a slow or hot phone can fall behind the game making them (GitHub issue
+            // 42: a stop at 33 tasks, in v0.17.6, when there were 32). So the game's new task waits for one to end, as
+            // its thread would wait behind busy SPUs, rather than being refused: the game may not expect the refusal.
+            // Refused (AGAIN, the library's answer) only if none ends in that time.
+            if (std::chrono::steady_clock::now() >= deadline) {
+                qilin::rt::log("(spurs) taskset %08x: none of its %u tasks ended in %lld ms, so the game's new one is refused (AGAIN)", taskset, kTaskCount,
+                               static_cast<long long>(g_full_wait.count()));
+                c.r[3] = kTaskAgain;
+                return;
+            }
+            if (!waited && it->second.full_waits++ == 0)
+                qilin::rt::log("(spurs) taskset %08x has all %u of its tasks at work: the game's new task waits for one to end (said once)", taskset, kTaskCount);
+            waited = true;
+            blocking.release();
+            g_changed.wait_until(lock, deadline);
+        }
         const auto it = g_tasksets.find(taskset);
-        if (it == g_tasksets.end()) {
-            c.r[3] = kTaskStat;
-            return;
-        }
-        if (it->second.shut_down) {
-            c.r[3] = kTaskShutdown;
-            return;
-        }
-        const std::lock_guard atomic(spu_atomic_mutex());
-        // The first id free, as the SDK's code in the tasks picks one (the first not enabled).
-        while (id < kTaskCount && task_bit(taskset, kEnabled, id)) ++id;
-        note_crowd(it->second, taskset, id);  // (every id below this one is in use)
-        if (id == kTaskCount) {
-            c.r[3] = kTaskAgain;
-            return;
-        }
         const uint32_t record = taskset + kTaskRecords + kTaskRecord * id;
         uint8_t* const entry = guest_memory() + record;
         if (argument) std::memmove(entry, guest_memory() + argument, kTaskArgumentBytes);
@@ -684,6 +710,11 @@ constexpr NativeImport kImports[] = {
 std::span<const NativeImport> spurs_imports() { return kImports; }
 
 // ---- the kernel's part in a task (machine.hpp), on the task's host thread
+
+void spurs_set_full_wait(std::chrono::milliseconds wait) {
+    const std::lock_guard lock(g_mutex);
+    g_full_wait = wait;
+}
 
 uint32_t spurs_port_queue(uint32_t spurs, uint32_t port) {
     const std::lock_guard lock(g_mutex);

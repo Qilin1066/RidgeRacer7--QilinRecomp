@@ -4,6 +4,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 import runpy
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -111,7 +112,11 @@ class ValidationInputsTest(unittest.TestCase):
                 fixture = project / name
                 fixture.parent.mkdir(parents=True, exist_ok=True)
                 fixture.touch()
-            (root / "runtime/include").mkdir(parents=True)
+            # The real script that fills the kit's headers, with what it reads: the recompiler's source and the runtime's headers.
+            repo = Path(__file__).resolve().parents[2]
+            shutil.copy(repo / "tools/player-kit/check-kit-includes.py", root / "tools/player-kit")
+            shutil.copytree(repo / "recomp/src", root / "recomp/src")
+            shutil.copytree(repo / "runtime/include", root / "runtime/include")
             (root / "LICENSE").touch()
             (root / "licenses").mkdir()
             sdl = root / "sdl/android-project"
@@ -126,6 +131,7 @@ class ValidationInputsTest(unittest.TestCase):
                 main()
             self.assertTrue((destination / "app/src/main/AndroidManifest.xml").is_file())
             self.assertEqual((destination / "device-builder/abi.txt").read_text(encoding="utf-8"), "x86_64\n")
+            self.assertTrue((destination / "include/qilin/rt/cpu.hpp").is_file())
             for name in ("app/build", ".gradle", "build", "local.properties"):
                 self.assertFalse((destination / name).exists(), name)
 

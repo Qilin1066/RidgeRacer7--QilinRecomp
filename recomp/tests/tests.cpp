@@ -120,7 +120,7 @@ void test_native_copy() {
     CHECK(l.code.find("static void fn_00010000_lifted(Cpu& c) {") != std::string::npos);
     CHECK(l.code.find("void fn_00010000(Cpu& c) {\n    if (!native_copy(c)) fn_00010000_lifted(c);\n}") != std::string::npos);
     in.native_copy = false;
-    in.native = {"native_unpack.hpp", "native_unpack"};
+    in.native = {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"};
     const std::string other = lift(in).code;
     CHECK(other.find("#include \"qilin/rt/native_unpack.hpp\"") != std::string::npos && other.find("if (!native_unpack(c)) fn_00010000_lifted(c);") != std::string::npos);
     in.native = {};

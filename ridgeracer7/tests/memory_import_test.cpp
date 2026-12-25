@@ -86,8 +86,12 @@ int main() {
     {
         MEMORY_BASIC_INFORMATION past{};
         check(VirtualQuery(memory.base() + (uint64_t{1} << 32), &past, sizeof past) == sizeof past && past.State == MEM_RESERVE &&
-                  past.AllocationBase == memory.base(),
+                  past.AllocationBase == memory.base() - 0x10000,
               "the page past the guest's 4 GiB is the space's own guard");
+        MEMORY_BASIC_INFORMATION below{};
+        check(VirtualQuery(memory.base() - 4096, &below, sizeof below) == sizeof below && below.State == MEM_RESERVE &&
+                  below.AllocationBase == memory.base() - 0x10000,
+              "the page before the guest's memory is the space's own guard");
     }
 #endif
     // Made resident at once (as the RSX's memory is at its setup): every page, its bytes kept; nothing touched where a

@@ -8,7 +8,7 @@ import java.util.List;
 
 final class DeviceRecipe {
     // What one compile needs at its peak (tools/player-kit/games.sh, COMPILE_MEMORY_MB).
-    static final long COMPILE_MEMORY_MB = 900;
+    static final long COMPILE_MEMORY_MB = 700;
 
     private DeviceRecipe() {}
 
@@ -25,7 +25,7 @@ final class DeviceRecipe {
             throws IOException, InterruptedException {
         String tool = DeviceBuild.tool(context, "qilin_lift").getPath();
         DeviceBuild.run(context, stage, "Game recompiler",
-            List.of(tool, "lift", disc.getPath(), "--out", output.toString(), "--file-kb", "2048"));
+            List.of(tool, "lift", disc.getPath(), "--out", output.toString(), "--file-kb", "3072"));
         DeviceBuild.run(context, stage, "Shader translator",
             List.of(tool, "shaders", disc.getPath(), "--out", output.toString()));
     }

@@ -20,6 +20,9 @@ the owner's PC on 2026-11-28 and what was made of it.
 The game's targets are `ridgeracer7`, `ridgeracer7_machine` and `ridgeracer7_window`; the tools and tests are never built
 for LTO or PGO.
 
+**The downloads** add `-g0` everywhere and, for Linux on x86-64, `-fomit-frame-pointer` (zig's `c++` has it the other way);
+the Android build adds `-fvisibility=hidden` and links with `-Bsymbolic` (below, "The lifted files").
+
 **Windows.** `tools/build-ridgeracer7.ps1` builds a new `build-game` with Clang when it finds clang-cl 19 or newer
 (Visual Studio's "C++ Clang Compiler for Windows" component, or LLVM's installer), through Ninja (Visual Studio's CMake
 tools bring it) in Visual Studio's developer environment, with lld-link; otherwise with Visual Studio's own compiler as
@@ -59,6 +62,57 @@ Clang compiles the SPU programs three to four times faster and every file in a q
 PPU code is a third to three quarters smaller: what a Pi's 48 KB (A72) or 64 KB (A76) instruction cache needs most.
 For `aarch64-linux-gnu` (Clang 22 through zig, `-O2`), `lifted_020` took 44 s and 1.6 GB, `lifted_022` 17 s and 0.7 GB,
 `spu_p26` 9 s and 0.4 GB, the same with `pi4`'s and `pi5`'s flags.
+
+### The lifted files
+
+Measured on 2026-12-25 with zig 0.17.1's Clang 22, one compile at a time on a PC busy with other builds: processor time
+(user and system, every process of the compile), not the clock, and peak memory. The lift is v0.18's: 101.4 MB of PPU code.
+
+**What a lifted file includes.** Each file used to include `functions.hpp`, which declared all 14,294 functions: 0.3 s
+of every file's compile for Clang, and any change of the lifter that added or removed one function changed it, and with it
+every file's key in the launcher's cache, so everything was compiled again. Each file now declares just the functions it
+calls, and there is no shared generated header.
+
+**How functions are spread over files** (`recomp/src/lift_files.cpp`). The program's addresses are halved, and halved
+again, until a range holds at most 3 MiB of C++ (`--file-kb`) and 4,096 functions (`--per-file`); a file is named by the
+range's first address. A function that grows or shrinks changes its own file only; filled in order, as before, it moved
+the border of every file after it. By simulation on the same lift:
+
+| Split | Files | Largest | Direct calls inside a file |
+| --- | --- | --- | --- |
+| in order, 256 functions | 56 | 11.9 MB | 29.7% |
+| in order, 2 MiB or 256 functions (the downloads') | 69 | 2.1 MB | 32.9% |
+| halves, 2 MiB | 76 | | 33.5% |
+| **halves, 3 MiB** | 43 | 3.1 MB | 39.8% |
+
+(29.7% was measured on an earlier lift.) A call inside a file is one Clang can inline.
+
+**Debug information.** zig's `c++` makes it unless told not to, and nobody reads it on a player's PC: `-g0` in the kit's
+flags. This concerns the Linux download; LLVM-MinGW, Apple's Clang and the phone's compiler never made it. The code is the same:
+
+| File | With | `-g0` | Memory with | `-g0` | Object with | `-g0` |
+| --- | --- | --- | --- | --- | --- | --- |
+| a PPU file, 3.4 MB | 16.1 s | 12.2 s | 304 MB | 157 MB | 4.4 MB | 0.6 MB |
+| a PPU file | 9.3 s | 6.9 s | 188 MB | 109 MB | 3.1 MB | 0.3 MB |
+| `spu_p41` | 31.1 s | 21.6 s | 483 MB | 160 MB | 8.2 MB | 1.3 MB |
+
+**Frame pointers.** zig also keeps one in every function on x86-64 (`-mframe-pointer=all`), a register fewer for the code:
+`-fomit-frame-pointer`, as Clang's own `-O2`. Compile time and size stay within 2%; what the game gains isn't measured.
+
+**The translated shaders** were 23 MB of numbers in braces. As string literals they are 14 MB, and `shaders.cpp` takes 1.1 s instead of 2.9 s (Visual Studio: 1.2 s instead of 2.5 s), but 403 MB instead of 227 MB, now the largest compile
+of all with Clang: within what the launcher allows for (`COMPILE_MEMORY_MB`, `tools/player-kit/games.sh`).
+
+**The largest compiles now**: a 3.1 MB PPU file 13.6 s and 170 MB for x86-64, 16.4 s and 188 MB for ARM64, 58 s and 427 MB with Visual Studio; `spu_p41` 20.0 s and 191 MB for ARM64, 121 s and 1,033 MB with Visual Studio.
+
+**Tried and not taken**: no vectorisers (11.2, 6.3 and 21.1 s for the three files above, against 11.9, 7.2 and 21.2 s; the SPU program's code 5% larger, its speed not measured); `-O1` (6.7 s, larger code); `-fno-math-errno` (nothing); one copy of the SPU
+programs' common functions (2,294 of 2,332 are different).
+
+**Where the time goes** (`-ftime-report`, a PPU file): reading the C++ 24%, making LLVM's code 7%, optimising 44%, the
+processor's code 24%. The standard headers `cpu.hpp` and `spu.hpp` bring cost 0.6 to 1.4 s a file; `<immintrin.h>` alone is 0.8 s of that.
+
+**qilin itself** lifts on every processor. On this busy PC a lift went from 30.9 s to 16.0 s by the clock and from 19.5 s to 15.2 s of processor time, though only the second wrote its files; 226 MB instead of 215 MB. The last line `qilin lift`
+prints says where the time went: 0.8 s for finding the functions, 9.2 s for what each call must keep (`register_effects`, one function after
+another), 2.2 s for the code, 4.7 s for the files.
 
 ### Running: the SPU programs
 

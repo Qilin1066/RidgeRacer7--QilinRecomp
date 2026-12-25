@@ -229,14 +229,15 @@ Invoke-Step "Translating your copy's shaders" $qilin @("shaders", $Game, "--out"
 
 # How many of the game's files to compile at once: one per core, but no more
 # than the memory free now holds. The heaviest file (a lifted SPU program)
-# takes Visual Studio's compiler 4 GB measured alone, but four at once with 5 GB
-# counted each ran a 22 GB-free PC critically low: 8 GB are counted for each,
-# and 2 GB kept back. Clang took a quarter of Visual Studio's memory or less on
-# the same files (docs/toolchain.md): 3 GB are counted for each. Visual Studio's
+# takes Visual Studio's compiler 1.0 GB measured alone, and a lifted PPU file,
+# 3 MB at most, 0.4 GB; Clang half a GB at most (docs/toolchain.md). Three and
+# two GB are counted for each, for what other computers' compilers may take,
+# and 2 GB kept back. (It counted 8 and 3 GB, from when a PPU file held up to
+# 13 MB: a PC with 16 GB free compiled one file at a time.) Visual Studio's
 # count is given through _CL_ (which comes after the project's own /MP) at build
 # time, so a different count never rebuilds anything; Ninja's is its own.
 $jobs = 1
-$perJobGB = if ($clangCl -or -not $onWindows) { 3 } else { 8 }
+$perJobGB = if ($clangCl) { 2 } else { 3 }
 if ($onWindows) {
     $cores = [Environment]::ProcessorCount
     $os = Get-CimInstance Win32_OperatingSystem
@@ -246,7 +247,7 @@ if ($onWindows) {
     Write-Host "Compiling $jobs file(s) at once ($cores cores; $freeGB of $memoryGB GB of memory free)"
     if (-not $clangCl) { $env:_CL_ = "/MP$jobs" }
 } else {
-    # Linux and macOS (GCC or Clang, 3 GB counted a file as for Clang above): it compiled one file at a time.
+    # Linux and macOS (GCC or Clang, 3 GB counted a file: GCC's use isn't measured).
     $cores = [Environment]::ProcessorCount
     $freeGB = 0
     if (Test-Path -LiteralPath "/proc/meminfo") {

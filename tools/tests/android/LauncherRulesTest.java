@@ -26,6 +26,7 @@ final class LauncherRulesTest {
         check(Room.compilers(8 * gb, 900L << 20, 8, 70) == 8 && Room.compilers(3 * gb, 900L << 20, 8, 70) == 3, "by cores, then memory");
         check(Room.compilers(-1, 900L << 20, 8, 70) == 1 && Room.compilers(8 * gb, 900L << 20, 8, 0) == 1, "one at the least");
         check(Room.compilers(8 * gb, 900L << 20, 8, 2) == 2, "no more than there are files");
+        check(Room.work("spu_p41.cpp", 1400) > Room.work("lifted_00260000.cpp", 3100) && Room.work("shaders.cpp", 14000) < 3100, "the longest compile first");
 
         check(VulkanSupport.enough(0x00403000) && !VulkanSupport.enough(0x00402000) && !VulkanSupport.enough(0), "Vulkan 1.3 is needed");
         check(VulkanSupport.status(0x00401000).equals("This device has Vulkan 1.1. The game needs Vulkan 1.3."), "and said");

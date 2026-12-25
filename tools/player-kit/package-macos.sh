@@ -60,7 +60,8 @@ launcher="Play $TITLE"
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
-python3 "$here/check-kit-includes.py" "$contents/Resources/kit/include"
+# (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the game again.)
+python3 "$here/check-kit-includes.py" --fill "$root/runtime/include" "$contents/Resources/kit/include"
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then

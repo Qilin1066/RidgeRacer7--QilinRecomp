@@ -41,4 +41,11 @@ final class Room {
     static int compilers(long available, long each, int cores, int files) {
         return (int) Math.max(1, Math.min(Math.min(available / each, files), cores));
     }
+
+    // How long a generated file takes to compile, against others: its size, but an SPU program takes about three times
+    // the other code's time for each byte, and the shaders, which are data, next to none (docs/toolchain.md, "The lifted
+    // files"). By size alone the longest compile of all, an SPU program's, started halfway and could end long after the rest.
+    static long work(String name, long size) {
+        return name.startsWith("spu_p") ? size * 3 : name.equals("shaders.cpp") ? size / 10 : size;
+    }
 }

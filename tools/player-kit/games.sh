@@ -16,8 +16,8 @@ FULL_TITLE="Ridge Racer 7"
 MACOS_MINIMUM=14.5
 IOS_MINIMUM=16.0
 # How much lifted code goes to a file (qilin lift --file-kb) and what one compile needs at its peak: see write_game_txt.
-FILE_KB=2048
-COMPILE_MEMORY_MB=900
+FILE_KB=3072
+COMPILE_MEMORY_MB=700
 # Fills a template's @NAME@ places with the game's details.
 fill() (
     export FILL_GAME="$game"
@@ -68,14 +68,13 @@ fill() (
 # Both write the same text every time for the same EBOOT.elf, so a second build recompiles nothing (qilin lift leaves
 # unchanged files alone, and removes an earlier lift's files past its own last).
 #
-# compile_memory_mb: measured, not guessed (2026-11-28, zig 0.17.1's Clang 22 on Windows x86-64, the kit's cxxflags and
-# -march=native, zig and its Clang together). qilin lift's own files of 256 functions are up to 11.2 MB of C++, and the
-# largest peaked at 1,115 MB (tools/build-ridgeracer7.ps1 allows MSVC 8 GB a compile, clang-cl 3 GB). With --file-kb 2048 a file is
-# closed once it holds 2 MiB (70 PPU files instead of 56): the largest then peak at 447-461 MB, and the largest compile
-# of all is an SPU program's (spu_p41.cpp, 1.4 MB, which no split changes) at 544 MB. 900 leaves about 65% for the other
-# compilers (llvm-mingw's, Apple's), ARM64 and a larger file after a lifter change. The split costs the game almost no
-# speed: functions stay in address order, and the share of direct calls whose callee is in the same file (the ones
-# Clang can inline) goes from 29.7% to 27.7%, where 64 functions a file would have made it 16.8%.
+# compile_memory_mb: measured, not guessed (2026-12-25, zig 0.17.1's Clang 22, the kit's cxxflags, one compile at a time,
+# every process of it together). A PPU file holds 3 MiB of C++ at most (qilin lift's split: 43 files), and the largest
+# peaked at 170 MB for x86-64 and 188 MB for ARM64; the largest SPU program (spu_p41.cpp, 1.4 MB, which no split changes)
+# at 160 and 191 MB; the translated shaders, the largest of all, at 403 MB. 700 leaves the rest for the other compilers
+# (llvm-mingw's, Apple's), -march=native and a larger file after a lifter change. The files are ranges of addresses, halved
+# until they fit, so 39.8% of the direct calls stay inside a file, where Clang can inline them (32.9% with 2 MiB a file in
+# order), and a change of the lifter leaves the other files' names and text as they were.
 #
 # old_files: none. Before these downloads the game was built only in a clone of the source (Play Ridge Racer 7.bat and
 # Update Ridge Racer 7.bat, tools/build-ridgeracer7.ps1, which build into build-game there), never into a download

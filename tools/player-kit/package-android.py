@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Stage an Android APK that builds the player’s Ridge Racer 7 disc on-device."""
 import argparse
+import fnmatch
 import hashlib
+import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -16,6 +20,45 @@ ABIS = {
     "x86_64": {"zig": "58959f01285c05a74276f09327b551d42ed6006bf325a78dc661a024e314987b",
                "triple": "x86_64-linux-android", "clang_arch": "x86_64", "elf_machine": 62},
 }
+
+
+# Headers the lifted code (C++ over the C++ and C libraries, and the processor's intrinsics) never reads, which the
+# phone unpacked and read through all the same after every app update: Android's own interfaces (graphics, media,
+# camera), the kernel's for devices, libc++'s copies for C++03, and the intrinsics of processors no phone has.
+UNUSED_SYSTEM = ("EGL", "GLES", "GLES2", "GLES3", "KHR", "OMXAL", "SLES", "aaudio", "amidi", "camera", "c++/v1/__cxx03", "drm",
+                 "media", "misc", "mtd", "rdma", "scsi", "sound", "unicode", "video", "vk_video", "vulkan", "xen")
+UNUSED_COMPILER = ("altivec.h", "andes_vector.h", "arm_mve.h", "arm_cde.h", "arm_cmse.h", "hexagon_*", "htm*", "hvx_*", "larchintrin.h",
+                   "lasxintrin.h", "lsxintrin.h", "msa.h", "openmp_wrappers/*", "ppc_wrappers/*", "llvm_libc_wrappers/*", "riscv_*",
+                   "s390intrin.h", "sifive_vector.h", "vecintrin.h", "velintrin*", "wasm_simd128.h", "*spirv*")
+
+
+def system_headers(folder, triple):
+    """The NDK's headers lifted code can read, for one processor: (file, name) pairs."""
+    others = {t for t in ("aarch64-linux-android", "arm-linux-androideabi", "i686-linux-android", "riscv64-linux-android",
+                          "x86_64-linux-android") if t != triple}
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_file() and name.split("/")[0] not in others and not any(name.startswith(u + "/") for u in UNUSED_SYSTEM):
+            yield path, name
+
+
+def compiler_headers(folder):
+    """The same of the compiler's own."""
+    for path in sorted(folder.rglob("*")):
+        name = path.relative_to(folder).as_posix()
+        if path.is_file() and not any(fnmatch.fnmatchcase(name, u) for u in UNUSED_COMPILER):
+            yield path, name
+
+
+def check_headers(kit, prebuilt, triple):
+    """The kit's headers hold all that the lifted code's lead to: preprocessed by the NDK's clang with nothing else to read."""
+    names = [p.relative_to(kit / "include").as_posix() for p in sorted((kit / "include").rglob("*.hpp"))]
+    system = kit / "sysroot/usr/include"
+    subprocess.run([str(prebuilt / "bin/clang++"), f"--target={triple}33", "-std=c++23", "-O2", "-w", "-nostdinc",
+                    "-isystem", str(system / "c++/v1"), "-isystem", str(kit / "clang/include"),
+                    "-isystem", str(system / triple), "-isystem", str(system), "-I", str(kit / "include"),
+                    "-E", "-x", "c++", "-", "-o", os.devnull],
+                   input="".join(f'#include "{n}"\n' for n in ["qilin/rt/cpu.hpp", *names]), text=True, check=True)
 
 
 def ndk_revision(properties):
@@ -66,13 +109,18 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     shutil.copy2(kit / "LICENSE.txt", assets / "licenses/Project.txt")
     shutil.copy2(compiler.with_name("LICENSE"), assets / "licenses/Zig.txt")
     shutil.copy2(ndk / "NOTICE.toolchain", assets / "licenses/NDK.txt")
+    staged = builder / "headers"
+    wanted = [(path, f"include/{path.relative_to(kit / 'include').as_posix()}") for path in sorted((kit / "include").rglob("*")) if path.is_file()]
+    wanted += [(path, f"clang/include/{name}") for path, name in compiler_headers(headers)]
+    wanted += [(path, f"sysroot/usr/include/{name}") for path, name in system_headers(sysroot / "usr/include", triple)]
+    for path, name in wanted:
+        (staged / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, staged / name)
+    check_headers(staged, prebuilt, triple)
     with zipfile.ZipFile(assets / "device-kit.zip", "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as archive:
-        for source, prefix in ((kit / "include", "include"),
-                               (headers, "clang/include"),
-                               (sysroot / "usr/include", "sysroot/usr/include")):
-            for path in sorted(source.rglob("*")):
-                if path.is_file():
-                    archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        for _, name in wanted:
+            archive.write(staged / name, name)
+        shutil.rmtree(staged)
         archive.write(build / "kit/libridgeracer7_kit.a", "runtime.a")
         archive.write(build / "kit/libridgeracer7_libs.a", "libs.a")
         # The self-test's program (DeviceBuild.selfTest): the lifted code's stand-ins, linked as the game is.
@@ -112,7 +160,10 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         kit = Path(temporary) / "project"
         shutil.copytree(source, kit, ignore=ignore_local_gradle_files)
-        shutil.copytree(root / "runtime/include", kit / "include")
+        # (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the
+        # game again on the phone.)
+        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("check-kit-includes.py")), "--fill",
+                        str(root / "runtime/include"), str(kit / "include")], check=True)
         project = args.sdl / "android-project"
         shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
         shutil.copytree(project / "gradle", kit / "gradle")

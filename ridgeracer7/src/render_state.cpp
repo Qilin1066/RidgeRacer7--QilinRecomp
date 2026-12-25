@@ -165,6 +165,21 @@ static IndexRange read_indices32_sse41(uint32_t* out, const uint8_t* from, uint3
 }
 #endif
 
+void narrow_indices(uint8_t* out, std::span<const uint32_t> indices) {
+    size_t i = 0;
+#if RR7_INDICES_SSE2
+    // (Sign-extended from their low halves first, so that the pack, which saturates signed values, leaves them alone.)
+    const auto half = [&](size_t at) {
+        return _mm_srai_epi32(_mm_slli_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices.data() + at)), 16), 16);
+    };
+    for (; indices.size() - i >= 8; i += 8) _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 2 * i), _mm_packs_epi32(half(i), half(i + 4)));
+#endif
+    for (; i < indices.size(); ++i) {
+        const auto narrow = static_cast<uint16_t>(indices[i]);
+        std::memcpy(out + 2 * i, &narrow, 2);
+    }
+}
+
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index) {
     // (Four indices at a time: read, swapped to the host's order, a restart made all ones, and the range kept in four
     // lanes; the rest, under four or eight, by the loop. A race's frame reads about half a million.)

@@ -17,6 +17,35 @@ here=$(cd "$(dirname "$0")" && pwd)
 EXE=${EXE%.exe}
 fail() { echo "check-macos: $*" >&2; exit 1; }
 
+# Whether version $1 is newer than $2 (dotted numbers, 14.5 < 14.10 < 15).
+version_newer() {
+    LC_ALL=C awk -v a="$1" -v b="$2" 'BEGIN {
+        split(a, x, "."); split(b, y, ".")
+        for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+        exit 1
+    }'
+}
+# The newest minimum OS any part of a Mach-O program, library or archive is built for: every
+# processor's slice and every object in an archive (LC_BUILD_VERSION's minos, or an older
+# file's LC_VERSION_MIN_*). Fails if none says.
+newest_minimum() {
+    slices=$(lipo -archs "$1") || return 1
+    : > "$scratch/load-commands.txt"
+    for slice in $slices; do otool -arch "$slice" -l "$1" >> "$scratch/load-commands.txt" || return 1; done
+    LC_ALL=C awk '
+        function newer(a, b,   x, y, i) {
+            split(a, x, "."); split(b, y, ".")
+            for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return (x[i] + 0 > y[i] + 0)
+            return 0
+        }
+        $1 == "cmd" { cmd = $2 }
+        (cmd == "LC_BUILD_VERSION" && $1 == "minos") || (cmd ~ /^LC_VERSION_MIN_/ && $1 == "version") {
+            seen = 1
+            if (best == "" || newer($2, best)) best = $2
+        }
+        END { if (!seen) exit 1; print best }' < "$scratch/load-commands.txt"
+}
+
 mnt=$(mktemp -d)
 scratch=
 attached=false
@@ -72,6 +101,19 @@ for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/lib/libridgeracer7_kit
     case " $archs " in *" x86_64 "*) ;; *) fail "$f has no x86_64";; esac
 done
 lipo -info "$kit/lib/libridgeracer7_kit.a"
+
+# Built for the oldest macOS the download is for (games.sh's MACOS_MINIMUM, which the README names): a part built for the
+# packaging Mac's own, newer macOS (no deployment target) starts there and nowhere older. The app says the same to Finder.
+[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$contents/Info.plist")" = "$MACOS_MINIMUM" ] ||
+    fail "Info.plist's LSMinimumSystemVersion isn't $MACOS_MINIMUM"
+for f in "$contents/MacOS/Play $TITLE" "$kit/qilin" "$kit/lib/libridgeracer7_kit.a" "$kit/lib/libridgeracer7_libs.a" "$contents/Frameworks/libMoltenVK.dylib"; do
+    minimum=$(newest_minimum "$f") || fail "can't tell which macOS $(basename "$f") is built for"
+    echo "$(basename "$f"): macOS $minimum or newer"
+    if version_newer "$minimum" "$MACOS_MINIMUM"; then fail "$(basename "$f") needs macOS $minimum, newer than $MACOS_MINIMUM"; fi
+done
+minimum=$(newest_minimum "$ios_kit/lib/lib${game}_ios_kit.a") || fail "can't tell which iOS the iOS kit is built for"
+echo "lib${game}_ios_kit.a: iOS $minimum or newer"
+if version_newer "$minimum" "$IOS_MINIMUM"; then fail "the iOS kit needs iOS $minimum, newer than $IOS_MINIMUM"; fi
 
 # Signed (ad hoc), every file sealed as it was packaged.
 codesign --verify --deep --strict --verbose=2 "$app"

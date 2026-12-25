@@ -61,6 +61,7 @@ wrap zig-ranlib ranlib
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
+python3 "$here/check-kit-includes.py" "$pkg/kit/include"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"

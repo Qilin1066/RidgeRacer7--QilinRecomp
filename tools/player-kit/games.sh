@@ -12,6 +12,9 @@ BUILD_TITLE="Ridge Racer 7"; PRODUCT="BLUS30001, BLJS10001, BCAS20001 or BCES000
 RELEASE="any region's disc: the USA's (BLUS30001), Japan's (BLJS10001), Asia's (BCAS20001) or Europe's (BCES00009)"
 STUDIO="Namco Bandai Games, PlayStation 3, 2006"
 FULL_TITLE="Ridge Racer 7"
+# The oldest macOS and iOS the Mac download is for (its README, its Info.plist, and what check-macos.sh holds its programs to).
+MACOS_MINIMUM=14.5
+IOS_MINIMUM=16.0
 # How much lifted code goes to a file (qilin lift --file-kb) and what one compile needs at its peak: see write_game_txt.
 FILE_KB=2048
 COMPILE_MEMORY_MB=900

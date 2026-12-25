@@ -51,6 +51,19 @@ jobs:
             libasound2-dev libpulse-dev libudev-dev libdbus-1-dev
           # A desktop and a software Vulkan 1.3 device (llvmpipe), for the graphical tests.
           sudo apt-get install -y -qq xvfb xauth libvulkan1 mesa-vulkan-drivers
+      - name: Cache compiled files
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Use the cache
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -qq ccache
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         shell: bash
         run: |
@@ -120,3 +133,16 @@ jobs:
         run: |
           sudo apt-get install -y glslang-tools
           python3 tools/build_shaders.py --check
+
+  # Nothing made from a game is in the repository, in any commit: disc images, the console's programs and packages, game
+  # files, lifted code, or a binary nobody listed. The history is checked too, as a file deleted by a later commit is still
+  # published.
+  no-game-data:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 .github/scripts/test_check_no_game_data.py
+      - run: python3 .github/scripts/check_no_game_data.py

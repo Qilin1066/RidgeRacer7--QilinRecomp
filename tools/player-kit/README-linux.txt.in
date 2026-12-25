@@ -97,7 +97,27 @@ whichever the system has. Before building, Play @TITLE@ checks for Vulkan
 and says what to install if it's missing. Updates use curl (or wget) and
 tar, which nearly every Linux has.
 
+Unpack it on a Linux drive: a USB stick or SD card formatted as FAT doesn't
+keep which files are programs, and "Play @TITLE@" won't start from one.
+(Unpacked by a file manager that lost it: in a terminal, in the folder,
+chmod -R u+x .)
+
+A controller that isn't found at all: your distribution's steam-devices
+package (or steam itself) has the rules that let your account read it. Then
+connect it again.
+
 @ARM_NOTE@
+
+
+Steam Deck (not tried yet)
+--------------------------
+Set it up once in desktop mode (Steam button, Power, Switch to Desktop):
+download the linux-x86_64 file, unpack it in your home folder or on an SD
+card the Deck itself has formatted, open Play @TITLE@ and build the game
+there, plugged in. Then press "Add to Steam" (or in Steam: Games, Add a
+Non-Steam Game), and play from the game mode, under Non-Steam. If the
+buttons do nothing, choose the "Gamepad" layout in Steam's controller
+settings.
 
 
 Controls

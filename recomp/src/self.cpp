@@ -49,21 +49,21 @@ std::expected<std::vector<SdkLibrary>, std::string> parse_sdk_stamps(std::string
     return libraries;
 }
 
-std::expected<Self, std::string> Self::load(const std::filesystem::path& path) {
+std::expected<Self, std::string> Self::load(const std::filesystem::path& path, bool hash) {
     auto bytes = read_file(path);
     if (!bytes) return std::unexpected(bytes.error());
-    auto self = parse(*bytes);
+    auto self = parse(*bytes, hash);
     if (!self) return std::unexpected(utf8_path(path) + ": " + self.error());
     return self;
 }
 
-std::expected<Self, std::string> Self::parse(std::span<const uint8_t> file) {
+std::expected<Self, std::string> Self::parse(std::span<const uint8_t> file, bool hash) {
     if (!is_self(file)) return std::unexpected(std::string("not a SELF (no SCE header)"));
     if (file.size() < 0x70) return std::unexpected(std::string("too short for a SELF header"));
     const uint8_t* d = file.data();
     Self s;
     s.file_size = file.size();
-    s.sha256 = sha256_hex(file);
+    if (hash) s.sha256 = sha256_hex(file);
     s.version = read_be32(d + 4);
     s.key_revision = read_be16(d + 8);
     s.header_type = read_be16(d + 10);

@@ -252,7 +252,10 @@ std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, 
 std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t set_list, uint32_t set_buf, uint32_t choose) {
     const uint32_t result = g_block + kBlockResult, list_get = g_block + kBlockListGet, list_set = g_block + kBlockListSet;
     const std::string prefixes = guest_string(load32(set_list + kListPrefix), 256);
-    const auto saves = list_saves(prefixes, load32(set_list + kListSortType), load32(set_list + kListSortOrder));
+    const auto saves = [&] {
+        const ScopedBlocking blocking;  // (a description read for every replay: the core's other threads go on meanwhile)
+        return list_saves(prefixes, load32(set_list + kListSortType), load32(set_list + kListSortOrder));
+    }();
     // The list goes in the game's buffer (CellSaveDataSetBuf: dirListMax at 0, bufSize at 32, buf at 36).
     const uint32_t buffer = load32(set_buf + 36);
     const uint32_t room = list_capacity(buffer, load32(set_buf), load32(set_buf + 32), kDirEntry);
@@ -343,6 +346,8 @@ std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t
 void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer, uint32_t status, uint32_t file_function) {
     const stdfs::path folder = savedata_folder() / name;
     std::error_code error;
+    std::optional<ScopedBlocking> looking;  // (the core token given up while the disk is looked at, until the game's function)
+    looking.emplace();
     bool exists = stdfs::is_regular_file(folder / "PARAM.SFO", error);
     std::optional<qilin::Sfo> described;
     if (exists) {
@@ -422,6 +427,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         store32(get + kGetFileNum, files), store32(get + kGetFileListNum, listed), store32(get + kGetFileList, listed ? list : 0);
     }
 
+    looking.reset();
     const int32_t answer = call_game(c, status, result, get, set);
     qilin::rt::log("save data %s: %s; %s, the game answers %d", name.c_str(), exists ? "there" : "not there", saving ? "saving" : "loading", answer);
     if (answer < 0) {
@@ -499,7 +505,10 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         uint32_t done = 0;
         switch (operation) {
         case 0: {  // read
-            const auto bytes = changes.read(file, offset, size);
+            const auto bytes = [&] {
+                const ScopedBlocking blocking;
+                return changes.read(file, offset, size);
+            }();
             if (!bytes) {
                 // A save cut short (its PARAM.SFO there, a file of it not: a copy that stopped part way, a file moved away)
                 // is an error the game is given, as a write that fails is: it stopped the game at every start, with no way

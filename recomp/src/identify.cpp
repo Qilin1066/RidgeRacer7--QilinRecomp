@@ -106,13 +106,10 @@ std::string make_program_with_rpcs3(const fs::path& game, const fs::path& flash)
 }
 
 std::string program_sha256(const Elf& elf) {
-    std::vector<uint8_t> bytes;
-    for (const ElfSegment& s : elf.segments()) {
-        if (s.type != kPtLoad || s.file_size == 0) continue;
-        const auto part = elf.bytes_at(s.address, s.file_size);
-        bytes.insert(bytes.end(), part.begin(), part.end());
-    }
-    return sha256_hex(bytes);
+    Sha256 hash;
+    for (const ElfSegment& s : elf.segments())
+        if (s.type == kPtLoad && s.file_size != 0) hash.update(elf.bytes_at(s.address, s.file_size));
+    return to_hex(hash.finish());
 }
 
 Identity identify(const fs::path& input, const IdentifyOptions& options) {

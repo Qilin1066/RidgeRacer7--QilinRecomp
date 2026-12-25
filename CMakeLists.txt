@@ -325,6 +325,10 @@ add_executable(qilin_native_copy_fault_test recomp/tests/native_copy_fault_test.
 target_link_libraries(qilin_native_copy_fault_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME qilin_native_copy_fault_test COMMAND qilin_native_copy_fault_test)
 set_tests_properties(qilin_native_copy_fault_test PROPERTIES SKIP_RETURN_CODE 77)
+# The archive's unpacker as host code (runtime/include/qilin/rt/native_unpack.hpp) against a plain byte-at-a-time decoder.
+add_executable(qilin_native_unpack_test recomp/tests/native_unpack_test.cpp)
+target_link_libraries(qilin_native_unpack_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_native_unpack_test COMMAND qilin_native_unpack_test)
 # qilin identify, the players' launcher's check of their game folder (recomp/src/identify.hpp), on synthetic folders.
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
 target_include_directories(qilin_identify_test PRIVATE recomp/tests)

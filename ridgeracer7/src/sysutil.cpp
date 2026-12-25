@@ -6,6 +6,7 @@
 // values below, a console set up in the United States.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -125,6 +126,9 @@ struct Event {
 std::mutex g_callbacks_mutex;
 std::array<Callback, 4> g_callbacks;
 std::deque<Event> g_events;
+// Whether there is anything for cellSysutilCheckCallback to do: a dialog open or an event waiting. The game calls it every
+// frame, and nearly every time there is nothing.
+std::atomic<bool> g_attention{false};
 
 // cellSysutilRegisterCallback(slot, function, user data), cellSysutilUnregisterCallback(slot)
 void cellSysutilRegisterCallback(Cpu& c) {
@@ -181,6 +185,7 @@ void open_dialog(Cpu& c, uint32_t type, std::string text, uint32_t function, uin
         return;
     }
     g_dialog = {true, true, false, type, function, user, 0, std::move(text), ++g_dialog_id, {}};
+    g_attention = true;
     qilin::rt::log("the game opens a dialog (type %#x): \"%s\"", type, g_dialog.text.c_str());
     c.r[3] = kOk;
 }
@@ -259,6 +264,10 @@ void complete_due_dialog() {
 
 // cellSysutilCheckCallback(): calls each registered function(status, parameter, user data) for each event waiting.
 void cellSysutilCheckCallback(Cpu& c) {
+    if (!g_attention) {
+        c.r[3] = kOk;
+        return;
+    }
     // A dialog's answer first: its own function(button, user data).
     {
         Dialog done;
@@ -284,6 +293,7 @@ void cellSysutilCheckCallback(Cpu& c) {
     {
         const std::lock_guard lock(g_callbacks_mutex);
         events.swap(g_events);
+        g_attention = g_dialog.open;
     }
     for (const Event& event : events) {
         const auto [function, user] = event.callback;
@@ -339,7 +349,7 @@ void answer_dialog(uint64_t id, int32_t button) {
 void system_event(uint64_t status, uint64_t parameter) {
     const std::lock_guard lock(g_callbacks_mutex);
     for (const Callback& callback : g_callbacks)
-        if (callback.function) g_events.push_back({callback, status, parameter});
+        if (callback.function) g_events.push_back({callback, status, parameter}), g_attention = true;
 }
 
 std::span<const NativeImport> sysutil_imports() { return kImports; }

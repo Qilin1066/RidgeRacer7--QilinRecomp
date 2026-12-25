@@ -38,13 +38,18 @@ std::optional<std::string> read_file(const stdfs::path& path, uint32_t offset, s
 #else
     if (offset && fseeko(f.get(), offset, SEEK_SET) != 0) return std::nullopt;
 #endif
+    // As long as the file says it is, read in one go; then on until its end, should it have grown.
+    const uintmax_t length = stdfs::file_size(path, error);
+    size_t request = error || length <= offset ? 0 : static_cast<size_t>(std::min<uintmax_t>(length - offset, 64u << 20));
     std::string bytes;
-    char block[65536];
     while (bytes.size() < size) {
-        const auto request = std::min(sizeof block, size - bytes.size());
-        const size_t n = std::fread(block, 1, request, f.get());
-        bytes.append(block, n);
+        request = std::min(std::max<size_t>(request, 1024), size - bytes.size());
+        const size_t from = bytes.size();
+        bytes.resize(from + request);
+        const size_t n = std::fread(bytes.data() + from, 1, request, f.get());
+        bytes.resize(from + n);
         if (n < request) break;
+        request = 65536;
     }
     const bool ok = !std::ferror(f.get());
     if (std::fclose(f.release()) != 0 || !ok) return std::nullopt;
@@ -96,7 +101,15 @@ bool SaveChanges::write(const std::string& file, uint64_t offset, const uint8_t*
     if (size && (!data || size > bytes.max_size() || offset > bytes.max_size() - size)) return false;
     if (!empty_first) {
         if (const auto it = changed_.find(file); it != changed_.end()) {
-            if (it->second) bytes = *it->second;
+            if (it->second) {
+                // (Written in place: a file saved in pieces was copied whole for each.)
+                std::string& kept = *it->second;
+                if (size) {
+                    if (kept.size() < offset + size) kept.resize(static_cast<size_t>(offset + size), '\0');
+                    std::memcpy(kept.data() + offset, data, size);
+                }
+                return true;
+            }
         } else {
             std::error_code error;
             const bool there = stdfs::exists(folder_ / file, error);

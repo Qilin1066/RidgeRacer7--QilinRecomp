@@ -26,6 +26,7 @@
 #include <utility>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -399,7 +400,12 @@ int main(int argc, char** argv) {
     qilin::rt::set_before_fatal([] { (void)qilin::host::settle_writes(std::chrono::seconds(3)); });
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
-    const auto elf = qilin::load_game_elf(*files);
+    // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
+    // fonts: the two waits for the disk side by side, each error said in the order it always was.
+    auto loading = std::async([&files] { return qilin::load_game_elf(*files); });
+    const std::string disc_problems = files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir);
+    const std::filesystem::path flash_found = flash_arg ? std::filesystem::path() : qilin::find_flash(*files);
+    const auto elf = loading.get();
     if (!elf) fatal("%s", elf.error().c_str());
     if (elf->sha256() != qilin::rt::kLiftedFrom) {
         // Named when known (the USA and the Japanese discs are different programs: one built from either plays only it).
@@ -414,8 +420,7 @@ int main(int argc, char** argv) {
               qilin::rt::kLiftedFrom);
     }
     // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
-    if (!files->usrdir.empty())
-        if (const std::string problems = qilin::check_disc_files(files->usrdir); !problems.empty()) fatal("%s", problems.c_str());
+    if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
@@ -427,7 +432,7 @@ int main(int argc, char** argv) {
             fatal("%s doesn't hold the PS3's fonts (data/font/SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF). %s", flash_arg, qilin::how_to_get_fonts().c_str());
     } else {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
-        info.flash = qilin::find_flash(*files);
+        info.flash = flash_found;
 #if !defined(QILIN_IOS)  // (the iPad waits for them: wait_for_fonts)
         // (Said now, how to get them: the game stopped at its first text, pointing to docs/runtime.md, which a download hasn't.)
         if (info.flash.empty()) fatal("%s", qilin::how_to_get_fonts().c_str());
@@ -735,8 +740,11 @@ int main(int argc, char** argv) {
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
-                std::error_code ec;  // (this start got as far as a picture)
-                std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+                // (This start got as far as a picture. Not removed here: this is the RSX's thread, with the window's lock held.)
+                qilin::host::file_worker().post([] {
+                    std::error_code ec;
+                    std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+                });
             }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;

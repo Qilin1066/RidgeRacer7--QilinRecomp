@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <chrono>
 #include <initializer_list>
+#include <memory>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -41,6 +42,13 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <io.h>
 #else
 #include <unistd.h>
@@ -81,6 +89,16 @@ struct Handle {
     size_t next = 0;
     stdfs::path path;
     bool readable = true, writable = false, read_only = true;
+    // A file only read from: read by position, straight from the host (read_direct), its place kept here and nothing
+    // of the C stream's used but its open file. A seek costs no call of the host's, and a read isn't split at the stream's
+    // 4 KB buffer (each 64 KB took two reads of the disk, and began a buffer that the next seek threw away).
+    bool direct = false;
+    int64_t at = 0;
+    int64_t last_end = -1;  // where the last read ended (one that begins there is likely followed by the next)
+    // On the console's read-only mounts, the last 4 KB read for a short read: the next short ones come from it.
+    std::unique_ptr<uint8_t[]> recent;
+    int64_t recent_at = 0;
+    size_t recent_size = 0;
     bool reserved = false;  // given to an open still making its file (outside the table's lock), not yet open
 };
 // A development aid: with RR7_FILES in the environment, every file opened and every read is logged.
@@ -159,6 +177,7 @@ public:
         const auto now = std::chrono::steady_clock::now();
         const std::lock_guard lock(mutex_);
         if (path != path_ || now - last_ > 1s) path_ = path, count_ = 0, first_ = now, read_error_.clear();
+        counting_.store(true, std::memory_order_relaxed);
         last_ = now;
         if (++count_ < kTries || now - first_ < 10s) return;
         std::error_code error;
@@ -175,9 +194,11 @@ public:
     }
     void read(const stdfs::path& host, size_t got, const std::string& error) {
         if (error.empty() && !got) return;
+        if (error.empty() && !counting_.load(std::memory_order_relaxed)) return;  // (nothing opened since the last read)
         const std::lock_guard lock(mutex_);
         if (error.empty()) {
             count_ = 0, path_.clear();
+            counting_.store(false, std::memory_order_relaxed);
             return;
         }
         read_error_ = error;
@@ -188,6 +209,7 @@ private:
     // Far more than a look for an optional file once a picture comes to in ten seconds (600 at 60, 2,400 at 240).
     static constexpr uint64_t kTries = 10000;
     std::mutex mutex_;
+    std::atomic<bool> counting_{false};  // (an open is counted: a read that brings something has it to end)
     std::string path_, read_error_;
     uint64_t count_ = 0;
     std::chrono::steady_clock::time_point first_, last_;
@@ -363,13 +385,94 @@ std::FILE* open_regular(const stdfs::path& path, uint32_t flags) {
     return nullptr;
 }
 
-int64_t length_host(std::FILE* file) {
+// An open file's size and last change (seconds since 1970, 0 if before) in one call of the host's; false, errno set, if
+// it won't say.
+bool status_host(std::FILE* file, int64_t& size, int64_t& seconds) {
 #ifdef _WIN32
-    return _filelengthi64(_fileno(file));
+    BY_HANDLE_FILE_INFORMATION information;
+    if (!GetFileInformationByHandle(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), &information)) {
+        errno = EIO;
+        return false;
+    }
+    size = static_cast<int64_t>(uint64_t{information.nFileSizeHigh} << 32 | information.nFileSizeLow);
+    const uint64_t ticks = uint64_t{information.ftLastWriteTime.dwHighDateTime} << 32 | information.ftLastWriteTime.dwLowDateTime;
+    seconds = static_cast<int64_t>(ticks / 10'000'000u) - 11'644'473'600;  // (100 ns each, from 1601)
 #else
     struct stat status{};
-    return fstat(fileno(file), &status) == 0 ? static_cast<int64_t>(status.st_size) : -1;
+    if (fstat(fileno(file), &status) != 0) return false;
+    size = static_cast<int64_t>(status.st_size);
+    seconds = static_cast<int64_t>(status.st_mtime);
 #endif
+    seconds = std::max<int64_t>(seconds, 0);
+    return true;
+}
+
+// Up to `bytes` of the file from `at`, whatever the stream's place is: how many (fewer only at the file's end), or -1
+// and errno.
+int64_t read_at(std::FILE* file, uint8_t* to, size_t bytes, int64_t at) {
+    size_t got = 0;
+    while (got < bytes) {
+#ifdef _WIN32
+        const uint64_t place = static_cast<uint64_t>(at) + got;
+        OVERLAPPED from{};
+        from.Offset = static_cast<DWORD>(place), from.OffsetHigh = static_cast<DWORD>(place >> 32);
+        DWORD read = 0;
+        if (!ReadFile(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), to + got, static_cast<DWORD>(std::min<size_t>(bytes - got, 1u << 30)), &read, &from)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_HANDLE_EOF) break;
+            errno = error == ERROR_ACCESS_DENIED || error == ERROR_LOCK_VIOLATION || error == ERROR_SHARING_VIOLATION ? EACCES : EIO;
+            return -1;
+        }
+#else
+        const ssize_t read = pread(fileno(file), to + got, bytes - got, static_cast<off_t>(at + static_cast<int64_t>(got)));
+        if (read < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+#endif
+        if (read == 0) break;
+        got += static_cast<size_t>(read);
+    }
+    return static_cast<int64_t>(got);
+}
+
+// Tells the host that these bytes are wanted soon, where it has a way to be told: it reads them in while this thread hands
+// on what it has. (Windows has none for a file that isn't mapped: its own read-ahead does this.)
+void read_soon([[maybe_unused]] std::FILE* file, [[maybe_unused]] int64_t at, [[maybe_unused]] uint64_t bytes) {
+    constexpr uint64_t kMost = 8u << 20;
+    bytes = std::min(bytes, kMost);
+#if defined(__APPLE__)
+    radvisory advice{};
+    advice.ra_offset = static_cast<off_t>(at), advice.ra_count = static_cast<int>(bytes);
+    (void)fcntl(fileno(file), F_RDADVISE, &advice);
+#elif defined(__linux__)
+    (void)posix_fadvise(fileno(file), static_cast<off_t>(at), static_cast<off_t>(bytes), POSIX_FADV_WILLNEED);
+#endif
+}
+
+// The next `bytes` of a file read by position (Handle::direct), its place moved on: as read_at.
+int64_t read_direct(Handle& h, uint8_t* to, size_t bytes) {
+    constexpr size_t kRecent = 4096;
+    if (bytes >= kRecent || !h.read_only) {  // (the disc's files don't change under the game; the hard disk's may)
+        const int64_t got = read_at(h.file, to, bytes, h.at);
+        if (got > 0) h.at += got;
+        return got;
+    }
+    size_t got = 0;
+    while (got < bytes) {
+        if (h.at < h.recent_at || h.at >= h.recent_at + static_cast<int64_t>(h.recent_size)) {
+            if (!h.recent) h.recent = std::make_unique_for_overwrite<uint8_t[]>(kRecent);
+            h.recent_size = 0;
+            const int64_t read = read_at(h.file, h.recent.get(), kRecent, h.at);
+            if (read < 0) return got ? static_cast<int64_t>(got) : -1;
+            if (read == 0) break;
+            h.recent_at = h.at, h.recent_size = static_cast<size_t>(read);
+        }
+        const size_t from = static_cast<size_t>(h.at - h.recent_at), n = std::min(bytes - got, h.recent_size - from);
+        std::memcpy(to + got, h.recent.get() + from, n);
+        got += n, h.at += static_cast<int64_t>(n);
+    }
+    return static_cast<int64_t>(got);
 }
 
 // A free descriptor, or 0.
@@ -424,6 +527,7 @@ void store_stat(uint32_t out, bool directory, uint64_t size, bool read_only, int
 
 // An EDAT file's open: its decrypted copy, read only.
 void open_content(Cpu& c, const std::string& path, uint32_t out) {
+    const ScopedBlocking blocking;  // (the core token, while the host looks for the file and opens it)
     const ContentFile content = find_content(path);
     if (content.error) {
         c.r[3] = content.error;
@@ -450,6 +554,7 @@ void open_content(Cpu& c, const std::string& path, uint32_t out) {
         h = Handle{};
         h.file = file;
         h.path = content.plain;
+        h.direct = true;
     }
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s (content: %s) -> %u", path.c_str(), qilin::utf8_path(content.plain).c_str(), fd);
@@ -489,15 +594,20 @@ void cellFsOpen(Cpu& c) {
         return;
     }
     const ScopedBlocking blocking;
+    // A file only read from is opened at once, and what else the name may be is looked at after: nearly every open the game
+    // makes, and the look before each cost as much as the open.
+    const bool only_reads = !writing && !(flags & (kCreate | kExclusive)) && !where.requires_directory;
     std::error_code error;
-    const auto status = stdfs::status(where.host, error);
-    if (stdfs::is_directory(status)) {
-        c.r[3] = kEisdir;
-        return;
-    }
-    if (where.requires_directory) {
-        c.r[3] = !error && stdfs::exists(status) ? kEnotdir : path_status_error(error);
-        return;
+    if (!only_reads) {
+        const auto status = stdfs::status(where.host, error);
+        if (stdfs::is_directory(status)) {
+            c.r[3] = kEisdir;
+            return;
+        }
+        if (where.requires_directory) {
+            c.r[3] = !error && stdfs::exists(status) ? kEnotdir : path_status_error(error);
+            return;
+        }
     }
     // Reserve a descriptor before any creation/truncation: a failed open
     // must not change the file when the descriptor table is full. (The host's open, which can take a while on a busy
@@ -508,11 +618,26 @@ void cellFsOpen(Cpu& c) {
         fd = reserve_descriptor();
     }
     if (!fd) {
-        c.r[3] = kEmfile;
+        c.r[3] = only_reads && stdfs::is_directory(where.host, error) ? kEisdir : kEmfile;
         return;
     }
     std::FILE* file = open_regular(where.host, flags);
     const int failed = errno;
+    if (only_reads) {
+        bool folder = false;
+        if (!file) folder = stdfs::is_directory(where.host, error);
+#ifndef _WIN32  // (where a folder opens for reading; Windows' library refuses one)
+        struct stat status{};
+        if (file && fstat(fileno(file), &status) == 0) folder = S_ISDIR(status.st_mode);
+#endif
+        if (folder) {
+            if (file) std::fclose(file);
+            const FileLock table(g_table, "open", 0);
+            g_handles[fd] = Handle{};
+            c.r[3] = kEisdir;
+            return;
+        }
+    }
     if (where.read_only) g_disc_retries.opened(path, where.host, file ? std::string() : std::string(std::strerror(failed)));
     const FileLock table(g_table, "open", 0);
     Handle& h = g_handles[fd];
@@ -531,6 +656,7 @@ void cellFsOpen(Cpu& c) {
     h.readable = access != kWriteOnly;
     h.writable = writing;
     h.read_only = where.read_only;
+    h.direct = !writing;
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s -> %u", path.c_str(), fd);
     c.r[3] = kOk;
@@ -576,35 +702,48 @@ void cellFsRead(Cpu& c) {
         c.r[3] = kEfault;
         return;
     }
-    const int64_t from = g_trace ? tell_host(file) : 0;
+    const int64_t from = h->direct ? h->at : g_trace ? tell_host(file) : 0;
     const auto reading = std::chrono::steady_clock::now();
     // Read from disk without holding the renderer's lock. Fence earlier draws and hold the lock only
     // while publishing the bytes that were actually read into guest memory.
-    std::array<uint8_t, 64 * 1024> staging;
+    // A large read goes by 256 KB: a quarter of the host's calls, of the renderer's locks and of its fences that 64 KB took.
+    constexpr size_t kShort = 16 * 1024, kLong = 256 * 1024;
+    std::array<uint8_t, kShort> on_stack;
+    thread_local std::unique_ptr<uint8_t[]> for_long;  // (kept: the game reads its archive from one thread)
+    if (bytes > kShort && !for_long) for_long = std::make_unique_for_overwrite<uint8_t[]>(kLong);
+    uint8_t* const staging = bytes > kShort ? for_long.get() : on_stack.data();
+    const size_t most = bytes > kShort ? kLong : kShort;
+    if (h->direct && bytes > kLong) read_soon(file, h->at + static_cast<int64_t>(kLong), bytes - kLong);
     size_t got = 0;
     uint64_t result = kOk;
     do {
-        const size_t wanted = std::min(staging.size(), static_cast<size_t>(bytes) - got);
+        const size_t wanted = std::min(most, static_cast<size_t>(bytes) - got);
         const auto disk_from = std::chrono::steady_clock::now();
-        const size_t read = std::fread(staging.data(), 1, wanted, file);
+        const int64_t direct = h->direct ? read_direct(*h, staging, wanted) : 0;
+        const int direct_error = direct < 0 ? errno : 0;
+        const size_t read = h->direct ? static_cast<size_t>(std::max<int64_t>(direct, 0)) : std::fread(staging, 1, wanted, file);
         const auto disk_to = std::chrono::steady_clock::now();
         g_lock_stats.disk_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(disk_to - disk_from).count());
-        if (std::ferror(file)) {
-            const int failed = errno;
+        if (direct_error || (!h->direct && std::ferror(file))) {
+            const int failed = direct_error ? direct_error : errno;
             result = file_error(failed);
-            std::clearerr(file);
+            if (!h->direct) std::clearerr(file);
             if (h->read_only) g_disc_retries.read(h->path, 0, std::strerror(failed));
         }
         if (read) {
             const uint32_t address = buffer + static_cast<uint32_t>(got);
             const RendererGuestWrite write(address, read);
-            std::memcpy(guest_memory() + address, staging.data(), read);
+            std::memcpy(guest_memory() + address, staging, read);
             got += read;
             g_lock_stats.publish_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - disk_to).count());
         }
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
     if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
+    if (h->direct && bytes >= 64 * 1024 && got == bytes) {
+        if (h->last_end == from) read_soon(file, h->at, bytes);  // (read on from the last: the next as long is likely)
+        h->last_end = h->at;
+    }
     ++g_lock_stats.reads, g_lock_stats.read_bytes += got;
     g_lock_stats.read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - reading).count());
     if (g_trace) {
@@ -669,6 +808,17 @@ void cellFsLseek(Cpu& c) {
         c.r[3] = kEbadf;
         return;
     }
+    if (h->direct) {
+        int64_t base = whence == 1 ? h->at : 0, seconds = 0;
+        if (whence > 2 || (whence == 2 && !status_host(h->file, base, seconds)) || (offset > 0 && base > INT64_MAX - offset) || base + offset < 0) {
+            c.r[3] = kEinval;
+            return;
+        }
+        h->at = base + offset;
+        if (out) store64(out, static_cast<uint64_t>(h->at));
+        c.r[3] = kOk;
+        return;
+    }
     if (whence > 2 || !seek_host(h->file, offset, whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : SEEK_END)) {
         c.r[3] = kEinval;
         return;
@@ -694,9 +844,10 @@ void cellFsFstat(Cpu& c) {
         return;
     }
     if (h->writable && h->file && std::fflush(h->file) != 0) { c.r[3] = file_error(errno); return; }
-    const auto size = h->directory ? int64_t{4096} : length_host(h->file);
-    if (size < 0) { c.r[3] = file_error(errno); return; }
-    store_stat(out, h->directory, static_cast<uint64_t>(size), h->read_only, unix_seconds(h->path));
+    int64_t size = 4096, seconds = 0;
+    if (h->directory) seconds = unix_seconds(h->path);
+    else if (!status_host(h->file, size, seconds)) { c.r[3] = file_error(errno); return; }
+    store_stat(out, h->directory, static_cast<uint64_t>(size), h->read_only, seconds);
     c.r[3] = kOk;
 }
 
@@ -833,6 +984,7 @@ void cellFsClosedir(Cpu& c) {
 void cellFsUnlink(Cpu& c) {
     const auto guest_name = guest_path(static_cast<uint32_t>(c.r[3]));
     if (!guest_name) { c.r[3] = kEfault; return; }
+    const ScopedBlocking blocking;  // (the core token, while the host looks and removes)
     const Resolved where = resolve(*guest_name);
     if (where.error) {
         c.r[3] = where.error;
@@ -885,6 +1037,7 @@ void fs_report() {
 }
 
 ContentFile find_content(const std::string& path) {
+    const ScopedBlocking blocking;  // (np.cpp's callers too: the core token isn't held while the host looks)
     const Resolved where = resolve(path);
     if (where.error) return {{}, where.error};
     std::error_code error;

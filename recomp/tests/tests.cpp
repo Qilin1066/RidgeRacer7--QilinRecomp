@@ -226,6 +226,17 @@ void test_sha256() {
     // Padding edges: the length fits in the last block, just doesn't, and exact blocks.
     CHECK(sha256_hex(pattern(55)) == "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b");
     CHECK(sha256_hex(pattern(56)) == "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27");
+    // The processor's own instructions (where it has them) against the plain rounds, over every place a block can end, and
+    // the same bytes given in pieces.
+    const std::vector<uint8_t> bytes = pattern(1000);
+    for (size_t n = 0; n <= bytes.size(); ++n) {
+        const std::span<const uint8_t> part = std::span(bytes).first(n);
+        const auto whole = sha256(part);
+        CHECK(whole == sha256_plain(part));
+        Sha256 pieces;
+        for (size_t at = 0, step = 1; at < n; at += step, step = step * 5 % 97 + 1) pieces.update(part.subspan(at, std::min(step, n - at)));
+        CHECK(pieces.finish() == whole);
+    }
 }
 
 // ---------------------------------------------------------------- the PPU decoder

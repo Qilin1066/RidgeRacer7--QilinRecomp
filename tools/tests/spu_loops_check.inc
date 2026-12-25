@@ -49,7 +49,7 @@ struct Room {
     }
 };
 
-static void set_up(const Loop& l, SpuReg* r, uint32_t hard_in, uint32_t hard_factor) {
+static void set_up(const Loop& l, SpuReg* r, uint32_t hard_factor) {
     const std::string_view kernel = l.kernel;
     const int* const n = l.r;
     Room room{below(8) == 0};
@@ -134,7 +134,7 @@ int main(int argc, char** argv) {
             SpuReg start[128]{}, with[128], without[128];
             uint32_t p_with[128]{}, p_without[128]{};
             for (SpuReg& r : start) r = four(number, hard_in);
-            set_up(l, start, hard_in, hard_factor);
+            set_up(l, start, hard_factor);
             if (std::string_view(l.kernel).starts_with("fft_first") || std::string_view(l.kernel) == "fft_groups") {
                 // Their factors are in memory: numbers of that size, mostly.
                 const uint32_t table = start[l.r[std::string_view(l.kernel) == "fft_first" ? 5 : 7]].w[0] & 0x3fff0u;

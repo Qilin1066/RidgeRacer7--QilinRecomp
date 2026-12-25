@@ -45,6 +45,7 @@ def main():
             name = f"{path.stem}_{head}"
             used = sorted({int(r) for l in body for r in re.findall(r"\b[rp](\d+)\b", l)})
             before = [f"    [[maybe_unused]] SpuReg r{n} = r[{n}]; [[maybe_unused]] uint32_t p{n} = r{n}.w[0];" for n in used]
+            before += [f"    [[maybe_unused]] uint32_t {hold} = 0;" for hold in sorted(set(re.findall(r"hold_\w+", "\n".join(body))))]
             after = [f"    r[{n}] = r{n}; p[{n}] = p{n};" for n in used]
             code += [f"static void loop_{name}(SpuReg* r, uint32_t* p, uint8_t* ls) {{", *before, *body, *after, "}"]
             code += [f"static void host_{name}(SpuReg* r, uint32_t* p, uint8_t* ls) {{", *before, call, *after, "}"]

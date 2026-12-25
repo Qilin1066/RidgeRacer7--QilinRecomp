@@ -443,6 +443,7 @@ private:
     }
     // The call of a loop's host version at its head. The registers it moves on go through copies: a register's local whose
     // address is taken would live in memory all through the function.
+    // One that wouldn't do any iteration says for how many more the lifted loop is to go on alone.
     std::string host_loop(const SpuLoop& loop) {
         std::string copies, arguments, back;
         for (const unsigned n : loop.carried) {
@@ -454,7 +455,7 @@ private:
             back += std::format(" {} = k{};", D(n), n);
             if (scalars_.contains(n)) back += std::format(" p{0} = r{0}.w[0];", n);
         }
-        return std::format("    {{{} spu::loops::{}({}{});{} }}\n", copies, loop.kernel, LS(), arguments, back);
+        return std::format("    if (hold_{0:05X}) --hold_{0:05X}; else {{{1} hold_{0:05X} = spu::loops::{2}({3}{4});{5} }}\n", f_.start + loop.head, copies, loop.kernel, LS(), arguments, back);
     }
     // A double-precision instruction's place: its group's work (`first`), if it is the group's first, and its own result.
     void double_result(uint32_t pc, const Insn& in, const DoubleResult& result, std::string& first, std::string& line) {
@@ -595,6 +596,7 @@ private:
         }
         for (const unsigned n : scalars_)
             if (used_.contains(n)) r += std::format("    uint32_t p{0} = r{0}.w[0];\n", n);
+        for (const auto& [head, loop] : shape_.loops) r += std::format("    uint32_t hold_{:05X} = 0;\n", head);  // (host_loop)
         for (const unsigned n : selects_) r += std::format("    SpuReg i{}{{}};\n", n);
         for (size_t g = 0; g < shape_.groups.size(); ++g)
             r += std::format("    SpuReg d{}[{}];\n", g, shape_.groups[g].inputs.size() + shape_.groups[g].outputs.size());

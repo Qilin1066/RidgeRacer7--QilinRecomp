@@ -1,0 +1,253 @@
+// The host versions of SPU loops (runtime/include/qilin/rt/spu_loops.hpp) against the same loops written plainly here, a
+// quadword at a time with the helpers lifted code uses. Made-up sound, no game: tools/tests/spu_loops_check.py holds them
+// to the game's own loops, on a computer that has it; this one runs everywhere, ARM64 too.
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "qilin/rt/spu.hpp"
+#include "qilin/rt/spu_fp.hpp"
+#include "qilin/rt/spu_loops.hpp"
+
+#if QILIN_SPU_HOST_SINGLE
+using namespace qilin::rt;
+using spu::quad, spu::splat, spu::load, spu::store, spu::fa, spu::fs, spu::fm, spu::fma, spu::fnms;
+
+namespace {
+
+uint32_t below(uint32_t n) {
+    static uint64_t random = 88172645463325252ull;
+    random ^= random << 13, random ^= random >> 7, random ^= random << 17;
+    return static_cast<uint32_t>(random >> 16) % n;
+}
+// Sound: about 1, a zero now and then; many a product and sum on either side of 2 (x86-64's test of a fused form).
+uint32_t number() { return below(50) == 0 ? below(2) << 31 : below(2) << 31 | (120 + below(9)) << 23 | below(1u << 23); }
+SpuReg numbers() { return quad(number(), number(), number(), number()); }
+uint32_t bits(float v) { return std::bit_cast<uint32_t>(v); }
+
+alignas(64) uint8_t g_start[kSpuLocalStore], g_host[kSpuLocalStore], g_plain[kSpuLocalStore];
+int g_wrong = 0;
+
+void begin() {
+    for (uint32_t at = 0; at < kSpuLocalStore; at += 16) store(g_start, at, numbers());
+}
+void ready() { std::memcpy(g_host, g_start, sizeof g_start), std::memcpy(g_plain, g_start, sizeof g_start); }
+void compare(const char* what, uint32_t done, uint32_t expected) {
+    if (done == expected && std::memcmp(g_host, g_plain, sizeof g_host) == 0) return;
+    ++g_wrong;
+    std::printf("%s: did %u of %u iterations%s\n", what, done, expected, done == expected ? ", and not as the plain loop does them" : "");
+}
+void same(const char* what, const SpuReg& got, uint32_t expected) {
+    if (got.w[0] == expected) return;
+    ++g_wrong;
+    std::printf("%s: a register is %08x, not %08x\n", what, got.w[0], expected);
+}
+
+SpuReg swapped(const SpuReg& x) { return spu::shuffle<0x04050607u, 0x00010203u, 0x0C0D0E0Fu, 0x08090A0Bu>(x, x); }
+SpuReg even_pairs(const SpuReg& x) { return spu::shuffle<0x00010203u, 0x00010203u, 0x08090A0Bu, 0x08090A0Bu>(x, x); }
+
+void mixer() {
+    for (const uint32_t count : {2u, 5u, 6u, 9u, 64u}) {
+        const uint32_t to = 0x1000, from = below(2) ? to : 0x4000;
+        ready();
+        SpuReg d = splat(to), s = splat(from), i = splat(0);
+        spu::loops::mix(g_host, d, s, i, splat(2 * count));
+        const uint32_t done = i.w[0] / 2, whole = (count - 1) / 4 * 4;  // (it does four at once, and leaves the last)
+        for (uint32_t at = 0; at < 32 * done; at += 16) store(g_plain, to + at, fa(load(g_plain, to + at), load(g_plain, from + at)));
+        compare("mix", done, whole), same("mix", d, to + 32 * done), same("mix", s, from + 32 * done);
+
+        ready();
+        SpuReg offset = splat(0x100), other = splat(0x5000), j = splat(0);
+        spu::loops::accumulate(g_host, offset, other, j, splat(0x800), splat(count));
+        for (uint32_t at = 0; at < 16 * j.w[0]; at += 16) store(g_plain, 0x900 + at, fa(load(g_plain, 0x900 + at), load(g_plain, 0x5000 + at)));
+        compare("accumulate", j.w[0], (count - 1) / 2 * 2);
+    }
+}
+void ramps() {
+    for (const uint32_t count : {2u, 7u, 128u}) {
+        ready();
+        SpuReg d = splat(0x1000), s = splat(0x4000), i = splat(0), g0 = numbers(), g1 = numbers();
+        const SpuReg step0 = splat(bits(0.001f)), step1 = splat(bits(-0.002f));
+        SpuReg p0 = g0, p1 = g1;
+        spu::loops::ramp(g_host, d, s, i, g0, g1, step0, step1, splat(2 * count));
+        for (uint32_t k = 0; k < i.w[0] / 2; ++k) {
+            p0 = fa(p0, step0), p1 = fa(p1, step1);
+            store(g_plain, 0x1000 + 32 * k, fm(load(g_plain, 0x4000 + 32 * k), p0)), store(g_plain, 0x1010 + 32 * k, fm(load(g_plain, 0x4010 + 32 * k), p1));
+        }
+        compare("ramp", i.w[0] / 2, count - 1), same("ramp", g0, p0.w[0]), same("ramp", g1, p1.w[0]);
+    }
+}
+void resampler() {
+    for (const float step : {0.5f, 0.9187f, 1.0f, 2.3f}) {
+        ready();
+        const uint32_t count = 100;
+        SpuReg d = splat(0x1000), at = quad(bits(3.25f), 0, 0, 0), i = splat(0), plain = at;
+        const SpuReg up = quad(bits(step), 0, 0, 0), one = splat(bits(1.0f));
+        spu::loops::resample(g_host, d, at, i, splat(0x8000), up, splat(count));
+        for (uint32_t k = 0; k < i.w[0]; ++k) {
+            const auto whole = static_cast<uint32_t>(std::bit_cast<float>(plain.w[0]));
+            const SpuReg part = fs(splat(plain.w[0]), splat(bits(static_cast<float>(whole)))), rest = fs(one, part);
+            const uint32_t from = 0x8000 + 32 * whole;
+            spu::RunCheck run;
+            store(g_plain, 0x1000 + 32 * k, fma(load(g_plain, from + 32), part, fm(load(g_plain, from), rest, run), run));
+            store(g_plain, 0x1010 + 32 * k, fma(load(g_plain, from + 48), part, fm(load(g_plain, from + 16), rest)));
+            plain = fa(plain, up);
+        }
+        compare("resample", i.w[0], count - 1), same("resample", at, plain.w[0]);
+    }
+}
+void spectra() {
+    ready();
+    const uint32_t count = 65;
+    const SpuReg swap = quad(0x04050607u, 0x00010203u, 0x0C0D0E0Fu, 0x08090A0Bu), low = quad(0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u),
+                 high = quad(0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu);
+    SpuReg d = splat(0x1000), x = splat(0x4000), y = splat(0x8000), i = splat(0);
+    spu::loops::multiply_spectra(g_host, d, x, y, i, splat(count), swap, low, high);
+    for (uint32_t at = 0; at < 32 * i.w[0]; at += 16) {
+        const SpuReg u = load(g_plain, 0x4000 + at), v = load(g_plain, 0x8000 + at), r = fm(u, v), s = fm(swapped(u), v);
+        const SpuReg real = fs(even_pairs(r), even_pairs(swapped(r))), imaginary = fa(even_pairs(s), even_pairs(swapped(s)));
+        store(g_plain, 0x1000 + at, spu::selb(real, imaginary, quad(0, 0xffffffffu, 0, 0xffffffffu)));
+    }
+    compare("multiply_spectra", i.w[0], count - 1);
+
+    ready();
+    SpuReg from = splat(0x4000), real = splat(0x100), imaginary = splat(0x900), j = splat(0);
+    const SpuReg scale = splat(0x3DCCCCCCu);
+    spu::loops::accumulate_parts(g_host, from, real, imaginary, j, splat(0x1000), scale, splat(count));
+    for (uint32_t k = 0; k < j.w[0]; ++k) {
+        const SpuReg a = fm(load(g_plain, 0x4000 + 32 * k), scale), b = fm(load(g_plain, 0x4010 + 32 * k), scale);
+        store(g_plain, 0x1100 + 16 * k, fa(quad(a.w[0], a.w[2], b.w[0], b.w[2]), load(g_plain, 0x1100 + 16 * k)));
+        store(g_plain, 0x1900 + 16 * k, fa(quad(a.w[1], a.w[3], b.w[1], b.w[3]), load(g_plain, 0x1900 + 16 * k)));
+    }
+    compare("accumulate_parts", j.w[0], count - 1);
+}
+
+// A quadword of a butterfly: `alone` if y3's fused form is outside the checked run.
+void plain_butterfly(const uint32_t (&x)[4], const uint32_t (&y)[4], uint32_t at, const spu::loops::Factors& f, const SpuReg* scale, bool alone) {
+    spu::RunCheck run;
+    const SpuReg x0 = load(g_plain, x[0] + at), x1 = load(g_plain, x[1] + at), x2 = load(g_plain, x[2] + at), x3 = load(g_plain, x[3] + at);
+    const SpuReg d = fs(x0, x2), e = fs(x1, x3), s = fa(x0, x2), t = fa(x1, x3);
+    const SpuReg e_turned = fma(f.third_b, swapped(e), fm(e, f.third_a, run), run), d_turned = fma(f.second_b, swapped(d), fm(d, f.second_a, run), run);
+    const SpuReg u = fs(s, t), v = fs(d_turned, e_turned);
+    SpuReg out[4] = {fa(s, t), fma(f.first_b, swapped(u), fm(f.first_a, u, run), run), fa(d_turned, e_turned), {}};
+    out[3] = alone ? fma(f.first_b, swapped(v), fm(f.first_a, v)) : fma(f.first_b, swapped(v), fm(f.first_a, v, run), run);
+    for (unsigned j = 0; j < 4; ++j) store(g_plain, y[j] + at, scale ? fm(out[j], *scale) : out[j]);
+}
+SpuReg factor() {
+    const auto one = [] { return below(2) << 31 | (118 + below(9)) << 23 | below(1u << 23); };
+    return quad(one(), one(), one(), one());
+}
+void transform() {
+    for (const bool scaled : {false, true})
+        for (const bool in_place : {false, true}) {
+            ready();
+            const uint32_t count = 40, x[4] = {0x1000, 0x2000, 0x3000, 0x4000};
+            const uint32_t y[4] = {in_place ? x[0] : 0x8000, in_place ? x[2] : 0x9000, in_place ? x[1] : 0xa000, in_place ? x[3] : 0xb000};
+            const spu::loops::Factors f{factor(), factor(), factor(), factor(), factor(), factor()};
+            const SpuReg scale = splat(bits(0.03125f));
+            SpuReg i = splat(0), a[4], b[4];
+            for (unsigned j = 0; j < 4; ++j) a[j] = splat(x[j]), b[j] = splat(y[j]);
+            if (scaled)
+                spu::loops::fft_group_scaled(g_host, i, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], splat(count), f.second_a, f.second_b, f.third_a, f.third_b, f.first_a, f.first_b, scale);
+            else
+                spu::loops::fft_group(g_host, i, a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], splat(count), f.second_a, f.second_b, f.third_a, f.third_b, f.first_a, f.first_b);
+            for (uint32_t k = 0; k < i.w[0]; ++k)
+                for (const uint32_t half : {0u, 16u}) plain_butterfly(x, y, 32 * k + half, f, scaled ? &scale : nullptr, half == 16 && !scaled);
+            compare(scaled ? "fft_group_scaled" : "fft_group", i.w[0], count - 1), same("fft_group", b[3], y[3] + 32 * i.w[0]);
+
+            ready();
+            SpuReg n = splat(0), p = splat(x[0]), q = splat(x[1]), sum = splat(in_place ? x[0] : 0x8000), difference = splat(in_place ? x[1] : 0x9000);
+            const uint32_t to = sum.w[0], other = difference.w[0];
+            if (scaled) spu::loops::fft_two_scaled(g_host, n, p, q, sum, difference, splat(count), scale);
+            else spu::loops::fft_two(g_host, n, p, q, sum, difference, splat(count));
+            for (uint32_t at = 0; at < 64 * n.w[0]; at += 16) {
+                const SpuReg v = load(g_plain, x[0] + at), w = load(g_plain, x[1] + at);
+                spu::RunCheck run;
+                const SpuReg once = fm(v, scale);
+                store(g_plain, to + at, scaled ? fma(w, scale, once, run) : fa(v, w));
+                store(g_plain, other + at, !scaled ? fs(v, w) : at % 64 == 48 ? fnms(w, scale, once) : fnms(w, scale, once, run));
+            }
+            compare(scaled ? "fft_two_scaled" : "fft_two", n.w[0], count - 1);
+        }
+}
+// A pass's groups, and its first pass, whose factors are read from memory.
+void passes() {
+    for (const bool forward : {false, true}) {
+        const SpuReg signs = forward ? quad(0x3F800000u, 0xBF800000u, 0x3F800000u, 0xBF800000u) : quad(0xBF800000u, 0x3F800000u, 0xBF800000u, 0x3F800000u);
+        const SpuReg minus = forward ? quad(0, 0xffffffffu, 0, 0xffffffffu) : quad(0xffffffffu, 0, 0xffffffffu, 0);
+        for (uint32_t at = 0x20000; at < 0x24000; at += 16) store(g_start, at, factor());
+        const SpuReg zero = splat(0);
+        const auto turned = [&](const SpuReg& b) { return spu::selb(b, fs(zero, b), minus); };
+        for (const uint32_t m : {4u, 16u}) {
+            ready();
+            const uint32_t step = 2 * m, limit = 8 * step, to = 0x10000, x[4] = {0x1000, 0x3000, 0x5000, 0x7000};
+            SpuReg g = splat(step), third = splat(16 * step + 8 * m), a[4];
+            for (unsigned j = 0; j < 4; ++j) a[j] = splat(x[j]);
+            spu::loops::fft_groups(g_host, g, third, a[0], a[1], a[2], a[3], splat(to), splat(0x20000), splat(m), splat(step), splat(limit), splat(m / 4), splat(32 * m), splat(24 * m), signs, minus);
+            const uint32_t done = (g.w[0] - step) / step;
+            for (uint32_t k = 0; k < done; ++k) {
+                const uint32_t at = step * (k + 1), out = to + 16 * at, read = 8 * m * k;
+                const SpuReg near = load(g_plain, 0x20000 + 4 * at), far = load(g_plain, 0x20000 + 8 * at);
+                const spu::loops::Factors f{splat(near.w[0]), fm(splat(near.w[1]), signs), fs(zero, splat(near.w[1])), fm(splat(near.w[0]), signs), splat(far.w[0]), turned(splat(far.w[1]))};
+                const uint32_t from[4] = {x[0] + read, x[1] + read, x[2] + read, x[3] + read}, y[4] = {out, out + 16 * m, out + 8 * m, out + 24 * m};
+                for (uint32_t byte = 0; byte < 8 * m; byte += 16) plain_butterfly(from, y, byte, f, nullptr, byte % 32 == 16);
+            }
+            compare("fft_groups", done, 6), same("fft_groups", a[3], x[3] + 8 * m * done), same("fft_groups", third, 16 * step + 8 * m + 32 * m * done);
+        }
+        ready();
+        const uint32_t limit = 128, quarter = 4 * limit, x = 0x1000, to = 0x10000, table = 0x20000;
+        SpuReg out = splat(to), far = splat(table), offset = zero, i = zero;
+        const SpuReg choose = forward ? quad(0x04050607u, 0x14151617u, 0x0C0D0E0Fu, 0x1C1D1E1Fu) : quad(0x14151617u, 0x04050607u, 0x1C1D1E1Fu, 0x0C0D0E0Fu);
+        spu::loops::fft_first(g_host, out, far, offset, i, splat(x), splat(table), splat(quarter), splat(2 * quarter), splat(3 * quarter), splat(limit), choose, minus);
+        const uint32_t done = i.w[0] / 4;
+        for (uint32_t k = 0; k < done; ++k) {
+            const auto part = [&](uint32_t base) { return load(g_plain, base + 16 * k); };
+            const SpuReg x0 = part(x), x1 = part(x + quarter), x2 = part(x + 2 * quarter), x3 = part(x + 3 * quarter), n = part(table), h = part(table + quarter);
+            const SpuReg own0 = load(g_plain, table + 32 * k), own1 = load(g_plain, table + 32 * k + 16);
+            const auto odd = [&](const SpuReg& w) { return turned(even_pairs(swapped(w))); };
+            spu::RunCheck run;
+            const SpuReg d = fs(x0, x2), e = fs(x1, x3), s = fa(x0, x2), t = fa(x1, x3);
+            const SpuReg d_turned = fma(swapped(d), odd(n), fm(d, even_pairs(n), run), run), e_turned = fma(swapped(e), odd(h), fm(e, even_pairs(h), run), run);
+            const auto low = [](const SpuReg& p, const SpuReg& q) { return quad(p.w[0], p.w[1], q.w[0], q.w[1]); };
+            const auto high = [](const SpuReg& p, const SpuReg& q) { return quad(p.w[2], p.w[3], q.w[2], q.w[3]); };
+            const SpuReg s0 = low(s, d_turned), s1 = high(s, d_turned), t0 = low(t, e_turned), t1 = high(t, e_turned), u0 = fs(s0, t0), u1 = fs(s1, t1);
+            store(g_plain, to + 64 * k, fa(s0, t0)), store(g_plain, to + 64 * k + 32, fa(s1, t1));
+            store(g_plain, to + 64 * k + 16, fma(turned(splat(own0.w[1])), swapped(u0), fm(splat(own0.w[0]), u0)));
+            store(g_plain, to + 64 * k + 48, fma(turned(splat(own1.w[1])), swapped(u1), fm(splat(own1.w[0]), u1)));
+        }
+        const uint32_t left = limit / 4 - 1;
+        compare("fft_first", done, done == left ? left : left - 1);  // (two at once where vectors are of eight)
+    }
+}
+// Where a loop's memory overlaps, wraps or is askew, or its floats are large, nothing may be done.
+void refusals() {
+    ready();
+    const auto refused = [](const char* what, uint32_t to, uint32_t from) {
+        SpuReg d = splat(to), s = splat(from), i = splat(0);
+        spu::loops::mix(g_host, d, s, i, splat(64));
+        compare(what, i.w[0], 0);
+    };
+    refused("mix over itself", 0x1010, 0x1000), refused("mix askew", 0x1004, 0x4000), refused("mix past the end", 0x3ff00, 0x4000);
+    spu::set_ls_word(g_host, 0x1008, 0x7f7fffffu), spu::set_ls_word(g_plain, 0x1008, 0x7f7fffffu);
+    refused("mix of the largest", 0x1000, 0x4000);
+    spu::g_loops_on = false;
+    refused("mix turned off", 0x2000, 0x4000);
+    spu::g_loops_on = true;
+}
+
+}  // namespace
+
+int main() {
+    spu::g_loops_on = true;
+    spu::enter_single_mode();
+    if (!spu::relaxed_run()) return std::puts("spu_loops: not the relaxed mode, nothing to check"), 0;
+    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), refusals();
+    std::puts(g_wrong ? "spu_loops: FAILED" : "spu_loops: ok");
+    return g_wrong != 0;
+}
+#else
+int main() {
+    std::puts("spu_loops: this host has no vectors: no host versions");
+    return 0;
+}
+#endif

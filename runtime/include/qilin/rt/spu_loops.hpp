@@ -252,6 +252,10 @@ struct Wide4 {
 using Widest = Wide4;
 #endif
 
+// What a kernel returns: 0, or how many times round the lifted loop goes before it is asked again, when it wouldn't do any
+// (where a loop's memory is laid out so that it can't, asking at every iteration would cost more than the iteration).
+inline constexpr uint32_t kHoldOff = 32;
+
 // ---- addresses ----
 // `bytes` from `at` lie in the local store, at a multiple of 16, without wrapping.
 QILIN_SPU_INLINE bool inside(uint32_t at, uint64_t bytes) { return (at & 15u) == 0 && uint64_t{at} + bytes <= kSpuLocalStore; }
@@ -271,13 +275,14 @@ QILIN_SPU_INLINE bool factors_fit(std::initializer_list<const SpuReg*> factors) 
 }
 
 // ---- the mixer: to[i] += from[i], two quadwords an iteration while `end` is above `i` (which goes up by two) ----
-QILIN_SPU_NOINLINE inline void mix(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg& i, const SpuReg& end) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t mix(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg& i, const SpuReg& end) {
+    if (!on()) return kHoldOff;
     const int64_t left = (int64_t{static_cast<int32_t>(end.w[0])} - static_cast<int32_t>(i.w[0]) + 1) / 2 - 1;
     const uint32_t d = to.w[0], s = from.w[0];
-    if (left < 1 || left > kSpuLocalStore / 32) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 32) return kHoldOff;
     const auto n = static_cast<uint32_t>(left);
-    if (!inside(d, 32u * n) || !inside(s, 32u * n) || (d != s && !apart(d, 32u * n, s, 32u * n))) return;
+    if (!inside(d, 32u * n) || !inside(s, 32u * n) || (d != s && !apart(d, 32u * n, s, 32u * n))) return kHoldOff;
     uint32_t k = 0;
     // (An add's one test is of its result: exponent 254 or more, here a few iterations' together.)
     constexpr uint32_t kAtOnce = 4;
@@ -294,15 +299,17 @@ QILIN_SPU_NOINLINE inline void mix(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg
         for (uint32_t j = 0; j < kAtOnce * 32 / W::kBytes; ++j) put(ls + d + 32 * k + j * W::kBytes, sums[j]);
     }
     advance(to, 32, k), advance(from, 32, k), advance(i, 2, k);
+    return 0;
 }
 // base[i] += from[i], a quadword an iteration; `offset` is from `base`, and `i` goes up by one below `end`.
-QILIN_SPU_NOINLINE inline void accumulate(uint8_t* ls, SpuReg& offset, SpuReg& from, SpuReg& i, const SpuReg& base, const SpuReg& end) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t accumulate(uint8_t* ls, SpuReg& offset, SpuReg& from, SpuReg& i, const SpuReg& base, const SpuReg& end) {
+    if (!on()) return kHoldOff;
     const int64_t left = int64_t{static_cast<int32_t>(end.w[0])} - static_cast<int32_t>(i.w[0]) - 1;
     const uint32_t d = offset.w[0] + base.w[0], s = from.w[0];
-    if (left < 1 || left > kSpuLocalStore / 16) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 16) return kHoldOff;
     const auto n = static_cast<uint32_t>(left);
-    if (!inside(d, 16u * n) || !inside(s, 16u * n) || (d != s && !apart(d, 16u * n, s, 16u * n))) return;
+    if (!inside(d, 16u * n) || !inside(s, 16u * n) || (d != s && !apart(d, 16u * n, s, 16u * n))) return kHoldOff;
     uint32_t k = 0;
     for (; k + 2 <= n; k += 2) {
         const F4 x = add(load4(ls + d + 16 * k), load4(ls + s + 16 * k)), y = add(load4(ls + d + 16 * k + 16), load4(ls + s + 16 * k + 16));
@@ -312,21 +319,23 @@ QILIN_SPU_NOINLINE inline void accumulate(uint8_t* ls, SpuReg& offset, SpuReg& f
         put(ls + d + 16 * k, x), put(ls + d + 16 * k + 16, y);
     }
     advance(offset, 16, k), advance(from, 16, k), advance(i, 1, k);
+    return 0;
 }
 
 // ---- a volume ramp over eight channels: to = from * gain, the gain's two quadwords each going up by a step first ----
-QILIN_SPU_NOINLINE inline void ramp(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg& i, SpuReg& gain0, SpuReg& gain1, const SpuReg& step0, const SpuReg& step1, const SpuReg& end) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t ramp(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg& i, SpuReg& gain0, SpuReg& gain1, const SpuReg& step0, const SpuReg& step1, const SpuReg& end) {
+    if (!on()) return kHoldOff;
     const int64_t left = (int64_t{static_cast<int32_t>(end.w[0])} - static_cast<int32_t>(i.w[0]) + 1) / 2 - 1;
     const uint32_t d = to.w[0], s = from.w[0];
-    if (left < 1 || left > kSpuLocalStore / 32) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 32) return kHoldOff;
     const auto n = static_cast<uint32_t>(left);
-    if (!inside(d, 32u * n) || !inside(s, 32u * n) || (d != s && !apart(d, 32u * n, s, 32u * n))) return;
+    if (!inside(d, 32u * n) || !inside(s, 32u * n) || (d != s && !apart(d, 32u * n, s, 32u * n))) return kHoldOff;
     {
         // The gains can't grow past the sum of their start and every step: below 2^53 + 2^53 * 8192.
         Largest4 most;
         most.note(floats(gain0)), most.note(floats(gain1)), most.note(floats(step0)), most.note(floats(step1));
-        if (most.reaches(kProduct - 14)) return;
+        if (most.reaches(kProduct - 14)) return kHoldOff;
     }
     uint32_t k = 0;
 #if QILIN_SPU_LOOPS_AVX2
@@ -340,7 +349,7 @@ QILIN_SPU_NOINLINE inline void ramp(uint8_t* ls, SpuReg& to, SpuReg& from, SpuRe
         gain = next;
         put(ls + d + 32 * k, mul(x, gain));
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     gain0 = vec(_mm_castps_si128(low(gain))), gain1 = plus_zero(high(gain));
 #else
     F4 g0 = floats(gain0), g1 = floats(gain1);
@@ -353,24 +362,26 @@ QILIN_SPU_NOINLINE inline void ramp(uint8_t* ls, SpuReg& to, SpuReg& from, SpuRe
         g0 = add(g0, up0), g1 = add(g1, up1);
         put(ls + d + 32 * k, mul(x, g0)), put(ls + d + 32 * k + 16, mul(y, g1));
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     gain0 = vec(vec_bits(g0)), gain1 = plus_zero(g1);
 #endif
     // (The first's zero stays as the add left it: the lifted loop's does, as nothing can tell. The second's is put right there.)
     advance(to, 32, k), advance(from, 32, k), advance(i, 2, k);
+    return 0;
 }
 
 // ---- the resampler: eight channels a frame, between the frames either side of `position`, which goes up by `step` ----
 // frame = from[whole] * (1 - part) + from[whole + 1] * part. Of the two fused forms the second quadword's is tested.
-QILIN_SPU_NOINLINE inline void resample(uint8_t* ls, SpuReg& to, SpuReg& position, SpuReg& i, const SpuReg& from, const SpuReg& step, const SpuReg& end) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t resample(uint8_t* ls, SpuReg& to, SpuReg& position, SpuReg& i, const SpuReg& from, const SpuReg& step, const SpuReg& end) {
+    if (!on()) return kHoldOff;
     // (The loop ends where `i` is `end`: it goes round at least once more.)
     const uint32_t left = end.w[0] - i.w[0] - 1, d = to.w[0], s = from.w[0];
-    if (left < 1 || left > kSpuLocalStore / 32 || !inside(d, 32u * left) || (s & 15u)) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 32 || !inside(d, 32u * left) || (s & 15u)) return kHoldOff;
     // The position's other lanes hold whatever was beside it, and are added too: none may grow large.
     Largest4 most;
     most.note(floats(position)), most.note(floats(step));
-    if (most.reaches(127 + 23)) return;
+    if (most.reaches(127 + 23)) return kHoldOff;
     F4 at = floats(position);
     const F4 up = floats(step);
     uint32_t k = 0;
@@ -403,9 +414,10 @@ QILIN_SPU_NOINLINE inline void resample(uint8_t* ls, SpuReg& to, SpuReg& positio
 #endif
         at = add(at, up);
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     position = plus_zero(at);
     advance(to, 32, k), advance(i, 1, k);
+    return 0;
 }
 
 // ---- the reverb's transform: radix-4 passes from one buffer to the other ----
@@ -471,52 +483,54 @@ QILIN_SPU_INLINE bool all_apart(const uint32_t (&x)[4], uint32_t x_bytes, const 
 }
 // One group of butterflies with the same factors: `i` goes up to `end`. `scale` multiplies the results, if there is one.
 template <bool scaled>
-QILIN_SPU_NOINLINE void group(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
+QILIN_SPU_NOINLINE uint32_t group(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
                               const Factors& factors, const SpuReg& scale) {
-    if (!on()) return;
+    if (!on()) return kHoldOff;
     const uint32_t left = end.w[0] - i.w[0] - 1;
-    if (left < 1 || left > kSpuLocalStore / 32) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 32) return kHoldOff;
     const uint32_t x[4] = {x0.w[0], x1.w[0], x2.w[0], x3.w[0]}, y[4] = {y0.w[0], y1.w[0], y2.w[0], y3.w[0]};
-    if (!all_apart(x, 32 * left, y, 32 * left)) return;
-    if (!factors_fit({&factors.second_a, &factors.second_b, &factors.third_a, &factors.third_b, &factors.first_a, &factors.first_b}) || (scaled && !factors_fit({&scale}))) return;
+    if (!all_apart(x, 32 * left, y, 32 * left)) return kHoldOff;
+    if (!factors_fit({&factors.second_a, &factors.second_b, &factors.third_a, &factors.third_b, &factors.first_a, &factors.first_b}) || (scaled && !factors_fit({&scale}))) return kHoldOff;
     const Places places{{ls + x[0], ls + x[1], ls + x[2], ls + x[3]}, {ls + y[0], ls + y[1], ls + y[2], ls + y[3]}};
     const WideFactors<Widest> wide(factors);
     const Widest::F by = Widest::both(floats(scale));
     uint32_t k = 0;
     while (k < left && butterflies<scaled>(places, 32 * k, wide, by)) ++k;
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     for (SpuReg* const r : {&x0, &x1, &x2, &x3, &y0, &y1, &y2, &y3}) advance(*r, 32, k);
     advance(i, 1, k);
+    return 0;
 }
-QILIN_SPU_INLINE void fft_group(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
+QILIN_SPU_INLINE uint32_t fft_group(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
                                 const SpuReg& second_a, const SpuReg& second_b, const SpuReg& third_a, const SpuReg& third_b, const SpuReg& first_a, const SpuReg& first_b) {
-    group<false>(ls, i, x0, x1, x2, x3, y0, y1, y2, y3, end, {second_a, second_b, third_a, third_b, first_a, first_b}, first_a);
+    return group<false>(ls, i, x0, x1, x2, x3, y0, y1, y2, y3, end, {second_a, second_b, third_a, third_b, first_a, first_b}, first_a);
 }
-QILIN_SPU_INLINE void fft_group_scaled(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
+QILIN_SPU_INLINE uint32_t fft_group_scaled(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, SpuReg& y0, SpuReg& y1, SpuReg& y2, SpuReg& y3, const SpuReg& end,
                                        const SpuReg& second_a, const SpuReg& second_b, const SpuReg& third_a, const SpuReg& third_b, const SpuReg& first_a, const SpuReg& first_b,
                                        const SpuReg& scale) {
-    group<true>(ls, i, x0, x1, x2, x3, y0, y1, y2, y3, end, {second_a, second_b, third_a, third_b, first_a, first_b}, scale);
+    return group<true>(ls, i, x0, x1, x2, x3, y0, y1, y2, y3, end, {second_a, second_b, third_a, third_b, first_a, first_b}, scale);
 }
 // A pass's groups after its first, all but the last: group `g` (in units of `per_group`, up to `half`) reads on where the
 // one before stopped and writes 32 * `quarter` bytes at 16 * g. Its factors come from the table at 4 * g and 8 * g, their
 // signs by `signs` (ones and minus ones) and `minus` (ones where the first factor's imaginary part changes sign).
 // `third_at` is where its third quarter of outputs goes, less `to`; it goes up by `apart_by`.
-QILIN_SPU_NOINLINE inline void fft_groups(uint8_t* ls, SpuReg& g, SpuReg& third_at, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, const SpuReg& to, const SpuReg& table,
+QILIN_SPU_NOINLINE inline uint32_t fft_groups(uint8_t* ls, SpuReg& g, SpuReg& third_at, SpuReg& x0, SpuReg& x1, SpuReg& x2, SpuReg& x3, const SpuReg& to, const SpuReg& table,
                                           const SpuReg& quarter, const SpuReg& per_group, const SpuReg& half, const SpuReg& count, const SpuReg& apart_by, const SpuReg& fourth_offset,
                                           const SpuReg& signs, const SpuReg& minus) {
-    if (!on()) return;
+    if (!on()) return kHoldOff;
     const uint32_t m = quarter.w[0], step = per_group.w[0], limit = half.w[0], each = count.w[0], out = to.w[0], factors = table.w[0], first = g.w[0];
     // The shape every pass has; anything else is the lifted code's.
     if (m < 4 || m > 0x4000 || (m & 3u) || step != 2 * m || each != m / 4 || limit > 0x8000 || first == 0 || first >= limit || first % step != 0 || limit % step != 0 ||
         third_at.w[0] != 16 * first + 8 * m || apart_by.w[0] != 32 * m || fourth_offset.w[0] != 24 * m)
-        return;
+        return kHoldOff;
     const uint32_t groups = (limit - first) / step - 1;  // (the last is left)
-    if (groups < 1) return;
+    if (groups < 1) return 0;
     const uint32_t x[4] = {x0.w[0], x1.w[0], x2.w[0], x3.w[0]}, bytes = groups * each * 32;
-    if (!inside(out, uint64_t{16} * limit) || !inside(factors, uint64_t{8} * limit) || !apart(factors, uint64_t{8} * limit, out, uint64_t{16} * limit)) return;
+    if (!inside(out, uint64_t{16} * limit) || !inside(factors, uint64_t{8} * limit) || !apart(factors, uint64_t{8} * limit, out, uint64_t{16} * limit)) return kHoldOff;
     for (const uint32_t from : x)
-        if (!inside(from, bytes) || !apart(from, bytes, out, uint64_t{16} * limit)) return;
-    if (!factors_fit({&signs})) return;
+        if (!inside(from, bytes) || !apart(from, bytes, out, uint64_t{16} * limit)) return kHoldOff;
+    if (!factors_fit({&signs})) return kHoldOff;
     uint32_t done = 0;
     for (; done < groups; ++done) {
         const uint32_t at = first + done * step;
@@ -539,9 +553,10 @@ QILIN_SPU_NOINLINE inline void fft_groups(uint8_t* ls, SpuReg& g, SpuReg& third_
         while (k < each && butterflies<false>(places, 32 * k, wide, wide.first_a)) ++k;
         if (k < each) [[unlikely]] break;  // (the lifted code does the whole group: its inputs are as they were)
     }
-    if (done == 0) return;
+    if (done == 0) return kHoldOff;
     for (SpuReg* const r : {&x0, &x1, &x2, &x3}) advance(*r, each * 32, done);
     advance(g, per_group, done), advance(third_at, apart_by, done);
+    return 0;
 }
 // The first pass, each butterfly with factors of its own: two an iteration, their four results side by side. The table's
 // numbers at `i4` and a half further are the second's and third's, those at `far` the first's.
@@ -564,20 +579,21 @@ struct FirstPass {
     typename W::Largest factor;
     QILIN_SPU_INLINE bool fits() const { return !most.reaches(kLarge) && !factor.reaches(kFactor + 1); }
 };
-QILIN_SPU_NOINLINE inline void fft_first(uint8_t* ls, SpuReg& to, SpuReg& far, SpuReg& offset, SpuReg& i, const SpuReg& from, const SpuReg& table, const SpuReg& quarter,
+QILIN_SPU_NOINLINE inline uint32_t fft_first(uint8_t* ls, SpuReg& to, SpuReg& far, SpuReg& offset, SpuReg& i, const SpuReg& from, const SpuReg& table, const SpuReg& quarter,
                                          const SpuReg& half, const SpuReg& three, const SpuReg& end, const SpuReg& choose, const SpuReg& minus) {
-    if (!on()) return;
+    if (!on()) return kHoldOff;
     const uint32_t limit = end.w[0], at = i.w[0], bytes = quarter.w[0], x = from.w[0], y = to.w[0], factors = table.w[0], last = far.w[0], o = offset.w[0];
-    if (limit > 0x8000 || at >= limit || (limit & 3u) || (at & 3u)) return;
+    if (limit > 0x8000 || at >= limit || (limit & 3u) || (at & 3u)) return kHoldOff;
     const uint32_t left = (limit - at) / 4 - 1;
-    if (left < 2 || bytes != 4 * limit || half.w[0] != 2 * bytes || three.w[0] != 3 * bytes) return;
+    if (left < 2) return 0;
+    if (bytes != 4 * limit || half.w[0] != 2 * bytes || three.w[0] != 3 * bytes) return kHoldOff;
     const uint32_t x_bytes = 16 * left;
-    if (o > bytes || !inside(x + o, uint64_t{3} * bytes + x_bytes) || !inside(y, 64 * left) || !inside(factors + o, uint64_t{bytes} + x_bytes) || !inside(last, 32 * left)) return;
-    if (!apart(x + o, uint64_t{3} * bytes + x_bytes, y, 64 * left) || !apart(factors + o, uint64_t{bytes} + x_bytes, y, 64 * left) || !apart(last, 32 * left, y, 64 * left)) return;
+    if (o > bytes || !inside(x + o, uint64_t{3} * bytes + x_bytes) || !inside(y, 64 * left) || !inside(factors + o, uint64_t{bytes} + x_bytes) || !inside(last, 32 * left)) return kHoldOff;
+    if (!apart(x + o, uint64_t{3} * bytes + x_bytes, y, 64 * left) || !apart(factors + o, uint64_t{bytes} + x_bytes, y, 64 * left) || !apart(last, 32 * left, y, 64 * left)) return kHoldOff;
     // How the imaginary parts are doubled, the control's two forms: (b, -b) and (-b, b) of each pair.
     const bool second = choose.w[0] == 0x04050607u && choose.w[1] == 0x14151617u && choose.w[2] == 0x0C0D0E0Fu && choose.w[3] == 0x1C1D1E1Fu;
     const bool first = choose.w[0] == 0x14151617u && choose.w[1] == 0x04050607u && choose.w[2] == 0x1C1D1E1Fu && choose.w[3] == 0x0C0D0E0Fu;
-    if (!second && !first) return;
+    if (!second && !first) return kHoldOff;
     const SpuReg negated = second ? quad(0, 0xffffffffu, 0, 0xffffffffu) : quad(0xffffffffu, 0, 0xffffffffu, 0);
     const uint8_t* const p = ls + x + o;
     const uint8_t* const near = ls + factors + o;
@@ -621,24 +637,26 @@ QILIN_SPU_NOINLINE inline void fft_first(uint8_t* ls, SpuReg& to, SpuReg& far, S
         put(q + 64 * k, b.y0), put(q + 64 * k + 16, b.y1), put(q + 64 * k + 32, b.y2), put(q + 64 * k + 48, b.y3);
     }
 #endif
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     advance(to, 64, k), advance(far, 32, k), advance(offset, 16, k), advance(i, 4, k);
+    return 0;
 }
 // The pass of two that a size of an odd power of two ends with, 64 bytes of each half an iteration: sums and differences,
 // `scale` times each input where there is one (its last difference is tested). In place is fine: each iteration writes
 // where it read.
 template <bool scaled>
-QILIN_SPU_NOINLINE void halves_joined(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end, const SpuReg& scale) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE uint32_t halves_joined(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end, const SpuReg& scale) {
+    if (!on()) return kHoldOff;
     const uint32_t left = end.w[0] - i.w[0] - 1;
-    if (left < 1 || left > kSpuLocalStore / 64) return;
+    if (left < 1) return 0;
+    if (left > kSpuLocalStore / 64) return kHoldOff;
     const uint32_t from[2] = {x0.w[0], x1.w[0]}, to[2] = {y0.w[0], y1.w[0]}, bytes = 64 * left;
     for (unsigned j = 0; j < 2; ++j) {
-        if (!inside(from[j], bytes) || !inside(to[j], bytes)) return;
+        if (!inside(from[j], bytes) || !inside(to[j], bytes)) return kHoldOff;
         for (unsigned k = 0; k < 2; ++k)
-            if (from[k] != to[j] && !apart(from[k], bytes, to[j], bytes)) return;
+            if (from[k] != to[j] && !apart(from[k], bytes, to[j], bytes)) return kHoldOff;
     }
-    if (!apart(to[0], bytes, to[1], bytes) || (scaled && !factors_fit({&scale}))) return;
+    if (!apart(to[0], bytes, to[1], bytes) || (scaled && !factors_fit({&scale}))) return kHoldOff;
     using W = Widest;
     constexpr uint32_t kParts = 64 / W::kBytes;
     const W::F by = W::both(floats(scale));
@@ -663,27 +681,29 @@ QILIN_SPU_NOINLINE void halves_joined(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg
             put(ls + to[0] + 64 * k + j * W::kBytes, sum), put(ls + to[1] + 64 * k + j * W::kBytes, difference);
         }
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     for (SpuReg* const r : {&x0, &x1, &y0, &y1}) advance(*r, 64, k);
     advance(i, 1, k);
+    return 0;
 }
-QILIN_SPU_INLINE void fft_two(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end) { halves_joined<false>(ls, i, x0, x1, y0, y1, end, end); }
-QILIN_SPU_INLINE void fft_two_scaled(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end, const SpuReg& scale) {
-    halves_joined<true>(ls, i, x0, x1, y0, y1, end, scale);
+QILIN_SPU_INLINE uint32_t fft_two(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end) { return halves_joined<false>(ls, i, x0, x1, y0, y1, end, end); }
+QILIN_SPU_INLINE uint32_t fft_two_scaled(uint8_t* ls, SpuReg& i, SpuReg& x0, SpuReg& x1, SpuReg& y0, SpuReg& y1, const SpuReg& end, const SpuReg& scale) {
+    return halves_joined<true>(ls, i, x0, x1, y0, y1, end, scale);
 }
 
 // ---- the reverb: a spectrum times a spectrum, complex numbers of two floats, 32 bytes an iteration ----
-QILIN_SPU_NOINLINE inline void multiply_spectra(uint8_t* ls, SpuReg& to, SpuReg& x, SpuReg& y, SpuReg& i, const SpuReg& end, const SpuReg& swap, const SpuReg& low_zip, const SpuReg& high_zip) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t multiply_spectra(uint8_t* ls, SpuReg& to, SpuReg& x, SpuReg& y, SpuReg& i, const SpuReg& end, const SpuReg& swap, const SpuReg& low_zip, const SpuReg& high_zip) {
+    if (!on()) return kHoldOff;
     const int64_t count = int64_t{static_cast<int32_t>(end.w[0])} - static_cast<int32_t>(i.w[0]) - 1;
-    if (count < 1 || count > kSpuLocalStore / 32) return;
+    if (count < 1) return 0;
+    if (count > kSpuLocalStore / 32) return kHoldOff;
     const auto left = static_cast<uint32_t>(count);
     const auto is = [](const SpuReg& r, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) { return r.w[0] == w0 && r.w[1] == w1 && r.w[2] == w2 && r.w[3] == w3; };
     if (!is(swap, 0x04050607u, 0x00010203u, 0x0C0D0E0Fu, 0x08090A0Bu) || !is(low_zip, 0x00010203u, 0x10111213u, 0x04050607u, 0x14151617u) ||
         !is(high_zip, 0x08090A0Bu, 0x18191A1Bu, 0x0C0D0E0Fu, 0x1C1D1E1Fu))
-        return;
+        return kHoldOff;
     const uint32_t d = to.w[0], p = x.w[0], q = y.w[0], bytes = 32 * left;
-    if (!inside(d, bytes) || !inside(p, bytes) || !inside(q, bytes) || !apart(d, bytes, p, bytes) || !apart(d, bytes, q, bytes)) return;
+    if (!inside(d, bytes) || !inside(p, bytes) || !inside(q, bytes) || !apart(d, bytes, p, bytes) || !apart(d, bytes, q, bytes)) return kHoldOff;
     uint32_t k = 0;
     for (; k < left; ++k) {
 #if QILIN_SPU_LOOPS_AVX2
@@ -705,20 +725,22 @@ QILIN_SPU_NOINLINE inline void multiply_spectra(uint8_t* ls, SpuReg& to, SpuReg&
         put(ls + d + 32 * k, zip_low(real, imaginary)), put(ls + d + 32 * k + 16, zip_high(real, imaginary));
 #endif
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     for (SpuReg* const r : {&to, &x, &y}) advance(*r, 32, k);
     advance(i, 1, k);
+    return 0;
 }
 // Complex numbers scaled and added to two buffers, the real parts to one and the imaginary to the other (offsets from `base`).
-QILIN_SPU_NOINLINE inline void accumulate_parts(uint8_t* ls, SpuReg& from, SpuReg& real, SpuReg& imaginary, SpuReg& i, const SpuReg& base, const SpuReg& scale, const SpuReg& end) {
-    if (!on()) return;
+QILIN_SPU_NOINLINE inline uint32_t accumulate_parts(uint8_t* ls, SpuReg& from, SpuReg& real, SpuReg& imaginary, SpuReg& i, const SpuReg& base, const SpuReg& scale, const SpuReg& end) {
+    if (!on()) return kHoldOff;
     const int64_t count = int64_t{static_cast<int32_t>(end.w[0])} - static_cast<int32_t>(i.w[0]) - 1;
-    if (count < 1 || count > kSpuLocalStore / 32) return;
+    if (count < 1) return 0;
+    if (count > kSpuLocalStore / 32) return kHoldOff;
     const auto left = static_cast<uint32_t>(count);
     const uint32_t s = from.w[0], d = real.w[0] + base.w[0], e = imaginary.w[0] + base.w[0];
     if (!inside(s, 32 * left) || !inside(d, 16 * left) || !inside(e, 16 * left) || !apart(s, 32 * left, d, 16 * left) || !apart(s, 32 * left, e, 16 * left) ||
         !apart(d, 16 * left, e, 16 * left) || !factors_fit({&scale}))
-        return;
+        return kHoldOff;
     const F4 by = floats(scale);
     uint32_t k = 0;
     for (; k < left; ++k) {
@@ -729,8 +751,9 @@ QILIN_SPU_NOINLINE inline void accumulate_parts(uint8_t* ls, SpuReg& from, SpuRe
         const F4 p = mul(by, x), q = mul(by, y);
         put(ls + d + 16 * k, add(evens(p, q), a0)), put(ls + e + 16 * k, add(odds(p, q), b0));
     }
-    if (k == 0) return;
+    if (k == 0) return kHoldOff;
     advance(from, 32, k), advance(real, 16, k), advance(imaginary, 16, k), advance(i, 1, k);
+    return 0;
 }
 
 }  // namespace loops

@@ -1063,6 +1063,10 @@ else()
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/spu_difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 add_test(NAME qilin_spu_difftest COMMAND qilin_spu_difftest)
+# The host versions of SPU loops (qilin/rt/spu_loops.hpp) against the same loops written plainly.
+add_executable(qilin_spu_loops_test recomp/tests/spu_loops_test.cpp)
+target_link_libraries(qilin_spu_loops_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_spu_loops COMMAND qilin_spu_loops_test)
 
 
 # Checked cache persistence is part of the host archive shipped in player kits.

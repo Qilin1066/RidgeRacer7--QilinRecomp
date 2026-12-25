@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <set>
 #include <sstream>
 #include <system_error>
+#include <thread>
 
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
@@ -884,8 +886,21 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 static std::mutex g_seen_mutex;
 static std::map<std::filesystem::path, std::string> g_seen;
 
-static bool file_bytes(const std::filesystem::path& file, std::string& bytes) {
+// The file open to read. One that another program holds just now (a sync client, a backup, a virus scanner) is waited
+// for up to half a second on Windows, the one system where that stops an open: a start then ended with "cannot read".
+static std::ifstream open_waiting(const std::filesystem::path& file) {
     std::ifstream in(file, std::ios::binary);
+#if defined(_WIN32)
+    for (int tries = 0; !in && errno == EACCES && tries < 50; ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        in.open(file, std::ios::binary);
+    }
+#endif
+    return in;
+}
+
+static bool file_bytes(const std::filesystem::path& file, std::string& bytes) {
+    std::ifstream in = open_waiting(file);
     if (!in) return false;
     bytes.clear();
     char block[4096];
@@ -1039,7 +1054,7 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     std::string raw, text;  // (the file's bytes, and as text)
     bool read = false;
     {
-        std::ifstream in(file, std::ios::binary);
+        std::ifstream in = open_waiting(file);
         if (in) {
             char block[4096];
             while (in.read(block, sizeof block)) raw.append(block, sizeof block);

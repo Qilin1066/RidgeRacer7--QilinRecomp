@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-25
+
 ### Added
 
 - Steering wheels: a PC wheel that SDL has no gamepad layout for steers as the left stick with no dead zone, its buttons and paddles work as a pad's, and its pedals accelerate and brake, part way too, in every controller configuration of the game's (A to E). Made from the layouts wheels report and tested without one: reports are welcome.

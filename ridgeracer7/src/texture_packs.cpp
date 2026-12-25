@@ -185,7 +185,10 @@ size_t TexturePacks::pack_budget() {
 // The calling thread behind the game's own: a pack is read in the time the frame leaves.
 static void lower_thread() {
 #if defined(_WIN32)
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // (Only where the game itself runs above other programs (run_above_background): it is then still ahead of theirs. In a
+    // process at normal priority a thread below it can wait seconds for a computer that is busy.)
+    if (GetPriorityClass(GetCurrentProcess()) == ABOVE_NORMAL_PRIORITY_CLASS)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 #elif defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #else

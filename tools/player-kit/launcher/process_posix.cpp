@@ -167,6 +167,11 @@ std::string describe_exit(unsigned long code) {
 std::expected<Process, std::string> Process::start(const Command& command) {
     if (command.exe.empty()) return std::unexpected("no program was specified");
     if (auto valid = detail::validate_command(command); !valid) return std::unexpected(valid.error());
+    // Asked before the fork too: a tool that ends at once had run before the kill() below reached it.
+    if (command.build_tool) {
+        const std::lock_guard lock(g_mutex);
+        if (g_no_more_tools) return std::unexpected("the build was stopped");
+    }
     // Everything the child needs is made before the fork: after it, in a
     // program with threads, only async-signal-safe calls are allowed.
     const std::string exe = command.exe.string();

@@ -748,6 +748,13 @@ endif()
 add_test(NAME ridgeracer7_texture_native_test COMMAND ridgeracer7_texture_native_test)
 set_tests_properties(ridgeracer7_texture_native_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+# (A GPU whose memory the CPU can't reach, its kept vertices copied; draws in groups sharing textures and constants.)
+add_test(NAME ridgeracer7_rsx_bench_discrete COMMAND ridgeracer7_rsx_bench --frames 2 --discrete --lazy)
+add_test(NAME ridgeracer7_rsx_bench_groups COMMAND ridgeracer7_rsx_bench --frames 2 --groups --lazy)
+# Surfaces sampled, copied, flipped and written back: what each draw samples and the barriers between the uses, by a model
+# of the images' contents and layouts; the same pictures with the surfaces sampled as they are and copied.
+add_test(NAME ridgeracer7_rsx_surfaces COMMAND ridgeracer7_rsx_bench --surfaces)
+set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES TIMEOUT 30)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
 add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)

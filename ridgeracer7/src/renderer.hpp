@@ -142,6 +142,9 @@ bool renderer_fsr3_available();
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
 void renderer_set_original_display(bool original);
+// A development aid, to compare pictures: textures that are a surface's picture copied from it rather than sampled from the
+// surface itself. (RR7_COPY_SURFACES=1 at renderer_start.) The RSX's thread, between batches.
+void renderer_set_copy_surfaces(bool copy);
 // Widescreen: pictures `wide` times as wide as the game's (1: none; from the next renderer_start), its display buffers'
 // size (cellGcmSetDisplayBuffer: the surfaces that size are made wider). The game's 3D is widened by its own projection
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad

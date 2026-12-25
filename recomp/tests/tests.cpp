@@ -830,11 +830,12 @@ void test_cfg() {
 
     // The bound's compare can be well above its branch (the compiler hoists it past the register saves), and the proof
     // must stop at anything else that writes the same CR field. `extra` goes between `cmplwi cr7,r3,2` and `bgt cr7`.
-    const auto bound_proven = [&](const std::vector<uint32_t>& extra) -> std::optional<bool> {
+    // `skip`: the branch goes that many instructions down instead of to the first target.
+    const auto bound_proven = [&](const std::vector<uint32_t>& extra, size_t skip = 0) -> std::optional<bool> {
         std::vector<uint32_t> words = {0x2b830002};  // cmpli cr7,0,r3,2
         words.insert(words.end(), extra.begin(), extra.end());
         const size_t branch = words.size(), table = branch + 8, targets = table + 3;
-        words.push_back(0x419d0000u | static_cast<uint32_t>(4 * (targets - branch)));  // bc 12,4*cr7+gt to the first target
+        words.push_back(0x419d0000u | static_cast<uint32_t>(4 * (skip ? skip : targets - branch)));  // bc 12,4*cr7+gt to the first target
         for (const uint32_t w : {0x81628010u, 0x78691788u, 0x7c09582eu, 0x7c0007b4u, 0x7c005a14u, 0x7c0903a6u, 0x4e800420u}) words.push_back(w);
         for (uint32_t k = 0; k < 3; ++k) words.push_back(4 * (3 + k));  // offsets from the table to the three targets
         for (int k = 0; k < 3; ++k) words.push_back(0x4e800020);  // blr, blr, blr
@@ -866,6 +867,7 @@ void test_cfg() {
     std::vector<uint32_t> record = nops;
     record[3] = 0x7c632379;  // or. r3,r3,r4: writes cr0, not cr7
     CHECK(bound_proven(record) == true);
+    CHECK(bound_proven({}, 3) == false);  // a branch over two instructions still reaches the jump: it bounds nothing
 
     // Switches whose out-of-range index calls a function that never returns (switch_after_call).
     const uint32_t callee = kCallee;

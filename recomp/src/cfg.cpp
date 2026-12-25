@@ -481,7 +481,9 @@ bool Cfg::read_table(uint32_t at, uint32_t start, uint32_t bound, JumpTable& out
     uint32_t head = table_load;  // the first instruction of that straight line
     for (uint32_t back = table_load - 4; back >= start; back -= 4) {
         const Insn in = insn(back);
-        if (on_greater(in, 12)) checked = bound_above(back, in.ra() / 4).value_or(0);
+        // (It bounds the index only if it leaves this line: one to an instruction further down it reaches the jump all the same.)
+        const bool leaves = in.valid() && on_greater(in, 12) && (in.branch_target(back) <= back || in.branch_target(back) > at);
+        if (leaves) checked = bound_above(back, in.ra() / 4).value_or(0);
         if (!in.valid() || (ppu::spec(in.op).flags & ppu::kBranch)) break;
         head = back;
         if (back == start) break;

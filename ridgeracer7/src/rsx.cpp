@@ -96,9 +96,8 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 // rest in their order (rsx_render_thread.hpp, with why that is safe), so that the commands of one draw are read while the one
 // before is recorded. A race's frame was 8 ms of one thread, some 3 of them reading commands and gathering draws.
 //
-// On by itself where there are processors enough for both (split_by_processors), but on phones and tablets, whose
-// processors aren't alike and share their heat. A development aid: RR7_RSX_SPLIT=0 keeps one thread, RR7_RSX_SPLIT=1 has
-// two. Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
+// One thread unless RR7_RSX_SPLIT=1 asks for two (a development aid): in its first run in the game, two stopped it in the
+// menus. Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
 //
 // (Before, the render thread was handed whole constants and copies of what a draw reads, the commands' thread wrote inline
 // transfers itself, and waited at each label for the render thread to finish: that lost, 47 to 57 flips a second where one
@@ -106,12 +105,8 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 RsxRenderThread g_render;
 bool two_threads_wanted() {
     if (g_survey || std::getenv("RR7_DRAWLOG")) return false;
-    if (const char* const split = std::getenv("RR7_RSX_SPLIT"); split && *split) return std::strcmp(split, "0") != 0;
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-    return false;
-#else
-    return split_by_processors(std::thread::hardware_concurrency());
-#endif
+    const char* const split = std::getenv("RR7_RSX_SPLIT");
+    return split && std::strcmp(split, "1") == 0;
 }
 
 // A development aid: RR7_DRAWLOG=<n> logs every draw, clear and flip of the frame after the nth flip, in one line each;

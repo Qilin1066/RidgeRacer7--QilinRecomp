@@ -45,13 +45,6 @@
 
 namespace rr7 {
 
-// Whether the RSX runs in two threads on a computer with so many logical processors when RR7_RSX_SPLIT doesn't say. The
-// two are both busy for much of a frame, beside the game's two PPU threads, up to six SPU threads', the sound's and the
-// driver's: with fewer than eight they would take turns with those and with each other, and the hand-over only cost.
-// (*Chosen from that count of threads, not measured on such computers.*) 0 is a system that doesn't say: one thread.
-constexpr unsigned kProcessorsToSplit = 8;
-constexpr bool split_by_processors(unsigned processors) { return processors >= kProcessorsToSplit; }
-
 class RsxRenderThread {
 public:
     // Draws handed on and not yet done, at most. The commands' thread, ahead by that many, sleeps until half are done: the

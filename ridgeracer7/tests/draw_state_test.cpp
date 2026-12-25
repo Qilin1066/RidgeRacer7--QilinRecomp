@@ -11,11 +11,14 @@
 // The vertex program (no vertex input, no fragment program: depth only), as glslang made it from
 //   layout(push_constant) uniform P { float z; } p;
 //   void main() { const vec2 c[3] = vec2[](vec2(-1, -1), vec2(3, -1), vec2(-1, 3)); gl_Position = vec4(c[gl_VertexIndex], p.z, 1); }
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <vector>
 
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/shaders.hpp"
@@ -109,6 +112,27 @@ extern const size_t kTranslatedShaderCount = 0;
 }  // namespace qilin::rt
 
 int main() {
+    {
+        // The index list in 16 bits: each index's low half, the restart index the 16-bit one, at any length and place.
+        std::vector<uint32_t> list;
+        for (uint32_t i = 0; i < 40; ++i) list.push_back(i % 7 == 3 ? rr7::kRestart : (i * 9973u) % 65535u);
+        list[1] = 65534, list[2] = 32768, list[4] = 32767;
+        std::vector<uint8_t> out(2 * list.size() + 3);
+        for (size_t count = 0; count <= list.size(); ++count) {
+            std::ranges::fill(out, uint8_t{0xa5});
+            rr7::narrow_indices(out.data() + 1, std::span<const uint32_t>(list.data(), count));
+            bool right = out[0] == 0xa5 && out[1 + 2 * count] == 0xa5;
+            for (size_t i = 0; i < count; ++i) {
+                uint16_t v;
+                std::memcpy(&v, out.data() + 1 + 2 * i, 2);
+                right &= v == (list[i] == rr7::kRestart ? 0xffffu : list[i]);
+            }
+            if (!right) {
+                std::printf("16-bit indices: a list of %zu came out wrong\n", count);
+                return 1;
+            }
+        }
+    }
     {
         // A constant-colour factor: SET_BLEND_COLOR's A, R, G, B bytes as Vulkan's R, G, B, A constants.
         rr7::Draw d;

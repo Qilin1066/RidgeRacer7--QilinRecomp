@@ -15,6 +15,8 @@
 //     --float-textures  checks X32_FLOAT image formats, remapped views and exact upload bytes
 //     --depth-bounds or --depth-bounds-fallback  checks draws on GPUs with or without depth bounds
 //     --optional-features or --optional-features-fallback  checks logic operations and sampler limits
+//     --discrete   the GPU's own memory is out of the CPU's reach: kept vertices are copied into it by the command buffer
+//     --groups     draws come in groups of eight with the same textures and fragment constants, as a car's or the track's do
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -51,6 +53,7 @@ namespace {
 
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
+bool g_discrete = false, g_groups = false;
 bool g_verify_sampler_reuse = false;
 bool g_verify_cube_shader = false;
 unsigned g_cube_draws = 0;
@@ -81,6 +84,9 @@ constexpr uint32_t kDraws = 2000, kTextureCount = 64, kVertexStride = 32, kVerti
 // ---- A digest of what the GPU is given ----
 
 uint64_t g_digest = 0xcbf29ce484222325ull;
+// (The texels uploaded are digested an upload at a time and added up: when in the batch an upload is recorded is the
+// renderer's to choose, what it uploads isn't.)
+uint64_t g_upload_digest = 0;
 bool g_digesting = true;  // (off while timing: the digest reads far more than the renderer writes)
 void digest(const void* p, size_t n) {
     if (!g_digesting) return;
@@ -201,8 +207,9 @@ uint64_t g_pipelines_made = 0;
 
 // What the command buffer has bound and set, for the digest at each draw.
 struct Bound {
-    std::array<const uint8_t*, 16> vertices{};
+    std::array<const uint8_t*, 16> vertices{};  // by binding
     const uint8_t* indices = nullptr;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT32;
     std::array<uint32_t, 2> constant_offsets{};
     const uint8_t* arena = nullptr;  // the buffer set 0 points into (the batch's arena)
     const PipelineRecord* pipeline = nullptr;
@@ -220,7 +227,11 @@ struct SetTexture {
 };
 std::unordered_map<VkDescriptorSet, std::vector<SetTexture>> g_sets;
 std::unordered_map<VkBuffer, FakeBuffer*> g_buffers;
-uint32_t g_vertex_bindings_first = 0, g_vertex_bindings_count = 0;
+std::unordered_map<VkDescriptorSet, const uint8_t*> g_set_arenas;  // the buffer each set 0 points into
+// Calls and barriers since the bench began.
+struct Calls {
+    uint64_t barrier_calls = 0, image_barriers = 0, vertex_binds = 0, vertex_buffers = 0, constant_binds = 0, set_updates = 0, buffer_copies = 0;
+} g_calls;
 uint64_t g_vk_draws = 0;
 // Rendering instances begun, and their attachments loaded (read from memory first: what a tiler would rather not) and
 // cleared by their load operations.
@@ -342,8 +353,8 @@ void digest_draw(uint32_t vertices) {
     for (const VkVertexInputAttributeDescription& a : p.attributes) {
         const auto binding = std::ranges::find_if(p.bindings, [&](const VkVertexInputBindingDescription& b) { return b.binding == a.binding; });
         if (binding == p.bindings.end()) qilin::rt::fatal("a pipeline's attribute %u reads binding %u, which it doesn't describe", a.location, a.binding);
-        const uint32_t slot = a.binding - g_vertex_bindings_first;
-        if (slot >= g_vertex_bindings_count || !g_bound.vertices[slot]) qilin::rt::fatal("a draw reads binding %u, which isn't bound", a.binding);
+        const uint32_t slot = a.binding;
+        if (slot >= g_bound.vertices.size() || !g_bound.vertices[slot]) qilin::rt::fatal("a draw reads binding %u, which isn't bound", a.binding);
         digest_value(a.location);
         for (uint32_t v = 0; v < vertices; ++v) {
             const size_t at = a.offset + (binding->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? 0 : size_t{v} * binding->stride);
@@ -369,11 +380,11 @@ void stub_vulkan() {
     };
     vkGetBufferMemoryRequirements = [](VkDevice, VkBuffer b, VkMemoryRequirements* req) {
         *req = {};
-        req->size = g_buffers.at(b)->size, req->alignment = 256, req->memoryTypeBits = 1;
+        req->size = g_buffers.at(b)->size, req->alignment = 256, req->memoryTypeBits = g_discrete ? 3 : 1;
     };
     vkGetImageMemoryRequirements = [](VkDevice, VkImage, VkMemoryRequirements* req) {
         *req = {};
-        req->size = 256, req->alignment = 256, req->memoryTypeBits = 1;
+        req->size = 256, req->alignment = 256, req->memoryTypeBits = g_discrete ? 2 : 1;
     };
     vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
         *out = reinterpret_cast<VkDeviceMemory>(std::calloc(1, info->allocationSize));
@@ -395,6 +406,11 @@ void stub_vulkan() {
         p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
         p->memoryHeaps[0].size = VkDeviceSize{1} << 34;
+        if (g_discrete) {
+            p->memoryTypeCount = 2;
+            p->memoryTypes[0].propertyFlags &= ~VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT};
+            p->memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        }
     };
     vkGetPhysicalDeviceFormatProperties = [](VkPhysicalDevice, VkFormat, VkFormatProperties* p) {
         p->linearTilingFeatures = p->optimalTilingFeatures = p->bufferFeatures = ~VkFormatFeatureFlags{0};
@@ -569,9 +585,10 @@ void stub_vulkan() {
         return VK_SUCCESS;
     };
     vkUpdateDescriptorSets = [](VkDevice, uint32_t count, const VkWriteDescriptorSet* writes, uint32_t, const VkCopyDescriptorSet*) {
+        ++g_calls.set_updates;
         for (uint32_t i = 0; i < count; ++i) {
             if (writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
-                g_bound.arena = g_buffers.at(writes[i].pBufferInfo->buffer)->memory;
+                g_set_arenas[writes[i].dstSet] = g_buffers.at(writes[i].pBufferInfo->buffer)->memory;
                 continue;
             }
             g_sets[writes[i].dstSet].push_back({writes[i].dstBinding, writes[i].pImageInfo->imageView, writes[i].pImageInfo->sampler});
@@ -591,6 +608,7 @@ void stub_vulkan() {
     };
     NOP(vkResetDescriptorPool);
     NOP(vkResetCommandBuffer);
+    NOP(vkResetCommandPool);
     NOP(vkBeginCommandBuffer);
     NOP(vkEndCommandBuffer);
     NOP(vkQueueSubmit);
@@ -601,7 +619,22 @@ void stub_vulkan() {
     NOP(vkInvalidateMappedMemoryRanges);
     NOP(vkCmdResetQueryPool);
     NOP(vkCmdWriteTimestamp2);
-    NOP(vkCmdPipelineBarrier2);
+    vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo* d) {
+        ++g_calls.barrier_calls, g_calls.image_barriers += d->imageMemoryBarrierCount;
+        // (No stage or access left empty by mistake: a barrier that waits for nothing, or that nothing waits for.)
+        for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i)
+            if (!d->pImageMemoryBarriers[i].srcStageMask || !d->pImageMemoryBarriers[i].dstStageMask || !d->pImageMemoryBarriers[i].dstAccessMask)
+                qilin::rt::fatal("an image barrier without a stage or an access");
+    };
+    // (Copied as it is recorded: the renderer records these when the batch is flushed, its vertices converted by then.)
+    vkCmdCopyBuffer = [](VkCommandBuffer, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* copies) {
+        rr7::renderer_vertices_read();
+        ++g_calls.buffer_copies;
+        for (uint32_t i = 0; i < count; ++i)
+            std::memcpy(g_buffers.at(to)->memory + copies[i].dstOffset, g_buffers.at(from)->memory + copies[i].srcOffset, copies[i].size);
+    };
+    NOP(vkCmdBlitImage);
+    NOP(vkCmdClearColorImage);
     // A rendering instance: an attachment cleared as it begins is digested as a clear of the whole area would be
     // (vkCmdClearAttachments), so that a clear made a load operation is shown to give the same.
     vkCmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo* info) {
@@ -652,14 +685,16 @@ void stub_vulkan() {
     };
     vkCmdBindDescriptorSets = [](VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t first, uint32_t, const VkDescriptorSet* sets, uint32_t dynamic_count,
                                  const uint32_t* dynamic) {
-        if (first == 0 && dynamic_count == 2) g_bound.constant_offsets = {dynamic[0], dynamic[1]};
+        if (first == 0 && dynamic_count == 2) ++g_calls.constant_binds, g_bound.constant_offsets = {dynamic[0], dynamic[1]}, g_bound.arena = g_set_arenas.at(sets[0]);
         if (first == 1) g_bound.textures = sets[0];
     };
     vkCmdBindVertexBuffers = [](VkCommandBuffer, uint32_t first, uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
-        g_vertex_bindings_first = first, g_vertex_bindings_count = count;
-        for (uint32_t i = 0; i < count; ++i) g_bound.vertices[i] = g_buffers.at(buffers[i])->memory + offsets[i];
+        ++g_calls.vertex_binds, g_calls.vertex_buffers += count;
+        for (uint32_t i = 0; i < count; ++i) g_bound.vertices.at(first + i) = g_buffers.at(buffers[i])->memory + offsets[i];
     };
-    vkCmdBindIndexBuffer = [](VkCommandBuffer, VkBuffer b, VkDeviceSize offset, VkIndexType) { g_bound.indices = g_buffers.at(b)->memory + offset; };
+    vkCmdBindIndexBuffer = [](VkCommandBuffer, VkBuffer b, VkDeviceSize offset, VkIndexType type) {
+        g_bound.indices = g_buffers.at(b)->memory + offset, g_bound.index_type = type;
+    };
     vkCmdDraw = [](VkCommandBuffer, uint32_t vertices, uint32_t, uint32_t, uint32_t) {
         ++g_vk_draws;
         digest_value(vertices);
@@ -670,10 +705,20 @@ void stub_vulkan() {
         if (!g_digesting) return;
         rr7::renderer_vertices_read();
         digest_value(indices);
-        const auto* list = reinterpret_cast<const uint32_t*>(g_bound.indices) + first_index;  // (32-bit indices, as the renderer's)
-        digest(list, size_t{indices} * 4);
+        // (Digested as 32-bit indices whichever size they are given in, a primitive's restart as one.)
         uint32_t highest = 0;
-        for (uint32_t i = 0; i < indices; ++i) highest = std::max(highest, list[i]);
+        for (uint32_t i = 0; i < indices; ++i) {
+            uint32_t index = 0;
+            if (g_bound.index_type == VK_INDEX_TYPE_UINT16) {
+                uint16_t narrow;
+                std::memcpy(&narrow, g_bound.indices + (size_t{first_index} + i) * 2, 2);
+                index = narrow == UINT16_MAX && g_bound.dynamic.restart ? rr7::kRestart : narrow;
+            } else {
+                std::memcpy(&index, g_bound.indices + (size_t{first_index} + i) * 4, 4);
+            }
+            digest_value(index);
+            highest = std::max(highest, index);
+        }
         digest_draw(highest + 1);
     };
     vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer b, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
@@ -692,12 +737,11 @@ void stub_vulkan() {
             const auto& copy = copies[i];
             const auto* bytes = from->memory + copy.bufferOffset;
             const size_t size = size_t{copy.imageExtent.width} * copy.imageExtent.height * 4;
-            digest(bytes, size);
-            if (g_texture_pack_uploads) {
-                uint64_t hash = 0xcbf29ce484222325ull;
-                for (size_t j = 0; j < size; ++j) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
-                g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
-            }
+            if (!g_digesting && !g_texture_pack_uploads) continue;
+            uint64_t hash = 0xcbf29ce484222325ull;
+            for (size_t j = 0; j < size; ++j) hash = (hash ^ bytes[j]) * 0x100000001b3ull;
+            g_upload_digest += hash * 0xff51afd7ed558ccdull;
+            if (g_texture_pack_uploads) g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
         }
     };
 }
@@ -850,7 +894,7 @@ void fill_guest() {
             for (uint32_t y = 0; y < 16; ++y)
                 for (uint32_t x = 0; x < 16; ++x) put_be32(m + rr7::kRsxLocal + kTextures + i * 32768 + y * 80 + x * 4, 0xc0200000u);
     for (uint32_t d = 0; d < kDraws; ++d) {
-        const std::vector<uint8_t> program = fragment_microcode(g_verify_cube_shader ? 3 : d % kFragmentPrograms, d);
+        const std::vector<uint8_t> program = fragment_microcode(g_verify_cube_shader ? 3 : g_groups ? d / 8 % kFragmentPrograms : d % kFragmentPrograms, g_groups ? d / 8 : d);
         std::memcpy(m + rr7::kRsxLocal + kFragment + d * 128, program.data(), program.size());
     }
 }
@@ -904,8 +948,9 @@ std::vector<uint32_t> frame_commands(uint32_t draw_count = kDraws) {
             }
         }
         // Texture 0 (and 1 for some programs): DXT1 256 by 256, or A8R8G8B8 swizzled 128 by 128.
-        for (uint32_t u = 0; u < (g_verify_cube_shader || d % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
-            const uint32_t which = (d * 7 + u * 13) % kTextureCount;
+        const uint32_t material = g_groups ? d / 8 : d;
+        for (uint32_t u = 0; u < (g_verify_cube_shader || material % kFragmentPrograms % 4 == 3 ? 2u : 1u); ++u) {
+            const uint32_t which = (material * 7 + u * 13) % kTextureCount;
             const bool dxt = which % 2 == 0;
             const uint32_t levels = g_verify_sampler_reuse && d == 1 ? 2 : 1;
             s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | levels << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
@@ -1131,6 +1176,8 @@ int main(int argc, char** argv) {
         else if (a == "--texture-pack-toggle" && i + 1 < argc) pack_toggle = argv[++i];
         else if (a == "--sampler-reuse") g_verify_sampler_reuse = true;
         else if (a == "--cube-shader") g_verify_cube_shader = true;
+        else if (a == "--discrete") g_discrete = true;
+        else if (a == "--groups") g_groups = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
@@ -1141,7 +1188,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -1362,6 +1409,11 @@ int main(int argc, char** argv) {
         std::printf("pipelines: %llu made ahead, %llu when a draw needed them; recorded in %s\n", static_cast<unsigned long long>(counted.pipelines_ahead),
                     static_cast<unsigned long long>(counted.pipelines_drawing), pipelines.c_str());
     }
+    const auto a_frame = [](uint64_t n) { return static_cast<double>(n) * kDraws / static_cast<double>(std::max<uint64_t>(g_vk_draws, 1)); };
+    std::printf("a frame: %.1f barrier calls (%.1f images), %.0f vertex binds (%.0f buffers), %.0f constant binds, %.1f set updates, %.1f buffer copies, %.0f KB written to the arenas\n",
+                a_frame(g_calls.barrier_calls), a_frame(g_calls.image_barriers), a_frame(g_calls.vertex_binds), a_frame(g_calls.vertex_buffers),
+                a_frame(g_calls.constant_binds), a_frame(g_calls.set_updates), a_frame(g_calls.buffer_copies), a_frame(counted.arena_bytes) / 1024);
+    digest_value(g_upload_digest);
     std::printf("%llu draws given to Vulkan; digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
     if (g_vk_draws != uint64_t{kDraws} * (uint64_t{frames} + 2 + (native_write ? 1u : 0u))) return std::fprintf(stderr, "expected %u draws a frame\n", kDraws), 1;
     if (g_optional_features != OptionalFeatures::none && (!g_checked_positive_bias || !g_checked_negative_bias))

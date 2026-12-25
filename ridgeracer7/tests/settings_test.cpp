@@ -440,8 +440,8 @@ int main() {
             for (const std::string& left : {std::string(), std::string(300, '\0')}) {
                 { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << left; }
                 std::vector<std::string> said;
-                const Settings kept = load_settings(dir, &said);
-                check(settings_text(kept) == settings_text(mine) && !said.empty() && file_text("ridgeracer7.ini") == settings_text(mine),
+                const Settings last = load_settings(dir, &said);
+                check(settings_text(last) == settings_text(mine) && !said.empty() && file_text("ridgeracer7.ini") == settings_text(mine),
                       "an empty or zeroed file: the last good start's settings, said so");
             }
         }

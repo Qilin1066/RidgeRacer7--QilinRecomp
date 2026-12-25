@@ -19,7 +19,6 @@
 #include <bitset>
 #include <cstdint>
 #include <functional>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -91,10 +90,6 @@ struct LiftInput {
     // (qilin/rt/native_calls.hpp), the lifted body kept for a call whose two ranges overlap.
     bool native_copy = false;
     NativeBody native;  // any other such function's
-    // Where the function decides, before it has written anything but its stack frame, whether it calls at all: also lift
-    // the way that doesn't, on its own (lift.cpp's quick_way), run first. For a function whose calls are the exception.
-    bool quick_way = false;
-    std::set<uint32_t> left_out;  // (of that way: the instructions not in it, where it gives up)
     std::vector<uint32_t> rr7_distance_loads;
     // Host code run before the instruction at an address (main.cpp's heap index): put in after the lifter's own passes
     // over the text, so it may only set locals the lifted code has already written there (and writes again on every
@@ -111,7 +106,6 @@ struct Lifted {
     bool catches = false;     // has landing pads, so its body is in a try (docs/recompiler-core.md, "C++ exceptions")
     unsigned eh_returns = 0;  // __builtin_eh_return epilogues in it (the guest's unwinder), each lifted as a GuestUnwind throw
     unsigned narrowed = 0;    // calls whose sync its callee's effects narrowed
-    bool quick = false;       // its way without a call lifted on its own too (LiftInput::quick_way)
 };
 
 std::string fn_name(uint32_t address);  // "fn_00010200"
@@ -120,10 +114,6 @@ std::string fn_name(uint32_t address);  // "fn_00010200"
 bool in_slice(const ppu::Insn& in, std::string* why = nullptr);
 
 Lifted lift(const LiftInput& f);
-
-// Is the function a writer of graphics commands, as the SDK's library has a hundred: room for its words between the
-// context's `current` (+8) and `end` (+4), or else a call through its `callback` (+12), the one kind of call it makes?
-bool writes_commands(const LiftInput& f);
 
 // The input for one of Cfg's functions, with the small functions it calls copied into it.
 LiftInput lift_input(const Cfg& cfg, const Function& f);

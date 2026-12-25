@@ -213,12 +213,6 @@ public:
             body += text_[k];
         }
         body = expand(body);
-        if (!f_.left_out.empty()) {  // (the way of another's: quick_way puts it together)
-            for (size_t p = 0; (p = body.find(" return;", p)) != std::string::npos; p += 8) body.replace(p, 8, " return true;");
-            out.code = std::format("static bool {}_quick(Cpu& c) {{\n    if (!commands_clear_of_frame(c.mem, c.r[3], c.r[1])) return false;\n{}{}}}\n", fn_name(f_.start), prologue(), body);
-            out.ok = true;
-            return out;
-        }
         out.code = f_.landing_pads.empty() ? std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(), body) : entered_at_pads(body);
         if (const NativeBody host = native(); host.function && f_.landing_pads.empty()) {
             // (Its instructions as a body of their own, called only where the host's can't stand in.)
@@ -226,12 +220,6 @@ public:
             out.code = std::format("{4}\nstatic void {0}_lifted(Cpu& c) {{\n{1}{2}}}\n"
                                    "void {0}(Cpu& c) {{\n{3}    if (!{5}(c)) {0}_lifted(c);\n}}\n",
                                    name, prologue(), body, f_.keep_pc ? std::format("    c.pc = 0x{:08X}u;\n", f_.start) : std::string(), host.include, host.function);
-        }
-        if (const std::string quick = quick_way(); !quick.empty()) {
-            const std::string name = fn_name(f_.start);
-            out.code = std::format("{1}QILIN_NOINLINE static void {0}_whole(Cpu& c) {{\n{2}{3}}}\nvoid {0}(Cpu& c) {{\n    if (!{0}_quick(c)) {0}_whole(c);\n}}\n", name, quick,
-                                   prologue(), body);
-            out.quick = true;
         }
         if (f_.rr7_camera_update)
             out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
@@ -301,166 +289,6 @@ private:
         if ((declared() & ~mentioned).any()) out.unread = true;
         std::ranges::sort(out.callees);
         out.callees.erase(std::ranges::unique(out.callees).begin(), out.callees.end());
-    }
-
-    // ---- the way through a function that makes no call (LiftInput::quick_way) ----
-    //
-    // A compiled function that may call saves the registers it uses in its stack frame before it knows whether it will, and
-    // loads them again at its end. The host's compiler must do all of that, and keep what the calls need besides. On the
-    // way without a call the saved registers are the Cpu's, unchanged: lifted on its own, that way neither loads them nor
-    // writes them back, and has the host's registers to itself. (It still stores them in the frame: memory is as the
-    // function leaves it.) Where the whole function would call, it gives up, having written only what the whole function,
-    // run from its start, writes first again.
-    //
-    // That a register loaded from the frame is the one saved there is read off the instructions (Frame). So is that every
-    // store goes to the frame, to the context r3 points to or to the commands its `current` does; and that those two are
-    // clear of the frame is checked as it runs: cpu.hpp's commands_clear_of_frame.
-    struct Frame {
-        struct Value {
-            // Local `at`'s at the function's start; the stack pointer's then, and `at`; something made of the context's `current`.
-            enum Kind : uint8_t { kUnknown, kEntry, kPlace, kCommands } kind = kUnknown;
-            int32_t at = 0;
-            bool operator==(const Value&) const = default;
-        };
-        std::array<Value, kRegisterSlots> local{};
-        std::map<int32_t, Value> saved;  // doublewords stored whole, by their place from the stack pointer at the start
-        bool operator==(const Frame&) const = default;
-
-        bool as_at_start(size_t n) const { return local[n] == (n == 1 ? Value{Value::kPlace, 0} : Value{Value::kEntry, static_cast<int32_t>(n)}); }
-        void meet(const Frame& o) {
-            for (size_t n = 0; n < local.size(); ++n)
-                if (local[n] != o.local[n]) local[n] = {};
-            std::erase_if(saved, [&](const auto& s) { const auto it = o.saved.find(s.first); return it == o.saved.end() || it->second != s.second; });
-        }
-    };
-    // What an instruction leaves of that; and where it stores, if it does.
-    enum class Stores : uint8_t { kNothing, kFrame, kCommands, kElsewhere };
-    Stores in_frame(size_t k, Frame& s) const {
-        const Insn& in = f_.insns[k].second;
-        using Value = Frame::Value;
-        const unsigned d = in.rd(), a = in.ra();
-        const auto moved = [](Value v, int32_t by) { return v.kind == Value::kPlace ? Value{Value::kPlace, v.at + by} : v.kind == Value::kCommands ? v : Value{}; };
-        const Value context{Value::kEntry, 3};
-        size_t to = kLocals;
-        Value made;
-        Stores stores = Stores::kNothing;
-        int32_t size = 0, by = 0;
-        switch (in.op) {
-        case Op::addi: to = d; made = a ? moved(s.local[a], in.simm()) : Value{}; break;
-        case Op::or_: to = a; made = d == in.rb() ? s.local[d] : Value{}; break;
-        case Op::rldicl: case Op::rlwinm: to = a; made = s.local[d].kind == Value::kCommands ? s.local[d] : Value{}; break;
-        case Op::add: to = d; made = s.local[a].kind == Value::kCommands ? s.local[a] : s.local[in.rb()].kind == Value::kCommands ? s.local[in.rb()] : Value{}; break;
-        case Op::lwz: to = d; made = a && s.local[a] == context && in.simm() == 8 ? Value{Value::kCommands, 0} : Value{}; break;
-        case Op::mfspr: to = d; made = in.spr() == kLr ? s.local[kLrAt] : Value{}; break;
-        case Op::mtspr:
-            if (in.spr() == kLr) to = kLrAt, made = s.local[d];
-            break;
-        case Op::ld:
-            to = d;
-            if (const Value from = a ? moved(s.local[a], in.ds()) : Value{}; from.kind == Value::kPlace)
-                if (const auto it = s.saved.find(from.at); it != s.saved.end()) made = it->second;
-            break;
-        case Op::stb: size = 1; by = in.simm(); break;
-        case Op::sth: size = 2; by = in.simm(); break;
-        case Op::stw: case Op::stfs: size = 4; by = in.simm(); break;
-        case Op::std: case Op::stdu: size = 8; by = in.ds(); break;
-        default:
-            if (text_[k].find("write") != std::string::npos || text_[k].find("stvx") != std::string::npos) stores = Stores::kElsewhere;
-            break;
-        }
-        if (size) {
-            const Value place = a ? moved(s.local[a], by) : Value{};
-            stores = place.kind == Value::kPlace ? Stores::kFrame : place.kind == Value::kCommands || (a && s.local[a] == context && by >= 0 && by + size <= 12) ? Stores::kCommands : Stores::kElsewhere;
-            if (stores == Stores::kFrame) {
-                std::erase_if(s.saved, [&](const auto& one) { return one.first < place.at + size && one.first + 8 > place.at; });
-                if (size == 8 && s.local[d].kind != Value::kUnknown) s.saved[place.at] = s.local[d];
-            }
-            if (in.op == Op::stdu) to = a, made = place;
-        }
-        for (size_t n = 0; n < s.local.size(); ++n)
-            if (assigns_[k][n]) s.local[n] = {};
-        if (to < kLocals) s.local[to] = made;
-        return stores;
-    }
-    // The frame at each instruction reached from the first through those `within`.
-    std::vector<std::optional<Frame>> frames(const std::vector<bool>& within) const {
-        std::vector<std::optional<Frame>> at(f_.insns.size());
-        Frame start;
-        for (size_t n = 0; n < kLocals; ++n) start.local[n] = {Frame::Value::kEntry, static_cast<int32_t>(n)};
-        start.local[1] = {Frame::Value::kPlace, 0};
-        at[0] = start;
-        std::vector<size_t> work{0};
-        while (!work.empty()) {
-            const size_t k = work.back();
-            work.pop_back();
-            Frame s = *at[k];
-            in_frame(k, s);
-            for (const size_t to : succ_[k]) {
-                if (!within[to]) continue;
-                Frame met = s;
-                if (at[to]) met.meet(*at[to]);
-                if (at[to] && met == *at[to]) continue;
-                at[to] = std::move(met);
-                work.push_back(to);
-            }
-        }
-        return at;
-    }
-    // The way without a call, lifted as a function that returns whether it went it; or nothing where there is no such way,
-    // or the function writes anything but its frame before it is known to go it.
-    std::string quick_way() const {
-        const size_t n = f_.insns.size();
-        if (!f_.quick_way || !f_.effects || f_.keep_pc || f_.keep_registers || !n || !f_.landing_pads.empty() || !f_.copies.empty() || !f_.tables.empty() ||
-            !f_.host_before.empty() || native().function || !f_.rr7_distance_loads.empty() || f_.rr7_camera_update)
-            return {};
-        // What it reaches without a call, and what of that reaches a return so.
-        std::vector<bool> plain(n), returns(n), reached(n), within(n);
-        for (size_t k = 0; k < n; ++k) {
-            plain[k] = true;
-            for (const Event& e : events_[k])
-                if (e.site >= 0) (sites_[static_cast<size_t>(e.site)].reach == Site::kNothing ? returns : plain)[k] = sites_[static_cast<size_t>(e.site)].reach == Site::kNothing;
-            if (text_[k].find("c.") != std::string::npos) plain[k] = false;  // (the Cpu's own: XER's count, the FPSCR)
-        }
-        std::vector<size_t> work{0};
-        if (plain[0]) reached[0] = true;
-        while (!work.empty()) {
-            const size_t k = work.back();
-            work.pop_back();
-            for (const size_t to : succ_[k])
-                if (plain[to] && !reached[to]) reached[to] = true, work.push_back(to);
-        }
-        for (bool again = true; again;) {
-            again = false;
-            for (size_t k = n; k-- > 0;) {
-                const bool in = reached[k] && (returns[k] || std::ranges::any_of(succ_[k], [&](size_t to) { return within[to]; }));
-                if (in && !within[k]) within[k] = again = true;
-            }
-        }
-        if (!within[0]) return {};
-        // Where it gives up nothing may have been written: from there back, only the frame.
-        const std::vector<std::optional<Frame>> frame = frames(within);
-        std::vector<bool> before(n);
-        LiftInput way = f_;
-        way.quick_way = false;
-        std::erase_if(way.insns, [&](const auto& i) { return !within[index(i.first)]; });
-        for (size_t k = 0; k < n; ++k) {
-            if (!within[k]) way.left_out.insert(f_.insns[k].first);
-            before[k] = within[k] && std::ranges::any_of(succ_[k], [&](size_t to) { return !within[to]; });
-        }
-        if (std::ranges::find(before, true) == before.end()) return {};  // (it never calls)
-        for (bool again = true; again;) {
-            again = false;
-            for (size_t k = n; k-- > 0;)
-                if (within[k] && !before[k] && std::ranges::any_of(succ_[k], [&](size_t to) { return before[to]; })) before[k] = again = true;
-        }
-        for (size_t k = 0; k < n; ++k)
-            if (within[k]) {
-                Frame s = *frame[k];
-                const Stores stores = in_frame(k, s);
-                if (stores == Stores::kElsewhere || (before[k] && stores == Stores::kCommands)) return {};
-            }
-        const Lifted out = Emitter(way).run();
-        return out.ok ? out.code : std::string();
     }
 
     // ---- small functions copied in (LiftInput::copies) ----
@@ -556,8 +384,6 @@ private:
                 // Execution continues past this instruction into code that isn't the next one we have.
                 if (f_.falls_into == a + 4) {
                     line += std::format("    {} {}(c); return;\n", site(Site::kLeave, Site::kDirect, a + 4), fn_name(a + 4));
-                } else if (f_.left_out.contains(a + 4)) {
-                    line += "    return false;\n";
                 } else {
                     out.why = std::format("execution runs on to {:08X}", a + 4);
                     out.why_at = a;
@@ -1109,9 +935,6 @@ private:
         const size_t n = f_.insns.size();
         if (!cut()) return false;
         site_masks();
-        // Of a way without a call (left_out): the registers it leaves as it was entered with, the Cpu's still.
-        std::vector<std::optional<Frame>> frame;
-        if (!f_.left_out.empty()) frame = frames(std::vector<bool>(n, true));
         const std::vector<std::vector<size_t>>& succ = succ_;
         const std::vector<std::vector<Event>>& events = events_;
         const std::vector<Locals>& assigns = assigns_;
@@ -1151,12 +974,6 @@ private:
                     // (What the callee may write is read again, so it is the Cpu's even where nothing needed it written back.)
                     if (kind == Site::kCall) cur &= ~(site_write_[site] | site_read_[site]);
                     if (kind == Site::kFlush) cur.reset();
-                }
-                if (!frame.empty() && frame[k]) {
-                    Frame s = *frame[k];
-                    in_frame(k, s);
-                    for (size_t local = 0; local < kLocals; ++local)
-                        if (s.as_at_start(local)) cur.reset(local);
                 }
                 std::array<Fold, 32> fold = fold_in[k];
                 for (unsigned field = 0; field < 8; ++field)
@@ -1449,10 +1266,6 @@ private:
 
     // A transfer at `pc` to `to` that leaves the function: a tail call. In a copy, a call that goes on after the copy's.
     bool tail_to(uint32_t pc, uint32_t to, bool conditional, std::string& out) {
-        if (f_.left_out.contains(to)) {
-            out = "return false;";
-            return true;
-        }
         if (!f_.is_function || !f_.is_function(to)) {
             error_ = std::format("branch to {:08X}, which is neither in the function nor a function", to);
             return false;
@@ -2092,23 +1905,6 @@ private:
 }  // namespace
 
 Lifted lift(const LiftInput& f) { return Emitter(f).run(); }
-
-bool writes_commands(const LiftInput& f) {
-    bool room = false, current = false, moved = false, callback = false, calls = false;
-    std::bitset<32> context;  // r3, and what it is copied to
-    context.set(3);
-    for (const auto& [_, in] : f.insns)
-        if (in.op == Op::or_ && in.rd() == 3 && in.rb() == 3) context.set(in.ra());
-    for (const auto& [_, in] : f.insns) {
-        const bool branch = in.op == Op::b || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr;
-        if (branch && in.lk() && in.op != Op::bcctr) return false;
-        calls |= branch && in.lk();
-        if (!context[in.ra()]) continue;
-        room |= in.op == Op::lwz && in.simm() == 4, current |= in.op == Op::lwz && in.simm() == 8;
-        callback |= in.op == Op::lwz && in.simm() == 12, moved |= in.op == Op::stw && in.simm() == 8;
-    }
-    return calls && room && current && moved && callback;
-}
 
 std::bitset<kRegisterSlots> abi_after_return() {
     // The registers it keeps, r1, r2, r13-r31, f14-f31, v20-v31 and CR2-CR4, and the results the runtime reads: r3, f1.

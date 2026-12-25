@@ -1991,51 +1991,6 @@ void test_lift_copies() {
     CHECK(has(l.code, "L_80000014:") && has(l.code, "return; }") && has(l.code, "c.r[5] = r5;"));
 }
 
-// The way through a writer of graphics commands that makes no call, lifted on its own (LiftInput::quick_way).
-void test_lift_quick_way() {
-    const auto has = [](const std::string& text, std::string_view what) { return text.find(what) != std::string::npos; };
-    // stdu r1,-128(r1); mflr r0; r31 and LR saved; r9 = current, r0 = end; mr r31,r3; addi r11,r9,8; cmplw cr7,r11,r0; bgt to the
-    // callback; stw r4,0(r9); stw r11,8(r31); all restored; blr; the callback: bctrl, r9 read again, b back
-    const std::vector<uint32_t> writer = {
-        0xf821ff81, 0x7c0802a6, 0xfbe10078, 0xf8010090, 0x81230008, 0x80030004, 0x7c7f1b78, 0x39690008, 0x7f8b0040,
-        0x419d0020, 0x90890000, 0x917f0008, 0xe8010090, 0xebe10078, 0x7c0803a6, 0x38210080, 0x4e800020, 0x8123000c,
-        0x80090000, 0x7c0903a6, 0x4e800421, 0x813f0008, 0x4bffffd0};
-    const auto lifted = [](std::vector<uint32_t> words, bool quick) {
-        LiftInput in;
-        in.start = 0x10000;
-        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(0x10000 + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
-        in.is_function = [](uint32_t a) { return a == 0x10000; };
-        const EffectsTable effects = register_effects({in});
-        in.effects = &effects;
-        in.quick_way = quick;
-        return std::pair{lift(in), writes_commands(in)};
-    };
-    const auto [l, writes] = lifted(writer, true);
-    CHECK(l.ok && l.quick && writes);
-    const size_t whole = l.code.find("_whole(Cpu& c) {");
-    CHECK(whole != std::string::npos);
-    const std::string quick = l.code.substr(0, whole);
-    CHECK(has(quick, "if (!commands_clear_of_frame(c.mem, c.r[3], c.r[1])) return false;") && has(quick, "return true;") && !has(quick, "call_through"));
-    CHECK(!has(quick, "c.r[31] = ") && !has(quick, "c.r[1] = ") && !has(quick, "c.lr = ") && has(quick, "c.r[11] = "));  // (as they were)
-    CHECK(has(l.code.substr(whole), "call_through") && has(l.code.substr(whole), "c.r[31] = ") && has(l.code, "if (!fn_00010000_quick(c)) fn_00010000_whole(c);"));
-    CHECK(!lifted(writer, false).first.quick);
-    // r31 not restored: the Cpu's must be written.
-    std::vector<uint32_t> other = writer;
-    other[13] = 0x60000000;
-    CHECK(has(lifted(other, true).first.code.substr(0, whole), "c.r[31] = "));
-    // A store to an address of unknown making, which could be the frame's; and one to the commands before it is known whether it calls.
-    other = writer;
-    other[11] = 0x91650000;  // stw r11,0(r5)
-    CHECK(lifted(other, true).first.ok && !lifted(other, true).first.quick);
-    other = writer;
-    other[7] = 0x90890000;  // stw r4,0(r9)
-    CHECK(lifted(other, true).first.ok && !lifted(other, true).first.quick);
-    // Another call than the callback's: not a writer.
-    other = writer;
-    other[21] = 0x4bffffad;  // bl to its own start
-    CHECK(!lifted(other, true).second);
-}
-
 void test_lift_exceptions() {
     const auto input = [](std::vector<uint32_t> words, std::vector<uint32_t> pads = {}) {
         LiftInput in;
@@ -2077,7 +2032,6 @@ int main(int argc, char** argv) {
     test_lift_effects();
     test_lift_text();
     test_lift_copies();
-    test_lift_quick_way();
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();

@@ -108,11 +108,11 @@ of all with Clang: within what the launcher allows for (`COMPILE_MEMORY_MB`, `to
 programs' common functions (2,294 of 2,332 are different).
 
 **Where the time goes** (`-ftime-report`, a PPU file): reading the C++ 24%, making LLVM's code 7%, optimising 44%, the
-processor's code 24%. The standard headers `cpu.hpp` and `spu.hpp` bring cost 0.6 to 1.4 s a file; `<immintrin.h>` alone is 0.8 s of that.
+processor's code 24%. The standard headers `cpu.hpp` and `spu.hpp` bring cost 0.6 to 1.4 s a file; `<immintrin.h>` alone was 0.8 s of that, and Clang no longer reads it for a lifted file.
 
 **qilin itself** lifts on every processor. On this busy PC a lift went from 30.9 s to 16.0 s by the clock and from 19.5 s to 15.2 s of processor time, though only the second wrote its files; 226 MB instead of 215 MB. The last line `qilin lift`
-prints says where the time went: 0.8 s for finding the functions, 9.2 s for what each call must keep (`register_effects`, one function after
-another), 2.2 s for the code, 4.7 s for the files.
+prints says where the time went: 0.8 s for finding the functions, 9.2 s for what each call must keep (`register_effects`, which has since come to read
+each function on every processor), 2.2 s for the code, 4.7 s for the files.
 
 ### Running: the SPU programs
 

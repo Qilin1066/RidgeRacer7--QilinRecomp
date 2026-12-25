@@ -608,6 +608,15 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
     // (A draw like the one before, as most are: its pipeline without a look in the table, unless that was a stand-in and
     // the worker has made another specialised one since.)
     if (last_pipeline_ && wanted == last_key_ && (!standing_in_ || made_special_.load(std::memory_order_acquire) == special_seen_)) return last_pipeline_;
+    // (Or like one shortly before: a scene goes back and forth between some tens of them. A pipeline once made stays, so
+    // what was found needs no look in the table, nor its lock, which the worker holds as it makes others.)
+    const uint32_t mixed = (wanted[0] ^ std::rotl(wanted[2], 7) ^ std::rotl(wanted[4], 13) ^ std::rotl(wanted[8], 19) ^ wanted[7]) * 0x9e3779b1u;
+    Found& found = found_[mixed >> 26];
+    static_assert(std::tuple_size_v<decltype(found_)> == size_t{1} << 6);
+    if (found.pipeline && found.key == wanted) {
+        last_key_ = wanted, standing_in_ = false;
+        return last_pipeline_ = found.pipeline;
+    }
     PipelineKey key = wanted;
     std::unique_lock lock(mutex_);
     // The specialised pipeline if it is there. If not, the general one, which draws the same, stands in for it while the
@@ -616,7 +625,7 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
     if ((wanted[4] & kKeySpecial) != 0) {
         special_seen_ = made_special_.load(std::memory_order_relaxed);
         if (const auto it = pipelines_.find(wanted); it != pipelines_.end() && it->second) {
-            last_key_ = wanted;
+            last_key_ = wanted, found = {wanted, it->second};
             return last_pipeline_ = it->second;
         }
         key[4] &= ~kKeySpecial;
@@ -629,6 +638,7 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
         if (it == pipelines_.end()) break;
         if (it->second) {
             last_key_ = wanted;
+            if (!standing_in_) found = {wanted, it->second};
             return last_pipeline_ = it->second;
         }
         // (The worker is making it.)

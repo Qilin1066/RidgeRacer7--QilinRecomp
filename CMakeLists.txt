@@ -755,6 +755,10 @@ add_test(NAME ridgeracer7_rsx_bench_groups COMMAND ridgeracer7_rsx_bench --frame
 # of the images' contents and layouts; the same pictures with the surfaces sampled as they are and copied.
 add_test(NAME ridgeracer7_rsx_surfaces COMMAND ridgeracer7_rsx_bench --surfaces)
 set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES TIMEOUT 30)
+# A race's frames with a game's thread writing over each as its label allows: the same work given to the GPU by the RSX in
+# one thread and in two (rsx_render_thread.hpp), again and again.
+add_test(NAME ridgeracer7_rsx_race COMMAND ridgeracer7_rsx_bench --race --frames 2 --repeat 10)
+set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
 add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)

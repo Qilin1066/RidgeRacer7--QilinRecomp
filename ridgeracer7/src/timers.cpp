@@ -88,6 +88,7 @@ void stop(Timer& timer) {
 }
 
 void serve() {
+    raise_frame_thread("timers");  // (it mostly waits, and what it sends is late if it is left behind the game's busy threads)
     std::unique_lock lock(g_mutex);
     while (!g_service.stopping) {
         // The earliest timer due, if any is running.

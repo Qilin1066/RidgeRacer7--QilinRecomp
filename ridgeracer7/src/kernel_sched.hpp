@@ -49,8 +49,6 @@
 #include <immintrin.h>
 #elif defined(_M_ARM64)
 #include <intrin.h>
-#elif defined(__aarch64__)
-#include <arm_acle.h>
 #endif
 
 namespace rr7 {
@@ -112,7 +110,9 @@ extern thread_local std::atomic<uint8_t>* t_wait_mark;
 class MarkWait {
 public:
     explicit MarkWait(WaitMark mark) : at_(t_wait_mark) {
-        if (at_) was_ = at_->exchange(static_cast<uint8_t>(mark), std::memory_order_relaxed);
+        if (!at_) return;
+        was_ = at_->load(std::memory_order_relaxed);  // (only its own thread writes it)
+        at_->store(static_cast<uint8_t>(mark), std::memory_order_relaxed);
     }
     MarkWait(const MarkWait&) = delete;
     MarkWait& operator=(const MarkWait&) = delete;
@@ -192,29 +192,53 @@ inline constexpr uint32_t kSyncFifo = 1, kSyncPriority = 2, kSyncPriorityInherit
 // The order for a protocol, or false if it is none of those.
 bool wake_order(uint32_t protocol, WakeOrder& order);
 
-// A thread waiting on an object, on its own stack, under the object's lock. Whoever wakes it sets `woken` and notifies
-// it, under the same lock.
+class Parker;
+
+// Those a call has woken, told so once the call has let go of the object's lock: declared before that lock, so that it is
+// destroyed after it. (Telling one is a call of the host's, a microsecond or more, and the one told may take the host's
+// core from the teller at once: with the lock held, every other thread at the object then waited for both.) Not for a call
+// that goes on to wait itself.
+class Wakes {
+public:
+    Wakes() = default;
+    Wakes(const Wakes&) = delete;
+    Wakes& operator=(const Wakes&) = delete;
+    ~Wakes() { tell(); }
+    void add(Parker* parker) {
+        if (count_ == parkers_.size()) tell();
+        parkers_[count_++] = parker;
+    }
+
+private:
+    void tell();  // (in the order they were woken)
+    std::array<Parker*, 8> parkers_{};
+    std::size_t count_ = 0;
+};
+
+// A thread waiting on an object, on its own stack. It joins the object's queue and begins to wait under the object's lock,
+// and whoever wakes it does so under that lock; but it goes on without the lock, everything it is given being in it
+// already. (It parks on a Parker of its thread's, which is never freed: the waker may still be telling it when the waiter
+// has gone on, and its stack with it.)
 struct Waiter {
-    std::condition_variable cv;
     uint32_t thread = 0;                     // the guest thread waiting (the caller sets it)
     int32_t priority = current_priority();  // the waiting thread's, as it began to wait
-    bool woken = false;
+    std::atomic<bool> woken{false};         // set last: what follows is the waiter's from then on
     uint64_t status = 0;    // what the waker says (0, or the system's code for "cancelled")
     uint64_t data[4] = {};  // what it hands over (an event; a recursion count)
     uint32_t waker = 0;     // who woke it, and when (only while RR7_PROFILE_HITCH records waits: WaitSpan)
     int64_t woken_at = 0;
 
-    // Waits under `lock` until woken, or for `timeout` microseconds if that isn't 0. False if the time ran out first.
+    // Waits, letting go of `lock`, until woken, or for `timeout` microseconds if that isn't 0. True if woken: `lock` is then
+    // not held (unless it was woken before it began to wait). False if the time ran out first: `lock` is held again, and
+    // it is still in whatever queue it was in.
     bool wait(std::unique_lock<std::mutex>& lock, uint64_t timeout);
-    void wake() {
-        woken = true;
-        if (wait_hook()) stamp_wake();
-        cv.notify_one();
-    }
+    // Under the object's lock. It is told at once, or by `wakes` later.
+    void wake(Wakes* wakes = nullptr);
 
 private:
     friend class WaitQueue;
     void stamp_wake();
+    Parker* parker_ = nullptr;  // where it waits, once it does
     // Waiters already live on the guest thread's host stack, so linking one does not allocate.
     Waiter* next_ = nullptr;
 };
@@ -250,12 +274,17 @@ private:
 // milliseconds (15.6 ms unless the timer's resolution is raised, as SDL raises it to 1 ms). What follows waits precisely
 // and is woken by whoever changes what is waited for.
 
-// What a core does while spinning: tells the core so (x86's pause, ARM's yield), freeing its other hardware thread.
+// What a core does while spinning: tells the core so, freeing its other hardware thread and its power. On ARM an
+// instruction barrier: its yield hint does nothing on the cores there are (Cortex-A, Apple's), so a spin ran, and drew
+// power, at full speed; the barrier holds the core for some tens of cycles, as x86's pause does. (Rust's spin_loop and
+// others' came to the same.)
 inline void cpu_relax() {
 #if defined(_M_X64) || defined(__x86_64__)
     _mm_pause();
-#elif defined(_M_ARM64) || (defined(__aarch64__) && defined(__clang__))
-    __yield();  // (ACLE's: no inline assembly. GCC 14's arm_acle.h has no __yield: there the hint is left out)
+#elif defined(_M_ARM64)
+    __isb(_ARM64_BARRIER_SY);
+#elif defined(__aarch64__)
+    __asm__ __volatile__("isb");
 #endif
 }
 
@@ -295,6 +324,20 @@ void sleep_until_precisely(std::chrono::steady_clock::time_point when);
 uint64_t host_yields();
 // Yields the host core once (counted).
 void yield_host();
+// One turn of a wait that looks again and again: the host core yielded, then up to about two microseconds in which it
+// rests (cpu_relax), looking at the clock and at `ready` each time round. Yielding without a rest called the system some
+// 4,000 times a millisecond, the core never idle; a thread that wants the core now waits two microseconds longer for it at
+// most, and a change is seen as soon as before.
+template <class Ready>
+void yield_and_rest(std::chrono::steady_clock::time_point until, Ready&& ready) {
+    yield_host();
+    const auto now = std::chrono::steady_clock::now();
+    const auto end = until - now < std::chrono::microseconds(2) ? until : now + std::chrono::microseconds(2);
+    do {
+        if (ready()) return;
+        for (int i = 0; i < 4; ++i) cpu_relax();
+    } while (std::chrono::steady_clock::now() < end);
+}
 // At start-up: the process above the machine's other programs (Windows: ABOVE_NORMAL_PRIORITY_CLASS), so that a busy
 // machine doesn't leave the game's threads waiting for a core (a yielded thread, as the precise waits' last stretch
 // yields, could wait its turn for seconds behind other programs; Grabbed by the Ghoulies' worst frame under background
@@ -307,7 +350,9 @@ void run_above_background();
 void raise_frame_thread(const char* name);
 
 // One thread's wait that others can end early, timed as precisely as sleep_until_precisely. A wake given while nobody
-// waits ends the next wait at once (it is not lost). One thread parks on it at a time.
+// waits ends the next wait at once (it is not lost). One thread parks on it at a time. The wake is a word: waking one that
+// isn't parked, and looking whether a wake has come, are an atomic exchange and a load with no call into the host, which is
+// only for a thread that sleeps (a futex on Linux; on Windows a wait on the word, or an event and a timer if it is timed).
 class Parker {
 public:
     Parker();
@@ -322,12 +367,14 @@ public:
     void unpark();
 
 private:
+    bool take_wake();  // (a wake that has come, taken)
+    static constexpr int32_t kNone = 0, kWoken = 1, kParked = 2, kParkedOnWord = 3;
+    std::atomic<int32_t> state_{kNone};
 #if defined(_WIN32)
     void* event_;
-#else
+#elif !defined(__linux__)
     std::mutex mutex_;
     std::condition_variable cv_;
-    bool permit_ = false;
 #endif
 };
 
@@ -355,7 +402,7 @@ public:
         for (auto now = Clock::now(); now - since < plan.yielding; now = Clock::now()) {
             if (ready()) return true;
             if (now >= until) return false;
-            yield_host();
+            yield_and_rest(until, ready);
         }
         begin();
         bool came = ready();
@@ -388,6 +435,27 @@ private:
     Parker parker_;
     std::atomic<bool> waiting_{false};
     std::atomic<uint64_t> wakeups_{0}, rings_{0};
+};
+
+// Sleeps until `until` as a poll of the game's does between two looks at a word the RSX writes (its back-end label, its
+// reference), but no longer than until ready(): a sleep of 5 ms begun just before the label was written cost the frame two
+// or three blanks. Woken by each Hold's thread as it has gone on from a report, never before that: the game may act on the
+// word at once. One poll at a time is woken (the game has one); another just sleeps.
+class ReportPoll {
+public:
+    static void done();  // (a Hold's: a report made and gone on from)
+    template <class Ready>
+    static void sleep(Ready&& ready, std::chrono::steady_clock::time_point until) {
+        if (taken_.exchange(true, std::memory_order_acquire)) return sleep_until_precisely(until);
+        // (Every change rings: no spinning or yielding, one park to the end.)
+        constexpr WaitPlan kPlan{.spin = std::chrono::microseconds(0), .yielding = std::chrono::microseconds(0), .park = std::chrono::hours(1)};
+        bell_.wait(ready, std::chrono::steady_clock::now(), until, kPlan);
+        taken_.store(false, std::memory_order_release);
+    }
+
+private:
+    static Doorbell bell_;
+    static std::atomic<bool> taken_;
 };
 
 // A hold: one thread (the RSX's) waits at a point in a stream until another (the game's) lets it go by a plain store to a
@@ -453,6 +521,7 @@ private:
         if (gone_.load(std::memory_order_relaxed) >= done) return;
         gone_.store(done, std::memory_order_release);
         notify();
+        ReportPoll::done();
     }
     void notify() {
         { const std::lock_guard lock(mutex_); }  // (a catch_up between its look and its wait sees the store, or is woken)

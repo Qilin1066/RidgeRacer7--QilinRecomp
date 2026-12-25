@@ -24,6 +24,9 @@
 #else
 #include <signal.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 #endif
 
 namespace rr7 {
@@ -99,6 +102,13 @@ GuestThread::GuestThread(std::function<void()> fn) {
     pthread_attr_t attr;
     if (const int e = pthread_attr_init(&attr)) qilin::rt::fatal("pthread_attr_init: %s", std::strerror(e));
     int e = pthread_attr_setstacksize(&attr, kGuestStackBytes);
+#if defined(__APPLE__)
+    // (The class of work somebody waits for. A thread that asks for none is of the default class: behind other programs'
+    // threads, on the slow cores before those, and its timed waits put off by milliseconds to be gathered with others.
+    // RR7_PRIORITY=normal leaves it so, as it leaves the priorities of raise_frame_thread's.)
+    const char* const priority = std::getenv("RR7_PRIORITY");
+    if (!e && !(priority && std::strcmp(priority, "normal") == 0)) pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0);
+#endif
     // (Asked for again for two seconds: a computer short of memory for a moment ended the game.)
     if (!e)
         for (int tries = 0; tries <= 20; ++tries) {

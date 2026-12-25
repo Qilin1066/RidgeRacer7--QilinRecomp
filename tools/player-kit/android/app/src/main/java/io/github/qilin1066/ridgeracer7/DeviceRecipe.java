@@ -24,9 +24,9 @@ final class DeviceRecipe {
     static void generate(Context context, File disc, Path kit, Path stage, Path output)
             throws IOException, InterruptedException {
         String tool = DeviceBuild.tool(context, "qilin_lift").getPath();
-        DeviceBuild.run(context, stage, "Game recompiler",
-            List.of(tool, "lift", disc.getPath(), "--out", output.toString(), "--file-kb", "2048"));
-        DeviceBuild.run(context, stage, "Shader translator",
-            List.of(tool, "shaders", disc.getPath(), "--out", output.toString()));
+        DeviceBuild.runAgain(context, stage, "Game recompiler",
+            List.of(tool, "lift", disc.getPath(), "--out", output.toString(), "--file-kb", "2048"), output);
+        DeviceBuild.runAgain(context, stage, "Shader translator",
+            List.of(tool, "shaders", disc.getPath(), "--out", output.toString()), output);
     }
 }

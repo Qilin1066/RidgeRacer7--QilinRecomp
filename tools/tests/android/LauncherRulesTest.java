@@ -6,7 +6,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 // What the Android app decides without a device: the space and memory a copy or build needs, the Vulkan version, how the
-// game ended, and the compiled files it keeps (run.sh).
+// game ended, the compiled files it keeps, and the disc's copy (run.sh).
 final class LauncherRulesTest {
     private static void check(boolean ok, String what) {
         if (!ok) throw new AssertionError(what);
@@ -53,6 +53,43 @@ final class LauncherRulesTest {
         check(second.find(key) != null && second.find(other) == null, "what a whole build didn't use goes");
         Files.writeString(kept, "comp");
         check(new ObjectCache(objects).find(key) == null, "one cut short is compiled again");
+
+        // A copy that was cut off goes on from the files it has whole.
+        Path copy = folder.resolve("disc.importing"), list = folder.resolve("disc.importing.files");
+        Files.createDirectories(copy);
+        Files.writeString(copy.resolve("left"), "an earlier version's");
+        CopyMarks marks = new CopyMarks(list, "folder one", copy);
+        check(CopyMarks.from(list, copy) == null, "nothing noted");
+        marks.begin();
+        check(!Files.exists(copy.resolve("left")), "files that nothing speaks for go");
+        Files.createDirectories(copy.resolve("PS3_GAME"));
+        Files.writeString(copy.resolve("PS3_GAME/a"), "whole");
+        marks.add("PS3_GAME/a", 5, 77);
+        marks.finish();
+        Files.writeString(copy.resolve("PS3_GAME/b"), "cut sho");
+        marks = new CopyMarks(list, "folder one", copy);
+        marks.begin();
+        check("folder one".equals(CopyMarks.from(list, copy)), "of which folder");
+        check(marks.has("PS3_GAME/a", 5, 77), "a file it has");
+        check(!marks.has("PS3_GAME/a", 5, 78) && !marks.has("PS3_GAME/a", 6, 77), "one changed since");
+        check(!marks.has("PS3_GAME/b", 12, 77), "one it was in the middle of");
+        Files.writeString(copy.resolve("PS3_GAME/a"), "who");
+        check(!marks.has("PS3_GAME/a", 5, 77), "one cut short");
+        marks = new CopyMarks(list, "folder two", copy);
+        check(Files.exists(copy.resolve("PS3_GAME/a")), "another folder chosen: nothing goes yet");
+        marks.begin();
+        check(!Files.exists(copy.resolve("PS3_GAME")) && !marks.has("PS3_GAME/a", 5, 77), "it begins anew");
+
+        // "Remove" takes each copy, and nothing beside them.
+        Path disc = folder.resolve("disc"), saves = folder.resolve("saves");
+        Files.createDirectories(disc.resolve("PS3_GAME/USRDIR"));
+        Files.writeString(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"), "game");
+        Files.createDirectories(folder.resolve("disc.previous"));
+        Files.writeString(saves, "saves");
+        check(DiscImport.size(disc) == 4, "a copy's size");
+        DiscImport.removeAll(disc);
+        check(!Files.exists(disc) && !Files.exists(folder.resolve("disc.previous")) && !Files.exists(copy) && !Files.exists(list), "all gone");
+        check(Files.readString(saves).equals("saves"), "the saves stay");
         System.out.println("LauncherRulesTest: ok");
     }
 }

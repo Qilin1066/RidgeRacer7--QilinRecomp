@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
 import java.io.OutputStream;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -29,22 +30,25 @@ final class DocumentTree {
     static final class Entry {
         final String id, name;
         final boolean folder;
-        final long size;  // as the provider says, or -1 when it doesn't
+        final long size, changed;  // as the provider says, or -1 when it doesn't
 
-        Entry(String id, String name, boolean folder, long size) {
+        Entry(String id, String name, boolean folder, long size, long changed) {
             this.id = id;
             this.name = name;
             this.folder = folder;
             this.size = size;
+            this.changed = changed;
         }
     }
     private static final class Folder {
         final String id;
         final Path path;
+        final String place;  // in the copy, as CopyMarks names it: "" or "PS3_GAME/"
 
-        Folder(String id, Path path) {
+        Folder(String id, Path path, String place) {
             this.id = id;
             this.path = path;
+            this.place = place;
         }
     }
 
@@ -55,7 +59,8 @@ final class DocumentTree {
 
     private static List<Entry> children(ContentResolver resolver, Uri tree, String parent) throws IOException {
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
+        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE,
+            Document.COLUMN_LAST_MODIFIED };
         // A folder kept online may be given in part, with a mark that the rest is still being fetched: taken as it was,
         // the disc was copied without those files.
         for (long end = SystemClock.elapsedRealtime() + LISTING;;) {
@@ -81,14 +86,16 @@ final class DocumentTree {
     private static List<Entry> entries(Cursor cursor) throws IOException {
         List<Entry> entries = new ArrayList<>();
         int idAt = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID), nameAt = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME),
-            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE);
+            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE),
+            changedAt = cursor.getColumnIndex(Document.COLUMN_LAST_MODIFIED);
         if (idAt < 0 || nameAt < 0 || mimeAt < 0)
             throw new IOException("The app this folder is in doesn't list its files. Copy the folder to this device first, then choose it there.");
         while (cursor.moveToNext()) {
             String id = cursor.getString(idAt), name = cursor.getString(nameAt), mime = cursor.getString(mimeAt);
             if (id == null || name == null || name.isEmpty() || name.startsWith(".") || name.contains("/")) continue;
             long size = sizeAt < 0 || cursor.isNull(sizeAt) ? -1 : cursor.getLong(sizeAt);
-            entries.add(new Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size));
+            long changed = changedAt < 0 || cursor.isNull(changedAt) ? -1 : cursor.getLong(changedAt);
+            entries.add(new Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size, changed));
         }
         return entries;
     }
@@ -115,25 +122,40 @@ final class DocumentTree {
         return all;
     }
 
-    // `into` is there already. `stop` reaches the app a file is in, which may be fetching the whole of it before it answers.
-    static void copy(ContentResolver resolver, Uri tree, String folder, Path into, CancellationSignal stop, LongConsumer progress)
-            throws IOException {
+    // `into` is there already, `marks` begun: a file that an earlier copy of the same folder has whole isn't read again.
+    // `stop` reaches the app a file is in, which may be fetching the whole of it before it answers.
+    static void copy(ContentResolver resolver, Uri tree, String folder, Path into, CopyMarks marks, CancellationSignal stop,
+            LongConsumer progress) throws IOException {
         ArrayDeque<Folder> pending = new ArrayDeque<>();
         Set<String> seen = new HashSet<>();
         byte[] buffer = new byte[1024 * 1024];
         long copied = 0;
-        pending.push(new Folder(folder, into));
+        pending.push(new Folder(folder, into, ""));
         while (!pending.isEmpty()) {
             Folder at = pending.pop();
             if (!seen.add(at.id)) throw new IOException("A folder points back to one of its parents: " + at.path.getFileName());
-            for (Entry entry : children(resolver, tree, at.id)) {
+            List<Entry> entries = children(resolver, tree, at.id);
+            Set<String> names = new HashSet<>();
+            for (Entry entry : entries)
+                if (!names.add(entry.name)) throw new IOException("The chosen folder contains two entries named " + entry.name + ".");
+            // What an earlier copy brought and the folder no longer has.
+            try (DirectoryStream<Path> before = Files.newDirectoryStream(at.path)) {
+                for (Path one : before) if (!names.contains(one.getFileName().toString())) DiscImport.remove(one);
+            }
+            for (Entry entry : entries) {
                 stopIfAsked();
                 Path target = at.path.resolve(entry.name);
+                String place = at.place + entry.name;
                 if (entry.folder) {
-                    Files.createDirectory(target);
-                    pending.push(new Folder(entry.id, target));
+                    Files.createDirectories(target);
+                    pending.push(new Folder(entry.id, target, place + "/"));
                     continue;
                 }
+                if (marks.has(place, entry.size, entry.changed)) {
+                    copied += entry.size;
+                    continue;
+                }
+                Files.deleteIfExists(target);  // (cut off part way)
                 long start = copied;
                 Uri document = DocumentsContract.buildDocumentUriUsingTree(tree, entry.id);
                 try (AssetFileDescriptor file = resolver.openAssetFileDescriptor(document, "r", stop)) {
@@ -154,6 +176,7 @@ final class DocumentTree {
                 if (entry.size > 0 && copied - start != entry.size)
                     throw new IOException(entry.name + " came through cut short (" + (copied - start) + " of " + entry.size
                         + " bytes). Check it is fully downloaded to this device, then try again.");
+                marks.add(place, copied - start, entry.changed);
             }
         }
     }

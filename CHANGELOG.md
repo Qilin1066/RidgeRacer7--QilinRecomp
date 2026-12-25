@@ -7,6 +7,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
 - The download has the full licence texts of the Vulkan headers beside the page that names them.
+- Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
+- Android: "Remove or rebuild the game". Remove frees the space of the disc's copy and the build; Rebuild makes the game again from the copy that is there, for a game that doesn't start. Your saves stay either way.
+- Android: when the phone runs short of memory and ends the recompiler, the shader translator or the linker, the build starts that step again, up to twice, instead of stopping.
+- Android: a copy of the disc that was cut off or stopped goes on from the files it already has when you choose the same folder again.
+- Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
+- Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
 
 ## [0.18.1] - 2026-12-25
 

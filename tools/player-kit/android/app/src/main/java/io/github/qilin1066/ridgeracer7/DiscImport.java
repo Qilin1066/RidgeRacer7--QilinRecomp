@@ -8,7 +8,6 @@ import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Iterator;
 import java.util.stream.Stream;
@@ -87,14 +86,35 @@ final class DiscImport {
         }
     }
 
+    // The bytes of a folder's files.
+    static long size(Path directory) throws IOException {
+        if (!exists(directory)) return 0;
+        try (Stream<Path> paths = Files.walk(directory)) {
+            return paths.mapToLong(path -> Files.isRegularFile(path) ? path.toFile().length() : 0).sum();
+        } catch (UncheckedIOException error) {
+            throw error.getCause();
+        }
+    }
+
+    // A copy that was cut off, and what tells which of its files are whole (CopyMarks).
+    static Path importing(Path disc) { return disc.resolveSibling("disc.importing"); }
+    static Path marks(Path disc) { return disc.resolveSibling("disc.importing.files"); }
+
+    // The disc's copy, the one it replaced and one that was cut off.
+    static void removeAll(Path disc) throws IOException {
+        for (Path copy : new Path[] {disc, previous(disc), importing(disc), marks(disc)}) remove(copy);
+    }
+
     // The launcher calls this after validation, with only one import running.
     static void publish(Path staged, Path disc) throws IOException {
         Files.write(staged.resolve(GENERATION), ("sha256:" + sha256(staged.resolve("PS3_GAME/USRDIR/EBOOT.elf")))
-            .getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
+            .getBytes(StandardCharsets.US_ASCII));  // (there already where a publish was cut off)
         publish(staged, disc, previous(disc));
     }
 
     static void publish(Path staged, Path destination, Path backup) throws IOException {
+        // On the storage first: a phone that went off just after a copy or a build kept neither the old one nor the new.
+        Durable.force(staged);
         if (exists(backup)) {
             if (exists(destination)) remove(backup);
             else Files.move(backup, destination, StandardCopyOption.ATOMIC_MOVE);

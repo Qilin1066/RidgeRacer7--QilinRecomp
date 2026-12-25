@@ -1161,7 +1161,7 @@ int cmd_lift(const Args& a) {
             if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
         }
     }
-    const Clock::time_point read = Clock::now();
+    const Clock::time_point functions_found = Clock::now();
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
     // A function run as the host's copy leaves the registers its lifted body would change (all but r3, which it sets)
     // as they were: volatile ones, which compiled code doesn't read after a call without writing them first. Each of
@@ -1196,7 +1196,7 @@ int cmd_lift(const Args& a) {
     }
     size_t narrowed = 0, calls_known = 0;
     for (const auto& [address, e] : effects) calls_known += e.reads.count() < kRegisterSlots || e.writes.count() < kRegisterSlots;
-    const Clock::time_point known = Clock::now();
+    const Clock::time_point effects_known = Clock::now();
     // Each function on its own, on every processor: what one gives depends on its own input and the finished effects.
     std::vector<Lifted> all(inputs.size());
     for_each_index(inputs.size(), [&](size_t i) {
@@ -1322,7 +1322,7 @@ int cmd_lift(const Args& a) {
         for (size_t i = 0; i < spu_reasons.size() && i < 40; ++i)
             std::println("  {:6}  {} (first at {:#x})", spu_reasons[i].functions, spu_reasons[i].why, spu_reasons[i].first);
     }
-    const Clock::time_point done = Clock::now();
+    const Clock::time_point code_made = Clock::now();
     if (a.out) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
@@ -1376,8 +1376,8 @@ int cmd_lift(const Args& a) {
         std::println("{} files were new or changed, {} of an earlier lift's removed", rewritten.load(), *removed);
     }
     std::println("lifted in {:.1f} s on {} processors: the program read and its functions found in {:.1f}, what each call must keep {:.1f}, the code {:.1f}, the files {:.1f}",
-                 seconds(began, Clock::now()), std::max(1u, std::thread::hardware_concurrency()), seconds(began, read), seconds(read, known), seconds(known, done),
-                 seconds(done, Clock::now()));
+                 seconds(began, Clock::now()), std::max(1u, std::thread::hardware_concurrency()), seconds(began, functions_found), seconds(functions_found, effects_known), seconds(effects_known, code_made),
+                 seconds(code_made, Clock::now()));
     return 0;
 }
 

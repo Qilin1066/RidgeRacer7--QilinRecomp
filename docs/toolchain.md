@@ -99,7 +99,7 @@ flags. This concerns the Linux download; LLVM-MinGW, Apple's Clang and the phone
 **Frame pointers.** zig also keeps one in every function on x86-64 (`-mframe-pointer=all`), a register fewer for the code:
 `-fomit-frame-pointer`, as Clang's own `-O2`. Compile time and size stay within 2%; what the game gains isn't measured.
 
-**The translated shaders** were 23 MB of numbers in braces. As string literals they are 14 MB, and `shaders.cpp` takes 1.3 s instead of 2.9 s (Visual Studio: 1.2 s instead of 2.5 s), but 403 MB instead of 227 MB, now the largest compile
+**The translated shaders** were 23 MB of numbers in braces. As string literals they are 14 MB, and `shaders.cpp` takes 1.1 s instead of 2.9 s (Visual Studio: 1.2 s instead of 2.5 s), but 403 MB instead of 227 MB, now the largest compile
 of all with Clang: within what the launcher allows for (`COMPILE_MEMORY_MB`, `tools/player-kit/games.sh`).
 
 **The largest compiles now**: a 3.1 MB PPU file 13.6 s and 170 MB for x86-64, 16.4 s and 188 MB for ARM64, 58 s and 427 MB with Visual Studio; `spu_p41` 20.0 s and 191 MB for ARM64, 121 s and 1,033 MB with Visual Studio.
@@ -110,8 +110,9 @@ programs' common functions (2,294 of 2,332 are different).
 **Where the time goes** (`-ftime-report`, a PPU file): reading the C++ 24%, making LLVM's code 7%, optimising 44%, the
 processor's code 24%. The standard headers `cpu.hpp` and `spu.hpp` bring cost 0.6 to 1.4 s a file; `<immintrin.h>` alone is 0.8 s of that.
 
-**qilin itself** lifts on every processor. On this busy PC a lift went from 30.9 s to 16.0 s by the clock and from 19.5 s to 15.2 s of processor time, the files written included in the second number only; 226 MB instead of 215 MB. What is left in a row: finding the
-functions, and what each may change (`register_effects`).
+**qilin itself** lifts on every processor. On this busy PC a lift went from 30.9 s to 16.0 s by the clock and from 19.5 s to 15.2 s of processor time, though only the second wrote its files; 226 MB instead of 215 MB. The last line `qilin lift`
+prints says where the time went: 0.8 s for finding the functions, 9.2 s for what each call must keep (`register_effects`, one function after
+another), 2.2 s for the code, 4.7 s for the files.
 
 ### Running: the SPU programs
 

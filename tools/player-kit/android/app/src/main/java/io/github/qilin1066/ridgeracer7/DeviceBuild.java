@@ -310,7 +310,7 @@ final class DeviceBuild {
             }
             order.add(i);
         }
-        order.sort(Comparator.comparingLong((Integer i) -> -sources.get(i).toFile().length()));
+        order.sort(Comparator.comparingLong((Integer i) -> -Room.work(sources.get(i).getFileName().toString(), sources.get(i).toFile().length())));
         final int kept = sources.size() - order.size();
         ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
         context.getSystemService(ActivityManager.class).getMemoryInfo(memory);

@@ -44,6 +44,7 @@
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
+#include "read_ahead.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
@@ -195,6 +196,19 @@ std::string writable(const std::filesystem::path& folder) {
     }
     return std::strerror(EEXIST);
 }
+
+// How long the start took, part by part, said in the log with the game's first picture.
+struct StartTimes {
+    using Time = std::chrono::steady_clock::time_point;
+    Time begun = std::chrono::steady_clock::now(), program, settings, window, game;
+    void say() const {
+        const auto ms = [](Time from, Time to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        const Time now = std::chrono::steady_clock::now();
+        qilin::rt::log("the start: %.0f ms to the first picture (%.0f the program and the disc's files, %.0f the settings and saves, %.0f the window and the "
+                       "graphics device, %.0f the renderer, %.0f the game's own)",
+                       ms(begun, now), ms(begun, program), ms(program, settings), ms(settings, window), ms(window, game), ms(game, now));
+    }
+} g_start;
 
 // The file a start leaves in the data folder until the game's first picture (main, below).
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
@@ -407,6 +421,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path flash_found = flash_arg ? std::filesystem::path() : qilin::find_flash(*files);
     const auto elf = loading.get();
     if (!elf) fatal("%s", elf.error().c_str());
+    g_start.program = std::chrono::steady_clock::now();
     if (elf->sha256() != qilin::rt::kLiftedFrom) {
         // Named when known (the USA and the Japanese discs are different programs: one built from either plays only it).
         const auto named = [](std::string_view sha256) {
@@ -421,6 +436,20 @@ int main(int argc, char** argv) {
     }
     // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
     if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
+    // The archive's front is read into the system's file cache from here on, in the background, and later whatever the game
+    // is about to load (read_ahead.hpp). Less far ahead where memory is short (a 2 GB board, a small phone).
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> data;
+        for (const qilin::ElfSegment& s : elf->segments())
+            if (s.type == qilin::kPtLoad && (s.flags & qilin::kPfWrite) && s.memory_size)
+                data.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
+        const bool small = SDL_GetSystemRAM() <= 3072;
+        // The packs up to the main menu's last, in the order the start and the menus read them; the cars follow.
+        constexpr int64_t kFront = 45'191'168;
+        std::FILE* const archive = files->usrdir.empty() ? nullptr : qilin::open_file(files->usrdir / "RR7.DAT", "rb");
+        rr7::prepare_read_ahead(std::move(data), small ? 4 << 20 : 16 << 20, archive, small ? 12 << 20 : kFront);
+        if (archive) std::fclose(archive);
+    }
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
@@ -612,7 +641,9 @@ int main(int argc, char** argv) {
     host::Gpu::prefer(settings.gpu);
     if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
+    g_start.settings = std::chrono::steady_clock::now();
     host::Display display(o);
+    g_start.window = std::chrono::steady_clock::now();
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     {
         // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
@@ -740,6 +771,7 @@ int main(int argc, char** argv) {
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
+                g_start.say();
                 // (This start got as far as a picture. Not removed here: this is the RSX's thread, with the window's lock held.)
                 qilin::host::file_worker().post([] {
                     std::error_code ec;
@@ -758,6 +790,7 @@ int main(int argc, char** argv) {
         rr7::hold_while_paused(rr7::HoldPoint::flip);
     });
     static rr7::GameInfo game_info = std::move(info);
+    g_start.game = std::chrono::steady_clock::now();
     static const qilin::Elf* program = &*elf;
     // The game's first thread, on a stack of kGuestStackBytes (this thread, the window's, runs none of its code).
     rr7::GuestThread([] {

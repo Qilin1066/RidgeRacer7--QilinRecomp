@@ -34,6 +34,15 @@ constexpr uint32_t kWaitAfterRefusal = 256;
 std::mutex g_mutex;
 std::unordered_map<uint32_t, Index> g_heaps;  // by the used list's sentinel
 HeapIndexStats g_stats;
+// Where the last search ended: the lifted code changes the list right after it asks, at the same place, so the change
+// needn't search again. (Under g_mutex; forgotten at any change of any index.)
+struct Found {
+    const Index* index = nullptr;
+    uint32_t address = 0;
+    bool before = false;  // `place` is the first node past the address (an allocation's), not the one at it (a free's)
+    std::map<uint32_t, uint32_t>::iterator place;
+};
+Found g_found;
 std::atomic<bool> g_enabled{!env_is("RR7_HEAP_INDEX", "0")};  // (read before the lock: set only by the tests)
 bool g_check = env_is("RR7_HEAP_CHECK", "1");
 unsigned g_told = 0;  // differences and refusals logged (the first few)
@@ -44,6 +53,7 @@ uint32_t word(const uint8_t* m, uint32_t at) {
 }
 
 void drop(Index& x) {
+    g_found.index = nullptr;
     if (x.valid) ++g_stats.dropped;
     x.used.clear();
     x.valid = false;
@@ -52,6 +62,7 @@ void drop(Index& x) {
 
 // The index from the list itself: every node linked back to the one before, the addresses strictly rising.
 void build(const uint8_t* m, uint32_t sentinel, Index& x) {
+    g_found.index = nullptr;
     x.used.clear();
     x.valid = false;
     uint32_t previous = sentinel, node = word(m, sentinel + kNext), last = 0;
@@ -157,6 +168,7 @@ uint64_t heap_used_from(uint8_t* m, uint64_t heap, uint64_t node, uint64_t first
         Index* const x = ready(m, sentinel);
         if (!x) break;
         const auto place = x->used.upper_bound(address);
+        g_found = {x, address, true, place};
         if (place == x->used.begin()) {
             ++g_stats.started;  // (it goes first: the walk's first compare finds that)
             return first;
@@ -192,7 +204,10 @@ void heap_used_insert(uint8_t* m, uint64_t heap, uint64_t node, uint64_t before)
     if (found == g_heaps.end() || !found->second.valid) return;
     Index& x = found->second;
     const uint32_t at = static_cast<uint32_t>(node), address = word(m, at + kAddress);
-    const auto place = x.used.lower_bound(address);
+    // (The first at or past the address: the search's own, but where a node has this very address.)
+    auto place = g_found.index == &x && g_found.address == address && g_found.before ? g_found.place : x.used.lower_bound(address);
+    if (place != x.used.begin() && std::prev(place)->first == address) --place;
+    g_found.index = nullptr;
     const uint32_t expected = place == x.used.end() ? sentinel : place->second;
     const uint32_t previous = place == x.used.begin() ? sentinel : std::prev(place)->second;
     // (An address already in the list, as a block of no bytes leaves, has no strict order: the list is walked.)
@@ -213,6 +228,7 @@ uint64_t heap_used_find(uint8_t* m, uint64_t heap, uint64_t address, uint64_t fi
         Index* const x = ready(m, sentinel);
         if (!x) break;
         const auto it = x->used.find(wanted);
+        g_found = {x, wanted, false, it};
         if (it == x->used.end()) break;  // (not in the list: the walk goes to its end, and heap_used_lost follows)
         if (!linked(m, sentinel, *x, it)) {
             drop(*x);
@@ -243,7 +259,9 @@ void heap_used_remove(uint8_t* m, uint64_t heap, uint64_t node) {
     if (found == g_heaps.end() || !found->second.valid) return;
     Index& x = found->second;
     const uint32_t at = static_cast<uint32_t>(node);
-    const auto it = x.used.find(word(m, at + kAddress));
+    const uint32_t address = word(m, at + kAddress);
+    const auto it = g_found.index == &x && g_found.address == address && !g_found.before ? g_found.place : x.used.find(address);
+    g_found.index = nullptr;
     if (it == x.used.end() || it->second != at || !linked(m, sentinel, x, it)) {
         drop(x);
         return;
@@ -267,6 +285,7 @@ void heap_index_configure(bool enabled, bool check) {
     const std::lock_guard lock(g_mutex);
     g_enabled.store(enabled, std::memory_order_relaxed);
     g_check = check;
+    g_found.index = nullptr;
     g_heaps.clear();
     g_stats = {};
     g_told = 0;

@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "kernel.hpp"
+#include "owner_word.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -37,25 +38,35 @@ bool order_for(uint32_t protocol, WakeOrder& order) {
 // ---------------------------------------------------------------- mutexes
 
 struct Mutex {
-    std::mutex mutex;
+    OwnerWord word;      // who has it: taken and let go without the lock below while nobody waits (owner_word.hpp)
+    uint32_t count = 0;  // how many times the owner has it (the owner's own, or whoever's hands it on)
+    bool recursive = false;
+    std::mutex mutex;  // for what follows, and for waiting
     WaitQueue waiters;  // each waiter's data[0]: how many times it will hold it
-    uint32_t owner = 0, count = 0;
-    bool recursive = false, destroyed = false;
     uint32_t conditions = 0;  // condition variables made on it
 };
 ObjectTable<Mutex> g_mutexes(0x85000001u);
 
 // Lets go of the mutex (its lock held): the next waiter owns it now, if one waits. (So a mutex with no owner has no
-// waiters.)
-void hand_on(Mutex& m) {
+// waiters.) Told at once, or by `wakes` once the lock is let go.
+void hand_on(Mutex& m, Wakes* wakes = nullptr) {
     if (Waiter* const w = m.waiters.pop()) {
-        m.owner = w->thread;
         m.count = static_cast<uint32_t>(w->data[0]);
-        w->wake();
+        m.word.hand(w->thread, !m.waiters.empty());
+        w->wake(wakes);
     } else {
-        m.owner = 0;
-        m.count = 0;
+        m.word.hand(0, false);
     }
+}
+
+// `w` owns the mutex now if it is free (true: it is to be woken); else it joins the mutex's waiters. The mutex's lock held.
+bool own_or_queue(Mutex& m, Waiter& w) {
+    if (m.word.take_or_wait(w.thread)) {
+        m.count = static_cast<uint32_t>(w.data[0]);
+        return true;
+    }
+    m.waiters.push(w);
+    return false;
 }
 
 // sys_mutex_create(sys_mutex_t* id, const sys_mutex_attribute_t* attribute)
@@ -90,13 +101,15 @@ void sys_mutex_destroy(Cpu& c) {
     }
     {
         const std::lock_guard lock(object->mutex);
-        if (object->destroyed) { c.r[3] = kEsrch; return; }
         // Owned: EBUSY; still bound to condition variables: EPERM (lv2's own order).
-        if (object->owner || object->conditions) {
-            c.r[3] = object->owner ? kEbusy : kEperm;
+        if (object->conditions) {
+            c.r[3] = object->word.owner() ? kEbusy : kEperm;
             return;
         }
-        object->destroyed = true;
+        if (!object->word.end()) {
+            c.r[3] = object->word.gone() ? kEsrch : kEbusy;
+            return;
+        }
     }
     g_mutexes.remove(id);
     c.r[3] = kOk;
@@ -104,16 +117,18 @@ void sys_mutex_destroy(Cpu& c) {
 
 // sys_mutex_lock(id, timeout in microseconds; 0 waits for ever), sys_mutex_trylock(id)
 void mutex_lock(Cpu& c, bool waiting) {
-    const auto object = g_mutexes.find(static_cast<uint32_t>(c.r[3]));
+    Mutex* const object = g_mutexes.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
     }
     const uint32_t me = current_thread();
-    Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
-    std::unique_lock lock(object->mutex);
-    if (object->destroyed) { c.r[3] = kEsrch; return; }
-    if (object->owner == me) {
+    if (object->word.take(me)) {
+        object->count = 1;
+        c.r[3] = kOk;
+        return;
+    }
+    if (object->word.owner() == me) {
         if (!object->recursive) {
             c.r[3] = kEdeadlk;
             return;
@@ -122,23 +137,24 @@ void mutex_lock(Cpu& c, bool waiting) {
         c.r[3] = kOk;
         return;
     }
-    if (object->owner == 0) {
-        object->owner = me;
-        object->count = 1;
-        c.r[3] = kOk;
-        return;
-    }
     if (!waiting) {
-        c.r[3] = kEbusy;
+        c.r[3] = object->word.gone() ? kEsrch : kEbusy;
         return;
     }
+    Blocking blocking;  // (before the lock: the token is taken back once the lock is let go)
+    std::unique_lock lock(object->mutex);
+    if (object->word.gone()) { c.r[3] = kEsrch; return; }
     Waiter self;
     self.thread = me;
     self.data[0] = 1;
-    object->waiters.push(self);
+    if (own_or_queue(*object, self)) {  // (let go meanwhile)
+        c.r[3] = kOk;
+        return;
+    }
     blocking.release();
     if (!self.wait(lock, c.r[4])) {
         object->waiters.remove(self);
+        if (object->waiters.empty()) object->word.nobody_waits();
         c.r[3] = kEtimedout;
         return;
     }
@@ -149,19 +165,21 @@ void sys_mutex_trylock(Cpu& c) { mutex_lock(c, false); }
 
 // sys_mutex_unlock(id): only its owner may.
 void sys_mutex_unlock(Cpu& c) {
-    const auto object = g_mutexes.find(static_cast<uint32_t>(c.r[3]));
+    Mutex* const object = g_mutexes.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
     }
-    const std::lock_guard lock(object->mutex);
-    if (object->destroyed) { c.r[3] = kEsrch; return; }
-    if (object->owner != current_thread()) {
-        c.r[3] = kEperm;
+    const uint32_t me = current_thread();
+    if (object->word.owner() != me) {
+        c.r[3] = object->word.gone() ? kEsrch : kEperm;
         return;
     }
-    if (--object->count == 0) hand_on(*object);
     c.r[3] = kOk;
+    if (--object->count || object->word.let_go(me)) return;
+    Wakes wakes;  // (before the lock: the one woken is told once the lock is let go)
+    const std::lock_guard lock(object->mutex);
+    hand_on(*object, &wakes);
 }
 
 // ---------------------------------------------------------------- condition variables
@@ -190,7 +208,7 @@ void sys_cond_create(Cpu& c) {
     uint32_t id;
     {
         const std::lock_guard lock(mutex->mutex);
-        if (mutex->destroyed) { c.r[3] = kEsrch; return; }
+        if (mutex->word.gone()) { c.r[3] = kEsrch; return; }
         object->waiters.set_order(mutex->waiters.order());
         id = g_conditions.add(std::move(object));
         if (!id) { c.r[3] = kEagain; return; }
@@ -224,7 +242,7 @@ void sys_cond_destroy(Cpu& c) {
 
 // sys_cond_wait(id, timeout): the caller holds the mutex; it is released while waiting and held again on return, as often as before.
 void sys_cond_wait(Cpu& c) {
-    const auto object = g_conditions.find(static_cast<uint32_t>(c.r[3]));
+    Condition* const object = g_conditions.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
@@ -234,7 +252,7 @@ void sys_cond_wait(Cpu& c) {
     Blocking blocking;
     std::unique_lock lock(mutex.mutex);
     if (object->destroyed) { c.r[3] = kEsrch; return; }
-    if (mutex.owner != me) {
+    if (mutex.word.owner() != me) {
         c.r[3] = kEperm;
         return;
     }
@@ -248,35 +266,24 @@ void sys_cond_wait(Cpu& c) {
     if (!self.wait(lock, c.r[4]) && object->waiters.remove(self)) {
         // The time ran out before a signal: the mutex is to be had again all the same.
         signalled = false;
-        if (mutex.owner == 0) {
-            mutex.owner = me;
-            mutex.count = static_cast<uint32_t>(self.data[0]);
-            self.woken = true;
-        } else {
-            mutex.waiters.push(self);
-        }
+        if (own_or_queue(mutex, self)) self.woken = true;
     }
     self.wait(lock, 0);  // (until the mutex is handed over, if it hasn't been)
     c.r[3] = signalled ? kOk : kEtimedout;
 }
 
 void signal_condition(Cpu& c, bool all) {
-    const auto object = g_conditions.find(static_cast<uint32_t>(c.r[3]));
+    Condition* const object = g_conditions.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
     }
     Mutex& mutex = *object->mutex;
+    Wakes wakes;  // (before the lock: the one woken is told once the lock is let go)
     const std::lock_guard lock(mutex.mutex);
     if (object->destroyed) { c.r[3] = kEsrch; return; }
     while (Waiter* const w = object->waiters.pop()) {
-        if (mutex.owner == 0) {
-            mutex.owner = w->thread;
-            mutex.count = static_cast<uint32_t>(w->data[0]);
-            w->wake();
-        } else {
-            mutex.waiters.push(*w);
-        }
+        if (own_or_queue(mutex, *w)) w->wake(&wakes);
         if (!all) break;
     }
     c.r[3] = kOk;
@@ -340,7 +347,7 @@ void sys_semaphore_destroy(Cpu& c) {
 
 // sys_semaphore_wait(id, timeout), sys_semaphore_trywait(id)
 void semaphore_wait(Cpu& c, bool waiting) {
-    const auto object = g_semaphores.find(static_cast<uint32_t>(c.r[3]));
+    Semaphore* const object = g_semaphores.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
@@ -373,7 +380,7 @@ void sys_semaphore_trywait(Cpu& c) { semaphore_wait(c, false); }
 
 // sys_semaphore_post(id, count): busy if that would pass the maximum.
 void sys_semaphore_post(Cpu& c) {
-    const auto object = g_semaphores.find(static_cast<uint32_t>(c.r[3]));
+    Semaphore* const object = g_semaphores.look(static_cast<uint32_t>(c.r[3]));
     int32_t count = static_cast<int32_t>(c.r[4]);
     if (!object) {
         c.r[3] = kEsrch;
@@ -383,6 +390,7 @@ void sys_semaphore_post(Cpu& c) {
         c.r[3] = kEinval;
         return;
     }
+    Wakes wakes;  // (before the lock: those woken are told once the lock is let go)
     const std::lock_guard lock(object->mutex);
     if (object->destroyed) { c.r[3] = kEsrch; return; }
     const auto posted = static_cast<size_t>(count);
@@ -394,7 +402,7 @@ void sys_semaphore_post(Cpu& c) {
     for (; count > 0; --count) {
         Waiter* const w = object->waiters.pop();
         if (!w) break;
-        w->wake();
+        w->wake(&wakes);
     }
     object->value += count;
     c.r[3] = kOk;
@@ -402,7 +410,7 @@ void sys_semaphore_post(Cpu& c) {
 
 // sys_semaphore_get_value(id, int* value)
 void sys_semaphore_get_value(Cpu& c) {
-    const auto object = g_semaphores.find(static_cast<uint32_t>(c.r[3]));
+    Semaphore* const object = g_semaphores.look(static_cast<uint32_t>(c.r[3]));
     if (!object) {
         c.r[3] = kEsrch;
         return;
@@ -420,11 +428,25 @@ void sys_semaphore_get_value(Cpu& c) {
 // sys_timer_usleep(microseconds), sys_timer_sleep(seconds): the core token is given up while sleeping.
 // A short sleep is how the game polls (its wait for the RSX's reference, the loop at 0x3a7120, sleeps 30 us a time): it is slept
 // precisely, not as the host's plain sleep, which on Windows is a millisecond or more.
+//
+// Two of its sleeps wait for a word the RSX writes, and end as it has (ReportPoll), at the latest when they would have. By
+// what LR holds in each loop (its function's last call before it); the registers are those the loop reads the word by:
+// - 0xbd928, 5 ms, at each frame's start: until the back-end label (the word at the word at r31) is not 0. The label is
+//   written at the blank the game's thread is woken by; written just after its look, the frame came 5 ms late.
+// - 0x3a7128, 30 us at a time: the SDK's wait for its reference (r30), at the control register's (r31) third word. Slept
+//   on for a millisecond at most rather than woken, and the token taken back, every 30 us.
+constexpr uint32_t kLabelPoll = 0x000BD904, kReferencePoll = 0x003A710C;  // (LR)
 void sys_timer_usleep(Cpu& c) {
     constexpr uint64_t kYear = uint64_t{366} * 24 * 3600 * 1000000;  // (longer is as good as for ever, and can't overflow)
     const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(std::min(c.r[3], kYear));
+    const auto r30 = static_cast<uint32_t>(c.r[30]), r31 = static_cast<uint32_t>(c.r[31]);
     const ScopedBlocking blocking;
-    sleep_until_precisely(until);
+    if (c.lr == kLabelPoll && guest_span(r31, 4) && guest_span(load32(r31), 4))
+        ReportPoll::sleep([label = load32(r31)] { return load32(label) != 0; }, until);
+    else if (c.lr == kReferencePoll && guest_span(r31, 12))
+        ReportPoll::sleep([=] { return load32(r31 + 8) == r30; }, std::max(until, std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+    else
+        sleep_until_precisely(until);
     c.r[3] = kOk;
 }
 void sys_timer_sleep(Cpu& c) {

@@ -5,7 +5,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "kernel.hpp"
 
@@ -13,17 +14,17 @@ namespace rr7 {
 
 namespace {
 
-constexpr uint32_t kNoBlock = UINT32_MAX;
+constexpr uint32_t kNoBlock = UINT32_MAX, kGivenOut = UINT32_MAX - 1;
 
 struct Pool {
     std::mutex mutex;
     std::condition_variable freed;
     uint32_t first = 0, block_size = 0, blocks = 0;
-    uint32_t issued = 0, next_recycled = kNoBlock;
+    uint32_t next_recycled = kNoBlock;
     bool closed = false;
-    // Recycled block index to the next index. Untouched blocks need no host
-    // metadata, and a recycled index can appear only once in the chain.
-    std::unordered_map<uint32_t, uint32_t> recycled;
+    // For each block ever given out: kGivenOut while the game has it, else the one given back before it (or kNoBlock), the
+    // last given back being the first given out again. Blocks not touched yet have no entry.
+    std::vector<uint32_t> issued;
 };
 ObjectTable<Pool> g_pools(0x97000001u);
 
@@ -80,21 +81,21 @@ void sys_mempool_destroy(Cpu& c) {
 // sys_mempool_allocate_block(id): a block's address, waiting for one if need be.
 // sys_mempool_try_allocate_block(id): or null at once.
 void allocate_block(Cpu& c, bool waiting) {
-    const auto pool = g_pools.find(static_cast<uint32_t>(c.r[3]));
+    Pool* const pool = g_pools.look(static_cast<uint32_t>(c.r[3]));
     if (!pool) {
         c.r[3] = 0;
         return;
     }
     Blocking blocking;  // (the core token while it waits: taken back after the lock is let go)
     std::unique_lock lock(pool->mutex);
-    const auto available = [&] { return pool->closed || pool->issued < pool->blocks || pool->next_recycled != kNoBlock; };
+    const auto available = [&] { return pool->closed || pool->issued.size() < pool->blocks || pool->next_recycled != kNoBlock; };
     if (!available()) {
         if (!waiting) {
             c.r[3] = 0;
             return;
         }
         blocking.release();
-        pool->freed.wait(lock, available);
+        wait_marked(pool->freed, lock, available);
     }
     if (pool->closed) {
         c.r[3] = 0;
@@ -103,11 +104,15 @@ void allocate_block(Cpu& c, bool waiting) {
     uint32_t index;
     if (pool->next_recycled != kNoBlock) {
         index = pool->next_recycled;
-        const auto block = pool->recycled.find(index);
-        pool->next_recycled = block->second;
-        pool->recycled.erase(block);
+        pool->next_recycled = std::exchange(pool->issued[index], kGivenOut);
     } else {
-        index = pool->issued++;
+        index = static_cast<uint32_t>(pool->issued.size());
+        try {
+            pool->issued.push_back(kGivenOut);
+        } catch (const std::bad_alloc&) {
+            c.r[3] = 0;
+            return;
+        }
     }
     c.r[3] = pool->first + index * pool->block_size;
 }
@@ -116,7 +121,7 @@ void sys_mempool_try_allocate_block(Cpu& c) { allocate_block(c, false); }
 
 // sys_mempool_free_block(id, block)
 void sys_mempool_free_block(Cpu& c) {
-    const auto pool = g_pools.find(static_cast<uint32_t>(c.r[3]));
+    Pool* const pool = g_pools.look(static_cast<uint32_t>(c.r[3]));
     const uint32_t block = static_cast<uint32_t>(c.r[4]);
     if (!pool) {
         c.r[3] = kEsrch;
@@ -133,17 +138,11 @@ void sys_mempool_free_block(Cpu& c) {
             return;
         }
         const uint32_t index = (block - pool->first) / pool->block_size;
-        if (index >= pool->issued || pool->recycled.contains(index)) {
+        if (index >= pool->issued.size() || pool->issued[index] != kGivenOut) {
             c.r[3] = kEinval;
             return;
         }
-        try {
-            pool->recycled.emplace(index, pool->next_recycled);
-        } catch (const std::bad_alloc&) {
-            c.r[3] = kEnomem;
-            return;
-        }
-        pool->next_recycled = index;
+        pool->issued[index] = std::exchange(pool->next_recycled, index);
     }
     pool->freed.notify_one();
     c.r[3] = kOk;

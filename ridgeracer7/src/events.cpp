@@ -181,7 +181,7 @@ void sys_event_queue_destroy(Cpu& c) {
 
 // sys_event_queue_receive(id, sys_event_t* unused, timeout in microseconds; 0 waits for ever): the event, in r4 to r7.
 void sys_event_queue_receive(Cpu& c) {
-    const auto queue = g_queues.find(static_cast<uint32_t>(c.r[3]));
+    Queue* const queue = g_queues.look(static_cast<uint32_t>(c.r[3]));
     const uint64_t timeout = c.r[5];
     if (!queue) {
         c.r[3] = kEsrch;
@@ -295,7 +295,7 @@ void sys_event_port_disconnect(Cpu& c) {
 // sys_event_port_send(port, data1, data2, data3): busy if the queue is full.
 void sys_event_port_send(Cpu& c) {
     const uint32_t id = static_cast<uint32_t>(c.r[3]);
-    const auto port = g_ports.find(id);
+    Port* const port = g_ports.look(id);
     if (!port) {
         c.r[3] = kEsrch;
         return;
@@ -336,20 +336,21 @@ uint32_t event_queue_type(uint32_t queue_id) {
 }
 
 uint64_t send_event(uint32_t queue_id, const Event& event) {
-    const auto queue = g_queues.find(queue_id);
+    Queue* const queue = g_queues.look(queue_id);
     if (!queue) return kEsrch;
+    Wakes wakes;  // (before the lock: the one woken is told once the lock is let go)
     const std::lock_guard lock(queue->mutex);
     if (queue->destroyed) return kEsrch;
     if (Waiter* const w = queue->receivers.pop()) {
         w->data[0] = event.source, w->data[1] = event.data1, w->data[2] = event.data2, w->data[3] = event.data3;
-        w->wake();
+        w->wake(&wakes);
         return kOk;
     }
     return queue->events.push(event) ? kOk : kEbusy;
 }
 
 uint64_t receive_event(uint32_t queue_id, Event& event) {
-    const auto queue = g_queues.find(queue_id);
+    Queue* const queue = g_queues.look(queue_id);
     if (!queue) return kEsrch;
     return receive(*queue, event, 0);
 }

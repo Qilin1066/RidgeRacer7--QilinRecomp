@@ -1298,11 +1298,13 @@ int cmd_lift(const Args& a) {
             if (!program) throw Failure{program.error()};
             const std::string space = std::format("spu_p{:02}", index);
             std::string own, definitions, cases;
+            bool host_loops = false;
             for (const auto& [start, f] : program->functions()) {
                 ++p.functions;
                 own += std::format("void {}(Spu& s);\n", spu_fn_name(start));
                 cases += std::format("    case 0x{:05X}u: {}(s); return;\n", start, spu_fn_name(start));
                 SpuLifted l = spu_lift(*program, f);
+                host_loops |= l.host_loops;
                 if (l.ok) {
                     ++p.lifted;
                     definitions += "\n" + l.code;
@@ -1314,11 +1316,11 @@ int cmd_lift(const Args& a) {
                 p.refused.push_back(std::move(l));
             }
             if (a.out)
-                p.text = std::format("// Lifted from one of the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\nusing namespace qilin::rt;\n\n"
+                p.text = std::format("// Lifted from one of the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\n{}using namespace qilin::rt;\n\n"
                                      "namespace {} {{\n\nvoid call(Spu& s, uint32_t target, uint32_t pc);\n{}{}\n"
                                      "// The function at an address the program worked out.\nvoid call(Spu& s, uint32_t target, uint32_t pc) {{\n    switch (target) {{\n{}"
                                      "    default: s.hooks->native_call(s, target, pc);\n    }}\n}}\n\n}}  // namespace {}\n",
-                                     space, own, definitions, cases, space);
+                                     host_loops ? "#include \"qilin/rt/spu_loops.hpp\"\n" : "", space, own, definitions, cases, space);
         });
         for (size_t index = 0; index < programs.size(); ++index) {
             const SpuImage& image = (*images)[index];

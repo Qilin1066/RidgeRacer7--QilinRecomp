@@ -819,11 +819,66 @@ QILIN_SPU_INLINE SpuReg shuffle(const SpuReg& x, const SpuReg& y) {
     return shuffle_known<c0, c1, c2, c3>(x, y, std::make_index_sequence<16>{});
 }
 #else
-// (MSVC folds the general form's arithmetic on the control; what is left are the two byte shuffles.)
+#if QILIN_SPU_SSSE3
+// (MSVC, which neither folds the general form's arithmetic on the control nor chooses a shuffle: chosen here. Whole words
+// by one instruction where there is one; otherwise a byte shuffle of each operand that is picked from.)
+struct KnownShuffle {
+    std::array<int, 4> word{-1, -1, -1, -1};  // the word each takes, 4 to 7 the second operand's; -1 if it isn't a whole one
+    alignas(16) std::array<uint8_t, 16> from_x{}, from_y{}, constants{};
+    bool any_x = false, any_y = false, any_constant = false;
+};
+constexpr KnownShuffle known_shuffle(std::array<uint32_t, 4> control) {
+    KnownShuffle k;
+    for (unsigned i = 0; i < 4; ++i)
+        if ((control[i] & 0xe3e3e3e3u) == 0x00010203u && ((control[i] >> 2) & 0x07070707u) == ((control[i] >> 26) & 7u) * 0x01010101u)
+            k.word[i] = static_cast<int>((control[i] >> 26) & 7u);
+    for (unsigned h = 0; h < 16; ++h) {
+        const unsigned j = h ^ 3u;  // (SPU byte j is host byte j ^ 3)
+        const uint32_t c = (control[j >> 2] >> (24 - 8 * (j & 3u))) & 0xffu;
+        k.from_x[h] = k.from_y[h] = 0x80;
+        if (c >= 0x80u) {
+            k.any_constant = true;
+            k.constants[h] = static_cast<uint8_t>(c < 0xc0u ? 0x00u : c < 0xe0u ? 0xffu : 0x80u);
+        } else {
+            (c & 0x10u ? k.any_y : k.any_x) = true;
+            (c & 0x10u ? k.from_y : k.from_x)[h] = static_cast<uint8_t>((c & 0x0fu) ^ 3u);
+        }
+    }
+    return k;
+}
+template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3>
+inline constexpr KnownShuffle kKnownShuffle = known_shuffle({c0, c1, c2, c3});
+template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3>
+QILIN_SPU_INLINE SpuReg shuffle(const SpuReg& x, const SpuReg& y) {
+    constexpr std::array<int, 4> w = kKnownShuffle<c0, c1, c2, c3>.word;
+    constexpr bool words_only = w[0] >= 0 && w[1] >= 0 && w[2] >= 0 && w[3] >= 0;
+    constexpr int order = words_only ? (w[0] & 3) | (w[1] & 3) << 2 | (w[2] & 3) << 4 | (w[3] & 3) << 6 : 0;
+    constexpr int sides = words_only ? (w[0] >> 2) | (w[1] >> 2) << 1 | (w[2] >> 2) << 2 | (w[3] >> 2) << 3 : 0;  // (a bit where the second's)
+    if constexpr (words_only && sides == 0) return vec(_mm_shuffle_epi32(x.v, order));
+    else if constexpr (words_only && sides == 15) return vec(_mm_shuffle_epi32(y.v, order));
+    else if constexpr (words_only && sides == 12) return vec(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(x.v), _mm_castsi128_ps(y.v), order)));
+    else if constexpr (words_only && sides == 3) return vec(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(y.v), _mm_castsi128_ps(x.v), order)));
+    else if constexpr (words_only && sides == 10 && order == _MM_SHUFFLE(1, 1, 0, 0)) return vec(_mm_unpacklo_epi32(x.v, y.v));
+    else if constexpr (words_only && sides == 10 && order == _MM_SHUFFLE(3, 3, 2, 2)) return vec(_mm_unpackhi_epi32(x.v, y.v));
+    else {
+        const KnownShuffle& k = kKnownShuffle<c0, c1, c2, c3>;
+        const auto bytes_of = [](const std::array<uint8_t, 16>& a) { return _mm_load_si128(reinterpret_cast<const __m128i*>(a.data())); };
+        __m128i r = _mm_setzero_si128();
+        if constexpr (kKnownShuffle<c0, c1, c2, c3>.any_x) r = _mm_shuffle_epi8(x.v, bytes_of(k.from_x));
+        if constexpr (kKnownShuffle<c0, c1, c2, c3>.any_y) {
+            const __m128i second = _mm_shuffle_epi8(y.v, bytes_of(k.from_y));
+            r = kKnownShuffle<c0, c1, c2, c3>.any_x ? _mm_or_si128(r, second) : second;
+        }
+        if constexpr (kKnownShuffle<c0, c1, c2, c3>.any_constant) r = _mm_or_si128(r, bytes_of(k.constants));
+        return vec(r);
+    }
+}
+#else
 template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3>
 QILIN_SPU_INLINE SpuReg shuffle(const SpuReg& x, const SpuReg& y) {
     return shufb(x, y, quad(c0, c1, c2, c3));
 }
+#endif
 #endif
 
 // ---- shifts and rotates of elements ----

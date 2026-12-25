@@ -22,6 +22,7 @@ find "$work/stubs" "$sdl/android-project/app/src/main/java/org" "$app/src/main/j
 "${JAVA_HOME:+$JAVA_HOME/bin/}javac" -encoding UTF-8 -source 17 -target 17 -nowarn -cp "$android" -d "$work/classes" "@$work/sources"
 case $(uname -s) in MINGW*|MSYS*) separator=';' ;; *) separator=: ;; esac
 run() { "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Dfile.encoding=UTF-8 -Dqilin.pause=1 -cp "$work/classes$separator$android" "$package.$@"; }
+run LostSourceTest
 run SaveBackupTest "$work/saves"
 run LauncherRulesTest "$work/rules"
 run DurableTest

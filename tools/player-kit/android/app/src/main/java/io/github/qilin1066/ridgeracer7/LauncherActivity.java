@@ -111,7 +111,7 @@ public final class LauncherActivity extends Activity {
             if (DeviceBuild.ready(this, disc)) {
                 gameStopped = false;
                 resultStatus = null;
-                startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.DISC_FOLDER, disc.getAbsolutePath()));
+                startGame(disc, 80);
             } else buildGame(false);
         });
         stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
@@ -185,8 +185,27 @@ public final class LauncherActivity extends Activity {
         refresh();
     }
     @Override protected void onPause() {
+        play.removeCallbacks(waiting);
         if (visible.get() == this) visible.clear();
         super.onPause();
+    }
+    private Runnable waiting;  // for the last game's end
+
+    // The game just left takes some seconds to end (its save is written last), and one started in its process
+    // meanwhile ended with it: that end is waited for, eight seconds at most.
+    // Play is off from here: a second tap before the game's screen came up started a second game activity,
+    // which SDL refuses by ending the process, the first game with it.
+    private void startGame(File disc, int looks) {
+        waiting = null;
+        if (workStatus != null) return;
+        play.setEnabled(false);
+        if (looks > 0 && gameRunning()) {
+            status.setText("The last game is still ending…");
+            waiting = () -> startGame(disc, looks - 1);
+            play.postDelayed(waiting, 100);
+            return;
+        }
+        startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.DISC_FOLDER, disc.getAbsolutePath()));
     }
     // A game that has just been ended by Android or by an error, said once.
     private void tellGameExit() {
@@ -354,6 +373,12 @@ public final class LauncherActivity extends Activity {
                 + "Documents app). Install or enable one, then try again.");
         }
     }
+    // The game was built here and its disc's copy is on the shared storage, which Android doesn't give now. The app
+    // asked for the disc again, as if it had never been there.
+    private boolean storageAway() {
+        return getExternalFilesDir(null) == null && DeviceBuild.library(this).isFile();
+    }
+    static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         choose.setEnabled(workStatus == null);
         log.setEnabled(workStatus == null);
@@ -371,16 +396,17 @@ public final class LauncherActivity extends Activity {
         boolean supported = VulkanSupport.enough(vulkan);
         File disc = gameFolder(this);
         boolean imported = DiscImport.complete(disc.toPath());
-        boolean ready = imported && DeviceBuild.ready(this, disc);
+        boolean ready = imported && DeviceBuild.ready(this, disc), away = !imported && storageAway();
+        if (away) choose.setEnabled(false);
         status.setText(resultStatus != null ? resultStatus : !supported ? VulkanSupport.status(vulkan)
             : ready && gameStopped ? "The game stopped unexpectedly. Save the latest game session log for details."
-            : ready ? "Ready to play" : imported ? "Ready to build on this device" : "Choose your disc folder to get started");
+            : ready ? "Ready to play" : imported ? "Ready to build on this device" : away ? STORAGE_AWAY : "Choose your disc folder to get started");
         choose.setText(imported ? "Change game folder" : "Choose game folder");
         play.setText(ready ? "Play" : "Build game");
         play.setEnabled(supported && imported);
         Path copy = discDestination(this).toPath();
         boolean begun = CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)) != null;
-        if (!imported && begun && supported && resultStatus == null)
+        if (!imported && !away && begun && supported && resultStatus == null)
             status.setText("Part of your disc is copied: choose the same folder again to go on");
         remove.setVisibility(discs(this).stream().anyMatch(DiscImport::anything) ? android.view.View.VISIBLE : android.view.View.GONE);
     }

@@ -19,6 +19,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
 - Android: Rebuild counts the space the old build gives back, so it is no longer refused on a phone where the game fits.
 - Android: a cut-off copy that goes on copies a file again when its app doesn't say when it was last changed.
+- Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one. A second tap on Play while the game's screen opens no longer closes the game.
+- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
+- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
+- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 
 ## [0.18.1] - 2026-12-25
 

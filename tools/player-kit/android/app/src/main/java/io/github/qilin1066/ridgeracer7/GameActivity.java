@@ -11,20 +11,34 @@ public final class GameActivity extends SDLActivity {
         // Keep the manifest's userLandscape policy when SDL creates or resizes its window.
     }
 
+    // Opened again from the recent apps after the game was removed, or after an update that needs a new build: there is
+    // nothing to start, and the app's own screen says what to do.
+    private boolean stale;
+
     @Override public void loadLibraries() {
+        stale = !DeviceBuild.ready(this, new java.io.File(disc()));
+        if (stale) throw new UnsatisfiedLinkError("The game has to be built first.");  // (SDL starts nothing then)
         System.load(getMainSharedObject());
         nativeSetenv("XDG_DATA_HOME", getFilesDir().getAbsolutePath());
+    }
+
+    @Override protected void onCreate(android.os.Bundle state) {
+        super.onCreate(state);
+        if (!stale) return;
+        if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
+        finish();
     }
 
     @Override protected String getMainSharedObject() {
         return DeviceBuild.library(this).getAbsolutePath();
     }
 
-    @Override protected String[] getArguments() {
+    private String disc() {
         String disc = getIntent().getStringExtra(DISC_FOLDER);
-        if (disc == null) disc = LauncherActivity.gameFolder(this).getAbsolutePath();
-        return new String[] { disc };
+        return disc != null ? disc : LauncherActivity.gameFolder(this).getAbsolutePath();
     }
+
+    @Override protected String[] getArguments() { return new String[] { disc() }; }
 
     @Override protected void onDestroy() {
         // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's

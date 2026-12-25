@@ -52,6 +52,7 @@ final class Room {
     // What to say of a copy or build that failed.
     static String explain(Exception e) {
         if (full(e)) return "The device ran out of space. Free some, then try again: what is already compiled is kept.";
+        if (LostSource.is(e)) return LostSource.TEXT;
         String message = e.getMessage();
         return e instanceof IOException && message != null && !message.isEmpty() ? message : e.toString();
     }

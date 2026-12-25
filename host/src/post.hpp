@@ -64,6 +64,9 @@ private:
     // The picture's size SMAA's, and FSR's, images were refused memory at: left off until it is another, or it is turned off
     // and on again.
     uint32_t smaa_short_w_ = 0, smaa_short_h_ = 0, fsr_short_w_ = 0, fsr_short_h_ = 0;
+    // Pictures since each was last on, up to the number after which its images are given back.
+    static constexpr uint32_t kOffPictures = 300;
+    uint32_t smaa_off_ = 0, fsr_off_ = 0;
     // The next record().
     bool smaa_ = false, fsr_ = false;
     uint32_t w_ = 0, h_ = 0;

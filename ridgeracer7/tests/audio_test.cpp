@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <vector>
 
@@ -438,6 +439,41 @@ void blocks() {
           "an odd fade out reaches silence at its last frame");
 }
 
+// The host's vectors against the plain C++ they stand in for, bit for bit: random sound, quiet and far too loud, with
+// samples that are no numbers among it.
+void vectors() {
+    namespace audio = rr7::audio;
+    std::mt19937 random(7);
+    std::uniform_real_distribution<float> sound(-1.5f, 1.5f);
+    std::vector<uint8_t> block(audio::block_bytes(8));
+    bool mixed = true, converted = true;
+    for (int round = 0; round < 60; ++round) {
+        for (size_t i = 0; i < block.size(); i += 4) {
+            const uint32_t pick = random() % 97;
+            const uint32_t bits = pick == 0 ? random() : pick == 1 ? 0x7fc00000u : pick == 2 ? 0xff800000u : pick == 3 ? 0x80000000u
+                                            : std::bit_cast<uint32_t>(sound(random));
+            const uint8_t be[4] = {uint8_t(bits >> 24), uint8_t(bits >> 16), uint8_t(bits >> 8), uint8_t(bits)};
+            std::memcpy(block.data() + i, be, 4);
+        }
+        const float level = round % 3 == 0 ? 1.0f : 0.37f;
+        std::array<double, 512> expected{}, got{};
+        audio::mix_channels<8, false>(block.data(), level, expected.data()), audio::mix_block<false>(block.data(), 8, level, got.data());
+        mixed &= std::memcmp(expected.data(), got.data(), sizeof got) == 0;
+        audio::mix_channels<2>(block.data(), level, expected.data()), audio::mix_block(block.data(), 2, level, got.data());
+        mixed &= std::memcmp(expected.data(), got.data(), sizeof got) == 0;
+        got[7] = std::numeric_limits<double>::quiet_NaN();
+        std::array<int16_t, 512> plain{}, fast{};
+        const size_t frames = round % 2 ? 256 : 1 + random() % 256;
+        const auto agree = [&]<int Ramp> {
+            const uint32_t clipped = audio::convert_s16<Ramp>(got.data(), plain.data(), frames);
+            converted &= audio::to_s16(got.data(), fast.data(), frames, Ramp) == clipped && plain == fast;
+        };
+        agree.template operator()<0>(), agree.template operator()<1>(), agree.template operator()<-1>();
+    }
+    check(mixed, "the vectors' mix is the plain one's, bit for bit");
+    check(converted, "the vectors' 16-bit samples and clipping count are the plain ones'");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -446,6 +482,7 @@ int main(int argc, char** argv) {
         if (which == "all" || which == name) f();
     };
     run("blocks", blocks);
+    run("blocks", vectors);
     run("restart", restart);
     run("jittery", jittery_game);
     run("old", old_pacing_fails);

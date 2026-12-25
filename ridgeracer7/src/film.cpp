@@ -40,13 +40,15 @@
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "pcm_pack.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
-#include "render_formats.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -1110,6 +1112,9 @@ void cellVdecGetPicItem(Cpu& c) {
 // (matrix 0) or BT.709 (1); chroma from the nearest sample. Two rows share that sample, including when the source uses padded pitches.
 void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, uint8_t* to) {
     constexpr int32_t ry = 76309;
+    struct Factors { int32_t blue_u, green_u, red_v, green_v; };
+    static constexpr Factors kFactors[2] = {{132201, -25675, 104597, -53279}, {138438, -13975, 117489, -34925}};
+    [[maybe_unused]] const Factors& factors = kFactors[matrix != 0];
     struct ChromaTerms { int32_t color, green; };
     struct ChromaMatrix { std::array<ChromaTerms, 256> u, v; };
     static constexpr auto matrices = [] {
@@ -1117,10 +1122,10 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         for (int32_t byte = 0; byte < 256; ++byte) {
             const int32_t offset = byte - 128;
             const auto i = static_cast<size_t>(byte);
-            tables[0].u[i] = {132201 * offset, -25675 * offset};
-            tables[0].v[i] = {104597 * offset, -53279 * offset};
-            tables[1].u[i] = {138438 * offset, -13975 * offset};
-            tables[1].v[i] = {117489 * offset, -34925 * offset};
+            for (size_t m = 0; m < 2; ++m) {
+                tables[m].u[i] = {kFactors[m].blue_u * offset, kFactors[m].green_u * offset};
+                tables[m].v[i] = {kFactors[m].red_v * offset, kFactors[m].green_v * offset};
+            }
         }
         return tables;
     }();
@@ -1143,35 +1148,69 @@ void to_argb(const AVFrame& p, uint32_t rows, uint32_t matrix, uint8_t alpha, ui
         const uint8_t* const v = picture_row(p, 2, y / 2);
         uint32_t x = 0;
 #if defined(__SSE2__) || defined(_M_X64)
+        // Eight pixels at once, from four chroma samples. The factors are over 16 bits: each is taken as a multiple of
+        // 65536 (a shift) and what is left of it, which fits a signed 16-bit multiply (madd).
         const __m128i zero = _mm_setzero_si128();
-        const __m128i y_scale_low = _mm_set1_epi32(ry - (1 << 16));
-        const __m128i y_offset = _mm_set1_epi32(32768 - 16 * ry);
+        const __m128i y_factor = _mm_set1_epi32(ry - (1 << 16));
+        const __m128i rounding = _mm_set1_epi32(32768 - 16 * ry);
         const __m128i alphas = _mm_set1_epi8(static_cast<char>(alpha));
-        for (; x + 3 < width; x += 4) {
-            const auto u0 = terms.u[u[x / 2]], u1 = terms.u[u[x / 2 + 1]];
-            const auto v0 = terms.v[v[x / 2]], v1 = terms.v[v[x / 2 + 1]];
-            const auto coefficients = [](int32_t first, int32_t second) {
-                return _mm_set_epi32(second, second, first, first);
-            };
-            const __m128i red_uv = coefficients(v0.color, v1.color);
-            const __m128i green_uv = coefficients(u0.green + v0.green, u1.green + v1.green);
-            const __m128i blue_uv = coefficients(u0.color, u1.color);
+        const __m128i middle = _mm_set1_epi16(128);
+        const __m128i red_factor = _mm_set1_epi32(factors.red_v - (2 << 16)), blue_factor = _mm_set1_epi32(factors.blue_u - (2 << 16));
+        const __m128i green_factors = _mm_set1_epi32(static_cast<int32_t>((static_cast<uint32_t>(factors.green_v + (1 << 16)) << 16) |
+                                                                          (static_cast<uint32_t>(factors.green_u) & 0xffffu)));
+        for (; x + 7 < width; x += 8) {
+            int32_t four_u, four_v;
+            std::memcpy(&four_u, u + x / 2, 4), std::memcpy(&four_v, v + x / 2, 4);
+            const __m128i us = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(four_u), zero), middle);
+            const __m128i vs = _mm_sub_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(four_v), zero), middle);
+            const __m128i high_u = _mm_unpacklo_epi16(zero, us), high_v = _mm_unpacklo_epi16(zero, vs);  // (times 65536)
+            const __m128i red_uv = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(vs, zero), red_factor), _mm_slli_epi32(high_v, 1));
+            const __m128i blue_uv = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(us, zero), blue_factor), _mm_slli_epi32(high_u, 1));
+            const __m128i green_uv = _mm_sub_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(us, vs), green_factors), high_v);
             for (unsigned i = 0; i < Rows; ++i) {
-                int32_t packed_y;
-                std::memcpy(&packed_y, luma[i] + x, 4);
-                const __m128i y16 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(packed_y), zero);
-                const __m128i y32 = _mm_unpacklo_epi16(y16, zero);
-                // The scale is 65536 plus a signed 16-bit factor, and each y32 high halfword is zero.
-                const __m128i y_term = _mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_scale_low));
-                const __m128i y_round = _mm_add_epi32(y_term, y_offset);
-                const auto channel = [&](const __m128i chroma) {
-                    return _mm_srai_epi32(_mm_add_epi32(y_round, chroma), 16);
+                const __m128i y16 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(luma[i] + x)), zero);
+                const auto scaled = [&](const __m128i y32) {
+                    return _mm_add_epi32(_mm_add_epi32(_mm_slli_epi32(y32, 16), _mm_madd_epi16(y32, y_factor)), rounding);
                 };
-                const __m128i red_green = _mm_packus_epi16(_mm_packs_epi32(channel(red_uv), channel(green_uv)), zero);
-                const __m128i blues = _mm_packus_epi16(_mm_packs_epi32(channel(blue_uv), zero), zero);
-                const __m128i argb = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alphas, red_green),
-                                                       _mm_unpacklo_epi8(_mm_srli_si128(red_green, 4), blues));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(output[i] + size_t{x} * 4), argb);
+                const __m128i y_low = scaled(_mm_unpacklo_epi16(y16, zero)), y_high = scaled(_mm_unpackhi_epi16(y16, zero));
+                const auto channel = [&](const __m128i chroma) {  // (each chroma sample for two pixels)
+                    const __m128i low = _mm_srai_epi32(_mm_add_epi32(y_low, _mm_unpacklo_epi32(chroma, chroma)), 16);
+                    const __m128i high = _mm_srai_epi32(_mm_add_epi32(y_high, _mm_unpackhi_epi32(chroma, chroma)), 16);
+                    return _mm_packs_epi32(low, high);
+                };
+                const __m128i red = _mm_packus_epi16(channel(red_uv), zero), green = _mm_packus_epi16(channel(green_uv), zero);
+                const __m128i blue = _mm_packus_epi16(channel(blue_uv), zero);
+                const __m128i alpha_red = _mm_unpacklo_epi8(alphas, red), green_blue = _mm_unpacklo_epi8(green, blue);
+                uint8_t* const pixels = output[i] + size_t{x} * 4;
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(pixels), _mm_unpacklo_epi16(alpha_red, green_blue));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(pixels + 16), _mm_unpackhi_epi16(alpha_red, green_blue));
+            }
+        }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        // Eight pixels at once, from four chroma samples, in 32-bit whole numbers as below.
+        const int32x4_t rounding = vdupq_n_s32(32768 - 16 * ry);
+        for (; x + 7 < width; x += 8) {
+            uint32_t four_u, four_v;
+            std::memcpy(&four_u, u + x / 2, 4), std::memcpy(&four_v, v + x / 2, 4);
+            const auto centred = [](uint32_t four) {
+                const uint16x8_t wide = vmovl_u8(vcreate_u8(four));
+                return vsubq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(wide))), vdupq_n_s32(128));
+            };
+            const int32x4_t us = centred(four_u), vs = centred(four_v);
+            const int32x4_t red_uv = vmulq_n_s32(vs, factors.red_v), blue_uv = vmulq_n_s32(us, factors.blue_u);
+            const int32x4_t green_uv = vmlaq_n_s32(vmulq_n_s32(us, factors.green_u), vs, factors.green_v);
+            for (unsigned i = 0; i < Rows; ++i) {
+                const uint16x8_t y16 = vmovl_u8(vld1_u8(luma[i] + x));
+                const int32x4_t y_low = vmlaq_n_s32(rounding, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(y16))), ry);
+                const int32x4_t y_high = vmlaq_n_s32(rounding, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(y16))), ry);
+                const auto channel = [&](const int32x4_t chroma) {  // (each chroma sample for two pixels)
+                    const int16x4_t low = vshrn_n_s32(vaddq_s32(y_low, vzip1q_s32(chroma, chroma)), 16);
+                    const int16x4_t high = vshrn_n_s32(vaddq_s32(y_high, vzip2q_s32(chroma, chroma)), 16);
+                    return vqmovun_s16(vcombine_s16(low, high));
+                };
+                uint8x8x4_t argb;
+                argb.val[0] = vdup_n_u8(alpha), argb.val[1] = channel(red_uv), argb.val[2] = channel(green_uv), argb.val[3] = channel(blue_uv);
+                vst4_u8(output[i] + size_t{x} * 4, argb);
             }
         }
 #endif
@@ -1336,72 +1375,6 @@ int open_atrac(SoundDecoder& d, const uint8_t* header, uint32_t channels_out) {
     return result;
 }
 
-// From FFmpeg's planar float channels to the console's interleaved, big-endian words.
-template <size_t Channels, bool shuffle>
-void pack_film_pcm_channels(const float* const* planes, size_t samples, uint8_t* out) {
-    size_t i = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-    const auto to_guest = [](__m128i words) {
-#if defined(RR7_RENDER_SSSE3)
-        if constexpr (shuffle) {
-            const auto reverse = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
-            return _mm_shuffle_epi8(words, reverse);
-        } else
-#endif
-        {
-            return swap_words(words);
-        }
-    };
-    if constexpr (Channels == 1) {
-        for (; samples - i >= 4; i += 4) {
-            const auto words = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 4 * i), to_guest(words));
-        }
-    } else if constexpr (Channels == 2) {
-        for (; samples - i >= 4; i += 4) {
-            const auto left = _mm_castps_si128(_mm_loadu_ps(planes[0] + i));
-            const auto right = _mm_castps_si128(_mm_loadu_ps(planes[1] + i));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), to_guest(_mm_unpacklo_epi32(left, right)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i + 16), to_guest(_mm_unpackhi_epi32(left, right)));
-        }
-    } else if constexpr (Channels == 6) {
-        for (; samples - i >= 2; i += 2) {
-            const auto pair = [&](unsigned channel) {
-                const auto first = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel] + i));
-                const auto second = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(planes[channel + 1] + i));
-                return _mm_unpacklo_epi32(first, second);
-            };
-            const auto first = pair(0), middle = pair(2), last = pair(4);
-            uint8_t* dest = out + 24 * i;
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), to_guest(_mm_unpacklo_epi64(first, middle)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 16), to_guest(_mm_unpacklo_epi64(last, _mm_srli_si128(first, 8))));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dest + 32), to_guest(_mm_unpackhi_epi64(middle, last)));
-        }
-    }
-#endif
-    for (; i < samples; ++i)
-        for (size_t channel = 0; channel < Channels; ++channel) {
-            const uint32_t v = std::bit_cast<uint32_t>(planes[channel][i]);
-            uint8_t* q = out + (i * Channels + channel) * 4;
-            q[0] = static_cast<uint8_t>(v >> 24), q[1] = static_cast<uint8_t>(v >> 16);
-            q[2] = static_cast<uint8_t>(v >> 8), q[3] = static_cast<uint8_t>(v);
-        }
-}
-
-template <bool shuffle>
-void pack_film_pcm_impl(const float* const* planes, int channels, size_t samples, uint8_t* out) {
-    if (channels == 1) pack_film_pcm_channels<1, shuffle>(planes, samples, out);
-    else if (channels == 2) pack_film_pcm_channels<2, shuffle>(planes, samples, out);
-    else pack_film_pcm_channels<6, shuffle>(planes, samples, out);
-}
-
-void pack_film_pcm(const float* const* planes, int channels, size_t samples, uint8_t* out) {
-#if defined(RR7_RENDER_SSSE3)
-    if (can_shuffle_guest_words()) return pack_film_pcm_impl<true>(planes, channels, samples, out);
-#endif
-    pack_film_pcm_impl<false>(planes, channels, samples, out);
-}
-
 void sound_thread(std::shared_ptr<SoundDecoder> d) {
     Cpu cpu;
     become_guest_thread(cpu, 0x10000, 0);
@@ -1459,7 +1432,7 @@ void sound_thread(std::shared_ptr<SoundDecoder> d) {
             for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(frame->extended_data[from[k]]);
             Pcm p = take_pcm_buffer(*d);
             p.bytes.resize(size_t{4} * static_cast<size_t>(channels) * static_cast<size_t>(frame->nb_samples));
-            pack_film_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
+            audio::pack_pcm(planes, channels, static_cast<size_t>(frame->nb_samples), p.bytes.data());
             out.push_back(std::move(p));
         }
         callback(cpu, d->callback, d->handle, 0, 0, d->argument);  // the access unit is done

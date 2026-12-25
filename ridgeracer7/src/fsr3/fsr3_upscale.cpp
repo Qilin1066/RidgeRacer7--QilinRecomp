@@ -15,16 +15,20 @@
 #include "fsr3_upscale.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "fsr_constants.hpp"  // (host/src: FSR 1's RCAS, which FSR 3 runs alike)
+#include "compile_passes.hpp"
 #include "device_rules.hpp"
 #include "fsr3_spirv_types.hpp"
+#include "image_memory.hpp"
 #include "qilin/rt/report.hpp"
 
 // Vulkan structures are zero-initialised by naming only their sType
@@ -102,6 +106,7 @@ enum Res : uint32_t {
     kLumaHistory1,
     kLumaHistory2,
     kSpdAtomic,
+    kSpdAtomicShading,  // the shading change pyramid's own, so that it can run beside the luma pyramid
     kDilatedReactive,
     kLanczosLut,
     kDefaultReactivity,
@@ -134,6 +139,7 @@ const ResDesc kRes[kResCount] = {
     {VK_FORMAT_R16_SFLOAT, Size::HalfRender, false},
     {VK_FORMAT_R16G16B16A16_SFLOAT, Size::Render, false},
     {VK_FORMAT_R16G16B16A16_SFLOAT, Size::Render, false},
+    {VK_FORMAT_R32_UINT, Size::One, false},
     {VK_FORMAT_R32_UINT, Size::One, false},
     {VK_FORMAT_R8G8B8A8_UNORM, Size::Render, false},
     {VK_FORMAT_R16_SNORM, Size::Lut, false},
@@ -290,13 +296,13 @@ constexpr uint32_t kMaxSets = 4;
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;  // every level
     VkImageView level[kSpdViews] = {};  // one level each (rw_spd_mipN)
     uint32_t width = 0, height = 0, levels = 1;
 };
 struct Images {
     Image res[kResCount];
+    fsr3::ImageMemory memory;
     uint32_t render_w = 0, render_h = 0, out_w = 0, out_h = 0;
     bool fresh = false;  // not yet given their layout and contents
 };
@@ -313,6 +319,8 @@ struct Variant {
     bool made = false, failed = false;
     Pipeline passes[kPassCount];
     VkDescriptorPool pool = VK_NULL_HANDLE;
+    // What each ring slot's sets were last written for: the images' number, twice, and one more on an odd frame.
+    uint64_t written[kRing] = {};
 };
 
 struct State {
@@ -326,6 +334,7 @@ struct State {
     VkDeviceMemory host_memory = VK_NULL_HANDLE;
     uint8_t* host_data = nullptr;
     Images images;
+    uint64_t images_made = 0;  // how often
     // Images of an older size, freed once no frame in flight can use them.
     std::vector<std::pair<uint32_t, Images>> retired;
     // The context (FfxFsr3UpscalerContext_Private).
@@ -373,9 +382,9 @@ void destroy(Images& im) {
             if (v) vkDestroyImageView(g.dev.device, v, nullptr);
         if (r.view) vkDestroyImageView(g.dev.device, r.view, nullptr);
         if (r.image) vkDestroyImage(g.dev.device, r.image, nullptr);
-        if (r.memory) vkFreeMemory(g.dev.device, r.memory, nullptr);
         r = Image{};
     }
+    im.memory.free(g.dev.device);
 }
 
 bool make_image(Image& r, const ResDesc& d, uint32_t w, uint32_t h) {
@@ -394,22 +403,19 @@ bool make_image(Image& r, const ResDesc& d, uint32_t w, uint32_t h) {
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (d.size != Size::Lut) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkResult res = vkCreateImage(g.dev.device, &ci, nullptr, &r.image);
+    const VkResult res = vkCreateImage(g.dev.device, &ci, nullptr, &r.image);
     if (res != VK_SUCCESS) return say("vkCreateImage", res), false;
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(g.dev.device, r.image, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    res = vkAllocateMemory(g.dev.device, &alloc, nullptr, &r.memory);
-    if (res != VK_SUCCESS) return say("vkAllocateMemory", res), false;
-    vkBindImageMemory(g.dev.device, r.image, r.memory, 0);
+    return true;
+}
+
+// Its views, once it has its memory.
+bool make_views(Image& r, const ResDesc& d) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = r.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = d.format;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, r.levels, 0, 1};
-    res = vkCreateImageView(g.dev.device, &vi, nullptr, &r.view);
+    VkResult res = vkCreateImageView(g.dev.device, &vi, nullptr, &r.view);
     if (res != VK_SUCCESS) return say("vkCreateImageView", res), false;
     if (d.mips) {
         for (uint32_t i = 0; i < kSpdViews && i < r.levels; ++i) {
@@ -438,6 +444,19 @@ bool make_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t 
             return false;
         }
     }
+    std::array<VkImage, kResCount> all;
+    for (uint32_t i = 0; i < kResCount; ++i) all[i] = im.res[i].image;
+    if (const VkResult r = im.memory.bind(g.dev.device, g.memory, all); r != VK_SUCCESS) {
+        say("the images' memory", r);
+        destroy(im);
+        return false;
+    }
+    for (uint32_t i = 0; i < kResCount; ++i)
+        if (!make_views(im.res[i], kRes[i])) {
+            destroy(im);
+            return false;
+        }
+    ++g.images_made;
     im.fresh = true;
     return true;
 }
@@ -496,6 +515,27 @@ bool make_shared() {
     return true;
 }
 
+// The pipelines a frame runs, those not made yet: the accumulation is one of two, with sharpening after it or without, and
+// both were made at the start (the largest shader of all, for nothing).
+bool compile_variant(Variant& v, bool hdr, bool sharpen) {
+    std::vector<fsr3::PassToCompile> wanted;
+    std::vector<VkPipeline*> into;
+    for (uint32_t p = 0; p < kPassCount; ++p) {
+        if (v.passes[p].pipeline || p == (sharpen ? kAccumulate : kAccumulateSharpen) || (p == kRcas && !sharpen)) continue;
+        wanted.push_back({kPasses[hdr][p].code, v.passes[p].layout});
+        into.push_back(&v.passes[p].pipeline);
+    }
+    if (wanted.empty()) return true;
+    fsr3::compile_passes(g.dev.device, g.dev.cache, wanted);
+    bool all = true;
+    for (size_t i = 0; i < wanted.size(); ++i) {
+        *into[i] = wanted[i].pipeline;
+        if (wanted[i].result != VK_SUCCESS) say("a pass's pipeline", wanted[i].result), all = false;
+    }
+    return all;
+}
+
+// A variant's layouts and sets (its pipelines: compile_variant).
 bool make_variant(bool hdr) {
     Variant& v = g.variants[hdr];
     if (v.made) return true;
@@ -544,23 +584,8 @@ bool make_variant(bool hdr) {
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         li.setLayoutCount = pl.set_count;
         li.pSetLayouts = pl.set_layouts;
-        VkResult r = vkCreatePipelineLayout(g.dev.device, &li, nullptr, &pl.layout);
+        const VkResult r = vkCreatePipelineLayout(g.dev.device, &li, nullptr, &pl.layout);
         if (r != VK_SUCCESS) return say("vkCreatePipelineLayout", r), false;
-        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = code.code.size_bytes();
-        mi.pCode = code.code.data();
-        VkShaderModule module = VK_NULL_HANDLE;
-        r = vkCreateShaderModule(g.dev.device, &mi, nullptr, &module);
-        if (r != VK_SUCCESS) return say("vkCreateShaderModule", r), false;
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = module;
-        ci.stage.pName = "CS";  // the SDK's entry point (tools/fsr3_sdk.py keeps it)
-        ci.layout = pl.layout;
-        r = vkCreateComputePipelines(g.dev.device, g.dev.cache, 1, &ci, nullptr, &pl.pipeline);
-        vkDestroyShaderModule(g.dev.device, module, nullptr);
-        if (r != VK_SUCCESS) return say("vkCreateComputePipelines", r), false;
     }
     VkDescriptorPoolSize sizes[4];
     uint32_t n = 0;
@@ -606,6 +631,7 @@ void destroy_variant(Variant& v) {
 struct Frame {
     const Fsr3UpscaleInput* in;
     bool odd;
+    bool shading = false;  // for the shading change pyramid
 };
 VkImageView view(const Frame& f, Src s) {
     const Image* r = g.images.res;
@@ -628,7 +654,7 @@ VkImageView view(const Frame& f, Src s) {
         case LumaHistoryWrite: return r[f.odd ? kLumaHistory1 : kLumaHistory2].view;
         case LanczosLut: return r[kLanczosLut].view;
         case SpdMips: return r[kSpdMips].view;
-        case SpdAtomic: return r[kSpdAtomic].view;
+        case SpdAtomic: return r[f.shading ? kSpdAtomicShading : kSpdAtomic].view;
         case DilatedReactive: return r[kDilatedReactive].view;
         case NewLocks: return r[kNewLocks].view;
         case Intermediate: return r[kIntermediate].view;
@@ -765,7 +791,12 @@ bool fsr3_upscale_available() {
 
 bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     if (!fsr3_upscale_available() || !in.render_w || !in.render_h || !in.out_w || !in.out_h) return false;
+    const bool sharpen = in.sharpness >= 0.0f;
     if (!make_shared() || !make_variant(in.hdr)) return false;
+    if (!compile_variant(g.variants[in.hdr], in.hdr, sharpen)) {
+        g.variants[in.hdr].made = false, g.variants[in.hdr].failed = true;  // (not tried again every frame)
+        return false;
+    }
     // Older images go once every frame that could use them is done.
     for (auto it = g.retired.begin(); it != g.retired.end();) {
         if (--it->first == 0) {
@@ -777,7 +808,7 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     }
     Images& im = g.images;
     if (!im.res[0].image || im.render_w != in.render_w || im.render_h != in.render_h || im.out_w != in.out_w || im.out_h != in.out_h) {
-        if (im.res[0].image) g.retired.emplace_back(kRing, im);
+        if (im.res[0].image) g.retired.emplace_back(kRing, std::move(im));
         im = Images{};
         if (!make_images(in.render_w, in.render_h, in.out_w, in.out_h)) return false;
         // A new context: the SDK makes one for each size (its max sizes).
@@ -791,7 +822,7 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
         g.frame = 0;
         g.previous_jitter[0] = g.previous_jitter[1] = 0.0f;
     }
-    const Variant& variant = g.variants[in.hdr];
+    Variant& variant = g.variants[in.hdr];
     const Image* r = im.res;
 
     // Whatever wrote the inputs (and the last frame's passes) is done.
@@ -858,13 +889,15 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
     if (reset) {
-        clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);  // (cleared above)
+        // Its first six levels are written whole each frame (the shading change pyramid), and the others by nothing: cleared
+        // here, not every frame.
         clear(cmd, r[kSpdMips], 0.0f);
         clear(cmd, r[kFrameInfo], -1.0f, 1.0f);
     }
     clear(cmd, r[kReconstructedDepth], 1.0f);  // the farthest depth, as float bits
     clear(cmd, r[kSpdAtomic], 0.0f);
-    clear(cmd, r[kSpdMips], 0.0f);
+    clear(cmd, r[kSpdAtomicShading], 0.0f);
 
     // ffxSpdSetup over the render size, every level to 12.
     SpdConstants spd{};
@@ -874,7 +907,6 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     spd.work_group_offset[0] = spd.work_group_offset[1] = 0;
     spd.render_size[0] = in.render_w;
     spd.render_size[1] = in.render_h;
-    const bool sharpen = in.sharpness >= 0.0f;
     uint32_t rcas[16] = {};
     if (sharpen) qilin::host::fsr::rcas_constants(in.sharpness, rcas);  // FsrRcasCon at (1 - sharpness) x 2 stops, as the SDK
 
@@ -886,7 +918,48 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
 
     barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, kWork, kWorkAccess);
 
-    const Frame f{&in, odd};
+    // The sets: all of a ring slot's bindings where its images or the frame's parity changed since it was last used, or else
+    // only the caller's images (whose views can be made again meanwhile, a new one with an old one's handle).
+    const uint64_t writing_for = g.images_made * 2 + odd;
+    const bool whole = std::exchange(variant.written[g.ring], writing_for) != writing_for;
+    {
+        std::array<VkWriteDescriptorSet, 32> writes;
+        std::array<VkDescriptorImageInfo, 32> images;
+        std::array<VkDescriptorBufferInfo, 32> buffers;
+        uint32_t n = 0;
+        const auto flush = [&] {
+            if (n) vkUpdateDescriptorSets(g.dev.device, n, writes.data(), 0, nullptr);
+            n = 0;
+        };
+        for (uint32_t p = 0; p < kPassCount; ++p) {
+            const Pipeline& pl = variant.passes[p];
+            const PassCode& code = kPasses[in.hdr][p];
+            const Frame f{&in, odd, p == kShadingChangePyramid};
+            for (size_t b = 0; b < code.bindings.size(); ++b) {
+                const Src s = pl.srcs[b];
+                const bool callers = s == InColor || s == InDepth || s == InMotion || s == Output;
+                const VkDescriptorType type = descriptor_type(code.bindings[b].kind);
+                if (type == VK_DESCRIPTOR_TYPE_SAMPLER || (!whole && !callers)) continue;  // (the samplers: immutable)
+                if (n == writes.size()) flush();
+                VkWriteDescriptorSet& w = writes[n];
+                w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = pl.sets[g.ring][code.bindings[b].set];
+                w.dstBinding = code.bindings[b].binding;
+                w.descriptorCount = 1;
+                w.descriptorType = type;
+                if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                    const VkDeviceSize block = s == CbSpd ? 1 : s == CbRcas ? 2 : 0;
+                    buffers[n] = {g.host, block_offset + block * kCbSlot, kCbSlot};
+                    w.pBufferInfo = &buffers[n];
+                } else {
+                    images[n] = {VK_NULL_HANDLE, view(f, s), VK_IMAGE_LAYOUT_GENERAL};
+                    w.pImageInfo = &images[n];
+                }
+                ++n;
+            }
+        }
+        flush();
+    }
     struct Run {
         Pass pass;
         uint32_t x, y;
@@ -904,38 +977,12 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
 
     for (uint32_t i = 0; i < count; ++i) {
         const Pipeline& pl = variant.passes[runs[i].pass];
-        const PassCode& code = kPasses[in.hdr][runs[i].pass];
-        const size_t n = code.bindings.size();
-        std::vector<VkWriteDescriptorSet> writes;
-        std::vector<VkDescriptorImageInfo> images(n);
-        std::vector<VkDescriptorBufferInfo> buffers(n);
-        writes.reserve(n);
-        for (size_t b = 0; b < n; ++b) {
-            const VkDescriptorType type = descriptor_type(code.bindings[b].kind);
-            if (type == VK_DESCRIPTOR_TYPE_SAMPLER) continue;  // immutable
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = pl.sets[g.ring][code.bindings[b].set];
-            w.dstBinding = code.bindings[b].binding;
-            w.descriptorCount = 1;
-            w.descriptorType = type;
-            const Src s = pl.srcs[b];
-            if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-                const VkDeviceSize block = s == CbSpd ? 1 : s == CbRcas ? 2 : 0;
-                buffers[b] = {g.host, block_offset + block * kCbSlot, kCbSlot};
-                w.pBufferInfo = &buffers[b];
-            } else {
-                images[b] = {VK_NULL_HANDLE, view(f, s), VK_IMAGE_LAYOUT_GENERAL};
-                w.pImageInfo = &images[b];
-            }
-            writes.push_back(w);
-        }
-        vkUpdateDescriptorSets(g.dev.device, uint32_t(writes.size()), writes.data(), 0, nullptr);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl.pipeline);
         if (pl.set_count)
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl.layout, 0, pl.set_count, pl.sets[g.ring], 0, nullptr);
         vkCmdDispatch(cmd, runs[i].x, runs[i].y, 1);
-        // Each pass reads what the one before wrote.
-        if (i + 1 < count)
+        // Each pass reads what the one before wrote; but the two pyramids have nothing of each other's.
+        if (i + 1 < count && runs[i].pass != kLumaPyramid)
             barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, kWork, kWorkAccess);
     }
     // The output, and the history, for whatever comes next.

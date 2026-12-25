@@ -90,6 +90,9 @@ struct Gpu {
     float max_anisotropy = 1.0f;
     // BC1-7 compressed images sampled by the device (textureCompressionBC: every desktop GPU, few phones'). QILIN_NO_BC=1: off.
     bool texture_bc = false;
+    // BC1, BC2 and BC3 each (DXT1, 3 and 5: all this game has): sampled, filtered and copied to. All three with texture_bc;
+    // a device that has these without BC4 to 7 can't claim the feature (the Raspberry Pi's), and says so format by format.
+    bool texture_bc1 = false, texture_bc2 = false, texture_bc3 = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
     // The processor draws (llvmpipe, SwiftShader): no graphics card's driver was found. Slow; said in the log and on screen.

@@ -482,8 +482,19 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     g.depth_clamp = have.depthClamp;
     {
         const char* off = std::getenv("QILIN_NO_BC");
-        g.texture_bc = have.textureCompressionBC && !(off && *off && *off != '0');
+        const bool allowed = !(off && *off && *off != '0');
+        g.texture_bc = have.textureCompressionBC && allowed;
         f2.features.textureCompressionBC = g.texture_bc ? VK_TRUE : VK_FALSE;
+        const auto sampled = [&](VkFormat format) {
+            VkFormatProperties p{};
+            vkGetPhysicalDeviceFormatProperties(g.physical, format, &p);
+            constexpr VkFormatFeatureFlags needs =
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            return allowed && (p.optimalTilingFeatures & needs) == needs;
+        };
+        g.texture_bc1 = g.texture_bc || sampled(VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+        g.texture_bc2 = g.texture_bc || sampled(VK_FORMAT_BC2_UNORM_BLOCK);
+        g.texture_bc3 = g.texture_bc || sampled(VK_FORMAT_BC3_UNORM_BLOCK);
     }
     g.clip_distance = have.shaderClipDistance;
     g.storage_without_format = have.shaderStorageImageReadWithoutFormat && have.shaderStorageImageWriteWithoutFormat;

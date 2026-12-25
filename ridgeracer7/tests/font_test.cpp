@@ -151,6 +151,17 @@ int main() {
     check(rr7::load32(info + 4) == 8 && rr7::load32(info + 8) == 8 && rr7::load32(info + 12) == 8 &&
           rr7::load32(info + 16) == pixels && memory.at(image) == 0 && memory.at(image + 3) == 255,
           "packed monochrome scanline expands into byte coverage");
+    // Drawn again, from what the font kept of it: the renderer's image, overwritten meanwhile, and the metrics are whole.
+    std::array<uint8_t, 64> first{};
+    std::memcpy(first.data(), memory.data() + image, first.size());
+    std::memset(memory.data() + image, 0x5a, first.size());
+    std::memset(memory.data() + metrics, 0x5a, 32);
+    check(call(measure, {font, 65, info + 32}) == 0 && call(scale, {font}, 8, 8) == 0 &&
+          call(draw, {font, 65, surface, 0, 0, metrics, info}, 0, 0) == 0 && rr7::load32(info) == image &&
+          std::memcmp(first.data(), memory.data() + image, first.size()) == 0 && rr7::load32(metrics) == rr7::load32(info + 32) &&
+          std::bit_cast<float>(rr7::load32(metrics)) == 8, "a glyph drawn again is the same");
+    check(call(measure, {font, 66, metrics}) == 0x80540012u && call(measure, {font, 66, metrics}) == 0x80540012u &&
+          call(draw, {font, 66, surface, 0, 0, metrics, info}, 0, 0) == 0x80540012u, "a missing glyph stays missing");
     check(call(destroy, {renderer}) == 0 && call(draw, {font, 65, surface, 0, 0, metrics, info}, 0, 8) == 0x80540021u,
           "destroy invalidates bindings");
     refuse = true;

@@ -25,9 +25,12 @@
 // reaches a word that isn't an instruction; account for every word.
 #pragma once
 
+#include <array>
+#include <bitset>
 #include <cstdint>
 #include <expected>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -68,6 +71,20 @@ struct SpuCoverage {
     std::vector<std::pair<uint32_t, uint32_t>> unknown_spans;  // [lo, hi)
 };
 
+// Registers by number.
+using SpuRegisters = std::bitset<128>;
+// The registers an instruction reads and those it writes. (A return's $0 is not among them: a lifted function returns to
+// its caller without looking at it.)
+struct SpuUses {
+    SpuRegisters read, written;
+};
+SpuUses spu_uses(const spu::Insn& in);
+// What a call, a tail call or a return shares through the Spu's registers, by its instruction's address: the registers
+// that must be right there before it, those that may be read after it, and those it may have changed.
+struct SpuSync {
+    SpuRegisters needed, after, changed;
+};
+
 class SpuCfg {
 public:
     // `file`: the SPU program's own ELF file, whose headers `image` was read from.
@@ -83,6 +100,15 @@ public:
     // For the lifter: whether a word was reached as an instruction, and the instruction there.
     bool is_code(uint32_t a) const { return in_code(a) && kind_[(a - lo_) / 4] == 1; }
     spu::Insn at(uint32_t a) const { return insn(a); }
+    // The registers that go with a call, tail call or return at `at` (`past`: with running on past `at` into the next
+    // function), and those the function at `start` reads before it writes them, its callees' counted: from what every
+    // function of the program reads and writes, along every path (flow_registers).
+    // (Where there is none, as for a call to what isn't a function, which isn't lifted: every register.)
+    const SpuSync& sync(uint32_t at, bool past = false) const;
+    const SpuRegisters& needed(uint32_t start) const { return needed_.at(start); }
+    // The quadword at `address`, if it is in one of the program's constant sections (loaded, neither code nor writable, in
+    // a segment that isn't writable): what a load of it gives, as the program's code is what was in its file.
+    std::optional<std::array<uint32_t, 4>> constant(uint32_t address) const;
     uint32_t lo() const { return lo_; }
     uint32_t hi() const { return hi_; }
 
@@ -98,6 +124,7 @@ private:
     bool seed_gaps();  // adds the lowest gap, if there is one
     bool validate();
     void account();
+    void flow_registers();
 
     const SpuImage* image_ = nullptr;
     uint32_t lo_ = 0, hi_ = 0;        // the code section
@@ -109,6 +136,13 @@ private:
     std::vector<uint32_t> rejected_;
     SpuCoverage coverage_;
     std::map<unsigned, unsigned> read_, written_;
+    std::map<std::pair<uint32_t, bool>, SpuSync> syncs_;
+    std::map<uint32_t, SpuRegisters> needed_;
+    struct Constants {
+        uint32_t address = 0;
+        std::vector<uint32_t> words;
+    };
+    std::vector<Constants> constants_;
 };
 
 // A text report over all of a program's SPU programs.

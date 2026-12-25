@@ -106,6 +106,31 @@ Made make_program(std::mt19937& rng) {
         for (unsigned i = 0; i < n; ++i) w.push_back(random_insn(rng));
     };
     const auto any = [&] { return 2 + static_cast<unsigned>(rng() % 125); };  // (not a kept register)
+    // Double-precision instructions among a few registers, so that each other's results feed them and are overwritten, with
+    // other instructions between: the lifter puts them into groups (DoubleGroup).
+    const auto doubles = [&](unsigned n) {
+        const auto few = [&] { return 10u + static_cast<unsigned>(rng() % 6); };
+        static constexpr spu::Op kOps[] = {spu::Op::dfa, spu::Op::dfs, spu::Op::dfm, spu::Op::dfm, spu::Op::fesd, spu::Op::frds};
+        for (unsigned i = 0; i < n; ++i) {
+            const spu::Spec& s = spu::spec(kOps[rng() % 6]);
+            const bool two = s.form == spu::Form::rr;
+            w.push_back((static_cast<uint32_t>(s.opcode) << (32 - s.bits)) | (two ? few() << 14 : 0u) | (few() << 7) | few());
+            if (rng() % 3 == 0) w.push_back(random_insn(rng));
+            if (rng() % 6 == 0) w.push_back(rr(0x0c0, few(), few(), few()));  // a
+        }
+    };
+    // An element put into a quadword by a mask of its place (cbd and its like, then shufb), and a shuffle by a constant.
+    const auto shuffles = [&] {
+        const unsigned mask = any(), copy = any(), control = any();
+        w.push_back(rr(0x1f4 + rng() % 4, mask, any(), rng() % 128));                    // cbd, chd, cwd, cdd
+        if (rng() % 2) w.push_back(random_insn(rng));
+        w.push_back(ri10(0x04, copy, mask, 0));                                             // ori copy, mask, 0
+        w.push_back((0xbu << 28) | (any() << 21) | (any() << 14) | (any() << 7) | copy);  // shufb
+        w.push_back(ri16(0x082, control, rng() & (rng() % 3 ? 0x1f1fu : 0xffffu)));       // ilhu
+        w.push_back(ri16(0x0c1, control, rng() & (rng() % 3 ? 0x1f1fu : 0xffffu)));       // iohl
+        if (rng() % 2) w.push_back(ri10(0x1c, control, control, rng() % 5));                // ai
+        w.push_back((0xbu << 28) | (any() << 21) | (any() << 14) | (any() << 7) | control);
+    };
     static constexpr uint32_t kConditional[] = {0x040, 0x042, 0x044, 0x046};  // brz brnz brhz brhnz
     static constexpr uint32_t kReturns[] = {0x128, 0x129, 0x12a, 0x12b};      // biz binz bihz bihnz
     w.push_back(ri16(0x081, kCounter, 1 + rng() % 3));  // il $127, 1..3
@@ -130,15 +155,21 @@ Made make_program(std::mt19937& rng) {
     const uint32_t skip = pc();
     w[skip_at] = branch_rt(kConditional[rng() % 4], tested, 0x3000u + 4 * static_cast<uint32_t>(skip_at), skip);
     w.push_back(ri16(0x0c1, constant, rng()));  // iohl, after the label
+    doubles(3 + rng() % 8);
+    shuffles();
     const size_t call_at = w.size();
     w.push_back(0);  // brsl $0 to the second function, filled in below
     block(2 + rng() % 6);
     w.push_back(ri10(0x1c, kCounter, kCounter, 0x3ff));                               // ai $127,$127,-1
     w.push_back(branch_rt(0x042, kCounter, pc(), loop));                               // brnz $127, loop
+    // (Most registers then set, so that what the call left in them is read by nothing: the lifter shares less around it.)
+    for (unsigned r = 2; r < kCounter; ++r)
+        if (rng() % 3) w.push_back(ri16(0x081, r, rng()));                               // il
     w.push_back(indirect(0x1a8, 0, 0));                                                // bi $0
     const uint32_t second = pc();
     w[call_at] = branch_rt(0x066, 0, 0x3000u + 4 * static_cast<uint32_t>(call_at), second);
     block(1 + rng() % 3);
+    doubles(2 + rng() % 5);
     // The way SPU code reads its own address: a branch and link to the next instruction (which starts a function of its
     // own to the control-flow pass), run on into once, not called.
     w.push_back(branch_rt(0x066, 126, pc(), pc() + 4));  // brsl $126, .+4

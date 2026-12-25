@@ -76,10 +76,220 @@ std::expected<SpuCfg, std::string> SpuCfg::build(const SpuImage& image, std::spa
         const auto data = file.subspan(s.offset, s.size);
         for (size_t i = 0; i + 4 <= data.size(); i += 4)
             if (const uint32_t word = read_be32(data.data() + i); cfg.in_code(word)) cfg.add_start(word, SpuOrigin::DataPointer);
+        if (!spu_constant_section(image, s)) continue;
+        Constants& constants = cfg.constants_.emplace_back();
+        constants.address = s.address;
+        for (size_t i = 0; i + 4 <= data.size(); i += 4) constants.words.push_back(read_be32(data.data() + i));
     }
     cfg.run();
     cfg.account();
+    cfg.flow_registers();
     return cfg;
+}
+
+const SpuSync& SpuCfg::sync(uint32_t at, bool past) const {
+    static const SpuSync every{SpuRegisters{}.set(), SpuRegisters{}.set(), SpuRegisters{}.set()};
+    const auto it = syncs_.find({at, past});
+    return it == syncs_.end() ? every : it->second;
+}
+
+std::optional<std::array<uint32_t, 4>> SpuCfg::constant(uint32_t address) const {
+    address &= 0x3fff0u;
+    for (const Constants& c : constants_)
+        if (address >= c.address && uint64_t{address} + 16 <= uint64_t{c.address} + 4 * c.words.size()) {
+            const size_t i = (address - c.address) / 4;
+            return std::array<uint32_t, 4>{c.words[i], c.words[i + 1], c.words[i + 2], c.words[i + 3]};
+        }
+    return std::nullopt;
+}
+
+SpuUses spu_uses(const Insn& in) {
+    using spu::Form;
+    SpuUses u;
+    const spu::Spec& s = spu::spec(in.op);
+    const auto read = [&](unsigned r) { u.read.set(r); };
+    const auto write = [&](unsigned r) { u.written.set(r); };
+    const bool halts = (s.flags & spu::kStop) != 0, stores = (s.flags & spu::kStore) != 0;
+    switch (s.form) {
+    case Form::none: case Form::sync: case Form::nop: case Form::stop: case Form::hint_ra: case Form::hint_abs: case Form::hint_rel: case Form::rel: case Form::abs: break;
+    case Form::rr:
+        read(in.ra()), read(in.rb());
+        switch (in.op) {
+        case Op::addx: case Op::sfx: case Op::cgx: case Op::bgx: case Op::mpyhha: case Op::mpyhhau: case Op::dfma: case Op::dfms: case Op::dfnms: case Op::dfnma: read(in.rt()); break;
+        default: break;
+        }
+        if (stores) read(in.rt());
+        else if (!halts) write(in.rt());
+        break;
+    case Form::rr2:
+        read(in.ra());
+        if (in.op != Op::fscrwr) write(in.rt());  // (its rt is no target)
+        break;
+    case Form::rt1: write(in.rt()); break;
+    case Form::ra1: read(in.ra()); break;
+    case Form::rrr: read(in.ra()), read(in.rb()), read(in.rt()), write(in.rt4()); break;
+    case Form::ri7: case Form::ri7_index: case Form::scale173: case Form::scale155: case Form::ri10: case Form::ri10_index:
+        read(in.ra());
+        if (stores) read(in.rt());
+        else if (!halts) write(in.rt());
+        break;
+    case Form::ri16: case Form::rx16: case Form::ri18:
+        if (in.op == Op::iohl) read(in.rt());
+        write(in.rt());
+        break;
+    case Form::rt_rel: case Form::rt_abs:
+        if (stores || ((s.flags & spu::kBranch) && !(s.flags & spu::kCall))) read(in.rt());
+        else write(in.rt());
+        break;
+    case Form::spr_read: case Form::ch_read: write(in.rt()); break;
+    case Form::spr_write: case Form::ch_write: read(in.rt()); break;
+    case Form::branch_ra:
+        if (in.op != Op::bi || in.ra() != 0) read(in.ra());
+        break;
+    case Form::branch_rt_ra:
+        if (s.flags & spu::kCall) {
+            read(in.ra()), write(in.rt());
+        } else {
+            read(in.rt());
+            if (in.ra() != 0) read(in.ra());
+        }
+        break;
+    }
+    return u;
+}
+
+// Which registers go with every call and return (sync, above), so that a lifted function writes back and reads again only
+// those. By two fixed points over the whole program: the registers each function may change (its own writes, its callees'),
+// then, backwards along every path, those each needs from its caller and those its callers may read after it, which only
+// grow. A register some path through a function changes and another doesn't is needed by it if it is read after it, so that
+// the unchanged value is there too. A branch through a register may go to any function of the program (or to the SPURS
+// kernel, which has its arguments and its answer in $3). The entry point, and a function nothing is known to call, are
+// taken to be read whole.
+void SpuCfg::flow_registers() {
+    struct Node {
+        uint32_t at = 0;
+        SpuUses uses;
+        enum class Way : uint8_t { none, call, indirect_call, leave, tail, indirect_tail } way = Way::none;  // (leave: a return)
+        uint32_t target = 0;            // of a call or tail call
+        std::vector<uint32_t> next;     // the nodes execution goes on to
+        uint32_t past = 0;              // the function it runs on into past its end, if it does
+        SpuRegisters live;              // before it
+    };
+    struct Flow {
+        std::vector<Node> nodes;
+        SpuRegisters changed, after;  // the registers it may change; those that may be read after it returns
+        std::set<uint32_t> goes;      // the functions it calls or leaves to
+        bool indirect = false;
+    };
+    using Way = Node::Way;
+    SpuRegisters kernel;
+    kernel.set(3);
+    std::map<uint32_t, Flow> flows;
+    std::set<uint32_t> called;
+    bool any_indirect = false;
+    for (const auto& [start, f] : functions_) {
+        Flow& flow = flows[start];
+        std::map<uint32_t, uint32_t> index;
+        for (uint32_t a = f.start; a < f.end; a += 4)
+            if (is_code(a)) index.emplace(a, static_cast<uint32_t>(flow.nodes.size())), flow.nodes.emplace_back().at = a;
+        for (Node& n : flow.nodes) {
+            const Insn in = at(n.at);
+            n.uses = spu_uses(in);
+            flow.changed |= n.uses.written;
+            const uint32_t flags = spu::spec(in.op).flags;
+            bool goes_on = in.word != 0;
+            const auto to = [&](uint32_t target) {
+                if (const auto it = index.find(target); it != index.end()) n.next.push_back(it->second);
+                else if (functions_.contains(target)) n.way = Way::tail, n.target = target;
+            };
+            if (flags & spu::kCall) {
+                if (flags & spu::kIndirect) n.way = Way::indirect_call;
+                else if (const uint32_t target = in.op == Op::brsl ? in.relative(n.at) : in.absolute(); target != n.at + 4 && functions_.contains(target))
+                    n.way = Way::call, n.target = target;
+            } else if (flags & spu::kBranch) {
+                goes_on = (flags & spu::kConditional) != 0;
+                if (!(flags & spu::kIndirect)) {
+                    to(in.op == Op::bra ? in.absolute() : in.relative(n.at));
+                } else if (const auto table = std::ranges::find(f.tables, n.at, &SpuJumpTable::at); table != f.tables.end()) {
+                    for (const uint32_t target : std::set<uint32_t>(table->targets.begin(), table->targets.end())) to(target);
+                } else {
+                    n.way = in.ra() == 0 ? Way::leave : Way::indirect_tail;
+                }
+            }
+            if (goes_on) {
+                if (const auto it = index.find(n.at + 4); it != index.end()) n.next.push_back(it->second);
+                else if (functions_.contains(n.at + 4)) n.past = n.at + 4;
+            }
+            if (n.way == Way::call || n.way == Way::tail) flow.goes.insert(n.target), called.insert(n.target);
+            if (n.past) flow.goes.insert(n.past), called.insert(n.past);
+            if (n.way == Way::indirect_call || n.way == Way::indirect_tail) flow.indirect = any_indirect = true;
+        }
+    }
+    SpuRegisters any_changed = kernel, any_needed = kernel, any_after;
+    for (bool again = true; again;) {
+        again = false;
+        for (auto& [start, flow] : flows) {
+            SpuRegisters changed = flow.changed;
+            for (const uint32_t to : flow.goes) changed |= flows.at(to).changed;
+            if (flow.indirect) changed |= any_changed;
+            again |= changed != flow.changed;
+            flow.changed = changed;
+            any_changed |= changed;
+        }
+    }
+    for (auto& [start, flow] : flows) {
+        needed_[start];
+        if (start == image_->entry || (!called.contains(start) && !any_indirect)) flow.after.set();
+    }
+    for (bool again = true; again;) {
+        again = false;
+        for (auto& [start, flow] : flows) {
+            if (any_indirect) flow.after |= any_after;
+            const SpuRegisters leaving = flow.after & flow.changed;
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (size_t k = flow.nodes.size(); k-- > 0;) {
+                    Node& n = flow.nodes[k];
+                    SpuRegisters out;
+                    for (const uint32_t next : n.next) out |= flow.nodes[next].live;
+                    const auto leave_to = [&](uint32_t to, bool past) {
+                        Flow& g = flows.at(to);
+                        SpuSync& sync = syncs_[{n.at, past}];
+                        sync.needed = needed_[to] | (leaving & ~g.changed);
+                        if ((flow.after & ~g.after).any()) g.after |= flow.after, again = true;
+                        return sync.needed;
+                    };
+                    if (n.past) out |= leave_to(n.past, true);
+                    SpuRegisters live;
+                    switch (n.way) {
+                    case Way::none: live = (out & ~n.uses.written) | n.uses.read; break;
+                    case Way::call: {
+                        Flow& g = flows.at(n.target);
+                        syncs_[{n.at, false}] = {needed_[n.target], out, g.changed};
+                        if ((out & ~g.after).any()) g.after |= out, again = true;
+                        live = ((out & ~g.changed) | needed_[n.target]) & ~n.uses.written;
+                        break;
+                    }
+                    case Way::indirect_call:
+                        syncs_[{n.at, false}] = {any_needed | (out & any_changed), out, any_changed};
+                        if ((out & ~any_after).any()) any_after |= out, again = true;
+                        live = ((out | any_needed) & ~n.uses.written) | n.uses.read;
+                        break;
+                    case Way::leave: syncs_[{n.at, false}].needed = leaving, live = out | leaving | n.uses.read; break;
+                    case Way::tail: live = out | leave_to(n.target, false) | n.uses.read; break;
+                    case Way::indirect_tail:
+                        syncs_[{n.at, false}].needed = any_needed | leaving;
+                        if ((flow.after & ~any_after).any()) any_after |= flow.after, again = true;
+                        live = out | any_needed | leaving | n.uses.read;
+                        break;
+                    }
+                    if (live != n.live) n.live = live, changed = true;
+                }
+            }
+            if (!flow.nodes.empty() && flow.nodes.front().live != needed_[start]) needed_[start] = flow.nodes.front().live, again = true;
+            if (any_indirect && (needed_[start] & ~any_needed).any()) any_needed |= needed_[start], again = true;
+        }
+    }
 }
 
 // The switch whose `bi` is at `at`: after the bi and its padding, at the

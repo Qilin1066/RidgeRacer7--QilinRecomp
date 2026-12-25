@@ -38,6 +38,13 @@
 #define QILIN_INLINE [[gnu::always_inline]] inline
 #endif
 
+// A function kept out of its one caller, whose registers it would take.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_NOINLINE __declspec(noinline)
+#else
+#define QILIN_NOINLINE [[gnu::noinline]]
+#endif
+
 namespace qilin::rt {
 
 static_assert(std::endian::native == std::endian::little, "hosts are little-endian; the guest is big-endian");
@@ -210,6 +217,14 @@ QILIN_INLINE void write8(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { 
 QILIN_INLINE void write16(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write16(place(m, base, disp), 0u, v); }
 QILIN_INLINE void write32(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write32(place(m, base, disp), 0u, v); }
 QILIN_INLINE void write64(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write64(place(m, base, disp), 0u, v); }
+// Does a writer of graphics commands (r3 its context: `end` at +4, `current` at +8) write clear of its own stack frame?
+// Between `current` and `end`, and `current` itself: neither may be in the 64 KiB below the stack pointer, where the
+// frame is, nor in the linkage area above it (lift.cpp's quick_way).
+QILIN_INLINE bool commands_clear_of_frame(const uint8_t* m, uint64_t context, uint64_t stack) {
+    constexpr uint32_t kBelow = 0x10000, kAbove = 128;
+    const uint32_t from = static_cast<uint32_t>(stack) - kBelow, end = static_cast<uint32_t>(read32(m, context, 4)), current = static_cast<uint32_t>(read32(m, context, 8));
+    return (end <= from || current - from >= kBelow + kAbove) && current <= end && static_cast<uint32_t>(context) + 12 - from >= kBelow + kAbove + 12;
+}
 // The same through a Cpu, for the runtime's own code.
 QILIN_INLINE uint64_t read8(const Cpu& c, uint32_t a) { return read8(c.mem, a); }
 QILIN_INLINE uint64_t read16(const Cpu& c, uint32_t a) { return read16(c.mem, a); }

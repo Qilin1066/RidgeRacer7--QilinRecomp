@@ -1145,6 +1145,7 @@ int cmd_lift(const Args& a) {
         auto& input = inputs.emplace_back(lift_input(*cfg, f));
         input.keep_pc = a.keep_pc;
         input.keep_registers = a.keep_registers;
+        input.quick_way = writes_commands(input);
         if (std::ranges::find(hash_of, start) != hash_of.end())
             std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
         if (f.landing_pads.empty())
@@ -1215,7 +1216,7 @@ int cmd_lift(const Args& a) {
         std::println("function {:08X} kept lifted: {} callers read what it leaves, {} callers' code unread", input.start, reading, after.unread.size());
         input.native = {}, --native_copies, ++native_dropped;
     }
-    size_t narrowed = 0, calls_known = 0;
+    size_t narrowed = 0, calls_known = 0, quick = 0;
     for (const auto& [address, e] : effects) calls_known += e.reads.count() < kRegisterSlots || e.writes.count() < kRegisterSlots;
     const Clock::time_point effects_known = Clock::now();
     // Each function on its own, on every processor: what one gives depends on its own input and the finished effects.
@@ -1240,6 +1241,7 @@ int cmd_lift(const Args& a) {
                                       f.pads_beyond[0])};
         const Lifted& l = all[which++];
         narrowed += l.narrowed;
+        quick += l.quick;
         if (l.ok) {
             ++lifted;
             lifted_words += f.words;
@@ -1266,6 +1268,7 @@ int cmd_lift(const Args& a) {
     std::println("{} of {} functions lifted ({} of {} instructions)", lifted, cfg->functions().size(), lifted_words, words);
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
+    std::println("writers of graphics commands whose way without a call is lifted on its own too: {}", quick);
     std::println("functions run as the host's own: {}, {} more kept lifted for what their callers read", native_copies, native_dropped);
     std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",

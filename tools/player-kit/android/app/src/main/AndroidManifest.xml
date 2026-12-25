@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- A controller's rumble, and the phone's own. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <!-- WorkService: a copy or build goes on in the background (a foreground service, its notification, the CPU kept awake) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />

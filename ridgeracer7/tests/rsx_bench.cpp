@@ -17,6 +17,7 @@
 //     --optional-features or --optional-features-fallback  checks logic operations and sampler limits
 //     --discrete   the GPU's own memory is out of the CPU's reach: kept vertices are copied into it by the command buffer
 //     --groups     draws come in groups of eight with the same textures and fragment constants, as a car's or the track's do
+//     --surfaces   checks surfaces sampled, copied, flipped and written back, on a model of the images (stub_images)
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -29,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <string>
@@ -36,6 +38,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gcm.hpp"
@@ -291,6 +294,7 @@ std::array<float, 4> read_attribute(VkFormat format, const uint8_t* p) {
     return v;
 }
 
+bool model_images();  // whether --surfaces's model of the images is on
 // What a draw sees: its state, shaders, blending, textures, window, push constants, vertices (each attribute's values, as
 // the GPU reads them through the pipeline's formats) and constants.
 void digest_draw(uint32_t vertices) {
@@ -348,7 +352,7 @@ void digest_draw(uint32_t vertices) {
     digest(p.specialisation.data(), p.specialisation.size());
     digest_value(p.blend), digest_value(p.logic), digest_value(p.logic_op), digest_value(p.colour), digest_value(p.depth), digest_value(p.stencil);
     digest_value(g_bound.scissor), digest_value(g_bound.viewport), digest(g_bound.push.data(), g_bound.push.size());
-    if (g_bound.textures)
+    if (g_bound.textures && !model_images())  // (the model says what they hold)
         for (const SetTexture& t : g_sets.at(g_bound.textures)) digest_value(t.binding), digest_value(t.view), digest_value(t.sampler);
     for (const VkVertexInputAttributeDescription& a : p.attributes) {
         const auto binding = std::ranges::find_if(p.bindings, [&](const VkVertexInputBindingDescription& b) { return b.binding == a.binding; });
@@ -746,6 +750,250 @@ void stub_vulkan() {
     };
 }
 
+// ---- A model of the images, for --surfaces ----
+//
+// What each image holds and the layout it is in, followed in the order the GPU does the work: every command that touches an
+// image is kept with its command buffer and done when that is submitted. An image's contents are a number made from what was
+// drawn, cleared or copied there, so that a draw is known by what it samples, whichever image it samples it from. At each use
+// the image must be in the layout named, the last barrier must have covered what came before it and let this use through, and
+// no use may write what another reads or writes without a barrier between them.
+namespace model {
+uint64_t mix(uint64_t h, uint64_t v) {
+    h = (h ^ v) * 0xff51afd7ed558ccdull;
+    return h ^ (h >> 32);
+}
+uint64_t mix_bytes(uint64_t h, const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+constexpr uint64_t kNothing = 0;  // contents: undefined
+struct Image {
+    uint32_t width = 0, height = 0, layers = 1, texel = 4;
+    std::array<uint64_t, 6> holds{};
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool used = false;                        // any barrier or use yet
+    VkPipelineStageFlags2 let = 0;            // the stages and accesses the last barrier let through,
+    VkAccessFlags2 let_access = 0;
+    VkPipelineStageFlags2 read = 0, wrote = 0;  // and those that have used it since
+    VkAccessFlags2 wrote_access = 0;
+};
+bool on = false;
+std::unordered_map<VkImage, Image> images;
+std::unordered_map<VkImageView, VkImage> views;
+std::unordered_map<VkCommandBuffer, std::vector<std::function<void()>>> commands;
+uint64_t seen = 0;  // what the draws were given and sampled, and the pictures shown
+uint64_t copies = 0, barriers = 0, sampled = 0;
+const float* constants = nullptr;  // the vertex constants a draw is to be given now (null: not checked)
+VkImage target = VK_NULL_HANDLE, depth = VK_NULL_HANDLE;  // of the rendering instance being done
+VkRect2D area{};
+
+VkPipelineStageFlags2 stages(VkPipelineStageFlags2 s) {
+    if (s & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) return ~VkPipelineStageFlags2{0};
+    if (s & VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) s |= VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT;
+    return s;
+}
+VkAccessFlags2 accesses(VkAccessFlags2 a) { return a & (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) ? ~VkAccessFlags2{0} : a; }
+Image& image_of(VkImage i, const char* what) {
+    const auto it = images.find(i);
+    if (it == images.end()) qilin::rt::fatal("%s uses an image that was destroyed", what);
+    return it->second;
+}
+Image& image_of(VkImageView v, const char* what) {
+    const auto it = views.find(v);
+    if (it == views.end()) qilin::rt::fatal("%s uses a view that was destroyed", what);
+    return image_of(it->second, what);
+}
+void use(Image& i, const char* what, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access, bool writes) {
+    if (i.layout != layout) qilin::rt::fatal("%s finds its image in layout %d, not %d", what, static_cast<int>(i.layout), static_cast<int>(layout));
+    if ((stage & ~i.let) || (access & ~i.let_access)) qilin::rt::fatal("%s isn't let through by its image's last barrier", what);
+    if (i.wrote) qilin::rt::fatal("%s comes after a write to its image with no barrier between", what);
+    if (writes && i.read) qilin::rt::fatal("%s writes an image read before with no barrier between", what);
+    if (writes) i.wrote |= stage, i.wrote_access |= access;
+    else i.read |= stage;
+}
+void barrier(const VkImageMemoryBarrier2& b) {
+    Image& i = image_of(b.image, "a barrier");
+    if (b.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && b.oldLayout != i.layout)
+        qilin::rt::fatal("a barrier takes an image from layout %d that is in %d", static_cast<int>(b.oldLayout), static_cast<int>(i.layout));
+    const VkPipelineStageFlags2 from = stages(b.srcStageMask);
+    if (((i.read | i.wrote) & ~from) || (i.used && !(i.read | i.wrote) && !(i.let & from))) qilin::rt::fatal("a barrier doesn't wait for its image's last use");
+    if (i.wrote && !(i.wrote_access & accesses(b.srcAccessMask))) qilin::rt::fatal("a barrier doesn't make its image's last write available");
+    if (b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) i.holds.fill(kNothing);
+    i.layout = b.newLayout, i.let = stages(b.dstStageMask), i.let_access = accesses(b.dstAccessMask);
+    i.read = i.wrote = 0, i.wrote_access = 0, i.used = true;
+    ++barriers;
+}
+bool whole(const Image& i, VkOffset2D at, VkExtent2D size) { return at.x <= 0 && at.y <= 0 && size.width >= i.width && size.height >= i.height; }
+void clear(uint64_t& holds, const Image& i, uint64_t value, const VkRect2D& rect) {
+    holds = whole(i, rect.offset, rect.extent) ? mix(1, value) : mix_bytes(mix(holds, value), &rect, sizeof rect);
+}
+uint64_t part_of(const Image& i, uint32_t layer, uint32_t width, uint32_t height) {
+    const uint64_t holds = i.holds.at(layer);
+    return width == i.width && height == i.height ? holds : mix(mix(holds, width), height);
+}
+void keep(VkCommandBuffer cmd, std::function<void()> work) { commands[cmd].push_back(std::move(work)); }
+constexpr VkAccessFlags2 kColourAccess = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+constexpr VkAccessFlags2 kDepthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+}  // namespace model
+
+void stub_images() {
+    model::on = true;
+    vkCreateImage = [](VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*, VkImage* out) {
+        *out = fake_handle<VkImage>();
+        model::Image i;
+        i.width = info->extent.width, i.height = info->extent.height, i.layers = info->arrayLayers;
+        model::images[*out] = i;
+        return VK_SUCCESS;
+    };
+    vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
+        *out = fake_handle<VkImageView>();
+        model::views[*out] = info->image;
+        return VK_SUCCESS;
+    };
+    vkDestroyImage = [](VkDevice, VkImage i, const VkAllocationCallbacks*) { model::images.erase(i); };
+    vkDestroyImageView = [](VkDevice, VkImageView v, const VkAllocationCallbacks*) {
+        model::views.erase(v);
+        // (Another view may be given this one's handle: a set that still held it would be taken for one holding that.)
+        for (const auto& [set, textures] : g_sets)
+            for (const SetTexture& t : textures)
+                if (t.view == v) qilin::rt::fatal("a view is destroyed that a texture set still holds");
+    };
+    vkBeginCommandBuffer = [](VkCommandBuffer cmd, const VkCommandBufferBeginInfo*) { return model::commands[cmd].clear(), VK_SUCCESS; };
+    vkQueueSubmit = [](VkQueue, uint32_t count, const VkSubmitInfo* submits, VkFence) {
+        rr7::renderer_vertices_read();
+        for (uint32_t n = 0; n < count; ++n)
+            for (uint32_t k = 0; k < submits[n].commandBufferCount; ++k)
+                for (const auto& work : model::commands[submits[n].pCommandBuffers[k]]) work();
+        return VK_SUCCESS;
+    };
+    vkCmdPipelineBarrier2 = [](VkCommandBuffer cmd, const VkDependencyInfo* d) {
+        for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i) model::keep(cmd, [b = d->pImageMemoryBarriers[i]] { model::barrier(b); });
+    };
+    vkCmdClearColorImage = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* value, uint32_t, const VkImageSubresourceRange*) {
+        model::keep(cmd, [=, v = *value] {
+            model::Image& i = model::image_of(image, "a clear of an image");
+            model::use(i, "a clear of an image", layout, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            i.holds[0] = model::mix(1, model::mix_bytes(2, &v, sizeof v));
+        });
+    };
+    vkCmdCopyImage = [](VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout, VkImage to, VkImageLayout to_layout, uint32_t, const VkImageCopy* copies) {
+        model::keep(cmd, [=, c = copies[0]] {
+            ++model::copies;
+            model::Image& a = model::image_of(from, "a copy");
+            model::Image& b = model::image_of(to, "a copy");
+            model::use(a, "a copy's source", from_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+            // (A cube map's faces are written one after another with no barrier between: each its own layer.)
+            const bool another_face = b.wrote && c.dstSubresource.baseArrayLayer > 0;
+            if (!another_face) model::use(b, "a copy's destination", to_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            const uint64_t part = model::part_of(a, c.srcSubresource.baseArrayLayer, c.extent.width, c.extent.height);
+            uint64_t& holds = b.holds.at(c.dstSubresource.baseArrayLayer);
+            holds = model::whole(b, {c.dstOffset.x, c.dstOffset.y}, {c.extent.width, c.extent.height}) ? part : model::mix(model::mix_bytes(holds, &c, sizeof c), part);
+        });
+    };
+    vkCmdBlitImage = [](VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter) {
+        qilin::rt::fatal("a blit at the game's own size");
+    };
+    vkCmdCopyBufferToImage = [](VkCommandBuffer cmd, VkBuffer buffer, VkImage image, VkImageLayout layout, uint32_t count, const VkBufferImageCopy* copies) {
+        model::keep(cmd, [=, list = std::vector<VkBufferImageCopy>(copies, copies + count)] {
+            model::Image& i = model::image_of(image, "an upload");
+            model::use(i, "an upload", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            for (const VkBufferImageCopy& c : list) {
+                const size_t bytes = size_t{c.imageExtent.width} * c.imageExtent.height * (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4);
+                const uint64_t hash = model::mix_bytes(0xcbf29ce484222325ull, g_buffers.at(buffer)->memory + c.bufferOffset, bytes);
+                uint64_t& holds = i.holds.at(c.imageSubresource.baseArrayLayer);
+                const bool all = c.imageSubresource.aspectMask != VK_IMAGE_ASPECT_STENCIL_BIT && c.imageSubresource.mipLevel == 0 &&
+                                 model::whole(i, {c.imageOffset.x, c.imageOffset.y}, {c.imageExtent.width, c.imageExtent.height});
+                holds = all ? hash : model::mix(model::mix(holds, hash), static_cast<uint64_t>(c.imageOffset.y) << 32 | c.imageSubresource.mipLevel);
+            }
+        });
+    };
+    // (Pixels made of the image's contents and their place, so that guest memory shows which picture was written back.)
+    vkCmdCopyImageToBuffer = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer buffer, uint32_t count, const VkBufferImageCopy* copies) {
+        model::keep(cmd, [=, list = std::vector<VkBufferImageCopy>(copies, copies + count)] {
+            model::Image& i = model::image_of(image, "a copy to a buffer");
+            model::use(i, "a copy to a buffer", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+            for (const VkBufferImageCopy& c : list) {
+                const uint32_t texel = c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4, row = c.bufferRowLength ? c.bufferRowLength : c.imageExtent.width;
+                for (uint32_t y = 0; y < c.imageExtent.height; ++y)
+                    for (uint32_t x = 0; x < c.imageExtent.width; ++x) {
+                        const uint64_t place = static_cast<uint64_t>(c.imageOffset.y + static_cast<int32_t>(y)) << 32 | static_cast<uint32_t>(c.imageOffset.x + static_cast<int32_t>(x));
+                        // (A depth a D32 image can hold: a fraction.)
+                        uint32_t v = static_cast<uint32_t>(model::mix(i.holds[0], place));
+                        if (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) v = std::bit_cast<uint32_t>(static_cast<float>(v >> 8) / 16777216.0f);
+                        std::memcpy(g_buffers.at(buffer)->memory + c.bufferOffset + (size_t{y} * row + x) * texel, &v, texel);
+                    }
+            }
+        });
+    };
+    vkCmdBeginRendering = [](VkCommandBuffer cmd, const VkRenderingInfo* info) {
+        const VkRenderingAttachmentInfo colour = info->colorAttachmentCount ? info->pColorAttachments[0] : VkRenderingAttachmentInfo{};
+        const VkRenderingAttachmentInfo depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
+        const VkRenderingAttachmentInfo stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
+        model::keep(cmd, [colour, depth, stencil, area = info->renderArea] {
+            model::area = area, model::target = model::depth = VK_NULL_HANDLE;
+            if (colour.imageView) {
+                model::Image& i = model::image_of(colour.imageView, "a rendering instance");
+                model::use(i, "a colour attachment", colour.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, model::kColourAccess, true);
+                model::target = model::views.at(colour.imageView);
+                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && i.holds[0] == model::kNothing) qilin::rt::fatal("a colour attachment is loaded that holds nothing");
+                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) model::clear(i.holds[0], i, model::mix_bytes(3, &colour.clearValue.color, 16), area);
+            }
+            if (depth.imageView) {
+                model::Image& i = model::image_of(depth.imageView, "a rendering instance");
+                model::use(i, "a depth attachment", depth.imageLayout, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, model::kDepthAccess, true);
+                model::depth = model::views.at(depth.imageView);
+                if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && i.holds[0] == model::kNothing) qilin::rt::fatal("a depth attachment is loaded that holds nothing");
+                if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                    model::clear(i.holds[0], i, model::mix(model::mix_bytes(4, &depth.clearValue.depthStencil.depth, 4), stencil.clearValue.depthStencil.stencil), area);
+            }
+        });
+    };
+    vkCmdClearAttachments = [](VkCommandBuffer cmd, uint32_t count, const VkClearAttachment* clears, uint32_t, const VkClearRect* rects) {
+        for (uint32_t n = 0; n < count; ++n)
+            model::keep(cmd, [c = clears[n], rect = rects[0].rect] {
+                const bool colour = c.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
+                model::Image& i = model::image_of(colour ? model::target : model::depth, "a clear");
+                model::clear(i.holds[0], i, model::mix_bytes(c.aspectMask, &c.clearValue, colour ? 16 : 8), rect);
+            });
+    };
+    // A draw: what it is given (digest_draw) and what its textures hold when the GPU comes to it.
+    static const auto drawn = [](VkCommandBuffer cmd, uint32_t vertices) {
+        rr7::renderer_vertices_read();
+        ++g_vk_draws;
+        const uint64_t kept = std::exchange(g_digest, 0xcbf29ce484222325ull);
+        digest_draw(vertices);
+        const uint64_t given = std::exchange(g_digest, kept);
+        if (model::constants) {
+            const std::pair<uint32_t, uint32_t> read = g_module_constants.at(g_bound.pipeline->modules[0]);
+            if (std::memcmp(g_bound.arena + g_bound.constant_offsets[0] + size_t{read.first} * 16, model::constants + size_t{read.first} * 4, size_t{read.second - read.first} * 16) != 0)
+                qilin::rt::fatal("a draw is given other vertex constants than the game set");
+        }
+        model::keep(cmd, [given, textures = g_bound.textures ? g_sets.at(g_bound.textures) : std::vector<SetTexture>{}] {
+            uint64_t h = given;
+            for (const SetTexture& t : textures) {
+                model::Image& i = model::image_of(t.view, "a draw's texture");
+                if (model::views.at(t.view) == model::target || model::views.at(t.view) == model::depth) qilin::rt::fatal("a draw samples what it draws to");
+                model::use(i, "a draw's texture", VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false);
+                h = model::mix(h, t.binding);
+                for (uint32_t layer = 0; layer < i.layers; ++layer) {
+                    if (i.holds.at(layer) == model::kNothing) qilin::rt::fatal("a draw samples an image that holds nothing");
+                    h = model::mix(h, i.holds[layer]);
+                }
+                ++model::sampled;
+            }
+            model::seen = model::mix(model::seen, h);
+            for (const VkImage to : {model::target, model::depth})
+                if (to) {
+                    uint64_t& holds = model::image_of(to, "a draw").holds[0];
+                    holds = model::mix(holds, h);
+                }
+        });
+    };
+    vkCmdDraw = [](VkCommandBuffer cmd, uint32_t vertices, uint32_t, uint32_t, uint32_t) { drawn(cmd, vertices); };
+}
+bool model_images() { return model::on; }
+
 // ---- The translated programs: synthetic ones, keyed as `qilin shaders` keys them ----
 
 uint64_t fnv(const std::vector<uint8_t>& bytes) {
@@ -1109,6 +1357,149 @@ bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std:
     return uploads.size() == replaced + 1;
 }
 
+constexpr uint32_t kSide = 64, kRow = kSide * 4, kBytes = kRow * kSide, kArea = 28u << 20;
+constexpr uint32_t kA = kArea, kB = kArea + 0x10000, kC = kArea + 0x18000, kFaces = kArea + 0x20000, kShown = kArea + 0x40000, kZ = kArea + 0x60000, kGrown = kArea + 0x80000, kEnd = kArea + 0x100000;
+// Surfaces sampled, copied, flipped and written back, a frame's worth of each case, given to the model above. What the draws
+// sampled and what guest memory and the frames' pictures hold afterwards must be the same with surfaces sampled as they are
+// and copied (renderer_set_copy_surfaces), and fewer images copied the first way.
+bool verify_surfaces(rr7::RsxState& state) {
+    Acts acts;
+    acts.s = &state;
+    const auto set = [&](uint32_t method, std::initializer_list<uint32_t> values) {
+        for (const uint32_t v : values) rr7::run_method(state, method, v, 0, acts), method += 4;
+    };
+    const auto surface = [](uint32_t at, uint32_t side) { return rr7::Surface{rr7::kRsxLocal + at, kRow, 8, side, side}; };
+    const auto clear = [&](uint32_t at, uint32_t colour, bool with_depth = false, uint32_t side = kSide) {
+        rr7::Clear c;
+        c.color = true, c.color_surface = surface(at, side), c.color_value = colour, c.x1 = c.y1 = side;
+        if (with_depth) c.depth = c.stencil = true, c.depth_surface = surface(kZ, side), c.depth_surface.format = 2, c.depth_value = 0xffffff00u;
+        rr7::renderer_clear(c);
+    };
+    // A draw on the surface at `to`, by the program of `slot` (3: two textures; else one), textured from `one` and `two`: a
+    // surface of `side`, a cube map of six, or a texture of the game's.
+    struct Source {
+        uint32_t at = kTextures, side = 0;
+        bool cube = false;
+    };
+    const auto texture = [&](uint32_t unit, const Source& t) {
+        const uint32_t format = t.side ? 1u | (t.cube ? 4u : 0u) | 2u << 4 | 0xa5u << 8 | 1u << 16 : 1u | 2u << 4 | 0x86u << 8 | 1u << 16;
+        const uint32_t side = t.side ? t.side : 256;
+        set(0x1a00 + 32 * unit, {t.at, format, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, side << 16 | side, 0});
+        set(0x1840 + 4 * unit, {1u << 20 | (t.side ? kRow : 0u)});
+    };
+    const auto draw = [&](uint32_t to, uint32_t slot, Source one, Source two = {}, bool with_depth = false, uint32_t side = kSide, uint32_t program = 0) {
+        set(0x0200, {side << 16, side << 16, 8u | 2u << 5 | 1u << 8, kRow, to, kZ});
+        set(0x0194, {0xFEED0000u, 0xFEED0000u}), set(0x0220, {1}), set(0x022c, {kRow});
+        set(0x0a00, {side << 16, side << 16});
+        const float half = static_cast<float>(side) / 2;
+        set(0x0a20, {f(half), f(half), f(0.5f), f(0.0f), f(half), f(-half), f(0.5f), f(0.0f)});
+        set(0x1d88, {side | 1u << 12}), set(0x08c0, {side << 16, side << 16}), set(0x0324, {0x01010101u}), set(0x1454, {1});
+        set(0x0a6c, {0x203, with_depth ? 1u : 0u, with_depth ? 1u : 0u}), set(0x0310, {0});
+        set(0x1740, {2u | 3u << 4 | kVertexStride << 8}), set(0x174c, {4u | 4u << 4 | kVertexStride << 8}), set(0x1760, {2u | 2u << 4 | kVertexStride << 8});
+        set(0x1680, {kVertices}), set(0x168c, {kVertices + 12}), set(0x16a0, {kVertices + 16});
+        set(0x1ea0, {program * 32}), set(0x08e4, {(kFragment + slot * 128) | 1u});
+        texture(0, one), texture(1, two);
+        set(0x1808, {5}), set(0x1814, {5u << 24}), set(0x1808, {0});
+    };
+    const auto flip = [&](uint32_t at) {
+        rr7::renderer_flush("a flip");
+        if (!rr7::renderer_flip(rr7::kRsxLocal + at, kRow, kSide, kSide)) qilin::rt::fatal("the flip found its surface in guest memory");
+    };
+    unsigned shown = 0, between = 0;
+    rr7::set_present_sink([&](const rr7::Frame& frame) {
+        std::vector<uint8_t> pixels;
+        uint32_t width = 0, height = 0;
+        rr7::renderer_frame_pixels(frame.gpu_frame, pixels, width, height);
+        model::seen = model::mix_bytes(model::mix(model::seen, frame.between), pixels.data(), pixels.size());
+        ++shown, between += frame.between;
+    });
+    struct Result {
+        uint64_t seen, memory, copies, barriers, sampled;
+        unsigned shown, between;
+    };
+    const auto run = [&](uint32_t number, bool copy) {
+        rr7::renderer_set_copy_surfaces(copy);
+        model::seen = 1, model::copies = model::barriers = model::sampled = 0, shown = between = 0;
+        const Source a{kA, kSide}, b{kB, kSide}, corner{kA, kSide / 2}, cube{kFaces, kSide, true}, face{kFaces + 2 * kBytes, kSide};
+        const uint32_t grown = kGrown + number * 0x8000;
+        for (uint32_t frame = 0; frame < 6; ++frame) {
+            const uint32_t screen = kShown + frame % 2 * 0x10000;
+            rr7::renderer_set_interpolation(frame >= 2 && frame < 5);
+            clear(kA, 0xff102030u + frame), clear(kB, 0xff405060u);
+            if (frame == 0) clear(kC, 0xff0a0b0cu);
+            draw(kC, 0, {kC, kSide});     // the last frame's picture, drawn on from itself
+            draw(kA, 0, {});              // the game's texture
+            clear(screen, 0xff000000u, true);
+            draw(screen, 0, a, {}, true);  // a surface just drawn, twice; drawn again, and sampled again
+            draw(screen, 1, a, {}, true);
+            draw(kA, 2, {});
+            draw(screen, 0, a, {}, true);
+            draw(kA, 0, a);               // a surface drawn from itself, then from another that samples it in turn
+            draw(kB, 0, a), draw(kA, 1, b), draw(screen, 0, b, {}, true);
+            draw(screen, 0, corner, {}, true);  // a part of a surface
+            draw(screen, 3, a, b, true);        // two at once
+            for (uint32_t k = 0; k < 6; ++k) clear(kFaces + k * kBytes, 0xff000000u + k * 0x111111u + frame), draw(kFaces + k * kBytes, 0, k % 2 ? a : Source{});
+            draw(screen, 3, face, cube, true);  // a cube map's six, and one of them by itself in the same draw
+            draw(screen, 3, face, cube, true);
+            if (frame == 3) {
+                // Surfaces of the batch before, waiting to be written back: sampled, then drawn; and touched by the game
+                // while a batch that uses them is recorded.
+                rr7::renderer_flush("a label");
+                draw(screen, 0, a, {}, true), draw(screen, 0, b, {}, true);
+                rr7::renderer_guest_access(rr7::kRsxLocal + kA, 4096);
+                draw(kB, 0, {}), draw(screen, 0, b, {}, true);
+                rr7::renderer_guest_access(rr7::kRsxLocal + kB, 4096);
+                draw(screen, 0, a, {}, true);  // (guest memory's now)
+                rr7::renderer_flush("a label");
+                rr7::renderer_guest_access(rr7::kRsxLocal + kFaces, 6 * kBytes);
+                draw(kA, 0, b), draw(screen, 0, a, {}, true);
+            }
+            if (frame == 4) {
+                // A surface sampled, then drawn larger than its image: made anew, the image and its sets let go.
+                clear(grown, 0xff708090u, false, kSide / 2), draw(grown, 0, a, {}, false, kSide / 2), draw(screen, 0, {grown, kSide / 2}, {}, true);
+                rr7::renderer_flush("a label");
+                draw(screen, 1, {grown, kSide / 2}, {}, true);
+                clear(grown, 0xff908070u), draw(grown, 0, b), draw(screen, 0, {grown, kSide}, {}, true);
+            }
+            flip(screen);
+        }
+        rr7::renderer_flush("the end");
+        rr7::renderer_guest_access(rr7::kRsxLocal + kArea, kEnd - kArea);
+        const uint8_t* const memory = rr7::guest_memory() + rr7::kRsxLocal;
+        return Result{model::seen, model::mix_bytes(model::mix_bytes(1, memory + kArea, kGrown - kArea), memory + grown, kBytes), model::copies, model::barriers, model::sampled, shown, between};
+    };
+    // Constants written before most draws, now the same and now not, in and out of what the next draw's program reads: each draw
+    // given the game's, and a block used again where it holds them.
+    model::constants = state.constants.data();
+    const uint64_t binds = g_calls.constant_binds;
+    uint32_t random = 1, draws = 0;
+    for (; draws < 400; ++draws) {
+        random = random * 1664525u + 1013904223u;
+        const uint32_t constant = std::array<uint32_t, 4>{1, 20, 40, 100}[random >> 28 & 3];
+        if (random >> 25 & 3) set(0x1efc, {constant}), set(0x1f00, {f(random >> 27 & 1 ? 1.0f : 0.0f)});
+        draw(kA, 0, {}, {}, false, kSide, random >> 22 & 3);
+    }
+    model::constants = nullptr;
+    if (const uint64_t bound = g_calls.constant_binds - binds; bound == 0 || bound >= draws * 3 / 4)
+        return std::fprintf(stderr, "vertex constants bound %llu times for %u draws\n", static_cast<unsigned long long>(bound), draws), false;
+    else std::printf("constants written before most of %u draws, bound for %llu\n", draws, static_cast<unsigned long long>(bound));
+    run(0, false);  // (the first makes the images)
+    const Result as_they_are = run(1, false), copied = run(2, true), again = run(3, false);
+    rr7::set_present_sink({});
+    for (const Result* one : {&as_they_are, &copied, &again}) {
+        const Result& r = *one;
+        std::printf("surfaces %s: %llu textures sampled, digest %016llx, guest memory %016llx; %llu image copies, %llu image barriers; %u pictures shown, %u of them between\n",
+                    one == &copied ? "copied" : "sampled", static_cast<unsigned long long>(r.sampled), static_cast<unsigned long long>(r.seen), static_cast<unsigned long long>(r.memory),
+                    static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.barriers), r.shown, r.between);
+    }
+    for (const Result* r : {&copied, &again})
+        if (r->seen != as_they_are.seen || r->memory != as_they_are.memory || r->sampled != as_they_are.sampled || r->shown != as_they_are.shown)
+            return std::fprintf(stderr, "surfaces sampled as they are and copied don't draw the same\n"), false;
+    if (!as_they_are.between) return std::fprintf(stderr, "no interpolated frame was drawn\n"), false;
+    if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;
+    return true;
+}
+
 bool verify_reused_draw(rr7::RsxState state) {
     // A plain array draw in a slot previously used for an indexed draw with optional state enabled.
     state.state[0x0194 / 4] = 0xFEED0000u;
@@ -1159,7 +1550,7 @@ bool verify_reused_draw(rr7::RsxState state) {
 
 int main(int argc, char** argv) {
     uint32_t frames = 30;
-    bool touch = false, expect_ahead = false, native_write = false, flip_readback = false;
+    bool touch = false, expect_ahead = false, native_write = false, flip_readback = false, surfaces = false;
     std::string pipelines;
     std::filesystem::path pack_toggle;
     for (int i = 1; i < argc; ++i) {
@@ -1180,6 +1571,7 @@ int main(int argc, char** argv) {
         else if (a == "--groups") g_groups = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
+        else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
         else if (a == "--depth-bounds-fallback") g_depth_bounds = DepthBoundsCase::unavailable;
@@ -1188,7 +1580,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -1200,6 +1592,7 @@ int main(int argc, char** argv) {
     const uint32_t bytes = static_cast<uint32_t>(words.size() * 4);
 
     stub_vulkan();
+    if (surfaces) stub_images();
     static qilin::host::Gpu gpu;
     gpu.device = reinterpret_cast<VkDevice>(uintptr_t{0x100}), gpu.physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t{0x200});
     gpu.name = "a stub (ridgeracer7_rsx_bench)";
@@ -1228,6 +1621,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
+    if (surfaces) return verify_surfaces(s) ? 0 : 1;
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
     if (g_verify_cube_shader) {
         Acts drawing;
@@ -1403,6 +1797,7 @@ int main(int argc, char** argv) {
     digest(space.base() + rr7::kRsxLocal + kColour, size_t{kPitch} * kHeight);
     digest(space.base() + rr7::kRsxLocal + kDepth, size_t{kPitch} * kHeight);
     rr7::renderer_report();
+    if (std::getenv("RR7_FRAME_TIMES")) std::printf("a frame's Vulkan calls: %s\n", rr7::renderer_vulkan_calls(static_cast<double>(g_vk_draws) / kDraws).c_str());
     const rr7::RendererCounters counted = rr7::renderer_counters();
     if (!pipelines.empty()) {
         rr7::renderer_pipelines_save();

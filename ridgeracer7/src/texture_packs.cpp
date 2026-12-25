@@ -27,6 +27,7 @@
 #include <unistd.h>
 #endif
 
+#include "lower_thread.hpp"
 #include "texture_simd.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/path.hpp"
@@ -180,21 +181,6 @@ size_t TexturePacks::pack_budget() {
 #endif
     constexpr uint64_t least = uint64_t{64} << 20, most = uint64_t{1} << 30;
     return static_cast<size_t>(memory ? std::clamp(memory / 16, least, most) : most);
-}
-
-// The calling thread behind the game's own: a pack is read in the time the frame leaves.
-static void lower_thread() {
-#if defined(_WIN32)
-    // (Only where the game itself runs above other programs (run_above_background): it is then still ahead of theirs. In a
-    // process at normal priority a thread below it can wait seconds for a computer that is busy.)
-    if (GetPriorityClass(GetCurrentProcess()) == ABOVE_NORMAL_PRIORITY_CLASS)
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#elif defined(__APPLE__)
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-#else
-    // (Linux keeps a niceness for each thread, by its number.)
-    if (const long thread = syscall(SYS_gettid); thread > 0) (void)setpriority(PRIO_PROCESS, static_cast<id_t>(thread), 5);
-#endif
 }
 
 TexturePacks::TexturePacks(unsigned most_workers) : most_workers_(std::max(most_workers, 1u)) {}

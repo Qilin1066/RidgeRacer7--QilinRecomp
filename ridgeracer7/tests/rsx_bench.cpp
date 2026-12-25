@@ -256,6 +256,23 @@ uint64_t g_vk_draws = 0;
 // Rendering instances begun, and their attachments loaded (read from memory first: what a tiler would rather not) and
 // cleared by their load operations.
 uint64_t g_passes = 0, g_loads = 0, g_load_clears = 0;
+// The attachments of the rendering instance being recorded that it doesn't store (1 colour, 2 depth and stencil), how many
+// instances left one, and a check that nothing writes them.
+uint32_t g_unstored = 0;
+uint64_t g_unstored_passes = 0;
+void check_stored(bool colour, bool depth) {
+    if ((colour && (g_unstored & 1)) || (depth && (g_unstored & 2))) qilin::rt::fatal("an attachment is written in a rendering instance that doesn't store it");
+}
+void note_stores(const VkRenderingInfo* info) {
+    g_unstored = 0;
+    if (info->colorAttachmentCount && info->pColorAttachments[0].imageView && info->pColorAttachments[0].storeOp != VK_ATTACHMENT_STORE_OP_STORE) g_unstored |= 1;
+    for (const VkRenderingAttachmentInfo* a : {info->pDepthAttachment, info->pStencilAttachment})
+        if (a && a->storeOp != VK_ATTACHMENT_STORE_OP_STORE) g_unstored |= 2;
+    if (g_unstored) ++g_unstored_passes;
+    check_stored(info->colorAttachmentCount && info->pColorAttachments[0].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR,
+                 (info->pDepthAttachment && info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) ||
+                     (info->pStencilAttachment && info->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR));
+}
 VkRect2D g_render_area{};
 
 // A vertex attribute's value as the GPU reads it, by its Vulkan format (little-endian components; missing ones 0, 0, 0, 1).
@@ -365,6 +382,10 @@ void digest_draw(uint32_t vertices) {
         if (p.dynamic & kStencilWriteMask) face->writeMask = set->writeMask;
         if (p.dynamic & kStencilReference) face->reference = set->reference;
     }
+    const auto may_change = [](const VkStencilOpState& f) {
+        return f.writeMask && (f.failOp != VK_STENCIL_OP_KEEP || f.depthFailOp != VK_STENCIL_OP_KEEP || f.passOp != VK_STENCIL_OP_KEEP);
+    };
+    check_stored(p.blend.colorWriteMask != 0, (s.depth_test && s.depth_write) || (s.stencil && (may_change(s.stencil_front) || may_change(s.stencil_back))));
     digest_state(s);
     for (const VkShaderModule m : p.modules) digest_value(g_modules.at(m));
     digest(p.specialisation.data(), p.specialisation.size());
@@ -667,6 +688,7 @@ void stub_vulkan() {
     // (vkCmdClearAttachments), so that a clear made a load operation is shown to give the same.
     vkCmdBeginRendering = [](VkCommandBuffer, const VkRenderingInfo* info) {
         ++g_passes;
+        note_stores(info);
         g_render_area = info->renderArea;
         VkClearAttachment clears[2] = {};
         uint32_t n = 0;
@@ -694,6 +716,7 @@ void stub_vulkan() {
     NOP(vkCmdCopyImageToBuffer);
     vkCmdSetViewport = [](VkCommandBuffer, uint32_t, uint32_t, const VkViewport* v) { g_bound.viewport = *v; };
     vkCmdClearAttachments = [](VkCommandBuffer, uint32_t count, const VkClearAttachment* clears, uint32_t, const VkClearRect* rects) {
+        for (uint32_t i = 0; i < count; ++i) check_stored(clears[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT, clears[i].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT);
         for (uint32_t i = 0; i < count; ++i) digest_value(clears[i]);
         // (Its rectangle within the rendering's area: what is cleared.)
         VkClearRect rect = rects[0];
@@ -970,6 +993,7 @@ void stub_images() {
         });
     };
     vkCmdBeginRendering = [](VkCommandBuffer cmd, const VkRenderingInfo* info) {
+        note_stores(info);
         const VkRenderingAttachmentInfo colour = info->colorAttachmentCount ? info->pColorAttachments[0] : VkRenderingAttachmentInfo{};
         const VkRenderingAttachmentInfo depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
         const VkRenderingAttachmentInfo stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
@@ -999,6 +1023,7 @@ void stub_images() {
         });
     };
     vkCmdClearAttachments = [](VkCommandBuffer cmd, uint32_t count, const VkClearAttachment* clears, uint32_t, const VkClearRect* rects) {
+        for (uint32_t i = 0; i < count; ++i) check_stored(clears[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT, clears[i].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT);
         for (uint32_t n = 0; n < count; ++n)
             model::keep(cmd, [c = clears[n], rect = rects[0].rect] {
                 const bool colour = c.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1855,14 +1880,16 @@ bool verify_surfaces(rr7::RsxState& state) {
         set(0x1a00 + 32 * unit, {t.at, format, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u, side << 16 | side, 0});
         set(0x1840 + 4 * unit, {1u << 20 | (t.side ? kRow : 0u)});
     };
+    bool only_tested = false;       // (a draw with depth doesn't write it)
+    uint32_t mask = 0x01010101u;    // (its colour mask)
     const auto draw = [&](uint32_t to, uint32_t slot, Source one, Source two = {}, bool with_depth = false, uint32_t side = kSide, uint32_t program = 0) {
         set(0x0200, {side << 16, side << 16, 8u | 2u << 5 | 1u << 8, kRow, to, kZ});
         set(0x0194, {0xFEED0000u, 0xFEED0000u}), set(0x0220, {1}), set(0x022c, {kRow});
         set(0x0a00, {side << 16, side << 16});
         const float half = static_cast<float>(side) / 2;
         set(0x0a20, {f(half), f(half), f(0.5f), f(0.0f), f(half), f(-half), f(0.5f), f(0.0f)});
-        set(0x1d88, {side | 1u << 12}), set(0x08c0, {side << 16, side << 16}), set(0x0324, {0x01010101u}), set(0x1454, {1});
-        set(0x0a6c, {0x203, with_depth ? 1u : 0u, with_depth ? 1u : 0u}), set(0x0310, {0});
+        set(0x1d88, {side | 1u << 12}), set(0x08c0, {side << 16, side << 16}), set(0x0324, {mask}), set(0x1454, {1});
+        set(0x0a6c, {0x203, with_depth && !only_tested ? 1u : 0u, with_depth ? 1u : 0u}), set(0x0310, {0});
         set(0x1740, {2u | 3u << 4 | kVertexStride << 8}), set(0x174c, {4u | 4u << 4 | kVertexStride << 8}), set(0x1760, {2u | 2u << 4 | kVertexStride << 8});
         set(0x1680, {kVertices}), set(0x168c, {kVertices + 12}), set(0x16a0, {kVertices + 16});
         set(0x1ea0, {program * 32}), set(0x08e4, {(kFragment + slot * 128) | 1u});
@@ -1965,6 +1992,30 @@ bool verify_surfaces(rr7::RsxState& state) {
     for (const Result* r : {&copied, &again})
         if (r->seen != as_they_are.seen || r->memory != as_they_are.memory || r->sampled != as_they_are.sampled || r->shown != as_they_are.shown)
             return std::fprintf(stderr, "surfaces sampled as they are and copied don't draw the same\n"), false;
+    // Rendering instances that leave an attachment unwritten: not stored once enough have; and where one that began so is written
+    // after all, stored all the same (note_stores and check_stored stop a write to one that isn't).
+    const auto passes = [&](uint32_t rounds, bool write_late) {
+        const uint64_t before = g_unstored_passes;
+        for (uint32_t i = 0; i < rounds; ++i) {
+            clear(kA, 0xff000000u, true), draw(kA, 0, {}, {}, true), draw(kB, 0, {});
+            only_tested = true;
+            draw(kA, 1, {}, {}, true), draw(kA, 1, {}, {}, true);  // depth tested alone
+            only_tested = false;
+            if (write_late) draw(kA, 1, {}, {}, true);
+            clear(kB, 0xff000000u, true);  // (depth written, but in another instance: the guess was right)
+            draw(kB, 0, {});
+            mask = 0;
+            draw(kA, 2, {}, {}, true);  // depth alone
+            mask = 0x01010101u;
+            if (write_late) draw(kA, 2, {}, {}, true);
+            rr7::renderer_flush("a label");
+        }
+        return g_unstored_passes - before;
+    };
+    const uint64_t unwritten = passes(20, false), late = passes(20, true), after = passes(20, false);
+    std::printf("rendering instances with an attachment not stored: %llu of 40 that leave one unwritten, %llu of 40 that write it after all, %llu of 40 after those\n",
+                static_cast<unsigned long long>(unwritten), static_cast<unsigned long long>(late), static_cast<unsigned long long>(after));
+    if (unwritten != 24 || late != 2 || after != 0) return std::fprintf(stderr, "unwritten attachments are not left unstored as they should be\n"), false;
     if (!as_they_are.between) return std::fprintf(stderr, "no interpolated frame was drawn\n"), false;
     if (!as_they_are.cubes || copied.cubes) return std::fprintf(stderr, "cube maps drawn were%s sampled without a copy\n", copied.cubes ? "" : " never"), false;
     if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;

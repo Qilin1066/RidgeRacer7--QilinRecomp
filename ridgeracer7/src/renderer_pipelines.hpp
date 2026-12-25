@@ -230,6 +230,11 @@ private:
     std::condition_variable work_;
     std::thread thread_;
     std::mutex files_mutex_;  // (one writer of the files at a time)
+    // What each file holds, as last read or written, by its header's length and hash (under files_mutex_; at first, nothing).
+    struct OnDisk {
+        uint64_t bytes = 0, hash = 0;
+        bool operator==(const OnDisk&) const = default;
+    } keys_on_disk_, cache_on_disk_;
     std::atomic<uint64_t> made_ahead_{0}, made_drawing_{0}, waited_{0}, made_since_save_{0}, made_drawing_ns_{0};
 
     std::array<bool, 256> native_{};  // the attributes' own formats the GPU reads, by vertex_format's byte

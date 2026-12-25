@@ -137,7 +137,7 @@ the arguments point into). Every variant below gave the same end states. The fir
 | `-O2` | 1 | 1 | 265 s |
 | `-O3` | 1.01 | 1.01 | 266 s |
 | no SLP vectoriser | 1.00 | 1.04 | 226 s |
-| **`preserve_none` for the lifted functions** | **0.90** | **0.87** | 280 s |
+| `preserve_none` for the lifted functions (not taken) | 0.90 | 0.87 | 280 s |
 | the same with ThinLTO | 0.88 | 0.86 | 327 s, 181 s of it in the link |
 
 | SPU code | Long cases | Short cases | Compile time |
@@ -149,12 +149,14 @@ the arguments point into). Every variant below gave the same end states. The fir
 
 A difference of 1 to 2% is this PC's noise: the same program against itself gave as much. How often the game calls each function isn't in these numbers, and no game was run.
 
-- **`preserve_none`** (`QILIN_GUEST_FN`): on Windows a function must save eight general and ten vector registers for its caller before it uses
-  them. Lifted callers hold next to nothing in registers across a call, as the guest's registers go back to the `Cpu` around it, so that work was
-  for nobody. Clang's convention without saved registers leaves it out; the code is 8% larger. Each lifted file declares its functions with
-  `QILIN_GUEST_FN`, which is nothing until `cpu.hpp` defines it, together with `GuestFn`'s type (a pointer of the other kind doesn't compile). The
-  convention may change between two versions of Clang, so it is only for builds where one compiler makes both the runtime and the lifted code: not a
-  Mac (the player's own Xcode) nor a phone (the NDK's Clang 21 and zig's 22).
+- **`preserve_none`** (`QILIN_GUEST_FN`): tried, not taken. In the race the main thread went only from 11% to 10% of a core (2026-12-25), for a longer
+  first build and a runtime tied to the kit's compiler version. The lifted functions have the platform's ordinary convention. The idea: on Windows a
+  function must save eight general and ten vector registers for its caller before it uses them. Lifted callers hold next to nothing in registers
+  across a call, as the guest's registers go back to the `Cpu` around it, so that work was for nobody. Clang's convention without saved registers
+  would leave it out; the code came out 8% larger. Each lifted file declares its functions with `QILIN_GUEST_FN`, which is nothing, as `cpu.hpp`
+  doesn't define it (to try it, define it there together with `GuestFn`'s type: a pointer of the other kind doesn't compile). The convention may
+  change between two versions of Clang, so it could only serve builds where one compiler makes both the runtime and the lifted code: not a Mac (the
+  player's own Xcode) nor a phone (the NDK's Clang 21 and zig's 22).
 - **ThinLTO** gains 1% on top, and costs 16% more processor time on every build: not taken.
 - **The linker's section removal and folding** (`--gc-sections`, `--icf=all`) take 0.9 of 38 MB off the program: not taken.
 - `-fno-semantic-interposition` and `-fno-plt` are for ELF libraries: a Windows program has neither.

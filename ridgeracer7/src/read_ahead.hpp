@@ -23,6 +23,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -149,6 +151,7 @@ public:
         if (!file) return;
         const std::lock_guard hold(mutex_);
         file->wanted_.clear();
+        if (file->listed_) std::erase(files_, file), file->listed_ = false;  // (its opening goes with the caller's, or with the block)
     }
 
     uint64_t bytes() const { return bytes_.load(std::memory_order_relaxed); }  // read ahead in all
@@ -313,9 +316,104 @@ private:
     unsigned looks_ = 0;
 };
 
-// Before the game runs (main.cpp): the program's writable memory, how far ahead its archive may be read, and the archive
-// itself, whose front is what the start and the menus load, pack after pack: read from now on, while the rest of the
-// start is made ready.
-void prepare_read_ahead(std::vector<std::pair<uint32_t, uint32_t>> program_memory, int64_t window, std::FILE* archive, int64_t front);
+// The packs' places in the archive by their names, from the program's own table of them (docs/data-files.md; 36 bytes a
+// pack: its name's address, first sector and sectors come first). The recompiler's reader (recomp/src/archive.*) checks all
+// of it; this one wants the order only, and takes a table that fills an archive of exactly this size.
+class PackOrder {
+public:
+    struct Memory {
+        uint32_t address = 0;
+        std::span<const uint8_t> bytes;
+    };
+
+    bool read(std::span<const Memory> program, int64_t archive_size) {
+        packs_.clear();
+        for (const Memory& m : program) {
+            for (size_t at = 0; at + kRecord <= m.bytes.size(); at += 4) {
+                const uint8_t* const p = m.bytes.data() + at;
+                if (big32(p + 4) != 0 || big16(p + 8) == 0 || big16(p + 10) != 0 || big16(p + 14) > 1) continue;  // (the first: sector 0, file 0)
+                int64_t end = 0;
+                for (size_t q = at; end < archive_size && q + kRecord <= m.bytes.size(); q += kRecord) {
+                    const uint8_t* const r = m.bytes.data() + q;
+                    if (int64_t{big32(r + 4)} * kSector != end) break;
+                    const std::string_view name = text(program, big32(r));
+                    if (name.empty()) break;
+                    const int64_t begin = end;
+                    end += int64_t{big16(r + 8)} * kSector;
+                    if (end > begin) packs_.push_back({{begin, end}, std::string(name)});
+                }
+                if (end == archive_size && packs_.size() > 1) return true;
+                packs_.clear();
+            }
+        }
+        return false;
+    }
+
+    // Where the pack of this name is; nothing if there is none.
+    FileRange named(std::string_view name) const {
+        const auto it = std::ranges::find(packs_, name, &Pack::name);
+        return it == packs_.end() ? FileRange{} : it->place;
+    }
+
+    // The start's and the menus' packs, which come first and in the order they are loaded, up to the main menu's last.
+    FileRange front() const { return {0, named("MainMenu4_Free").end}; }
+
+    // What the menus and any race load besides the course and the cars, whichever they are.
+    std::vector<FileRange> always() const {
+        std::vector<FileRange> out;
+        // (The first car of the car selection, the one a new game starts with, is the pack after the main menu's last.)
+        if (const auto it = std::ranges::find(packs_, "MainMenu4_Free", &Pack::name); it != packs_.end() && it + 1 != packs_.end() && (it + 1)->name.starts_with("select_"))
+            out.push_back((it + 1)->place);
+        for (const std::string_view name : {"RaceSnd", "Result_Free", "Pause", "Panel_Race", "Result", "ReplayGhostIcon"})
+            if (const FileRange place = named(name); place.end) out.push_back(place);
+        return out;
+    }
+
+    // With a course's textures the rest of the course: the game asks for its packs one after another, each once the last is
+    // unpacked. X_Tex_Free, then X_Tex_1_Free (some have none), X_Mdl_Free and X itself, which is stored before them.
+    void with(int64_t place, std::vector<FileRange>& out) const {
+        auto it = std::ranges::upper_bound(packs_, place, {}, [](const Pack& p) { return p.place.at; });
+        if (it == packs_.begin()) return;
+        --it;
+        const std::string_view course = course_of(it->name);
+        if (course.empty()) return;
+        auto first = it;
+        while (first != packs_.begin() && course_of(std::prev(first)->name) == course) --first;
+        for (++it; it != packs_.end() && course_of(it->name) == course; ++it) out.push_back(it->place);
+        if (first != packs_.begin() && std::prev(first)->name == course) out.push_back(std::prev(first)->place);
+    }
+
+private:
+    static constexpr size_t kRecord = 36;
+    static constexpr int64_t kSector = 2048;
+    struct Pack {
+        FileRange place;
+        std::string name;
+    };
+
+    static uint32_t big16(const uint8_t* p) { return uint32_t{p[0]} << 8 | p[1]; }
+    static uint32_t big32(const uint8_t* p) { return big16(p) << 16 | big16(p + 2); }
+    static std::string_view text(std::span<const Memory> program, uint32_t address) {
+        for (const Memory& m : program) {
+            if (address < m.address || address - m.address >= m.bytes.size()) continue;
+            const std::string_view rest(reinterpret_cast<const char*>(m.bytes.data()) + (address - m.address), std::min<size_t>(m.bytes.size() - (address - m.address), 128));
+            const size_t length = rest.find('\0');
+            return length == rest.npos ? std::string_view() : rest.substr(0, length);
+        }
+        return {};
+    }
+    static std::string_view course_of(std::string_view name) {
+        for (const std::string_view part : {"_Tex_Free", "_Tex_1_Free", "_Mdl_Free"})
+            if (name.size() > part.size() && name.ends_with(part)) return name.substr(0, name.size() - part.size());
+        return {};
+    }
+
+    std::vector<Pack> packs_;  // in the archive's order, none empty
+};
+
+// Before the game runs (main.cpp): the program as its file has it, the program's writable memory, and the archive. What the
+// start, the menus and every race load is read from now on, in the background. `small`: a computer short of memory, where
+// less is read ahead and of that only the front.
+void prepare_read_ahead(std::span<const PackOrder::Memory> program, std::vector<std::pair<uint32_t, uint32_t>> writable, std::FILE* archive, bool small);
 
 }  // namespace rr7

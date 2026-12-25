@@ -458,6 +458,7 @@ int64_t g_ahead_window = 16 << 20;  // how far ahead of the game its archive is 
 // The game's queue of packs.
 std::mutex g_archive_queue_mutex;
 ArchiveQueue g_archive_queue;
+PackOrder g_pack_order;  // (read before the game runs, only looked at after)
 std::atomic<uint64_t> g_queue_said{0};  // reads whose followers the queue named
 
 // A read of `bytes` from `from` begins (`to`: where it goes), or has ended at `from` (`to` 0, `bytes` as long as it was):
@@ -492,6 +493,7 @@ void read_on(Handle& h, uint32_t to, int64_t from, uint64_t bytes, bool follows)
     if (named) {
         g_queue_said.fetch_add(1, std::memory_order_relaxed);
         if (!ranges.empty() && ranges.front().at < begin && ranges.front().end >= begin) ranges.front().at = begin;
+        g_pack_order.with(to ? from : std::max<int64_t>(from - 1, 0), ranges);
     } else {
         int64_t end = to ? from + length : from;
         // (To a block's edge, so that short reads one after another don't each ask for a little more.)
@@ -1095,15 +1097,15 @@ void fs_report() {
                    static_cast<unsigned long long>(g_queue_said.load()), g_archive_queue.found() ? "" : " (the queue wasn't found in its memory)");
 }
 
-void prepare_read_ahead(std::vector<std::pair<uint32_t, uint32_t>> program_memory, int64_t window, std::FILE* archive, int64_t front) {
+void prepare_read_ahead(std::span<const PackOrder::Memory> program, std::vector<std::pair<uint32_t, uint32_t>> writable, std::FILE* archive, bool small) {
     if (!g_read_ahead) return;
-    g_ahead_window = window;
-    g_archive_queue.look_in(std::move(program_memory));
-    if (!archive) return;
+    if (small) g_ahead_window = 4 << 20;
+    g_archive_queue.look_in(std::move(writable));
     int64_t size = 0, seconds = 0;
-    if (!status_host(archive, size, seconds)) return;
-    const FileRange start{0, std::min(front, size)};
-    read_ahead().want(ReadAhead::File::again(archive), {&start, 1}, front, true);
+    if (!archive || !status_host(archive, size, seconds) || !g_pack_order.read(program, size)) return;
+    std::vector<FileRange> soon{g_pack_order.front()};
+    if (!small) std::ranges::copy(g_pack_order.always(), std::back_inserter(soon));
+    read_ahead().want(ReadAhead::File::again(archive), soon, small ? 12 << 20 : 128 << 20, true);
 }
 
 ContentFile find_content(const std::string& path) {

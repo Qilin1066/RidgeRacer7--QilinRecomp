@@ -748,6 +748,38 @@ void read_ahead() {
     check(queue.upcoming(memory.data(), kTo, 100 * kSector, int64_t{1005} * kSector, out) && same(out, {{100 * kSector, 400 * kSector}, {7 * kSector, 8 * kSector}}),
           "a pack past the file's end is left out");
 
+    // The packs by name, and a course's packs after its textures: a made-up table (36 bytes a pack) and its names.
+    {
+        std::vector<uint8_t> program(0x1000);
+        const std::pair<const char*, uint32_t> packs[] = {{"First", 3},     {"MainMenu4_Free", 5}, {"select_CAR_a_0_Free", 2}, {"Empty", 0},     {"A1N", 7},
+                                                          {"A1N_Tex_Free", 20}, {"A1N_Tex_1_Free", 4}, {"A1N_Mdl_Free", 9},    {"A1R", 1},      {"A1R_Tex_Free", 6},
+                                                          {"A1R_Mdl_Free", 2},  {"Result", 8}};
+        uint32_t name_at = 0x800, record = 0x104, sector = 0;
+        const auto big = [&](uint32_t at, uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) program[at + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+        };
+        for (const auto& [name, sectors] : packs) {
+            std::memcpy(program.data() + name_at, name, std::strlen(name) + 1);
+            big(record, 0x10000000 + name_at), big(record + 4, sector), big(record + 8, sectors << 16);
+            sector += sectors, record += 36, name_at += static_cast<uint32_t>(std::strlen(name)) + 1;
+        }
+        const rr7::PackOrder::Memory memories[] = {{0x10000000, program}};
+        rr7::PackOrder order;
+        check(!order.read(memories, int64_t{sector + 1} * kSector), "a table of another archive's size isn't this one's");
+        check(order.read(memories, int64_t{sector} * kSector), "the table of packs is found");
+        const auto packs_from = [&](int64_t place) {
+            std::vector<FileRange> with;
+            order.with(place, with);
+            return with;
+        };
+        check(order.front().at == 0 && order.front().end == 8 * kSector && same(order.always(), {{8 * kSector, 10 * kSector}, {59 * kSector, 67 * kSector}}),
+              "the start's packs, and what every race loads");
+        check(same(packs_from(17 * kSector), {{37 * kSector, 41 * kSector}, {41 * kSector, 50 * kSector}, {10 * kSector, 17 * kSector}}), "a course's other packs, its own last");
+        check(same(packs_from(50 * kSector - 1), {{10 * kSector, 17 * kSector}}), "after its model, its own only");
+        check(same(packs_from(51 * kSector), {{57 * kSector, 59 * kSector}, {50 * kSector, 51 * kSector}}), "a course without second textures");
+        check(packs_from(0).empty() && packs_from(10 * kSector).empty() && packs_from(60 * kSector).empty(), "nothing follows any other pack");
+    }
+
     // The threads: every block of what is wanted once, none twice, nothing past the window or after the file is given up.
     const auto folder = info.hdd / "PS3_GAME" / "USRDIR";
     std::filesystem::create_directories(folder);
@@ -786,7 +818,7 @@ void read_ahead() {
 
     // The game's own reads, with it on: the bytes of the file, whole and in pieces, and short at its end.
     info.usrdir = folder;
-    rr7::prepare_read_ahead({{kProgram, kProgramSize}}, 1 << 20, nullptr, 0);
+    rr7::prepare_read_ahead({}, {{kProgram, kProgramSize}}, nullptr, true);
     const char path[] = "/app_home/RR7.DAT";
     std::memcpy(memory.data() + 0x1000, path, sizeof path);
     Cpu open;
@@ -830,6 +862,9 @@ int main(int argc, char** argv) {
     else if (mode == "stack") stack();
     else if (mode == "tty") tty();
     else check(false, "unknown test case");
-    std::filesystem::remove_all(info.hdd);
+    // (A block being read ahead keeps the archive open for as long as that takes.)
+    std::error_code busy;
+    for (int tries = 0; tries < 500 && (std::filesystem::remove_all(info.hdd, busy), busy); ++tries) std::this_thread::sleep_for(10ms);
+    check(!busy, "the test's folder goes: nothing holds a file of it");
     std::puts("runtime I/O regression passed");
 }

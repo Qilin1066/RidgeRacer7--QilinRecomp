@@ -436,20 +436,6 @@ int main(int argc, char** argv) {
     }
     // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
     if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
-    // The archive's front is read into the system's file cache from here on, in the background, and later whatever the game
-    // is about to load (read_ahead.hpp). Less far ahead where memory is short (a 2 GB board, a small phone).
-    {
-        std::vector<std::pair<uint32_t, uint32_t>> data;
-        for (const qilin::ElfSegment& s : elf->segments())
-            if (s.type == qilin::kPtLoad && (s.flags & qilin::kPfWrite) && s.memory_size)
-                data.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
-        const bool small = SDL_GetSystemRAM() <= 3072;
-        // The packs up to the main menu's last, in the order the start and the menus read them; the cars follow.
-        constexpr int64_t kFront = 45'191'168;
-        std::FILE* const archive = files->usrdir.empty() ? nullptr : qilin::open_file(files->usrdir / "RR7.DAT", "rb");
-        rr7::prepare_read_ahead(std::move(data), small ? 4 << 20 : 16 << 20, archive, small ? 12 << 20 : kFront);
-        if (archive) std::fclose(archive);
-    }
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
@@ -642,6 +628,22 @@ int main(int argc, char** argv) {
     if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
     g_start.settings = std::chrono::steady_clock::now();
+    // While the window and the graphics device come up, the disc's drive has nothing to do: what the start and the menus load
+    // is read into the system's file cache from here on, and later whatever the game is about to load (read_ahead.hpp).
+    // (Not sooner: the many small files looked at above would wait behind it.)
+    if (!files->usrdir.empty()) {
+        std::vector<rr7::PackOrder::Memory> parts;
+        std::vector<std::pair<uint32_t, uint32_t>> writable_parts;
+        for (const qilin::ElfSegment& s : elf->segments()) {
+            if (s.type != qilin::kPtLoad) continue;
+            if (const auto bytes = elf->bytes_at(s.address, s.file_size); !bytes.empty()) parts.push_back({static_cast<uint32_t>(s.address), bytes});
+            if ((s.flags & qilin::kPfWrite) && s.memory_size) writable_parts.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
+        }
+        if (std::FILE* const archive = qilin::open_file(files->usrdir / "RR7.DAT", "rb")) {
+            rr7::prepare_read_ahead(parts, std::move(writable_parts), archive, SDL_GetSystemRAM() <= 3072);
+            std::fclose(archive);
+        }
+    }
     host::Display display(o);
     g_start.window = std::chrono::steady_clock::now();
     qilin::rt::log("graphics device: %s", display.device_name().c_str());

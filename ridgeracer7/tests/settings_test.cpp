@@ -505,12 +505,12 @@ int main() {
         };
         check(took(std::chrono::seconds(5)) < std::chrono::seconds(4), "the window's wait: at once for a flip that came before it");
         check(took(std::chrono::milliseconds(3)) >= std::chrono::milliseconds(3), "and the whole time when none comes");
-        std::thread flip([] {
+        std::thread one_flip([] {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             hold_while_paused(HoldPoint::flip);
         });
         check(took(std::chrono::seconds(5)) < std::chrono::seconds(4), "and no longer than until one comes");
-        flip.join();
+        one_flip.join();
         request_pause(true);
         std::atomic<bool> through{false}, waited{false};
         std::thread flip([&] {

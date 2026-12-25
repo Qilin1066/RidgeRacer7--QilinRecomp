@@ -73,6 +73,9 @@ final class DurableTest {
         WorkNote.begin(folder.toFile(), WorkNote.COPY);
         WorkNote.end(folder.toFile());
         check(WorkNote.left(folder.toFile()) == null, "work that ended");
+        try (java.util.stream.Stream<Path> made = Files.walk(folder)) {
+            made.sorted(java.util.Comparator.reverseOrder()).forEach(one -> one.toFile().delete());
+        }
         System.out.println("DurableTest: ok");
     }
 }

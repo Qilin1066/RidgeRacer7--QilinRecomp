@@ -14,6 +14,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a copy of the disc that was cut off or stopped goes on from the files it already has when you choose the same folder again.
 - Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
 - Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
+- Android: Rebuild counts the space the old build gives back, so it is no longer refused on a phone where the game fits.
+- Android: a cut-off copy that goes on copies a file again when its app doesn't say when it was last changed.
 
 ## [0.18.1] - 2026-12-25
 

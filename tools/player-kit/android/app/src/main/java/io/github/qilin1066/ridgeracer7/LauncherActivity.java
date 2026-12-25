@@ -402,7 +402,7 @@ public final class LauncherActivity extends Activity {
         Context context = getApplicationContext();
         worker = new Thread(() -> {
             try {
-                String problem = Room.problem("the build", DeviceBuild.spaceNeeded(context), freeSpace(context, context.getFilesDir()));
+                String problem = DeviceBuild.roomProblem(context, afresh, freeSpace(context, context.getFilesDir()));
                 if (problem != null) throw new IOException(problem);
                 DeviceBuild.build(context, afresh, LauncherActivity::progress);
                 finishWork(context, null, null, null, "The game is built and ready to play.");

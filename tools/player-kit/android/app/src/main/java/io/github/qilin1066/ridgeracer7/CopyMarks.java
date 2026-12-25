@@ -66,10 +66,11 @@ final class CopyMarks {
         }
     }
 
-    // Whether the file is there already, as the chosen folder has it now. (One whose size its app doesn't say is copied again.)
+    // Whether the file is there already, as the chosen folder has it now. (One whose size or time
+    // its app doesn't say is copied again: it may have changed.)
     boolean has(String place, long size, long changed) throws IOException {
         Path copy = folder.resolve(place);
-        return size > 0 && (size + "\t" + changed).equals(done.get(place)) && Files.isRegularFile(copy) && Files.size(copy) == size;
+        return size > 0 && changed > 0 && (size + "\t" + changed).equals(done.get(place)) && Files.isRegularFile(copy) && Files.size(copy) == size;
     }
 
     // `size` bytes of `place` are copied.

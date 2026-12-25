@@ -231,16 +231,8 @@ final class DeviceBuild {
         DeviceRecipe.checkDisc(context, work(context), disc);
     }
 
-    // What a build can take: less by what an earlier one keeps.
-    static long spaceNeeded(Context context) {
-        long kept = 0;
-        try (Stream<Path> files = Files.list(work(context).resolve("objects"))) {
-            for (Path file : (Iterable<Path>) files::iterator) kept += Files.size(file);
-        } catch (IOException | RuntimeException none) {
-            // (no earlier build)
-        }
-        return Math.max(Room.BUILD - kept, 256L << 20);
-    }
+    // Why there is no room for a build, or null (Room.toBuild).
+    static String roomProblem(Context context, boolean afresh, long free) { return Room.toBuild(work(context), afresh, free); }
 
     private interface Locked { void run() throws IOException, InterruptedException; }
 
@@ -280,8 +272,7 @@ final class DeviceBuild {
 
     // Everything a build made or unpacked. (At the folder's top: where an earlier version kept its library.)
     private static void removeBuild(Path root) throws IOException {
-        for (String made : List.of("game-runtime", "game-runtime.previous", "complete", "libmain.so", "job", "objects", "kit", "kit.previous"))
-            DiscImport.remove(root.resolve(made));
+        for (String made : Room.MADE) DiscImport.remove(root.resolve(made));
     }
 
     // The game off this device: its build and the disc's copies. The saves are elsewhere, and stay.

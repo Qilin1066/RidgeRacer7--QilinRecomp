@@ -22,6 +22,16 @@ final class LauncherRulesTest {
         check(!Room.full(new IOException("Cannot open a file")) && !Room.full(new IOException()), "another failure");
         check(Room.explain(new IOException("Cannot open a file.")).equals("Cannot open a file."), "a failure in its own words");
         check(Room.explain(new IllegalStateException("x")).contains("IllegalStateException"), "an unexpected one by its name");
+        Path root = Files.createTempDirectory("room");
+        check(Room.toBuild(root, false, Room.BUILD) == null && Room.toBuild(root, true, Room.BUILD - 1) != null, "a first build");
+        Files.createDirectories(root.resolve("kit/bin"));
+        Files.write(root.resolve("kit/bin/clang"), new byte[5000]);
+        Files.write(root.resolve("libmain.so"), new byte[3000]);
+        check(Room.toBuild(root, true, Room.BUILD - 8000) == null, "a rebuild has the room of the build it removes");
+        check(Room.toBuild(root, true, Room.BUILD - 8001) != null, "and no more");
+        check(Room.toBuild(root, false, Room.BUILD - 8000) != null, "a build that goes on removes nothing");
+        check(Room.toBuild(root, true, 0) == null, "not known: not refused");
+        DiscImport.remove(root);
         check(Room.killed(137) && !Room.killed(1) && !Room.killed(139), "Android's kill");
         check(Room.compilers(8 * gb, 900L << 20, 8, 70) == 8 && Room.compilers(3 * gb, 900L << 20, 8, 70) == 3, "by cores, then memory");
         check(Room.compilers(-1, 900L << 20, 8, 70) == 1 && Room.compilers(8 * gb, 900L << 20, 8, 0) == 1, "one at the least");
@@ -73,6 +83,8 @@ final class LauncherRulesTest {
         check(marks.has("PS3_GAME/a", 5, 77), "a file it has");
         check(!marks.has("PS3_GAME/a", 5, 78) && !marks.has("PS3_GAME/a", 6, 77), "one changed since");
         check(!marks.has("PS3_GAME/b", 12, 77), "one it was in the middle of");
+        marks.add("PS3_GAME/a", 5, -1);
+        check(!marks.has("PS3_GAME/a", 5, -1), "one whose app doesn't say when it was changed");
         Files.writeString(copy.resolve("PS3_GAME/a"), "who");
         check(!marks.has("PS3_GAME/a", 5, 77), "one cut short");
         marks = new CopyMarks(list, "folder two", copy);

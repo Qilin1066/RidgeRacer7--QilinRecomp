@@ -338,7 +338,7 @@ final class DeviceBuild {
                     } catch (KilledException e) {
                         return i;
                     }
-                    if (cache != null) objects[i] = cache.keep(keys[i], Path.of(object)).toString();
+                    if (cache != null) objects[i] = cache.keep(keys[i], new java.io.File(object).toPath()).toString();
                     return -1;
                 });
             }
@@ -360,7 +360,7 @@ final class DeviceBuild {
                 String name = sources.get(i).getFileName().toString();
                 appendLog(context, name + ": its compiler was ended for want of memory; again on its own\n");
                 run(context, stage, "Compiling " + name, commands.get(i));
-                if (cache != null) objects[i] = cache.keep(keys[i], Path.of(objects[i])).toString();
+                if (cache != null) objects[i] = cache.keep(keys[i], new java.io.File(objects[i]).toPath()).toString();
                 progress.accept("Compiling " + ++done + " of " + sources.size() + " files…");
             }
         } finally {

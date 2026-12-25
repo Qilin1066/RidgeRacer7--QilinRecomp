@@ -11,10 +11,15 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Saving, listing replays and looking for downloadable content no longer hold up the game's other threads while the disk is at work.
 - A frame no longer waits up to 5 ms longer than it has to when the graphics side finishes just after the game looks.
 - The renderer does less for each thing it draws: pieces of a car or the track that share textures share their set-up, a picture the game draws and then uses as a texture is used where it is instead of being copied, and a picture the game reads back is copied only where it was drawn.
+- Things drawn one after another with the same settings are prepared once, and models, lists of triangles and textures that have not changed are found again with less work.
+- Reflections are drawn and used in one place on the graphics card instead of being copied together first.
 - Computers with four or more processor threads prepare each frame's graphics on two of them instead of one, which gives a higher frame rate where that work was the limit, as in a race with many cars.
 - The graphics card is told more exactly what has to wait for what, so it can prepare the next pieces while it still draws the last ones. Phones' graphics chips are built to work this way.
 - The game's shaders are less than half the size they were. Scenes that need no alpha test, and the widescreen adjustment at 16:9, are drawn with shaders that leave them out.
 - The game's own code does less: functions no longer save and reload registers nobody uses, and calls go straight to their target. The sound and effects programs likewise.
+- The reverb, resampling, volume ramps, mixing and engine sounds take less processor time, with exactly the same sound.
+- The light trails behind the cars and the other effects take less processor time, with exactly the same picture. A frame's small background jobs that start one another no longer wake a new thread each time.
+- Loading in the Japanese version uses the same faster memory bookkeeping as the USA version.
 - The window no longer shows the same picture again and again between the game's frames, which spares the graphics card on fast displays and with vertical sync off.
 - FSR 3 and its frame generation prepare their work once instead of in every frame. SMAA and FSR 1 give their memory back a few seconds after they are turned off.
 - Texture packs are read by several processor cores, behind the game's own work, and large pictures are copied in the background. Computers with less than 16 GB of memory keep fewer replacements in memory at a time.
@@ -31,6 +36,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A texture that changed at the same moment as another one was being drawn could stay the old one.
 - After a draw the graphics driver refused, the next one could get the wrong textures.
 - Three of the game's shaders, which move meshes by their bones, skipped that work.
+- In Windows builds made with Microsoft's compiler, some of the game's 3D calculations could lose part of a sum.
 - A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
 - A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
 - The log names ARM64 Linux boards instead of calling their processor unknown.

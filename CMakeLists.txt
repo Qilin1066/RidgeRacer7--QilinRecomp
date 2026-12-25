@@ -795,7 +795,7 @@ target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)
 set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 20)
 add_executable(ridgeracer7_savedata_test ridgeracer7/tests/savedata_test.cpp ridgeracer7/src/savedata.cpp ridgeracer7/src/save_files.cpp
-    host/src/cache_file.cpp runtime/src/report.cpp)
+    host/src/cache_file.cpp host/src/writes_under_way.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_savedata_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_savedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_savedata_test COMMAND ridgeracer7_savedata_test)

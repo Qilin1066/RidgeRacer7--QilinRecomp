@@ -5,12 +5,14 @@
 // done here on plain Vulkan: the same resources, constants, pass order and
 // dispatch sizes. The SDK's swapchain and frame pacing aren't ported.
 //
-// Every internal image stays in GENERAL, and a global memory barrier between
-// each pair of steps stands in for the SDK's per-resource transitions. The
-// passes bind by the names the shaders declare (fsr3_<pass>_names), looked
-// up in the same tables of names the SDK keeps (its srv and uav bindings),
-// one pair for the optical flow and one for the interpolation, as the two
-// use some names (r_optical_flow) for different images.
+// Every internal image stays in GENERAL, and global memory barriers stand in
+// for the SDK's per-resource transitions: one is recorded only before a step
+// that touches what an earlier one wrote (or writes what one read), worked out
+// from the passes' bindings, and the steps that have nothing to do with each
+// other are recorded side by side (kSteps). The passes bind by the names the
+// shaders declare (fsr3_<pass>_names), as in the tables of names the SDK keeps
+// (its srv and uav bindings); each step's descriptor set is written once for
+// a size, and only the caller's images each frame.
 #include "fsr3_fg.hpp"
 
 #include <algorithm>
@@ -21,11 +23,12 @@
 #include <iterator>
 #include <span>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
+#include "compile_passes.hpp"
 #include "device_rules.hpp"
 #include "fsr3_spirv_types.hpp"
+#include "image_memory.hpp"
 #include "qilin/rt/report.hpp"
 
 #if defined(__GNUC__)
@@ -102,8 +105,6 @@ const PassCode kPasses[kPassCount] = {
 
 #undef FSR3_FG_PASS
 
-constexpr const char* kEntry = "CS";  // the SDK's passes' entry point
-
 // ---- Constants, laid out as the SDK's (its cbuffers take them as they are)
 
 constexpr uint32_t kOfLevels = 7;          // OpticalFlowMaxPyramidLevels
@@ -122,15 +123,6 @@ struct OfConstants {  // cbOF
     float minMaxLuminance[2];
 };
 static_assert(sizeof(OfConstants) == 32);
-
-struct OfSpdConstants {  // cbOF_SPD
-    uint32_t mips;
-    uint32_t numworkGroups;
-    uint32_t workGroupOffset[2];
-    uint32_t numworkGroupsOpticalFlowInputPyramid;
-    uint32_t pad[3];
-};
-static_assert(sizeof(OfSpdConstants) == 32);
 
 struct FiConstants {  // cbFI
     int32_t renderSize[2];
@@ -219,9 +211,9 @@ constexpr uint32_t kPyramidUavs = 13;  // rw_inpainting_pyramid0-12
 
 struct Image {
     VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;                  // every mip
     std::array<VkImageView, kPyramidUavs> mips{};       // one mip each (the pyramid only)
+    VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t levels = 1;
 };
 
@@ -229,27 +221,81 @@ struct Pass {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    uint32_t uniforms = 0;  // its constant buffers, each with a dynamic offset
 };
 
-// A frame slot's descriptor pool and constant buffer ring, both reset when
-// the slot is recorded again.
+// ---- The steps
+
+// What a step binds that isn't one of the images above: the counters' buffer, and the caller's images, which change from one
+// frame to the next. Of the caller's, only the frame made is written here.
+enum : uint8_t { kCounters = kImageCount, kOutput, kTracked, kInDepth = kTracked, kInMotion, kInColor, kInPresent, kInSource, kUnbound };
+static_assert(kTracked <= 64, "a bit each in a step's masks");
+constexpr uint64_t bit(uint32_t resource) { return resource < kTracked ? uint64_t{1} << resource : 0; }
+
+// A frame's passes, in the order they are recorded: the SDK's, but for the interpolation's first passes, which want nothing
+// of the optical flow and run beside its first ones (they waited for each other's end). `level`: the flow pyramid's.
+struct Step {
+    PassId pass;
+    uint8_t level = 0;
+};
+constexpr uint32_t kFlowSteps = 3 * kOfLevels - 1;
+enum StepId : uint32_t {
+    kStepPrepare,
+    kStepLuma,
+    kStepPreviousDepth,
+    kStepLumaPyramid,
+    kStepGameField,
+    kStepHistogram,
+    kStepDivergence,
+    kStepFlow,  // a level's search, filter and scale to the next, from the coarsest; the finest has no scale
+    kStepSetup = kStepFlow + kFlowSteps,
+    kStepFlowField,
+    kStepGamePyramid,
+    kStepDisocclusion,
+    kStepInterpolate,
+    kStepInpaintingPyramid,
+    kStepInpainting,
+    kStepCount
+};
+constexpr std::array<Step, kStepCount> kSteps = [] {
+    std::array<Step, kStepCount> s{};
+    s[kStepPrepare] = {kFiReconstructAndDilate};
+    s[kStepLuma] = {kOfPrepareLuma};
+    s[kStepPreviousDepth] = {kFiReconstructPreviousDepth};
+    s[kStepLumaPyramid] = {kOfInputPyramid};
+    s[kStepGameField] = {kFiGameMotionVectorField};
+    s[kStepHistogram] = {kOfScdHistogram};
+    s[kStepDivergence] = {kOfScdDivergence};
+    uint32_t at = kStepFlow;
+    for (uint32_t level = kOfLevels; level-- > 0;) {
+        s[at++] = {kOfSearch, uint8_t(level)};
+        s[at++] = {kOfFilter, uint8_t(level)};
+        if (level) s[at++] = {kOfScale, uint8_t(level)};
+    }
+    s[kStepSetup] = {kFiSetup};
+    s[kStepFlowField] = {kFiOpticalFlowVectorField};
+    s[kStepGamePyramid] = {kFiGameVectorFieldInpaintingPyramid};
+    s[kStepDisocclusion] = {kFiDisocclusionMask};
+    s[kStepInterpolate] = {kFiInterpolate};
+    s[kStepInpaintingPyramid] = {kFiInpaintingPyramid};
+    s[kStepInpainting] = {kFiInpainting};
+    return s;
+}();
+
+// The constants a frame's steps take, each written once a frame at its own place in the slot's part of the buffer.
+enum : uint32_t { kCbInterpolation, kCbPyramidRender, kCbPyramidDisplay, kCbFlow, kCbCount = kCbFlow + kOfLevels };
+constexpr VkDeviceSize kCbBytes = 256;  // each one's room, at any device's uniform offset alignment (256 at most)
+
+// A frame slot: a set for each step, for the even and the odd frames (the optical flow's images swap).
 struct Slot {
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkBuffer ubo = VK_NULL_HANDLE;
-    VkDeviceMemory ubo_memory = VK_NULL_HANDLE;
-    uint8_t* mapped = nullptr;
-    VkDeviceSize used = 0;
+    std::array<std::array<VkDescriptorSet, kStepCount>, 2> sets{};
 };
 
-constexpr VkDeviceSize kUboBytes = 64 << 10;
-constexpr uint32_t kSetsPerSlot = 64;
-
-// Where each name points for the next dispatch: the SDK's srv and uav
-// binding tables, for one effect.
-struct Bindings {
-    std::unordered_map<std::string_view, VkImageView> srv, uav;
-    // Its constant buffers, by name, as staged at each dispatch.
-    std::unordered_map<std::string_view, std::pair<const void*, uint32_t>> cb;
+// A binding of the caller's images, written every frame: their views can be made again between two frames, and a new one can
+// have an old one's handle, so that there is nothing to compare.
+struct OutsideBinding {
+    uint8_t step, binding, resource;
+    bool storage;
 };
 
 struct Context {
@@ -257,15 +303,22 @@ struct Context {
     VkDevice device = VK_NULL_HANDLE;
     VkPipelineCache cache = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory{};
-    VkDeviceSize ubo_align = 256;
     bool ready = false;
 
     VkSampler point = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     Pass passes[kPassCount];
     std::vector<Slot> slots;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    std::vector<OutsideBinding> outside;
+    std::array<uint64_t, kStepCount> reads[2]{}, writes[2]{};  // what each step touches, a bit a resource
+    VkBuffer ubo = VK_NULL_HANDLE;                             // the slots' constants
+    VkDeviceMemory ubo_memory = VK_NULL_HANDLE;
+    uint8_t* mapped = nullptr;
+    VkFormat storable = VK_FORMAT_UNDEFINED;                   // the last picture format found usable
 
     // Images, for this size.
     Image images[kImageCount];
+    ImageMemory image_memory;
     VkBuffer counters = VK_NULL_HANDLE;  // FI_Counters: the SPD passes' atomic counter
     VkDeviceMemory counters_memory = VK_NULL_HANDLE;
     Image dummy;                         // 1x1 R32_UINT, for a name nothing is bound to
@@ -275,22 +328,17 @@ struct Context {
 
     // Optical flow state (FfxOpticalflowContext_Private).
     OfConstants of{};
-    OfSpdConstants of_spd{};
     bool of_first = true;
     uint32_t of_resource_frame = 0;
-    Bindings of_bind;
 
     // Frame interpolation state (FfxFrameInterpolationContext_Private).
     FiConstants fi{};
-    PyramidConstants pyramid{};
     uint64_t dispatch_count = 0;
     uint64_t previous_frame_id = 0;
-    Bindings fi_bind;
 
     // The recording under way.
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    Slot* slot = nullptr;
-    bool failed = false;
+    uint64_t read = 0, written = 0;  // since the last barrier
 } g;
 
 bool ok(VkResult r, const char* what, std::string* why = nullptr) {
@@ -312,7 +360,7 @@ VkDescriptorType descriptor_type(uint8_t kind) {
     switch (kind) {
         case FSR3_SAMPLED: return VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         case FSR3_STORAGE_IMAGE: return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        case FSR3_UNIFORM: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        case FSR3_UNIFORM: return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         case FSR3_SAMPLER: return VK_DESCRIPTOR_TYPE_SAMPLER;
         default: return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;  // FSR3_STORAGE_BUFFER (r_counters, rw_counters)
     }
@@ -329,6 +377,7 @@ bool usable(VkFormat f, VkFormatFeatureFlags wanted) {
     return (p.optimalTilingFeatures & wanted) == wanted;
 }
 
+// A pass's layouts (its pipeline: compile_passes).
 bool make_pass(PassId id, std::string* why) {
     const PassCode& c = kPasses[id];
     Pass& p = g.passes[id];
@@ -343,6 +392,8 @@ bool make_pass(PassId id, std::string* why) {
         b[i].descriptorType = descriptor_type(c.bindings[i].kind);
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        if (c.bindings[i].kind == FSR3_SAMPLER)
+            b[i].pImmutableSamplers = std::string_view(c.names[i]).find("Linear") != std::string_view::npos ? &g.linear : &g.point;
     }
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = c.count;
@@ -352,21 +403,7 @@ bool make_pass(PassId id, std::string* why) {
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1;
     pl.pSetLayouts = &p.set_layout;
-    if (!ok(vkCreatePipelineLayout(g.device, &pl, nullptr, &p.layout), "vkCreatePipelineLayout", why)) return false;
-    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    mi.codeSize = c.bytes;
-    mi.pCode = c.code;
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (!ok(vkCreateShaderModule(g.device, &mi, nullptr, &module), "vkCreateShaderModule", why)) return false;
-    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    ci.stage.module = module;
-    ci.stage.pName = kEntry;
-    ci.layout = p.layout;
-    const VkResult r = vkCreateComputePipelines(g.device, g.cache, 1, &ci, nullptr, &p.pipeline);
-    vkDestroyShaderModule(g.device, module, nullptr);
-    return ok(r, "vkCreateComputePipelines", why);
+    return ok(vkCreatePipelineLayout(g.device, &pl, nullptr, &p.layout), "vkCreatePipelineLayout", why);
 }
 
 void drop_image(Image& im) {
@@ -376,7 +413,6 @@ void drop_image(Image& im) {
             vkDestroyImageView(g.device, im.mips[m], nullptr);
     if (im.view) vkDestroyImageView(g.device, im.view, nullptr);
     if (im.image) vkDestroyImage(g.device, im.image, nullptr);
-    if (im.memory) vkFreeMemory(g.device, im.memory, nullptr);
     im = Image{};
 }
 
@@ -393,18 +429,18 @@ bool make_image(Image& im, VkFormat format, uint32_t w, uint32_t h, uint32_t lev
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (!ok(vkCreateImage(g.device, &info, nullptr, &im.image), "vkCreateImage")) return false;
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(g.device, im.image, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (!ok(vkAllocateMemory(g.device, &alloc, nullptr, &im.memory), "vkAllocateMemory")) return false;
-    if (!ok(vkBindImageMemory(g.device, im.image, im.memory, 0), "vkBindImageMemory")) return false;
+    im.format = format;
     im.levels = levels;
+    return true;
+}
+
+// Its views, once it has its memory.
+bool make_views(Image& im) {
+    const uint32_t levels = im.levels;
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = im.image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = format;
+    view.format = im.format;
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     if (!ok(vkCreateImageView(g.device, &view, nullptr, &im.view), "vkCreateImageView")) return false;
     if (levels == 1) {
@@ -427,6 +463,7 @@ bool make_image(Image& im, VkFormat format, uint32_t w, uint32_t h, uint32_t lev
 void drop_images() {
     for (Image& im : g.images) drop_image(im);
     drop_image(g.dummy);
+    g.image_memory.free(g.device);
     if (g.counters) vkDestroyBuffer(g.device, g.counters, nullptr);
     if (g.counters_memory) vkFreeMemory(g.device, g.counters_memory, nullptr);
     g.counters = VK_NULL_HANDLE;
@@ -488,6 +525,13 @@ bool make_images(uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, VkFormat fmt)
         if (!make_image(g.images[d.id], d.format, d.w, d.h, d.levels, use)) return false;
     }
     if (!make_image(g.dummy, VK_FORMAT_R32_UINT, 1, 1, 1, rw_use)) return false;
+    std::array<VkImage, kImageCount + 1> all{};
+    for (uint32_t i = 0; i < kImageCount; ++i) all[i] = g.images[i].image;
+    all[kImageCount] = g.dummy.image;
+    if (!ok(g.image_memory.bind(g.device, g.memory, all), "the images' memory")) return false;
+    for (Image& im : g.images)
+        if (!make_views(im)) return false;
+    if (!make_views(g.dummy)) return false;
     // FI_Counters: a buffer of two 32-bit counters.
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = 8;
@@ -513,172 +557,208 @@ void barrier(VkPipelineStageFlags2 src = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT 
              VkPipelineStageFlags2 dst = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT) {
     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     b.srcStageMask = src;
-    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.srcAccessMask = src == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                                                                  : VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.dstStageMask = dst;
     b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.memoryBarrierCount = 1;
     dep.pMemoryBarriers = &b;
     vkCmdPipelineBarrier2(g.cmd, &dep);
+    g.read = g.written = 0;
+}
+
+// Before a step that reads and writes these: the barrier it needs, if any of it was written since the last one, or read and
+// is now written.
+void touch(uint64_t reads, uint64_t writes) {
+    if (((reads | writes) & g.written) || (writes & g.read)) barrier();
+    g.read |= reads, g.written |= writes;
 }
 
 // FFX_GPU_JOB_CLEAR_FLOAT: the value's bits, whatever the format (as the
 // SDK's backend does: 1.0f in an R32_UINT image is 0x3f800000).
 void clear(ImageId id, float value) {
     const Image& im = g.images[id];
+    touch(0, bit(id));
     VkClearColorValue c{};
     c.float32[0] = c.float32[1] = c.float32[2] = c.float32[3] = value;
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, im.levels, 0, 1};
     vkCmdClearColorImage(g.cmd, im.image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &range);
 }
 
-// Stages a constant buffer's bytes in the slot's ring.
-VkDescriptorBufferInfo stage(const void* data, uint32_t bytes) {
-    Slot& s = *g.slot;
-    const VkDeviceSize at = (s.used + g.ubo_align - 1) / g.ubo_align * g.ubo_align;
-    if (at + bytes > kUboBytes) {
-        g.failed = true;
-        return {s.ubo, 0, bytes};
-    }
-    std::memcpy(s.mapped + at, data, bytes);
-    s.used = at + bytes;
-    return {s.ubo, at, bytes};
-}
-
-// scheduleDispatch: binds each of the pass's names to what the effect's
-// tables hold for it now, and dispatches.
-void dispatch(PassId id, const Bindings& t, uint32_t x, uint32_t y, uint32_t z = 1) {
-    if (g.failed) return;
-    const PassCode& c = kPasses[id];
-    const Pass& p = g.passes[id];
-    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ai.descriptorPool = g.slot->pool;
-    ai.descriptorSetCount = 1;
-    ai.pSetLayouts = &p.set_layout;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    if (!ok(vkAllocateDescriptorSets(g.device, &ai, &set), "vkAllocateDescriptorSets")) {
-        g.failed = true;
-        return;
-    }
-    std::vector<VkWriteDescriptorSet> w(c.count);
-    std::vector<VkDescriptorImageInfo> images(c.count);
-    std::vector<VkDescriptorBufferInfo> buffers(c.count);
-    for (uint32_t i = 0; i < c.count; ++i) {
-        const std::string_view name = c.names[i];
-        const uint8_t kind = c.bindings[i].kind;
-        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        w[i].dstSet = set;
-        w[i].dstBinding = c.bindings[i].binding;
-        w[i].descriptorCount = 1;
-        w[i].descriptorType = descriptor_type(kind);
-        if (kind == FSR3_UNIFORM) {
-            const auto cb = t.cb.find(name);
-            if (cb == t.cb.end()) {
-                qilin::rt::log("FSR 3 frame generation: no constant buffer %s", c.names[i]);
-                g.failed = true;
-                return;
-            }
-            buffers[i] = stage(cb->second.first, cb->second.second);
-            w[i].pBufferInfo = &buffers[i];
-        } else if (kind == FSR3_SAMPLER) {
-            images[i] = {name.find("Linear") != std::string_view::npos ? g.linear : g.point, VK_NULL_HANDLE,
-                         VK_IMAGE_LAYOUT_UNDEFINED};
-            w[i].pImageInfo = &images[i];
-        } else if (kind == FSR3_SAMPLED || kind == FSR3_STORAGE_IMAGE) {
-            const auto& table = kind == FSR3_SAMPLED ? t.srv : t.uav;
-            const auto found = table.find(name);
-            VkImageView v = found != table.end() ? found->second : VK_NULL_HANDLE;
-            if (!v) v = g.dummy.view;  // a name the SDK leaves unbound too
-            images[i] = {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL};
-            w[i].pImageInfo = &images[i];
-        } else {
-            buffers[i] = {g.counters, 0, VK_WHOLE_SIZE};
-            w[i].pBufferInfo = &buffers[i];
-        }
-    }
-    vkUpdateDescriptorSets(g.device, c.count, w.data(), 0, nullptr);
-    vkCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-    vkCmdBindDescriptorSets(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &set, 0, nullptr);
-    vkCmdDispatch(g.cmd, std::max(x, 1u), std::max(y, 1u), std::max(z, 1u));
-    barrier();
-}
-
-VkImageView view(ImageId id) { return g.images[id].view; }
-
-// ffxOpticalflowContextDispatch's dispatch(): luma pyramids of this frame
-// and the last, scene change detection, and a coarse to fine block search,
-// filtered at each level and scaled to the next, into kOfVector and kOfScd.
-void optical_flow(VkImageView color, bool reset) {
-    Bindings& t = g.of_bind;
-    t.srv["r_input_color"] = color;
-    reset = reset || g.of_first;
-    g.of_first = false;
-    g.of.frameIndex = reset ? 0 : g.of.frameIndex + 1;
-    if (reset) {
-        clear(kScdTemp, 0), clear(kOfScd, 0), clear(kScdHistogram, 0), clear(kScdPreviousHistogram, 0);
-        for (uint32_t l = 0; l < kOfLevels; ++l) clear(ImageId(kOfInput1 + l), 0), clear(ImageId(kOfInput2 + l), 0);
-        barrier();
-    }
-    const Spd spd = spd_setup(g.w, g.h, 4);
-    g.of_spd.numworkGroups = spd.groups;
-    g.of_spd.mips = spd.mips;
-    g.of_spd.workGroupOffset[0] = spd.offset_x;
-    g.of_spd.workGroupOffset[1] = spd.offset_y;
-    g.of_spd.numworkGroupsOpticalFlowInputPyramid = spd.groups;
-
-    t.uav["rw_optical_flow_scd_histogram"] = view(kScdHistogram);
-    t.uav["rw_optical_flow_scd_previous_histogram"] = view(kScdPreviousHistogram);
-    t.uav["rw_optical_flow_scd_temp"] = view(kScdTemp);
-    t.uav["rw_optical_flow_scd_output"] = view(kOfScd);
-    const bool odd = g.of_resource_frame & 1;
+// What a name is for a step, on even or odd frames: the SDK's srv and uav binding tables as they stand at its dispatch.
+struct Named {
+    uint8_t resource = kUnbound;
+    uint8_t mip = 0;  // (rw_inpainting_pyramid0-12)
+};
+Named named(const Step& s, bool odd, std::string_view name) {
     const uint32_t input = odd ? kOfInput2 : kOfInput1, previous_input = odd ? kOfInput1 : kOfInput2;
-    const uint32_t flow = odd ? kOfFlow2 : kOfFlow1, previous_flow = odd ? kOfFlow1 : kOfFlow2;
-    static constexpr const char* kLevelUavs[kOfLevels] = {
-        "rw_optical_flow_input",         "rw_optical_flow_input_level_1", "rw_optical_flow_input_level_2",
-        "rw_optical_flow_input_level_3", "rw_optical_flow_input_level_4", "rw_optical_flow_input_level_5",
-        "rw_optical_flow_input_level_6"};
-    for (uint32_t l = 0; l < kOfLevels; ++l) t.uav[kLevelUavs[l]] = view(ImageId(input + l));
-    t.srv["r_optical_flow_input"] = view(ImageId(input));
-    t.srv["r_optical_flow_previous_input"] = view(ImageId(previous_input));
-    t.srv["r_optical_flow"] = view(ImageId(flow));
-    t.uav["rw_optical_flow"] = view(ImageId(flow));
-    t.srv["r_optical_flow_previous"] = view(ImageId(previous_flow));
+    // The search writes flow a and the filter reads it; the filter writes flow b, and the scale takes it to the next level.
+    const bool odd_level = s.level & 1;
+    const uint32_t flow_a = odd != odd_level ? kOfFlow2 : kOfFlow1, flow_b = odd != odd_level ? kOfFlow1 : kOfFlow2;
+    const auto is = [](uint32_t id, uint32_t mip = 0) { return Named{uint8_t(id), uint8_t(mip)}; };
+    if (name.ends_with("_counters")) return is(kCounters);
+    if (s.pass <= kOfScale) {
+        constexpr std::string_view level_name = "rw_optical_flow_input_level_";
+        if (name == "r_input_color") return is(kInColor);
+        if (name == "rw_optical_flow_input") return is(input);
+        if (name.starts_with(level_name)) return is(input + uint32_t(name[level_name.size()] - '0'));
+        if (name == "r_optical_flow_input") return is(input + s.level);
+        if (name == "r_optical_flow_previous_input") return is(previous_input + s.level);
+        if (name == "rw_optical_flow_scd_histogram") return is(kScdHistogram);
+        if (name == "rw_optical_flow_scd_previous_histogram") return is(kScdPreviousHistogram);
+        if (name == "rw_optical_flow_scd_temp") return is(kScdTemp);
+        if (name == "rw_optical_flow_scd_output") return is(kOfScd);
+        if (name == "rw_optical_flow") return is(s.pass == kOfSearch ? flow_a + s.level : s.level ? flow_b + s.level : uint32_t(kOfVector));
+        if (name == "r_optical_flow_previous") return is(flow_a + s.level);
+        if (name == "r_optical_flow") return is(flow_b + s.level);
+        if (name == "rw_optical_flow_next_level") return is(flow_b + s.level - 1);
+        return {};
+    }
+    constexpr std::string_view pyramid = "rw_inpainting_pyramid";
+    if (name.starts_with(pyramid)) {
+        uint32_t mip = 0;
+        for (const char c : name.substr(pyramid.size())) mip = mip * 10 + uint32_t(c - '0');
+        return is(kInpaintingPyramid, std::min(mip, kPyramidUavs - 1));
+    }
+    static constexpr std::pair<std::string_view, uint8_t> kNames[] = {
+        {"r_input_depth", kInDepth},
+        {"r_input_motion_vectors", kInMotion},
+        {"r_present_backbuffer", kInPresent},
+        {"r_current_interpolation_source", kInSource},
+        {"r_output", kOutput},
+        {"rw_output", kOutput},
+        {"r_dilated_depth", kDilatedDepth},
+        {"rw_dilated_depth", kDilatedDepth},
+        {"r_dilated_motion_vectors", kDilatedMotionVectors},
+        {"rw_dilated_motion_vectors", kDilatedMotionVectors},
+        {"r_reconstructed_depth_previous_frame", kReconstructedPreviousDepth},
+        {"rw_reconstructed_depth_previous_frame", kReconstructedPreviousDepth},
+        {"r_reconstructed_depth_interpolated_frame", kReconstructedDepthInterpolated},
+        {"rw_reconstructed_depth_interpolated_frame", kReconstructedDepthInterpolated},
+        {"r_previous_interpolation_source", kPreviousInterpolationSource},
+        {"r_disocclusion_mask", kDisocclusionMask},
+        {"rw_disocclusion_mask", kDisocclusionMask},
+        {"r_game_motion_vector_field_x", kGameMotionVectorFieldX},
+        {"rw_game_motion_vector_field_x", kGameMotionVectorFieldX},
+        {"r_game_motion_vector_field_y", kGameMotionVectorFieldY},
+        {"rw_game_motion_vector_field_y", kGameMotionVectorFieldY},
+        {"r_optical_flow_motion_vector_field_x", kOfMotionVectorFieldX},
+        {"rw_optical_flow_motion_vector_field_x", kOfMotionVectorFieldX},
+        {"r_optical_flow_motion_vector_field_y", kOfMotionVectorFieldY},
+        {"rw_optical_flow_motion_vector_field_y", kOfMotionVectorFieldY},
+        {"r_optical_flow", kOfVector},
+        {"r_optical_flow_scd", kOfScd},
+        {"r_inpainting_mask", kInpaintingMask},
+        {"rw_inpainting_mask", kInpaintingMask},
+        {"r_inpainting_pyramid", kInpaintingPyramid},
+        {"r_input_distortion_field", kDefaultDistortionField},
+    };
+    for (const auto& [known, resource] : kNames)
+        if (known == name) return is(resource);
+    return {};
+}
 
-    dispatch(kOfPrepareLuma, t, ((g.w + 1) / 2 + 15) / 16, ((g.h + 1) / 2 + 15) / 16);
-    dispatch(kOfInputPyramid, t, spd.groups_x, spd.groups_y);
-    const uint32_t strata_w = (g.w / 4) / kHistogramsPerDim;
-    dispatch(kOfScdHistogram, t, (strata_w + 31) / 32, 16, kHistogramsPerDim * kHistogramsPerDim);
-    dispatch(kOfScdDivergence, t, kHistogramsPerDim * kHistogramsPerDim, kHistogramShifts);
-
-    uint32_t level_w[kOfLevels], level_h[kOfLevels];
-    level_w[0] = (g.w + kOfBlock - 1) / kOfBlock, level_h[0] = (g.h + kOfBlock - 1) / kOfBlock;
-    for (uint32_t l = 1; l < kOfLevels; ++l) level_w[l] = half_up(level_w[l - 1]), level_h[l] = half_up(level_h[l - 1]);
-    for (int level = int(kOfLevels) - 1; level >= 0; --level) {
-        const bool odd_level = level & 1;
-        const uint32_t in_a = odd ? kOfInput2 : kOfInput1, in_b = odd ? kOfInput1 : kOfInput2;
-        const uint32_t flow_a = odd != odd_level ? kOfFlow2 : kOfFlow1, flow_b = odd != odd_level ? kOfFlow1 : kOfFlow2;
-        g.of.opticalFlowPyramidLevel = uint32_t(level);
-        g.of.opticalFlowPyramidLevelCount = kOfLevels;
-        t.srv["r_optical_flow_input"] = view(ImageId(in_a + level));
-        t.srv["r_optical_flow_previous_input"] = view(ImageId(in_b + level));
-        t.uav["rw_optical_flow"] = view(ImageId(flow_a + level));
-        t.srv["r_optical_flow_previous"] = view(ImageId(flow_b + level));
-        {
-            const uint32_t luma_w = std::max(g.w >> level, 1u), luma_h = std::max(g.h >> level, 1u);
-            constexpr uint32_t thread_pixels = 4, group_h = 16, group = 64;
-            dispatch(kOfSearch, t, ((luma_w + thread_pixels - 1) / thread_pixels * group_h + group - 1) / group,
-                     (luma_h + group_h - 1) / group_h);
-        }
-        t.srv["r_optical_flow_previous"] = view(ImageId(flow_a + level));
-        t.uav["rw_optical_flow"] = level == 0 ? view(kOfVector) : view(ImageId(flow_b + level));
-        dispatch(kOfFilter, t, (level_w[level] + 15) / 16, (level_h[level] + 3) / 4);
-        if (level > 0) {
-            t.srv["r_optical_flow"] = view(ImageId(flow_b + level));
-            t.uav["rw_optical_flow_next_level"] = view(ImageId(flow_b + level - 1));
-            dispatch(kOfScale, t, (level_w[level - 1] + 3) / 4, (level_h[level - 1] + 3) / 4);
+// What each step touches, and which of its bindings are the caller's images: once, from the passes' names. A pass whose
+// constants aren't known is refused.
+bool plan_steps(std::string* why) {
+    g.outside.clear();
+    for (uint32_t i = 0; i < kStepCount; ++i) {
+        const PassCode& c = kPasses[kSteps[i].pass];
+        for (uint32_t odd = 0; odd < 2; ++odd) {
+            uint64_t reads = 0, writes = 0;
+            for (uint32_t b = 0; b < c.count; ++b) {
+                const uint8_t kind = c.bindings[b].kind;
+                const std::string_view name = c.names[b];
+                if (kind == FSR3_UNIFORM) {
+                    if (name == "cbOF" || name == "cbFI" || name == "cbInpaintingPyramid") continue;
+                    if (why) *why = "no constant buffer " + std::string(name);
+                    return false;
+                }
+                if (kind == FSR3_SAMPLER) continue;
+                const uint8_t resource = named(kSteps[i], odd != 0, name).resource;
+                (name.starts_with("rw_") ? writes : reads) |= bit(resource);
+                if (!odd && resource >= kOutput && resource != kUnbound)
+                    g.outside.push_back({uint8_t(i), c.bindings[b].binding, resource, kind == FSR3_STORAGE_IMAGE});
+            }
+            g.reads[odd][i] = reads, g.writes[odd][i] = writes;
         }
     }
-    g.of_resource_frame = (g.of_resource_frame + 1) % kOfQueuedFrames;
+    return true;
+}
+
+// Every step's set in every slot, for the images as they are (just made; nothing recorded uses the sets): all but the
+// caller's images, which each frame writes.
+void write_sets() {
+    std::vector<VkWriteDescriptorSet> w;
+    std::vector<VkDescriptorImageInfo> images;
+    std::vector<VkDescriptorBufferInfo> buffers;
+    size_t most = 0;
+    for (const Step& s : kSteps) most += kPasses[s.pass].count;
+    images.reserve(most), buffers.reserve(most), w.reserve(most);  // (their addresses are kept until the update)
+    for (size_t slot = 0; slot < g.slots.size(); ++slot)
+        for (uint32_t odd = 0; odd < 2; ++odd) {
+            w.clear(), images.clear(), buffers.clear();
+            for (uint32_t i = 0; i < kStepCount; ++i) {
+                const PassCode& c = kPasses[kSteps[i].pass];
+                for (uint32_t b = 0; b < c.count; ++b) {
+                    const uint8_t kind = c.bindings[b].kind;
+                    if (kind == FSR3_SAMPLER) continue;  // immutable
+                    VkWriteDescriptorSet d{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    d.dstSet = g.slots[slot].sets[odd][i];
+                    d.dstBinding = c.bindings[b].binding;
+                    d.descriptorCount = 1;
+                    d.descriptorType = descriptor_type(kind);
+                    if (kind == FSR3_UNIFORM) {
+                        buffers.push_back({g.ubo, 0, kCbBytes});  // (its place: the dynamic offset)
+                        d.pBufferInfo = &buffers.back();
+                    } else if (kind == FSR3_STORAGE_BUFFER) {
+                        buffers.push_back({g.counters, 0, VK_WHOLE_SIZE});
+                        d.pBufferInfo = &buffers.back();
+                    } else {
+                        const Named n = named(kSteps[i], odd != 0, c.names[b]);
+                        if (n.resource >= kOutput && n.resource != kUnbound) continue;
+                        // (A name the SDK leaves unbound too: the 1x1 image.)
+                        const VkImageView v = n.resource == kUnbound ? g.dummy.view
+                                              : kind == FSR3_STORAGE_IMAGE ? g.images[n.resource].mips[n.mip]
+                                                                           : g.images[n.resource].view;
+                        images.push_back({VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
+                        d.pImageInfo = &images.back();
+                    }
+                    w.push_back(d);
+                }
+            }
+            vkUpdateDescriptorSets(g.device, uint32_t(w.size()), w.data(), 0, nullptr);
+        }
+}
+
+// The caller's images into this frame's sets.
+void write_outside(const Fsr3FgInput& in, const Slot& slot, bool odd, bool hudless) {
+    std::array<VkWriteDescriptorSet, 16> w;
+    std::array<VkDescriptorImageInfo, 16> images;
+    uint32_t n = 0;
+    const auto flush = [&] {
+        if (n) vkUpdateDescriptorSets(g.device, n, w.data(), 0, nullptr);
+        n = 0;
+    };
+    const VkImageView source = hudless ? in.hudless_v : in.with_hud_v;
+    for (const OutsideBinding& o : g.outside) {
+        if (n == w.size()) flush();
+        const VkImageView v = o.resource == kInDepth     ? in.depth
+                              : o.resource == kInMotion  ? in.motion
+                              : o.resource == kInPresent ? in.with_hud_v
+                              : o.resource == kOutput    ? in.out_v
+                                                         : source;  // kInColor, kInSource
+        images[n] = {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL};
+        w[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[n].dstSet = slot.sets[odd][o.step];
+        w[n].dstBinding = o.binding;
+        w[n].descriptorCount = 1;
+        w[n].descriptorType = o.storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        w[n].pImageInfo = &images[n];
+        ++n;
+    }
+    flush();
 }
 
 // setupDeviceDepthToViewSpaceDepthParams, for depth 0 near, 1 far, not infinite.
@@ -693,10 +773,16 @@ void device_to_view_depth(float near_z, float far_z, float fov_y, uint32_t rw, u
     g.fi.deviceToViewDepth[3] = 1.0f / cot_half;
 }
 
-// ffxFrameInterpolationPrepare: this frame's depth and motion, dilated, and
-// the depth reconstructed for the frame before.
-void prepare(const Fsr3FgInput& in) {
-    Bindings& t = g.fi_bind;
+// The optical flow's constants, one block a level, and the interpolation's (ffxOpticalflowContextDispatch,
+// ffxFrameInterpolationPrepare and ffxFrameInterpolationDispatch), into the slot's part of the buffer.
+void write_constants(const Fsr3FgInput& in, uint8_t* to, bool flow_reset, bool reset, bool hudless, const Spd& render, const Spd& display) {
+    const auto put = [&](uint32_t block, const void* data, size_t bytes) { std::memcpy(to + block * kCbBytes, data, bytes); };
+    g.of.frameIndex = flow_reset ? 0 : g.of.frameIndex + 1;
+    g.of.opticalFlowPyramidLevelCount = kOfLevels;
+    for (uint32_t level = 0; level < kOfLevels; ++level) {
+        g.of.opticalFlowPyramidLevel = level;
+        put(kCbFlow + level, &g.of, sizeof g.of);
+    }
     g.fi.renderSize[0] = int32_t(in.render_w);
     g.fi.renderSize[1] = int32_t(in.render_h);
     g.fi.jitter[0] = in.jitter_x;
@@ -705,18 +791,6 @@ void prepare(const Fsr3FgInput& in) {
     // resolution motion vectors).
     g.fi.motionVectorScale[0] = 1.0f / float(in.render_w);
     g.fi.motionVectorScale[1] = 1.0f / float(in.render_h);
-    t.srv["r_input_depth"] = in.depth;
-    t.srv["r_input_motion_vectors"] = in.motion;
-    clear(kReconstructedPreviousDepth, 1.0f);
-    barrier();
-    dispatch(kFiReconstructAndDilate, t, (in.render_w + 7) / 8, (in.render_h + 7) / 8);
-}
-
-// ffxFrameInterpolationDispatch: the frame between the last and this one.
-void interpolate(const Fsr3FgInput& in, bool reset, bool hudless) {
-    Bindings& t = g.fi_bind;
-    g.fi.renderSize[0] = int32_t(in.render_w);
-    g.fi.renderSize[1] = int32_t(in.render_h);
     g.fi.displaySize[0] = int32_t(in.w);
     g.fi.displaySize[1] = int32_t(in.h);
     g.fi.displaySizeRcp[0] = 1.0f / float(in.w);
@@ -742,93 +816,95 @@ void interpolate(const Fsr3FgInput& in, bool reset, bool hudless) {
     g.fi.fTanHalfFOV = std::tan(fov_x * 0.5f);
     g.fi.distortionFieldSize[0] = g.fi.distortionFieldSize[1] = 1;
     device_to_view_depth(in.near_z, in.far_z, in.fov_y, in.render_w, in.render_h);
+    put(kCbInterpolation, &g.fi, sizeof g.fi);
+    const PyramidConstants at_render{render.mips, render.groups, {render.offset_x, render.offset_y}};
+    const PyramidConstants at_display{display.mips, display.groups, {display.offset_x, display.offset_y}};
+    put(kCbPyramidRender, &at_render, sizeof at_render);
+    put(kCbPyramidDisplay, &at_display, sizeof at_display);
+}
 
-    t.srv["r_present_backbuffer"] = in.with_hud_v;
-    t.srv["r_current_interpolation_source"] = hudless ? in.hudless_v : in.with_hud_v;
-    t.uav["rw_output"] = in.out_v;
-    t.srv["r_output"] = in.out_v;
-
-    const uint32_t display_x = (in.w + 7) / 8, display_y = (in.h + 7) / 8;
-    const uint32_t render_x = (in.render_w + 7) / 8, render_y = (in.render_h + 7) / 8;
-    const uint32_t flow_x = uint32_t(float(in.w) / float(kOfBlock) + 7) / 8;
-    const uint32_t flow_y = uint32_t(float(in.h) / float(kOfBlock) + 7) / 8;
-
-    dispatch(kFiSetup, t, render_x, render_y);
+// The frame's passes: the optical flow (luma pyramids of this frame and the last, scene change detection, and a coarse to
+// fine block search, filtered at each level and scaled to the next, into kOfVector and kOfScd), and the frame between the
+// last and this one (nothing of the last one's after a reset).
+void run_passes(const Fsr3FgInput& in, const Slot& slot, uint32_t slot_at, bool odd, bool flow_reset, bool reset, bool hudless, const Spd& render,
+                const Spd& display) {
+    // The clears first, all together: one barrier for them.
+    if (flow_reset) {
+        clear(kScdTemp, 0), clear(kOfScd, 0), clear(kScdHistogram, 0), clear(kScdPreviousHistogram, 0);
+        for (uint32_t l = 0; l < kOfLevels; ++l) clear(ImageId(kOfInput1 + l), 0), clear(ImageId(kOfInput2 + l), 0);
+    }
+    clear(kReconstructedPreviousDepth, 1.0f);
     if (!reset) {
         clear(kGameMotionVectorFieldX, 0), clear(kGameMotionVectorFieldY, 0);
         clear(kOfMotionVectorFieldX, 0), clear(kOfMotionVectorFieldY, 0);
         clear(kReconstructedDepthInterpolated, 1.0f);
-        barrier();
-        dispatch(kFiReconstructPreviousDepth, t, render_x, render_y);
-        dispatch(kFiGameMotionVectorField, t, render_x, render_y);
-        const Spd spd = spd_setup(in.render_w, in.render_h, -1);
-        g.pyramid = {spd.mips, spd.groups, {spd.offset_x, spd.offset_y}};
-        dispatch(kFiGameVectorFieldInpaintingPyramid, t, spd.groups_x, spd.groups_y);
-        dispatch(kFiOpticalFlowVectorField, t, flow_x, flow_y);
-        dispatch(kFiDisocclusionMask, t, render_x, render_y);
     }
-    dispatch(kFiInterpolate, t, display_x, display_y);
-    const Spd spd = spd_setup(in.w, in.h, -1);
-    g.pyramid = {spd.mips, spd.groups, {spd.offset_x, spd.offset_y}};
-    dispatch(kFiInpaintingPyramid, t, spd.groups_x, spd.groups_y);
-    dispatch(kFiInpainting, t, display_x, display_y);
+    const uint32_t base = uint32_t(slot_at * kCbCount * kCbBytes);
+    const auto run = [&](uint32_t step, uint32_t x, uint32_t y, uint32_t z = 1) {
+        const PassId id = kSteps[step].pass;
+        const Pass& p = g.passes[id];
+        touch(g.reads[odd][step], g.writes[odd][step]);
+        // The uniform blocks, in the bindings' order: cbOF alone, cbFI alone, or cbFI and cbInpaintingPyramid; or none.
+        const uint32_t block = id <= kOfScale ? kCbFlow + kSteps[step].level : uint32_t(kCbInterpolation);
+        const uint32_t pyramid = id == kFiInpaintingPyramid ? kCbPyramidDisplay : kCbPyramidRender;
+        const uint32_t offsets[2] = {base + block * uint32_t(kCbBytes), base + pyramid * uint32_t(kCbBytes)};
+        vkCmdBindPipeline(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+        vkCmdBindDescriptorSets(g.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &slot.sets[odd][step], p.uniforms, offsets);
+        vkCmdDispatch(g.cmd, std::max(x, 1u), std::max(y, 1u), std::max(z, 1u));
+    };
+    const uint32_t display_x = (in.w + 7) / 8, display_y = (in.h + 7) / 8;
+    const uint32_t render_x = (in.render_w + 7) / 8, render_y = (in.render_h + 7) / 8;
+    const uint32_t flow_x = uint32_t(float(in.w) / float(kOfBlock) + 7) / 8;
+    const uint32_t flow_y = uint32_t(float(in.h) / float(kOfBlock) + 7) / 8;
+    const Spd luma = spd_setup(in.w, in.h, 4);
 
-    // This frame's interpolation source is the next one's previous.
+    run(kStepPrepare, render_x, render_y);
+    run(kStepLuma, ((in.w + 1) / 2 + 15) / 16, ((in.h + 1) / 2 + 15) / 16);
+    if (!reset) run(kStepPreviousDepth, render_x, render_y);
+    run(kStepLumaPyramid, luma.groups_x, luma.groups_y);
+    if (!reset) run(kStepGameField, render_x, render_y);
+    run(kStepHistogram, ((in.w / 4) / kHistogramsPerDim + 31) / 32, 16, kHistogramsPerDim * kHistogramsPerDim);
+    run(kStepDivergence, kHistogramsPerDim * kHistogramsPerDim, kHistogramShifts);
+
+    uint32_t level_w[kOfLevels], level_h[kOfLevels];
+    level_w[0] = (in.w + kOfBlock - 1) / kOfBlock, level_h[0] = (in.h + kOfBlock - 1) / kOfBlock;
+    for (uint32_t l = 1; l < kOfLevels; ++l) level_w[l] = half_up(level_w[l - 1]), level_h[l] = half_up(level_h[l - 1]);
+    for (uint32_t step = kStepFlow; step < kStepFlow + kFlowSteps; ++step) {
+        const uint32_t level = kSteps[step].level;
+        if (kSteps[step].pass == kOfSearch) {
+            const uint32_t luma_w = std::max(in.w >> level, 1u), luma_h = std::max(in.h >> level, 1u);
+            constexpr uint32_t thread_pixels = 4, group_h = 16, group = 64;
+            run(step, ((luma_w + thread_pixels - 1) / thread_pixels * group_h + group - 1) / group, (luma_h + group_h - 1) / group_h);
+        } else if (kSteps[step].pass == kOfFilter) {
+            run(step, (level_w[level] + 15) / 16, (level_h[level] + 3) / 4);
+        } else {
+            run(step, (level_w[level - 1] + 3) / 4, (level_h[level - 1] + 3) / 4);
+        }
+    }
+
+    run(kStepSetup, render_x, render_y);
+    if (!reset) {
+        run(kStepFlowField, flow_x, flow_y);
+        run(kStepGamePyramid, render.groups_x, render.groups_y);
+        run(kStepDisocclusion, render_x, render_y);
+    }
+    run(kStepInterpolate, display_x, display_y);
+    run(kStepInpaintingPyramid, display.groups_x, display.groups_y);
+    // This frame's interpolation source is the next one's previous: copied beside the passes left, which don't read it.
+    touch(0, bit(kPreviousInterpolationSource));
     VkImageCopy copy{};
     copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.extent = {in.w, in.h, 1};
     vkCmdCopyImage(g.cmd, hudless ? in.hudless : in.with_hud, VK_IMAGE_LAYOUT_GENERAL,
                    g.images[kPreviousInterpolationSource].image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-}
-
-// The interpolation's tables' fixed entries: its own images (the SDK copies
-// its srv table to the uav one at creation), the shared ones and the
-// optical flow's results.
-void bind_fixed() {
-    Bindings& t = g.fi_bind;
-    t.srv.clear(), t.uav.clear();
-    struct {
-        ImageId id;
-        const char* srv;
-        const char* uav;
-    } const list[] = {
-        {kDilatedDepth, "r_dilated_depth", "rw_dilated_depth"},
-        {kDilatedMotionVectors, "r_dilated_motion_vectors", "rw_dilated_motion_vectors"},
-        {kReconstructedPreviousDepth, "r_reconstructed_depth_previous_frame", "rw_reconstructed_depth_previous_frame"},
-        {kReconstructedDepthInterpolated, "r_reconstructed_depth_interpolated_frame",
-         "rw_reconstructed_depth_interpolated_frame"},
-        {kPreviousInterpolationSource, "r_previous_interpolation_source", nullptr},
-        {kDisocclusionMask, "r_disocclusion_mask", "rw_disocclusion_mask"},
-        {kGameMotionVectorFieldX, "r_game_motion_vector_field_x", "rw_game_motion_vector_field_x"},
-        {kGameMotionVectorFieldY, "r_game_motion_vector_field_y", "rw_game_motion_vector_field_y"},
-        {kOfMotionVectorFieldX, "r_optical_flow_motion_vector_field_x", "rw_optical_flow_motion_vector_field_x"},
-        {kOfMotionVectorFieldY, "r_optical_flow_motion_vector_field_y", "rw_optical_flow_motion_vector_field_y"},
-        {kOfVector, "r_optical_flow", nullptr},
-        {kOfScd, "r_optical_flow_scd", nullptr},
-        {kInpaintingMask, "r_inpainting_mask", "rw_inpainting_mask"},
-        {kInpaintingPyramid, "r_inpainting_pyramid", nullptr},
-        {kDefaultDistortionField, "r_input_distortion_field", nullptr},
-    };
-    for (const auto& e : list) {
-        t.srv[e.srv] = view(e.id);
-        if (e.uav) t.uav[e.uav] = view(e.id);
-    }
-    static constexpr const char* kPyramid[kPyramidUavs] = {
-        "rw_inpainting_pyramid0", "rw_inpainting_pyramid1", "rw_inpainting_pyramid2",  "rw_inpainting_pyramid3",
-        "rw_inpainting_pyramid4", "rw_inpainting_pyramid5", "rw_inpainting_pyramid6",  "rw_inpainting_pyramid7",
-        "rw_inpainting_pyramid8", "rw_inpainting_pyramid9", "rw_inpainting_pyramid10", "rw_inpainting_pyramid11",
-        "rw_inpainting_pyramid12"};
-    for (uint32_t m = 0; m < kPyramidUavs; ++m) t.uav[kPyramid[m]] = g.images[kInpaintingPyramid].mips[m];
-    g.of_bind.srv.clear(), g.of_bind.uav.clear();
+    run(kStepInpainting, display_x, display_y);
 }
 
 void reset_state() {
     g.of = {};
-    g.of_spd = {};
     g.of_first = true;
     g.of_resource_frame = 0;
     g.fi = {};
-    g.pyramid = {};
     g.dispatch_count = 0;
     g.previous_frame_id = 0;
 }
@@ -846,9 +922,6 @@ void create_constants(const Fsr3FgInput& in) {
     g.fi.displaySizeRcp[1] = 1.0f / float(in.h);
     g.fi.interpolationRectSize[0] = g.fi.colorRectSize[0] = int32_t(in.w);
     g.fi.interpolationRectSize[1] = g.fi.colorRectSize[1] = int32_t(in.h);
-    g.of_bind.cb = {{"cbOF", {&g.of, uint32_t(sizeof g.of)}}, {"cbOF_SPD", {&g.of_spd, uint32_t(sizeof g.of_spd)}}};
-    g.fi_bind.cb = {{"cbFI", {&g.fi, uint32_t(sizeof g.fi)}},
-                    {"cbInpaintingPyramid", {&g.pyramid, uint32_t(sizeof g.pyramid)}}};
 }
 
 }  // namespace
@@ -857,9 +930,6 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     if (g.ready) return true;
     g.gpu = gpu, g.device = device, g.cache = cache;
     vkGetPhysicalDeviceMemoryProperties(gpu, &g.memory);
-    VkPhysicalDeviceProperties props{};
-    vkGetPhysicalDeviceProperties(gpu, &props);
-    g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     // The shaders read and write typed storage images without a format in
     // the SPIR-V, and store to the extended formats.
     VkPhysicalDeviceFeatures features{};
@@ -897,35 +967,58 @@ bool fsr3_fg_init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     si.minFilter = si.magFilter = VK_FILTER_LINEAR;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     if (!ok(vkCreateSampler(device, &si, nullptr, &g.linear), "vkCreateSampler", why)) return fail();
-    for (uint32_t i = 0; i < kPassCount; ++i)
+    if (!plan_steps(why)) return fail();
+    std::array<PassToCompile, kPassCount> compiled;
+    for (uint32_t i = 0; i < kPassCount; ++i) {
         if (!make_pass(PassId(i), why)) return fail();
-    g.slots.resize(std::max(slots, 1u));
-    for (Slot& s : g.slots) {
-        const VkDescriptorPoolSize sizes[] = {
-            {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSetsPerSlot * 16}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSetsPerSlot * 16},
-            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSetsPerSlot * 2}, {VK_DESCRIPTOR_TYPE_SAMPLER, kSetsPerSlot * 2},
-            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSetsPerSlot * 2}};
-        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        dp.maxSets = kSetsPerSlot;
-        dp.poolSizeCount = uint32_t(std::size(sizes));
-        dp.pPoolSizes = sizes;
-        if (!ok(vkCreateDescriptorPool(device, &dp, nullptr, &s.pool), "vkCreateDescriptorPool", why)) return fail();
-        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = kUboBytes;
-        bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        if (!ok(vkCreateBuffer(device, &bi, nullptr, &s.ubo), "vkCreateBuffer", why)) return fail();
-        VkMemoryRequirements req{};
-        vkGetBufferMemoryRequirements(device, s.ubo, &req);
-        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-        alloc.allocationSize = req.size;
-        alloc.memoryTypeIndex =
-            memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (!ok(vkAllocateMemory(device, &alloc, nullptr, &s.ubo_memory), "vkAllocateMemory", why)) return fail();
-        if (!ok(vkBindBufferMemory(device, s.ubo, s.ubo_memory, 0), "vkBindBufferMemory", why)) return fail();
-        void* p = nullptr;
-        if (!ok(vkMapMemory(device, s.ubo_memory, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory", why)) return fail();
-        s.mapped = static_cast<uint8_t*>(p);
+        const PassCode& c = kPasses[i];
+        g.passes[i].uniforms = uint32_t(std::ranges::count_if(std::span(c.bindings, c.count), [](const Fsr3Binding& b) { return b.kind == FSR3_UNIFORM; }));
+        compiled[i].code = {c.code, c.bytes / sizeof *c.code};
+        compiled[i].layout = g.passes[i].layout;
     }
+    compile_passes(device, cache, compiled);
+    for (uint32_t i = 0; i < kPassCount; ++i) g.passes[i].pipeline = compiled[i].pipeline;  // (every one kept first, for fail to free)
+    for (const PassToCompile& p : compiled)
+        if (!ok(p.result, "a pass's pipeline", why)) return fail();
+    // The sets: one for each step, twice (even and odd frames), for each slot.
+    g.slots.resize(std::max(slots, 1u));
+    const uint32_t rounds = 2 * uint32_t(g.slots.size());
+    std::array<uint32_t, 5> count{};  // by FSR3_ kind
+    for (const Step& s : kSteps)
+        for (uint32_t b = 0; b < kPasses[s.pass].count; ++b) ++count[kPasses[s.pass].bindings[b].kind];
+    std::array<VkDescriptorPoolSize, 5> sizes;
+    uint32_t kinds = 0;
+    for (uint8_t k = 0; k < count.size(); ++k)
+        if (count[k]) sizes[kinds++] = {descriptor_type(k), count[k] * rounds};
+    VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dp.maxSets = kStepCount * rounds;
+    dp.poolSizeCount = kinds;
+    dp.pPoolSizes = sizes.data();
+    if (!ok(vkCreateDescriptorPool(device, &dp, nullptr, &g.pool), "vkCreateDescriptorPool", why)) return fail();
+    std::array<VkDescriptorSetLayout, kStepCount> layouts;
+    for (uint32_t i = 0; i < kStepCount; ++i) layouts[i] = g.passes[kSteps[i].pass].set_layout;
+    for (Slot& s : g.slots)
+        for (auto& sets : s.sets) {
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = g.pool;
+            ai.descriptorSetCount = kStepCount;
+            ai.pSetLayouts = layouts.data();
+            if (!ok(vkAllocateDescriptorSets(device, &ai, sets.data()), "vkAllocateDescriptorSets", why)) return fail();
+        }
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = g.slots.size() * kCbCount * kCbBytes;
+    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (!ok(vkCreateBuffer(device, &bi, nullptr, &g.ubo), "vkCreateBuffer", why)) return fail();
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(device, g.ubo, &req);
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!ok(vkAllocateMemory(device, &alloc, nullptr, &g.ubo_memory), "vkAllocateMemory", why)) return fail();
+    if (!ok(vkBindBufferMemory(device, g.ubo, g.ubo_memory, 0), "vkBindBufferMemory", why)) return fail();
+    void* p = nullptr;
+    if (!ok(vkMapMemory(device, g.ubo_memory, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory", why)) return fail();
+    g.mapped = static_cast<uint8_t*>(p);
     g.ready = true;
     return true;
 }
@@ -938,20 +1031,19 @@ bool fsr3_fg_needs_images(const Fsr3FgInput& in) {
 
 bool fsr3_fg_record(VkCommandBuffer cmd, const Fsr3FgInput& in) {
     if (!g.ready || !in.w || !in.h || !in.render_w || !in.render_h || in.slot >= g.slots.size()) return false;
-    if (!usable(in.fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
+    if (in.fmt != g.storable) {
+        if (!usable(in.fmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return false;
+        g.storable = in.fmt;
+    }
     if (fsr3_fg_needs_images(in)) {
         if (!make_images(in.w, in.h, in.render_w, in.render_h, in.fmt)) {
             drop_images();
             return false;
         }
         create_constants(in);
-        bind_fixed();
+        write_sets();
     }
     g.cmd = cmd;
-    g.slot = &g.slots[in.slot];
-    g.failed = false;
-    vkResetDescriptorPool(g.device, g.slot->pool, 0);
-    g.slot->used = 0;
 
     // The caller's images, written by its passes, are read from here on.
     barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
@@ -997,15 +1089,20 @@ bool fsr3_fg_record(VkCommandBuffer cmd, const Fsr3FgInput& in) {
     ++g.dispatch_count;
     const bool hudless = in.hudless_v && in.hudless_v != in.with_hud_v;
 
-    prepare(in);
-    optical_flow(hudless ? in.hudless_v : in.with_hud_v, reset);
-    interpolate(in, reset, hudless);
+    // The optical flow's own reset covers its first frame too; its images swap each frame.
+    const bool odd = g.of_resource_frame & 1, flow_reset = reset || g.of_first;
+    g.of_first = false;
+    const Slot& slot = g.slots[in.slot];
+    const Spd render = spd_setup(in.render_w, in.render_h, -1), display = spd_setup(in.w, in.h, -1);
+    write_constants(in, g.mapped + in.slot * kCbCount * kCbBytes, flow_reset, reset, hudless, render, display);
+    write_outside(in, slot, odd, hudless);
+    run_passes(in, slot, in.slot, odd, flow_reset, reset, hudless, render, display);
+    g.of_resource_frame = (g.of_resource_frame + 1) % kOfQueuedFrames;
     // The output (and the caller's images) for what the caller does next.
     barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     g.cmd = VK_NULL_HANDLE;
-    g.slot = nullptr;
-    return !g.failed;
+    return true;
 }
 
 void fsr3_fg_release() {
@@ -1023,18 +1120,16 @@ void fsr3_fg_shutdown() {
         if (p.set_layout) vkDestroyDescriptorSetLayout(g.device, p.set_layout, nullptr);
         p = Pass{};
     }
-    for (Slot& s : g.slots) {
-        if (s.pool) vkDestroyDescriptorPool(g.device, s.pool, nullptr);
-        if (s.mapped) vkUnmapMemory(g.device, s.ubo_memory);
-        if (s.ubo) vkDestroyBuffer(g.device, s.ubo, nullptr);
-        if (s.ubo_memory) vkFreeMemory(g.device, s.ubo_memory, nullptr);
-    }
+    if (g.pool) vkDestroyDescriptorPool(g.device, g.pool, nullptr);
+    if (g.mapped) vkUnmapMemory(g.device, g.ubo_memory);
+    if (g.ubo) vkDestroyBuffer(g.device, g.ubo, nullptr);
+    if (g.ubo_memory) vkFreeMemory(g.device, g.ubo_memory, nullptr);
+    g.pool = VK_NULL_HANDLE, g.ubo = VK_NULL_HANDLE, g.ubo_memory = VK_NULL_HANDLE, g.mapped = nullptr;
+    g.storable = VK_FORMAT_UNDEFINED;
     g.slots.clear();
     if (g.point) vkDestroySampler(g.device, g.point, nullptr);
     if (g.linear) vkDestroySampler(g.device, g.linear, nullptr);
     g.point = g.linear = VK_NULL_HANDLE;
-    g.of_bind = {};
-    g.fi_bind = {};
     g.ready = false;
     g.device = VK_NULL_HANDLE;
 }

@@ -28,7 +28,7 @@ public:
     bool needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) const;
     bool make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h);
     // The motion vectors, into the motion image (left in GENERAL, the
-    // writes made visible to compute): `depth` the depth aspect's view, in
+    // writes made visible to compute and to colour attachments): `depth` the depth aspect's view, in
     // DEPTH_STENCIL_READ_ONLY_OPTIMAL or GENERAL as `depth_layout` says;
     // `rows` the reprojection, row major, render pixels (none: no motion).
     void motion(VkCommandBuffer cmd, uint32_t slot, VkImageView depth, VkImageLayout depth_layout, const float* rows, float jitter_x,
@@ -46,10 +46,14 @@ private:
         VkImageView view = VK_NULL_HANDLE;
         uint32_t width = 0, height = 0;
     };
+    bool make_pass();
     bool make(Image& im, VkFormat format, VkImageUsageFlags usage, uint32_t w, uint32_t h);
     void drop(Image& im);
 
     VkDevice device_ = VK_NULL_HANDLE;
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
+    uint32_t slots_ = 0;
+    bool pass_failed_ = false;
     VkPhysicalDeviceMemoryProperties memory_{};
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;

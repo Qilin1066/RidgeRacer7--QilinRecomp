@@ -354,6 +354,20 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
     }
 }
 
+// Whether a command may hold the RSX (gcm.hpp's rsx_hold_word), so that its header isn't yet reading on past a report before
+// it: a jump to itself, or a header whose methods reach NV406E_SEMAPHORE_ACQUIRE or the SEMAPHORE_OFFSET given just before
+// it. (The game's frames end with a label, an offset and an acquire: with the offset taken for reading on, the game could
+// let the RSX go and write over the acquire before it was read.)
+constexpr bool may_hold(uint32_t header, uint32_t at) {
+    if ((header & 0xe0000003u) == 0x20000000u) return (header & 0x1ffffffcu) == at;
+    if (header & 0xa0030003u) return false;  // (another jump, a call or return, or no command)
+    const uint32_t method = header & 0x1ffc, count = (header >> 18) & 0x7ff;
+    if (header & 0x40000000u) return method == 0x0064 || method == 0x0068;  // (all to the one method)
+    return method <= 0x0068 && 0x0064 < method + 4 * count;
+}
+static_assert(may_hold(1u << 18 | 0x0064, 0) && may_hold(1u << 18 | 0x0068, 0) && may_hold(0x20000100u, 0x100) && !may_hold(0x20000100u, 0) &&
+              !may_hold(1u << 18 | 0x006c, 0) && !may_hold(1u << 18 | 0x0050, 0) && !may_hold(0, 0));
+
 // Where the RSX finds what a draw reads: guest memory, and the mapping of its main memory (rsx_io_address: 0 where nothing
 // is mapped).
 struct GuestView {

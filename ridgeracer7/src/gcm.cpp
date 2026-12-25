@@ -537,6 +537,7 @@ uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono
 
 void rsx_reported() { g_hold.report(); }
 void rsx_reads_on() { g_hold.gone_on(); }
+void rsx_report_seen() { ReportPoll::done(); }
 void rsx_waits_mark(bool mark) { g_waits_mark.store(mark, std::memory_order_relaxed); }
 uint64_t rsx_waited_blank() { return g_rsx_blank.load(std::memory_order_relaxed); }
 void rsx_past_blank(uint64_t n) { past_blank(n); }

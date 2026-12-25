@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "gcm.hpp"
+#include "kernel_sched.hpp"
 #include "qilin/host/image.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/memory.hpp"
@@ -1188,7 +1189,6 @@ uint32_t guest_page_size() { return 4096; }
 void guest_protect(uint64_t, uint64_t, bool) {}
 void guest_protect_writes(uint64_t, uint64_t) {}
 uint32_t current_thread() { return 0; }
-void raise_frame_thread(const char*) {}
 }  // namespace rr7
 
 namespace {
@@ -1403,14 +1403,18 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
 //
 // Shaped like the game's worst measured (runs/w5on: 1,131 draws a flip): 16 passes over surfaces of two sizes, the
 // constants written before 815 draws, 259 of them with the values they had, a pipeline for about three draws, kept vertices
-// and indices, each draw's fragment constants patched in place by an inline transfer, then the flip, a label, and at the
-// next frame's start a semaphore the game lets go. A game's thread writes each frame's commands and what moves in it as
-// soon as the label of the last frame that used the same memory is there, over what was, so that a label written too soon,
-// or a draw read too late, gives another picture.
+// and indices, each draw's fragment constants patched in place by an inline transfer.
+//
+// Its commands are used as the game uses them (docs/runtime.md, "The RSX's holds and reports"): frames in turn in two
+// buffers, each ending with the flip, a label set to 1 and the same label acquired as 0, and then the word where the jump to
+// the next frame is to go. A game's thread sees the 1, writes that jump, moves put, makes the label 0 and at once writes
+// the frame after next over the buffer the RSX is still in the end of. Like the game's threads it is held back only by
+// Hold::catch_up, at what would be its call into the system. So a label written too soon, an acquire passed too soon or a
+// draw read too late reads another frame's words, and stops the test or gives another picture.
 constexpr uint32_t kRaceDraws = 1131, kRacePasses = 16, kRaceMoving = 40;
 constexpr uint32_t kRaceCommands = 4u << 20, kRaceWords = 12u << 20;  // in main memory: the two command buffers, the label and the semaphore
 constexpr uint32_t kRaceSurfaces = 32u << 20, kRaceMovingAt = 28u << 20;  // in the RSX's memory
-constexpr uint32_t kSemaphore = kIo + kRaceWords, kLabel = kSemaphore + 16;
+constexpr uint32_t kLabels = kIo + kRaceWords, kLabel = 16, kPut = kLabels + 64;  // (kLabel: its offset, 0x80 in the game)
 
 uint32_t race_vertices(uint32_t frame, uint32_t draw) {
     // (The first of each pass's draws move: vertices written each frame, in one of two places.)
@@ -1419,7 +1423,8 @@ uint32_t race_vertices(uint32_t frame, uint32_t draw) {
 }
 std::vector<uint32_t> race_commands(uint32_t frame) {
     Stream s;
-    s.method(0x0064, {0}), s.method(0x0068, {frame});  // NV406E: the game's semaphore, acquired
+    // (Frames of other lengths, as the game's are: a frame's end lies in the middle of another's commands.)
+    for (uint32_t i = 0; i < frame % 7 * 90; ++i) s.method(0x0100, {0x1b02u});
     s.method(0x0194, {0xFEED0000u, 0xFEED0000u});
     s.method(0x6188, {0xFEED0000u});
     s.method(0x0a20, {f(640.0f), f(360.0f), f(0.5f), f(0.0f), f(640.0f), f(-360.0f), f(0.5f), f(0.0f)});
@@ -1475,7 +1480,8 @@ std::vector<uint32_t> race_commands(uint32_t frame) {
         s.method(0x181c, {kIndices + d * 512, 0x10}), s.method(0x1808, {5}), s.method(0x1824, {(kIndicesPerDraw - 1) << 24}), s.method(0x1808, {0});
     }
     s.method(rr7::kMethodFlip, {0});
-    s.method(0x1d6c, {16}), s.method(0x1d70, {frame});  // the back end's label
+    s.method(0x1d6c, {kLabel}), s.method(0x1d70, {1});     // the back end's label...
+    s.method(0x0064, {kLabel}), s.method(0x0068, {0});  // ...and NV406E's acquire of it
     return s.words;
 }
 // The game's part of a frame: its vertices that move and its commands, written over an earlier frame's.
@@ -1497,12 +1503,13 @@ void atomic_store(uint32_t address, uint32_t value) {
     reinterpret_cast<std::atomic<uint32_t>*>(rr7::guest_memory() + address)->store(std::byteswap(value), std::memory_order_release);
 }
 
+rr7::Hold g_race_hold;
 // The RSX's side of it, in one thread or, handed to a render thread (rsx_render_thread.hpp), two: as rsx.cpp has them.
 struct RaceActs {
     bool trace = false;
     rr7::RsxState* s = nullptr;
     rr7::RsxRenderThread* render = nullptr;
-    bool waits = true;  // for the semaphore
+    bool waits = true, late = false;  // for the semaphore; and is then slow to go on
     rr7::Draw d;
     uint32_t semaphore = 0;
     uint64_t flip = 0;
@@ -1525,24 +1532,32 @@ struct RaceActs {
     }
     void method(uint32_t method, uint32_t argument, uint32_t) {
         switch (method) {
+        case 0x0100: return;
         case 0x0064: semaphore = argument; return;
         case 0x0068:
+            if (render) render->wait_reports();
+            if (!waits) return;
+            if (late) std::this_thread::sleep_for(std::chrono::microseconds(200));  // (the host took its core just here)
+            g_race_hold.begin(kLabels + semaphore, argument, true);
             if (render) render->kick(), render->read_on();
-            while (waits && atomic_word(kSemaphore + semaphore) < argument) std::this_thread::yield();  // (the game may be a frame ahead)
+            if (atomic_word(kLabels + semaphore) != argument) g_race_hold.blocked();
+            while (atomic_word(kLabels + semaphore) != argument) std::this_thread::yield();
+            if (late) std::this_thread::sleep_for(std::chrono::microseconds(200));  // (...or here)
             return;
         case 0x1d70:
             if (render) {
-                render->push_call(
+                render->push_report(
                     [](rr7::RsxRenderThread& thread, const rr7::RsxRenderThread::Args& a, uint64_t seq) {
                         rr7::renderer_flush("a label");
-                        thread.wait_read_on(seq);
+                        if (!thread.wait_read_on(seq)) g_race_hold.report();
                         atomic_store(a[0], a[1]);
                     },
-                    {kSemaphore + (*s)[0x1d6c], argument});
+                    {kLabels + (*s)[0x1d6c], argument});
                 return;
             }
             rr7::renderer_flush("a label");
-            atomic_store(kSemaphore + (*s)[0x1d6c], argument);
+            g_race_hold.report();
+            atomic_store(kLabels + (*s)[0x1d6c], argument);
             return;
         case rr7::kMethodFlip:
             if (render) {
@@ -1569,29 +1584,46 @@ struct RaceActs {
         }
     }
 };
-void race_run(RaceActs& acts, uint32_t frame, uint32_t bytes) {
-    const uint8_t* const m = rr7::guest_memory() + kIo + (frame % 2) * kRaceCommands;
-    for (uint32_t at = 0; at < bytes;) {
-        const uint32_t header = rr7::load_be32(m + at), count = (header >> 18) & 0x7ff;
+// The command at `at` run; where the next one is.
+uint32_t race_step(RaceActs& acts, uint32_t at) {
+    const uint8_t* const m = rr7::guest_memory() + kIo;
+    const uint32_t header = rr7::load_be32(m + at), count = (header >> 18) & 0x7ff;
+    if (!rr7::may_hold(header, at)) {
+        g_race_hold.gone_on();
         if (acts.render) acts.render->read_on();
-        rr7::run_command(*acts.s, header & 0xfffc, count, (header & 0x40000000u) != 0, m + at + 4, at, acts);
-        at += 4 + 4 * count;
     }
+    if ((header & 0xe0000003u) == 0x20000000u) return header & 0x1ffffffcu;
+    if (header & 0xa0030003u) qilin::rt::fatal("the race's stream has the word %08x at %08x, which is no command: another frame's", header, at);
+    rr7::run_command(*acts.s, header & 0xfffc, count, (header & 0x40000000u) != 0, m + at + 4, at, acts);
+    return at + 4 + 4 * count;
+}
+constexpr uint32_t race_buffer(uint32_t frame) { return frame % 2 * kRaceCommands; }
+void race_run(RaceActs& acts, uint32_t frame, uint32_t bytes) {
+    for (uint32_t at = race_buffer(frame); at < race_buffer(frame) + bytes;) at = race_step(acts, at);
 }
 // Frames [from, to), the game's thread writing them as the RSX runs them; the digest of what the GPU is given.
-uint64_t race_frames(rr7::RsxState& s, uint32_t from, uint32_t to, bool split) {
+uint64_t race_frames(rr7::RsxState& s, uint32_t from, uint32_t to, bool split, bool late) {
     g_digest = 0xcbf29ce484222325ull;
-    std::array<std::atomic<uint32_t>, 2> bytes{};
-    atomic_store(kLabel, from - 1), atomic_store(kSemaphore, from - 1);
-    std::thread game([&] {
+    // (The RSX held after the frame before the first, at the end of its buffer.)
+    uint32_t get = race_buffer(from + 1) + kRaceCommands - 64;
+    atomic_store(kLabels + kLabel, 1), atomic_store(kPut, get);
+    std::atomic<bool> over{false};
+    std::thread game([&, end = get]() mutable {
+        const auto released = [] { while (atomic_word(kLabels + kLabel) == 0) std::this_thread::yield(); };
         for (uint32_t frame = from; frame < to; ++frame) {
-            while (atomic_word(kLabel) + 2 < frame) std::this_thread::yield();
-            bytes[frame % 2] = race_write(frame);
-            atomic_store(kSemaphore, frame);
+            const uint32_t bytes = race_write(frame);
+            released();
+            put_be32(rr7::guest_memory() + kIo + end, 0x20000000u | race_buffer(frame));
+            end = race_buffer(frame) + bytes;
+            atomic_store(kPut, end), atomic_store(kLabels + kLabel, 0);
+            g_race_hold.catch_up([](uint32_t address) { return atomic_word(address); }, [] {});
         }
+        released();
+        over = true;
+        atomic_store(kLabels + kLabel, 0);
     });
     RaceActs acts;
-    acts.s = &s;
+    acts.s = &s, acts.late = late;
     const auto render = split ? std::make_unique<rr7::RsxRenderThread>() : nullptr;
     std::thread drawing;
     if (split) {
@@ -1599,13 +1631,17 @@ uint64_t race_frames(rr7::RsxState& s, uint32_t from, uint32_t to, bool split) {
         acts.render = render.get();
         drawing = std::thread([&] { render->run(rr7::guest_memory()); });
     }
-    for (uint32_t frame = from; frame < to; ++frame) {
-        // (Its first two commands are the acquire: before it the frame's length, like put, isn't there.)
-        while (atomic_word(kSemaphore) < frame) {
-            if (acts.render) acts.render->kick(), acts.render->read_on();
-            std::this_thread::yield();
+    for (;;) {
+        const uint32_t put = atomic_word(kPut);
+        if (get == put) {
+            g_race_hold.gone_on();
+            if (render) render->kick(), render->read_on();
+            if (over) break;
+            // (Out of commands, it looks again only so often: rsx_wait_word parks a millisecond at a time.)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
         }
-        race_run(acts, frame, bytes[frame % 2]);
+        while (get != put) get = race_step(acts, get);
     }
     if (split) render->stop(), drawing.join();
     game.join();
@@ -1659,14 +1695,14 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
                 for (const uint32_t w : race_instruction(p, i)) rr7::run_method(s, 0x0b80, w, 0, upload);
         }
     }
-    race_frames(s, 2, 8, false);  // (for the caches: textures decoded, pipelines made, vertices kept)
+    race_frames(s, 2, 8, false, false);  // (for the caches: textures decoded, pipelines made, vertices kept)
     const auto start = std::make_unique<rr7::RsxState>(s);
-    const uint64_t one = race_frames(s, 8, 14, false);
+    const uint64_t one = race_frames(s, 8, 14, false, false);
     std::printf("a race's frames: digest %016llx\n", static_cast<unsigned long long>(one));
     for (uint32_t i = 0; i < repeats; ++i)
         for (const bool split : {true, false}) {
             s = *start;
-            const uint64_t again = race_frames(s, 8, 14, split);
+            const uint64_t again = race_frames(s, 8, 14, split, i % 2 != 0);
             if (again != one)
                 return std::fprintf(stderr, "a race's frames in %s, time %u: digest %016llx, not %016llx\n", split ? "two threads" : "one thread", i,
                                     static_cast<unsigned long long>(again), static_cast<unsigned long long>(one)), false;

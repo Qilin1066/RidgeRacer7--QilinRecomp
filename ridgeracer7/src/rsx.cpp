@@ -96,9 +96,8 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 // rest in their order (rsx_render_thread.hpp, with why that is safe), so that the commands of one draw are read while the one
 // before is recorded. A race's frame was 8 ms of one thread, some 3 of them reading commands and gathering draws.
 //
-// On by itself where there are processors enough for both (split_by_processors), but on phones and tablets, whose
-// processors aren't alike and share their heat. A development aid: RR7_RSX_SPLIT=0 keeps one thread, RR7_RSX_SPLIT=1 has
-// two. Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
+// One thread unless RR7_RSX_SPLIT=1 asks for two (a development aid): in its first run in the game, two stopped it in the
+// menus. Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
 //
 // (Before, the render thread was handed whole constants and copies of what a draw reads, the commands' thread wrote inline
 // transfers itself, and waited at each label for the render thread to finish: that lost, 47 to 57 flips a second where one
@@ -106,12 +105,8 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 RsxRenderThread g_render;
 bool two_threads_wanted() {
     if (g_survey || std::getenv("RR7_DRAWLOG")) return false;
-    if (const char* const split = std::getenv("RR7_RSX_SPLIT"); split && *split) return std::strcmp(split, "0") != 0;
-#if defined(__ANDROID__) || defined(QILIN_IOS)
-    return false;
-#else
-    return split_by_processors(std::thread::hardware_concurrency());
-#endif
+    const char* const split = std::getenv("RR7_RSX_SPLIT");
+    return split && std::strcmp(split, "1") == 0;
 }
 
 // A development aid: RR7_DRAWLOG=<n> logs every draw, clear and flip of the frame after the nth flip, in one line each;
@@ -620,15 +615,6 @@ void late_after_hold() {
     if (late > 0) std::this_thread::sleep_for(std::chrono::microseconds(late));
 }
 
-// Whether a command may hold the RSX (gcm.hpp's rsx_hold_word): a jump to itself, or a header whose methods reach
-// NV406E_SEMAPHORE_ACQUIRE.
-bool may_hold(uint32_t header, uint32_t at) {
-    if ((header & 0xe0000003u) == 0x20000000u) return (header & 0x1ffffffcu) == at;
-    if (header & 0xa0030003u) return false;  // (another jump, a call or return, or no command)
-    const uint32_t method = header & 0x1ffc, count = (header >> 18) & 0x7ff;
-    return (header & 0x40000000u) ? method == 0x0068 : method <= 0x0068 && 0x0068 < method + 4 * count;
-}
-
 // A word the game may act on as soon as it is written (a label, the reference): after everything before it is drawn
 // and flushed (renderer.hpp), and (gcm.hpp's Hold) only once the RSX has read on past it.
 enum class Report : uint32_t { reference, release, back_end, texture_read };
@@ -642,11 +628,15 @@ void report(Report what, uint32_t address, uint32_t value) {
         if (label) trace::note(trace::Kind::Label, address, value);
         return;
     }
-    g_render.push_call(
+    g_render.push_report(
         [](RsxRenderThread& thread, const RsxRenderThread::Args& a, uint64_t seq) {
             renderer_flush(kReports[a[0]]);
-            thread.wait_read_on(seq);  // (gone on past it, as the Hold has it: no report outstanding)
+            // (Read on past it: no report outstanding, as the Hold has it. Else the commands' thread is asleep at a hold until
+            // this is done, and the report is outstanding until it begins that.)
+            const bool past = thread.wait_read_on(seq);
+            if (!past) rsx_reported();
             store32(a[1], a[2]);
+            if (past) rsx_report_seen();
             if (a[0] != static_cast<uint32_t>(Report::reference)) trace::note(trace::Kind::Label, a[1], a[2]);
         },
         {static_cast<uint32_t>(what), address, value});
@@ -722,6 +712,7 @@ void act(uint32_t method, uint32_t argument, uint32_t at) {
         return;
     case 0x0068:  // NV406E_SEMAPHORE_ACQUIRE: wait until the game has made it this value
         flush_before_hold();
+        if (g_render.on) g_render.wait_reports();  // (the word may be one of them, and not yet written: rsx_render_thread.hpp)
         timed(g_times.wait_label_ns, trace::kRsxLabel, [&] {
             return rsx_hold_word(label_address(r.label, at), argument, true, std::chrono::steady_clock::now(), std::chrono::steady_clock::time_point::max(), hold_begun);
         });
@@ -889,10 +880,11 @@ void serve() {
             rsx_reads_on();  // (past a hold or report: the game may write over what came before, gcm.hpp)
             if (g_render.on) g_render.read_on();  // (a hold says so itself, once it is begun: hold_begun)
         }
-        // A zero word where a jump lands: the game's trampoline (it ends each frame's commands with a jump to 0x1b00,
-        // and writes there a jump on to the next frame's) not yet visible to this thread, though put has moved past it.
-        // Executed, its zeroes run on as no-ops through whatever memory follows. It is waited for, a while: what it
-        // becomes, and after how long, are logged (the first 20), and if it stays zero it is run as it is.
+        // A zero word where a jump lands: no command the game makes. The jump was none either: the RSX ran past the end of a
+        // frame and read words of another being written there (0x1b02, a polygon mode, is a call to 0x1b00). Seen when nothing
+        // held it at the end (Hold, and rsx_render_thread.hpp). Its zeroes would run on as no-ops through whatever follows: it
+        // is waited for, a while, in case it is a jump's target not yet written; what it becomes, and after how long, are
+        // logged (the first 20), and if it stays zero it is run as it is.
         if (header == 0 && after_transfer) {
             before_wait();
             const auto from = std::chrono::steady_clock::now();

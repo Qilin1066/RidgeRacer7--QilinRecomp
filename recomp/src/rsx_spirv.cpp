@@ -47,6 +47,9 @@ struct Condition {
     std::array<uint32_t, 4> holds{};
 };
 
+// (The same program gives the same words whatever compiler built this: C++ leaves the order of a call's arguments open, so
+// no two of them write to the module; those in braces are taken in turn. ridgeracer7_shader_forms_test holds a digest.)
+//
 // What the two translations share: the module, its common types, and the arithmetic. A register is its four components,
 // each wherever it was computed: a move, a swizzle or a masked write computes nothing, an operation is written for the
 // components its mask asks for (once where several are the same), and what the driver's compiler gets is short.
@@ -165,6 +168,8 @@ struct Common {
         return v;
     }
     uint32_t value(const Operand& o, size_t n) { return value(o, std::span(o.lane).first(n)); }
+    // (Its operands in an array: read one after the other.)
+    uint32_t dot(const std::array<Operand, 2>& o, size_t n) { return dot(o[0], o[1], n); }
     uint32_t dot(const Operand& a, const Operand& c, size_t n) { return op(OpDot, 1, {value(a, n), value(c, n)}); }
 
     // What an operation does to what is known of its operands: nothing is known of the result; it is one of the operands'
@@ -320,7 +325,7 @@ public:
             if (in.index_input) refuse(std::format("instruction {} indexes its input", i));
             if (in.sca_op == kScaBra) {
                 branches = true;
-                if (in.cond_test && (in.cond_swizzle[1] != in.cond_swizzle[0] || in.cond_swizzle[2] != in.cond_swizzle[0] || in.cond_swizzle[3] != in.cond_swizzle[0]))
+                if (in.cond != 7 && in.cond != 0 && (in.cond_swizzle[1] != in.cond_swizzle[0] || in.cond_swizzle[2] != in.cond_swizzle[0] || in.cond_swizzle[3] != in.cond_swizzle[0]))
                     refuse(std::format("instruction {}: a branch on the condition codes of more than one component", i));
                 if (in.branch_target >= insns_.size()) refuse(std::format("instruction {}: a branch to {}, past the program's end", i, in.branch_target));
             }
@@ -496,9 +501,9 @@ private:
         return position();
     }
 
-    // Whether an instruction may branch, and whether it always does.
-    static bool may_branch(const VpInsn& in) { return in.sca_op == kScaBra && !(in.cond_test && in.cond == 0); }
-    static bool always_branches(const VpInsn& in) { return may_branch(in) && (!in.cond_test || in.cond == 7); }
+    // Whether an instruction may branch, and whether it always does: by its condition alone (rsx_program.hpp: `cond`).
+    static bool may_branch(const VpInsn& in) { return in.sca_op == kScaBra && in.cond != 0; }
+    static bool always_branches(const VpInsn& in) { return may_branch(in) && in.cond == 7; }
     // The condition of a branch, once its instruction has run: a bool.
     uint32_t taken(const VpInsn& in) { return test(in.cond, in.cond_swizzle, 8, cc_[in.cond_reg1 ? 1 : 0]).holds[0]; }
 
@@ -727,8 +732,8 @@ private:
             const std::array<Operand, 3> o{source(in, 0), source(in, 1), source(in, 2)};
             return each(in.vec_mask, o, Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) { return op(OpFAdd, n, {op(OpFMul, n, {v[0], v[1]}), v[2]}); });
         }
-        case kVecDp3: return same(dot(source(in, 0), source(in, 1), 3));
-        case kVecDp4: return same(dot(source(in, 0), source(in, 1), 4));
+        case kVecDp3: return same(dot({source(in, 0), source(in, 1)}, 3));
+        case kVecDp4: return same(dot({source(in, 0), source(in, 1)}, 4));
         case kVecDph: {
             const Operand a = source(in, 0), c = source(in, 1);
             return same(op(OpFAdd, 1, {dot(a, c, 3), value(c, std::span(c.lane).subspan(3))}));
@@ -1088,8 +1093,8 @@ private:
             r = each(mask, o, Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) { return op(OpFAdd, n, {op(OpFMul, n, {v[0], v[1]}), v[2]}); });
             break;
         }
-        case kFpDp3: r = same(dot(source(in, 0, slot), source(in, 1, slot), 3)); break;
-        case kFpDp4: r = same(dot(source(in, 0, slot), source(in, 1, slot), 4)); break;
+        case kFpDp3: r = same(dot({source(in, 0, slot), source(in, 1, slot)}, 3)); break;
+        case kFpDp4: r = same(dot({source(in, 0, slot), source(in, 1, slot)}, 4)); break;
         case kFpMin: r = two(Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMin, n, {a, c}); }); break;
         case kFpMax: r = two(Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMax, n, {a, c}); }); break;
         case kFpSlt: r = comparison(OpFOrdLessThan); break;

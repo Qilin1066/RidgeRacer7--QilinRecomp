@@ -2,13 +2,16 @@
 // given to this machine's Vulkan driver: a shader module for each, and a
 // graphics pipeline for each vertex program with a fragment program, and
 // for each fragment program with a vertex program that writes what it
-// reads. A driver that takes them is a check independent of the SPIR-V
+// reads: general and specialised (no alpha test, never a wider picture), as
+// the renderer makes both. How long the pipelines took is said. A driver that takes them is a check independent of the SPIR-V
 // writer; it is not a proof (no driver checks everything).
 //
 // Built only with the lifted code (-DQILIN_GEN_DIR), as the shaders are
 // derived from the game. Exit 0 if all were taken, 1 otherwise, 77 if
 // there is no Vulkan 1.3 device (checked before one is made).
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <vector>
 
@@ -130,11 +133,18 @@ int main() {
         if (form & 2) outputs |= (inputs & 6) << 2;
         return outputs;
     };
+    // The renderer's specialised pipelines (renderer_pipelines.hpp's kKeySpecial): the vertex programs' constant 6 and the
+    // fragment programs' 0, both false.
+    static constexpr VkBool32 kOff = VK_FALSE;
+    static constexpr VkSpecializationMapEntry kNeverWide{6, 0, sizeof kOff}, kNoAlphaTest{0, 0, sizeof kOff};
+    static constexpr VkSpecializationInfo kVertexSpecial{1, &kNeverWide, sizeof kOff, &kOff}, kFragmentSpecial{1, &kNoAlphaTest, sizeof kOff, &kOff};
+    std::chrono::steady_clock::duration took[2]{};  // making the general ones, and the specialised
     // A pipeline of vertex program v and fragment program f, in the forms given (0 the plain ones).
-    const auto pipeline = [&](size_t v, size_t f, unsigned v_form, unsigned f_form) {
+    const auto pipeline = [&](size_t v, size_t f, unsigned v_form, unsigned f_form, bool special) {
         VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = v_form ? forms[v][v_form] : modules[v], stages[0].pName = "main";
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = f_form ? forms[f][f_form] : modules[f], stages[1].pName = "main";
+        if (special) stages[0].pSpecializationInfo = &kVertexSpecial, stages[1].pSpecializationInfo = &kFragmentSpecial;
         std::vector<VkVertexInputAttributeDescription> attributes;
         std::vector<VkVertexInputBindingDescription> bindings;
         for (uint32_t a = 0; a < 16; ++a)
@@ -170,7 +180,9 @@ int main() {
         info.pRasterizationState = &raster, info.pMultisampleState = &multisample, info.pColorBlendState = &blending, info.pDynamicState = &dynamic;
         info.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
+        const auto from = std::chrono::steady_clock::now();
         const VkResult r = vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, &p);
+        took[special] += std::chrono::steady_clock::now() - from;
         if (p) vkDestroyPipeline(gpu.device, p, nullptr);
         return r == VK_SUCCESS;
     };
@@ -200,15 +212,19 @@ int main() {
                 std::printf("  no partner for the %s program at %08x in its form %u\n", s.vertex ? "vertex" : "fragment", s.address, n);
                 continue;
             }
-            ++pipelines;
-            if (!(s.vertex ? pipeline(i, partner, n, 0) : pipeline(partner, i, 0, n))) {
-                std::printf("  the driver refuses a pipeline with the %s program at %08x in its form %u\n", s.vertex ? "vertex" : "fragment", s.address, n);
+            for (const bool special : {false, true}) {
+                ++pipelines;
+                if (s.vertex ? pipeline(i, partner, n, 0, special) : pipeline(partner, i, 0, n, special)) continue;
+                std::printf("  the driver refuses a %s pipeline with the %s program at %08x in its form %u\n", special ? "specialised" : "general", s.vertex ? "vertex" : "fragment",
+                            s.address, n);
                 ++bad_pipelines;
             }
         }
     }
     std::printf("shader check: %zu modules and %zu other forms, %zu refused; %zu pipelines, %zu refused\n", rt::kTranslatedShaderCount, form_count, bad_modules,
                 pipelines, bad_pipelines);
+    const auto ms = [](std::chrono::steady_clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    std::printf("shader check: the general pipelines took %.0f ms to make, the specialised %.0f\n", ms(took[0]), ms(took[1]));
     for (VkShaderModule m : modules)
         if (m) vkDestroyShaderModule(gpu.device, m, nullptr);
     for (const auto& f : forms)

@@ -383,7 +383,7 @@ inline std::array<Vec4, 17> run_vertex(const std::vector<qilin::rsx::VpInsn>& pr
         if (sca && !i.sca_result) write(temps[i.sca_temp & 31], s, i.sca_mask, true);
         if (sca && i.sca_result && i.dest != 0x1f) write(out[i.dest], s, i.sca_mask, true);
         if (i.cond_update && (vec || sca)) write(cc[i.cond_reg1], vec ? v : s, vec ? i.vec_mask : i.sca_mask, false);
-        if (i.sca_op == kScaBra && (!i.cond_test || holds(i.cond, cc[i.cond_reg1][i.cond_swizzle[0]]))) pc = i.branch_target;
+        if (i.sca_op == kScaBra && holds(i.cond, cc[i.cond_reg1][i.cond_swizzle[0]])) pc = i.branch_target;
         else if (i.last) return out;
         else ++pc;
     }

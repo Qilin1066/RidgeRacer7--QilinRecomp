@@ -472,9 +472,12 @@ void stub_vulkan() {
                 for (uint32_t k = 0; k < info.pDynamicState->dynamicStateCount; ++k) p.dynamic |= dynamic_bit(info.pDynamicState->pDynamicStates[k]);
             for (uint32_t k = 0; k < info.stageCount && k < 2; ++k) {
                 p.modules[k] = info.pStages[k].module;
-                if (const VkSpecializationInfo* sp = info.pStages[k].pSpecializationInfo) {
+                // (The clip planes' tests. Not the constants a specialised pipeline is made by, rsx_spirv.hpp's 6 and a fragment
+                // program's 0: it draws what the general one does, which stands in for it until the worker has made it.)
+                if (const VkSpecializationInfo* sp = info.pStages[k].pSpecializationInfo; sp && k == 0) {
                     const auto* bytes = static_cast<const uint8_t*>(sp->pData);
-                    p.specialisation.insert(p.specialisation.end(), bytes, bytes + sp->dataSize);
+                    for (uint32_t n = 0; n < sp->mapEntryCount; ++n)
+                        if (const VkSpecializationMapEntry& e = sp->pMapEntries[n]; e.constantID < 6) p.specialisation.insert(p.specialisation.end(), bytes + e.offset, bytes + e.offset + e.size);
                 }
             }
             p.blend = info.pColorBlendState->pAttachments[0];

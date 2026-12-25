@@ -267,6 +267,12 @@ struct Random {
     float number() { return one_in(3) ? static_cast<float>(static_cast<int>(below(5)) - 2) : (static_cast<float>(below(4001)) - 2000.0f) / 1000.0f; }
 };
 
+// Every module the random programs below translate to, in one number: the compilers this is built with must agree on it.
+uint64_t digest = 0xcbf29ce484222325ull;
+void digest_module(const std::vector<uint32_t>& spirv) {
+    for (const uint32_t word : spirv) digest = (digest ^ word) * 0x100000001b3ull;
+}
+
 // An instruction's words, from the fields decode_vp reads.
 void encode(std::vector<uint8_t>& code, const VpInsn& in) {
     const auto raw = [](const VpSource& s) {
@@ -387,6 +393,7 @@ void check_vertex(Random& random, const std::vector<uint8_t>& code, const char* 
             as_said = false;
             break;
         }
+        digest_module(t->spirv);
         for (uint32_t run = 0; run < 6 && as_said; ++run) {
             shader_eval::Inputs in = any_inputs(random);
             in.push = {0.75f, -1.25f, 0.125f, 0.5f, 0.5f, 0.25f, run % 3 ? 0.25f : 0.0f, static_cast<float>(run % 4)};
@@ -423,7 +430,7 @@ void test_vertex_results() {
         VpInsn in;
         in.cond_swizzle.fill(static_cast<uint8_t>(second_code ? 0 : random.below(4)));
         in.vec_op = kVecNop, in.sca_op = kScaBra, in.vec_temp = 0x3f, in.dest = 0x1f, in.branch_target = to;
-        in.cond_test = true, in.cond = cond, in.cond_reg1 = second_code;
+        in.cond_test = random.one_in(2), in.cond = cond, in.cond_reg1 = second_code;  // (the test's bit is for writes: no part of a branch)
         return in;
     };
     const auto finish = [](std::vector<VpInsn>& program) {
@@ -441,7 +448,14 @@ void test_vertex_results() {
     for (uint32_t n = 0; n < 200 && failures < 5; ++n) {
         std::vector<VpInsn> program(8 + random.below(12));
         const auto size = static_cast<uint32_t>(program.size());
-        for (uint32_t i = 0; i < size; ++i) program[i] = i + 1 < size && random.one_in(4) ? branch(i + 1 + random.below(size - i - 1), random.below(8), false) : any_vertex(random);
+        for (uint32_t i = 0; i < size; ++i) {
+            if (i + 1 < size && random.one_in(4)) {
+                const uint32_t to = i + 1 + random.below(size - i - 1), cond = random.below(8);
+                program[i] = branch(to, cond, false);
+            } else {
+                program[i] = any_vertex(random);
+            }
+        }
         check_vertex(random, finish(program), "a vertex program with ifs", n);
     }
     // A loop of three turns (its counter R9.x, its test in the second condition code), an if in it and a way out.
@@ -474,7 +488,7 @@ void test_vertex_results() {
         some(3);
         program.push_back(counting(kVecAdd, 1));
         program[inner].branch_target = static_cast<uint32_t>(program.size()) - 1;
-        VpInsn test = counting(kVecSlt, 2);
+        VpInsn test = counting(kVecSlt, 2);  // (as the game's skinning has it, whose loop this is)
         test.vec_temp = 0x3f, test.cond_update = true, test.cond_reg1 = true;
         program.push_back(test);
         program.push_back(branch(start, 5, true));
@@ -539,6 +553,7 @@ void test_fragment_results() {
                 as_said = false;
                 break;
             }
+            digest_module(t->spirv);
             for (uint32_t run = 0; run < 8 && as_said; ++run) {
                 shader_eval::Inputs in = any_inputs(random);
                 in.front = run % 2 == 0 || form < 2;
@@ -578,6 +593,11 @@ int main() {
     test_motion();
     test_vertex_results();
     test_fragment_results();
+    // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give
+    // different ones have found two calls writing to a module in one call's arguments.)
+    constexpr uint64_t kDigest = 0x7c81f563da50feddull;
+    if (digest != kDigest) std::fprintf(stderr, "the modules' digest is %016llx\n", static_cast<unsigned long long>(digest));
+    CHECK(digest == kDigest);
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

@@ -151,6 +151,10 @@ inline double audio_rate_ratio(double smoothed_ms, double target_ms) {
     return 1.0 + std::clamp(0.004 * err, -0.005, 0.005);
 }
 
+// What a volume does to the samples put (AudioOut): `samples` of them at a steady gain of 0 to 1, each rounded to nearest
+// (ties to even).
+void scale_samples(const int16_t* from, int16_t* to, size_t samples, float gain);
+
 // ---- The threads that make sound ----
 enum class AudioThread {
     mixer,   // wakes on time and does little: the host's highest priority short of real time (and on Windows the

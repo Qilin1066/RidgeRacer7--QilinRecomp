@@ -16,6 +16,13 @@ cp -p "$src"/bin/clang-[0-9]*.exe "$dst/bin/"
 cp -p "$src"/bin/mingw32-common.cfg "$src"/bin/x86_64-*.cfg "$dst/bin/"   # the driver's defaults: libc++, compiler-rt, lld
 cp -rp "$src/include" "$dst/"
 find "$dst/include" -name '*.idl' -delete      # interface sources: headers made from them are kept
+# Windows' largest interfaces (browser controls, Direct3D, speech, video, automation), which lifted code, plain C++ over
+# the C library, includes nothing of: 25 MB of headers to download, unpack and list at every build.
+for f in activscp dbgeng d2d1 d3d comsvcs dwrite iads mfapi mfidl mfobjects mfreadwrite mfmediaengine mqoai mshtm msctf msxml oledb rtccore \
+         sapi5 shldisp strmif taskschd tapi3 tuner uiautomation wbemdisp wmp wmsdk xpsobjectmodel activdbg cdoex; do
+    rm -f "$dst/include/$f"*.h
+done
+rm -rf "$dst/include/ddk" "$dst/include/GL" "$dst/include/gdiplus"
 mkdir -p "$dst/x86_64-w64-mingw32"
 cp -rp "$src/x86_64-w64-mingw32/lib" "$dst/x86_64-w64-mingw32/"
 # The driver's resource folder, lib/clang/<version>: a release may hold more

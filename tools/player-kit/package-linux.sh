@@ -49,8 +49,12 @@ wrap() {
     printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
-wrap zig-cc "cc -mcpu=baseline -g0"  # (zig adds debug information of its own accord: a larger download)
-wrap zig-c++ "c++ -mcpu=baseline -g0"
+# (zig adds debug information of its own accord, a larger download, and on x86-64 a frame pointer to every function,
+# which Clang and GCC on their own leave out at -O2: a register less for the runtime.)
+frame=
+case $(uname -m) in x86_64|amd64) frame=" -fomit-frame-pointer" ;; esac
+wrap zig-cc "cc -mcpu=baseline -g0$frame"
+wrap zig-c++ "c++ -mcpu=baseline -g0$frame"
 wrap zig-ar ar
 wrap zig-ranlib ranlib
 
@@ -61,7 +65,8 @@ wrap zig-ranlib ranlib
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
-python3 "$here/check-kit-includes.py" "$pkg/kit/include"
+# (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the game again.)
+python3 "$here/check-kit-includes.py" --fill "$root/runtime/include" "$pkg/kit/include"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"

@@ -132,6 +132,7 @@ add_library(qilin_recomp STATIC
     recomp/src/disc_image.cpp
     recomp/src/identify.cpp
     recomp/src/lift.cpp
+    recomp/src/lift_files.cpp
     recomp/src/ppu.cpp
     recomp/src/shaders.cpp
     recomp/src/spu.cpp
@@ -162,7 +163,7 @@ target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
 # ---- The qilin tool ----
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_game qilin_recomp qilin_warnings)
+target_link_libraries(qilin PRIVATE qilin_game qilin_recomp qilin_warnings Threads::Threads)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -325,6 +326,11 @@ add_executable(qilin_native_copy_fault_test recomp/tests/native_copy_fault_test.
 target_link_libraries(qilin_native_copy_fault_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME qilin_native_copy_fault_test COMMAND qilin_native_copy_fault_test)
 set_tests_properties(qilin_native_copy_fault_test PROPERTIES SKIP_RETURN_CODE 77)
+# The files lifted code is laid out in, and the lift's threads (recomp/src/lift_files.hpp, parallel.hpp).
+add_executable(qilin_lift_files_test recomp/tests/lift_files_test.cpp)
+target_link_libraries(qilin_lift_files_test PRIVATE qilin_recomp qilin_warnings Threads::Threads)
+qilin_tool(qilin_lift_files_test)
+add_test(NAME qilin_lift_files_test COMMAND qilin_lift_files_test)
 # qilin identify, the players' launcher's check of their game folder (recomp/src/identify.hpp), on synthetic folders.
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
 target_include_directories(qilin_identify_test PRIVATE recomp/tests)
@@ -561,6 +567,8 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # The headers the downloads carry for the lifted code (tools/player-kit/check-kit-includes.py --fill).
+    add_test(NAME ridgeracer7_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/kit_headers_test.py)
 endif()
 
 # FreeType (the FreeType Licence), for the system's font library, which is built on it on the console
@@ -867,7 +875,7 @@ endif()
 #   kit/lib/libridgeracer7_libs.a  what it links: the machine and the settings menu, the host layer, the runtime, the
 #                                  game's files' readers, volk, Dear ImGui, SDL3, FreeType and FFmpeg's libavcodec
 #   kit/lib/icon.o                 (Windows) the game's icon
-#   kit/include/                   the runtime's headers, which the lifted code includes
+#   kit/include/                   the runtime's headers the lifted code includes (check-kit-includes.py --fill)
 #   kit/qilin                      the recompiler (identify, lift, shaders)
 #   kit/build-flags.txt            how the launcher (tools/player-kit/launcher, build.cpp) compiles and links the code
 #                                  `qilin lift` and `qilin shaders` make from the player's own EBOOT.elf
@@ -876,7 +884,9 @@ endif()
 # (package-macos.sh, tools/player-kit/macos.cmake).
 # What the lifted code is compiled with, in build-flags.txt: as the game's own build compiles it (cmake/toolchain.cmake:
 # -O2, no contraction, SSSE3 on x86-64), with no warnings. The launcher adds -Igen and this computer's processor.
-set(kit_lifted_options -ffp-contract=off)
+# No debug information: zig, the Linux download's compiler, adds it of its own accord, and the player's build took a
+# quarter to a third longer for it, twice the memory and objects seven times the size (docs/toolchain.md).
+set(kit_lifted_options -ffp-contract=off -g0)
 if(QILIN_FP_EXACT)
     list(APPEND kit_lifted_options -DQILIN_FP_EXACT=1)
 endif()
@@ -948,6 +958,11 @@ if(QILIN_PLAYER_KIT)
             set(kit_system_libraries -lm -ldl -lpthread -lrt)
             set(kit_ldflags "-O2")
             set(kit_icon "")
+            # (zig keeps a frame pointer in every function on x86-64, where Clang and GCC on their own keep none at -O2: a
+            # register less for the lifted code, and three instructions more in each of its 14,000 functions.)
+            if(QILIN_X86_64)
+                string(APPEND lifted_text " -fomit-frame-pointer")
+            endif()
             # For the player's processor: x86-64's -march, ARM's -mcpu.
             if(QILIN_ARM64)
                 set(kit_native "native = -mcpu=native\n")
@@ -988,8 +1003,7 @@ if(QILIN_PLAYER_KIT)
         install(FILES "${kit_runtime}" "${kit_archive}" DESTINATION kit/lib COMPONENT ridgeracer7)
         install(FILES "${CMAKE_BINARY_DIR}/kit/build-flags.txt" DESTINATION kit COMPONENT ridgeracer7)
     endif()
-    # What the lifted code includes.
-    install(DIRECTORY runtime/include/qilin DESTINATION kit/include COMPONENT ridgeracer7)
+    # (kit/include, the headers the lifted code reads, is check-kit-includes.py --fill's, called by the packaging scripts.)
 endif()
 
 # ---- The differential test of the lifter ----

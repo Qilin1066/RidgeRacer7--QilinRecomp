@@ -277,8 +277,10 @@ final class DeviceBuild {
             ObjectCache cache, Consumer<String> progress) throws IOException, InterruptedException {
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
+        // (Hidden: the game's 14,000 functions are the library's own. Visible, each was in its table of names for the
+        // system to look through, and a call from one file to another went by way of a stub that loads the address.)
         List<String> flags = new ArrayList<>(List.of("--target=" + PLATFORM,
-            "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc"));
+            "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-fvisibility=hidden", "-ffp-contract=off", "-w", "-nostdinc"));
         flags.addAll(DeviceRecipe.compilerFlags());
         List<String> common = new ArrayList<>(flags);
         if (cache != null) {
@@ -374,7 +376,9 @@ final class DeviceBuild {
         Path apiLib = kit.resolve(API_LIB);
         Path output = stage.resolve("libmain.so");
         List<String> link = new ArrayList<>(List.of(clang, "ld.lld", "-m", X86_64 ? "elf_x86_64" : "aarch64linux",
-            "-shared", "--no-undefined", "--eh-frame-hdr"));
+            "-shared", "--no-undefined", "--eh-frame-hdr",
+            // (The runtime's calls to itself go straight there too: nothing else in the process defines its names.)
+            "-Bsymbolic"));
         if (!X86_64) link.add("--fix-cortex-a53-843419");
         link.addAll(List.of("-z", "now", "-z", "relro", "-z", "max-page-size=16384", "-soname", "libmain.so",
             "-o", output.toString(), apiLib.resolve("crtbegin_so.o").toString()));

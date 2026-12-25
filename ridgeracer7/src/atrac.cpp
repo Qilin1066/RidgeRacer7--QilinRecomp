@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "pcm_pack.hpp"
 #include "qilin/rt/report.hpp"
 
 extern "C" {
@@ -533,15 +534,14 @@ void cellAtracDecode(Cpu& c) {
         for (int k = 0; k < channels; ++k) from[k] = k;
         // (FFmpeg's 5.1 planes are L, R, C, LFE, Ls, Rs: film.cpp)
         if (channels == 6) from[1] = 2, from[2] = 1, from[3] = 4, from[4] = 5, from[5] = 3;
-        for (int i = 0; i < decoded->nb_samples; ++i) {
-            const uint64_t t = first + static_cast<uint64_t>(i);
-            if (t < keep_from || t >= keep_to) continue;
-            for (int k = 0; k < channels; ++k) {
-                const uint32_t v = std::bit_cast<uint32_t>(reinterpret_cast<const float*>(decoded->extended_data[from[k]])[i]);
-                store32(out + (written * static_cast<uint32_t>(channels) + static_cast<uint32_t>(k)) * 4, v);
-            }
-            ++written;
-        }
+        // The samples this pass keeps, a run within the frame.
+        const uint64_t samples = static_cast<uint64_t>(decoded->nb_samples);
+        const uint64_t begin = std::min(samples, keep_from > first ? keep_from - first : 0);
+        const uint64_t stop = std::max(begin, std::min(samples, keep_to > first ? keep_to - first : 0));
+        const float* planes[8];
+        for (int k = 0; k < channels; ++k) planes[k] = reinterpret_cast<const float*>(decoded->extended_data[from[k]]) + begin;
+        audio::pack_pcm(planes, channels, static_cast<size_t>(stop - begin), guest_memory() + out + size_t{written} * static_cast<size_t>(channels) * 4);
+        written += static_cast<uint32_t>(stop - begin);
     }
     if (!layout_valid || (received != AVERROR(EAGAIN) && received != AVERROR_EOF))
         log_failure(a, static_cast<uint32_t>(c.r[3]), layout_valid ? "not decoded" : "decoded in another layout", layout_valid ? received : AVERROR_INVALIDDATA);

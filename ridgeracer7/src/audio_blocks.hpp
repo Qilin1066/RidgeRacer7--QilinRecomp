@@ -18,6 +18,9 @@
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define RR7_AUDIO_NEON 1
 #endif
 
 #if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
@@ -150,6 +153,37 @@ inline void mix_packed(const uint8_t* block, uint32_t channels, float level, dou
 }
 #endif
 
+#if defined(RR7_AUDIO_NEON)
+// Four samples in the host's order, those not finite as 0.
+inline float32x4_t read_audio_samples(const uint8_t* block) {
+    const uint32x4_t native = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block)));
+    const uint32x4_t exponent = vdupq_n_u32(0x7f800000);
+    return vreinterpretq_f32_u32(vbicq_u32(native, vceqq_u32(vandq_u32(native, exponent), exponent)));
+}
+// The same sums as mix_channels, in the same order, left and right at once.
+template <bool add>
+inline void mix_neon(const uint8_t* block, uint32_t channels, float level, double* mix) {
+    const auto store = [&](uint32_t frame, float64x2_t stereo) {
+        const float64x2_t was = add ? vld1q_f64(mix + 2 * frame) : vdupq_n_f64(0.0);
+        vst1q_f64(mix + 2 * frame, vaddq_f64(was, vmulq_n_f64(stereo, level)));
+    };
+    if (channels == 2) {
+        for (uint32_t i = 0; i < kBlockSamples; i += 2) {
+            const float32x4_t samples = read_audio_samples(block + size_t{i} * 8);
+            store(i, vcvt_f64_f32(vget_low_f32(samples)));
+            store(i + 1, vcvt_high_f64_f32(samples));
+        }
+    } else if (channels == 8) {
+        for (uint32_t i = 0; i < kBlockSamples; ++i) {
+            const float32x4_t front = read_audio_samples(block + size_t{i} * 32), sides = read_audio_samples(block + size_t{i} * 32 + 16);
+            const float64x2_t centre = vmulq_n_f64(vcvt_f64_f32(vdup_laneq_f32(front, 2)), kMinus3dB);
+            const float64x2_t surround = vmulq_n_f64(vaddq_f64(vcvt_f64_f32(vget_low_f32(sides)), vcvt_high_f64_f32(sides)), kMinus3dB);
+            store(i, vaddq_f64(vaddq_f64(vcvt_f64_f32(vget_low_f32(front)), centre), surround));
+        }
+    }
+}
+#endif
+
 // The first audible port can write every sample before later ports add to the mix.
 template <bool add = true>
 inline void mix_block(const uint8_t* block, uint32_t channels, float level, double* mix) {
@@ -165,6 +199,8 @@ inline void mix_block(const uint8_t* block, uint32_t channels, float level, doub
     else mix_packed<add, false>(block, channels, level, mix);
 #elif defined(__SSE2__) || defined(_M_X64)
     mix_packed<add, false>(block, channels, level, mix);
+#elif defined(RR7_AUDIO_NEON)
+    mix_neon<add>(block, channels, level, mix);
 #else
     if (channels == 2) mix_channels<2, add>(block, level, mix);
     else if (channels == 8) mix_channels<8, add>(block, level, mix);
@@ -240,6 +276,31 @@ inline uint32_t convert_s16_sse2(const double* mix, int16_t* out, size_t frames)
 }
 #endif
 
+#if defined(RR7_AUDIO_NEON)
+// convert_s16 four samples at once (its rounding, ties away from zero, is one instruction here).
+template <int ramp>
+inline uint32_t convert_s16_neon(const double* mix, int16_t* out, size_t frames) {
+    const float64x2_t one = vdupq_n_f64(1.0);
+    uint64x2_t over = vdupq_n_u64(0);  // (each sample past full scale takes 1 off its lane)
+    const auto limited = [&](size_t frame) {
+        float64x2_t v = vld1q_f64(mix + 2 * frame);
+        if constexpr (ramp != 0) v = vmulq_n_f64(v, fade_gain<ramp>(frame, frames));
+        const uint64x2_t within = vcleq_f64(vabsq_f64(v), one);  // (not so for a NaN)
+        over = vaddq_u64(over, vreinterpretq_u64_u32(vmvnq_u32(vreinterpretq_u32_u64(within))));
+        const float64x2_t ordered = vreinterpretq_f64_u64(vandq_u64(vreinterpretq_u64_f64(v), vceqq_f64(v, v)));
+        return vcvt_f32_f64(vmaxq_f64(vminq_f64(ordered, one), vnegq_f64(one)));
+    };
+    size_t frame = 0;
+    for (; frame + 1 < frames; frame += 2) {
+        const float32x2_t first = limited(frame), second = limited(frame + 1);
+        vst1_s16(out + 2 * frame, vmovn_s32(vcvtaq_s32_f32(vmulq_n_f32(vcombine_f32(first, second), 32767.0f))));
+    }
+    const auto clipped = static_cast<uint32_t>(0 - (vgetq_lane_u64(over, 0) + vgetq_lane_u64(over, 1)));
+    // The final frame uses the endpoint gain, also reached by a one-frame ramp.
+    return frame < frames ? clipped + convert_s16<ramp>(mix + 2 * frame, out + 2 * frame, 1) : clipped;
+}
+#endif
+
 inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp = 0) {
 #if defined(__SSE2__) || defined(_M_X64)
     if (ramp == 0) return convert_s16_sse2<0>(mix, out, frames);
@@ -247,11 +308,16 @@ inline uint32_t to_s16(const double* mix, int16_t* out, size_t frames, int ramp 
         return ramp > 0 ? convert_s16_sse2<1, true>(mix, out, frames) : convert_s16_sse2<-1, true>(mix, out, frames);
     if (ramp > 0) return convert_s16_sse2<1>(mix, out, frames);
     return convert_s16_sse2<-1>(mix, out, frames);
+#elif defined(RR7_AUDIO_NEON)
+    if (ramp == 0) return convert_s16_neon<0>(mix, out, frames);
+    return ramp > 0 ? convert_s16_neon<1>(mix, out, frames) : convert_s16_neon<-1>(mix, out, frames);
 #else
     if (ramp == 0) return convert_s16<0>(mix, out, frames);
     if (ramp > 0) return convert_s16<1>(mix, out, frames);
     return convert_s16<-1>(mix, out, frames);
 #endif
 }
+
+#undef RR7_AUDIO_NEON
 
 }  // namespace rr7::audio

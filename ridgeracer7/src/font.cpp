@@ -24,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "kernel.hpp"
@@ -58,10 +59,40 @@ struct CloseFile {
 // from calling the check always false where FT_Long is 64 bits.
 bool fits_ft_long(uint64_t value) { return value <= static_cast<uint64_t>(std::numeric_limits<FT_Long>::max()); }
 
+// A glyph as FreeType gave it at one scale: its metrics and, once it has been drawn, its pixels, a byte of coverage each.
+// The game measures and draws the same few characters again for every line it redraws, and each took FreeType through the
+// character map, the outline and the rasteriser again.
+struct Glyph {
+    bool missing = false;  // no face has the character
+    bool drawn = false;    // `left` to `coverage` are set
+    bool readable = true;  // its bitmap was one copy_coverage knows
+    FT_Glyph_Metrics metrics{};
+    int left = 0, top = 0;
+    uint32_t width = 0, rows = 0;
+    std::vector<uint8_t> coverage;
+};
+struct GlyphKey {
+    uint32_t code = 0;
+    FT_F26Dot6 w = 0, h = 0;
+    bool operator==(const GlyphKey&) const = default;
+};
+struct GlyphHash {
+    size_t operator()(const GlyphKey& k) const {
+        return static_cast<size_t>(((uint64_t{k.code} << 32) ^ (static_cast<uint64_t>(k.w) << 16) ^ static_cast<uint64_t>(k.h)) * 0x9E3779B97F4A7C15u >> 16);
+    }
+};
+// What a font keeps of its glyphs, at most: a screen of text several times over. Past it they are let go of together.
+constexpr size_t kMostGlyphs = 2048, kMostGlyphBytes = 1u << 20;
+
+using FontFile = std::shared_ptr<const std::vector<uint8_t>>;
+
 struct Font {
-    std::vector<std::vector<uint8_t>> files;  // a set's fonts, as read (FreeType reads from these)
-    std::vector<Face> faces;                  // in the order a glyph is looked for
+    std::vector<FontFile> files;  // a set's fonts, as read (FreeType reads from these)
+    std::vector<Face> faces;      // in the order a glyph is looked for
     FT_F26Dot6 scale_w = 0, scale_h = 0;
+    bool scaled = false;  // a scale has been set
+    std::unordered_map<GlyphKey, Glyph, GlyphHash> glyphs;
+    size_t glyph_bytes = 0;
     uint32_t renderer = 0;  // bound to this renderer, or 0
 };
 struct Renderer {
@@ -73,6 +104,8 @@ bool g_initialised = false;
 uint32_t g_library = 0;  // the rasteriser's handle, in guest memory: the game holds a pointer to it
 FT_Library g_freetype = nullptr;
 std::map<uint32_t, Font> g_fonts;
+// The console's font files that open fonts hold, by path: a set opened twice (3.4 MB of fonts) is read and held once.
+std::map<std::filesystem::path, std::weak_ptr<const std::vector<uint8_t>>> g_font_files;
 std::map<uint32_t, Renderer> g_renderers;
 std::multimap<uint32_t, uint32_t> g_free_images;
 uint32_t g_next_id = 1;
@@ -140,6 +173,7 @@ bool apply_scale(Font& font, double width, double height) {
     const double w = std::round(width * 64), h = std::round(height * 64);
     if (!std::isfinite(w) || !std::isfinite(h) || w >= limit || h >= limit) return false;
     const auto new_w = static_cast<FT_F26Dot6>(w), new_h = static_cast<FT_F26Dot6>(h);
+    if (font.scaled && new_w == font.scale_w && new_h == font.scale_h) return true;  // (as it is already)
     for (const auto& face : font.faces) {
         if (FT_Set_Char_Size(face.get(), new_w, new_h, 72, 72)) {
             for (const auto& previous : font.faces) {
@@ -151,21 +185,57 @@ bool apply_scale(Font& font, double width, double height) {
     }
     font.scale_w = new_w;
     font.scale_h = new_h;
+    font.scaled = true;
     return true;
 }
 
 bool unicode_scalar(uint32_t code) { return code <= 0x10ffff && (code < 0xd800 || code > 0xdfff); }
 
-// The face of the font that has this character, with its glyph loaded; null if none has it.
-FT_Face load_glyph(Font& font, uint32_t code, bool render) {
+bool copy_coverage(uint8_t* out, const FT_Bitmap& bitmap);
+
+// The font's glyph for this character at its scale, with its pixels if `draw`; null if none of its faces gives one.
+// Good until the font's next glyph is asked for.
+const Glyph* glyph_of(Font& font, uint32_t code, bool draw) {
+    const GlyphKey key{code, font.scale_w, font.scale_h};
+    const auto known = font.glyphs.find(key);
+    if (known != font.glyphs.end()) {
+        if (known->second.missing) return nullptr;
+        if (known->second.drawn || !draw) return &known->second;
+    }
+    Glyph glyph;
+    bool found = false, given = false;
     for (const auto& face : font.faces) {
         const FT_UInt index = FT_Get_Char_Index(face.get(), code);
         if (!index) continue;
+        found = true;
         if (FT_Load_Glyph(face.get(), index, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP)) continue;
-        if (render && FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL)) continue;
-        return face.get();
+        const FT_GlyphSlot slot = face->glyph;
+        if (draw && FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL)) continue;
+        glyph.metrics = slot->metrics;
+        if (draw) {
+            glyph.drawn = true;
+            glyph.left = slot->bitmap_left, glyph.top = slot->bitmap_top;
+            glyph.width = slot->bitmap.width, glyph.rows = slot->bitmap.rows;
+            if (glyph.width && glyph.rows) {
+                glyph.coverage.resize(size_t{glyph.width} * glyph.rows);
+                glyph.readable = copy_coverage(glyph.coverage.data(), slot->bitmap);
+            }
+        }
+        given = true;
+        break;
     }
-    return nullptr;
+    if (!given) {
+        // (Kept only where no face has the character: one that failed, for want of memory say, is tried again.)
+        if (found) return nullptr;
+        glyph.missing = true;
+    }
+    if (known == font.glyphs.end() && (font.glyphs.size() >= kMostGlyphs || font.glyph_bytes + glyph.coverage.size() > kMostGlyphBytes)) {
+        font.glyphs.clear();
+        font.glyph_bytes = 0;
+    }
+    font.glyph_bytes += glyph.coverage.size();
+    const Glyph& kept = font.glyphs.insert_or_assign(key, std::move(glyph)).first->second;
+    return given ? &kept : nullptr;
 }
 
 // CellFontGlyphMetrics: width, height; then bearing x, bearing y and advance, horizontal and vertical.
@@ -317,6 +387,10 @@ void cellFontOpenFontset(Cpu& c) {
     for (const char* name : set->files) {
         if (!name) break;
         const std::filesystem::path path = game().flash / "data" / "font" / name;
+        if (FontFile held = g_font_files[path].lock()) {
+            font.files.push_back(std::move(held));
+            continue;
+        }
         const std::unique_ptr<std::FILE, CloseFile> file(qilin::open_file(path, "rb"));
         if (!file) {
             // (There but not readable, another program holding it or no permission, was said to be missing.)
@@ -339,11 +413,12 @@ void cellFontOpenFontset(Cpu& c) {
             c.r[3] = kReadFailed;
             return;
         }
-        font.files.push_back(std::move(bytes));
+        font.files.push_back(std::make_shared<const std::vector<uint8_t>>(std::move(bytes)));
+        g_font_files[path] = font.files.back();
     }
-    for (const auto& bytes : font.files) {
+    for (const FontFile& bytes : font.files) {
         FT_Face face;
-        if (FT_New_Memory_Face(g_freetype, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &face)) {
+        if (FT_New_Memory_Face(g_freetype, bytes->data(), static_cast<FT_Long>(bytes->size()), 0, &face)) {
             c.r[3] = kFontOpenFailed;
             return;
         }
@@ -527,12 +602,12 @@ void glyph_metrics(Cpu& c, bool rendered) {
         c.r[3] = kNoCode;
         return;
     }
-    const FT_Face face = load_glyph(*font, code, false);
-    if (!face) {
+    const Glyph* const glyph = glyph_of(*font, code, false);
+    if (!glyph) {
         c.r[3] = kNoGlyph;
         return;
     }
-    store_metrics(out, face->glyph->metrics);
+    store_metrics(out, glyph->metrics);
     c.r[3] = kOk;
 }
 void cellFontGetCharGlyphMetrics(Cpu& c) { glyph_metrics(c, false); }
@@ -601,24 +676,22 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
         return;
     }
     Renderer& renderer = target->second;
-    const FT_Face face = load_glyph(*font, code, true);
-    if (!face) {
+    const Glyph* const glyph = glyph_of(*font, code, true);
+    if (!glyph) {
         c.r[3] = kNoGlyph;
         return;
     }
-    const FT_GlyphSlot glyph = face->glyph;
     if (metrics) store_metrics(metrics, glyph->metrics);
     if (!info) {
         c.r[3] = kOk;
         return;
     }
-    const FT_Bitmap& bitmap = glyph->bitmap;
-    const uint32_t width = bitmap.width, height = bitmap.rows;
+    const uint32_t width = glyph->width, height = glyph->rows;
     // Where it goes, and what the scissor leaves of it. (x, y) is the top left of the glyph's line: its baseline is the
     // font's ascender below (cellFontGetHorizontalLayout's baseline). Taken as the baseline itself, the glyphs sat a line
     // too high and the scissor cut them away: the player's name on "Welcome to Ridge State, ...!" showed as specks.
     const int64_t baseline = static_cast<int64_t>(y) + (font->faces[0]->size->metrics.ascender + 63) / 64;
-    const int64_t left = static_cast<int64_t>(x) + glyph->bitmap_left, top = baseline - glyph->bitmap_top;
+    const int64_t left = static_cast<int64_t>(x) + glyph->left, top = baseline - glyph->top;
     const int64_t x0 = std::min(load32(surface + 20), surface_w), y0 = std::min(load32(surface + 24), surface_h);
     const int64_t x1 = std::min(load32(surface + 28), surface_w), y1 = std::min(load32(surface + 32), surface_h);
     const int64_t cut_left = std::max(left, x0), cut_top = std::max(top, y0);
@@ -634,10 +707,11 @@ void cellFontRenderCharGlyphImage(Cpu& c) {
             c.r[3] = kRendererAllocationFailed;
             return;
         }
-        if (!copy_coverage(guest_memory() + renderer.image, bitmap)) {
+        if (!glyph->readable) {
             c.r[3] = kNoGlyph;
             return;
         }
+        std::memcpy(guest_memory() + renderer.image, glyph->coverage.data(), glyph->coverage.size());
         store32(info, renderer.image + static_cast<uint32_t>(cut_top - top) * width + static_cast<uint32_t>(cut_left - left));
         store32(info + 4, width);
         store32(info + 8, static_cast<uint32_t>(cut_right - cut_left));

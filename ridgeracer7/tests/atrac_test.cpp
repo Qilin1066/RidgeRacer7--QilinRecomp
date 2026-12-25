@@ -102,6 +102,7 @@ void installed_tracks(const std::filesystem::path& path) {
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
     const std::array<uint8_t, 4> riff{'R', 'I', 'F', 'F'};
     size_t valid = 0;
+    uint64_t hash = 14695981039346656037u;  // of all that was decoded: to hold one build's sound against another's
     for (auto cursor = bytes.begin();;) {
         cursor = std::search(cursor, bytes.end(), riff.begin(), riff.end());
         if (bytes.end() - cursor < 12) break;
@@ -129,6 +130,7 @@ void installed_tracks(const std::filesystem::path& path) {
             if (decoded == no_data && available != 0) continue;  // the other half of a wrapped packet follows
             expect(decoded == 0, "FFmpeg could not decode installed-track audio");
             decoded_samples += guest_word(samples);
+            for (size_t i = 0; i < size_t{guest_word(samples)} * 24; ++i) hash = (hash ^ memory[out + i]) * 1099511628211u;
             ++frames;
         }
         expect(frames && decoded_samples, "Installed ATRAC track produced PCM");
@@ -137,7 +139,7 @@ void installed_tracks(const std::filesystem::path& path) {
         cursor = bytes.begin() + (p - bytes.data()) + static_cast<std::ptrdiff_t>(file_size);
     }
     expect(valid == 43, "Unexpected installed ATRAC track count");
-    std::cout << "Validated streaming playback for " << valid << " installed ATRAC tracks\n";
+    std::cout << "Validated streaming playback for " << valid << " installed ATRAC tracks, sound " << std::hex << hash << std::dec << "\n";
 }
 }  // namespace
 

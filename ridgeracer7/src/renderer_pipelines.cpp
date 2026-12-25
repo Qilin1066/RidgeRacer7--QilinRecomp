@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "lower_thread.hpp"
 #include "render_formats.hpp"
 #include "pipeline_seed.inc"  // kPipelineSeed: pipelines.keys as the runs made while making this build left it (tools/make_pipeline_seed.py)
 #include "qilin/path.hpp"
@@ -293,22 +294,23 @@ void append(std::vector<uint8_t>& out, const T& v) {
     out.insert(out.end(), b, b + sizeof v);
 }
 
-bool write_driver_cache(const host::Gpu& gpu, VkPipelineCache cache, const std::filesystem::path& path) {
+// The driver's cache as its file has it, behind the header (also in `h`); empty if the driver doesn't give it.
+std::vector<uint8_t> driver_cache_file(const host::Gpu& gpu, VkPipelineCache cache, CacheHeader& h) {
     std::vector<uint8_t> out;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
         size_t bytes = 0;
-        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes || bytes > out.max_size() - sizeof(CacheHeader)) return false;
+        if (vkGetPipelineCacheData(gpu.device, cache, &bytes, nullptr) != VK_SUCCESS || !bytes || bytes > out.max_size() - sizeof(CacheHeader)) return {};
         out.resize(sizeof(CacheHeader) + bytes);
         uint8_t* const payload = out.data() + sizeof(CacheHeader);
         const VkResult result = vkGetPipelineCacheData(gpu.device, cache, &bytes, payload);
         if (result == VK_INCOMPLETE) continue;  // another pipeline made the cache grow between calls
-        if (result != VK_SUCCESS || !bytes || bytes > out.size() - sizeof(CacheHeader)) return false;
-        const CacheHeader header = cache_header(gpu, bytes, fnv64(payload, bytes));
-        std::memcpy(out.data(), &header, sizeof header);
-        out.resize(sizeof header + bytes);
-        return write_file(path, out);
+        if (result != VK_SUCCESS || !bytes || bytes > out.size() - sizeof(CacheHeader)) return {};
+        h = cache_header(gpu, bytes, fnv64(payload, bytes));
+        std::memcpy(out.data(), &h, sizeof h);
+        out.resize(sizeof h + bytes);
+        return out;
     }
-    return false;
+    return {};
 }
 
 }  // namespace
@@ -718,7 +720,7 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
             std::memcpy(&h, file.data(), sizeof h);
             const auto body = std::span<const uint8_t>(file).subspan(sizeof h);
             const CacheHeader want = cache_header(gpu, body.size(), h.hash);
-            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body;
+            if (std::memcmp(&h, &want, sizeof h) == 0 && h.hash == fnv64(body.data(), body.size())) data = body, cache_on_disk_ = {h.bytes, h.hash};
             else qilin::rt::log("the pipeline cache on disk was written by another device, driver or version, or is damaged: not used");
         }
     }
@@ -732,8 +734,12 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     std::vector<PipelineKey> recorded;
     std::unordered_set<PipelineKey, WordsHash> on_disk;
     const std::vector<uint8_t> keys = read_file(folder_ / kKeysFile);
-    if (keys.size() >= sizeof(KeysHeader) && !read_keys(keys.data(), keys.size(), recorded, on_disk))
-        qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
+    if (keys.size() >= sizeof(KeysHeader)) {
+        KeysHeader h;
+        std::memcpy(&h, keys.data(), sizeof h);
+        if (read_keys(keys.data(), keys.size(), recorded, on_disk)) keys_on_disk_ = {keys.size(), h.hash};
+        else qilin::rt::log("the pipelines recorded on disk are of another version, or damaged: not made ahead");
+    }
     std::unordered_set<PipelineKey, WordsHash> seen;
     if (!read_keys(kPipelineSeed, sizeof kPipelineSeed, ahead_, seen))
         qilin::rt::log("the pipelines built in (pipeline_seed.inc) are of another version: not made ahead (tools/make_pipeline_seed.py makes them again)");
@@ -866,10 +872,29 @@ void PipelineCache::write_files(bool now) {
     kh.hash = fnv64(keys.data(), keys.size() * sizeof(PipelineKey));
     append(out, kh);
     out.insert(out.end(), reinterpret_cast<const uint8_t*>(keys.data()), reinterpret_cast<const uint8_t*>(keys.data() + keys.size()));
-    std::error_code e;
-    std::filesystem::create_directories(folder_, e);
-    const bool keys_written = write_file(folder_ / kKeysFile, out);
-    const bool cache_written = write_driver_cache(*gpu_, vk_cache_, cache_path_);
+    CacheHeader ch{};
+    const std::vector<uint8_t> cache = driver_cache_file(*gpu_, vk_cache_, ch);
+    // Only a file whose bytes would differ is written: a pipeline a draw made before the worker came to it counts as made, though
+    // an earlier run recorded it, and both files were written again as they were.
+    const OnDisk new_keys{out.size(), kh.hash}, new_cache{ch.bytes, ch.hash};
+    bool keys_written = new_keys == keys_on_disk_, cache_written = !cache.empty() && new_cache == cache_on_disk_;
+    const auto write = [&] {
+        std::error_code e;
+        std::filesystem::create_directories(folder_, e);
+        if (!keys_written && (keys_written = write_file(folder_ / kKeysFile, out))) keys_on_disk_ = new_keys;
+        if (!cache_written && !cache.empty() && (cache_written = write_file(cache_path_, cache))) cache_on_disk_ = new_cache;
+    };
+    if (!keys_written || !cache_written) {
+        // While the game plays, by a thread of its own behind the game's, waited for here (so that all it uses is still this
+        // one's): the worker itself stays as it is, for the pipelines, and what the driver locks to give its cache was let go above.
+        const auto behind = [&] {
+            std::thread([&write] {
+                lower_thread();
+                write();
+            }).join();
+        };
+        if (now || !qilin::rt::wanted_thread("writing the pipelines' files", behind)) write();
+    }
     const bool saved = keys_written && cache_written;
     {
         const std::lock_guard lock(mutex_);

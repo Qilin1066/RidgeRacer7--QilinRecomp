@@ -848,6 +848,10 @@ ConstantsRead constants_read_by(const std::vector<uint8_t>& microcode, const qil
     return ConstantsRead::of(low == first && high + 1 == end ? mask : all);
 }
 constexpr size_t kPlacedPrograms = 1024;
+// What a draw or clear writes, a bit each; how many rendering instances that began alike must have left an attachment unwritten
+// for the next not to store it, and how many more after one that then had to be begun again.
+constexpr uint32_t kWritesColour = 1, kWritesDepth = 2;
+constexpr int kPassesUnwritten = 8, kPassesAfterWrong = 120;
 
 struct Renderer {
     host::Gpu* gpu = nullptr;
@@ -1122,6 +1126,15 @@ struct Renderer {
     SurfaceEntry* rendering = nullptr;      // the surface a rendering instance is open on
     SurfaceEntry* rendering_depth = nullptr;  // and its depth surface, if any
     uint32_t area_width = 0, area_height = 0;  // and its area
+    // Of that instance: how it began (0: not by a draw), which of its attachments aren't stored, and which have been written
+    // (kWritesColour, kWritesDepth). And, by how they began, for how many in turn each attachment went unwritten.
+    uint64_t pass_key = 0;
+    uint32_t pass_unstored = 0, pass_written = 0;
+    struct PassSeen {
+        uint64_t key = 0;
+        std::array<int, 2> unwritten{};
+    };
+    std::array<PassSeen, 256> passes_seen;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;  // for Z24S8: D32_SFLOAT_S8_UINT, or D24_UNORM_S8_UINT where the GPU lacks it
     bool depth_sampled = false;                   // and the GPU samples it (FSR 3 reads the scene's depth)
     bool reported_missing_depth_bounds = false;
@@ -1221,7 +1234,7 @@ Stats g_stats;
 // blocks made with the values an earlier one of the batch held; draws whose state, and whose textures, were all the draw
 // before's; surfaces sampled and copied.
 struct FrameCounts {
-    std::atomic<uint64_t> state_same{0}, textures_same{0}, constants_written{0}, constants_same{0}, constants_earlier{0}, sampled{0}, copied{0};
+    std::atomic<uint64_t> state_same{0}, textures_same{0}, constants_written{0}, constants_same{0}, constants_earlier{0}, sampled{0}, copied{0}, unstored{0}, passes_again{0};
 };
 FrameCounts g_frame_counts;
 
@@ -1834,12 +1847,13 @@ std::string renderer_vulkan_calls(double flips) {
     }
     if (out.empty()) return "none counted (RR7_FRAME_TIMES counts them)";
     const auto each = [&](std::atomic<uint64_t>& n) { return static_cast<double>(n.exchange(0, std::memory_order_relaxed)) / flips; };
-    char more[480];
+    char more[640];
+    const double unstored = each(g_frame_counts.unstored), again = each(g_frame_counts.passes_again);
     const double states = each(g_frame_counts.state_same), textures = each(g_frame_counts.textures_same);
     const double written = each(g_frame_counts.constants_written), same = each(g_frame_counts.constants_same), earlier = each(g_frame_counts.constants_earlier);
     const double sampled = each(g_frame_counts.sampled), copied = each(g_frame_counts.copied);
     std::snprintf(more, sizeof more, "; the state of %.1f draws and the textures of %.1f were the draw before's; vertex constants changed before %.1f draws, %.1f of them reading none that did, and %.1f blocks made again; "
-                  "textures that are a surface: %.1f sampled as they are, %.1f copied", states, textures, written, same, earlier, sampled, copied);
+                  "textures that are a surface: %.1f sampled as they are, %.1f copied; attachments not stored, as nothing wrote them: %.1f (%.2f rendering instances begun again as something did)", states, textures, written, same, earlier, sampled, copied, unstored, again);
     return out + more;
 }
 
@@ -2220,8 +2234,21 @@ VkDeviceSize arena_take_indices(Renderer& r, VkDeviceSize size) {
 }
 uint8_t* arena_at(Renderer& r, VkDeviceSize offset) { return static_cast<uint8_t*>(r.arena.mapped) + offset; }
 
+// What a rendering instance has written, seen for the next that begins as it did (Renderer::PassSeen).
+void note_pass(Renderer& r) {
+    Renderer::PassSeen& seen = r.passes_seen[r.pass_key >> 56];
+    if (seen.key != r.pass_key) seen = {r.pass_key, {}};
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (r.pass_unstored & r.pass_written & (1u << i)) seen.unwritten[i] = -kPassesAfterWrong;
+        else if (r.pass_written & (1u << i)) seen.unwritten[i] = std::min(seen.unwritten[i], 0);
+        else seen.unwritten[i] = std::min(seen.unwritten[i] + 1, kPassesUnwritten);
+    }
+}
 void end_rendering(Renderer& r) {
-    if (r.rendering || r.rendering_depth) vkCmdEndRendering(r.cmd), r.rendering = nullptr, r.rendering_depth = nullptr;
+    if (!r.rendering && !r.rendering_depth) return;
+    vkCmdEndRendering(r.cmd), r.rendering = nullptr, r.rendering_depth = nullptr;
+    if (r.pass_key) note_pass(r);
+    r.pass_key = 0, r.pass_unstored = r.pass_written = 0;
 }
 
 bool overlaps(uint32_t a, uint64_t a_bytes, uint32_t b, uint64_t b_bytes) { return a < b + b_bytes && b < a + a_bytes; }
@@ -2878,9 +2905,20 @@ void mark_surface_touched(Renderer& r, SurfaceEntry& surface) {
 
 // A rendering instance open on these surfaces (either may be absent, not both), each brought from guest memory as the
 // batch first draws to it (`discard_*`: unless the batch begins by replacing every pixel of it).
-void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, LoadClear* clear = nullptr) {
+// `writes`: what is written next (kWritesColour, kWritesDepth). `key`: how it begins, for a draw (Renderer::PassSeen; 0: all is
+// stored). An attachment that nothing writes needn't be stored as the instance ends: its image holds what it did (a phone's GPU
+// wrote its tiles out for nothing, 8 MB for a 1920x1080 depth surface). Whether anything will is known only at its end, and must be
+// told as it begins: guessed by what the last ones that began so did, and where the guess is wrong the instance is ended before the
+// write and another begun, that stores it.
+void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, uint32_t writes, LoadClear* clear = nullptr,
+                    uint64_t key = 0) {
     const VkCommandBuffer cmd = r.cmd;
     const bool first_touch = target && !target->touched, depth_first_touch = depth && !depth->touched;
+    if ((r.pass_unstored & writes) && r.rendering == target && r.rendering_depth == depth) {
+        r.pass_written |= writes;  // (all it needs know: that its guess was wrong)
+        end_rendering(r);
+        if (parts_timed()) ++g_frame_counts.passes_again;
+    }
     if (first_touch || depth_first_touch || r.rendering != target || r.rendering_depth != depth) end_rendering(r);
     Barriers barriers(cmd);
     if (first_touch || depth_first_touch) {
@@ -2895,17 +2933,26 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         }
         g_stats.upload_ns += since(upload_start);
     }
-    if (r.rendering == target && r.rendering_depth == depth && (target || depth)) return;
+    if (r.rendering == target && r.rendering_depth == depth && (target || depth)) {
+        r.pass_written |= writes;
+        return;
+    }
+    uint32_t unstored = 0;
+    if (key)
+        if (const Renderer::PassSeen& seen = r.passes_seen[key >> 56]; seen.key == key)
+            for (uint32_t i = 0; i < 2; ++i)
+                if (!(writes & (1u << i)) && seen.unwritten[i] == kPassesUnwritten && (i == 0 ? target : depth)) unstored |= 1u << i;
+    const auto store = [&](uint32_t what) { return unstored & what ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE; };
     // (Between rendering instances on a surface, its earlier draws are made visible to the next.)
     if (target && !first_touch) move_surface(r, barriers, *target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (depth && !depth_first_touch) move_surface(r, barriers, *depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     barriers.give();
-    // (Every attachment is stored: its image is the surface's only copy until it is written back, and the next batch may
+    // (Every attachment written is stored: its image is the surface's only copy until it is written back, and the next batch may
     // draw on it again.)
     VkRenderingAttachmentInfo depth_attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     if (depth) {
         depth_attachment.imageView = depth->attachment_view, depth_attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, depth_attachment.storeOp = store(kWritesDepth);
     }
     VkRenderingAttachmentInfo stencil_attachment = depth_attachment;
     VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -2924,7 +2971,7 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     r.area_width = area_width, r.area_height = area_height;
     if (target) {
         attachment.imageView = target->image.view, attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, attachment.storeOp = store(kWritesColour);
         rendering.colorAttachmentCount = 1, rendering.pColorAttachments = &attachment;
     }
     if (clear && clear->x0 == 0 && clear->y0 == 0 && clear->x1 >= area_width && clear->y1 >= area_height) {
@@ -2937,6 +2984,8 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     vkCmdBeginRendering(cmd, &rendering);
     r.rendering = target;
     r.rendering_depth = depth;
+    r.pass_key = key, r.pass_unstored = unstored, r.pass_written = writes;
+    if (unstored && parts_timed()) g_frame_counts.unstored += static_cast<uint64_t>(std::popcount(unstored));
 }
 
 // A texture's hash taken (or its watch found unbroken) in the batch being recorded. (Those in the list are all used in this
@@ -4267,7 +4316,7 @@ void fsr3_end_scene(Renderer& r) {
         return;
     const host::Gpu& gpu = *r.gpu;
     begin_batch(r);
-    open_rendering(r, &colour, &depth, false, false);  // (both as the batch has them: brought from guest memory or a batch before)
+    open_rendering(r, &colour, &depth, false, false, 0);  // (both as the batch has them: brought from guest memory or a batch before)
     end_rendering(r);
     if (f.inputs.needs_images(f.render_w, f.render_h, f.out_w, f.out_h)) {
         {
@@ -4572,6 +4621,7 @@ void renderer_draw(const Draw& d) {
         Rasterisation raster;
         VkFormat format = VK_FORMAT_UNDEFINED;
         WindowMapping window;
+        uint32_t writes = 0;  // kWritesColour, kWritesDepth
         // Its surfaces, found and seen to overlap no other drawn in the batch, with so many drawn to.
         uint64_t batch = UINT64_MAX;
         size_t surfaces = 0;
@@ -4592,6 +4642,10 @@ void renderer_draw(const Draw& d) {
         settled.window = window_mapping(d);
         if (no_depth_range)
             settled.window.push[4] = d.viewport_scale[2], settled.window.push[5] = d.viewport_offset[2], settled.window.depth_min = 0.0f, settled.window.depth_max = 1.0f;
+        // (A depth-stencil surface is written by depth writes, and by a stencil test that may change it.)
+        const auto changes = [](const Draw::Stencil& st) { return st.write_mask && (st.fail != 0x1e00 || st.zfail != 0x1e00 || st.zpass != 0x1e00); };
+        settled.writes = (d.color_mask & 0x01010101u ? kWritesColour : 0u) |
+                         (d.depth_write || (d.stencil_test && (changes(d.stencil_front) || changes(d.stencil_back))) ? kWritesDepth : 0u);
         settled.version = d.state_version, settled.primitive = d.primitive;
     }
     else if (parts_timed()) ++g_frame_counts.state_same;
@@ -5364,13 +5418,18 @@ void renderer_draw(const Draw& d) {
     lap(DrawStep::texture_sets);
     // The surfaces from guest memory, as the batch begins with them, and a rendering instance on them.
     g_first_use = "a draw";
-    if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched)) open_rendering(r, &target, depth, false, false);
+    const auto pass_key = [&] {  // (its programs and its depth surface: a frame shows one of two colour surfaces in turn)
+        return ((vs.key ^ std::rotl(fs.key, 23) ^ reinterpret_cast<uintptr_t>(depth)) * 0x9e3779b97f4a7c15ull) | 1;
+    };
+    if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched) || (r.pass_unstored & settled.writes))
+        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key());
+    else r.pass_written |= settled.writes;
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.
     if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.fsr3.fg_no_memory && !r.replaying && !three_d && is_display_size(target.desc) &&
         std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; })) {
         fsr3_keep_hudless(r, target);
-        open_rendering(r, &target, depth, false, false);
+        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key());
     }
 
     settled.target = &target, settled.depth = depth, settled.batch = r.flushes, settled.surfaces = r.touched.size(), settled.replaying = r.replaying;
@@ -5595,9 +5654,7 @@ void renderer_draw(const Draw& d) {
                                    bound.vertex_push, {constant_offsets[0], 0u}});
     target.written = true, ++target.version;
     target.add_drawn(window.x0, window.y0, window.x1, window.y1);
-    // (A depth-stencil surface is written by depth writes, and by a stencil test that may change it.)
-    const auto changes = [](const Draw::Stencil& st) { return st.write_mask && (st.fail != 0x1e00 || st.zfail != 0x1e00 || st.zpass != 0x1e00); };
-    if (depth && (d.depth_write || (d.stencil_test && (changes(d.stencil_front) || changes(d.stencil_back))))) {
+    if (depth && (settled.writes & kWritesDepth)) {
         depth->written = true, ++depth->version;
         depth->add_drawn(window.x0, window.y0, window.x1, window.y1);
     }
@@ -5646,7 +5703,7 @@ void renderer_clear(const Clear& c) {
                       c.depth ? " depth" : "", c.stencil ? " stencil" : "");
         g_first_use = g_first_use_text;
     }
-    open_rendering(r, pass_target, pass_depth, target && whole(*target), depth && c.depth && c.stencil && whole(*depth), &load);
+    open_rendering(r, pass_target, pass_depth, target && whole(*target), depth && c.depth && c.stencil && whole(*depth), (target ? kWritesColour : 0u) | (depth ? kWritesDepth : 0u), &load);
     VkClearAttachment clears[2] = {};
     uint32_t n = 0;
     if (target && !load.color_done) clears[n].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, clears[n].colorAttachment = 0, clears[n].clearValue = load.color_value, ++n;

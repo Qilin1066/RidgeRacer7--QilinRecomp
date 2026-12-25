@@ -12,8 +12,10 @@
 //   FSR 3), so its state stays one thread's, as before.
 // - The hand-over: a ring of items, one thread writing and one reading. An item, the draw's slot and the words it names in
 //   the payload are written before `given_` is moved past it (release) and read after `given_` is seen past it (acquire);
-//   they are written again only after `done_` is seen past it. The vertex constants change while a draw waits, so the
-//   words written since the last draw go with each, into the render thread's own copy.
+//   they are written again only after `done_` is seen past it. Each thread has a draw of its own, whole, and only what
+//   changed since the draw before is handed over: the draw's own numbers, the state, texture units and formats that the
+//   methods have written since (renderer.hpp: DrawState and the rest), and the words of the vertex constants. The render
+//   thread takes every draw, in order, so its own is always what the commands' thread's was as it was handed on.
 // - Waits. The commands' thread waits for room, for a flip it handed on (a console's RSX is never two ahead of the
 //   display), and for the game; the render thread for items, and before a report (a label, the reference) until the
 //   commands' thread has read on past it (`read_on`; gcm.hpp: rsx_hold_word). Every wait of the commands' thread first says
@@ -44,6 +46,10 @@
 #include <type_traits>
 #include <vector>
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 #include "kernel_sched.hpp"
 #include "renderer.hpp"
 #include "rsx_state.hpp"
@@ -72,22 +78,30 @@ public:
 
     // ---- The commands' thread ----
 
-    // The next draw's slot, to gather the methods' state into (gather_state), then push_draw.
-    Draw& next_draw() {
-        wait_done(slot_seq_[draws_ % kDraws]);
-        return slots_[draws_ % kDraws].draw;
-    }
-    void push_draw(RsxState& s) {
+    // The draw to gather the methods' state into (gather_state), always the same one, then push_draw.
+    Draw& next_draw() { return gathered_; }
+    void push_draw() {
         finish_inline();
+        wait_done(slot_seq_[draws_ % kDraws]);
+        const Draw& d = gathered_;
         Slot& slot = slots_[draws_ % kDraws];
-        slot.pieces = s.constants_written_runs;
-        for (uint32_t i = 0; i < slot.pieces; ++i) {
-            const auto [first, end] = s.constants_written[i];
+        slot.own.copy_from(d);
+        for (uint32_t i = 0; i < d.constants_runs; ++i) {
+            const auto [first, end] = d.constants_changed[i];
             const uint32_t at = take(end - first);
-            std::memcpy(payload_.data() + at, s.constants.data() + first, size_t{end - first} * 4);
-            slot.piece[i] = {first, end - first, at};
+            std::memcpy(payload_.data() + at, d.vertex_constants + first, size_t{end - first} * 4);
+            if (i == 0) slot.constants_at = at;
+            else slot.more_at[i - 1] = at;
         }
-        s.constants_written_runs = 0;
+        slot.given = 0;
+        if (d.state_version != given_state_) slot.given |= kState, slot.state = d, given_state_ = d.state_version;
+        if (d.formats_version != given_formats_) slot.given |= kFormats, slot.formats = d, given_formats_ = d.formats_version;
+        slot.units = 0;
+        if (d.textures_version != given_textures_) {
+            slot.units = d.textures_changed, slot.textures_version = given_textures_ = d.textures_version;
+            uint32_t n = 0;
+            for (uint32_t units = slot.units; units; units &= units - 1) slot.textures[n++] = d.textures[static_cast<size_t>(std::countr_zero(units))];
+        }
         push({Kind::draw, {static_cast<uint32_t>(draws_ % kDraws)}, nullptr, 0});
         slot_seq_[draws_++ % kDraws] = pushed_;
     }
@@ -171,9 +185,11 @@ public:
     // Does the items handed on until told to stop (the caller has named the thread and told the renderer it is the RSX's).
     void run(const uint8_t* memory) {
         view_ = {const_cast<const uint8_t*>(memory), nullptr, renderer_kept_indices, true};
+        drawn_.vertex_constants = constants_.data();
         uint64_t given = 0;
         for (uint64_t n = 0;; ++n) {
             if (n == given) given = wait_given(n);
+            ask_ahead(n, given);
             const Item& item = items_[n % kItems];
             switch (item.kind) {
             case Kind::draw: draw(slots_[item.args[0]]); break;
@@ -225,13 +241,18 @@ private:
         Call call = nullptr;
         uint64_t payload_end = 0;  // what of the payload is free once it is done
     };
-    struct Piece {
-        uint32_t first, count, at;  // `count` words of the constants from `first`, at `at` in the payload
-    };
+    // A draw as it is handed over: first what every draw has (its own numbers, a few lines of the cache), then what most
+    // don't, each only where `given` or `units` says so.
+    static constexpr uint32_t kState = 1, kFormats = 2;
     struct Slot {
-        Draw draw;
-        std::array<Piece, std::tuple_size_v<decltype(RsxState::constants_written)>> piece{};
-        uint32_t pieces = 0;
+        DrawOwn own;
+        uint32_t given = 0, units = 0;  // (`units`: the texture units in `textures`, a bit each, in order)
+        uint32_t constants_at = 0;      // the first changed run of the constants, its words' place in the payload
+        std::array<uint32_t, std::tuple_size_v<decltype(DrawOwn::constants_changed)> - 1> more_at{};  // and the others'
+        uint64_t textures_version = 0;
+        DrawState state;
+        DrawFormats formats;
+        std::array<TextureUnit, 16> textures{};
     };
     // How long either thread looks again and again before it sleeps: about what a sleep and a wake cost.
     static constexpr std::chrono::microseconds kSpin{20};
@@ -302,13 +323,57 @@ private:
         if (timing) add(idle_ns, from);
         return given;
     }
-    void draw(Slot& slot) {
-        for (uint32_t i = 0; i < slot.pieces; ++i) {
-            const auto [first, count, at] = slot.piece[i];
-            std::memcpy(constants_.data() + first, payload_.data() + at, size_t{count} * 4);
+    // What the next items will read is asked for from memory while this one is done: the slot of one a few items on, written
+    // by the other thread's core, and then what that draw's numbers name.
+    void ask_ahead(uint64_t n, uint64_t given) const {
+        constexpr uint64_t kFar = 5, kNear = 3;
+        if (n + kFar < given) {
+            const Item& item = items_[(n + kFar) % kItems];
+            if (item.kind == Kind::draw) prefetch(&slots_[item.args[0]], 256);
         }
-        slot.draw.vertex_constants = constants_.data();
-        if (read_draw(view_, slot.draw)) renderer_draw(slot.draw);
+        if (n + kNear < given) {
+            const Item& item = items_[(n + kNear) % kItems];
+            if (item.kind == Kind::draw) {
+                const Slot& slot = slots_[item.args[0]];
+                prefetch(view_.memory + slot.own.fragment_address, 256);
+                if (slot.own.constants_runs) prefetch(payload_.data() + slot.constants_at, 128);
+            } else if (item.kind == Kind::inline_words) {
+                prefetch(payload_.data() + item.args[6], 64);
+            }
+        }
+    }
+    static void prefetch(const void* from, size_t bytes) {
+        const char* const at = static_cast<const char*>(from);
+        for (size_t i = 0; i < bytes; i += 64) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64)
+            _mm_prefetch(at + i, _MM_HINT_T0);
+#else
+            __prefetch(at + i);
+#endif
+#else
+            __builtin_prefetch(at + i);
+#endif
+        }
+    }
+    void draw(const Slot& slot) {
+        Draw& d = drawn_;
+        const float* const constants = d.vertex_constants;
+        d.copy_from(slot.own);
+        d.vertex_constants = constants;
+        for (uint32_t i = 0; i < d.constants_runs; ++i) {
+            const auto [first, end] = d.constants_changed[i];
+            std::memcpy(constants_.data() + first, payload_.data() + (i == 0 ? slot.constants_at : slot.more_at[i - 1]), size_t{end - first} * 4);
+        }
+        if (slot.given & kState) static_cast<DrawState&>(d) = slot.state;
+        if (slot.given & kFormats) static_cast<DrawFormats&>(d) = slot.formats;
+        if (slot.units) {
+            d.textures_version = slot.textures_version;
+            uint32_t n = 0;
+            for (uint32_t units = slot.units; units; units &= units - 1) d.textures[static_cast<size_t>(std::countr_zero(units))] = slot.textures[n++];
+        }
+        d.index_array = {}, d.kept_indices = nullptr;
+        if (read_draw(view_, d)) renderer_draw(d);
     }
     void write_inline(const Args& args) {
         const auto [from, bytes, pitch, width, first, count, at, unused] = args;
@@ -322,6 +387,8 @@ private:
     }
 
     // The commands' thread's.
+    Draw gathered_;                                                          // the draw as the methods left it
+    uint64_t given_state_ = 0, given_formats_ = 0, given_textures_ = 0;  // the versions of it last handed on
     std::array<uint64_t, kDraws> slot_seq_{};  // the item each slot was last used for
     uint64_t draws_ = 0;
     uint64_t pushed_ = 0, known_done_ = 0;       // items handed on; done, as last looked at
@@ -332,6 +399,7 @@ private:
     std::array<uint32_t, kInlineWords> inline_words_{};
     // The render thread's.
     GuestView view_;
+    Draw drawn_;  // the draw as it was handed on, whole
     std::array<float, kConstantWords> constants_{};
     // Handed over.
     std::vector<Slot> slots_ = std::vector<Slot>(kDraws);

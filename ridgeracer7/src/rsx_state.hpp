@@ -11,10 +11,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
-#include <memory>
+#include <utility>
 #include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64)
@@ -133,28 +134,71 @@ static_assert([] {
     return true;
 }());
 
+// What of a draw a state method's new value changes: some texture unit's (a bit each), the attributes' formats, or the rest
+// of what gather_state keeps between draws (renderer.hpp: DrawState). A method no draw follows from, or read afresh for each
+// draw, changes nothing here; any other counts as DrawState's, read there or not.
+inline constexpr uint32_t kChangesTextures = 0xffffu, kChangesFormats = 1u << 16, kChangesState = 1u << 17;
+inline constexpr auto kChanges = [] {
+    std::array<uint32_t, 0x2000 / 4> changes{};
+    for (uint32_t word = 0; word < changes.size(); ++word) changes[word] = is_state(word * 4) ? kChangesState : 0;
+    const auto run = [&](uint32_t first, uint32_t count, uint32_t change) {
+        for (uint32_t i = 0; i < count; ++i) changes[first / 4 + i] = change;
+    };
+    for (uint32_t u = 0; u < 16; ++u) run(0x1a00 + 32 * u, 8, 1u << u), run(0x1840 + 4 * u, 1, 1u << u);
+    run(0x1740, 16, kChangesFormats);
+    // Read for each draw: the vertex arrays, the index array and its restart index, the programs' places.
+    run(0x1680, 16, 0), run(0x1738, 1, 0), run(0x181c, 2, 0), run(0x1dac, 2, 0), run(0x1ea0, 1, 0), run(0x08e4, 1, 0);
+    // Not read for a draw: SET_SHADER_CONTROL, INDEXED_CONSTANT_READ_LIMITS and the attributes' masks, which the game sends
+    // with its programs; textures' CONTROL2 and coordinates' controls; the semaphore's place; what clears are given.
+    run(0x1d60, 2, 0), run(0x1fc0, 6, 0), run(0x1fe8, 5, 0), run(0x0b00, 16, 0), run(0x0b40, 10, 0), run(0x1d6c, 1, 0), run(0x1d8c, 2, 0), run(0x1d98, 2, 0);
+    return changes;
+}();
+// A number no draw's state, textures or formats have had: the renderer takes the same number for the same contents.
+inline uint64_t next_draw_version() {
+    static std::atomic<uint64_t> last{0};
+    return last.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 inline uint32_t load_be32(const uint8_t* p) {
     uint32_t w;
     std::memcpy(&w, p, 4);
     return std::byteswap(w);
 }
-// `count` big-endian words to host words, in one pass (the compiler makes it a run of vector shuffles).
-inline void load_be32s(uint32_t* to, const uint8_t* from, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i) to[i] = load_be32(from + 4 * i);
+// `count` big-endian words to host words, in one pass (the compiler makes it a run of vector shuffles); whether any of them
+// is another than was there.
+inline bool load_be32s(uint32_t* to, const uint8_t* from, uint32_t count) {
+    uint32_t differ = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t word = load_be32(from + 4 * i);
+        differ |= to[i] ^ word;
+        to[i] = word;
+    }
+    return differ != 0;
 }
 
-// Vertex constants are IEEE words. Swapping in integer lanes preserves all their bits.
-inline void load_be32_floats(float* to, const uint8_t* from, uint32_t count) {
-    uint32_t i = 0;
+// Vertex constants are IEEE words. Swapping in integer lanes preserves all their bits. Whether any bit of them changed.
+inline bool load_be32_floats(float* to, const uint8_t* from, uint32_t count) {
+    uint32_t i = 0, differ = 0;
 #if defined(__SSE2__) || defined(_M_X64)
+    __m128i changed = _mm_setzero_si128();
     for (; count - i >= 4; i += 4) {
         const auto big = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + 4 * i));
         const auto halves = _mm_or_si128(_mm_slli_epi16(big, 8), _mm_srli_epi16(big, 8));
         const auto native = _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
+        changed = _mm_or_si128(changed, _mm_xor_si128(native, _mm_castps_si128(_mm_loadu_ps(to + i))));
         _mm_storeu_ps(to + i, _mm_castsi128_ps(native));
     }
+    differ = _mm_movemask_epi8(_mm_cmpeq_epi8(changed, _mm_setzero_si128())) != 0xffff;
 #endif
-    for (; i < count; ++i) to[i] = std::bit_cast<float>(load_be32(from + 4 * i));
+    for (; i < count; ++i) {
+        // (As words: a float moved about on its own could lose a signalling NaN's bit.)
+        uint32_t had;
+        std::memcpy(&had, to + i, 4);
+        const uint32_t word = load_be32(from + 4 * i);
+        differ |= had ^ word;
+        std::memcpy(to + i, &word, 4);
+    }
+    return differ != 0;
 }
 
 struct RsxState {
@@ -166,30 +210,52 @@ struct RsxState {
     uint64_t program_version = 0;  // changes when an upload touches the cached program
     std::array<float, 468 * 4> constants{};
     uint32_t constant_at = 0;
-    uint64_t constants_version = 0;  // counts writes to them: the renderer reuses its copy while this is unchanged
-    // The words of them written since these were last taken (rsx_render_thread.hpp hands on only those): a few runs, all in
-    // one once there are more.
-    struct Written {
-        uint32_t first, end;  // words, [first, end)
-    };
-    std::array<Written, 8> constants_written{};
+    uint64_t constants_version = 0;  // counts the words written to them, but for writes that change none: the renderer reuses its copy while this is unchanged
+    // The words of them changed since the last draw gathered (which has them: DrawOwn::constants_changed), and the version it
+    // was given: a few runs, all in one once there are more.
+    std::array<ConstantWords, 8> constants_written{};
     uint32_t constants_written_runs = 0;
+    uint64_t constants_gathered = 0;
     void note_constants(uint32_t first, uint32_t count) {
         const uint32_t end = first + count;
         if (constants_written_runs) {
-            Written& last = constants_written[constants_written_runs - 1];
+            ConstantWords& last = constants_written[constants_written_runs - 1];
             if (first <= last.end && end >= last.first) {
                 last.first = std::min(last.first, first), last.end = std::max(last.end, end);
                 return;
             }
         }
         if (constants_written_runs == constants_written.size()) {
-            Written all{first, end};
-            for (const Written& w : constants_written) all.first = std::min(all.first, w.first), all.end = std::max(all.end, w.end);
+            ConstantWords all{first, end};
+            for (const ConstantWords& w : constants_written) all.first = std::min(all.first, w.first), all.end = std::max(all.end, w.end);
             constants_written[0] = all, constants_written_runs = 1;
             return;
         }
         constants_written[constants_written_runs++] = {first, end};
+    }
+    // What the state methods have changed since it was last gathered (kChanges; at first, everything), and the versions of
+    // what a draw is then gathered with. A method given the value it had changes nothing: the game sends most of a draw's state
+    // again with the next.
+    uint32_t changed = kChangesTextures | kChangesFormats | kChangesState;
+    uint64_t state_version = 0, textures_version = 0, formats_version = 0;
+    uint64_t textures_before = 0;     // the textures' version before this one, and
+    uint32_t textures_since = 0;      // the units that differ between the two
+    void set(uint32_t method, uint32_t argument) {
+        uint32_t& word = state[method / 4];
+        if (method < 0x2000 && word != argument) changed |= kChanges[method / 4];
+        word = argument;
+    }
+    // `count` of them from `method` on (below 0x2000), big-endian: without a branch, as vector code.
+    void set_run(uint32_t method, const uint8_t* from, uint32_t count) {
+        uint32_t* const words = &state[method / 4];
+        const uint32_t* const changes = &kChanges[method / 4];
+        uint32_t what = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t argument = load_be32(from + 4 * i);
+            what |= words[i] != argument ? changes[i] : 0;
+            words[i] = argument;
+        }
+        changed |= what;
     }
     // Between SET_BEGIN_END's begin and its end: the primitive, and the ranges of vertices drawn.
     uint32_t primitive = 0;
@@ -198,15 +264,26 @@ struct RsxState {
         bool indexed;  // DRAW_INDEX_ARRAY's: first and count are of the index array
     };
     std::vector<Range> ranges;
-    // The vertex program as the last draw had it (gather_draw): from slot `made_start`, at `made_version`, as bytes.
+    // The vertex program as the last draw had it (gather_draw): from slot `made_start`, at `made_version`, as bytes; and
+    // those of the draws before still in the memory as they were, by their starts (`program` null: none).
     uint32_t made_start = UINT32_MAX;
     uint32_t made_end_word = 0;  // exclusive end of the cached instruction span, in words
     uint64_t made_version = 0;
-    std::shared_ptr<const std::vector<uint8_t>> made_program;
+    const std::vector<uint8_t>* made_program = nullptr;
+    struct MadeProgram {
+        uint32_t start = 0, end_word = 0;
+        const std::vector<uint8_t>* program = nullptr;
+    };
+    std::array<MadeProgram, 32> made_before{};
 
-    void finish_program_upload(uint32_t words) {
+    // `differs`: whether the words written there are others than were there.
+    void finish_program_upload(uint32_t words, bool differs = true) {
         const uint32_t end = program_at + words;
-        if (program_at < made_end_word && end > made_start * 4) ++program_version;
+        if (differs) {
+            if (program_at < made_end_word && end > made_start * 4) ++program_version;
+            for (MadeProgram& made : made_before)
+                if (program_at < made.end_word && end > made.start * 4) made = {};
+        }
         program_at = end;
     }
 
@@ -244,15 +321,18 @@ void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint3
     }
     if (method >= 0x0b80 && method < 0x0c00) {  // SET_TRANSFORM_PROGRAM: a word of a vertex program
         if (s.program_at >= s.program.size()) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
-        s.program[s.program_at] = argument;
-        s.finish_program_upload(1);
+        const bool differs = std::exchange(s.program[s.program_at], argument) != argument;
+        s.finish_program_upload(1, differs);
         return;
     }
     if (method >= 0x1f00 && method < 0x1f80) {  // SET_TRANSFORM_CONSTANT: a word of the constants
         if (s.constant_at >= s.constants.size()) fatal("vertex constants written past the 468 (at offset %08x)", at);
-        s.note_constants(s.constant_at, 1);
-        s.constants[s.constant_at++] = std::bit_cast<float>(argument);
-        ++s.constants_version;
+        if (std::bit_cast<uint32_t>(s.constants[s.constant_at]) != argument) {
+            s.note_constants(s.constant_at, 1);
+            s.constants[s.constant_at] = std::bit_cast<float>(argument);
+            ++s.constants_version;
+        }
+        ++s.constant_at;
         return;
     }
     switch (method) {
@@ -290,7 +370,7 @@ void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint3
 
 template <class Acts>
 void run_method(RsxState& s, uint32_t method, uint32_t argument, uint32_t at, Acts& acts) {
-    if (is_state(method)) s.state[method / 4] = argument;
+    if (is_state(method)) s.set(method, argument);
     else run_non_state_method(s, method, argument, at, acts);
 }
 
@@ -316,27 +396,28 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
         const uint32_t m = same ? method : method + 4 * i, left = count - i;
         if (const uint32_t run = m < 0x10000 ? kStateRun[m / 4] : 0) {
             if (same) {  // (every argument left to this one method: the last is what stays)
-                s.state[m / 4] = load_be32(args + 4 * (count - 1));
+                s.set(m, load_be32(args + 4 * (count - 1)));
                 return;
             }
             const uint32_t n = std::min(run, left);
-            load_be32s(&s.state[m / 4], args + 4 * i, n);
+            if (m < 0x2000) s.set_run(m, args + 4 * i, n);
+            else load_be32s(&s.state[m / 4], args + 4 * i, n);
             i += n;
             continue;
         }
         if (m >= 0x1f00 && m < 0x1f80) {  // SET_TRANSFORM_CONSTANT: words of the constants
             const uint32_t n = same ? left : std::min(left, (0x1f80 - m) / 4);
             if (n > s.constants.size() - s.constant_at) fatal("vertex constants written past the 468 (at offset %08x)", at);
-            load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n);
-            s.note_constants(s.constant_at, n);
-            s.constant_at += n, s.constants_version += n, i += n;
+            // (Many of the game's writes of them change none: a matrix sent again for the next piece of the same thing.)
+            if (load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n)) s.note_constants(s.constant_at, n), s.constants_version += n;
+            s.constant_at += n, i += n;
             continue;
         }
         if (m >= 0x0b80 && m < 0x0c00) {  // SET_TRANSFORM_PROGRAM: words of a vertex program
             const uint32_t n = same ? left : std::min(left, (0x0c00 - m) / 4);
             if (n > s.program.size() - s.program_at) fatal("a vertex program written past its 512 instructions (at offset %08x)", at);
-            load_be32s(s.program.data() + s.program_at, args + 4 * i, n);
-            s.finish_program_upload(n);
+            const bool differs = load_be32s(s.program.data() + s.program_at, args + 4 * i, n);
+            s.finish_program_upload(n, differs);
             i += n;
             continue;
         }
@@ -387,7 +468,8 @@ uint32_t surface_location(uint32_t object);
 
 // One draw of vertices [first, first + count) (of the index array, when `indexed`), with the state the methods have left,
 // into `d`; false if there is nothing to draw (indices that are all restarts). What the renderer doesn't take stops the game.
-// (`s` keeps the vertex program last made into bytes, for the next draw with the same one.)
+// (`s` keeps the vertex program last made into bytes, for the next draw with the same one. `d` may be the last draw's: what of
+// it has the versions of what the methods' state would give is left as it is.)
 bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
 // The same in its two halves, for the RSX in two threads (rsx_render_thread.hpp): what follows from the methods' state alone,
 // with nothing read of guest memory; then what is read there (the indices, the fragment program), into the same draw,

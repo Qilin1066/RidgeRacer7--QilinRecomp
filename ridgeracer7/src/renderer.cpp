@@ -283,6 +283,9 @@ constexpr uint32_t kUnchangedToWatch = 2, kMostWatchFaults = 4;
 std::mutex g_watch_mutex;  // (taken after g_pending_mutex, never before)
 std::map<uint64_t, std::vector<Watch*>> g_watched_pages;  // read-only pages, by number, and the textures watching each
 std::atomic<uint64_t> g_watch_faults{0};
+// How often anything watched has ceased to be: counted after its `watched` is cleared and before its pages can be written. What
+// was found watched at one count is so still while the count is the same, with no look at it (RunSeen).
+alignas(64) std::atomic<uint64_t> g_unwatched{0};
 bool write_watch() {
     static const bool on = faults_handled() && !std::getenv("RR7_HASH_TEXTURES");
     return on;
@@ -291,15 +294,16 @@ bool write_watch() {
 // Pages [from, to) (numbers) made writable again, and removed: g_watch_mutex held.
 void release_pages(std::map<uint64_t, std::vector<Watch*>>::iterator first, std::map<uint64_t, std::vector<Watch*>>::iterator last) {
     const uint64_t page = guest_page_size();
+    if (first != last) {
+        for (auto it = first; it != last; ++it)
+            for (Watch* t : it->second) t->watched.store(false, std::memory_order_release);
+        g_unwatched.fetch_add(1, std::memory_order_acq_rel);
+    }
     while (first != last) {
         // (Runs of consecutive pages at once.)
         uint64_t run_from = first->first, run_to = run_from + 1;
-        for (Watch* t : first->second) t->watched.store(false, std::memory_order_release);
         first = g_watched_pages.erase(first);
-        while (first != last && first->first == run_to) {
-            for (Watch* t : first->second) t->watched.store(false, std::memory_order_release);
-            first = g_watched_pages.erase(first), ++run_to;
-        }
+        while (first != last && first->first == run_to) first = g_watched_pages.erase(first), ++run_to;
         guest_protect(run_from * page, run_to * page, true);
     }
 }
@@ -317,7 +321,7 @@ void unwatch(Watch& t) {
     if (!t.registered) return;
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_watch_mutex);
-    t.watched.store(false, std::memory_order_release);
+    if (t.watched.exchange(false, std::memory_order_acq_rel)) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
     t.registered = false;
     // (Runs of consecutive pages made writable at once: a call into the system a page, a 1 MB texture let go was 256.)
     uint64_t run_from = 0, run_to = 0;
@@ -541,11 +545,28 @@ struct KeptIndices : KeptRun {
     Assembly assembly;
     uint32_t count = 0;  // the indices given to the GPU
 };
+// What a draw is given of one (Draw::kept_indices): the list's place and what it draws.
+struct KeptList {
+    uint32_t lowest = 0, vertices = 0;
+    bool restarts = false;
+    Assembly assembly;
+    uint32_t count = 0;
+    int32_t block = -1;
+    VkDeviceSize at = 0;
+};
 namespace {
 // Shorter lists are read as before: looking one up costs about as much.
 constexpr uint32_t kFewestKeptIndices = 64;
 constexpr uint32_t kMostListChanges = 4;     // changed so many times in a row, an index list is left alone
 constexpr uint64_t kListRetryBatches = 256;  // ...for this many batches
+// Where a draw finds a kept run's vertices, and the guest bytes they are of.
+struct KeptPlace {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize at = 0;
+    uint64_t bytes = 0;
+};
+// A run or list known by its RunSeen has its own `used` written once in this many batches (it is forgotten after 300).
+constexpr uint64_t kUsedNotedBatches = 64;
 struct IndexArrayHash {
     size_t operator()(const IndexArray& a) const {
         uint64_t h = ((uint64_t{a.address} << 32) | a.count) ^ ((uint64_t{a.restart_index} << 32 | a.primitive << 8 | a.restart << 4 | a.size) * 0x9e3779b97f4a7c15ull);
@@ -862,9 +883,14 @@ struct Renderer {
         std::vector<uint8_t> microcode;
         const qilin::rt::TranslatedShader* shader = nullptr;
     };
-    // The vertex program last drawn with, held so that its address can't come to be another's: the draws share its bytes
-    // until the game changes them (Draw::vertex_program), so the same address is the same program, with nothing compared.
-    std::shared_ptr<const std::vector<uint8_t>> last_vertex_program;
+    // The vertex programs drawn with, by where the draws have their bytes: one place for the same bytes, for good
+    // (Draw::vertex_program), so that the same address is the same program, with nothing compared. And the last one.
+    struct VertexProgram {
+        const qilin::rt::TranslatedShader* shader = nullptr;
+        const ConstantsRead* read = nullptr;
+    };
+    std::unordered_map<const std::vector<uint8_t>*, VertexProgram> vertex_programs;
+    const std::vector<uint8_t>* last_vertex_program = nullptr;
     const qilin::rt::TranslatedShader* last_vertex_shader = nullptr;
     std::array<ShaderMemo, 8> recent_shaders[2];  // [0] fragment, [1] vertex
     // The vertex constants each vertex program reads (vertex_shader), and the last one's.
@@ -942,12 +968,12 @@ struct Renderer {
     std::array<SamplerDecode, 16> sampler_decodes;
     host::Buffer arena;
     VkDeviceSize arena_used = 0, align = 256;
-    // The vertex constants' copy in the arena: valid in batch `constants_batch` (a count of flushes) while the game's
-    // constants are at `constants_version`.
+    // The vertex constants' copy in the arena, in batch `constants_batch` (a count of flushes); the constants it holds; and
+    // those the game has changed since it was made (a bit each, those it doesn't hold too), up to `constants_version`.
     VkDeviceSize constants_at = 0;
-    uint64_t constants_batch = UINT64_MAX, constants_version = 0;
-    ConstantsRead constants_block;  // the constants it holds
-    std::array<float, kVertexConstants * 4> constants_held{};  // ...and their values (the arena isn't the CPU's to read)
+    uint64_t constants_batch = UINT64_MAX, constants_version = UINT64_MAX;
+    ConstantsRead constants_block;
+    std::array<uint64_t, 8> constants_changed{};
     // The batch's texture sets by what they hold: a draw with the textures an earlier draw in the batch had binds that
     // draw's set again (a set is never written after it is first bound), rather than take and write another.
     std::unordered_map<TextureSetKey, VkDescriptorSet, TextureSetHash> texture_sets;
@@ -980,6 +1006,12 @@ struct Renderer {
         std::array<float, 8> vertex_push{}, fragment_push{};
         bool have_dynamic = false;
         DynamicState dynamic;  // the state set per draw (renderer_pipelines.hpp)
+        // The draws' states (DrawState::state_version, 0: none) these came from, with what else they follow from: `dynamic`;
+        // `pipeline`; and the viewport, scissor and push constants, where they follow from the state alone.
+        uint64_t dynamic_of = 0, pipeline_of = 0, window_of = 0;
+        uint64_t pipeline_formats = 0;
+        const qilin::rt::TranslatedShader *pipeline_vs = nullptr, *pipeline_fs = nullptr;
+        VkPrimitiveTopology pipeline_topology{};
         VkBuffer index_buffer = VK_NULL_HANDLE;  // bound at offset 0: a draw's indices found by their first's number
         VkIndexType index_type = VK_INDEX_TYPE_UINT32;
         std::array<VkBuffer, 16> vertex_buffers{};  // by binding
@@ -1031,19 +1063,47 @@ struct Renderer {
     // (renderer_guest_written), without going through them all.
     std::vector<CachedTexture*> checked_now;
     uint64_t checked_batch = UINT64_MAX;
+    uint64_t textures_written = 0;  // how often one has been made to hash again so
+    // The textures the batch's draws have sampled from guest memory, by their units' whole state: one met again in the batch,
+    // with no surface newly drawn to and none written, is as it was found, its image and sampler with it.
+    struct UnitSeen {
+        uint64_t batch = UINT64_MAX, written = 0;
+        size_t surfaces = 0;
+        uint32_t cube = 0, anisotropy = 0, unit = 0;
+        CachedTexture* cached = nullptr;
+        VkSampler sampler = VK_NULL_HANDLE;
+        TextureUnit state{};
+    };
+    std::array<UnitSeen, 256> units_seen;
     // Runs of vertices kept between draws (KeptRun, above), their places, those found unchanged in the batch kept_batch
     // (renderer_guest_written), and places let go to be freed once the batch that let them go is no longer in flight.
     std::unordered_map<RunKey, KeptRun, RunKeyHash> kept_runs;
     // The runs looked up in the batch before, in order, and in this one so far (the game draws much the same each frame:
     // the nth lookup is first tried against the last batch's nth, or one a little after it, before the map).
-    std::vector<std::pair<RunKey, KeptRun*>> runs_before, runs_now;
+    // (Each with what a draw is given of the run, as long as nothing watched has been written since `unwatched`
+    // (g_unwatched): a watched run drawn again isn't itself looked at, thousands of them each in a place of its own.)
+    struct RunSeen {
+        RunKey key;
+        KeptRun* run;
+        uint64_t unwatched = UINT64_MAX;  // (UINT64_MAX: it wasn't watched)
+        uint64_t used = 0;                // KeptRun::used, as last written there
+        KeptPlace place{};
+    };
+    std::vector<RunSeen> runs_before, runs_now;
     size_t runs_cursor = 0;
     // Index lists kept between draws, likewise; and the one last looked up for a draw's gathering (its renderer_draw's).
     std::unordered_map<IndexArray, KeptIndices, IndexArrayHash> kept_lists;
-    std::vector<std::pair<IndexArray, KeptIndices*>> lists_before, lists_now;
+    struct ListSeen {
+        IndexArray array;
+        KeptIndices* record;
+        uint64_t unwatched = UINT64_MAX, used = 0;
+        KeptList list{};
+    };
+    std::vector<ListSeen> lists_before, lists_now;
     size_t lists_cursor = 0;
     IndexArray list_asked;
     KeptIndices* list_found = nullptr;
+    KeptList list_given;  // the kept list the draw is given
     VertexKeep vertex_keep;
     std::vector<KeptRun*> kept_now;
     uint64_t kept_batch = UINT64_MAX;
@@ -1157,10 +1217,11 @@ struct Stats {
 };
 Stats g_stats;
 // For a run with RR7_FRAME_TIMES, since last asked (renderer_vulkan_calls): draws whose vertex constants the game had
-// written since the last block was made; of those, the ones whose values were that block's all the same (it was used
-// again), and the ones whose values an earlier block of the batch held (made again); surfaces sampled and copied.
+// changed since the last block was made; of those, the ones whose program reads none that changed (it was used again), and the
+// blocks made with the values an earlier one of the batch held; draws whose state, and whose textures, were all the draw
+// before's; surfaces sampled and copied.
 struct FrameCounts {
-    std::atomic<uint64_t> constants_written{0}, constants_same{0}, constants_earlier{0}, sampled{0}, copied{0};
+    std::atomic<uint64_t> state_same{0}, textures_same{0}, constants_written{0}, constants_same{0}, constants_earlier{0}, sampled{0}, copied{0};
 };
 FrameCounts g_frame_counts;
 
@@ -1569,10 +1630,14 @@ const qilin::rt::TranslatedShader& find_shader(const std::vector<uint8_t>& micro
 const qilin::rt::TranslatedShader& vertex_shader(const Draw& d) {
     Renderer& r = *g_renderer;
     if (d.vertex_program != r.last_vertex_program) {
-        r.last_vertex_shader = &find_shader(*d.vertex_program, true);
-        const auto [read, added] = r.constants_read.try_emplace(r.last_vertex_shader);
-        if (added) read->second = constants_read_by(*d.vertex_program, *r.last_vertex_shader);
-        r.last_constants_read = &read->second;  // (a map's entries stay where they are)
+        Renderer::VertexProgram& program = r.vertex_programs[d.vertex_program];
+        if (!program.shader) {
+            program.shader = &find_shader(*d.vertex_program, true);
+            const auto [read, added] = r.constants_read.try_emplace(program.shader);
+            if (added) read->second = constants_read_by(*d.vertex_program, *program.shader);
+            program.read = &read->second;  // (a map's entries stay where they are)
+        }
+        r.last_vertex_shader = program.shader, r.last_constants_read = program.read;
         r.last_vertex_program = d.vertex_program;
     }
     return *r.last_vertex_shader;
@@ -1768,11 +1833,12 @@ std::string renderer_vulkan_calls(double flips) {
     }
     if (out.empty()) return "none counted (RR7_FRAME_TIMES counts them)";
     const auto each = [&](std::atomic<uint64_t>& n) { return static_cast<double>(n.exchange(0, std::memory_order_relaxed)) / flips; };
-    char more[320];
+    char more[480];
+    const double states = each(g_frame_counts.state_same), textures = each(g_frame_counts.textures_same);
     const double written = each(g_frame_counts.constants_written), same = each(g_frame_counts.constants_same), earlier = each(g_frame_counts.constants_earlier);
     const double sampled = each(g_frame_counts.sampled), copied = each(g_frame_counts.copied);
-    std::snprintf(more, sizeof more, "; vertex constants written anew before %.1f draws, of which %.1f had the last block's values (used again) and %.1f an earlier block's (copied); "
-                  "textures that are a surface: %.1f sampled as they are, %.1f copied", written, same, earlier, sampled, copied);
+    std::snprintf(more, sizeof more, "; the state of %.1f draws and the textures of %.1f were the draw before's; vertex constants changed before %.1f draws, %.1f of them reading none that did, and %.1f blocks made again; "
+                  "textures that are a surface: %.1f sampled as they are, %.1f copied", states, textures, written, same, earlier, sampled, copied);
     return out + more;
 }
 
@@ -2992,30 +3058,41 @@ void ask_ahead(const void* p) {
 // The kept run a draw's attribute is drawn from (converted now into its place, if it is kept from this draw on), or none:
 // converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
 // `size` what it converts to. `arena_used`: it is copied into its place from the arena, at `arena_offset`.
-KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uint64_t bytes, VkDeviceSize size, VkDeviceSize arena_offset, bool& arena_used) {
+const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uint64_t bytes, VkDeviceSize size, VkDeviceSize arena_offset, bool& arena_used) {
     const RunKey key{address, job.format_word, job.count, job.f};
+    // (Read before the run's own `watched`: one that ceases to be watched after is counted after.)
+    const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     KeptRun* found = nullptr;
     for (size_t i = r.runs_cursor; i < r.runs_before.size() && i < r.runs_cursor + 4; ++i)
-        if (r.runs_before[i].first == key) {
-            found = r.runs_before[i].second, r.runs_cursor = i + 1;
+        if (const Renderer::RunSeen& seen = r.runs_before[i]; seen.key == key) {
+            r.runs_cursor = i + 1;
+            if (seen.unwatched == unwatched && r.flushes - seen.used < kUsedNotedBatches) {
+                add_draw_stat(g_stats.kept_bytes, bytes);
+                return &r.runs_now.emplace_back(seen).place;
+            }
+            found = seen.run;
             break;
         }
     if (!found) found = &r.kept_runs[key];
-    if (const size_t ahead = r.runs_cursor + kRunsAhead; ahead < r.runs_before.size()) ask_ahead(r.runs_before[ahead].second);
-    r.runs_now.emplace_back(key, found);
+    if (const size_t ahead = r.runs_cursor + kRunsAhead; ahead < r.runs_before.size() && r.runs_before[ahead].unwatched != unwatched) ask_ahead(r.runs_before[ahead].run);
+    Renderer::RunSeen& now = r.runs_now.emplace_back(Renderer::RunSeen{.key = key, .run = found});
     KeptRun& k = *found;
-    k.used = r.flushes;
-    if (k.block >= 0 && (k.checked == r.flushes || k.watched.load(std::memory_order_acquire))) {
-        if (k.checked != r.flushes) mark_kept(r, k);
+    now.used = k.used = r.flushes;
+    const bool watched = k.watched.load(std::memory_order_acquire);
+    if (k.block >= 0 && (k.checked == r.flushes || watched)) {
+        // (Not among those renderer_guest_written goes through, if watched: a write there by the RSX itself faults as any.)
+        now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
+        if (watched) now.unwatched = unwatched;
         add_draw_stat(g_stats.kept_bytes, bytes);
-        return &k;
+        return &now.place;
     }
     bool may_watch = false;
     if (!run_unchanged(r, k, address, bytes, may_watch)) return nullptr;
     mark_kept(r, k);
     if (k.block >= 0) {
         add_draw_stat(g_stats.kept_bytes, bytes);
-        return &k;
+        now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
+        return &now.place;
     }
     // Unchanged since it was last drawn: kept from now on.
     const auto place = r.vertex_keep.take(*r.gpu, size);
@@ -3036,7 +3113,8 @@ KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uin
         r.kept_copies.push_back({k.block, {arena_offset, k.at, size}});
         g_stats.copied_bytes += size;
     }
-    return &k;
+    now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
+    return &now.place;
 }
 
 // The record of an index array's list, looked up (or begun) for the draw being gathered or drawn.
@@ -3044,19 +3122,24 @@ KeptIndices& list_record(Renderer& r, const IndexArray& array) {
     if (r.list_found && r.list_asked == array) return *r.list_found;
     KeptIndices* found = nullptr;
     for (size_t i = r.lists_cursor; i < r.lists_before.size() && i < r.lists_cursor + 4; ++i)
-        if (r.lists_before[i].first == array) {
-            found = r.lists_before[i].second, r.lists_cursor = i + 1;
+        if (r.lists_before[i].array == array) {
+            found = r.lists_before[i].record, r.lists_cursor = i + 1;
             break;
         }
     if (!found) found = &r.kept_lists[array];
-    r.lists_now.emplace_back(array, found);
+    r.lists_now.emplace_back(Renderer::ListSeen{.array = array, .record = found});
     r.list_asked = array, r.list_found = found;
     return *found;
+}
+// What the draw is given of a kept list.
+const KeptList* give_list(Renderer& r, const KeptIndices& k) {
+    r.list_given = {k.lowest, k.vertices, k.restarts, k.assembly, k.count, k.block, k.at};
+    return &r.list_given;
 }
 // The list just made for a draw's index array (`list`, of `type`'s size), kept from now on if the array's bytes are what they
 // were at the draw before with it: written into its place, or into the arena to be copied there. Null: not kept.
 // (`list` was read from guest memory before the hash taken here, and after the one it equals: it is of the bytes hashed.)
-const KeptIndices* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, std::span<const uint32_t> list, VkIndexType type) {
+const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, std::span<const uint32_t> list, VkIndexType type) {
     KeptIndices& k = list_record(r, d.index_array);
     k.used = r.flushes;
     if (std::exchange(k.changed, false) || k.block >= 0 || r.flushes < k.retry) return nullptr;
@@ -3089,7 +3172,7 @@ const KeptIndices* keep_list(Renderer& r, const Draw& d, const Assembly& assembl
         r.kept_copies.push_back({k.block, {at, k.at, size}});
         g_stats.copied_bytes += size;
     }
-    return &k;
+    return give_list(r, k);
 }
 
 // Waits for a batch in flight: its fence, and its GPU times (renderer_report).
@@ -3160,6 +3243,15 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
     if (r.replaying || g_interpolate.load(std::memory_order_relaxed)) return false;  // (a recorded draw is given its indices)
+    // (As the last batch had it, in turn, nothing watched written since: its record isn't looked at.)
+    const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
+    if (r.lists_cursor < r.lists_before.size())
+        if (const Renderer::ListSeen& seen = r.lists_before[r.lists_cursor]; seen.unwatched == unwatched && r.flushes - seen.used < kUsedNotedBatches && seen.array == array) {
+            ++r.lists_cursor;
+            r.list_given = r.lists_now.emplace_back(seen).list;
+            found = {&r.list_given, r.list_given.lowest, r.list_given.vertices, r.list_given.restarts};
+            return true;
+        }
     KeptIndices& k = list_record(r, array);
     k.used = r.flushes, k.changed = false;
     if (k.block < 0) return false;
@@ -3176,7 +3268,12 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
         k.changes = 0;
         if (r.recording) mark_kept(r, k), k.faults = k.watch_faults.load(std::memory_order_relaxed);
     }
-    found = {&k, k.lowest, k.vertices, k.restarts};
+    const KeptList* const list = give_list(r, k);
+    if (watched) {
+        Renderer::ListSeen& now = r.lists_now.back();  // (list_record's, just now)
+        now.unwatched = unwatched, now.used = r.flushes, now.list = *list;
+    }
+    found = {list, k.lowest, k.vertices, k.restarts};
     return true;
 }
 
@@ -3415,7 +3512,7 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
     if (!r.checked_pages.may_overlap(r.flushes, address, bytes)) return;
     if (r.checked_batch == r.flushes)
         for (CachedTexture* cached : r.checked_now)
-            if (cached->checked == r.flushes && overlaps(address, bytes, cached->address, cached->bytes)) cached->checked = UINT64_MAX;
+            if (cached->checked == r.flushes && overlaps(address, bytes, cached->address, cached->bytes)) cached->checked = UINT64_MAX, ++r.textures_written;
     // So are kept runs of vertices (draws before this one have read theirs as they were).
     if (r.kept_batch == r.flushes)
         for (KeptRun* k : r.kept_now)
@@ -4461,14 +4558,45 @@ void renderer_draw(const Draw& d) {
         }
     }
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)
-    const KeptIndices* list = d.kept_indices;  // the list the GPU is given, if it is a kept one (else null, unless this draw's is kept below)
+    const KeptList* list = d.kept_indices;  // the list the GPU is given, if it is a kept one (else null, unless this draw's is kept below)
     const auto assembly = list ? std::expected<Assembly, std::string>(list->assembly) : assemble(d.primitive, order, d.indexed, provoking, made, d.restarts);
     if (!assembly) fatal("%s", assembly.error().c_str());
     const bool indexed = assembly->indexed;
     // What the GPU is given: the lists made here, or the game's own indices as they are.
     const std::span<const uint32_t> index_list = list ? std::span<const uint32_t>() : assembly->made ? std::span<const uint32_t>(made) : indexed ? order : std::span<const uint32_t>();
-    const auto raster = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
-    if (!raster) fatal("a draw of %s, which the renderer doesn't take yet", raster.error().c_str());
+    // What follows from the draw's state alone, worked out once for the draws one after another with the same (DrawState).
+    struct Settled {
+        uint64_t version = 0;  // (0: of none, or of a draw whose state has none)
+        uint32_t primitive = 0;
+        Rasterisation raster;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        WindowMapping window;
+        // Its surfaces, found and seen to overlap no other drawn in the batch, with so many drawn to.
+        uint64_t batch = UINT64_MAX;
+        size_t surfaces = 0;
+        bool replaying = false;
+        SurfaceEntry *target = nullptr, *depth = nullptr;
+    };
+    static Settled settled;
+    // A development aid for comparing pictures: RR7_NO_DEPTH_RANGE=1 maps window z over [0, 1] whatever the game's depth
+    // range, as before the range was taken.
+    static const bool no_depth_range = std::getenv("RR7_NO_DEPTH_RANGE") != nullptr;
+    if (!d.state_version || settled.version != d.state_version || settled.primitive != d.primitive) {
+        settled.version = 0, settled.batch = UINT64_MAX;
+        const auto found = rasterisation(d.primitive, {d.front_polygon_mode, d.back_polygon_mode, d.cull, d.cull_face, d.offset_point, d.offset_line, d.offset_fill, d.edge_flag});
+        if (!found) fatal("a draw of %s, which the renderer doesn't take yet", found.error().c_str());
+        settled.raster = *found;
+        uint32_t pixel_bytes = 0;
+        settled.format = surface_format(d.color.format, pixel_bytes);
+        settled.window = window_mapping(d);
+        if (no_depth_range)
+            settled.window.push[4] = d.viewport_scale[2], settled.window.push[5] = d.viewport_offset[2], settled.window.depth_min = 0.0f, settled.window.depth_max = 1.0f;
+        settled.version = d.state_version, settled.primitive = d.primitive;
+    }
+    else if (parts_timed()) ++g_frame_counts.state_same;
+    const Rasterisation* const raster = &settled.raster;
+    const VkFormat format = settled.format;
+    const WindowMapping& window = settled.window;
     if (raster->mode != PolygonMode::fill && !gpu.fill_non_solid) {
         // (Filled, they would cover what the outline shows through: left out, said once, where the game ended.)
         static bool said = false;
@@ -4482,21 +4610,25 @@ void renderer_draw(const Draw& d) {
         if (!said) qilin::rt::log("renderer: a draw of lines with line stipple, which Vulkan 1.3 doesn't have: drawn solid");
         said = true;
     }
-    uint32_t pixel_bytes = 0;
-    const VkFormat format = surface_format(d.color.format, pixel_bytes);
 
     lap(DrawStep::setup);
     // The surface: kept on the GPU for the batch. One that overlaps another drawn in this batch (the same memory seen as
     // another surface) first has the batch written back.
-    SurfaceEntry& target = colour_entry(r, d.color);
+    // (The draw before's, while a rendering instance is open on them: nothing to look up or check again.)
+    const bool same_surfaces = d.state_version && r.recording && settled.batch == r.flushes && settled.replaying == r.replaying && settled.surfaces == r.touched.size() &&
+                               settled.target == r.rendering && settled.depth == r.rendering_depth;
+    SurfaceEntry& target = same_surfaces ? *settled.target : colour_entry(r, d.color);
     const bool scene = fsr3_scene(r, d.color);  // (drawn for FSR 3: jittered, and smaller when upscaling)
     if (scene) r.fsr3.drawn = true;
     SurfaceEntry* depth = nullptr;
-    if (d.depth_surface) {
+    if (same_surfaces) {
+        depth = settled.depth;
+    } else if (d.depth_surface) {
         depth = &depth_entry(r, d.depth);
         if (overlaps(d.depth.address, surface_bytes(d.depth), d.color.address, surface_bytes(d.color))) fatal("a draw's depth surface overlaps its colour surface");
     }
-    if (touched_overlap(r, d.color.address, surface_bytes(d.color), &target) || (depth && touched_overlap(r, d.depth.address, surface_bytes(d.depth), depth))) {
+    if (!same_surfaces &&
+        (touched_overlap(r, d.color.address, surface_bytes(d.color), &target) || (depth && touched_overlap(r, d.depth.address, surface_bytes(d.depth), depth)))) {
         log_conflict(r, "surface", d.color.address, d.color.format, d.color.width, d.color.height, d.color.pitch);
         const Clock::time_point flush_start = Clock::now();
         renderer_flush("a surface overlapping one drawn");
@@ -4545,6 +4677,7 @@ void renderer_draw(const Draw& d) {
         uint64_t batch = UINT64_MAX;
         size_t surfaces = 0;
         uint32_t units = 0, cubes = 0, anisotropy = 0, count = 0;
+        uint64_t version = 0, written = 0;  // DrawTextures::textures_version; Renderer::textures_written
         bool bound = false;  // the set last bound holds them
         std::array<TextureUnit, 16> state{};
     };
@@ -4552,12 +4685,14 @@ void renderer_draw(const Draw& d) {
     const uint32_t texture_units = fs.textures & 0xffffu, anisotropy = g_anisotropy.load(std::memory_order_relaxed);
     const auto same_as_before = [&] {
         if (!r.recording || before.batch != r.flushes || before.units != texture_units || before.cubes != fs.cube_textures || before.anisotropy != anisotropy ||
-            before.surfaces != r.touched.size())
+            before.surfaces != r.touched.size() || before.written != r.textures_written)
             return false;
+        if (d.textures_version && before.version == d.textures_version) return true;
         for (uint32_t n = 0; n < before.count; ++n) {
             static_assert(std::has_unique_object_representations_v<TextureUnit>);
-            if (upload_room[n].cached->checked != r.flushes || std::memcmp(&before.state[n], &d.textures[upload_room[n].unit], sizeof(TextureUnit)) != 0) return false;
+            if (std::memcmp(&before.state[n], &d.textures[upload_room[n].unit], sizeof(TextureUnit)) != 0) return false;
         }
+        before.version = d.textures_version;
         return true;
     };
     lap(DrawStep::surfaces);
@@ -4565,14 +4700,31 @@ void renderer_draw(const Draw& d) {
     const Clock::time_point texture_start = weight ? Clock::now() : Clock::time_point{};
     const bool reused = texture_units && same_as_before();
     uint32_t upload_count = reused ? before.count : 0;
+    if (reused && parts_timed()) ++g_frame_counts.textures_same;
     if (reused)
         for (uint32_t n = 0; n < upload_count; ++n) upload_room[n].decode = upload_room[n].copy = upload_room[n].direct = false;
+    // (A unit's texture from guest memory, and no pack's: found again without all this by the batch's draws to come.)
+    const auto seen_at = [&](const TextureUnit& t, uint32_t u) -> Renderer::UnitSeen& {
+        return r.units_seen[((t.address >> 7) * 0x9e3779b1u ^ u * 0x85ebca6bu ^ t.filter * 0xc2b2ae35u) >> 24];
+    };
+    static_assert(std::tuple_size_v<decltype(r.units_seen)> == size_t{1} << 8);
+    const auto note_unit = [&](const Upload& up, const TextureUnit& t) {
+        if (up.faces || r.packs.active() || up.cached->pack_replaced || up.cached->pack_waiting) return;
+        seen_at(t, up.unit) = {r.flushes, r.textures_written, r.touched.size(), (fs.cube_textures >> up.unit) & 1, anisotropy, up.unit, up.cached, up.sampler, t};
+    };
     for (int pass = 0; pass < 2 && !reused; ++pass) {
         upload_count = 0;
         bool overlap = false;
         for (uint32_t remaining = texture_units; remaining; remaining &= remaining - 1) {
             const auto u = static_cast<uint32_t>(std::countr_zero(remaining));
             const TextureUnit& t = d.textures[u];
+            if (const Renderer::UnitSeen& seen = seen_at(t, u); r.recording && !r.packs.active() && seen.batch == r.flushes && seen.surfaces == r.touched.size() && seen.written == r.textures_written && seen.unit == u &&
+                seen.cube == ((fs.cube_textures >> u) & 1) && seen.anisotropy == anisotropy && std::memcmp(&seen.state, &t, sizeof t) == 0) {
+                Upload& up = upload_room[upload_count++];
+                up.unit = u, up.cached = seen.cached, up.sampler = seen.sampler, up.faces = 0, up.replacement = nullptr;
+                up.decode = up.ahead = up.copy = up.direct = up.dump = up.changed = up.packs = up.from_shadow = up.film = false, up.first_row = 0;
+                continue;
+            }
             const std::array<uint32_t, 6> texture_key{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1};
             Renderer::LastTexture& last = r.last_textures[u];
             if (!last.cached || last.key != texture_key) last = {texture_key, &r.textures[texture_key]};
@@ -4697,6 +4849,7 @@ void renderer_draw(const Draw& d) {
             const std::array<uint32_t, 2> beside{anisotropy, uint32_t{levels > 1} | uint32_t{((t.format >> 8) & 0x1f) == kTextureX32Float} << 1};
             if (decoded.sampler && decoded.registers == sampler_registers && decoded.beside == beside) {
                 up.sampler = decoded.sampler;  // (the unit's last, as most are)
+                note_unit(up, t);
                 continue;
             }
             if (!decoded.valid || decoded.registers != sampler_registers) {
@@ -4716,6 +4869,7 @@ void renderer_draw(const Draw& d) {
             if (anisotropy > sampled.anisotropy && gpu.max_anisotropy >= 1.0f && levels > 1 && sampled.min && sampled.mip) sampled.anisotropy = anisotropy;
             up.sampler = decoded.sampler = r.cache.sampler(u, sampled);
             decoded.beside = beside;
+            note_unit(up, t);
         }
         if (!overlap) break;
         // (Those found changed in this pass are to be found so in the next: their new hash noted and their images not yet
@@ -4734,7 +4888,7 @@ void renderer_draw(const Draw& d) {
         const bool all_from_memory = std::ranges::all_of(uploads, [](const Upload& up) { return up.faces == 0; });
         before.batch = all_from_memory && !r.packs.active() ? r.flushes : UINT64_MAX;
         before.surfaces = r.touched.size(), before.units = texture_units, before.cubes = fs.cube_textures, before.anisotropy = anisotropy, before.count = upload_count;
-        before.bound = false;
+        before.bound = false, before.version = d.textures_version, before.written = r.textures_written;
         for (uint32_t n = 0; n < upload_count; ++n) before.state[n] = d.textures[uploads[n].unit];
     }
     for (Upload& up : uploads) {
@@ -4833,7 +4987,7 @@ void renderer_draw(const Draw& d) {
         VertexInput in;
         VkDeviceSize bytes;  // its run's room
     };
-    std::array<Read, 16> reads;  // the attributes read, in order
+    static std::array<Read, 16> reads;  // the attributes read, in order (kept, so as not to be cleared for each draw)
     VkDeviceSize vertex_bytes = 0;
     uint32_t attributes = 0;
     for (uint32_t left = vs.inputs & 0xffffu; left; left &= left - 1) {
@@ -4911,8 +5065,8 @@ void renderer_draw(const Draw& d) {
         const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
         if (!in.per_instance && d.count && !d.logged && keep_vertices()) {
             bool arena_used = false;  // (converted there, to be copied from)
-            if (const KeptRun* k = keep_run(r, job, address, source_span, room, offsets[slot], arena_used)) {
-                slot_buffers[slot] = r.vertex_keep.buffer(k->block), offsets[slot] = k->at;
+            if (const KeptPlace* k = keep_run(r, job, address, source_span, room, offsets[slot], arena_used)) {
+                slot_buffers[slot] = k->buffer, offsets[slot] = k->at;
                 if (arena_used) run += room;
                 continue;
             }
@@ -4951,61 +5105,52 @@ void renderer_draw(const Draw& d) {
     if (timing) g_stats.vertex_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(constant_start - vertex_start).count()) * weight;
     // The constants.
     // (The vertex constants the program reads, at their places in a block of all 468 whose start is the descriptor's offset:
-    // copied again only when the game has changed them since the batch's last copy, or the program reads some it hasn't,
-    // and then with those the last copy had too.)
+    // copied again only when the game has changed one of them since the batch's last copy, or the program reads some it hasn't.
+    // Which have changed comes with the draw, from the draw gathered before it; where that isn't the one drawn before, all.)
     const ConstantsRead& read = *r.last_constants_read;
-    const bool same_constants = r.constants_batch == r.flushes && r.constants_version == d.constants_version;
-    const bool held_all = r.constants_batch == r.flushes && read.within(r.constants_block);
-    if (!same_constants || !held_all) {
-        // (The version counts writes: the game may have written what was there, or constants this program doesn't read. The
-        // block made last serves again where it holds the same values, and set 0 needn't be bound again.)
-        const auto as_held = [&](const ConstantsRead& which) {
-            for (uint32_t i = 0; i < which.count; ++i) {
-                const auto [from, to] = which.runs[i];
-                if (std::memcmp(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16) != 0) return false;
-            }
-            return true;
-        };
-        const bool same_values = held_all && as_held(read);
-        if (!same_values && same_constants) {
+    if (r.constants_version != d.constants_version || d.constants_runs) {
+        if (r.replaying || d.constants_before != r.constants_version) r.constants_changed.fill(~uint64_t{0});
+        else
+            for (uint32_t i = 0; i < d.constants_runs; ++i)
+                for (uint32_t c = d.constants_changed[i].first / 4; c < (d.constants_changed[i].end + 3) / 4; ++c) r.constants_changed[c / 64] |= uint64_t{1} << (c % 64);
+        r.constants_version = d.constants_version;
+    }
+    uint64_t any_changed = 0, read_changed = 0;
+    for (size_t i = 0; i < read.mask.size(); ++i) any_changed |= r.constants_changed[i], read_changed |= r.constants_changed[i] & read.mask[i];
+    const bool held_all = r.constants_batch == r.flushes && !read_changed && read.within(r.constants_block);
+    if (parts_timed() && any_changed) {
+        ++g_frame_counts.constants_written;
+        if (held_all) ++g_frame_counts.constants_same;
+    }
+    if (!held_all) {
+        if (r.constants_batch == r.flushes && !any_changed) {
             // (The same constants for a program that reads others: those the last block had with them, for the draws to come.)
             std::array<uint64_t, 8> both = read.mask;
             for (size_t i = 0; i < both.size(); ++i) both[i] |= r.constants_block.mask[i];
             r.constants_block = ConstantsRead::of(both);
-        } else if (!same_values) {
+        } else {
             r.constants_block = read;
         }
         const ConstantsRead& block = r.constants_block;
-        if (parts_timed()) {
-            if (!same_constants) ++g_frame_counts.constants_written;
-            if (same_values) ++g_frame_counts.constants_same;
-            // (Looked for in one batch of kTimedDraws, for them all: hashing every draw's 7 KB was itself most of the time
-            // reported for the constants.)
-            if ((r.flushes * 0x9e3779b97f4a7c15ull >> 32) % kTimedDraws == 0) {
-                static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and places)
-                static uint64_t blocks_batch = UINT64_MAX;
-                if (blocks_batch != r.flushes) blocks.clear(), blocks_batch = r.flushes;
-                uint64_t h = 0;
-                for (uint32_t i = 0; i < block.count; ++i) {
-                    const auto [from, to] = block.runs[i];
-                    h = (h ^ hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from) * 0x9e3779b97f4a7c15ull;
-                }
-                const bool known = !blocks.insert(h).second;
-                if (known && !same_values) g_frame_counts.constants_earlier += kTimedDraws;
-            }
-        }
-        if (!same_values) {
-            r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{block.first()} * 16, VkDeviceSize{block.end()} * 16, VkDeviceSize{block.constants()} * 16);
+        // (Looked for in one batch of kTimedDraws, for them all: hashing every draw's 7 KB was itself most of the time
+        // reported for the constants.)
+        if (parts_timed() && (r.flushes * 0x9e3779b97f4a7c15ull >> 32) % kTimedDraws == 0) {
+            static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and places)
+            static uint64_t blocks_batch = UINT64_MAX;
+            if (blocks_batch != r.flushes) blocks.clear(), blocks_batch = r.flushes;
+            uint64_t h = 0;
             for (uint32_t i = 0; i < block.count; ++i) {
                 const auto [from, to] = block.runs[i];
-                const size_t bytes = size_t{to - from} * 16;
-                std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, bytes);
-                std::memcpy(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, bytes);
+                h = (h ^ hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from) * 0x9e3779b97f4a7c15ull;
             }
-            r.constants_batch = r.flushes, r.constants_version = d.constants_version;
-        } else if (as_held(block)) {
-            r.constants_version = d.constants_version;  // (all it holds is this version's: a draw with it looks no further)
+            if (!blocks.insert(h).second) g_frame_counts.constants_earlier += kTimedDraws;
         }
+        r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{block.first()} * 16, VkDeviceSize{block.end()} * 16, VkDeviceSize{block.constants()} * 16);
+        for (uint32_t i = 0; i < block.count; ++i) {
+            const auto [from, to] = block.runs[i];
+            std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, size_t{to - from} * 16);
+        }
+        r.constants_batch = r.flushes, r.constants_changed = {};
     }
     const VkDeviceSize vertex_constants_at = r.constants_at;
     VkDeviceSize fragment_constants_at = 0;
@@ -5050,8 +5195,7 @@ void renderer_draw(const Draw& d) {
     if (any_decoded || any_to_ready || first_touch || depth_first_touch || r.rendering != &target || r.rendering_depth != depth) end_rendering(r);
     // (At most 16 textures: one for each unit.)
     std::array<VkDescriptorImageInfo, 16> images;
-    Renderer::Bound& bound = r.bound;
-    const bool set_bound = reused && before.bound && bound.textures;  // (the very set the draw before was given)
+    const bool set_bound = reused && before.bound && r.bound.textures;  // (the very set the draw before was given)
     if (!set_bound) {
         for (size_t i = 0; i < uploads.size(); ++i) {
             Upload& up = uploads[i];
@@ -5182,7 +5326,7 @@ void renderer_draw(const Draw& d) {
         wanted.count = static_cast<uint32_t>(uploads.size());
         for (size_t i = 0; i < uploads.size(); ++i) wanted.units[i] = uploads[i].unit, wanted.views[i] = images[i].imageView, wanted.samplers[i] = images[i].sampler;
     }
-    const bool same_textures = set_bound || (!uploads.empty() && bound.textures && bound.textures_held == wanted);
+    const bool same_textures = set_bound || (!uploads.empty() && r.bound.textures && r.bound.textures_held == wanted);
     VkDescriptorSet set1 = VK_NULL_HANDLE;
     if (same_textures) before.bound = true;
     if (!uploads.empty() && !same_textures) {
@@ -5219,7 +5363,7 @@ void renderer_draw(const Draw& d) {
     lap(DrawStep::texture_sets);
     // The surfaces from guest memory, as the batch begins with them, and a rendering instance on them.
     g_first_use = "a draw";
-    open_rendering(r, &target, depth, false, false);
+    if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched)) open_rendering(r, &target, depth, false, false);
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.
     if (r.fsr3.ran && r.fsr3.fg && !r.fsr3.have_hudless && !r.fsr3.fg_no_memory && !r.replaying && !three_d && is_display_size(target.desc) &&
@@ -5228,66 +5372,70 @@ void renderer_draw(const Draw& d) {
         open_rendering(r, &target, depth, false, false);
     }
 
-    // The viewport (as the translated programs take it) and the scissor, in the surface's pixels (render_state.hpp).
-    WindowMapping window = window_mapping(d);
-    // A development aid for comparing pictures: RR7_NO_DEPTH_RANGE=1 maps window z over [0, 1] whatever the game's depth
-    // range, as before the range was taken.
-    static const bool no_depth_range = std::getenv("RR7_NO_DEPTH_RANGE") != nullptr;
-    if (no_depth_range) window.push[4] = d.viewport_scale[2], window.push[5] = d.viewport_offset[2], window.depth_min = 0.0f, window.depth_max = 1.0f;
-    if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
-        r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
-        ++r.depth_ranges_logged, r.logged_depth_range = range;
-        qilin::rt::log("renderer: a draw's depth range %g to %g, zmin/max control %#x, viewport z scale %g offset %g", static_cast<double>(d.clip_min),
-                       static_cast<double>(d.clip_max), d.zmin_max_control, static_cast<double>(d.viewport_scale[2]), static_cast<double>(d.viewport_offset[2]));
-    }
+    settled.target = &target, settled.depth = depth, settled.batch = r.flushes, settled.surfaces = r.touched.size(), settled.replaying = r.replaying;
+
+    // The viewport (as the translated programs take it) and the scissor, in the surface's pixels (render_state.hpp), unless
+    // what is bound came of the same state and of nothing else.
     const uint32_t k = r.scale;  // (the render resolution: the surface's pixels are k by k of the image's)
-    const float xk = r.area_xk;   // (and across, xk: k, or more when the surface is made wide)
-    const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * xk)); };
-    VkRect2D scissor{{static_cast<int32_t>(across(window.x0)), static_cast<int32_t>(window.y0 * k)},
-                     {across(window.x1) - across(window.x0), (window.y1 - window.y0) * k}};
-    // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
-    // stretched. rsx_spirv.hpp.)
-    std::array<float, 8> vertex_push = window.push;
-    // (A vertex program reading fewer than four constants has no matrix to project with: its draw is 2D, whatever w.)
-    const bool flat = vs.constants_end - vs.constants_first < 4;
-    const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
-    const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
-    const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
-    if (target.wide) {
-        vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
-        vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
-        if (flat && from_memory && hud != 2) {
-            // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
-            const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
-            const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
-            const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
-            scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+    const bool flat = vs.constants_end - vs.constants_first < 4;  // (reading fewer than four constants, a vertex program has no matrix to project with: its draw is 2D, whatever w)
+    Renderer::Bound& bound = r.bound;
+    const bool state_alone = !target.wide && !scene && d.state_version && !(flat && (vs.inputs & 1u) && is_display_size(target.desc));
+    const bool same_window = state_alone && bound.window_of == d.state_version;
+    VkRect2D scissor{};
+    std::array<float, 8> vertex_push{};
+    float shift_x = 0.0f, shift_y = 0.0f;  // (the HUD's, in the viewport's pixels)
+    const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * r.area_xk)); };
+    if (!same_window) {
+        if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
+            r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
+            ++r.depth_ranges_logged, r.logged_depth_range = range;
+            qilin::rt::log("renderer: a draw's depth range %g to %g, zmin/max control %#x, viewport z scale %g offset %g", static_cast<double>(d.clip_min),
+                           static_cast<double>(d.clip_max), d.zmin_max_control, static_cast<double>(d.viewport_scale[2]), static_cast<double>(d.viewport_offset[2]));
         }
-    }
-    // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
-    // edge of a wider picture and in by the insets.
-    float shift_x = 0.0f, shift_y = 0.0f;  // (in the viewport's pixels)
-    const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
-    const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
-    HudRect place;
-    if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
-        // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
-        // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
-        // menu on it together in the middle.)
-        if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
-        int side = 0, end = 0;
-        if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
-        if (side != 0) {
-            const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
-            const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
-            shift_x = static_cast<float>(side) * (out - inset_x * width);
-            if (end != 0) shift_y = static_cast<float>(-end) * inset_y * height;
-            const int64_t x0 = std::clamp<int64_t>(scissor.offset.x + std::llround(shift_x), 0, static_cast<int64_t>(width));
-            const int64_t x1 = std::clamp<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width + std::llround(shift_x), 0, static_cast<int64_t>(width));
-            const int64_t y0 = std::clamp<int64_t>(scissor.offset.y + std::llround(shift_y), 0, static_cast<int64_t>(height));
-            const int64_t y1 = std::clamp<int64_t>(int64_t{scissor.offset.y} + scissor.extent.height + std::llround(shift_y), 0, static_cast<int64_t>(height));
-            scissor.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
-            scissor.extent = {static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0)), static_cast<uint32_t>(std::max<int64_t>(0, y1 - y0))};
+        // (Across, r.area_xk: k, or more when the surface is made wide.)
+        scissor = VkRect2D{{static_cast<int32_t>(across(window.x0)), static_cast<int32_t>(window.y0 * k)},
+                         {across(window.x1) - across(window.x0), (window.y1 - window.y0) * k}};
+        // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
+        // stretched. rsx_spirv.hpp.)
+        vertex_push = window.push;
+        const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
+        const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
+        const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
+        if (target.wide) {
+            vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
+            vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
+            if (flat && from_memory && hud != 2) {
+                // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
+                const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
+                const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
+                const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
+                scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+            }
+        }
+        // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
+        // edge of a wider picture and in by the insets.
+        const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
+        const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
+        HudRect place;
+        if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
+            // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
+            // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
+            // menu on it together in the middle.)
+            if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
+            int side = 0, end = 0;
+            if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
+            if (side != 0) {
+                const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
+                const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
+                shift_x = static_cast<float>(side) * (out - inset_x * width);
+                if (end != 0) shift_y = static_cast<float>(-end) * inset_y * height;
+                const int64_t x0 = std::clamp<int64_t>(scissor.offset.x + std::llround(shift_x), 0, static_cast<int64_t>(width));
+                const int64_t x1 = std::clamp<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width + std::llround(shift_x), 0, static_cast<int64_t>(width));
+                const int64_t y0 = std::clamp<int64_t>(scissor.offset.y + std::llround(shift_y), 0, static_cast<int64_t>(height));
+                const int64_t y1 = std::clamp<int64_t>(int64_t{scissor.offset.y} + scissor.extent.height + std::llround(shift_y), 0, static_cast<int64_t>(height));
+                scissor.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
+                scissor.extent = {static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0)), static_cast<uint32_t>(std::max<int64_t>(0, y1 - y0))};
+            }
         }
     }
 
@@ -5298,7 +5446,10 @@ void renderer_draw(const Draw& d) {
         r.reported_missing_logic_op = true;
         qilin::rt::log("renderer: this GPU uses a colour write fallback for logic operations");
     }
-    const VkPipeline pipeline = r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats));
+    // (The one bound, for a draw of the same state, programs and formats, but where that is a stand-in for one being made.)
+    const bool same_pipeline = d.state_version && d.formats_version && bound.pipeline && bound.pipeline_of == d.state_version && bound.pipeline_formats == d.formats_version &&
+                               bound.pipeline_vs == &vs && bound.pipeline_fs == &fs && bound.pipeline_topology == topology && !r.cache.standing_in();
+    const VkPipeline pipeline = same_pipeline ? bound.pipeline : r.cache.pipeline(r.cache.key(d, vs, fs, forms, format, topology, *raster, vertex_formats));
     if (!pipeline) {
         // The graphics driver refused to make this draw's pipeline (said in the log, once for each: renderer_pipelines.cpp).
         // The draw is left out and the game goes on: nothing is bound or drawn, and its surfaces aren't marked as written.
@@ -5306,81 +5457,90 @@ void renderer_draw(const Draw& d) {
         return;
     }
     if (pipeline != bound.pipeline) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline), bound.pipeline = pipeline;
+    bound.pipeline_of = d.state_version, bound.pipeline_formats = d.formats_version, bound.pipeline_vs = &vs, bound.pipeline_fs = &fs, bound.pipeline_topology = topology;
     lap(DrawStep::pipeline);
     const bool bounds_dynamic = r.cache.bounds_dynamic();
     if (d.depth_bounds && !bounds_dynamic && !r.reported_missing_depth_bounds) {
         r.reported_missing_depth_bounds = true;
         qilin::rt::log("renderer: draws continue with depth bounds disabled because this GPU doesn't support the test");
     }
-    DynamicState dynamic = dynamic_state(d, topology, *raster, bounds_dynamic);
-    if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {
-        ++r.biases_logged, r.logged_bias = {dynamic.bias_slope, dynamic.bias_constant};
-        qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
-                       static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
-    }
-    // (A constant colour of 0 counts: it was left out when the constants' values were looked at.)
-    const bool constant_colour = blends_with_constant(d);
-    if (constant_colour && !r.reported_blend_constants) {
-        r.reported_blend_constants = true;
-        qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x %08x, surface format %u", d.blend_src, d.blend_dst,
-                       d.blend_color, d.blend_color2, d.color.format);
-    }
-    if ((d.zmin_max_control & 0xf00) && (d.zmin_max_control & 0xf) && !r.reported_ignore_w) {
-        r.reported_ignore_w = true;
-        qilin::rt::log("renderer: a draw clipped at the near and far planes with SET_ZMIN_MAX_CONTROL's ignore-w on (%#x): clipped as with w", d.zmin_max_control);
-    }
-    if (draws_timed()) {  // (for a timed run's report)
-        auto& c = r.census;
-        const auto count = [](std::atomic<uint64_t>& v, bool yes = true) {
-            if (yes) v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        };
-        count(c.draws);
-        if (d.blend) {
-            count(c.blended);
-            const auto equation = [&](uint32_t e) {
-                static constexpr std::array<uint32_t, 8> kEquations{0x8006, 0x8007, 0x8008, 0x800a, 0x800b, 0xf005, 0xf006, 0xf007};
-                for (size_t i = 0; i < kEquations.size(); ++i)
-                    if (kEquations[i] == e) count(c.equations[i]);
-            };
-            equation(d.blend_equation & 0xffff);
-            if ((d.blend_equation >> 16) != (d.blend_equation & 0xffff)) equation(d.blend_equation >> 16);
+    const VkBool32 list_restarts = assembly->restart ? VK_TRUE : VK_FALSE;
+    const bool same_dynamic = d.state_version && bound.have_dynamic && bound.dynamic_of == d.state_version && bound.dynamic.topology == topology && bound.dynamic.restart == list_restarts &&
+                              bound.dynamic.bias == (raster->depth_bias ? VK_TRUE : VK_FALSE);
+    if (!same_dynamic || draws_timed()) {
+        DynamicState dynamic = same_dynamic ? bound.dynamic : dynamic_state(d, topology, *raster, bounds_dynamic);
+        if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {
+            ++r.biases_logged, r.logged_bias = {dynamic.bias_slope, dynamic.bias_constant};
+            qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
+                           static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
         }
-        count(c.constant_colour, constant_colour), count(c.constant_colour2, constant_colour && d.blend_color2 != 0);
-        count(c.mrt_blend, (d.blend_enable_mrt & 0xe) != 0), count(c.mrt_mask, (d.color_mask_mrt & 0xfff0) != 0);
-        count(c.clip, (d.zmin_max_control & 0xf) != 0), count(c.clamp, (d.zmin_max_control & 0xf0) != 0), count(c.ignore_w, (d.zmin_max_control & 0xf00) != 0);
-        count(c.depth_range, window.depth_min != 0.0f || window.depth_max != 1.0f);
-        const uint32_t mask = d.color_mask & 0x01010101u;
-        count(c.logic, d.logic), count(c.partial_mask, mask != 0x01010101u && mask != 0);
-        count(c.bias, dynamic.bias == VK_TRUE), count(c.bounds, d.depth_bounds), count(c.stencil, d.stencil_test), count(c.two_sided, d.two_sided);
-        count(c.clip_planes, d.clip_planes != 0), count(c.flat, d.flat);
+        // (A constant colour of 0 counts: it was left out when the constants' values were looked at.)
+        const bool constant_colour = blends_with_constant(d);
+        if (constant_colour && !r.reported_blend_constants) {
+            r.reported_blend_constants = true;
+            qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x %08x, surface format %u", d.blend_src, d.blend_dst,
+                           d.blend_color, d.blend_color2, d.color.format);
+        }
+        if ((d.zmin_max_control & 0xf00) && (d.zmin_max_control & 0xf) && !r.reported_ignore_w) {
+            r.reported_ignore_w = true;
+            qilin::rt::log("renderer: a draw clipped at the near and far planes with SET_ZMIN_MAX_CONTROL's ignore-w on (%#x): clipped as with w", d.zmin_max_control);
+        }
+        if (draws_timed()) {  // (for a timed run's report)
+            auto& c = r.census;
+            const auto count = [](std::atomic<uint64_t>& v, bool yes = true) {
+                if (yes) v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            };
+            count(c.draws);
+            if (d.blend) {
+                count(c.blended);
+                const auto equation = [&](uint32_t e) {
+                    static constexpr std::array<uint32_t, 8> kEquations{0x8006, 0x8007, 0x8008, 0x800a, 0x800b, 0xf005, 0xf006, 0xf007};
+                    for (size_t i = 0; i < kEquations.size(); ++i)
+                        if (kEquations[i] == e) count(c.equations[i]);
+                };
+                equation(d.blend_equation & 0xffff);
+                if ((d.blend_equation >> 16) != (d.blend_equation & 0xffff)) equation(d.blend_equation >> 16);
+            }
+            count(c.constant_colour, constant_colour), count(c.constant_colour2, constant_colour && d.blend_color2 != 0);
+            count(c.mrt_blend, (d.blend_enable_mrt & 0xe) != 0), count(c.mrt_mask, (d.color_mask_mrt & 0xfff0) != 0);
+            count(c.clip, (d.zmin_max_control & 0xf) != 0), count(c.clamp, (d.zmin_max_control & 0xf0) != 0), count(c.ignore_w, (d.zmin_max_control & 0xf00) != 0);
+            count(c.depth_range, window.depth_min != 0.0f || window.depth_max != 1.0f);
+            const uint32_t mask = d.color_mask & 0x01010101u;
+            count(c.logic, d.logic), count(c.partial_mask, mask != 0x01010101u && mask != 0);
+            count(c.bias, dynamic.bias == VK_TRUE), count(c.bounds, d.depth_bounds), count(c.stencil, d.stencil_test), count(c.two_sided, d.two_sided);
+            count(c.clip_planes, d.clip_planes != 0), count(c.flat, d.flat);
+        }
+        dynamic.restart = list_restarts;
+        if (!same_dynamic) set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
+        bound.dynamic = dynamic, bound.have_dynamic = true, bound.dynamic_of = d.state_version;
     }
-    dynamic.restart = assembly->restart ? VK_TRUE : VK_FALSE;
-    set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
-    bound.dynamic = dynamic, bound.have_dynamic = true;
-    VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
-    if (scene) {
-        // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
-        const Fsr3State& f = r.fsr3;
-        viewport.x += f.jitter_x, viewport.y += f.jitter_y;
-        viewport.width *= f.viewport_scale_x;
-        viewport.height *= f.viewport_scale_y;
-        scissor = fsr3_rect(f, scissor);
+    if (!same_window) {
+        VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
+        if (scene) {
+            // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
+            const Fsr3State& f = r.fsr3;
+            viewport.x += f.jitter_x, viewport.y += f.jitter_y;
+            viewport.width *= f.viewport_scale_x;
+            viewport.height *= f.viewport_scale_y;
+            scissor = fsr3_rect(f, scissor);
+        }
+        if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
+            bound.viewport.height != viewport.height || bound.viewport.minDepth != viewport.minDepth || bound.viewport.maxDepth != viewport.maxDepth) {
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            bound.viewport = viewport;
+        }
+        if (!bound.have_viewport || bound.scissor.offset.x != scissor.offset.x || bound.scissor.offset.y != scissor.offset.y ||
+            bound.scissor.extent.width != scissor.extent.width || bound.scissor.extent.height != scissor.extent.height) {
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            bound.scissor = scissor;
+        }
+        bound.have_viewport = true;
+        if (!bound.have_push || bound.vertex_push != vertex_push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vertex_push, vertex_push.data());
+        if (!bound.have_push || bound.fragment_push != d.alpha_test)
+            vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof d.alpha_test, d.alpha_test.data());
+        bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
+        bound.window_of = state_alone ? d.state_version : 0;
     }
-    if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
-        bound.viewport.height != viewport.height || bound.viewport.minDepth != viewport.minDepth || bound.viewport.maxDepth != viewport.maxDepth) {
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-        bound.viewport = viewport;
-    }
-    if (!bound.have_viewport || bound.scissor.offset.x != scissor.offset.x || bound.scissor.offset.y != scissor.offset.y ||
-        bound.scissor.extent.width != scissor.extent.width || bound.scissor.extent.height != scissor.extent.height) {
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        bound.scissor = scissor;
-    }
-    bound.have_viewport = true;
-    if (!bound.have_push || bound.vertex_push != vertex_push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vertex_push, vertex_push.data());
-    if (!bound.have_push || bound.fragment_push != d.alpha_test)
-        vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof d.alpha_test, d.alpha_test.data());
-    bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
     if (constant_offsets != bound.constant_offsets) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.constants_set, 2, constant_offsets.data());
         bound.constant_offsets = constant_offsets;
@@ -5394,8 +5554,8 @@ void renderer_draw(const Draw& d) {
     // The attributes read, each at its own binding number (the pipeline's bindings are the attributes' numbers), in one call
     // over the run from the first that differs from what is bound there to the last (a binding between them the pipeline doesn't
     // read keeps its buffer, or is given the first's). Kept runs stay where they are, so a mesh drawn again binds nothing.
-    std::array<VkBuffer, 16> buffers{};
-    std::array<VkDeviceSize, 16> at{};
+    static std::array<VkBuffer, 16> buffers;  // (kept between draws, the first `bindings` of each written)
+    static std::array<VkDeviceSize, 16> at;
     uint32_t first_binding = 0, bindings = 0;
     if (attributes) {
         const uint32_t first = reads[0].attribute, last = reads[attributes - 1].attribute;
@@ -5429,9 +5589,9 @@ void renderer_draw(const Draw& d) {
     }
     if (scene && three_d)
         fsr3_keep(r, d, vs, fs,
-                  Fsr3State::Moved{&vs, vertex_formats, dynamic, first_binding, bindings, buffers, at, indexed && index_count, index_buffer, index_type,
-                                   indexed ? index_count : d.count, static_cast<uint32_t>(index_at / index_bytes), viewport, scissor,
-                                   vertex_push, {constant_offsets[0], 0u}});
+                  Fsr3State::Moved{&vs, vertex_formats, bound.dynamic, first_binding, bindings, buffers, at, indexed && index_count, index_buffer, index_type,
+                                   indexed ? index_count : d.count, static_cast<uint32_t>(index_at / index_bytes), bound.viewport, bound.scissor,
+                                   bound.vertex_push, {constant_offsets[0], 0u}});
     target.written = true, ++target.version;
     target.add_drawn(window.x0, window.y0, window.x1, window.y1);
     // (A depth-stencil surface is written by depth writes, and by a stencil test that may change it.)

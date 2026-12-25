@@ -88,6 +88,12 @@ std::string system_name() {
 std::string processor_name() {
     std::string name = line_of("/proc/cpuinfo", "model name");
     if (name.empty()) name = line_of("/proc/cpuinfo", "Hardware");
+    // An ARM64 board or handheld: its processor information names no model; its device tree does ("Raspberry Pi 5 Model B").
+    if (name.empty()) {
+        std::ifstream in("/proc/device-tree/model");
+        std::getline(in, name, '\0');
+        if (name.size() > 100) name.resize(100);
+    }
     return name.empty() ? "unknown processor" : name;
 }
 

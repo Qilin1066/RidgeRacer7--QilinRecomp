@@ -428,6 +428,22 @@ DIFFTEST_NOINLINE void check_flushed(Report report) {
         const bool right = rt::fp::ordered_gt(denormal, 0.0) && !rt::fp::ordered_eq(denormal, 0.0) && rt::fp::ordered_lt(negative_denormal, denormal) &&
                            rt::fp::ordered_eq(negative_zero, 0.0) && !rt::fp::ordered_lt(negative_zero, 0.0) && rt::fp::ordered_lt(negative_denormal, negative_zero);
         if (!right) ++differ, report("double compares of denormals", 1, 0, 0, 0);
+        // Every pair of these, against what their bits say: infinities, NaNs, zeros, denormals and their neighbours.
+        static constexpr uint64_t kEdges[] = {0, 1, 0x000fffffffffffffull, 0x0010000000000000ull, 0x3ff0000000000000ull, 0x3ff0000000000001ull, 0x7fefffffffffffffull,
+                                              0x7ff0000000000000ull, 0x7ff0000000000001ull, 0x7ff8000000000000ull};
+        for (unsigned i = 0; i < 2 * std::size(kEdges); ++i)
+            for (unsigned k = 0; k < 2 * std::size(kEdges); ++k) {
+                const auto edge = [&](unsigned n) { return kEdges[n / 2] | (n % 2 ? 0x8000000000000000ull : 0); };
+                w = edge(i);
+                const double x = std::bit_cast<double>(static_cast<uint64_t>(w));
+                w = edge(k);
+                const double y = std::bit_cast<double>(static_cast<uint64_t>(w));
+                const auto key = [](uint64_t u) { return u >> 63 ? -static_cast<int64_t>(u & 0x7fffffffffffffffull) : static_cast<int64_t>(u); };
+                const bool ordered = kEdges[i / 2] <= 0x7ff0000000000000ull && kEdges[k / 2] <= 0x7ff0000000000000ull;
+                const int64_t a = key(edge(i)), b = key(edge(k));
+                if (rt::fp::ordered_lt(x, y) != (ordered && a < b) || rt::fp::ordered_gt(x, y) != (ordered && a > b) || rt::fp::ordered_eq(x, y) != (ordered && a == b))
+                    ++differ, report("double compares of edge values", i, k, 0, 0);
+            }
     }
     for (const auto& [what, r] : flushed)
         for (unsigned i = 0; i < 4; ++i)

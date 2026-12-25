@@ -18,15 +18,14 @@
 // Runtime code: no std::format here (macOS 10.15, see CMakeLists.txt).
 #pragma once
 
-#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <span>
 
 #include "qilin/rt/fp.hpp"
 #if defined(_MSC_VER) && !defined(__clang__)
+#include <atomic>
 #include <intrin.h>  // the high half of a 64-bit multiply
 #endif
 
@@ -42,6 +41,22 @@
 namespace qilin::rt {
 
 static_assert(std::endian::native == std::endian::little, "hosts are little-endian; the guest is big-endian");
+
+// ---- fences ----
+// What std::atomic_signal_fence and std::atomic_thread_fence are, for GCC and Clang without <atomic>, which every lifted
+// file would read. loop_fence: a compiler barrier, at a loop's head; the others are the guest's sync (full), lwsync and
+// eieio (acquire and release) and isync (acquire).
+#if defined(_MSC_VER) && !defined(__clang__)
+QILIN_INLINE void loop_fence() { std::atomic_signal_fence(std::memory_order_seq_cst); }
+QILIN_INLINE void fence_full() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+QILIN_INLINE void fence_ordered() { std::atomic_thread_fence(std::memory_order_acq_rel); }
+QILIN_INLINE void fence_acquire() { std::atomic_thread_fence(std::memory_order_acquire); }
+#else
+QILIN_INLINE void loop_fence() { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+QILIN_INLINE void fence_full() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+QILIN_INLINE void fence_ordered() { __atomic_thread_fence(__ATOMIC_ACQ_REL); }
+QILIN_INLINE void fence_acquire() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+#endif
 
 struct Cpu;
 using GuestFn = void (*)(Cpu&);
@@ -123,7 +138,11 @@ struct GuestUnwind {
 };
 [[noreturn]] void eh_return(const Cpu& c);
 // The only try lifted code runs in (unwind.cpp): lifted functions have none of their own.
-void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), std::span<const uint32_t> pads);
+void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), const uint32_t* pads, size_t pad_count);
+template <size_t N>
+void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), const uint32_t (&pads)[N]) {
+    run_with_landing_pads(c, start, at_pad, pads, N);
+}
 
 // mtfsf: the FPSCR's fields picked by the mask (bit 7 field 0, FPSCR bits 0-3) from the low word of frB's bits. FEX and VX
 // (bits 1 and 2) are summaries, not written: VX is the OR of the invalid-operation bits, FEX of the exceptions enabled.

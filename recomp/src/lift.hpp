@@ -148,5 +148,11 @@ struct ReadAfter {
     std::vector<uint32_t> unread;
 };
 ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of, const std::bitset<kRegisterSlots>& watched, bool explain = false);
+// The same for several such functions at once: `replaced` and the answers in the same order.
+struct Replaced {
+    uint32_t start;
+    std::bitset<kRegisterSlots> watched;
+};
+std::vector<ReadAfter> read_after_return(const std::vector<LiftInput>& functions, const std::vector<Replaced>& replaced, bool wanted_where = false);
 
 }  // namespace qilin

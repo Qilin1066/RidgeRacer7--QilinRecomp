@@ -1,10 +1,12 @@
 // Unit tests: no game files needed. Run by ctest.
+#include <algorithm>
 #include <bitset>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <print>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -117,6 +119,12 @@ void test_native_copy() {
     CHECK(l.ok);
     CHECK(l.code.find("static void fn_00010000_lifted(Cpu& c) {") != std::string::npos);
     CHECK(l.code.find("void fn_00010000(Cpu& c) {\n    if (!native_copy(c)) fn_00010000_lifted(c);\n}") != std::string::npos);
+    in.native_copy = false;
+    in.native = {"native_unpack.hpp", "native_unpack"};
+    const std::string other = lift(in).code;
+    CHECK(other.find("#include \"qilin/rt/native_unpack.hpp\"") != std::string::npos && other.find("if (!native_unpack(c)) fn_00010000_lifted(c);") != std::string::npos);
+    in.native = {};
+    in.native_copy = true;
     in.keep_pc = true;
     CHECK(lift(in).code.find("void fn_00010000(Cpu& c) {\n    c.pc = 0x00010000u;\n") != std::string::npos);
     in.keep_pc = false;
@@ -170,6 +178,27 @@ void test_native_copy() {
 // register the lifted body would leave changed is found, one that writes it first, or calls something that always
 // writes it, is not; one whose next call might be passed it unset, or whose return passes it as a result, has it in
 // `live` but not `read`.
+// The SDK's memset as the host's: every byte of the range and none beside it; what it leaves to the lifted body.
+void test_native_set() {
+    std::vector<uint8_t> memory(0x400, 0x11);
+    rt::Cpu c;
+    c.mem = memory.data();
+    for (const uint32_t to : {64u, 65u, 71u, 200u})
+        for (const uint32_t n : {0u, 1u, 7u, 8u, 9u, 63u, 130u, 511u}) {
+            std::ranges::fill(memory, uint8_t{0x11});
+            c.r[3] = 0xABCD00000000ull | to, c.r[4] = 0xFFFFFF5Aull, c.r[5] = 0x700000000ull | n;
+            CHECK(rt::native_set(c) && c.r[3] == (0xABCD00000000ull | to));
+            bool right = true;
+            for (size_t i = 0; i < memory.size(); ++i) right &= memory[i] == (i >= to && i < to + n ? 0x5A : 0x11);
+            CHECK(right);
+        }
+    const std::vector<uint8_t> before = memory;
+    c.r[3] = 0x20, c.r[5] = 100;
+    CHECK(!rt::native_set(c));
+    c.r[3] = 0xFFFFFFF0u, c.r[5] = 16;  // (it would end at 4 GiB exactly: the guest's end is 0)
+    CHECK(!rt::native_set(c) && memory == before);
+}
+
 void test_read_after_return() {
     const auto input = [](uint32_t at, std::vector<uint32_t> words) {
         LiftInput in;
@@ -208,6 +237,11 @@ void test_read_after_return() {
     CHECK(site(0x10300) && site(0x10300)->read.count() == 1 && site(0x10300)->read[6]);
     CHECK(site(0x10400) && site(0x10400)->read.none() && site(0x10400)->live[4] && site(0x10400)->where.find("slot 4 passed to 00020300") != std::string::npos);
     CHECK(site(0x10500) && site(0x10500)->read.none() && site(0x10500)->live[4]);  // (a tail call's return passes r3 and r4 on)
+    // Several at once: the same answers, in order; a function nobody calls has none.
+    const std::vector<ReadAfter> both = read_after_return(program, {{0x20200, watched}, {0x20000, watched}, {0x20900, watched}});
+    CHECK(both.size() == 3 && both[0].sites.size() == 1 && both[1].sites.size() == 6 && both[2].sites.empty());
+    for (size_t i = 0; i < both[1].sites.size(); ++i)
+        CHECK(both[1].sites[i].at == after.sites[i].at && both[1].sites[i].read == after.sites[i].read && both[1].sites[i].live == after.sites[i].live);
 }
 
 // ---------------------------------------------------------------- SHA-256
@@ -1788,9 +1822,9 @@ void test_lift_effects() {
     // What is read after a return: the runtime's part (abi_after_return) for all; the leaf's r5 by nobody.
     CHECK(effects.at(0x10200).after[3] && effects.at(0x10200).after[31] && !effects.at(0x10200).after[5] && !effects.at(0x10200).after[0]);
     CHECK(effects.at(0x10400).reads == slots({3}) && effects.at(0x10400).writes == slots({5, kLr}));
-    // A call to a function not among them: everything.
+    // A call to a function not among them: everything (but LR, which the call itself sets first).
     const EffectsTable alone = register_effects({input(0x10100, {0x48000101, 0x4e800020})});
-    CHECK(alone.at(0x10100).reads.all() && alone.at(0x10100).writes.all());
+    CHECK((alone.at(0x10100).reads | slots({kLr})).all() && !alone.at(0x10100).reads[kLr] && alone.at(0x10100).writes.all());
     // The caller: addi r3,r3,1; addi r4,r4,1; bl leaf; addi r6,r5,0; blr. Before the call only r3 is written back (r4
     // and LR wait for the return), after it only r5 is read again.
     LiftInput caller = input(0x10000, {0x38630001, 0x38840001, 0x480001f9, 0x38c50000, 0x4e800020});
@@ -1854,7 +1888,7 @@ void test_lift_text() {
     // A loop that only CTR ends is no wait for another thread: no fence. One that memory may end has it; so has one
     // with a call in it.
     constexpr uint32_t kMtctr = 0x7c6903a6, kLoad = 0x80a40000;
-    const std::string_view fence = "atomic_signal_fence";
+    const std::string_view fence = "loop_fence();";
     CHECK(!has(lifted({kMtctr, kLoad, 0x4200fffc, kBlr}), fence));                         // lwz; bdnz
     CHECK(has(lifted({kLoad, 0x2f850000, 0x419efff8, kBlr}), fence));                      // lwz; cmpwi cr7,r5,0; beq cr7
     CHECK(has(lifted({kMtctr, 0x480000fd, 0x4200fffc, kBlr}), fence));                     // bl; bdnz
@@ -1926,6 +1960,7 @@ int main(int argc, char** argv) {
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();
+    test_native_set();
     test_read_after_return();
     test_sha256();
     test_ppu();

@@ -359,12 +359,17 @@ QILIN_INLINE Vec vcmpeqfp(const Vec& a, const Vec& b) {
     return r;
 }
 }  // namespace exact
-// Signed integers to singles, divided by 2^scale: one rounding, of the exact quotient. (Both modes.)
+// Signed integers to singles, divided by 2^scale: one rounding, of the exact quotient. (Both modes. The conversion
+// rounds; the division by a power of two, from at least 1 to at least 2^-31, is exact.)
 QILIN_INLINE Vec vcfsx(const Vec& b, unsigned scale) {
-    const double factor = 1.0 / static_cast<double>(uint64_t{1} << scale);
+    const float factor = 1.0f / static_cast<float>(uint32_t{1} << scale);
+#if QILIN_VMX_SHUFFLE
+    return vec_of(_mm_castps_si128(_mm_mul_ps(_mm_cvtepi32_ps(si(b)), _mm_set1_ps(factor))));
+#else
     Vec r;
-    for (unsigned i = 0; i < 4; ++i) r.w[i] = std::bit_cast<uint32_t>(static_cast<float>(static_cast<double>(static_cast<int32_t>(b.w[i])) * factor));
+    for (unsigned i = 0; i < 4; ++i) r.w[i] = std::bit_cast<uint32_t>(static_cast<float>(static_cast<int32_t>(b.w[i])) * factor);
     return r;
+#endif
 }
 namespace exact {
 // Singles times 2^scale to signed integers, toward zero, saturating; a NaN gives 0.

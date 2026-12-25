@@ -136,7 +136,7 @@ std::string spirv_definition(std::string_view name, std::span<const uint32_t> wo
         values += '"';
         at = end;
     }
-    return std::format("alignas(4) const struct {{{} }} {} = {{{}}};\n", members, name, values);
+    return std::format("const union {{ struct {{{} }} bytes; uint32_t words[{}]; }} {} = {{{{{}}}}};\n", members, words.size(), name, values);
 }
 
 }  // namespace qilin

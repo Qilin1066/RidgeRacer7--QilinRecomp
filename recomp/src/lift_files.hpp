@@ -55,9 +55,10 @@ std::expected<size_t, std::string> remove_stale_lift(const std::filesystem::path
 
 // A SPIR-V module as the definition of a constant whose bytes are its words, on a little-endian host (all of this
 // project's are), aligned as they are:
-//     alignas(4) const struct { char p0[60000]; char p1[812]; } name = {"...", "..."};
+//     const union { struct { char p0[60000]; char p1[812]; } bytes; uint32_t words[15203]; } name = {{"...", "..."}};
+// (`words` for its address alone: with a cast in its place Visual Studio filled the shaders' table as the game started.)
 // Nothing if it doesn't end in a zero byte, as every module does. `spirv_words` is how an initialiser reads it.
 std::string spirv_definition(std::string_view name, std::span<const uint32_t> words);
-inline std::string spirv_words(std::string_view name) { return "reinterpret_cast<const uint32_t*>(&" + std::string(name) + ")"; }
+inline std::string spirv_words(std::string_view name) { return std::string(name) + ".words"; }
 
 }  // namespace qilin

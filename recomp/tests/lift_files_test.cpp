@@ -150,8 +150,9 @@ void test_spirv() {
     }
     words.push_back(0x00010038u);
     const std::string text = spirv_definition("kSpirv0", words);
-    CHECK(text.starts_with("alignas(4) const struct { char p0["));
+    CHECK(text.starts_with("const union { struct { char p0["));
     CHECK(text.contains(" char p2["));
+    CHECK(text.contains(" bytes; uint32_t words[40003]; } kSpirv0 = {{\n"));
     const std::string bytes = bytes_of(text);
     CHECK(bytes.size() == words.size() * 4);
     bool same = bytes.size() == words.size() * 4;

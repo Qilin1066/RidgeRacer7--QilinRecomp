@@ -528,8 +528,9 @@ uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono
 }
 
 uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
-                       std::chrono::steady_clock::time_point until) {
+                       std::chrono::steady_clock::time_point until, void (*begun)()) {
     g_hold.begin(address, value, equal);  // (before anything before it is marked gone on from: see Hold)
+    if (begun) begun();
     rsx_reaches_wait();
     return wait_word(address, value, equal, since, until, true);
 }

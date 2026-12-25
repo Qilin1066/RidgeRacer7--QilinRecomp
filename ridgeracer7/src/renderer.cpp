@@ -26,6 +26,9 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
+#endif
 
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
@@ -33,6 +36,7 @@
 #include "render_pool.hpp"
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
+#include "rsx_state.hpp"
 #include "texture_packs.hpp"
 #include "turns.hpp"
 #include "fsr3/fsr3_fg.hpp"
@@ -761,6 +765,69 @@ struct Fsr3State {
     uint64_t scenes = 0, resets = 0, moved_draws = 0, dropped = 0, frames_made = 0;
 };
 
+// The vertex constants a vertex program reads, of the 468: a few runs of them, in order. (The game's compiler puts a
+// program's matrices at the start and its literals at the end: given everything between, a draw's constants were 6.8 KB
+// on average, 3.8 MB a race flip, for a few hundred bytes read.)
+struct ConstantsRead {
+    struct Run {
+        uint32_t first, end;
+    };
+    std::array<Run, 16> runs{};
+    uint32_t count = 0;
+    std::array<uint64_t, 8> mask{};  // a bit a constant
+    uint32_t first() const { return count ? runs[0].first : 0; }
+    uint32_t end() const { return count ? runs[count - 1].end : 0; }
+    uint32_t constants() const {
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count; ++i) n += runs[i].end - runs[i].first;
+        return n;
+    }
+    bool within(const ConstantsRead& other) const {
+        for (size_t i = 0; i < mask.size(); ++i)
+            if (mask[i] & ~other.mask[i]) return false;
+        return true;
+    }
+    // The runs of a mask, those a few constants apart as one (a copy each costs more than the constants between), and the
+    // last taking what is left once there are as many as fit.
+    static ConstantsRead of(const std::array<uint64_t, 8>& wanted) {
+        constexpr uint32_t kApart = 4;
+        ConstantsRead read;
+        for (uint32_t c = 0; c < kVertexConstants; ++c) {
+            if (!(wanted[c / 64] >> (c % 64) & 1)) continue;
+            if (read.count && (c - read.runs[read.count - 1].end < kApart || read.count == read.runs.size())) read.runs[read.count - 1].end = c + 1;
+            else read.runs[read.count++] = {c, c + 1};
+        }
+        for (uint32_t i = 0; i < read.count; ++i)
+            for (uint32_t c = read.runs[i].first; c < read.runs[i].end; ++c) read.mask[c / 64] |= uint64_t{1} << (c % 64);
+        return read;
+    }
+};
+// What `microcode` (a vertex program's, big-endian) reads: each instruction's one constant, where one of its three sources is
+// a constant (rsx_program.cpp's decode_vp has the fields); all of the translation's range where an instruction indexes
+// them by an address register, or where what is found here isn't what the translation found.
+ConstantsRead constants_read_by(const std::vector<uint8_t>& microcode, const qilin::rt::TranslatedShader& vs) {
+    const uint32_t first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
+    const uint32_t end = vs.constants_end ? std::min<uint32_t>(vs.constants_end, kVertexConstants) : kVertexConstants;
+    std::array<uint64_t, 8> all{}, mask{};
+    for (uint32_t c = first; c < end; ++c) all[c / 64] |= uint64_t{1} << (c % 64);
+    uint32_t low = kVertexConstants, high = 0;
+    for (size_t i = 0; i + 16 <= microcode.size(); i += 16) {
+        std::array<uint32_t, 4> w;
+        std::memcpy(w.data(), microcode.data() + i, 16);
+        for (uint32_t& word : w) word = std::byteswap(word);
+        constexpr uint32_t kConstant = 3;  // (a source's register type, its low two bits: 1 a temporary, 2 an input)
+        const bool reads = ((w[2] >> 23) & 3) == kConstant || ((w[2] >> 6) & 3) == kConstant || ((w[3] >> 21) & 3) == kConstant;
+        if (!reads) continue;
+        const uint32_t constant = (w[1] >> 12) & 0x3ff;
+        if ((w[3] >> 1 & 1) != 0 || constant >= kVertexConstants) return ConstantsRead::of(all);  // (indexed)
+        mask[constant / 64] |= uint64_t{1} << (constant % 64);
+        low = std::min(low, constant), high = std::max(high, constant);
+    }
+    if (low == kVertexConstants && !vs.constants_end) return {};  // (it reads none)
+    return ConstantsRead::of(low == first && high + 1 == end ? mask : all);
+}
+constexpr size_t kPlacedPrograms = 1024;
+
 struct Renderer {
     host::Gpu* gpu = nullptr;
     std::mutex* queue = nullptr;
@@ -800,6 +867,15 @@ struct Renderer {
     std::shared_ptr<const std::vector<uint8_t>> last_vertex_program;
     const qilin::rt::TranslatedShader* last_vertex_shader = nullptr;
     std::array<ShaderMemo, 8> recent_shaders[2];  // [0] fragment, [1] vertex
+    // The vertex constants each vertex program reads (vertex_shader), and the last one's.
+    std::unordered_map<const qilin::rt::TranslatedShader*, ConstantsRead> constants_read;
+    const ConstantsRead* last_constants_read = nullptr;
+    // The fragment programs by where they were last found in guest memory (fragment_shader).
+    struct PlacedProgram {
+        uint32_t address = 0;
+        ShaderMemo program;
+    };
+    std::vector<PlacedProgram> placed_programs = std::vector<PlacedProgram>(kPlacedPrograms);
     // By address, format (a depth surface's with 0x100) and pitch, the last 0: one image for a piece of memory drawn as
     // surfaces of several sizes (a small pass drawn in the corner of a large buffer: the game sets a smaller clip), as
     // large as the largest drawn.
@@ -870,7 +946,7 @@ struct Renderer {
     // constants are at `constants_version`.
     VkDeviceSize constants_at = 0;
     uint64_t constants_batch = UINT64_MAX, constants_version = 0;
-    uint32_t constants_first = 0, constants_end = 0;  // the constants it holds, [first, end)
+    ConstantsRead constants_block;  // the constants it holds
     std::array<float, kVertexConstants * 4> constants_held{};  // ...and their values (the arena isn't the CPU's to read)
     // The batch's texture sets by what they hold: a draw with the textures an earlier draw in the batch had binds that
     // draw's set again (a set is never written after it is first bound), rather than take and write another.
@@ -1494,6 +1570,9 @@ const qilin::rt::TranslatedShader& vertex_shader(const Draw& d) {
     Renderer& r = *g_renderer;
     if (d.vertex_program != r.last_vertex_program) {
         r.last_vertex_shader = &find_shader(*d.vertex_program, true);
+        const auto [read, added] = r.constants_read.try_emplace(r.last_vertex_shader);
+        if (added) read->second = constants_read_by(*d.vertex_program, *r.last_vertex_shader);
+        r.last_constants_read = &read->second;  // (a map's entries stay where they are)
         r.last_vertex_program = d.vertex_program;
     }
     return *r.last_vertex_shader;
@@ -1509,8 +1588,28 @@ const qilin::rt::TranslatedShader& find_shader_keyed(const std::vector<uint8_t>&
     return *it->second;
 }
 
-const qilin::rt::TranslatedShader& fragment_shader(const Draw& d) {
-    const auto& shader = find_shader(d.fragment_program, false);
+// A draw's fragment program where it lies in guest memory (Draw::fragment_address), and `bytes` set to where its bytes are.
+// The game keeps a program where it is and changes only its constants, so the program found at an address before is
+// compared with what is there now, the constants left out: neither its length worked out nor its bytes copied again. (The
+// comparison takes in the bit that marks the end, so a program that is the same is as long.)
+const qilin::rt::TranslatedShader& placed_fragment_shader(const Draw& d, const uint8_t*& bytes) {
+    const uint8_t* const memory = guest_memory();
+    bytes = memory + d.fragment_address;
+    Renderer::PlacedProgram& placed = g_renderer->placed_programs[(d.fragment_address >> 4) * 0x9e3779b1u >> 22];
+    static_assert(kPlacedPrograms == size_t{1} << 10);
+    if (placed.program.shader && placed.address == d.fragment_address &&
+        same_program({bytes, placed.program.microcode.size()}, placed.program.microcode, *placed.program.shader))
+        return *placed.program.shader;
+    placed.program.shader = nullptr;
+    placed.program.microcode.assign(bytes, bytes + fragment_program_length(memory, d.fragment_address, d.at));
+    const auto& shader = find_shader(placed.program.microcode, false);
+    placed.address = d.fragment_address, placed.program.shader = &shader;
+    return shader;
+}
+
+const qilin::rt::TranslatedShader& fragment_shader(const Draw& d, const uint8_t*& bytes) {
+    bytes = d.fragment_program.data();
+    const auto& shader = d.fragment_program.empty() ? placed_fragment_shader(d, bytes) : find_shader(d.fragment_program, false);
     uint32_t cubes = 0;
     for (uint32_t units = shader.textures; units; units &= units - 1) {
         const auto unit = static_cast<unsigned>(std::countr_zero(units));
@@ -2032,15 +2131,17 @@ VkDeviceSize arena_take(Renderer& r, VkDeviceSize size) { return arena_take(r, s
 // A constant block's place: the offset a descriptor of `range` bytes is bound at, of which the program reads only bytes
 // [from, to), and only those are taken: what is taken next lies in the rest of the range, before them or after, unread. (A
 // whole block of 468 constants was taken each time the game changed a matrix: 7.5 KB of the arena for 64 bytes written.)
-VkDeviceSize arena_take_block(Renderer& r, VkDeviceSize range, VkDeviceSize from, VkDeviceSize to) {
+// `written`: how much of them the CPU writes.
+VkDeviceSize arena_take_block(Renderer& r, VkDeviceSize range, VkDeviceSize from, VkDeviceSize to, VkDeviceSize written) {
     const VkDeviceSize mask = r.align - 1, at = (r.arena_used + mask) & ~mask, before = std::min(at, from & ~mask);
     const VkDeviceSize block = at - before;
     if (block + range > r.arena.size) fatal("the renderer's arena is full mid-draw (a draw's needs are checked before it starts)");
     r.arena_used = block + to;
-    add_draw_stat(g_stats.arena_bytes, to - from);
-    arena_wrote(kArenaConstants, to - from);
+    add_draw_stat(g_stats.arena_bytes, written);
+    arena_wrote(kArenaConstants, written);
     return block;
 }
+VkDeviceSize arena_take_block(Renderer& r, VkDeviceSize range, VkDeviceSize from, VkDeviceSize to) { return arena_take_block(r, range, from, to, to - from); }
 // The index list's place, on four bytes (either index size's alignment, and the copies').
 VkDeviceSize arena_take_indices(Renderer& r, VkDeviceSize size) {
     const VkDeviceSize at = (r.arena_used + 3) & ~VkDeviceSize{3};
@@ -2873,6 +2974,21 @@ bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, bo
     drop_kept(r, k);
     return false;
 }
+// A frame's runs come in the order of the frame before, thousands of them each in a place of its own: the one drawn a few
+// runs on is asked for from memory ahead, or every one was waited for.
+constexpr size_t kRunsAhead = 6;
+void ask_ahead(const void* p) {
+    const char* const at = static_cast<const char*>(p);
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64)
+    _mm_prefetch(at, _MM_HINT_T0), _mm_prefetch(at + 64, _MM_HINT_T0);
+#else
+    __prefetch(at), __prefetch(at + 64);
+#endif
+#else
+    __builtin_prefetch(at), __builtin_prefetch(at + 64);
+#endif
+}
 // The kept run a draw's attribute is drawn from (converted now into its place, if it is kept from this draw on), or none:
 // converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
 // `size` what it converts to. `arena_used`: it is copied into its place from the arena, at `arena_offset`.
@@ -2885,6 +3001,7 @@ KeptRun* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uin
             break;
         }
     if (!found) found = &r.kept_runs[key];
+    if (const size_t ahead = r.runs_cursor + kRunsAhead; ahead < r.runs_before.size()) ask_ahead(r.runs_before[ahead].second);
     r.runs_now.emplace_back(key, found);
     KeptRun& k = *found;
     k.used = r.flushes;
@@ -3558,6 +3675,11 @@ void record_draw(const Draw& d, const qilin::rt::TranslatedShader& vs, const qil
     item->clear = false;
     item->draw = d;
     item->draw.vertex_constants = nullptr;  // (given at its replay)
+    if (d.fragment_program.empty()) {
+        // (Its own copy, for the replay: the game may change it by then.)
+        const uint8_t* const program = guest_memory() + d.fragment_address;
+        item->draw.fragment_program.assign(program, program + fragment_program_length(guest_memory(), d.fragment_address, d.at));
+    }
     item->key = draw_key(d, vs, fs, 0);  // (and its surface: replay_frame's kinds)
     // The constants the program reads, copied once for each of the game's versions of them.
     const uint32_t first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
@@ -4238,7 +4360,8 @@ void renderer_draw(const Draw& d) {
     if (!d.color.width || !d.color.height) return;
     if (!d.vertex_program) fatal("an RSX draw has no vertex microcode");
     const qilin::rt::TranslatedShader& vs = vertex_shader(d);
-    const qilin::rt::TranslatedShader& fs = fragment_shader(d);
+    const uint8_t* fragment_bytes = nullptr;  // the fragment program's, in the draw or in guest memory
+    const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes);
     if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
@@ -4830,38 +4953,57 @@ void renderer_draw(const Draw& d) {
     // (The vertex constants the program reads, at their places in a block of all 468 whose start is the descriptor's offset:
     // copied again only when the game has changed them since the batch's last copy, or the program reads some it hasn't,
     // and then with those the last copy had too.)
-    const uint32_t constants_first = vs.constants_end ? std::min<uint32_t>(vs.constants_first, kVertexConstants) : 0;
-    const uint32_t constants_end = vs.constants_end ? std::min<uint32_t>(vs.constants_end, kVertexConstants) : kVertexConstants;
+    const ConstantsRead& read = *r.last_constants_read;
     const bool same_constants = r.constants_batch == r.flushes && r.constants_version == d.constants_version;
-    if (!same_constants || constants_first < r.constants_first || constants_end > r.constants_end) {
+    const bool held_all = r.constants_batch == r.flushes && read.within(r.constants_block);
+    if (!same_constants || !held_all) {
         // (The version counts writes: the game may have written what was there, or constants this program doesn't read. The
         // block made last serves again where it holds the same values, and set 0 needn't be bound again.)
-        const auto as_held = [&](uint32_t from, uint32_t to) {
-            return std::memcmp(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16) == 0;
+        const auto as_held = [&](const ConstantsRead& which) {
+            for (uint32_t i = 0; i < which.count; ++i) {
+                const auto [from, to] = which.runs[i];
+                if (std::memcmp(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16) != 0) return false;
+            }
+            return true;
         };
-        const bool same_values = !same_constants && r.constants_batch == r.flushes && constants_first >= r.constants_first && constants_end <= r.constants_end &&
-                                 as_held(constants_first, constants_end);
-        const uint32_t from = same_constants ? std::min(constants_first, r.constants_first) : constants_first;
-        const uint32_t to = same_constants ? std::max(constants_end, r.constants_end) : constants_end;
+        const bool same_values = held_all && as_held(read);
+        if (!same_values && same_constants) {
+            // (The same constants for a program that reads others: those the last block had with them, for the draws to come.)
+            std::array<uint64_t, 8> both = read.mask;
+            for (size_t i = 0; i < both.size(); ++i) both[i] |= r.constants_block.mask[i];
+            r.constants_block = ConstantsRead::of(both);
+        } else if (!same_values) {
+            r.constants_block = read;
+        }
+        const ConstantsRead& block = r.constants_block;
         if (parts_timed()) {
             if (!same_constants) ++g_frame_counts.constants_written;
             if (same_values) ++g_frame_counts.constants_same;
             // (Looked for in one batch of kTimedDraws, for them all: hashing every draw's 7 KB was itself most of the time
             // reported for the constants.)
             if ((r.flushes * 0x9e3779b97f4a7c15ull >> 32) % kTimedDraws == 0) {
-                static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and place)
+                static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and places)
                 static uint64_t blocks_batch = UINT64_MAX;
                 if (blocks_batch != r.flushes) blocks.clear(), blocks_batch = r.flushes;
-                const bool known = !blocks.insert(hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from).second;
+                uint64_t h = 0;
+                for (uint32_t i = 0; i < block.count; ++i) {
+                    const auto [from, to] = block.runs[i];
+                    h = (h ^ hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from) * 0x9e3779b97f4a7c15ull;
+                }
+                const bool known = !blocks.insert(h).second;
                 if (known && !same_values) g_frame_counts.constants_earlier += kTimedDraws;
             }
         }
         if (!same_values) {
-            r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{from} * 16, VkDeviceSize{to} * 16);
-            std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, size_t{to - from} * 16);
-            std::memcpy(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, size_t{to - from} * 16);
-            r.constants_batch = r.flushes, r.constants_version = d.constants_version, r.constants_first = from, r.constants_end = to;
-        } else if (as_held(r.constants_first, r.constants_end)) {
+            r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{block.first()} * 16, VkDeviceSize{block.end()} * 16, VkDeviceSize{block.constants()} * 16);
+            for (uint32_t i = 0; i < block.count; ++i) {
+                const auto [from, to] = block.runs[i];
+                const size_t bytes = size_t{to - from} * 16;
+                std::memcpy(arena_at(r, r.constants_at + VkDeviceSize{from} * 16), d.vertex_constants + 4 * from, bytes);
+                std::memcpy(r.constants_held.data() + 4 * from, d.vertex_constants + 4 * from, bytes);
+            }
+            r.constants_batch = r.flushes, r.constants_version = d.constants_version;
+        } else if (as_held(block)) {
             r.constants_version = d.constants_version;  // (all it holds is this version's: a draw with it looks no further)
         }
     }
@@ -4876,7 +5018,7 @@ void renderer_draw(const Draw& d) {
         uint64_t h = words;
         for (size_t i = 0; i < fs.constant_slot_count; ++i) {
             uint32_t w[4];
-            std::memcpy(w, d.fragment_program.data() + fs.constant_slots[i], 16);
+            std::memcpy(w, fragment_bytes + fs.constant_slots[i], 16);
             for (uint32_t& v : w) v = ((v & 0x00ff00ffu) << 8) | ((v >> 8) & 0x00ff00ffu);
             std::memcpy(values.data() + 4 * i, w, 16);
             for (unsigned c = 0; c < 4; c += 2) h = (h ^ (uint64_t{w[c]} << 32 | w[c + 1])) * 0xff51afd7ed558ccdull, h ^= h >> 32;

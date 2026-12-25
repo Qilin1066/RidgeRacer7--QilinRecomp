@@ -167,6 +167,30 @@ struct RsxState {
     std::array<float, 468 * 4> constants{};
     uint32_t constant_at = 0;
     uint64_t constants_version = 0;  // counts writes to them: the renderer reuses its copy while this is unchanged
+    // The words of them written since these were last taken (rsx_render_thread.hpp hands on only those): a few runs, all in
+    // one once there are more.
+    struct Written {
+        uint32_t first, end;  // words, [first, end)
+    };
+    std::array<Written, 8> constants_written{};
+    uint32_t constants_written_runs = 0;
+    void note_constants(uint32_t first, uint32_t count) {
+        const uint32_t end = first + count;
+        if (constants_written_runs) {
+            Written& last = constants_written[constants_written_runs - 1];
+            if (first <= last.end && end >= last.first) {
+                last.first = std::min(last.first, first), last.end = std::max(last.end, end);
+                return;
+            }
+        }
+        if (constants_written_runs == constants_written.size()) {
+            Written all{first, end};
+            for (const Written& w : constants_written) all.first = std::min(all.first, w.first), all.end = std::max(all.end, w.end);
+            constants_written[0] = all, constants_written_runs = 1;
+            return;
+        }
+        constants_written[constants_written_runs++] = {first, end};
+    }
     // Between SET_BEGIN_END's begin and its end: the primitive, and the ranges of vertices drawn.
     uint32_t primitive = 0;
     struct Range {
@@ -226,6 +250,7 @@ void run_non_state_method(RsxState& s, uint32_t method, uint32_t argument, uint3
     }
     if (method >= 0x1f00 && method < 0x1f80) {  // SET_TRANSFORM_CONSTANT: a word of the constants
         if (s.constant_at >= s.constants.size()) fatal("vertex constants written past the 468 (at offset %08x)", at);
+        s.note_constants(s.constant_at, 1);
         s.constants[s.constant_at++] = std::bit_cast<float>(argument);
         ++s.constants_version;
         return;
@@ -303,6 +328,7 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
             const uint32_t n = same ? left : std::min(left, (0x1f80 - m) / 4);
             if (n > s.constants.size() - s.constant_at) fatal("vertex constants written past the 468 (at offset %08x)", at);
             load_be32_floats(s.constants.data() + s.constant_at, args + 4 * i, n);
+            s.note_constants(s.constant_at, n);
             s.constant_at += n, s.constants_version += n, i += n;
             continue;
         }
@@ -335,6 +361,9 @@ struct GuestView {
     uint32_t (*io_address)(uint32_t offset) = nullptr;
     // The renderer's kept list for an index array (renderer_kept_indices), where the draw goes straight to it; else none.
     bool (*kept_indices)(const IndexArray& array, KeptIndicesFound& found) = nullptr;
+    // The fragment program isn't copied: the renderer reads it where it is, at the draw, which must then come before
+    // anything else writes there.
+    bool fragment_in_place = false;
 };
 
 // An address in guest memory from an offset and the RSX's location for it: 0 its own memory, 1 the mapped main memory.
@@ -346,5 +375,12 @@ uint32_t surface_location(uint32_t object);
 // into `d`; false if there is nothing to draw (indices that are all restarts). What the renderer doesn't take stops the game.
 // (`s` keeps the vertex program last made into bytes, for the next draw with the same one.)
 bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
+// The same in its two halves, for the RSX in two threads (rsx_render_thread.hpp): what follows from the methods' state alone,
+// with nothing read of guest memory; then what is read there (the indices, the fragment program), into the same draw,
+// when everything before it in the commands has been done. False from the second if there is nothing to draw.
+void gather_state(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d);
+bool read_draw(const GuestView& g, Draw& d);
+// The length of the fragment program at `address`, to the instruction marked as its end, with its inline constants.
+uint32_t fragment_program_length(const uint8_t* memory, uint32_t address, uint32_t at);
 
 }  // namespace rr7

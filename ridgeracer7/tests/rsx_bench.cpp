@@ -18,11 +18,15 @@
 //     --discrete   the GPU's own memory is out of the CPU's reach: kept vertices are copied into it by the command buffer
 //     --groups     draws come in groups of eight with the same textures and fragment constants, as a car's or the track's do
 //     --surfaces   checks surfaces sampled, copied, flipped and written back, on a model of the images (stub_images)
+//     --race       a frame shaped like a race's, its commands written by a game's thread as they are run, with the RSX in
+//                  one thread and in two (--repeat N times each): the same digest; then timed in both
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <charconv>
 #include <cstdint>
@@ -32,7 +36,9 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -48,6 +54,7 @@
 #include "qilin/rt/shaders.hpp"
 #include "render_formats.hpp"
 #include "renderer.hpp"
+#include "rsx_render_thread.hpp"
 #include "rsx_state.hpp"
 
 namespace {
@@ -204,8 +211,8 @@ struct PipelineRecord {
 };
 std::mutex g_pipelines_mutex;  // (pipelines may be made on the renderer's worker thread)
 std::unordered_map<VkPipeline, PipelineRecord> g_pipelines;
-std::unordered_map<VkShaderModule, uint64_t> g_modules;
-std::unordered_map<VkShaderModule, std::pair<uint32_t, uint32_t>> g_module_constants;  // a vertex program's constants read, [first, end)  // each module's code, hashed (not its handle: modules may be made in any order)
+std::unordered_map<VkShaderModule, uint64_t> g_modules;  // each module's code, hashed (not its handle: modules may be made in any order)
+std::unordered_map<VkShaderModule, std::vector<std::pair<uint32_t, uint32_t>>> g_module_constants;  // a vertex program's constants read: runs, [first, end)
 uint64_t g_pipelines_made = 0;
 
 // What the command buffer has bound and set, for the digest at each draw.
@@ -303,6 +310,7 @@ std::array<float, 4> read_attribute(VkFormat format, const uint8_t* p) {
     return v;
 }
 
+std::span<const uint32_t> race_constants(const uint32_t* spirv);  // the constants one of --race's vertex programs reads, by its code; none for the others
 bool model_images();  // whether --surfaces's model of the images is on
 // What a draw sees: its state, shaders, blending, textures, window, push constants, vertices (each attribute's values, as
 // the GPU reads them through the pipeline's formats) and constants.
@@ -376,8 +384,8 @@ void digest_draw(uint32_t vertices) {
     }
     if (g_bound.arena) {
         // (The vertex constants its program reads: those the renderer must give it.)
-        const auto [first, end] = g_module_constants.at(p.modules[0]);
-        digest(g_bound.arena + g_bound.constant_offsets[0] + size_t{first} * 16, size_t{end - first} * 16);
+        for (const auto& [first, end] : g_module_constants.at(p.modules[0]))
+            digest(g_bound.arena + g_bound.constant_offsets[0] + size_t{first} * 16, size_t{end - first} * 16);
         digest(g_bound.arena + g_bound.constant_offsets[1], 32);
     }
 }
@@ -476,10 +484,13 @@ void stub_vulkan() {
         for (size_t i = 0; i < info->codeSize; ++i) h = (h ^ reinterpret_cast<const uint8_t*>(info->pCode)[i]) * 0x100000001b3ull;
         g_modules[*out] = h;
         // (A vertex program's constants read: all 468 where its table doesn't say.)
-        std::pair<uint32_t, uint32_t> constants{0, 468};
-        for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i)
+        std::vector<std::pair<uint32_t, uint32_t>> constants{{0, 468}};
+        if (const std::span<const uint32_t> race = race_constants(info->pCode); !race.empty()) {
+            constants.clear();
+            for (const uint32_t c : race) constants.emplace_back(c, c + 1);
+        } else for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i)
             if (const qilin::rt::TranslatedShader& t = qilin::rt::kTranslatedShaders[i]; t.spirv == info->pCode && t.vertex && t.constants_end)
-                constants = {t.constants_first, t.constants_end};
+                constants = {{t.constants_first, t.constants_end}};
         g_module_constants[*out] = constants;
         return VK_SUCCESS;
     };
@@ -1003,9 +1014,9 @@ void stub_images() {
         digest_draw(vertices);
         const uint64_t given = std::exchange(g_digest, kept);
         if (model::constants) {
-            const std::pair<uint32_t, uint32_t> read = g_module_constants.at(g_bound.pipeline->modules[0]);
-            if (std::memcmp(g_bound.arena + g_bound.constant_offsets[0] + size_t{read.first} * 16, model::constants + size_t{read.first} * 4, size_t{read.second - read.first} * 16) != 0)
-                qilin::rt::fatal("a draw is given other vertex constants than the game set");
+            for (const std::pair<uint32_t, uint32_t> read : g_module_constants.at(g_bound.pipeline->modules[0]))
+                if (std::memcmp(g_bound.arena + g_bound.constant_offsets[0] + size_t{read.first} * 16, model::constants + size_t{read.first} * 4, size_t{read.second - read.first} * 16) != 0)
+                    qilin::rt::fatal("a draw is given other vertex constants than the game set");
         }
         model::keep(cmd, [given, textures = g_bound.textures ? g_sets.at(g_bound.textures) : std::vector<SetTexture>{}] {
             uint64_t h = given;
@@ -1108,6 +1119,47 @@ qilin::rt::TranslatedShader make_shader(bool vertex, unsigned program) {
     return s;
 }
 
+// --race's vertex programs, as the game's are: a matrix or more at the start of the constants and literals at their end, so
+// that the range read takes in nearly all 468 and what is read is a few; and one that indexes them (a skinned mesh).
+constexpr unsigned kRacePrograms = 4;
+struct RaceProgram {
+    std::array<uint32_t, 12> constants;
+    uint32_t count;
+    bool indexed;
+};
+constexpr RaceProgram kRace[kRacePrograms] = {
+    {{0, 1, 2, 3, 466, 467}, 6, false}, {{0, 1, 2, 3, 8, 9, 10, 20, 465, 467}, 10, false}, {{0, 1, 2, 3, 20, 21, 22, 23, 50, 467}, 10, false}, {{0, 1, 2, 3, 24, 467}, 6, true}};
+constexpr std::array<uint32_t, 468> kEveryConstant = [] {
+    std::array<uint32_t, 468> all{};
+    for (uint32_t c = 0; c < 468; ++c) all[c] = c;
+    return all;
+}();
+uint32_t g_race_spirv[kRacePrograms][2];
+std::span<const uint32_t> race_constants(const uint32_t* spirv) {
+    for (unsigned p = 0; p < kRacePrograms; ++p)
+        if (spirv == g_race_spirv[p]) return kRace[p].indexed ? std::span<const uint32_t>(kEveryConstant) : std::span<const uint32_t>(kRace[p].constants.data(), kRace[p].count);
+    return {};
+}
+std::array<uint32_t, 4> race_instruction(unsigned program, unsigned i) {
+    const RaceProgram& p = kRace[program];
+    const bool last = i == p.count - 1, indexed = p.indexed && p.constants[i] == 24;
+    return {0x00401c6cu ^ ((program + kVertexPrograms) << 8) ^ i, 0x0040000du | p.constants[i] << 12, 0x8106c083u | 3u << 23, 0x6041ff80u | (last ? 1u : 0u) | (indexed ? 2u : 0u)};
+}
+qilin::rt::TranslatedShader make_race_shader(unsigned program) {
+    qilin::rt::TranslatedShader s{};
+    s.vertex = true, s.address = 0x180000u + program * 0x100;
+    uint32_t* code = g_race_spirv[program];
+    code[0] = 0x07230203u, code[1] = s.address;
+    s.spirv = code, s.spirv_words = 2;
+    std::vector<uint8_t> keyed;
+    for (unsigned i = 0; i < kRace[program].count; ++i)
+        for (const uint32_t w : race_instruction(program, i)) keyed.resize(keyed.size() + 4), put_be32(keyed.data() + keyed.size() - 4, w);
+    s.inputs = 1u << 0 | 1u << 3 | 1u << 8, s.outputs = 1u << 0 | 1u << 1 | 1u << 7;
+    s.constants_first = 0, s.constants_end = 468;
+    s.key = fnv(keyed);
+    return s;
+}
+
 qilin::rt::TranslatedShader make_cube_shader() {
     auto s = make_shader(false, 3);
     s.cube_textures = 2;
@@ -1123,7 +1175,7 @@ namespace qilin::rt {
 extern const TranslatedShader kTranslatedShaders[] = {
     make_shader(true, 0),  make_shader(true, 1),  make_shader(true, 2),  make_shader(true, 3),  make_shader(false, 0), make_shader(false, 1),
     make_shader(false, 2), make_shader(false, 3), make_shader(false, 4), make_shader(false, 5), make_shader(false, 6), make_shader(false, 7),
-    make_cube_shader()};
+    make_cube_shader(),    make_race_shader(0),   make_race_shader(1),   make_race_shader(2),   make_race_shader(3)};
 extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 }  // namespace qilin::rt
 
@@ -1323,11 +1375,11 @@ struct Acts {
             if (depth != Depth::draw) return;
             const rr7::RsxState& st = *s;
             rr7::Clear c;
-            c.x1 = kWidth, c.y1 = kHeight;
+            c.x1 = st[0x0200] >> 16, c.y1 = st[0x0204] >> 16;
             c.color = (argument & 0xf0) != 0, c.color_value = st[0x1d90];
-            c.color_surface = {rr7::kRsxLocal + st[0x0210], st[0x020c], st[0x0208] & 0x1f, kWidth, kHeight};
+            c.color_surface = {rr7::kRsxLocal + st[0x0210], st[0x020c], st[0x0208] & 0x1f, c.x1, c.y1};
             c.depth = (argument & 1) != 0, c.stencil = (argument & 2) != 0, c.depth_value = st[0x1d8c];
-            c.depth_surface = {rr7::kRsxLocal + st[0x0214], st[0x022c], 2, kWidth, kHeight};
+            c.depth_surface = {rr7::kRsxLocal + st[0x0214], st[0x022c], 2, c.x1, c.y1};
             rr7::renderer_clear(c);
             return;
         }
@@ -1345,6 +1397,283 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
         rr7::run_command(s, method, count, (header & 0x40000000u) != 0, m + kIo + at + 4, at, acts);
         at += 4 + 4 * count;
     }
+}
+
+// ---- A race's frame (--race) ----
+//
+// Shaped like the game's worst measured (runs/w5on: 1,131 draws a flip): 16 passes over surfaces of two sizes, the
+// constants written before 815 draws, 259 of them with the values they had, a pipeline for about three draws, kept vertices
+// and indices, each draw's fragment constants patched in place by an inline transfer, then the flip, a label, and at the
+// next frame's start a semaphore the game lets go. A game's thread writes each frame's commands and what moves in it as
+// soon as the label of the last frame that used the same memory is there, over what was, so that a label written too soon,
+// or a draw read too late, gives another picture.
+constexpr uint32_t kRaceDraws = 1131, kRacePasses = 16, kRaceMoving = 40;
+constexpr uint32_t kRaceCommands = 4u << 20, kRaceWords = 12u << 20;  // in main memory: the two command buffers, the label and the semaphore
+constexpr uint32_t kRaceSurfaces = 32u << 20, kRaceMovingAt = 28u << 20;  // in the RSX's memory
+constexpr uint32_t kSemaphore = kIo + kRaceWords, kLabel = kSemaphore + 16;
+
+uint32_t race_vertices(uint32_t frame, uint32_t draw) {
+    // (The first of each pass's draws move: vertices written each frame, in one of two places.)
+    if (draw % 28 == 0 && draw / 28 < kRaceMoving) return kRaceMovingAt + (frame % 2) * (1u << 20) + draw / 28 * 4096;
+    return kVertices + draw * kVerticesPerDraw * kVertexStride;
+}
+std::vector<uint32_t> race_commands(uint32_t frame) {
+    Stream s;
+    s.method(0x0064, {0}), s.method(0x0068, {frame});  // NV406E: the game's semaphore, acquired
+    s.method(0x0194, {0xFEED0000u, 0xFEED0000u});
+    s.method(0x6188, {0xFEED0000u});
+    s.method(0x0a20, {f(640.0f), f(360.0f), f(0.5f), f(0.0f), f(640.0f), f(-360.0f), f(0.5f), f(0.0f)});
+    s.method(0x0324, {0x01010101u}), s.method(0x1454, {1}), s.method(0x1d8c, {0xffffff00u, 0u}), s.method(0x1d98, {0x0fff0000u, 0x0fff0000u});
+    s.method(0x0380, {1, f(0.0f), f(1.0f)});  // (depth bounds on in every draw, as the game has them)
+    s.method(0x1740, {2u | 3u << 4 | kVertexStride << 8}), s.method(0x174c, {4u | 4u << 4 | kVertexStride << 8}), s.method(0x1760, {2u | 2u << 4 | kVertexStride << 8});
+    uint32_t matrix_of = 0, written = 0;
+    for (uint32_t d = 0; d < kRaceDraws; ++d) {
+        const uint32_t pass = d * kRacePasses / kRaceDraws;
+        if (d == 0 || pass != (d - 1) * kRacePasses / kRaceDraws) {
+            const bool whole = pass % 4 == 3;
+            const uint32_t width = whole ? kWidth : kWidth / 2, height = whole ? kHeight : kHeight / 2;
+            const uint32_t colour = whole ? kColour : kRaceSurfaces + pass % 4 * (2u << 20), depth = whole ? kDepth : colour + (1u << 20);
+            s.method(0x0200, {width << 16, height << 16, 8u | 2u << 5 | 1u << 8, width * 4, colour, depth});
+            s.method(0x0220, {1}), s.method(0x022c, {width * 4}), s.method(0x0a00, {width << 16, height << 16}), s.method(0x1d88, {height | 1u << 12});
+            s.method(0x08c0, {width << 16, height << 16});
+            if (pass < 4) s.method(0x1d94, {0xf3});
+        }
+        const uint32_t material = d / 3, program = material * 5 % 7 % kRacePrograms;
+        if (d % 3 == 0) {
+            s.method(0x1ea0, {(kVertexPrograms + program) * 32});
+            s.method(0x0310, {material % 4 ? 1u : 0u, 0x03030302u, 0x03030303u}), s.method(0x0320, {0x80068006u});
+            s.method(0x0a6c, {0x203u, material % 4 ? 0u : 1u, 1}), s.method(0x1830, {0x405u, 0x901u}), s.method(0x183c, {material / 2 % 2});
+            for (uint32_t u = 0; u < 4; ++u) {
+                const uint32_t which = (material * 7 + u * 13) % kTextureCount;
+                const bool dxt = which % 2 == 0;
+                s.method(0x1a00 + 32 * u, {kTextures + which * 32768, 1u | 2u << 4 | (dxt ? 0x86u : 0x85u) << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+                                           dxt ? (256u << 16 | 256u) : (128u << 16 | 128u), 0});
+                s.method(0x1840 + 4 * u, {1u << 20});
+            }
+            s.method(0x1fd8, {1});
+            s.method(0x1efc, {465});
+            std::vector<uint32_t> literals(12);
+            for (uint32_t i = 0; i < 12; ++i) literals[i] = f(static_cast<float>(program * 12 + i) * 0.5f);
+            s.run(0x1f00, literals);
+        }
+        // The fragment program: a copy for each material, its first constant patched before each draw (NV308A, four words).
+        s.method(0x08e4, {(kFragment + material * 128) | 1u});
+        s.method(0x6300, {0xbu, 64u << 16 | 64u, 0u, kFragment + material * 128 + 16});
+        s.method(0xa304, {0u, 1u << 16 | 4u, 1u << 16 | 4u});
+        s.method(0xa400, {std::rotl(f(static_cast<float>(d) * 0.25f), 16), std::rotl(f(static_cast<float>(frame)), 16), 0u, std::rotl(f(1.0f), 16)});
+        // The constants: a matrix (and more for the programs that read more), written again with what it had in one of three.
+        if (d % 18 < 13) {
+            if (written++ % 3 != 1) matrix_of = d;
+            std::vector<uint32_t> matrix(program == 0 ? 16 : program == 3 ? 32 : 24);
+            for (uint32_t i = 0; i < matrix.size(); ++i) matrix[i] = f(static_cast<float>(matrix_of * 64 + i) + static_cast<float>(frame) * 0.125f);
+            s.method(0x1efc, {0});
+            s.run(0x1f00, {matrix.begin(), matrix.begin() + 16});
+            if (matrix.size() > 16) s.method(0x1efc, {20}), s.run(0x1f00, {matrix.begin() + 16, matrix.end()});
+        }
+        const uint32_t base = race_vertices(frame, d);
+        s.method(0x1680, {base}), s.method(0x168c, {base + 12}), s.method(0x16a0, {base + 16}), s.method(0x1714, {0});
+        s.method(0x181c, {kIndices + d * 512, 0x10}), s.method(0x1808, {5}), s.method(0x1824, {(kIndicesPerDraw - 1) << 24}), s.method(0x1808, {0});
+    }
+    s.method(rr7::kMethodFlip, {0});
+    s.method(0x1d6c, {16}), s.method(0x1d70, {frame});  // the back end's label
+    return s.words;
+}
+// The game's part of a frame: its vertices that move and its commands, written over an earlier frame's.
+uint32_t race_write(uint32_t frame) {
+    uint8_t* const m = rr7::guest_memory();
+    for (uint32_t k = 0; k < kRaceMoving; ++k) {
+        const uint32_t at = rr7::kRsxLocal + kRaceMovingAt + (frame % 2) * (1u << 20) + k * 4096;
+        rr7::renderer_fault(at);  // (as the write's fault on a watched page has it)
+        for (uint32_t v = 0; v < kVerticesPerDraw; ++v) put_be32(m + at + v * kVertexStride, f(static_cast<float>(frame * 1000 + k * 10 + v)));
+    }
+    const std::vector<uint32_t> words = race_commands(frame);
+    for (size_t i = 0; i < words.size(); ++i) put_be32(m + kIo + (frame % 2) * kRaceCommands + 4 * i, words[i]);
+    return static_cast<uint32_t>(words.size() * 4);
+}
+uint32_t atomic_word(uint32_t address) {
+    return std::byteswap(reinterpret_cast<std::atomic<uint32_t>*>(rr7::guest_memory() + address)->load(std::memory_order_acquire));
+}
+void atomic_store(uint32_t address, uint32_t value) {
+    reinterpret_cast<std::atomic<uint32_t>*>(rr7::guest_memory() + address)->store(std::byteswap(value), std::memory_order_release);
+}
+
+// The RSX's side of it, in one thread or, handed to a render thread (rsx_render_thread.hpp), two: as rsx.cpp has them.
+struct RaceActs {
+    bool trace = false;
+    rr7::RsxState* s = nullptr;
+    rr7::RsxRenderThread* render = nullptr;
+    bool waits = true;  // for the semaphore
+    rr7::Draw d;
+    uint32_t semaphore = 0;
+    uint64_t flip = 0;
+    void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
+        rr7::GuestView view{rr7::guest_memory(), io_address, rr7::renderer_kept_indices};
+        view.fragment_in_place = true;
+        if (render) {
+            rr7::gather_state(*s, view, first, count, indexed, at, render->next_draw());
+            render->push_draw(*s);
+            return;
+        }
+        if (rr7::gather_draw(*s, view, first, count, indexed, at, d)) rr7::renderer_draw(d);
+    }
+    void inline_word(uint32_t index, uint32_t word, uint32_t) {
+        const rr7::RsxState& st = *s;
+        const uint32_t from = rr7::kRsxLocal + st[0x630c], width = st[0xa30c] & 0xffff, pitch = st[0x6304] >> 16;
+        if (render) return render->inline_word(from, width * 4, pitch, width, index, word);
+        if (index == 0) rr7::renderer_guest_written(from, width * 4, "an inline transfer");
+        put_be32(rr7::guest_memory() + from + index / width * pitch + index % width * 4, word);
+    }
+    void method(uint32_t method, uint32_t argument, uint32_t) {
+        switch (method) {
+        case 0x0064: semaphore = argument; return;
+        case 0x0068:
+            if (render) render->kick(), render->read_on();
+            while (waits && atomic_word(kSemaphore + semaphore) < argument) std::this_thread::yield();  // (the game may be a frame ahead)
+            return;
+        case 0x1d70:
+            if (render) {
+                render->push_call(
+                    [](rr7::RsxRenderThread& thread, const rr7::RsxRenderThread::Args& a, uint64_t seq) {
+                        rr7::renderer_flush("a label");
+                        thread.wait_read_on(seq);
+                        atomic_store(a[0], a[1]);
+                    },
+                    {kSemaphore + (*s)[0x1d6c], argument});
+                return;
+            }
+            rr7::renderer_flush("a label");
+            atomic_store(kSemaphore + (*s)[0x1d6c], argument);
+            return;
+        case rr7::kMethodFlip:
+            if (render) {
+                render->wait_done(flip);  // (the last one, shown)
+                flip = render->push_call([](rr7::RsxRenderThread&, const rr7::RsxRenderThread::Args&, uint64_t) { rr7::renderer_flush("a flip"); });
+                return;
+            }
+            rr7::renderer_flush("a flip");
+            return;
+        case 0x1d94: {
+            const rr7::RsxState& st = *s;
+            rr7::Clear c;
+            c.x1 = st[0x0200] >> 16, c.y1 = st[0x0204] >> 16;
+            c.color = c.depth = c.stencil = true, c.color_value = st[0x1d90], c.depth_value = st[0x1d8c];
+            c.color_surface = {rr7::kRsxLocal + st[0x0210], st[0x020c], st[0x0208] & 0x1f, c.x1, c.y1};
+            c.depth_surface = {rr7::kRsxLocal + st[0x0214], st[0x022c], 2, c.x1, c.y1};
+            if (render) return render->push_clear(c);
+            rr7::renderer_clear(c);
+            return;
+        }
+        case 0x1714:
+        case 0x1fd8: return;
+        default: qilin::rt::fatal("the race's stream has method %04x", method);
+        }
+    }
+};
+void race_run(RaceActs& acts, uint32_t frame, uint32_t bytes) {
+    const uint8_t* const m = rr7::guest_memory() + kIo + (frame % 2) * kRaceCommands;
+    for (uint32_t at = 0; at < bytes;) {
+        const uint32_t header = rr7::load_be32(m + at), count = (header >> 18) & 0x7ff;
+        if (acts.render) acts.render->read_on();
+        rr7::run_command(*acts.s, header & 0xfffc, count, (header & 0x40000000u) != 0, m + at + 4, at, acts);
+        at += 4 + 4 * count;
+    }
+}
+// Frames [from, to), the game's thread writing them as the RSX runs them; the digest of what the GPU is given.
+uint64_t race_frames(rr7::RsxState& s, uint32_t from, uint32_t to, bool split) {
+    g_digest = 0xcbf29ce484222325ull;
+    std::array<std::atomic<uint32_t>, 2> bytes{};
+    atomic_store(kLabel, from - 1), atomic_store(kSemaphore, from - 1);
+    std::thread game([&] {
+        for (uint32_t frame = from; frame < to; ++frame) {
+            while (atomic_word(kLabel) + 2 < frame) std::this_thread::yield();
+            bytes[frame % 2] = race_write(frame);
+            atomic_store(kSemaphore, frame);
+        }
+    });
+    RaceActs acts;
+    acts.s = &s;
+    const auto render = split ? std::make_unique<rr7::RsxRenderThread>() : nullptr;
+    std::thread drawing;
+    if (split) {
+        s.note_constants(0, static_cast<uint32_t>(s.constants.size()));  // (a render thread begun with some set)
+        acts.render = render.get();
+        drawing = std::thread([&] { render->run(rr7::guest_memory()); });
+    }
+    for (uint32_t frame = from; frame < to; ++frame) {
+        // (Its first two commands are the acquire: before it the frame's length, like put, isn't there.)
+        while (atomic_word(kSemaphore) < frame) {
+            if (acts.render) acts.render->kick(), acts.render->read_on();
+            std::this_thread::yield();
+        }
+        race_run(acts, frame, bytes[frame % 2]);
+    }
+    if (split) render->stop(), drawing.join();
+    game.join();
+    digest_value(g_upload_digest);
+    return g_digest;
+}
+void race_time(rr7::RsxState& s, uint32_t frames, bool split) {
+    // (No game's thread: two frames' commands, run in turn.)
+    const std::array<uint32_t, 2> bytes{race_write(100), race_write(101)};
+    RaceActs acts;
+    acts.s = &s, acts.waits = false;
+    const auto render = split ? std::make_unique<rr7::RsxRenderThread>() : nullptr;
+    std::thread drawing;
+    if (split) {
+        render->timing = true;
+        s.note_constants(0, static_cast<uint32_t>(s.constants.size()));
+        acts.render = render.get();
+        drawing = std::thread([&] { render->run(rr7::guest_memory()); });
+    }
+    g_digesting = false;
+    for (uint32_t i = 0; i < 8; ++i) race_run(acts, i, bytes[i % 2]);
+    std::vector<double> times;
+    const Calls calls = g_calls;
+    const uint64_t written = rr7::renderer_counters().arena_bytes;
+    const Clock::time_point begun = Clock::now();
+    for (uint32_t i = 0; i < frames; ++i) {
+        const Clock::time_point start = Clock::now();
+        race_run(acts, i, bytes[i % 2]);
+        times.push_back(static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()) / 1e3);
+    }
+    if (split) render->drain();
+    const double wall = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begun).count()) / 1e3 / frames;
+    if (split) render->stop(), drawing.join();
+    std::ranges::sort(times);
+    std::printf("  a race's frame in %s: %8.1f us a frame, median %8.1f (%.3f us a draw)", split ? "two threads" : "one thread ", wall, times[times.size() / 2], wall / kRaceDraws);
+    if (split) {
+        const auto us = [&](const std::atomic<uint64_t>& ns) { return static_cast<double>(ns.load()) / 1e3 / (frames + 8); };
+        std::printf("; the commands' thread waits %.1f us for the render thread, that one %.1f us for commands", us(render->behind_ns), us(render->idle_ns));
+    }
+    std::printf("\n  %.0f constant binds, %.0f vertex binds, %.0f KB written to the arenas a frame\n", static_cast<double>(g_calls.constant_binds - calls.constant_binds) / frames,
+                static_cast<double>(g_calls.vertex_binds - calls.vertex_binds) / frames, static_cast<double>(rr7::renderer_counters().arena_bytes - written) / frames / 1024);
+    g_digesting = true;
+}
+bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
+    {
+        Acts upload;
+        upload.s = &s;
+        for (unsigned p = 0; p < kRacePrograms; ++p) {
+            rr7::run_method(s, 0x1e9c, (kVertexPrograms + p) * 32, 0, upload);
+            for (unsigned i = 0; i < kRace[p].count; ++i)
+                for (const uint32_t w : race_instruction(p, i)) rr7::run_method(s, 0x0b80, w, 0, upload);
+        }
+    }
+    race_frames(s, 2, 8, false);  // (for the caches: textures decoded, pipelines made, vertices kept)
+    const auto start = std::make_unique<rr7::RsxState>(s);
+    const uint64_t one = race_frames(s, 8, 14, false);
+    std::printf("a race's frames: digest %016llx\n", static_cast<unsigned long long>(one));
+    for (uint32_t i = 0; i < repeats; ++i)
+        for (const bool split : {true, false}) {
+            s = *start;
+            const uint64_t again = race_frames(s, 8, 14, split);
+            if (again != one)
+                return std::fprintf(stderr, "a race's frames in %s, time %u: digest %016llx, not %016llx\n", split ? "two threads" : "one thread", i,
+                                    static_cast<unsigned long long>(again), static_cast<unsigned long long>(one)), false;
+        }
+    std::printf("the same %u times more in one thread and in two\n", repeats);
+    if (frames) race_time(s, frames, false), race_time(s, frames, true);
+    return true;
 }
 
 // Index lists kept between draws (renderer_kept_indices): frames whose index arrays the game leaves alone, changes once, at
@@ -1659,6 +1988,8 @@ int main(int argc, char** argv) {
     bool touch = false, expect_ahead = false, native_write = false, flip_readback = false, surfaces = false;
     std::string pipelines;
     std::filesystem::path pack_toggle;
+    bool race = false;
+    uint32_t repeats = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -1677,6 +2008,8 @@ int main(int argc, char** argv) {
         else if (a == "--groups") g_groups = true;
         else if (a == "--expect-ahead") expect_ahead = true;
         else if (a == "--native-write") native_write = true;
+        else if (a == "--race") g_lazy = race = true;
+        else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -1686,11 +2019,11 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
-    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
+    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, race ? 48u << 20 : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
     const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1;
     const std::vector<uint32_t> words = frame_commands(draws);
@@ -1728,6 +2061,7 @@ int main(int argc, char** argv) {
     }
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
+    if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
     if (g_verify_cube_shader) {
         Acts drawing;

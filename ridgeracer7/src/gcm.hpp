@@ -71,9 +71,12 @@ uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono
 // (rsx_reported: a label or the reference written), which the game may act on at once. So until the RSX has gone on (it
 // has read the next command's header and it is no hold, rsx_reads_on; or waits for something else; or blocks in a later
 // hold), a guest thread's call into the system that finds a hold let go, or a report made, waits for it (rsx_poke;
-// kernel_sched.hpp's Hold).
+// kernel_sched.hpp's Hold). `begun` is called once the hold is begun and before it is waited for: with the RSX in two
+// threads the commands' thread there says it has read on, which lets the render thread write the reports before the hold.
+// (Said before the hold was begun, the game could see such a label, let the hold go by a store and write over the commands
+// after it, all while nothing held it back.)
 uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
-                       std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max());
+                       std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(), void (*begun)() = nullptr);
 void rsx_reported();
 void rsx_reads_on();
 // The RSX split in two threads (rsx.cpp): the commands' thread waits, and the render thread does what it was handed in

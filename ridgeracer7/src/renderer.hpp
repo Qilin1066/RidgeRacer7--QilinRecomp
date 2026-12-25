@@ -73,6 +73,12 @@ struct Draw {
     uint64_t constants_version = 0;           // changes whenever any of them does (rsx.cpp)
     std::shared_ptr<const std::vector<uint8_t>> vertex_program;  // immutable big-endian microcode, shared by queued draws
     std::vector<uint8_t> fragment_program;    // likewise, as the RSX reads it (halves exchanged), with its constants
+    // Where the fragment program is in guest memory. With `fragment_program` empty the renderer reads it there, at the draw
+    // (GuestView::fragment_in_place, rsx_state.hpp).
+    uint32_t fragment_address = 0;
+    // The index array as the methods gave it, for what is read of guest memory after the state is gathered (read_draw).
+    IndexArray index_source;
+    uint32_t at = 0;  // the command's offset, for a stop's message
     // The viewport: the RSX's scale and offset, its clip rectangle, the window's height and origin.
     std::array<float, 4> viewport_scale{}, viewport_offset{};
     // The depth range primitives are clipped to, in window z (SET_CLIP_MIN, CLIP_MAX: cellGcmSetViewport's min and max).

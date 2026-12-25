@@ -208,6 +208,11 @@ private:
     VkPipeline last_pipeline_ = VK_NULL_HANDLE;  // and its pipeline,
     bool standing_in_ = false;                   // whether that is the general one, for want of the specialised,
     uint64_t special_seen_ = 0;                  // and how many of those had been made when it was looked for
+    struct Found {
+        PipelineKey key{};
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    std::array<Found, 64> found_{};  // pipelines found lately, by a mix of their keys, none a stand-in (the RSX's thread alone)
 
     // The worker: the recorded keys to make, then saves when asked.
     std::vector<PipelineKey> ahead_;

@@ -1,0 +1,340 @@
+// The RSX in two threads (rsx.cpp): the commands' thread reads the game's commands and keeps the methods' state; the
+// render thread does everything else, in the order of the commands: what a draw reads of guest memory and the draw itself,
+// clears, inline transfers, flushes, the labels and the reference the game reads, flips, and get as the game sees it.
+//
+// Why it is safe is that there is so little shared:
+// - Guest memory. The commands' thread reads the commands and nothing else there, and writes nothing (but a clear of some
+//   colour channels, for which it first waits until the render thread has nothing left to do). All that the RSX's methods
+//   read or write (indices, vertices, texels, fragment programs, inline transfers, labels) the render thread does,
+//   one item after the other, so each finds memory as it would with one thread. The game may change what a draw reads once
+//   it sees a label, the reference or get past it: those are items too, written when everything before them is done.
+// - The renderer. Only the render thread calls it, for the game's own frames and those made between them (interpolation,
+//   FSR 3), so its state stays one thread's, as before.
+// - The hand-over: a ring of items, one thread writing and one reading. An item, the draw's slot and the words it names in
+//   the payload are written before `given_` is moved past it (release) and read after `given_` is seen past it (acquire);
+//   they are written again only after `done_` is seen past it. The vertex constants change while a draw waits, so the
+//   words written since the last draw go with each, into the render thread's own copy.
+// - Waits. The commands' thread waits for room, for a flip it handed on (a console's RSX is never two ahead of the
+//   display), and for the game; the render thread for items, and before a report (a label, the reference) until the
+//   commands' thread has read on past it (`read_on`; gcm.hpp: rsx_hold_word). Every wait of the commands' thread first says
+//   it has read on, so neither can wait for the other in a ring.
+// The game's holds don't wait for the render thread: a semaphore acquired, or a jump to itself, stops only the reading of
+// commands, as it stops a console's front end while its back end draws on.
+//
+// Needs no game: tests/rsx_bench.cpp runs it against the same commands in one thread.
+//
+// Runtime code: no std::format.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include "kernel_sched.hpp"
+#include "renderer.hpp"
+#include "rsx_state.hpp"
+
+namespace rr7 {
+
+// Whether the RSX runs in two threads on a computer with so many logical processors when RR7_RSX_SPLIT doesn't say. The
+// two are both busy for much of a frame, beside the game's two PPU threads, up to six SPU threads', the sound's and the
+// driver's: with fewer than eight they would take turns with those and with each other, and the hand-over only cost.
+// (*Chosen from that count of threads, not measured on such computers.*) 0 is a system that doesn't say: one thread.
+constexpr unsigned kProcessorsToSplit = 8;
+constexpr bool split_by_processors(unsigned processors) { return processors >= kProcessorsToSplit; }
+
+class RsxRenderThread {
+public:
+    // Draws handed on and not yet done, at most. The commands' thread, ahead by that many, sleeps until half are done: the
+    // other half, a millisecond of a race, is what the render thread has while this one wakes. (With 1,536, more than a
+    // race's frame has, the bench's median frame took 5% longer: more memory gone round.)
+    static constexpr uint32_t kDraws = 512;
+    static constexpr uint32_t kItems = 2048;        // items likewise
+    static constexpr uint32_t kPayload = 1u << 17;  // words that go with them (constants, inline transfers)
+    static constexpr uint32_t kConstantWords = static_cast<uint32_t>(std::tuple_size_v<decltype(RsxState::constants)>);
+    static constexpr uint32_t kInlineWords = 128;   // NV308A's COLOR methods
+    using Args = std::array<uint32_t, 8>;
+    // Something else for the render thread to do in its turn, with the arguments given; `seq` is the item's number.
+    using Call = void (*)(RsxRenderThread& thread, const Args& args, uint64_t seq);
+
+    bool on = false;      // (set before the thread starts, never after)
+    bool timing = false;  // the waits below are timed (likewise)
+    // Nanoseconds waited, so far: the commands' thread for the render thread; the render thread for items, and for the
+    // commands' thread to read on past a report.
+    std::atomic<uint64_t> behind_ns{0}, idle_ns{0}, report_ns{0};
+
+    // ---- The commands' thread ----
+
+    // The next draw's slot, to gather the methods' state into (gather_state), then push_draw.
+    Draw& next_draw() {
+        wait_done(slot_seq_[draws_ % kDraws]);
+        return slots_[draws_ % kDraws].draw;
+    }
+    void push_draw(RsxState& s) {
+        finish_inline();
+        Slot& slot = slots_[draws_ % kDraws];
+        slot.pieces = s.constants_written_runs;
+        for (uint32_t i = 0; i < slot.pieces; ++i) {
+            const auto [first, end] = s.constants_written[i];
+            const uint32_t at = take(end - first);
+            std::memcpy(payload_.data() + at, s.constants.data() + first, size_t{end - first} * 4);
+            slot.piece[i] = {first, end - first, at};
+        }
+        s.constants_written_runs = 0;
+        push({Kind::draw, {static_cast<uint32_t>(draws_ % kDraws)}, nullptr, 0});
+        slot_seq_[draws_++ % kDraws] = pushed_;
+    }
+    void push_clear(const Clear& c) {
+        static_assert(std::is_trivially_copyable_v<Clear> && sizeof(Clear) % 4 == 0);
+        finish_inline();
+        const uint32_t at = take(sizeof(Clear) / 4);
+        std::memcpy(payload_.data() + at, &c, sizeof c);
+        push({Kind::clear, {at}, nullptr, 0});
+    }
+    uint64_t push_call(Call call, const Args& args = {}) {
+        finish_inline();
+        push({Kind::call, args, call, 0});
+        return pushed_;
+    }
+    // A word of an inline transfer: the `index`th of a rectangle `width` words wide whose first word goes to `from`, its
+    // rows `pitch` bytes apart and `bytes` from its first byte to its last. (Handed on a command's words at a time.)
+    void inline_word(uint32_t from, uint32_t bytes, uint32_t pitch, uint32_t width, uint32_t index, uint32_t word) {
+        if (index == 0 || index != inline_[4] + inline_[5] || inline_[5] == kInlineWords) {
+            finish_inline();
+            inline_ = {from, bytes, pitch, width, index, 0};
+        }
+        inline_words_[inline_[5]++] = word;
+    }
+    // How many items have been handed on: the last one's number.
+    uint64_t pushed() const { return pushed_; }
+    // Waits until item `seq` is done. (Asleep, until half of what is waiting is: not woken for each.)
+    void wait_done(uint64_t seq) {
+        if (known_done_ >= seq) return;
+        known_done_ = done_.load(std::memory_order_acquire);
+        if (known_done_ >= seq) return;
+        kick();
+        read_on();
+        const auto from = std::chrono::steady_clock::now();
+        do {
+            for (unsigned i = 0; i < 16; ++i) {
+                if ((known_done_ = done_.load(std::memory_order_acquire)) >= seq) {
+                    if (timing) add(behind_ns, from);
+                    return;
+                }
+                cpu_relax();
+            }
+        } while (std::chrono::steady_clock::now() - from < kSpin);
+        const uint64_t half = std::max(seq, known_done_ + (pushed_ - known_done_) / 2);
+        {
+            std::unique_lock lock(mutex_);
+            // (Asked for before done_ is looked at, both in the one order of sequentially consistent accesses; the render
+            // thread moves done_, then looks at what is asked: one of the two sees the other's.)
+            wanted_.store(half);
+            done_cv_.wait(lock, [&] { return done_.load() >= half; });
+            wanted_.store(UINT64_MAX);
+        }
+        known_done_ = done_.load(std::memory_order_acquire);
+        if (timing) add(behind_ns, from);
+    }
+    // Waits until everything handed on is done.
+    void drain() {
+        finish_inline();
+        wait_done(pushed_);
+    }
+    // Before the commands' thread waits for anything: what it has handed on is seen to be there.
+    void kick() {
+        finish_inline();
+        std::atomic_thread_fence(std::memory_order_seq_cst);  // (given_ before, sleeping_ after)
+        if (sleeping_.load(std::memory_order_relaxed)) wake();
+    }
+    // The commands' thread has read on past everything handed on so far (the next command's header, or a wait).
+    void read_on() { read_on_.store(pushed_, std::memory_order_release); }
+
+    // ---- The render thread ----
+
+    // Does the items handed on until told to stop (the caller has named the thread and told the renderer it is the RSX's).
+    void run(const uint8_t* memory) {
+        view_ = {const_cast<const uint8_t*>(memory), nullptr, renderer_kept_indices, true};
+        uint64_t given = 0;
+        for (uint64_t n = 0;; ++n) {
+            if (n == given) given = wait_given(n);
+            const Item& item = items_[n % kItems];
+            switch (item.kind) {
+            case Kind::draw: draw(slots_[item.args[0]]); break;
+            case Kind::clear: {
+                Clear c;
+                std::memcpy(&c, payload_.data() + item.args[0], sizeof c);
+                renderer_clear(c);
+                break;
+            }
+            case Kind::inline_words: write_inline(item.args); break;
+            case Kind::call: item.call(*this, item.args, n + 1); break;
+            case Kind::stop: break;
+            }
+            const bool stop = item.kind == Kind::stop;
+            done_.store(n + 1);
+            if (n + 1 >= wanted_.load()) {
+                { const std::lock_guard lock(mutex_); }  // (the waiter between its look and its sleep, or asleep)
+                done_cv_.notify_one();
+            }
+            if (stop) return;
+        }
+    }
+    // Before a report the game may act on at once (item `seq`): until the commands' thread has read on past it, so that the
+    // game can't write over a command it has still to read.
+    void wait_read_on(uint64_t seq) {
+        if (read_on_.load(std::memory_order_acquire) >= seq) return;
+        const auto from = std::chrono::steady_clock::now();
+        for (unsigned i = 0; read_on_.load(std::memory_order_acquire) < seq; ++i) {
+            if (i < 200) cpu_relax();
+            else std::this_thread::yield();
+        }
+        if (timing) add(report_ns, from);
+    }
+    // For the tests: run() returns once everything before is done.
+    void stop() {
+        finish_inline();
+        push({Kind::stop, {}, nullptr, 0});
+        kick(), read_on();
+    }
+
+private:
+    enum class Kind : uint8_t { draw, clear, inline_words, call, stop };
+    struct Item {
+        Kind kind = Kind::call;
+        Args args{};
+        Call call = nullptr;
+        uint64_t payload_end = 0;  // what of the payload is free once it is done
+    };
+    struct Piece {
+        uint32_t first, count, at;  // `count` words of the constants from `first`, at `at` in the payload
+    };
+    struct Slot {
+        Draw draw;
+        std::array<Piece, std::tuple_size_v<decltype(RsxState::constants_written)>> piece{};
+        uint32_t pieces = 0;
+    };
+    // How long either thread looks again and again before it sleeps: about what a sleep and a wake cost.
+    static constexpr std::chrono::microseconds kSpin{20};
+    // Items waiting before a sleeping render thread is woken while the commands' thread goes on (each wake is a call into
+    // the system); kick() wakes it for fewer.
+    static constexpr uint64_t kWakeFor = 8;
+
+    static void add(std::atomic<uint64_t>& ns, std::chrono::steady_clock::time_point from) {
+        ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
+    }
+    void wake() {
+        { const std::lock_guard lock(mutex_); }
+        given_cv_.notify_one();
+    }
+    void push(const Item& item) {
+        // (One item is kept beyond the last known done, for take(), which reads the payload's end there.)
+        if (pushed_ + 1 >= kItems) wait_done(pushed_ + 2 - kItems);
+        Item& into = items_[pushed_ % kItems];
+        into = item, into.payload_end = payload_put_;
+        given_.store(++pushed_, std::memory_order_release);
+        // (Missed here, a sleeper just gone to sleep is seen at the next item, or by the kick() before any wait.)
+        if (sleeping_.load(std::memory_order_relaxed) && pushed_ - done_.load(std::memory_order_relaxed) >= kWakeFor) wake();
+    }
+    // `count` words of the payload, one after another, for the item about to be pushed. (A few thousand at most an item.)
+    uint32_t take(uint32_t count) {
+        const uint32_t offset = static_cast<uint32_t>(payload_put_ % kPayload);
+        if (offset + count > kPayload) payload_put_ += kPayload - offset;
+        const uint32_t at = static_cast<uint32_t>(payload_put_ % kPayload);
+        payload_put_ += count;
+        while (payload_put_ - payload_free_ > kPayload) {
+            // (Free up to the end of an item done: the first after which there is room.)
+            uint64_t seq = std::max<uint64_t>(known_done_, 1);
+            while (seq < pushed_ && payload_put_ - items_[(seq - 1) % kItems].payload_end > kPayload) ++seq;
+            wait_done(seq);
+            payload_free_ = items_[(known_done_ - 1) % kItems].payload_end;
+        }
+        return at;
+    }
+    void finish_inline() {
+        if (!inline_[5]) return;
+        Args args = inline_;
+        inline_[5] = 0, inline_[4] = UINT32_MAX;  // (before push, which comes here again)
+        args[6] = take(args[5]);
+        std::memcpy(payload_.data() + args[6], inline_words_.data(), size_t{args[5]} * 4);
+        push({Kind::inline_words, args, nullptr, 0});
+    }
+
+    uint64_t wait_given(uint64_t n) {
+        uint64_t given = given_.load(std::memory_order_acquire);
+        if (given > n) return given;
+        const auto from = std::chrono::steady_clock::now();
+        do {
+            for (unsigned i = 0; i < 16; ++i) {
+                if ((given = given_.load(std::memory_order_acquire)) > n) {
+                    if (timing) add(idle_ns, from);
+                    return given;
+                }
+                cpu_relax();
+            }
+        } while (std::chrono::steady_clock::now() - from < kSpin);
+        {
+            std::unique_lock lock(mutex_);
+            sleeping_.store(true);
+            std::atomic_thread_fence(std::memory_order_seq_cst);  // (as kick's: sleeping_ before, given_ after)
+            given_cv_.wait(lock, [&] { return (given = given_.load(std::memory_order_acquire)) > n; });
+            sleeping_.store(false);
+        }
+        if (timing) add(idle_ns, from);
+        return given;
+    }
+    void draw(Slot& slot) {
+        for (uint32_t i = 0; i < slot.pieces; ++i) {
+            const auto [first, count, at] = slot.piece[i];
+            std::memcpy(constants_.data() + first, payload_.data() + at, size_t{count} * 4);
+        }
+        slot.draw.vertex_constants = constants_.data();
+        if (read_draw(view_, slot.draw)) renderer_draw(slot.draw);
+    }
+    void write_inline(const Args& args) {
+        const auto [from, bytes, pitch, width, first, count, at, unused] = args;
+        static_cast<void>(unused);
+        if (first == 0) renderer_guest_written(from, bytes, "an inline transfer");
+        uint8_t* const memory = const_cast<uint8_t*>(view_.memory) + from;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t big = std::byteswap(payload_[at + i]), index = first + i;
+            std::memcpy(memory + size_t{index / width} * pitch + size_t{index % width} * 4, &big, 4);
+        }
+    }
+
+    // The commands' thread's.
+    std::array<uint64_t, kDraws> slot_seq_{};  // the item each slot was last used for
+    uint64_t draws_ = 0;
+    uint64_t pushed_ = 0, known_done_ = 0;       // items handed on; done, as last looked at
+    uint64_t payload_put_ = 0, payload_free_ = 0;  // words of the payload taken; free again
+    Args inline_{0, 0, 0, 0, UINT32_MAX, 0};       // the transfer being gathered: inline_word's arguments, its first word's index, its words so far
+    std::array<uint32_t, kInlineWords> inline_words_{};
+    // The render thread's.
+    GuestView view_;
+    std::array<float, kConstantWords> constants_{};
+    // Handed over.
+    std::vector<Slot> slots_ = std::vector<Slot>(kDraws);
+    std::vector<Item> items_ = std::vector<Item>(kItems);
+    std::vector<uint32_t> payload_ = std::vector<uint32_t>(kPayload);
+    // (Each on a line of its own: written by one thread as the other reads another.)
+    [[maybe_unused]] std::array<char, 64> apart0_{};
+    std::atomic<uint64_t> given_{0}, read_on_{0};
+    [[maybe_unused]] std::array<char, 64> apart1_{};
+    std::atomic<uint64_t> done_{0};
+    [[maybe_unused]] std::array<char, 64> apart2_{};
+    std::atomic<uint64_t> wanted_{UINT64_MAX};
+    std::atomic<bool> sleeping_{false};
+    std::mutex mutex_;
+    std::condition_variable given_cv_, done_cv_;
+};
+
+}  // namespace rr7

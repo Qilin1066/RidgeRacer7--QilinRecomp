@@ -110,6 +110,7 @@ struct Start {
 
 void run_thread(Start start) {
     set_current_thread(start.id);
+    profile_guest_thread(start.id);
     bind_sched_thread(start.sched);
     take_core();
     Cpu cpu;

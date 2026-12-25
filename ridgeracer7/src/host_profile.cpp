@@ -11,6 +11,10 @@
 // Names come from the program's symbols (DbgHelp, at the report): built with RR7_HOST_SYMBOLS (CMakeLists.txt) they are
 // every function's; without, a function is its module and offset.
 //
+// RR7_PROFILE_GUEST=1, with RR7_PROFILE: the game's threads as well (kernel.cpp samples those by the system call or the last
+// instruction to touch memory, which names a function only in code lifted with --pc). Samples in the system are left out of
+// theirs, only counted, so that the shares are of what the thread did while it ran.
+//
 // RR7_PROFILE=1 samples the whole run; RR7_PROFILE=<first flip>-<last flip> only between those flips (as RR7_TRACE).
 
 #include "machine.hpp"
@@ -101,6 +105,8 @@ struct HostThread {
     HANDLE handle;
     const std::atomic<const char*>* work = nullptr;  // a thread that runs named work (profile_work_thread): what, null when none
     Samples samples;                                 // (not used by those)
+    bool guest = false;                              // one of the game's (RR7_PROFILE_GUEST)
+    uint64_t in_system = 0;                          // a game's thread's samples in the system, not among `samples`
     // Its processor time and the wall clock at its first sample in the window and at its last (100 ns units): how much of
     // a core it took, whatever its samples say (a sample finds a thread in a wait as readily as at work).
     uint64_t cpu_first = 0, cpu_last = 0, wall_first = 0, wall_last = 0;
@@ -147,7 +153,19 @@ void count(Samples& s, const uint64_t (&pcs)[kDepth], int n) {
     }
 }
 
+// Whether an address is in ntdll, where a thread that waits is.
+bool in_ntdll(uint64_t pc) {
+    static const MODULEINFO m = [] {
+        MODULEINFO info{};
+        if (!GetModuleInformation(GetCurrentProcess(), GetModuleHandleA("ntdll.dll"), &info, sizeof info)) info = {};
+        return info;
+    }();
+    const auto base = reinterpret_cast<uint64_t>(m.lpBaseOfDll);
+    return pc >= base && pc - base < m.SizeOfImage;
+}
+
 void sample() {
+    in_ntdll(0);  // (looked up before any thread is stopped)
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const uint64_t flip = g_flip.load(std::memory_order_relaxed);
@@ -170,7 +188,11 @@ void sample() {
                 GetSystemTimeAsFileTime(&now);
                 const auto ticks = [](const FILETIME& f) { return (uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
                 t.cpu_last = ticks(kernel) + ticks(user), t.wall_last = ticks(now);
-                if (!t.samples.count) t.cpu_first = t.cpu_last, t.wall_first = t.wall_last;
+                if (!t.samples.count && !t.in_system) t.cpu_first = t.cpu_last, t.wall_first = t.wall_last;
+            }
+            if (t.guest && in_ntdll(pcs[0])) {
+                ++t.in_system;
+                continue;
             }
             count(t.samples, pcs, n);
         }
@@ -282,7 +304,7 @@ void report(const Samples& s) {
 }
 
 // The calling thread among those sampled.
-void add_thread(const char* name, const std::atomic<const char*>* work) {
+void add_thread(const char* name, const std::atomic<const char*>* work, bool guest = false) {
     HANDLE handle = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
@@ -290,7 +312,7 @@ void add_thread(const char* name, const std::atomic<const char*>* work) {
     {
         const std::lock_guard lock(g_mutex);
         HostThread& t = g_threads.emplace_back();
-        t.name = name, t.handle = handle, t.work = work;
+        t.name = name, t.handle = handle, t.work = work, t.guest = guest;
     }
     std::call_once(g_started, [] { std::thread(sample).detach(); });
 }
@@ -303,6 +325,19 @@ void profile_host_thread([[maybe_unused]] const char* name) {
     if (!asked()) return;
 #ifdef RR7_HOST_PROFILE
     add_thread(name, nullptr);
+#endif
+}
+
+void profile_guest_thread([[maybe_unused]] uint32_t id) {
+    static const bool wanted = [] {
+        const char* const v = std::getenv("RR7_PROFILE_GUEST");
+        return v && *v && std::strcmp(v, "0") != 0;
+    }();
+    if (!wanted || !asked()) return;
+#ifdef RR7_HOST_PROFILE
+    char name[32];
+    std::snprintf(name, sizeof name, "of the game's %08x", static_cast<unsigned>(id));
+    add_thread(name, nullptr, true);
 #endif
 }
 
@@ -348,6 +383,12 @@ void host_profile_report() {
     for (const HostThread& t : g_threads) {
         if (t.work || t.samples.count < 100) continue;
         const double core = t.wall_last > t.wall_first ? 100.0 * static_cast<double>(t.cpu_last - t.cpu_first) / static_cast<double>(t.wall_last - t.wall_first) : 0.0;
+        if (t.guest) {
+            qilin::rt::log("profile: host thread %s, %llu samples running and %llu in the system, %.0f%% of a core; of those running, by its own time, then by the time under each:",
+                           t.name.c_str(), static_cast<unsigned long long>(t.samples.count), static_cast<unsigned long long>(t.in_system), core);
+            report(t.samples);
+            continue;
+        }
         qilin::rt::log("profile: host thread %s, %llu samples, %.0f%% of a core, %.0f%% of the samples in the system (waits, mostly); by its own time, then by the time under each:", t.name.c_str(),
                        static_cast<unsigned long long>(t.samples.count), core, in_system(t.samples));
         report(t.samples);

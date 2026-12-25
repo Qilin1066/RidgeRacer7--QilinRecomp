@@ -469,6 +469,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     const uint32_t stack_size = elf.process_param() ? elf.process_param()->primary_stack_size : 0x10000u;
     commit(kStackTop - stack_size, stack_size);
     set_current_thread(kFirstThreadId);
+    profile_guest_thread(kFirstThreadId);
     add_thread(kFirstThreadId, elf.process_param() ? elf.process_param()->primary_priority : 1001);
     cpu.r[1] = kStackTop - 0x80;
     cpu.r[2] = elf.entry_toc();

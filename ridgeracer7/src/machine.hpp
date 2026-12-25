@@ -143,6 +143,8 @@ void log_guest_threads();
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
+// The calling thread, one of the game's: sampled so too with RR7_PROFILE_GUEST.
+void profile_guest_thread(uint32_t id);
 // The calling thread, which must never end, runs named work now and then (SPURS tasks): sampled while `work` names some,
 // its samples counted for that name with those of every other thread that ran it. `work` and its names live for ever.
 void profile_work_thread(const std::atomic<const char*>& work);

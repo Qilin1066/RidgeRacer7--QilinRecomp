@@ -12,12 +12,14 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <mutex>
 #include <string>
-#include <memory>
+#include <type_traits>
 #include <vector>
 
 #include "textures.hpp"
@@ -35,6 +37,7 @@ namespace rr7 {
 struct Surface {
     uint32_t address = 0;  // in guest memory
     uint32_t pitch = 0, format = 0, width = 0, height = 0;
+    bool operator==(const Surface&) const = default;
 };
 
 inline constexpr uint32_t kRestart = 0xffffffffu;
@@ -47,38 +50,20 @@ struct IndexArray {
     bool operator==(const IndexArray&) const = default;
 };
 // Such a list as the renderer keeps it between draws (renderer.cpp), and what gathering a draw needs of it.
-struct KeptIndices;
+struct KeptList;
 struct KeptIndicesFound {
-    const KeptIndices* list = nullptr;
+    const KeptList* list = nullptr;
     uint32_t lowest = 0, vertices = 0;  // the lowest index, and how many vertices from it the list reaches
     bool restarts = false;              // some primitive is ended by the restart index
 };
 
-// One draw, as the RSX's methods left it.
-struct Draw {
+// What of a draw follows from state the game changes only now and then: two draws gathered with the same `state_version`
+// (never 0 for one the methods' state gave: rsx_state.hpp) have all of it the same, so that the renderer works out
+// nothing of it again, nor a second thread is handed it again (rsx_render_thread.hpp).
+struct DrawState {
+    uint64_t state_version = 0;
     Surface color;
     uint32_t color_mask = 0;  // the RSX's: blue bit 0, green 8, red 16, alpha 24
-    uint32_t primitive = 0, first = 0, count = 0;  // the vertices fetched: [first, first + count)
-    bool indexed = false;
-    std::vector<uint32_t> indices;  // when indexed: the order the vertices are drawn in, from 0 for `first`; kRestart ends a primitive
-    bool restarts = false;          // ...and some kRestart is among them
-    // Where the indices are, if the renderer may keep their list (count 0: it may not); and its list, if it holds one of
-    // these very bytes: `indices` is then empty, never read (renderer_kept_indices).
-    IndexArray index_array;
-    const KeptIndices* kept_indices = nullptr;
-    size_t index_count() const { return kept_indices ? index_array.count : indices.size(); }
-    // Vertex attributes: the raw format word (SET_VERTEX_DATA_ARRAY_FORMAT) and the address of the first vertex's.
-    std::array<uint32_t, 16> attribute_format{}, attribute_address{};
-    const float* vertex_constants = nullptr;  // 468 vec4
-    uint64_t constants_version = 0;           // changes whenever any of them does (rsx.cpp)
-    std::shared_ptr<const std::vector<uint8_t>> vertex_program;  // immutable big-endian microcode, shared by queued draws
-    std::vector<uint8_t> fragment_program;    // likewise, as the RSX reads it (halves exchanged), with its constants
-    // Where the fragment program is in guest memory. With `fragment_program` empty the renderer reads it there, at the draw
-    // (GuestView::fragment_in_place, rsx_state.hpp).
-    uint32_t fragment_address = 0;
-    // The index array as the methods gave it, for what is read of guest memory after the state is gathered (read_draw).
-    IndexArray index_source;
-    uint32_t at = 0;  // the command's offset, for a stop's message
     // The viewport: the RSX's scale and offset, its clip rectangle, the window's height and origin.
     std::array<float, 4> viewport_scale{}, viewport_offset{};
     // The depth range primitives are clipped to, in window z (SET_CLIP_MIN, CLIP_MAX: cellGcmSetViewport's min and max).
@@ -117,7 +102,6 @@ struct Draw {
     // The alpha test, for the fragment program (rsx_spirv.cpp): {reference, scale, -, -}, {less, equal, greater, -} passing.
     static constexpr std::array<float, 8> kAlphaTestOff{0, 0, 0, 0, 1, 1, 1, 0};
     std::array<float, 8> alpha_test = kAlphaTestOff;
-    std::array<TextureUnit, 16> textures{};
     // The depth test: on or off, its function (OpenGL's NEVER 0x200 to ALWAYS 0x207), whether depth is written, and the
     // depth-stencil surface (format 2: Z24S8, a big-endian word of depth in the top 24 bits and stencil in the low 8).
     bool depth_test = false, depth_write = false;
@@ -127,6 +111,7 @@ struct Draw {
     // on passing.
     struct Stencil {
         uint32_t func = 0x207, ref = 0, func_mask = 0xff, write_mask = 0xff, fail = 0x1e00, zfail = 0x1e00, zpass = 0x1e00;
+        bool operator==(const Stencil&) const = default;
     };
     bool stencil_test = false;
     Stencil stencil_front, stencil_back;
@@ -141,7 +126,60 @@ struct Draw {
     float bounds_min = 0, bounds_max = 1;
     uint32_t depth_func = 0;
     Surface depth;
-    bool logged = false;  // RR7_DRAWLOG: the renderer logs the fragment program's inline constants too
+    bool operator==(const DrawState&) const = default;
+};
+// Its texture units, likewise.
+struct DrawTextures {
+    uint64_t textures_version = 0;
+    uint32_t textures_changed = 0;  // the units written as this draw was gathered, a bit each
+    std::array<TextureUnit, 16> textures{};
+};
+// Its vertex attributes' raw format words (SET_VERTEX_DATA_ARRAY_FORMAT), likewise.
+struct DrawFormats {
+    uint64_t formats_version = 0;
+    std::array<uint32_t, 16> attribute_format{};
+};
+// Words of the vertex constants, [first, end).
+struct ConstantWords {
+    uint32_t first, end;
+};
+// And what is each draw's own.
+struct DrawOwn {
+    uint32_t primitive = 0, first = 0, count = 0;  // the vertices fetched: [first, first + count)
+    uint32_t at = 0;  // the command's offset, for a stop's message
+    bool indexed = false;
+    bool restarts = false;  // some kRestart is among the indices
+    bool logged = false;    // RR7_DRAWLOG: the renderer logs the fragment program's inline constants too
+    // Where the fragment program is in guest memory. With `fragment_program` empty the renderer reads it there, at the draw
+    // (GuestView::fragment_in_place, rsx_state.hpp).
+    uint32_t fragment_address = 0;
+    // The index array as the methods gave it, for what is read of guest memory after the state is gathered (read_draw).
+    IndexArray index_source;
+    const std::vector<uint8_t>* vertex_program = nullptr;  // big-endian microcode, one for the same bytes, kept for good (rsx_state.cpp)
+    const float* vertex_constants = nullptr;  // 468 vec4
+    uint64_t constants_version = 0;           // changes whenever any of them does
+    // Their version at the draw gathered before, and the words of them that changed since: a few runs.
+    uint64_t constants_before = 0;
+    uint32_t constants_runs = 0;
+    std::array<uint32_t, 16> attribute_address{};  // each vertex attribute's first vertex's
+    std::array<ConstantWords, 8> constants_changed{};
+    // (To another thread's draw: the runs of the constants past constants_runs aren't copied.)
+    void copy_from(const DrawOwn& d) {
+        std::memcpy(static_cast<void*>(this), &d, offsetof(DrawOwn, constants_changed));
+        for (uint32_t i = 0; i < d.constants_runs; ++i) constants_changed[i] = d.constants_changed[i];
+    }
+};
+static_assert(std::is_trivially_copyable_v<DrawOwn> && std::is_standard_layout_v<DrawOwn>);
+
+// One draw, as the RSX's methods left it.
+struct Draw : DrawState, DrawTextures, DrawFormats, DrawOwn {
+    std::vector<uint32_t> indices;  // when indexed: the order the vertices are drawn in, from 0 for `first`; kRestart ends a primitive
+    // Where the indices are, if the renderer may keep their list (count 0: it may not); and its list, if it holds one of
+    // these very bytes: `indices` is then empty, never read (renderer_kept_indices).
+    IndexArray index_array;
+    const KeptList* kept_indices = nullptr;
+    size_t index_count() const { return kept_indices ? index_array.count : indices.size(); }
+    std::vector<uint8_t> fragment_program;  // big-endian microcode, as the RSX reads it (halves exchanged), with its constants
 };
 
 // The device to draw with, and the lock every use of its queue takes (the window's presentation uses the queue too).

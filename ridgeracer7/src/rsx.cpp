@@ -304,7 +304,7 @@ void trace_parts() {
 
 // One draw of vertices [first, first + count), with the state the methods have left.
 void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
-    static Draw one;  // (one, reused, when the RSX is one thread; else the render thread's next slot)
+    static Draw one;  // (one, reused, when the RSX is one thread; else the one the render thread is handed)
     Draw& d = g_render.on ? g_render.next_draw() : one;
     GuestView view = guest();
     if (g_render.on) {
@@ -372,7 +372,7 @@ void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
         renderer_draw(d);
         return;
     }
-    g_render.push_draw(r.s);
+    g_render.push_draw();
 }
 
 void clear_in_memory(uint32_t mask, uint32_t x0, uint32_t y0, uint32_t right, uint32_t bottom, uint32_t color_address, uint32_t color_pitch, uint32_t color_value,

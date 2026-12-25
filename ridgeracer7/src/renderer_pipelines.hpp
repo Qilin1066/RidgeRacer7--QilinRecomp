@@ -146,6 +146,8 @@ public:
     // Its pipeline, or the general one standing in for a specialised one not made yet: made now if neither an earlier draw nor the worker has made it (or waited for, if the worker is making it).
     // (Null where the driver refused to make it: said in the log once, and the draw is to be left out.)
     VkPipeline pipeline(const PipelineKey& wanted);
+    // Whether the last one given stands in for a specialised one still to be made (the RSX's thread).
+    bool standing_in() const { return standing_in_; }
     // A texture unit's sampler, made once for each set of fields.
     VkSampler sampler(uint32_t unit, const SamplerFields& s);
     // How an attribute of this format word (SET_VERTEX_DATA_ARRAY_FORMAT) is given to the GPU (render_formats.hpp): in its own

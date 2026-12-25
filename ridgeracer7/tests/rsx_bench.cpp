@@ -1518,7 +1518,7 @@ struct RaceActs {
         view.fragment_in_place = true;
         if (render) {
             rr7::gather_state(*s, view, first, count, indexed, at, render->next_draw());
-            render->push_draw(*s);
+            render->push_draw();
             return;
         }
         if (rr7::gather_draw(*s, view, first, count, indexed, at, d)) rr7::renderer_draw(d);
@@ -1971,6 +1971,78 @@ bool verify_surfaces(rr7::RsxState& state) {
     return true;
 }
 
+// Draws gathered one after another into the same one, which takes only what the methods changed between them, against each
+// gathered anew: whatever is written, with new values or the ones it had, they must be the same.
+bool verify_kept_state(rr7::RsxState state) {
+    struct {
+        void word(uint32_t, uint32_t, uint32_t) {}
+        void wait(const char*) {}
+        void begin_end(uint32_t, uint32_t) {}
+        void arrays(uint32_t, uint32_t, bool, uint32_t) {}
+        void draw(uint32_t, uint32_t, bool, uint32_t) {}
+        void inline_word(uint32_t, uint32_t, uint32_t) {}
+        void method(uint32_t, uint32_t, uint32_t) {}
+    } acts;
+    state.state[0x0194 / 4] = 0xFEED0000u, state.state[0x0208 / 4] = 0x148, state.state[0x0220 / 4] = 1;
+    state.state[0x08e4 / 4] = kFragment | 1u, state.state[0x1d88 / 4] = kHeight | 1u << 12, state.changed = ~0u;
+    struct Choice {
+        uint32_t method;
+        std::array<uint32_t, 3> values;
+    };
+    static constexpr Choice kChoices[] = {
+        {0x0210, {0, 0x100000, 0x200000}}, {0x020c, {2048, 4096, 8192}}, {0x02b8, {0, 16, 32u << 16}}, {0x0324, {0, 0x01010101, 0x00010101}}, {0x0a74, {0, 1, 1}},
+        {0x0a70, {0, 1, 1}}, {0x0a6c, {0x201, 0x203, 0x207}}, {0x0380, {0, 0, 1}}, {0x0384, {0, 0x3e800000, 0x3f000000}}, {0x0328, {0, 1, 0}}, {0x0330, {0x202, 0x207, 0x200}},
+        {0x0334, {0, 1, 255}}, {0x0348, {0, 1, 0}}, {0x0350, {0x202, 0x207, 0x200}}, {0x0214, {0x400000, 0x500000, 0x600000}}, {0x022c, {2048, 4096, 8192}},
+        {0x0a60, {0, 1, 0}}, {0x0a68, {0, 1, 1}}, {0x0a78, {0, 0x3f800000, 0x40000000}}, {0x1828, {0x1b02, 0x1b01, 0x1b02}}, {0x1454, {0, 1, 1}}, {0x0368, {0, 0x1d00, 0x1d01}},
+        {0x1450, {0, 1, 0}}, {0x0374, {0, 1, 0}}, {0x0378, {0x1503, 0x1505, 0x150a}}, {0x142c, {0, 1, 0}}, {0x1478, {0, 1, 0x20}}, {0x1db4, {0, 1, 0}}, {0x0304, {0, 1, 1}},
+        {0x0308, {0x204, 0x206, 0x207}}, {0x030c, {0, 128, 255}}, {0x0a20, {0, 0x43000000, 0x44000000}}, {0x0a3c, {0, 0x3f000000, 0x3f800000}}, {0x0394, {0, 0x3e000000, 0x3f000000}},
+        {0x0398, {0x3f800000, 0x3f400000, 0x3f000000}}, {0x1d78, {1, 0x10, 0x101}}, {0x0a00, {0x5000000, 0x2000010, 0}}, {0x08c0, {0x5000000, 0x2000010, 0}}, {0x08c4, {0x2d00000, 0x100, 0}},
+        {0x0310, {0, 1, 1}}, {0x0314, {1, 0x302, 0}}, {0x0318, {0, 0x303, 1}}, {0x0320, {0x80068006, 0x8006800a, 0}}, {0x031c, {0, ~0u, 5}}, {0x037c, {0, 7, 9}}, {0x036c, {0, 2, 0}},
+        {0x0370, {0, 0xf0, 0}}, {0x183c, {0, 1, 1}}, {0x1830, {0x404, 0x405, 0x408}}, {0x1834, {0x900, 0x901, 0x900}}, {0x1738, {0, 256, 512}}, {0x1680, {0, 4096, 8192}},
+        {0x16bc, {0, 4096, 8192}}, {0x1740, {0, 0x1032, 0x2042}}, {0x177c, {0, 0x1032, 0x2042}}, {0x1d60, {1, 2, 3}},
+    };
+    uint32_t seed = 12345;
+    const auto random = [&](uint32_t below) { return (seed = seed * 1664525u + 1013904223u, (seed >> 8) % below); };
+    const rr7::GuestView view{rr7::guest_memory(), io_address};
+    rr7::Draw kept;
+    std::array<float, 468 * 4> constants{};
+    for (uint32_t n = 0; n < 4000; ++n) {
+        for (uint32_t writes = random(6); writes; --writes) {
+            const uint32_t what = random(8);
+            if (what == 0) {
+                // (A texture unit's eight registers in a run, on or off.)
+                const uint32_t u = random(16);
+                const std::array<uint32_t, 8> unit{random(4) << 12, 0x18501u + (random(2) << 1), random(3), random(2) << 31, 0xaae4, random(5), 64u << 16 | 64, random(2)};
+                for (uint32_t i = 0; i < 8; ++i) rr7::run_method(state, 0x1a00 + 32 * u + 4 * i, unit[i], 0, acts);
+            } else if (what == 1) {
+                rr7::run_method(state, 0x1840 + 4 * random(16), random(3) * 256, 0, acts);
+            } else if (what == 2) {
+                rr7::run_method(state, 0x1efc, random(468), 0, acts);
+                rr7::run_method(state, 0x1f00, random(3) << 23, 0, acts), rr7::run_method(state, 0x1f04, random(3) << 23, 0, acts);
+            } else {
+                const Choice& c = kChoices[random(static_cast<uint32_t>(std::size(kChoices)))];
+                rr7::run_method(state, c.method, c.values[random(3)], 0, acts);
+            }
+        }
+        rr7::gather_state(state, view, 0, 3, false, 0, kept);
+        for (uint32_t i = 0; i < kept.constants_runs; ++i)
+            std::memcpy(constants.data() + kept.constants_changed[i].first, state.constants.data() + kept.constants_changed[i].first,
+                        size_t{kept.constants_changed[i].end - kept.constants_changed[i].first} * 4);
+        rr7::Draw anew;
+        rr7::RsxState same = state;
+        same.changed = ~0u;
+        rr7::gather_state(same, view, 0, 3, false, 0, anew);
+        anew.state_version = kept.state_version;  // (all that may differ)
+        if (static_cast<const rr7::DrawState&>(anew) != static_cast<const rr7::DrawState&>(kept) || anew.attribute_format != kept.attribute_format ||
+            anew.attribute_address != kept.attribute_address || anew.vertex_program != kept.vertex_program || anew.fragment_address != kept.fragment_address ||
+            std::memcmp(anew.textures.data(), kept.textures.data(), sizeof anew.textures) != 0)
+            return std::fprintf(stderr, "draw %u gathered from what changed isn't as gathered anew\n", n), false;
+        if (n && std::memcmp(constants.data(), state.constants.data(), sizeof constants) != 0) return std::fprintf(stderr, "a change of the constants before draw %u isn't told\n", n), false;
+        if (!n) constants = state.constants;
+    }
+    return true;
+}
+
 bool verify_reused_draw(rr7::RsxState state) {
     // A plain array draw in a slot previously used for an indexed draw with optional state enabled.
     state.state[0x0194 / 4] = 0xFEED0000u;
@@ -1978,6 +2050,7 @@ bool verify_reused_draw(rr7::RsxState state) {
     state.state[0x0220 / 4] = 1;
     state.state[0x08e4 / 4] = kFragment | 1u;
     state.state[0x1d88 / 4] = kHeight | 1u << 12;
+    state.changed = ~0u;  // (written past the methods)
     rr7::Draw d;
     d.indexed = d.restarts = d.logged = true;
     d.indices = {4, rr7::kRestart, 2};
@@ -2095,6 +2168,7 @@ int main(int argc, char** argv) {
                 for (const uint32_t w : vertex_instruction(p, i)) rr7::run_method(s, 0x0b80, w, 0, upload);
         }
     }
+    if (!verify_kept_state(s)) return 1;
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;

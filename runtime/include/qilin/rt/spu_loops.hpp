@@ -1187,6 +1187,94 @@ QILIN_SPU_NOINLINE inline uint32_t light_trail(uint8_t* ls, SpuReg& vertex, SpuR
     return 0;
 }
 
+// ---- the sound core's compressed voices ----
+// A block is 28 samples in 14 bytes, the first in a byte's low half: four bits, as the top ones of 16, moved down by the
+// block's shift. Does the first 13 bytes, from the block's start only.
+QILIN_SPU_NOINLINE inline uint32_t voice_steps(uint8_t* ls, SpuReg& i, SpuReg& to, const SpuReg& bytes, const SpuReg& shift) {
+    constexpr uint32_t kBytes = 13;
+    const uint32_t d = to.w[0] + 0x10, from = bytes.w[0], by = shift.w[0];
+    if ((i.w[0] | i.w[1] | i.w[2] | i.w[3]) != 0) return 0;
+    if (!on() || by > 15 || (d & 3u) || d > kSpuLocalStore - 8 * kBytes || from > kSpuLocalStore - 16) return kHoldOff;
+    if (!apart(d, 8 * kBytes, from, kBytes)) return kHoldOff;
+    for (uint32_t k = 0; k < kBytes; ++k) {
+        const uint32_t byte = ls[ls_index(from + k)];
+        const auto sample = [&](uint32_t half) { return static_cast<float>(static_cast<int32_t>(half << 28) >> 16 >> by); };
+        const float two[2] = {sample(byte & 15u), sample(byte >> 4)};
+        std::memcpy(ls + d + 8 * k, two, 8);
+    }
+    advance(to, 8, kBytes);
+    i = quad(0, kBytes, 0, kBytes);
+    return 0;
+}
+// Each sample and the two before it, by the block's two factors, in place. All its arithmetic is in a checked run, which
+// what its inputs are held to keeps in range: at most 28 samples, none more than eight times the largest before it.
+QILIN_SPU_NOINLINE inline uint32_t voice_filter(uint8_t* ls, SpuReg& older, SpuReg& old, SpuReg& to, const SpuReg& by_old, const SpuReg& by_older, const SpuReg& end) {
+    const uint32_t d = to.w[0] + 0x10, bytes = end.w[0] - to.w[0], rounds = bytes / 4 - 1;
+    if (rounds == 0) return 0;
+    if (!on() || (bytes & 3u) || rounds > 27 || (d & 3u) || d > kSpuLocalStore - bytes - 16) return kHoldOff;
+    Largest4 sizes, factors;
+    sizes.note(floats(older)), sizes.note(floats(old)), factors.note(floats(by_old)), factors.note(floats(by_older));
+    for (uint32_t at = d & ~15u; at < d + bytes; at += 16) sizes.note(load4(ls + at));
+    if (sizes.reaches(150) || factors.reaches(129)) return kHoldOff;
+    const F4 k0 = floats(by_old), k1 = floats(by_older);
+    F4 s0 = floats(old), s1 = floats(older);
+    for (uint32_t k = 0; k < rounds;) {
+        // (A quadword's samples from one load of it: a load for each would wait for the store before it.)
+        const uint32_t at = d + 4 * k;
+        SpuReg four = load(ls, at);
+        for (uint32_t lane = (at & 15u) / 4; lane < 4 && k < rounds; ++lane, ++k) {
+            const F4 here = floats(plus_zero(add(floats(rotqby(four, 4 * lane)), fused_add(s0, k0, mul(s1, k1)))));
+            four = insert<4>(vec(vec_bits(here)), four, insertion_select(4 * lane, 4));
+            s1 = s0, s0 = here;
+        }
+        store(ls, at, four);
+    }
+    old = vec(vec_bits(s0)), older = vec(vec_bits(s1));
+    advance(to, 4, rounds);
+    return 0;
+}
+// Each sample, by the voice's volume, to all eight channels of a frame.
+QILIN_SPU_NOINLINE inline uint32_t voice_out(uint8_t* ls, SpuReg& done, SpuReg& i, SpuReg& from, SpuReg& to, SpuReg& left, const SpuReg& wanted, const SpuReg& volume) {
+    const int64_t more = std::min(int64_t{28} - static_cast<int32_t>(i.w[0]), int64_t{static_cast<int32_t>(wanted.w[0])} - static_cast<int32_t>(done.w[0])) - 1;
+    if (more < 1) return 0;
+    const uint32_t s = from.w[0] + 0x10, d = to.w[0];
+    if (!on() || more > 28 || (s & 3u) || s > kSpuLocalStore - 4 * 28) return kHoldOff;
+    const uint32_t rounds = static_cast<uint32_t>(more);
+    if (!inside(d, 32 * rounds) || !apart(d, 32 * rounds, s & ~15u, 4 * rounds + 16)) return kHoldOff;
+    Largest4 most;
+    most.note(floats(volume));
+    for (uint32_t k = 0; k < rounds; ++k) most.note(word4(ls, s + 4 * k));
+    if (most.reaches(180)) return kHoldOff;
+    const F4 by = floats(volume);
+    for (uint32_t k = 0; k < rounds; ++k) {
+        const F4 v = mul(word4(ls, s + 4 * k), by);
+        put(ls + d + 32 * k, v), put(ls + d + 32 * k + 16, v);
+    }
+    advance(done, 1, rounds), advance(i, 1, rounds), advance(from, 4, rounds), advance(to, 32, rounds), advance(left, 0xffffffffu, rounds);
+    return 0;
+}
+
+// ---- the nitro's flames (NitroFrameMove_r) ----
+// Records of 80 bytes copied one after another, the first 66 bytes of each.
+QILIN_SPU_NOINLINE inline uint32_t nitro_places(uint8_t* ls, SpuReg& to, SpuReg& from, SpuReg& next, const SpuReg& end) {
+    constexpr uint32_t kRecord = 0x50, kMost = 64;
+    const uint32_t d = to.w[0], s = from.w[0], bytes = end.w[0] - next.w[0];
+    if (!g_loops_on || bytes % kRecord || next.w[0] != s + kRecord) return kHoldOff;
+    const uint32_t rounds = bytes / kRecord - 1;
+    if (rounds == 0) return 0;
+    if (rounds > kMost || !inside(d, kRecord * rounds) || !inside(s, kRecord * rounds) || (d < s + kRecord && s < d + kRecord)) return kHoldOff;
+    for (uint32_t k = 0; k < rounds; ++k) {
+        const uint8_t* const old = ls + s + kRecord * k;
+        uint8_t* const place = ls + d + kRecord * k;
+        std::memcpy(place, old, 64);
+        set_ls_half(ls, d + kRecord * k + 64, ls_half(ls, s + kRecord * k + 64));
+    }
+    advance(to, kRecord, rounds);
+    from = a(next, splat(kRecord * (rounds - 1)));
+    advance(next, kRecord, rounds);
+    return 0;
+}
+
 }  // namespace loops
 #endif  // QILIN_SPU_HOST_SINGLE
 

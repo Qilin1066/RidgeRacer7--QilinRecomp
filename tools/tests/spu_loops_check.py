@@ -13,6 +13,8 @@ import sys
 
 CALL = re.compile(r"spu::loops::(\w+)\(ls, ([^)]*)\)")
 FILL = re.compile(r"spu::fill_ahead\(ls, p(\d+), r(\d+), r(\d+), p(\d+) \+ 0x(\w+)u, ")
+BLOCK = re.compile(r"spu::(fill_quads|copy_quads|copy_askew)\(ls, p(\d+) \+ 0x\w+u, (?:p(\d+) \+ 0x\w+u)?(?:(?:, )?r(\d+))?, left\)")
+LEFT = re.compile(r"spu::rounds_down\(p(\d+), (\d+)u, (true|false)\)")
 # "r4 = spu::a(r7, r6); p4 = p7 + 0x00000018u;": what r6 holds, as the lifter knew it.
 HELD = re.compile(r"spu::\w+\(r(\d+), r(\d+)\); p\d+ = p\1 [&+] 0x(\w+)u;")
 
@@ -42,9 +44,15 @@ def loops(text):
         if not head.startswith("L_"):
             sys.exit(f"spu_loops_check: no label before {line.strip()}")
         ends = [i for i, l in enumerate(lines) if i > at and re.search(rf"\bgoto {head};", l)]
+        start = at - 1
+        if not ends:
+            # The way back is to a label before the head, whose code runs on into it: gone round from there, entered at the head.
+            start = max(i for i in range(at - 1) if lines[i].startswith("L_"))
+            before = lines[start].split(":")[0]
+            ends = [i for i, l in enumerate(lines) if i > at and re.search(rf"\bgoto {before};", l)]
         if len(ends) != 1:
             sys.exit(f"spu_loops_check: {head} is gone round from {len(ends)} places, not one")
-        body = lines[at - 1 : ends[0] + 1]
+        body = [*([f"    goto {head};"] if start != at - 1 else []), *lines[start : ends[0] + 1]]
         function = max(i for i in range(at) if lines[i].startswith("void "))
         if outside := pieces(lines[function : lines.index("}", at)], body, head):
             body += ["    goto the_end;", *outside, "the_end: ;"]
@@ -69,6 +77,19 @@ def fills(text):
         yield head, "fill_ahead", [i, to, value, base, int(call.group(5), 16), *(n for pair in held for n in pair)], line, body
 
 
+def blocks(text):
+    """The loops that are a memset or a memcpy (spu_lift.cpp, block_loop)."""
+    lines = text.split("\n")
+    for at, line in enumerate(lines):
+        if not (call := BLOCK.search(line)):
+            continue
+        head = lines[at - 1].split(":")[0]
+        last = next(i for i in range(at, len(lines)) if f"goto {head};" in lines[i])
+        left = LEFT.search(line)
+        numbers = [int(call.group(2)), int(call.group(3) or -1), int(call.group(4) or -1), int(left.group(1)), int(left.group(2)), int(left.group(3) == "true")]
+        yield head, call.group(1), numbers, line, lines[at - 1 : last + 1]
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -76,7 +97,7 @@ def main():
     code, table = [], []
     for path in sorted(folder.glob("spu_p*.cpp")):
         text = path.read_text(encoding="utf-8")
-        for head, kernel, registers, call, body in [*loops(text), *fills(text)]:
+        for head, kernel, registers, call, body in [*loops(text), *fills(text), *blocks(text)]:
             name = f"{path.stem}_{head}"
             used = sorted({int(r) for l in body for r in re.findall(r"\b[rp](\d+)\b", l)})
             before = [f"    [[maybe_unused]] SpuReg r{n} = r[{n}]; [[maybe_unused]] uint32_t p{n} = r{n}.w[0];" for n in used]

@@ -39,6 +39,7 @@ struct State {
     uint8_t* ls = nullptr;
     bool stored = false;  // a quadword was written to the local store, at
     uint32_t stored_at = 0;
+    uint32_t transfer[7] = {};  // channels 16 to 22's words, by the channel less 16: kept, not asked of the hooks
     bool wrote_channel = false;
     uint32_t channel = 0, channel_data = 0;
     bool stopped = false;

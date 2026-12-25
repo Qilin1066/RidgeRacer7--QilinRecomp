@@ -368,6 +368,8 @@ int main(int argc, char** argv) {
                     fail(what, spu.r[r].w[w], reference);
                 }
             }
+        for (size_t i = 0; i < std::size(ref.transfer); ++i)
+            if (spu.transfer[i] != ref.transfer[i]) fail("a transfer's part", spu.transfer[i], ref.transfer[i]);
         if (g_seen.wrote_channel != ref.wrote_channel || g_seen.channel != ref.channel || g_seen.channel_data != ref.channel_data)
             fail("a channel's write", (static_cast<unsigned long long>(g_seen.channel) << 32) | g_seen.channel_data, (static_cast<unsigned long long>(ref.channel) << 32) | ref.channel_data);
         for (unsigned w = 0; w < 4; ++w) {

@@ -307,4 +307,4 @@ The game itself is Bandai Namco's and is not covered by anything here: you need 
 - **The system is replaced natively at its API:** every imported function and system call. What is linked into the program (engine, C and C++ libraries, the graphics library's command writers) is lifted with it.
 - **Ground truth is RPCS3** running the original game. Its code is not copied.
 
-See [`docs/`](docs/) for the roadmap and the analysis notes.
+See [`docs/`](docs/) for the roadmap and the analysis notes. Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.

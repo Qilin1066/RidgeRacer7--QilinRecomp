@@ -52,6 +52,14 @@ std::vector<LiftedFile> split_lifted(std::span<const LiftedSize> functions, size
     return files;
 }
 
+std::vector<LiftedFile> split_programs(std::span<const size_t> bytes) {
+    constexpr size_t kMostBytes = size_t{3} << 19;
+    constexpr uint32_t kSlot = uint32_t{1} << 16;  // (a program's number is the upper half of its "address")
+    std::vector<LiftedSize> programs;
+    for (size_t i = 0; i < bytes.size(); ++i) programs.push_back({static_cast<uint32_t>(i) * kSlot, bytes[i]});
+    return split_lifted(programs, programs.size(), kMostBytes);
+}
+
 std::string lifted_file_name(uint32_t range) { return std::format("lifted_{:08X}.cpp", range); }
 
 std::string declarations_for(std::string_view code) {
@@ -67,9 +75,10 @@ std::string declarations_for(std::string_view code) {
     }
     std::ranges::sort(named);
     named.erase(std::ranges::unique(named).begin(), named.end());
-    std::string text;
-    text.reserve(named.size() * 26);
-    for (const uint32_t address : named) std::format_to(std::back_inserter(text), "void fn_{:08X}(Cpu& c);\n", address);
+    if (named.empty()) return {};
+    std::string text = "#ifndef QILIN_GUEST_FN\n#define QILIN_GUEST_FN\n#endif\n";
+    text.reserve(text.size() + named.size() * 41);
+    for (const uint32_t address : named) std::format_to(std::back_inserter(text), "QILIN_GUEST_FN void fn_{:08X}(Cpu& c);\n", address);
     return text;
 }
 

@@ -335,6 +335,13 @@ add_executable(qilin_lift_files_test recomp/tests/lift_files_test.cpp)
 target_link_libraries(qilin_lift_files_test PRIVATE qilin_recomp qilin_warnings Threads::Threads)
 qilin_tool(qilin_lift_files_test)
 add_test(NAME qilin_lift_files_test COMMAND qilin_lift_files_test)
+# How lifted functions are called (cpu.hpp's QILIN_GUEST_FN), with the options the lifted code has.
+add_executable(qilin_guest_abi_test recomp/tests/guest_abi_test.cpp)
+target_link_libraries(qilin_guest_abi_test PRIVATE qilin_rt qilin_warnings)
+if(NOT MSVC)
+    target_compile_options(qilin_guest_abi_test PRIVATE ${QILIN_LIFTED_OPTIONS})
+endif()
+add_test(NAME qilin_guest_abi_test COMMAND qilin_guest_abi_test)
 # qilin identify, the players' launcher's check of their game folder (recomp/src/identify.hpp), on synthetic folders.
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
 target_include_directories(qilin_identify_test PRIVATE recomp/tests)

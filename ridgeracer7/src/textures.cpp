@@ -8,17 +8,7 @@
 #include <cstring>
 #include <vector>
 
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
-
-#if defined(__SSSE3__) || (defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64))
-#include <tmmintrin.h>
-#define RR7_TEXTURE_SSSE3 1
-#if !defined(__SSSE3__)
-#include <intrin.h>
-#endif
-#endif
+#include "texture_simd.hpp"
 
 namespace rr7 {
 
@@ -47,132 +37,122 @@ uint32_t unit_bytes(uint32_t f) {
     }
 }
 
-uint8_t expand(uint32_t v, unsigned bits) {  // n bits to 8 by repeating the high bits (*a stated choice*)
+constexpr uint32_t expand(uint32_t v, unsigned bits) {  // the low n bits to 8 by repeating the high ones (*a stated choice*)
     v &= (1u << bits) - 1;
     uint32_t out = v << (8 - bits);
     for (unsigned have = bits; have < 8; have += bits) out |= v << (8 - bits) >> have;
-    return static_cast<uint8_t>(out);
+    return out;
 }
 
-// One texel of an uncompressed format, big-endian in memory, as A, R, G, B.
-void texel(uint32_t f, const uint8_t* p, uint8_t* argb) {
-    const uint32_t h = (uint32_t{p[0]} << 8) | p[1];
-    switch (f) {
-    case kA8R8G8B8: argb[0] = p[0], argb[1] = p[1], argb[2] = p[2], argb[3] = p[3]; break;
-    case kA1R5G5B5: argb[0] = (h >> 15) ? 255 : 0, argb[1] = expand(h >> 10, 5), argb[2] = expand(h >> 5, 5), argb[3] = expand(h, 5); break;
-    case kA4R4G4B4: argb[0] = expand(h >> 12, 4), argb[1] = expand(h >> 8, 4), argb[2] = expand(h >> 4, 4), argb[3] = expand(h, 4); break;
-    case kR5G6B5: argb[0] = 255, argb[1] = expand(h >> 11, 5), argb[2] = expand(h >> 5, 6), argb[3] = expand(h, 5); break;
-    default: break;
+using simd::Bytes;
+using Pick = std::array<uint8_t, 4>;  // each channel out (R, G, B, A) as an index into {A, R, G, B, 0, 255} (TextureLayout)
+
+// A pick as a shuffle of four texels at once: the byte each byte out is, `at(texel, channel)`'s in sixteen (or none: zero),
+// and the bytes that are 255 whatever the texel.
+template <class At>
+simd::Table picked(const Pick& pick, At at) {
+    simd::Table from{};
+    for (unsigned i = 0; i < 16; ++i) {
+        const unsigned channel = pick[i % 4];
+        from[i] = channel < 4 ? at(i / 4, channel) : uint8_t{0x80};
     }
+    return from;
+}
+simd::Table ones(const Pick& pick) {
+    simd::Table fill{};
+    for (unsigned i = 0; i < 16; ++i) fill[i] = pick[i % 4] == 5 ? 255 : 0;
+    return fill;
+}
+uint32_t pick_one(const simd::Table& pick, const uint8_t (&argb)[4]) {
+    const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
+    uint32_t pixel = 0;
+    for (unsigned c = 0; c < 4; ++c) pixel |= uint32_t{choices[pick[c]]} << (8 * c);
+    return pixel;
 }
 
-#if defined(RR7_TEXTURE_SSSE3)
-bool can_shuffle_texture_bytes() {
-#if defined(__SSSE3__)
-    return true;
-#else
-    static const bool supported = [] {
-        int features[4]{};
-        __cpuid(features, 1);
-        return (features[2] & (1 << 9)) != 0;
-    }();
-    return supported;
-#endif
-}
+// ---- Uncompressed texels ----
+// Each kind of texel turns eight that follow one another in guest memory into two vectors of four pixels, or one into a
+// pixel; the two loops below walk a level's texels, in rows or in the swizzled layout. What a kind needs of the remap is
+// made once a level.
 
-constexpr auto kDxtRowShuffle = [] {
-    std::array<std::array<uint8_t, 16>, 256> rows{};
-    for (unsigned indices = 0; indices < rows.size(); ++indices)
-        for (unsigned texel = 0; texel < 4; ++texel) {
-            const unsigned palette_offset = 4 * ((indices >> (2 * texel)) & 3);
-            for (unsigned byte = 0; byte < 4; ++byte)
-                rows[indices][4 * texel + byte] = static_cast<uint8_t>(palette_offset + byte);
-        }
-    return rows;
-}();
-
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void apply_dxt3_alpha(const uint8_t* p, uint8_t (*argb)[4]) {
-    const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
-    const auto mask = _mm_set1_epi8(0x0f);
-    const auto low = _mm_and_si128(bytes, mask);
-    const auto high = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
-    const auto nibbles = _mm_unpacklo_epi8(low, high);
-    auto alpha = _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
-    const auto clear_alpha = _mm_set1_epi32(-256);
-    const auto zero = _mm_setzero_si128();
-    for (unsigned row = 0; row < 4; ++row) {
-        const auto rgb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * row]));
-        const auto a = _mm_unpacklo_epi16(_mm_unpacklo_epi8(alpha, zero), zero);
-        const auto combined = _mm_or_si128(_mm_and_si128(rgb, clear_alpha), a);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(argb[4 * row]), combined);
-        alpha = _mm_srli_si128(alpha, 4);
+// 32-bit texels: a shuffle of their bytes. A8R8G8B8 is A, R, G, B in memory; X32_FLOAT is a big-endian word, turned round
+// (its remap is the image view's).
+struct Texels32 {
+    static constexpr uint32_t kBytes = 4;
+    explicit Texels32(const Pick& p)
+        : pick{p[0], p[1], p[2], p[3]}, from(simd::load(picked(p, [](unsigned t, unsigned c) { return static_cast<uint8_t>(4 * t + c); }))), fill(simd::load(ones(p))) {}
+    void eight(const uint8_t* p, Bytes& first, Bytes& second) const {
+        first = simd::either(simd::shuffle(simd::load(p), from), fill);
+        second = simd::either(simd::shuffle(simd::load(p + 16), from), fill);
     }
-}
+    uint32_t one(const uint8_t* p) const { return pick_one(pick, {p[0], p[1], p[2], p[3]}); }
+    simd::Table pick;  // (its first four: sixteen bytes, so that the shuffles after it need no padding)
+    Bytes from, fill;
+};
 
-#endif
-
-// One 4 by 4 block of DXT1, 3 or 5 (as on a PC: little-endian; *the RSX's byte order for them is a stated reading, to
-// be confirmed by the picture*), as sixteen A, R, G, B texels in rows. Interpolated values round down (*a stated choice*).
+// 16-bit texels, big-endian. A field of 5 bits at the top of its lane times 264 is, in the product's upper half, the field
+// widened to 8 bits as expand does (8.25 times it, rounded down); one of 6 bits below 5 others times 8320 likewise.
 template <uint32_t Format>
-void block(const uint8_t* p, uint8_t (*argb)[4], [[maybe_unused]] bool packed_colors) {
-    const uint8_t* colour = Format == kDxt1 ? p : p + 8;
-    const uint32_t c0 = colour[0] | (uint32_t{colour[1]} << 8), c1 = colour[2] | (uint32_t{colour[3]} << 8);
-    const uint32_t indices = colour[4] | (uint32_t{colour[5]} << 8) | (uint32_t{colour[6]} << 16) | (uint32_t{colour[7]} << 24);
-    uint8_t palette[4][4];
-    const auto rgb = [](uint32_t c, uint8_t* out) { out[0] = 255, out[1] = expand(c >> 11, 5), out[2] = expand(c >> 5, 6), out[3] = expand(c, 5); };
-    rgb(c0, palette[0]);
-    if constexpr (Format == kDxt1) {
-        if (indices == 0) {
-            // Every texel selects the first color, whatever the other endpoint.
-            for (unsigned i = 0; i < 16; ++i) std::memcpy(argb[i], palette[0], 4);
-            return;
+struct Texels16 {
+    static constexpr uint32_t kBytes = 2;
+    explicit Texels16(const Pick& p)
+        : pick{p[0], p[1], p[2], p[3]}, from(simd::load(picked(p, [](unsigned t, unsigned c) { return static_cast<uint8_t>(4 * t + c); }))), fill(simd::load(ones(p))) {}
+    void eight(const uint8_t* p, Bytes& first, Bytes& second) const {
+        const Bytes stored = simd::load(p);
+        Bytes low, high;  // four texels each, as A, R, G, B bytes
+        if constexpr (Format == kA4R4G4B4) {
+            const Bytes mask = simd::all16(0x0f0f);
+            const Bytes a_g = simd::both(simd::shift_right16<4>(stored), mask), r_b = simd::both(stored, mask);
+            const auto twice = [](Bytes nibbles) { return simd::either(nibbles, simd::shift_left16<4>(nibbles)); };
+            low = twice(simd::zip_low8(a_g, r_b)), high = twice(simd::zip_high8(a_g, r_b));
+        } else {
+            const Bytes texels = simd::either(simd::shift_left16<8>(stored), simd::shift_right16<8>(stored));
+            const Bytes top5 = simd::all16(0xf800), widen5 = simd::all16(264);
+            const Bytes blue = simd::mul_high16(simd::shift_left16<11>(texels), widen5);
+            Bytes alpha, red, green;
+            if constexpr (Format == kR5G6B5) {
+                alpha = simd::all16(255);
+                red = simd::mul_high16(simd::both(texels, top5), widen5);
+                green = simd::mul_high16(simd::both(texels, simd::all16(0x07e0)), simd::all16(8320));
+            } else {
+                alpha = simd::shift_right16<8>(simd::shift_right_signed16<15>(texels));
+                red = simd::mul_high16(simd::both(simd::shift_left16<1>(texels), top5), widen5);
+                green = simd::mul_high16(simd::both(simd::shift_left16<6>(texels), top5), widen5);
+            }
+            const Bytes a_r = simd::either(alpha, simd::shift_left16<8>(red)), g_b = simd::either(green, simd::shift_left16<8>(blue));
+            low = simd::zip_low16(a_r, g_b), high = simd::zip_high16(a_r, g_b);
         }
+        first = simd::either(simd::shuffle(low, from), fill);
+        second = simd::either(simd::shuffle(high, from), fill);
     }
-    rgb(c1, palette[1]);
-    const bool four = Format != kDxt1 || c0 > c1;  // DXT3 and 5 always take four colours
-    for (unsigned k = 1; k < 4; ++k) {
-        palette[2][k] = static_cast<uint8_t>(four ? (2 * palette[0][k] + palette[1][k]) / 3 : (palette[0][k] + palette[1][k]) / 2);
-        palette[3][k] = static_cast<uint8_t>(four ? (palette[0][k] + 2 * palette[1][k]) / 3 : 0);
+    uint32_t one(const uint8_t* p) const {
+        const uint32_t h = (uint32_t{p[0]} << 8) | p[1];
+        uint32_t a, r, g, b;
+        if constexpr (Format == kA4R4G4B4) a = expand(h >> 12, 4), r = expand(h >> 8, 4), g = expand(h >> 4, 4), b = expand(h, 4);
+        else if constexpr (Format == kA1R5G5B5) a = (h >> 15) * 255, r = expand(h >> 10, 5), g = expand(h >> 5, 5), b = expand(h, 5);
+        else a = 255, r = expand(h >> 11, 5), g = expand(h >> 5, 6), b = expand(h, 5);
+        return pick_one(pick, {static_cast<uint8_t>(a), static_cast<uint8_t>(r), static_cast<uint8_t>(g), static_cast<uint8_t>(b)});
     }
-    palette[2][0] = 255;
-    palette[3][0] = four ? 255 : 0;
-#if defined(RR7_TEXTURE_SSSE3)
-    if (packed_colors) {
-        const auto colors = _mm_loadu_si128(reinterpret_cast<const __m128i*>(palette));
-        for (unsigned row = 0; row < 4; ++row) {
-            const auto& selection = kDxtRowShuffle[(indices >> (8 * row)) & 0xff];
-            const auto pattern = _mm_loadu_si128(reinterpret_cast<const __m128i*>(selection.data()));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(argb[4 * row]), _mm_shuffle_epi8(colors, pattern));
-        }
-    } else
-#endif
-    {
-        for (unsigned i = 0; i < 16; ++i) std::copy_n(palette[(indices >> (2 * i)) & 3], 4, argb[i]);
+    simd::Table pick;  // (its first four: sixteen bytes, so that the shuffles after it need no padding)
+    Bytes from, fill;
+};
+
+// B8: its byte is input B; a remap that reads another was refused (texture_layout_validated).
+struct Texels8 {
+    static constexpr uint32_t kBytes = 1;
+    explicit Texels8(const Pick& p)
+        : pick{p[0], p[1], p[2], p[3]}, from_first(simd::load(picked(p, [](unsigned t, unsigned c) { return static_cast<uint8_t>(c == 3 ? t : 0x80); }))),
+          from_second(simd::load(picked(p, [](unsigned t, unsigned c) { return static_cast<uint8_t>(c == 3 ? 4 + t : 0x80); }))),
+          fill(simd::load(ones(p))) {}
+    void eight(const uint8_t* p, Bytes& first, Bytes& second) const {
+        const Bytes texels = simd::load_low(p);
+        first = simd::either(simd::shuffle(texels, from_first), fill);
+        second = simd::either(simd::shuffle(texels, from_second), fill);
     }
-    if constexpr (Format == kDxt23) {
-#if defined(RR7_TEXTURE_SSSE3)
-        if (packed_colors) {
-            apply_dxt3_alpha(p, argb);
-            return;
-        }
-#endif
-        for (unsigned i = 0; i < 8; ++i) {
-            const unsigned pair = p[i];
-            argb[2 * i][0] = static_cast<uint8_t>((pair & 15) * 17);
-            argb[2 * i + 1][0] = static_cast<uint8_t>((pair >> 4) * 17);
-        }
-    } else if constexpr (Format == kDxt45) {
-        const uint32_t a0 = p[0], a1 = p[1];
-        uint64_t bits = 0;
-        for (unsigned i = 0; i < 6; ++i) bits |= uint64_t{p[2 + i]} << (8 * i);
-        uint32_t alpha[8] = {a0, a1};
-        for (unsigned k = 2; k < 8; ++k) alpha[k] = a0 > a1 ? ((8 - k) * a0 + (k - 1) * a1) / 7 : k < 6 ? ((6 - k) * a0 + (k - 1) * a1) / 5 : k == 6 ? 0 : 255;
-        for (unsigned i = 0; i < 16; ++i) argb[i][0] = static_cast<uint8_t>(alpha[(bits >> (3 * i)) & 7]);
-    }
-}
+    uint32_t one(const uint8_t* p) const { return pick_one(pick, {0, 0, 0, *p}); }
+    simd::Table pick;  // (its first four: sixteen bytes, so that the shuffles after it need no padding)
+    Bytes from_first, from_second, fill;
+};
 
 // The swizzled layout's offset of texel (x, y), in texels, for sides of 2^lw by 2^lh: the bits of x and y interleaved, x's
 // first, the longer side's last bits on their own.
@@ -184,548 +164,164 @@ uint32_t swizzled(uint32_t x, uint32_t y, uint32_t lw, uint32_t lh) {
     }
     return offset;
 }
-
-void argb_pair_to_rgba(const uint8_t* src, uint8_t* dest) {
-    // Rotate each 32-bit little-endian texel by one byte.
-    uint64_t pair;
-    std::memcpy(&pair, src, sizeof pair);
-    pair = ((pair >> 8) & 0x00ffffff00ffffffull) | ((pair & 0x000000ff000000ffull) << 24);
-    std::memcpy(dest, &pair, sizeof pair);
-}
-
-void argb_four_to_rgba(const uint8_t* src, uint8_t* dest) {
-#if defined(__SSE2__) || defined(_M_X64)
-    const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
-    const auto converted = _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(dest), converted);
-#else
-    argb_pair_to_rgba(src, dest);
-    argb_pair_to_rgba(src + 8, dest + 8);
-#endif
-}
-
-void argb_single_to_rgba(const uint8_t* src, uint8_t* dst) {
-    uint32_t pixel;
-    std::memcpy(&pixel, src, sizeof pixel);
-    pixel = std::rotr(pixel, 8);
-    std::memcpy(dst, &pixel, sizeof pixel);
-}
-
-void decode_linear_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
-    // Tight rows form one contiguous run, including a swizzled single column.
-    if (pitch == w * 4) {
-        w *= h;
-        h = 1;
-    } else if (w == 1) {
-        for (uint32_t y = 0; y < h; ++y)
-            argb_single_to_rgba(level + size_t{y} * pitch, rgba + size_t{y} * 4);
-        return;
+// The places along one side of a swizzled level, `step` texels apart, in bytes: the next is ((at - mask) & mask), a count in
+// the bits of the offset that are that side's.
+struct SwizzleSteps {
+    SwizzleSteps(uint32_t w, uint32_t h, uint32_t step_x, uint32_t step_y, uint32_t bytes) {
+        const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
+        x = size_t{swizzled(w - step_x, 0, lw, lh)} * bytes, y = size_t{swizzled(0, h - step_y, lw, lh)} * bytes;
     }
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = level + size_t{y} * pitch;
-        uint32_t x = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-        for (; x + 3 < w; x += 4) {
-            argb_four_to_rgba(row + size_t{x} * 4, rgba);
-            rgba += 16;
-        }
-#endif
-        for (; x + 1 < w; x += 2) {
-            argb_pair_to_rgba(row + size_t{x} * 4, rgba);
-            rgba += 8;
-        }
-        if (x < w) {
-            argb_single_to_rgba(row + size_t{x} * 4, rgba);
-            rgba += 4;
-        }
-    }
-}
-
-void decode_swizzled_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h) {
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w));
-    const auto lh = static_cast<uint32_t>(std::countr_zero(h));
-#if defined(__SSE2__) || defined(_M_X64)
-    if (w >= 4 && h >= 2) {
-        // Two consecutive Morton tiles contain two rows of four texels.
-        const uint32_t xmask = swizzled(w - 4, 0, lw, lh) * 4;
-        const uint32_t ymask = swizzled(0, h - 2, lw, lh) * 4;
-        const size_t pitch = size_t{w} * 4;
-        uint32_t row_offset = 0;
-        for (uint32_t y = 0; y < h; y += 2) {
-            const uint8_t* row = level + row_offset;
-            uint8_t* top = rgba + size_t{y} * pitch;
-            uint8_t* bottom = top + pitch;
-            uint32_t column = 0;
-            for (uint32_t x = 0; x < w; x += 4) {
-                const auto left = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + column));
-                const auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + column + 16));
-                const auto rotate = [](__m128i pixels) {
-                    return _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
-                };
-                const auto first = rotate(left), second = rotate(right);
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(top + size_t{x} * 4), _mm_unpacklo_epi64(first, second));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_unpackhi_epi64(first, second));
-                column = (column - xmask) & xmask;
-            }
-            row_offset = (row_offset - ymask) & ymask;
-        }
-        return;
-    }
-    if (h > 1) {
-        // A 2 by 2 tile is four consecutive texels. Write its two horizontal pairs to their separate rows.
-        const uint32_t xmask = swizzled(w - 2, 0, lw, lh) * 4;
-        const uint32_t ymask = swizzled(0, h - 2, lw, lh) * 4;
-        const size_t pitch = size_t{w} * 4;
-        uint32_t row_offset = 0;
-        for (uint32_t y = 0; y < h; y += 2) {
-            const uint8_t* row = level + row_offset;
-            uint8_t* top = rgba + size_t{y} * pitch;
-            uint8_t* bottom = top + pitch;
-            uint32_t column = 0;
-            for (uint32_t x = 0; x < w; x += 2) {
-                const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + column));
-                const auto converted = _mm_or_si128(_mm_srli_epi32(pixels, 8), _mm_slli_epi32(pixels, 24));
-                _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), converted);
-                _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(converted, 8));
-                column = (column - xmask) & xmask;
-            }
-            row_offset = (row_offset - ymask) & ymask;
-        }
-        return;
-    }
-#endif
-    // The two texels in each horizontal pair are adjacent in the swizzle.
-    // Walk pairs by incrementing only the higher interleaved x bits.
-    const uint32_t xmask = swizzled(w - 2, 0, lw, lh) * 4;
-    const uint32_t ymask = swizzled(0, h - 1, lw, lh) * 4;
-    uint32_t y_offset = 0;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = level + y_offset;
-        uint32_t x_offset = 0;
-        for (uint32_t x = 0; x < w; x += 2) {
-            argb_pair_to_rgba(row + x_offset, rgba);
-            rgba += 8;
-            x_offset = (x_offset - xmask) & xmask;
-        }
-        y_offset = (y_offset - ymask) & ymask;
-    }
-}
-
-#if defined(RR7_TEXTURE_SSSE3)
-struct TextureShuffle {
-    __m128i indices, fill;
+    static size_t next(size_t at, size_t mask) { return (at - mask) & mask; }
+    size_t x, y;
 };
 
-TextureShuffle texture_shuffle(const std::array<uint8_t, 4>& pick) {
-    std::array<uint8_t, 16> indices{}, fill{};
-    for (unsigned i = 0; i < indices.size(); ++i) {
-        const unsigned channel = pick[i % 4];
-        indices[i] = static_cast<uint8_t>(channel < 4 ? (i & ~3u) + channel : 0x80);
-        fill[i] = channel == 5 ? 0xff : 0;
-    }
-    return {_mm_loadu_si128(reinterpret_cast<const __m128i*>(indices.data())),
-            _mm_loadu_si128(reinterpret_cast<const __m128i*>(fill.data()))};
-}
-
-__m128i remap_texture_words(__m128i words, const TextureShuffle& remap) {
-    return _mm_or_si128(_mm_shuffle_epi8(words, remap.indices), remap.fill);
-}
-
-void decode_linear_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
-                                 const std::array<uint8_t, 4>& pick) {
-    const auto remap = texture_shuffle(pick);
-    for (uint32_t y = 0; y < h; ++y) {
-        const auto* row = level + size_t{y} * pitch;
-        uint32_t x = 0;
-        for (; x + 4 <= w; x += 4) {
-            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + size_t{x} * 4));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), remap_texture_words(pixels, remap));
-            rgba += 16;
-        }
-        for (; x < w; ++x) {
-            const auto* pixel = row + size_t{x} * 4;
-            const uint8_t channels[] = {pixel[0], pixel[1], pixel[2], pixel[3], 0, 0xff};
-            for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
-            rgba += 4;
-        }
-    }
-}
-void decode_swizzled_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
-                                   const std::array<uint8_t, 4>& pick) {
-    if (w == 1 || h == 1) {
-        decode_linear_remapped_argb(level, rgba, w * h, 1, w * h * 4, pick);
-        return;
-    }
-    const auto remap = texture_shuffle(pick);
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 4;
-    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 4;
-    const size_t pitch = size_t{w} * 4;
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; y += 2) {
-        const uint8_t* src = level + row_offset;
-        uint8_t* top = rgba + size_t{y} * pitch;
-        uint8_t* bottom = top + pitch;
-        size_t column = 0;
-        for (uint32_t x = 0; x < w; x += 2) {
-            const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + column));
-            const auto converted = remap_texture_words(pixels, remap);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), converted);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(converted, 8));
-            column = (column - xmask) & xmask;
-        }
-        row_offset = (row_offset - ymask) & ymask;
-    }
-}
-template <uint32_t Format>
-__m128i packed_color_words(const uint8_t* src) {
-    const auto words = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
-    if constexpr (Format == kA4R4G4B4) {
-        const auto mask = _mm_set1_epi8(0x0f);
-        const auto high = _mm_and_si128(_mm_srli_epi16(words, 4), mask);
-        const auto low = _mm_and_si128(words, mask);
-        const auto nibbles = _mm_unpacklo_epi8(high, low);
-        return _mm_or_si128(nibbles, _mm_slli_epi16(nibbles, 4));
-    } else {
-        const auto native = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-        const auto mask5 = _mm_set1_epi16(31);
-        const auto b = _mm_and_si128(native, mask5);
-        constexpr int r_shift = Format == kR5G6B5 ? 11 : 10;
-        const auto r = _mm_and_si128(_mm_srli_epi16(native, r_shift), mask5);
-        const auto expand5 = [](__m128i v) { return _mm_or_si128(_mm_slli_epi16(v, 3), _mm_srli_epi16(v, 2)); };
-        const auto g_low = _mm_srli_epi16(native, 5);
-        const auto g = [&] {
-            if constexpr (Format == kR5G6B5) {
-                const auto g6 = _mm_and_si128(g_low, _mm_set1_epi16(63));
-                return _mm_or_si128(_mm_slli_epi16(g6, 2), _mm_srli_epi16(g6, 4));
-            } else {
-                return expand5(_mm_and_si128(g_low, mask5));
+// Texels in rows `pitch` bytes apart. (The kind by value here and below: its shuffles stay in registers, where a store of
+// pixels, bytes that may be anything's, would have them read again each time.)
+template <class Kind>
+void decode_rows(const Kind kind, const uint8_t* level, uint8_t* rgba, size_t w, size_t h, size_t pitch) {
+    if (pitch == w * Kind::kBytes) w *= h, h = 1;  // (rows that follow one another are one run)
+    for (size_t y = 0; y < h; ++y, level += pitch, rgba += w * 4) {
+        Bytes first, second;
+        const auto eight = [&](size_t at) {
+            kind.eight(level + at * Kind::kBytes, first, second);
+            simd::store(rgba + at * 4, first);
+            simd::store(rgba + at * 4 + 16, second);
+        };
+        size_t x = 0;
+        for (; x + 8 <= w; x += 8) eight(x);
+        if (x < w && w >= 8) eight(w - 8);  // (the last ones, with some done already)
+        else
+            for (; x < w; ++x) {
+                const uint32_t pixel = kind.one(level + x * Kind::kBytes);
+                std::memcpy(rgba + x * 4, &pixel, 4);
             }
-        }();
-        const auto alpha = [&] {
-            if constexpr (Format == kR5G6B5) return _mm_set1_epi16(255);
-            else return _mm_and_si128(_mm_srai_epi16(native, 15), _mm_set1_epi16(255));
-        }();
-        const auto a_r = _mm_packus_epi16(alpha, expand5(r));
-        const auto g_b = _mm_packus_epi16(g, expand5(b));
-        const auto ga = _mm_unpacklo_epi8(a_r, g_b);
-        const auto rb = _mm_unpackhi_epi8(a_r, g_b);
-        return _mm_unpacklo_epi8(ga, rb);
-    }
-}
-template <uint32_t Format>
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void decode_linear_16bit(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
-                         const std::array<uint8_t, 4>& pick) {
-    const auto remap = texture_shuffle(pick);
-    for (uint32_t y = 0; y < h; ++y) {
-        const auto* row = level + size_t{y} * pitch;
-        uint32_t x = 0;
-        for (; x + 4 <= w; x += 4) {
-            const auto pixels = remap_texture_words(packed_color_words<Format>(row + size_t{x} * 2), remap);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba), pixels);
-            rgba += 16;
-        }
-        for (; x < w; ++x) {
-            uint8_t channels[6]{0, 0, 0, 0, 0, 255};
-            texel(Format, row + size_t{x} * 2, channels);
-            for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
-            rgba += 4;
-        }
     }
 }
 
-template <uint32_t Format>
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void decode_swizzled_16bit(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h,
-                          const std::array<uint8_t, 4>& pick) {
-    const auto remap = texture_shuffle(pick);
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 2;
-    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 2;
+// Texels in the swizzled layout, tightly packed: any eight from a multiple of eight are a tile of 4 by 2 (its left half's
+// two rows, then its right half's).
+template <class Kind>
+void decode_swizzle(const Kind kind, const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h) {
+    if (w == 1 || h == 1) return decode_rows(kind, level, rgba, size_t{w} * h, 1, size_t{w} * h * Kind::kBytes);
     const size_t pitch = size_t{w} * 4;
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; y += 2) {
-        const uint8_t* src = level + row_offset;
-        uint8_t* top = rgba + size_t{y} * pitch;
-        uint8_t* bottom = top + pitch;
-        size_t column = 0;
-        for (uint32_t x = 0; x < w; x += 2) {
-            const auto pixels = remap_texture_words(packed_color_words<Format>(src + column), remap);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), pixels);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(pixels, 8));
-            column = (column - xmask) & xmask;
+    size_t row = 0;
+    if (w >= 4) {
+        const SwizzleSteps steps(w, h, 4, 2, Kind::kBytes);
+        for (uint32_t y = 0; y < h; y += 2, row = SwizzleSteps::next(row, steps.y)) {
+            uint8_t* const top = rgba + y * pitch;
+            uint8_t* const bottom = top + pitch;
+            size_t column = 0;
+            for (size_t x = 0; x < pitch; x += 16, column = SwizzleSteps::next(column, steps.x)) {
+                Bytes left, right;
+                kind.eight(level + row + column, left, right);
+                simd::store(top + x, simd::zip_low64(left, right));
+                simd::store(bottom + x, simd::zip_high64(left, right));
+            }
         }
-        row_offset = (row_offset - ymask) & ymask;
-    }
-}
-#endif
-
-// Decode two adjacent ARGB texels while applying the same channel selection to both.
-void decode_remapped_argb(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
-                          bool linear, const std::array<uint8_t, 4>& pick) {
-#if defined(RR7_TEXTURE_SSSE3)
-    if ((linear ? w >= 4 : w * h >= 16) && can_shuffle_texture_bytes()) {
-        if (linear) decode_linear_remapped_argb(level, rgba, w, h, pitch, pick);
-        else decode_swizzled_remapped_argb(level, rgba, w, h, pick);
         return;
     }
-#endif
-    constexpr uint64_t channel = 0x000000ff000000ffull;
-    using Pack = std::array<uint64_t, 6>;
-    const auto convert = [&](uint64_t texels) {
-        const Pack choices{texels & channel, (texels >> 8) & channel, (texels >> 16) & channel,
-                           (texels >> 24) & channel, 0, channel};
-        return choices[pick[0]] | (choices[pick[1]] << 8) | (choices[pick[2]] << 16) | (choices[pick[3]] << 24);
-    };
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w));
-    const auto lh = static_cast<uint32_t>(std::countr_zero(h));
-    const uint32_t xmask = linear || w == 1 ? 0 : swizzled(w - 2, 0, lw, lh) * 4;
-    const uint32_t ymask = linear ? 0 : swizzled(0, h - 1, lw, lh) * 4;
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = level + row_offset;
-        uint32_t x = 0, column = 0;
-        for (; x + 1 < w; x += 2) {
-            uint64_t texels;
-            std::memcpy(&texels, row + column, 8);
-            if constexpr (std::endian::native == std::endian::big) texels = std::byteswap(texels);
-            uint64_t result = convert(texels);
-            if constexpr (std::endian::native == std::endian::big) result = std::byteswap(result);
-            std::memcpy(rgba, &result, 8);
-            rgba += 8;
-            column = linear ? column + 8 : (column - xmask) & xmask;
-        }
-        if (x < w) {
-            uint32_t texel;
-            std::memcpy(&texel, row + column, 4);
-            if constexpr (std::endian::native == std::endian::big) texel = std::byteswap(texel);
-            uint32_t result = static_cast<uint32_t>(convert(texel));
-            if constexpr (std::endian::native == std::endian::big) result = std::byteswap(result);
-            std::memcpy(rgba, &result, 4);
-            rgba += 4;
-        }
-        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
-    }
-}
-
-#if defined(__SSE2__) || defined(_M_X64)
-__m128i swap_texture_words(__m128i words) {
-    const auto halves = _mm_or_si128(_mm_slli_epi16(words, 8), _mm_srli_epi16(words, 8));
-    return _mm_or_si128(_mm_slli_epi32(halves, 16), _mm_srli_epi32(halves, 16));
-}
-#endif
-
-// Linear float words are adjacent within a row, with guest byte order and optional row padding.
-void decode_linear_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch) {
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* src = level + size_t{y} * pitch;
-        uint8_t* dst = rgba + size_t{y} * w * 4;
-        uint32_t x = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-        for (; x + 4 <= w; x += 4) {
-            const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size_t{x} * 4));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size_t{x} * 4), swap_texture_words(words));
-        }
-#endif
-        for (; x < w; ++x) {
-            uint32_t bits;
-            std::memcpy(&bits, src + size_t{x} * 4, 4);
-            if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
-            std::memcpy(dst + size_t{x} * 4, &bits, 4);
-        }
-    }
-}
-
-void decode_swizzled_float(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h) {
-    if (w == 1 || h == 1) {
-        decode_linear_float(level, rgba, w * h, 1, w * h * 4);
-        return;
-    }
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const size_t pitch = size_t{w} * 4;
-    size_t row_offset = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-    // Each pair of rows takes one half of every consecutive 2 by 2 Morton tile.
-    const size_t xmask = size_t{swizzled(w - 2, 0, lw, lh)} * 4;
-    const size_t ymask = size_t{swizzled(0, h - 2, lw, lh)} * 4;
-    for (uint32_t y = 0; y < h; y += 2) {
-        const uint8_t* src = level + row_offset;
-        uint8_t* top = rgba + size_t{y} * pitch;
-        uint8_t* bottom = top + pitch;
+    const SwizzleSteps steps(w, h, 1, 1, Kind::kBytes);
+    for (uint32_t y = 0; y < h; ++y, row = SwizzleSteps::next(row, steps.y)) {
         size_t column = 0;
-        for (uint32_t x = 0; x < w; x += 2) {
-            const auto words = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + column));
-            const auto swapped = swap_texture_words(words);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), swapped);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(swapped, 8));
-            column = (column - xmask) & xmask;
-        }
-        row_offset = (row_offset - ymask) & ymask;
-    }
-#else
-    const size_t xmask = size_t{swizzled(w - 1, 0, lw, lh)} * 4;
-    const size_t ymask = size_t{swizzled(0, h - 1, lw, lh)} * 4;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* src = level + row_offset;
-        uint8_t* dst = rgba + size_t{y} * pitch;
-        size_t column = 0;
-        for (uint32_t x = 0; x < w; ++x) {
-            uint32_t bits;
-            std::memcpy(&bits, src + column, 4);
-            if constexpr (std::endian::native == std::endian::little) bits = std::byteswap(bits);
-            std::memcpy(dst + size_t{x} * 4, &bits, 4);
-            column = (column - xmask) & xmask;
-        }
-        row_offset = (row_offset - ymask) & ymask;
-    }
-#endif
-}
-
-#if defined(__SSE2__) || defined(_M_X64)
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void decode_b8_strip(const uint8_t* level, uint8_t* rgba, uint32_t count, uint32_t mask, uint32_t fill) {
-    const auto keep = _mm_set1_epi32(std::bit_cast<int32_t>(mask));
-    const auto opaque = _mm_set1_epi32(std::bit_cast<int32_t>(fill));
-    const auto store = [&](size_t index, __m128i words) {
-        const auto pixels = _mm_or_si128(_mm_and_si128(words, keep), opaque);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba + index * 4), pixels);
-    };
-    uint32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(level + i));
-        const auto low = _mm_unpacklo_epi8(bytes, bytes);
-        const auto high = _mm_unpackhi_epi8(bytes, bytes);
-        store(i, _mm_unpacklo_epi16(low, low));
-        store(i + 4, _mm_unpackhi_epi16(low, low));
-        store(i + 8, _mm_unpacklo_epi16(high, high));
-        store(i + 12, _mm_unpackhi_epi16(high, high));
-    }
-    for (; i < count; i += 4) {
-        int32_t packed;
-        std::memcpy(&packed, level + i, sizeof packed);
-        const auto bytes = _mm_cvtsi32_si128(packed);
-        const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
-        store(i, _mm_unpacklo_epi16(pairs, pairs));
-    }
-}
-
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void decode_b8_linear(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
-                      uint32_t mask, uint32_t fill) {
-    if (w == pitch) {
-        w *= h;
-        h = 1;
-    }
-    const uint32_t packed = w & ~3u;
-    for (uint32_t y = 0; y < h; ++y) {
-        const auto* row = level + size_t{y} * pitch;
-        decode_b8_strip(row, rgba, packed, mask, fill);
-        rgba += size_t{packed} * 4;
-        for (uint32_t x = packed; x < w; ++x) {
-            const uint32_t pixel = (row[x] * 0x01010101u & mask) | fill;
-            std::memcpy(rgba, &pixel, sizeof pixel);
-            rgba += sizeof pixel;
+        for (size_t x = 0; x < pitch; x += 4, column = SwizzleSteps::next(column, steps.x)) {
+            const uint32_t pixel = kind.one(level + row + column);
+            std::memcpy(rgba + y * pitch + x, &pixel, 4);
         }
     }
 }
 
-#if defined(_MSC_VER)
-__declspec(noinline)
-#endif
-void decode_b8_tiles(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t mask, uint32_t fill) {
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const size_t xmask = swizzled(w - 2, 0, lw, lh), ymask = swizzled(0, h - 2, lw, lh);
-    const auto keep = _mm_set1_epi32(std::bit_cast<int32_t>(mask));
-    const auto opaque = _mm_set1_epi32(std::bit_cast<int32_t>(fill));
-    const size_t pitch = size_t{w} * 4;
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; y += 2) {
-        const uint8_t* src = level + row_offset;
-        uint8_t* top = rgba + size_t{y} * pitch;
-        uint8_t* bottom = top + pitch;
-        size_t column = 0;
-        for (uint32_t x = 0; x < w; x += 2) {
-            int32_t tile;
-            std::memcpy(&tile, src + column, sizeof tile);
-            const auto bytes = _mm_cvtsi32_si128(tile);
-            const auto pairs = _mm_unpacklo_epi8(bytes, bytes);
-            const auto pixels = _mm_or_si128(_mm_and_si128(_mm_unpacklo_epi16(pairs, pairs), keep), opaque);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(top + size_t{x} * 4), pixels);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(bottom + size_t{x} * 4), _mm_srli_si128(pixels, 8));
-            column = (column - xmask) & xmask;
-        }
-        row_offset = (row_offset - ymask) & ymask;
-    }
+template <class Kind>
+void decode_level(const Kind& kind, const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear) {
+    if (linear) decode_rows(kind, level, rgba, w, h, pitch);
+    else decode_swizzle(kind, level, rgba, w, h);
 }
-#endif
 
+// ---- DXT ----
+// The four colours a row of a block takes, by the row's eight index bits.
+constexpr auto kDxtRowShuffle = [] {
+    std::array<simd::Table, 256> rows{};
+    for (unsigned indices = 0; indices < rows.size(); ++indices)
+        for (unsigned byte = 0; byte < 16; ++byte)
+            rows[indices][byte] = static_cast<uint8_t>(4 * ((indices >> (2 * (byte / 4))) & 3) + byte % 4);
+    return rows;
+}();
+
+// Blocks of 4 by 4 texels of DXT1, 3 or 5 (as on a PC: little-endian; *the RSX's byte order for them is a stated reading, to
+// be confirmed by the picture*), each to four rows of pixels. Interpolated values round down (*a stated choice*). The remap
+// is applied to a block's four colours, not to its sixteen texels.
 template <uint32_t Format>
-void decode_16bit_texels(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
-                         const std::array<uint8_t, 4>& pick) {
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const size_t xmask = linear ? 0 : size_t{swizzled(w - 1, 0, lw, lh)} * 2;
-    const size_t ymask = linear ? 0 : size_t{swizzled(0, h - 1, lw, lh)} * 2;
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; ++y) {
-        const auto* row = level + row_offset;
-        size_t column = 0;
-        for (uint32_t x = 0; x < w; ++x) {
-            uint8_t channels[6]{0, 0, 0, 0, 0, 255};
-            texel(Format, row + column, channels);
-            for (unsigned c = 0; c < 4; ++c) rgba[c] = channels[pick[c]];
-            rgba += 4;
-            column = linear ? column + 2 : (column - xmask) & xmask;
+struct Blocks {
+    static constexpr uint32_t kBytes = Format == kDxt1 ? 8 : 16;
+    static constexpr bool kOwnAlpha = Format != kDxt1;  // (the block's alpha apart from its colours)
+    explicit Blocks(const Pick& pick)
+        : colour_from(simd::load(picked(pick, [](unsigned t, unsigned c) { return static_cast<uint8_t>(c == 0 && kOwnAlpha ? 0x80 : 4 * t + c); }))),
+          fill(simd::load(ones(pick))) {
+        for (unsigned y = 0; y < 4; ++y)
+            alpha_from[y] = simd::load(picked(pick, [&](unsigned t, unsigned c) { return static_cast<uint8_t>(c == 0 ? 4 * y + t : 0x80); }));
+    }
+
+    // The endpoints widened as expand widens them (Texels16), then the two colours between: (2a + b) / 3 by the product
+    // with 21846 (a third of 65536, rounded up), exact for every sum of three bytes.
+    Bytes colours(const uint8_t* p) const {
+        static constexpr simd::Table spread{0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3};
+        static constexpr simd::Words16 blue_up{0, 1, 1, 2048, 0, 1, 1, 2048}, fields{0, 0xf800, 0x07e0, 0xf800, 0, 0xf800, 0x07e0, 0xf800};
+        static constexpr simd::Words16 widen{0, 264, 8320, 264, 0, 264, 8320, 264}, opaque{255, 0, 0, 0, 255, 0, 0, 0};
+        const Bytes stored = simd::shuffle(simd::load_low(p), simd::load(spread));
+        const Bytes ends = simd::either(simd::mul_high16(simd::both(simd::mul_low16(stored, simd::load(blue_up)), simd::load(fields)), simd::load(widen)),
+                                        simd::load(opaque));
+        const Bytes sum = simd::add16(ends, simd::swap_halves(ends));
+        const bool four = kOwnAlpha || (p[0] | (uint32_t{p[1]} << 8)) > (p[2] | (uint32_t{p[3]} << 8));  // (DXT3 and 5 always)
+        Bytes between;
+        if (four) {
+            between = simd::mul_high16(simd::add16(sum, ends), simd::all16(21846));
+        } else {  // their mean, and transparent black
+            static constexpr simd::Words16 third{0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0};
+            between = simd::both(simd::shift_right16<1>(sum), simd::load(third));
         }
-        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
+        return simd::either(simd::shuffle(simd::pack16(ends, between), colour_from), fill);
     }
-}
-void decode_b8(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, bool linear,
-               const std::array<uint8_t, 4>& pick) {
-    std::array<uint8_t, 4> keep{}, opaque{};
-    for (unsigned c = 0; c < keep.size(); ++c) {
-        keep[c] = pick[c] == 3 ? 255 : 0;
-        opaque[c] = pick[c] == 5 ? 255 : 0;
-    }
-    const uint32_t mask = std::bit_cast<uint32_t>(keep), fill = std::bit_cast<uint32_t>(opaque);
-#if defined(__SSE2__) || defined(_M_X64)
-    if (linear && w >= 4) {
-        decode_b8_linear(level, rgba, w, h, pitch, mask, fill);
-        return;
-    }
-    if (!linear && (w == 1 || h == 1) && w * h >= 4) {
-        decode_b8_strip(level, rgba, w * h, mask, fill);
-        return;
-    }
-    if (!linear && w >= 2 && h >= 2) {
-        decode_b8_tiles(level, rgba, w, h, mask, fill);
-        return;
-    }
-#endif
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const uint32_t xmask = linear ? 0 : swizzled(w - 1, 0, lw, lh);
-    const uint32_t ymask = linear ? 0 : swizzled(0, h - 1, lw, lh);
-    size_t row_offset = 0;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = level + row_offset;
-        uint32_t column = 0;
-        for (uint32_t x = 0; x < w; ++x) {
-            const uint32_t pixel = (row[column] * 0x01010101u & mask) | fill;
-            std::memcpy(rgba, &pixel, sizeof pixel);
-            rgba += sizeof pixel;
-            column = linear ? column + 1 : (column - xmask) & xmask;
+
+    // A block's sixteen alphas, in the texels' order.
+    static Bytes alphas(const uint8_t* p) {
+        const Bytes stored = simd::load_low(p);
+        if constexpr (Format == kDxt23) {
+            const Bytes mask = simd::all16(0x0f0f);
+            const Bytes nibbles = simd::zip_low8(simd::both(stored, mask), simd::both(simd::shift_right16<4>(stored), mask));
+            return simd::either(nibbles, simd::shift_left16<4>(nibbles));
+        } else {
+            // The eight alphas: weighted sums of the two given, over 7 or 5 by a product rounded down (exact for these sums).
+            static constexpr simd::Words16 first7{7, 0, 6, 5, 4, 3, 2, 1}, second7{0, 7, 1, 2, 3, 4, 5, 6};
+            static constexpr simd::Words16 first5{5, 0, 4, 3, 2, 1, 0, 0}, second5{0, 5, 1, 2, 3, 4, 0, 0}, last{0, 0, 0, 0, 0, 0, 0, 255};
+            const bool eight = p[0] > p[1];
+            const Bytes a0 = simd::all16(p[0]), a1 = simd::all16(p[1]);
+            const Bytes sums = simd::add16(simd::mul_low16(a0, simd::load(eight ? first7 : first5)), simd::mul_low16(a1, simd::load(eight ? second7 : second5)));
+            Bytes table = simd::mul_high16(sums, simd::all16(eight ? 9363 : 13108));
+            if (!eight) table = simd::either(table, simd::load(last));
+            // The 3-bit indices: each lane the two bytes its index is in, moved up to the lane's top, then down.
+            static constexpr simd::Table lanes_first{2, 3, 2, 3, 2, 3, 3, 4, 3, 4, 3, 4, 4, 5, 4, 5}, lanes_second{5, 6, 5, 6, 5, 6, 6, 7, 6, 7, 6, 7, 7, 8, 7, 8};
+            static constexpr simd::Words16 to_top{1 << 13, 1 << 10, 1 << 7, 1 << 12, 1 << 9, 1 << 6, 1 << 11, 1 << 8};
+            const auto indices = [&](const simd::Table& lanes) {
+                return simd::shift_right16<13>(simd::mul_low16(simd::shuffle(stored, simd::load(lanes)), simd::load(to_top)));
+            };
+            return simd::shuffle(simd::pack16(table, table), simd::pack16(indices(lanes_first), indices(lanes_second)));
         }
-        row_offset = linear ? row_offset + pitch : (row_offset - ymask) & ymask;
     }
-}
+
+    // One block to rows `pitch` bytes apart.
+    void block(const uint8_t* p, uint8_t* rgba, size_t pitch) const {
+        const uint8_t* const colour = p + (kBytes - 8);
+        const Bytes palette = colours(colour);
+        if constexpr (kOwnAlpha) {
+            const Bytes alpha = alphas(p);
+            for (unsigned y = 0; y < 4; ++y)
+                simd::store(rgba + y * pitch, simd::either(simd::shuffle(palette, simd::load(kDxtRowShuffle[colour[4 + y]])), simd::shuffle(alpha, alpha_from[y])));
+        } else {
+            for (unsigned y = 0; y < 4; ++y) simd::store(rgba + y * pitch, simd::shuffle(palette, simd::load(kDxtRowShuffle[colour[4 + y]])));
+        }
+    }
+    Bytes colour_from, fill;
+    Bytes alpha_from[4];
+};
 
 }  // namespace
 
@@ -815,8 +411,9 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
     out.float32 = out.format == kX32Float;
     if (out.float32) out.form = TexelForm::float32;
     else if (out.format == kB8 && (native & kNativeR8)) out.form = TexelForm::r8;
-    else if (compressed(out.format) && (native & kNativeBc))
-        out.form = out.format == kDxt1 ? TexelForm::bc1 : out.format == kDxt23 ? TexelForm::bc2 : TexelForm::bc3;
+    else if (out.format == kDxt1 && (native & kNativeBc1)) out.form = TexelForm::bc1;
+    else if (out.format == kDxt23 && (native & kNativeBc2)) out.form = TexelForm::bc2;
+    else if (out.format == kDxt45 && (native & kNativeBc3)) out.form = TexelForm::bc3;
     out.linear = (t.format >> 13) & 1;
     // (Linear only: a swizzled texture's texels still need moving, which the decode does as it turns them.)
     if (out.format == kA8R8G8B8 && out.linear && (native & kNativeArgb)) out.form = TexelForm::argb8;
@@ -838,7 +435,6 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
         const unsigned o = c == 3 ? 0 : c + 1;
         out.pick[c] = static_cast<uint8_t>(kind[o] == 0 ? 4 : kind[o] == 1 ? 5 : source[o]);
     }
-    out.as_stored = out.pick == std::array<uint8_t, 4>{1, 2, 3, 0};  // R, G, B, A as they are
     size_t face_bytes = 0;
     for (uint32_t l = 0; l < out.levels; ++l) {
         const uint32_t w = std::max(1u, out.width >> l), h = std::max(1u, out.height >> l);
@@ -851,11 +447,7 @@ std::expected<TextureLayout, std::string> texture_layout_validated(const Texture
         case TexelForm::bc2: case TexelForm::bc3: face_bytes += size_t{(w + 3) / 4} * ((h + 3) / 4) * 16; break;
         }
     }
-    for (uint32_t face = 1; face < out.faces; ++face) {
-        const size_t base = face * face_bytes;
-        for (uint32_t l = 0; l < out.levels; ++l)
-            out.level_offset[size_t{face} * out.levels + l] = base + out.level_offset[l];
-    }
+    out.level_offset.faces_apart(face_bytes, out.levels);
     out.bytes = face_bytes * out.faces;
     return out;
 }
@@ -889,17 +481,32 @@ static void copy_b8_level(const uint8_t* level, uint8_t* out, uint32_t w, uint32
         std::memcpy(out, level, size_t{w} * h);
         return;
     }
-    const auto lw = static_cast<uint32_t>(std::countr_zero(w)), lh = static_cast<uint32_t>(std::countr_zero(h));
-    const uint32_t xmask = swizzled(w - 1, 0, lw, lh), ymask = swizzled(0, h - 1, lw, lh);
-    uint32_t row_offset = 0;
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* row = level + row_offset;
-        uint32_t column = 0;
-        for (uint32_t x = 0; x < w; ++x) {
-            *out++ = row[column];
-            column = (column - xmask) & xmask;
+    size_t row = 0;
+    if (w >= 8 && h >= 4) {
+        // Any 32 texels from a multiple of 32 are a tile of 8 by 4: two of 4 by 4, each four rows of four bytes once its
+        // pairs are put in order.
+        static constexpr simd::Table rows{0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15};
+        const Bytes in_rows = simd::load(rows);
+        const SwizzleSteps steps(w, h, 8, 4, 1);
+        for (uint32_t y = 0; y < h; y += 4, row = SwizzleSteps::next(row, steps.y)) {
+            uint8_t* to = out + size_t{y} * w;
+            size_t column = 0;
+            for (uint32_t x = 0; x < w; x += 8, to += 8, column = SwizzleSteps::next(column, steps.x)) {
+                const uint8_t* const tile = level + row + column;
+                const Bytes left = simd::shuffle(simd::load(tile), in_rows), right = simd::shuffle(simd::load(tile + 16), in_rows);
+                const Bytes upper = simd::zip_low32(left, right), lower = simd::zip_high32(left, right);
+                simd::store_low(to, upper);
+                simd::store_high(to + w, upper);
+                simd::store_low(to + size_t{w} * 2, lower);
+                simd::store_high(to + size_t{w} * 3, lower);
+            }
         }
-        row_offset = (row_offset - ymask) & ymask;
+        return;
+    }
+    const SwizzleSteps steps(w, h, 1, 1, 1);
+    for (uint32_t y = 0; y < h; ++y, row = SwizzleSteps::next(row, steps.y)) {
+        size_t column = 0;
+        for (uint32_t x = 0; x < w; ++x, column = SwizzleSteps::next(column, steps.x)) *out++ = level[row + column];
     }
 }
 
@@ -914,53 +521,23 @@ static size_t copy_blocks_level(const uint8_t* level, uint8_t* out, uint32_t w, 
 }
 
 template <uint32_t Format>
-static size_t decode_dxt_level(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch,
-                               bool as_stored, const std::array<uint8_t, 4>& pick) {
-    constexpr uint32_t block_bytes = Format == kDxt1 ? 8 : 16;
-    const auto put = [&](uint32_t x, uint32_t y, const uint8_t* argb) {
-        const uint8_t choices[6] = {argb[0], argb[1], argb[2], argb[3], 0, 255};
-        uint8_t* q = rgba + (size_t{y} * w + x) * 4;
-        for (unsigned c = 0; c < 4; ++c) q[c] = choices[pick[c]];
-    };
-    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = bw * block_bytes;
-    const uint32_t stride = pitch ? pitch : row;  // (not below a row: texture_extent)
-#if defined(RR7_TEXTURE_SSSE3)
-    const bool packed_colors = can_shuffle_texture_bytes();
-    const bool remap_full_rows = !as_stored && w >= 4 && packed_colors;
-    const auto remap = remap_full_rows ? texture_shuffle(pick) : TextureShuffle{};
-#else
-    constexpr bool packed_colors = false;
-#endif
-    for (uint32_t by = 0; by < bh; ++by)
-        for (uint32_t bx = 0; bx < bw; ++bx) {
-            uint8_t argb[16][4];  // block fills every channel of all 16 texels
-            block<Format>(level + size_t{by} * stride + size_t{bx} * block_bytes, argb, packed_colors);
-            const uint32_t first_x = bx * 4, first_y = by * 4;
-            const uint32_t cols = std::min(4u, w - first_x), rows = std::min(4u, h - first_y);
-            if (as_stored && cols == 4) {
-                for (uint32_t y = 0; y < rows; ++y)
-                    argb_four_to_rgba(argb[4 * y], rgba + (size_t{first_y + y} * w + first_x) * 4);
-#if defined(RR7_TEXTURE_SSSE3)
-            } else if (remap_full_rows) {
-                for (uint32_t y = 0; y < rows; ++y) {
-                    const auto pixels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb[4 * y]));
-                    auto* dst = rgba + (size_t{first_y + y} * w + first_x) * 4;
-                    const auto mapped = remap_texture_words(pixels, remap);
-                    if (cols == 4) {
-                        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), mapped);
-                    } else {
-                        alignas(16) uint8_t clipped_pixels[16];
-                        _mm_store_si128(reinterpret_cast<__m128i*>(clipped_pixels), mapped);
-                        std::memcpy(dst, clipped_pixels, size_t{cols} * 4);
-                    }
-                }
-#endif
-            } else {
-                for (uint32_t y = 0; y < rows; ++y)
-                    for (uint32_t x = 0; x < cols; ++x) put(first_x + x, first_y + y, argb[4 * y + x]);
-            }
+static size_t decode_dxt_level(const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, const Pick& pick) {
+    const Blocks<Format> blocks(pick);
+    const size_t bw = (w + 3) / 4, bh = (h + 3) / 4, row = size_t{w} * 4;
+    const size_t stride = pitch ? pitch : bw * blocks.kBytes;  // (not below a row: texture_extent)
+    for (size_t by = 0; by < bh; ++by) {
+        const uint8_t* from = level + by * stride;
+        uint8_t* to = rgba + by * 4 * row;
+        const size_t rows = std::min<size_t>(4, h - by * 4), whole = rows == 4 ? w / 4 : 0;
+        for (size_t bx = 0; bx < whole; ++bx, from += blocks.kBytes, to += 16) blocks.block(from, to, row);
+        for (size_t bx = whole; bx < bw; ++bx, from += blocks.kBytes, to += 16) {
+            uint8_t texels[4 * 16];  // (a block the level's edge cuts: block writes all of it)
+            blocks.block(from, texels, 16);
+            const size_t bytes = std::min<size_t>(4, w - bx * 4) * 4;
+            for (size_t y = 0; y < rows; ++y) std::memcpy(to + y * row, texels + y * 16, bytes);
         }
-    return size_t{stride} * bh;
+    }
+    return stride * bh;
 }
 
 void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* out) {
@@ -1006,75 +583,38 @@ void decode_texels(const TextureLayout& layout, const uint8_t* memory, uint8_t* 
         }
         return;
     }
-    const uint32_t f = layout.format, width = layout.width, height = layout.height, pitch = layout.pitch;
-    const bool linear = layout.linear;
-    const std::array<uint8_t, 4> pick = layout.pick;
     size_t at = 0;  // in guest memory, from the texture's start
-    for (uint32_t face = 0; face < layout.faces; ++face) {
-        if (layout.faces > 1) at = (at + 127) & ~size_t{127};
-        for (uint32_t l = 0; l < layout.levels; ++l) {
-            const uint32_t w = std::max(1u, width >> l), h = std::max(1u, height >> l);
-            uint8_t* const rgba = out + layout.level_offset[size_t{face} * layout.levels + l];
-            const uint8_t* level = memory + layout.address + at;
-            if (compressed(f)) {
-                const uint32_t stride = linear && l == 0 ? pitch : 0;
-                switch (f) {
-                case kDxt1: at += decode_dxt_level<kDxt1>(level, rgba, w, h, stride, layout.as_stored, pick); break;
-                case kDxt23: at += decode_dxt_level<kDxt23>(level, rgba, w, h, stride, layout.as_stored, pick); break;
-                case kDxt45: at += decode_dxt_level<kDxt45>(level, rgba, w, h, stride, layout.as_stored, pick); break;
-                }
-            } else if (f == kA8R8G8B8 && layout.as_stored) {
-                if (linear || w == 1 || h == 1) decode_linear_argb(level, rgba, w, h, linear ? pitch : w * 4);
-                else decode_swizzled_argb(level, rgba, w, h);
-                at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
-            } else if (f == kA8R8G8B8) {
-                decode_remapped_argb(level, rgba, w, h, pitch, linear, pick);
-                at += linear ? size_t{pitch} * h : size_t{w} * h * 4;
-#if defined(RR7_TEXTURE_SSSE3)
-            } else if (f == kA4R4G4B4 && !linear && w >= 2 && h >= 2 && can_shuffle_texture_bytes()) {
-                decode_swizzled_16bit<kA4R4G4B4>(level, rgba, w, h, pick);
-                at += size_t{w} * h * 2;
-#endif
-            } else if (f == kB8) {
-                decode_b8(level, rgba, w, h, pitch, linear, pick);
-                at += linear ? size_t{pitch} * h : size_t{w} * h;
-            } else if (layout.float32 && linear) {
-                decode_linear_float(level, rgba, w, h, pitch);
-                at += size_t{pitch} * h;
-            } else if (layout.float32) {
-                decode_swizzled_float(level, rgba, w, h);
-                at += size_t{w} * h * 4;
-            } else {
-#if defined(RR7_TEXTURE_SSSE3)
-                const bool packed_4444 = f == kA4R4G4B4 && (linear ? w >= 4 : w * h >= 4) && can_shuffle_texture_bytes();
-                if (packed_4444) {
-                    if (linear) decode_linear_16bit<kA4R4G4B4>(level, rgba, w, h, pitch, pick);
-                    else decode_linear_16bit<kA4R4G4B4>(level, rgba, w * h, 1, w * h * 2, pick);
-                    at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
-                    continue;
-                }
-#endif
-#if defined(RR7_TEXTURE_SSSE3)
-                if ((f == kA1R5G5B5 || f == kR5G6B5) && (linear ? w >= 4 : w * h >= 4) && can_shuffle_texture_bytes()) {
-                    const auto decode = [&]<uint32_t Format>() {
-                        if (linear) decode_linear_16bit<Format>(level, rgba, w, h, pitch, pick);
-                        else if (w == 1 || h == 1) decode_linear_16bit<Format>(level, rgba, w * h, 1, w * h * 2, pick);
-                        else decode_swizzled_16bit<Format>(level, rgba, w, h, pick);
-                    };
-                    if (f == kA1R5G5B5) decode.template operator()<kA1R5G5B5>();
-                    else decode.template operator()<kR5G6B5>();
-                    at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
-                    continue;
-                }
-#endif
-                switch (f) {
-                case kA4R4G4B4: decode_16bit_texels<kA4R4G4B4>(level, rgba, w, h, pitch, linear, pick); break;
-                case kA1R5G5B5: decode_16bit_texels<kA1R5G5B5>(level, rgba, w, h, pitch, linear, pick); break;
-                case kR5G6B5: decode_16bit_texels<kR5G6B5>(level, rgba, w, h, pitch, linear, pick); break;
-                }
-                at += linear ? size_t{pitch} * h : size_t{w} * h * 2;
+    const auto walk = [&](auto level_of) {
+        for (uint32_t face = 0; face < layout.faces; ++face) {
+            if (layout.faces > 1) at = (at + 127) & ~size_t{127};
+            for (uint32_t l = 0; l < layout.levels; ++l) {
+                const uint32_t w = std::max(1u, layout.width >> l), h = std::max(1u, layout.height >> l);
+                at += level_of(memory + layout.address + at, out + layout.level_offset[size_t{face} * layout.levels + l], w, h, l);
             }
         }
+    };
+    const auto texels = [&](const auto& kind) {
+        walk([&](const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t) {
+            decode_level(kind, level, rgba, w, h, layout.pitch, layout.linear);
+            return layout.linear ? size_t{layout.pitch} * h : size_t{w} * h * kind.kBytes;
+        });
+    };
+    const auto blocks = [&]<uint32_t Format>() {
+        walk([&](const uint8_t* level, uint8_t* rgba, uint32_t w, uint32_t h, uint32_t l) {
+            return decode_dxt_level<Format>(level, rgba, w, h, layout.linear && l == 0 ? layout.pitch : 0, layout.pick);
+        });
+    };
+    switch (layout.format) {
+    case kB8: return texels(Texels8(layout.pick));
+    case kA1R5G5B5: return texels(Texels16<kA1R5G5B5>(layout.pick));
+    case kA4R4G4B4: return texels(Texels16<kA4R4G4B4>(layout.pick));
+    case kR5G6B5: return texels(Texels16<kR5G6B5>(layout.pick));
+    case kA8R8G8B8: return texels(Texels32(layout.pick));
+    case kX32Float: return texels(Texels32(Pick{3, 2, 1, 0}));  // (big-endian words turned round: their fourth byte first)
+    case kDxt1: return blocks.template operator()<kDxt1>();
+    case kDxt23: return blocks.template operator()<kDxt23>();
+    case kDxt45: return blocks.template operator()<kDxt45>();
+    default: return;  // (refused by texture_extent)
     }
 }
 
@@ -1084,7 +624,8 @@ static std::expected<Texels, std::string> decode_texture_impl(const TextureUnit&
     if (!layout) return std::unexpected(layout.error());
     const size_t placed = size_t{layout->faces} * layout->levels;
     Texels out{layout->width, layout->height, layout->levels, layout->faces, std::vector<uint8_t>(layout->bytes),
-               std::vector<size_t>(layout->level_offset.begin(), layout->level_offset.begin() + static_cast<std::ptrdiff_t>(placed)), layout->guest_bytes};
+               std::vector<size_t>(placed), layout->guest_bytes};
+    for (size_t i = 0; i < placed; ++i) out.level_offset[i] = layout->level_offset[i];
     decode_texels(*layout, memory, out.rgba.data());
     if (preview && layout->float32) {
         // This convenience reader is for RGBA8 previews. The renderer uses decode_texels directly.

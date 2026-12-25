@@ -715,7 +715,7 @@ endif()
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
 add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
     ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
-    ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp)
+    ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
 if(WIN32)

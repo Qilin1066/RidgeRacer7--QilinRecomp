@@ -18,8 +18,13 @@
 //   display), and for the game; the render thread for items, and before a report (a label, the reference) until the
 //   commands' thread has read on past it (`read_on`; gcm.hpp: rsx_hold_word). Every wait of the commands' thread first says
 //   it has read on, so neither can wait for the other in a ring.
-// The game's holds don't wait for the render thread: a semaphore acquired, or a jump to itself, stops only the reading of
-// commands, as it stops a console's front end while its back end draws on.
+// - A semaphore the RSX acquires. The commands' thread reads that word itself, so it first waits until every report before is
+//   written (`wait_reports`): the game's frames end with label 0x80 set to 1 and then acquired as 0, and with the 1 not yet
+//   written the last frame's 0 let the RSX past the end, where nothing held it as the game wrote the jump there, let it go
+//   and wrote another frame over it. (It read 0x1b02 of that frame, a polygon mode, as a call to 0x1b00.) Nothing is lost
+//   by it: the game lets go only once it has seen the 1. The commands' thread can't have read on past such a report, so the
+//   report counts as outstanding (gcm.hpp's Hold) from before it is written until the hold is begun.
+// A jump to itself stops only the reading of commands: the word waited for is the command itself.
 //
 // Needs no game: tests/rsx_bench.cpp runs it against the same commands in one thread.
 //
@@ -98,6 +103,14 @@ public:
         push({Kind::call, args, call, 0});
         return pushed_;
     }
+    // One that writes a word the game may act on (wait_read_on).
+    void push_report(Call call, const Args& args) { last_report_ = push_call(call, args); }
+    // Before a semaphore is acquired, nothing said to be read on past since its header: every report before is written.
+    void wait_reports() {
+        at_hold_ = true;
+        wait_done(last_report_);
+        at_hold_ = false;
+    }
     // A word of an inline transfer: the `index`th of a rectangle `width` words wide whose first word goes to `from`, its
     // rows `pitch` bytes apart and `bytes` from its first byte to its last. (Handed on a command's words at a time.)
     void inline_word(uint32_t from, uint32_t bytes, uint32_t pitch, uint32_t width, uint32_t index, uint32_t word) {
@@ -115,7 +128,8 @@ public:
         known_done_ = done_.load(std::memory_order_acquire);
         if (known_done_ >= seq) return;
         kick();
-        read_on();
+        if (at_hold_) held_at_.store(pushed_, std::memory_order_release);
+        else read_on();
         const auto from = std::chrono::steady_clock::now();
         do {
             for (unsigned i = 0; i < 16; ++i) {
@@ -183,15 +197,18 @@ public:
         }
     }
     // Before a report the game may act on at once (item `seq`): until the commands' thread has read on past it, so that the
-    // game can't write over a command it has still to read.
-    void wait_read_on(uint64_t seq) {
-        if (read_on_.load(std::memory_order_acquire) >= seq) return;
+    // game can't write over a command it has still to read. False if it waits for this report instead, at a hold after it
+    // (wait_reports): it hasn't read on, and touches nothing until the report is done.
+    [[nodiscard]] bool wait_read_on(uint64_t seq) {
+        if (read_on_.load(std::memory_order_acquire) >= seq) return true;
         const auto from = std::chrono::steady_clock::now();
-        for (unsigned i = 0; read_on_.load(std::memory_order_acquire) < seq; ++i) {
+        bool past = false;
+        for (unsigned i = 0; !(past = read_on_.load(std::memory_order_acquire) >= seq) && held_at_.load(std::memory_order_acquire) < seq; ++i) {
             if (i < 200) cpu_relax();
             else std::this_thread::yield();
         }
         if (timing) add(report_ns, from);
+        return past;
     }
     // For the tests: run() returns once everything before is done.
     void stop() {
@@ -308,6 +325,8 @@ private:
     std::array<uint64_t, kDraws> slot_seq_{};  // the item each slot was last used for
     uint64_t draws_ = 0;
     uint64_t pushed_ = 0, known_done_ = 0;       // items handed on; done, as last looked at
+    uint64_t last_report_ = 0;                   // the last report's item
+    bool at_hold_ = false;                       // in wait_reports
     uint64_t payload_put_ = 0, payload_free_ = 0;  // words of the payload taken; free again
     Args inline_{0, 0, 0, 0, UINT32_MAX, 0};       // the transfer being gathered: inline_word's arguments, its first word's index, its words so far
     std::array<uint32_t, kInlineWords> inline_words_{};
@@ -320,7 +339,7 @@ private:
     std::vector<uint32_t> payload_ = std::vector<uint32_t>(kPayload);
     // (Each on a line of its own: written by one thread as the other reads another.)
     [[maybe_unused]] std::array<char, 64> apart0_{};
-    std::atomic<uint64_t> given_{0}, read_on_{0};
+    std::atomic<uint64_t> given_{0}, read_on_{0}, held_at_{0};
     [[maybe_unused]] std::array<char, 64> apart1_{};
     std::atomic<uint64_t> done_{0};
     [[maybe_unused]] std::array<char, 64> apart2_{};

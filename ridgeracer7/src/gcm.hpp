@@ -74,11 +74,13 @@ uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono
 // kernel_sched.hpp's Hold). `begun` is called once the hold is begun and before it is waited for: with the RSX in two
 // threads the commands' thread there says it has read on, which lets the render thread write the reports before the hold.
 // (Said before the hold was begun, the game could see such a label, let the hold go by a store and write over the commands
-// after it, all while nothing held it back.)
+// after it, all while nothing held it back.) rsx_report_seen: a report made with the RSX already gone on from it (so never
+// marked rsx_reported): a thread of the game's asleep until it sees one (ReportPoll) looks now.
 uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
                        std::chrono::steady_clock::time_point until = std::chrono::steady_clock::time_point::max(), void (*begun)() = nullptr);
 void rsx_reported();
 void rsx_reads_on();
+void rsx_report_seen();
 // The RSX split in two threads (rsx.cpp): the commands' thread waits, and the render thread does what it was handed in
 // order. Whatever the RSX does after a blank it waited for is done only once the render thread has done it, so the
 // waits leave marking that (for the vertical blank's thread: g_rsx_past_blank, gcm.cpp) to the caller, which hands the

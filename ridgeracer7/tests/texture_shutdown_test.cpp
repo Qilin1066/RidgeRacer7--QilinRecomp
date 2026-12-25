@@ -33,10 +33,10 @@ int main(int argc, char** argv) {
     auto packs = std::make_unique<rr7::TexturePacks>();
     struct Release { ~Release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); } } unblock;
     packs->configure({},root); (void)packs->update();
-    packs->dump("one.png",1,1,{0xffffffff});
+    packs->dump(rr7::pack_name(1, 1, 1),1,1,{0xffffffff});
     { std::unique_lock lock(mutex); if (!changed.wait_for(lock,5s,[] { return entered; })) return 2; }
-    packs->dump("two.png",1,1,{0xffffffff});
-    packs->dump("three.png",1,1,{0xffffffff});
+    packs->dump(rr7::pack_name(1, 1, 2),1,1,{0xffffffff});
+    packs->dump(rr7::pack_name(1, 1, 3),1,1,{0xffffffff});
     // Give shutdown time to join its blocked worker, then let the image write finish.
     std::thread release([] { std::this_thread::sleep_for(250ms); std::lock_guard lock(mutex); released = true; changed.notify_all(); });
     packs.reset(); release.join();

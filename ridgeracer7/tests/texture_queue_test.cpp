@@ -18,9 +18,12 @@ std::condition_variable changed;
 bool first_entered = false, release_first = false, barrier_entered = false, slow_entered = false, release_slow = false;
 bool dump_threw = false;
 unsigned reads = 0;
+// (Dumps, by names of the packs' form: no other is written.)
+const std::string good_name = rr7::pack_name(1, 1, 0x60d), dropped_name = rr7::pack_name(1, 1, 0xd20), failed_name = rr7::pack_name(1, 1, 0xfa1),
+                  after_failure_name = rr7::pack_name(1, 1, 0xaf7);
 std::string first_name, barrier_name;
 std::string corrupt_name;
-const std::string slow_name = "slow.png";  // (its write waits for release_slow)
+const std::string slow_name = rr7::pack_name(1, 1, 0x510);  // (its write waits for release_slow)
 std::vector<std::filesystem::path> writes;
 }
 
@@ -54,7 +57,7 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
 }
 NewPng save_new_png(const std::filesystem::path& path, uint32_t, uint32_t, const uint32_t*, std::string&) {
     std::unique_lock lock(mutex);
-    if (path.filename() == "failed.png" && !dump_threw) {
+    if (path.filename() == failed_name && !dump_threw) {
         dump_threw = true;
         throw std::filesystem::filesystem_error("the fixture's first write failed", std::make_error_code(std::errc::io_error));
     }
@@ -78,7 +81,7 @@ int main(int argc, char** argv) {
     fs::remove_all(root, ec);
     struct Cleanup { fs::path root; ~Cleanup() { std::error_code e; fs::remove_all(root,e); } } cleanup{root};
     fs::create_directories(root / "load");
-    for (unsigned i = 1; i <= 4; ++i) std::ofstream(root / "load" / rr7::pack_name(1,1,i)) << "mock image";
+    for (unsigned i = 1; i <= 4; ++i) std::ofstream(root / "load" / rr7::pack_name(1,1,i).text()) << "mock image";
 #ifdef _WIN32
     const auto unreadable_name = root / "load" / (std::wstring(1, static_cast<wchar_t>(0xd800)) + L".png");
     if (std::ofstream invalid{unreadable_name}; invalid) invalid.put('x');
@@ -87,7 +90,8 @@ int main(int argc, char** argv) {
 #endif
     first_name = rr7::pack_name(1,1,1); barrier_name = rr7::pack_name(1,1,4);
     int failures = 0;
-    rr7::TexturePacks packs;
+    rr7::TexturePacks packs(1);  // (one worker, so that what waits behind a slow file is known)
+    if (packs.workers() != 0) { ++failures; std::fprintf(stderr, "a worker was started with no pack to read\n"); }
     // This guard unblocks I/O even if an assertion fails, before joining the worker.
     struct Release { ~Release() { std::lock_guard lock(mutex); release_first = release_slow = true; changed.notify_all(); } } release;
     const auto wait_for_index = [&](const std::string& name) {
@@ -107,7 +111,7 @@ int main(int argc, char** argv) {
     }
     (void)packs.replacement(rr7::pack_name(1,1,2), false);
     (void)packs.replacement(rr7::pack_name(1,1,3), false);
-    const auto obsolete_name = rr7::pack_name(1, 1, 99);
+    const std::string obsolete_name = rr7::pack_name(1, 1, 99);
     fs::create_directories(root / "obsolete");
     std::ofstream(root / "obsolete" / obsolete_name) << "mock obsolete image";
     packs.configure(root / "obsolete", root / "dump-a"); (void)packs.update();
@@ -183,6 +187,7 @@ int main(int argc, char** argv) {
     check(winner && winner->pixels.front() == 0xffffffffu,
           "duplicate selection ignored the root file, or the corrupt file stopped the worker");
     check(!packs.ready(corrupt_name), "corrupt replacement was used for drawing");
+    check(!packs.has(corrupt_name) && packs.has(duplicate), "a replacement that can't be read is still looked for at every draw");
     const auto generation_before_dump_change = packs.generation();
     packs.configure(root / "load", root / "dump-c");
     check(packs.update() && packs.generation() != generation_before_dump_change,
@@ -190,16 +195,16 @@ int main(int argc, char** argv) {
     check(packs.ready(duplicate) && packs.replacement(duplicate, false) == winner,
           "changing only the dump path discarded a ready replacement");
     packs.dump("../outside.png", 1, 1, {0xffffffffu});
-    packs.dump("short.png", 2, 2, {0xffffffffu});
-    packs.dump("good.png", 1, 1, {0xffffffffu});
+    packs.dump(rr7::pack_name(2, 2, 0x5), 2, 2, {0xffffffffu});
+    packs.dump(good_name, 1, 1, {0xffffffffu});
     {
         std::unique_lock lock(mutex);
-        const auto wrote = [](const char* name) {
+        const auto wrote = [](const std::string& name) {
             for (const auto& path : writes) if (path == name) return true;
             return false;
         };
-        if (!changed.wait_for(lock, 5s, [&] { return wrote("good.png"); })) return 2;
-        check(!wrote("outside.png") && !wrote("short.png"), "invalid texture dump reached the image encoder");
+        if (!changed.wait_for(lock, 5s, [&] { return wrote(good_name); })) return 2;
+        check(!wrote("outside.png") && !wrote(rr7::pack_name(2, 2, 0x5)), "invalid texture dump reached the image encoder");
     }
     // A dump dropped while 64 MB waited to be written is tried again once the writer has caught up, once: its texture
     // stays cached, so it was never decoded again and never dumped.
@@ -211,9 +216,9 @@ int main(int argc, char** argv) {
         std::unique_lock lock(mutex);
         if (!changed.wait_for(lock, 5s, [] { return slow_entered; })) return 2;
     }
-    packs.dump("dropped.png", dump_width, half_backlog_height,
+    packs.dump(dropped_name, dump_width, half_backlog_height,
                std::vector<uint32_t>(size_t{dump_width} * half_backlog_height));  // 65 MiB in total exceeds the backlog
-    check(packs.dumps_dropped() && !packs.retry_dump("dropped.png") && packs.want_dump("dropped.png"),
+    check(packs.dumps_dropped() && !packs.retry_dump(dropped_name) && packs.want_dump(dropped_name),
           "a dump dropped while the writer was behind was taken as written, or tried again before it caught up");
     {
         std::unique_lock lock(mutex);
@@ -222,25 +227,25 @@ int main(int argc, char** argv) {
     }
     bool retried = false;  // (the worker takes the written job's bytes off just after the write returns)
     for (const auto until = std::chrono::steady_clock::now() + 5s; !retried && std::chrono::steady_clock::now() < until;) {
-        retried = packs.retry_dump("dropped.png");
+        retried = packs.retry_dump(dropped_name);
         if (!retried) std::this_thread::sleep_for(1ms);
     }
-    check(retried && !packs.retry_dump("dropped.png") && !packs.dumps_dropped(),
+    check(retried && !packs.retry_dump(dropped_name) && !packs.dumps_dropped(),
           "a dump dropped while the writer was behind wasn't tried again once it caught up, or was more than once");
 
-    packs.dump("failed.png", 1, 1, {0xffffffffu});
-    packs.dump("after-failure.png", 1, 1, {0xffffffffu});
+    packs.dump(failed_name, 1, 1, {0xffffffffu});
+    packs.dump(after_failure_name, 1, 1, {0xffffffffu});
     {
         std::unique_lock lock(mutex);
-        check(changed.wait_for(lock, 5s, [] { return std::ranges::find(writes, "after-failure.png") != writes.end(); }),
+        check(changed.wait_for(lock, 5s, [] { return std::find(writes.begin(), writes.end(), after_failure_name) != writes.end(); }),
               "a texture dump exception stopped subsequent writes");
     }
     packs.reload(); (void)packs.update();
-    check(packs.want_dump("failed.png"), "reload did not clear the failed dump marker");
-    packs.dump("failed.png", 1, 1, {0xffffffffu});
+    check(packs.want_dump(failed_name), "reload did not clear the failed dump marker");
+    packs.dump(failed_name, 1, 1, {0xffffffffu});
     {
         std::unique_lock lock(mutex);
-        check(changed.wait_for(lock, 5s, [] { return std::ranges::find(writes, "failed.png") != writes.end(); }),
+        check(changed.wait_for(lock, 5s, [] { return std::find(writes.begin(), writes.end(), failed_name) != writes.end(); }),
               "the failed dump did not succeed on retry");
     }
 
@@ -311,6 +316,34 @@ int main(int argc, char** argv) {
 
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();
-    check(!packs.dumping() && !packs.want_dump("retry.png"), "an unusable dump directory stayed active");
+    check(!packs.dumping() && !packs.want_dump(good_name), "an unusable dump directory stayed active");
+
+    // With another worker allowed, a slow file doesn't hold up the next one: the second is started when it is needed.
+    {
+        std::lock_guard lock(mutex);
+        first_entered = release_first = false;
+    }
+    {
+        rr7::TexturePacks two(2);
+        struct Unblock { ~Unblock() { std::lock_guard lock(mutex); release_first = true; changed.notify_all(); } } unblock;
+        two.configure(root / "load", {}); (void)two.update();
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !two.has(first_name) && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            (void)two.update();
+        }
+        check(two.workers() == 1, "one search of the folder took more than one worker");
+        (void)two.replacement(first_name, false);
+        {
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 5s, [] { return first_entered; })) return 2;
+        }
+        const auto next = rr7::pack_name(1, 1, 2);
+        (void)two.replacement(next, false);
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !two.ready(next) && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            (void)two.update();
+        }
+        check(two.ready(next) && !two.ready(first_name) && two.workers() == 2, "a replacement waited behind a slow one with a worker to spare");
+    }
     return failures ? 1 : 0;
 }

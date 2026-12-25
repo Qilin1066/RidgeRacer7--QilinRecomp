@@ -278,6 +278,9 @@ void clock_beat();
 std::recursive_timed_mutex& save_commit_lock();
 // The folder of saves on the console's hard disk, `hdd` (dev_hdd0).
 std::filesystem::path savedata_folder(const std::filesystem::path& hdd);
+// What the player should know of a save the game couldn't be given or let write (another program holds it), once each
+// time ("": nothing); from any thread. savedata.cpp.
+std::string take_save_note();
 [[noreturn]] void exit_process(int code);
 // The system ends the program itself in a few seconds (an app closed in the background): exit_process waits less.
 void little_time_left();

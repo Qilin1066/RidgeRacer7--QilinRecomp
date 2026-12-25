@@ -1,4 +1,5 @@
 #include "save_files.hpp"
+#include "held_save.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,8 +32,13 @@ std::optional<std::string> read_file(const stdfs::path& path, uint32_t offset, s
     std::error_code error;
     if (!stdfs::is_regular_file(path, error)) return std::nullopt;
     const auto close_file = [](std::FILE* file) { std::fclose(file); };
-    std::unique_ptr<std::FILE, decltype(close_file)> f(qilin::open_file(path, "rb"), close_file);
-    if (!f) return std::nullopt;
+    std::unique_ptr<std::FILE, decltype(close_file)> f(nullptr, close_file);
+    bool held = false;  // (by another program: waited for, held_save.hpp)
+    const bool opened = qilin::saves::open_waiting(path, false, &held, [&] {
+        f.reset(qilin::open_file(path, "rb"));
+        return f != nullptr;
+    });
+    if (!opened) return std::nullopt;
 #ifdef _WIN32
     if (offset && _fseeki64(f.get(), offset, SEEK_SET) != 0) return std::nullopt;
 #else

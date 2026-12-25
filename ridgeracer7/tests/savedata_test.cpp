@@ -17,8 +17,17 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
+#include "held_save.hpp"
 #include "kernel.hpp"
 #include "renderer.hpp"
 #include "save_files.hpp"
@@ -454,6 +463,56 @@ int main() {
         check(!gone && call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}) == 0x8002b402u,
               "a save missing the file the game reads is an access error, not the end of the game");
     }
+
+#if defined(_WIN32)
+    // A save another program holds (a virus scanner, a cloud folder): waited for; held for longer, an access error and
+    // never "no data", said on screen, and nothing written over it until the game has read it.
+    {
+        struct Held {
+            HANDLE file;
+            explicit Held(const stdfs::path& p) : file(CreateFileW(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+            ~Held() { release(); }
+            Held(const Held&) = delete;
+            Held& operator=(const Held&) = delete;
+            void release() {
+                if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+                file = INVALID_HANDLE_VALUE;
+            }
+        };
+        const auto folder = saves() / "BLUS30001HELD";
+        const auto load = [] { return call("cellSaveDataAutoLoad", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kLoadFile), 0}); };
+        const auto save = [] { return call("cellSaveDataAutoSave", {0, kFixedName, 0, kSetBuf, opd(kStatus), opd(kFile), 0}); };
+        put_text(kFixedName, "BLUS30001HELD");
+        payload = "the player's";
+        check(save() == 0 && load() == 0 && read_back == "the player's", "a save to hold");
+        (void)rr7::take_save_note();
+        qilin::saves::held_wait_ms = 600;
+        {
+            Held held(folder / "PARAM.SFO");
+            std::thread release([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); held.release(); });
+            const bool loaded = load() == 0 && read_back == "the player's";
+            release.join();
+            check(loaded && rr7::take_save_note().empty(), "a save held for a moment is waited for");
+        }
+        payload = "a new game's";
+        for (const char* name : {"PARAM.SFO", "DATA.BIN"}) {
+            Held held(folder / name);
+            check(load() == 0x8002b402u, "a save held for longer is an access error, not a save that isn't there");
+            check(rr7::take_save_note().find("BLUS30001HELD") != std::string::npos, "and the player is told");
+            held.release();
+            check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's", "it isn't written over before the game has read it");
+            check(!rr7::take_save_note().empty(), "which is said too");
+            check(load() == 0 && read_back == "the player's", "let go, it loads as it was");
+        }
+        check(save() == 0 && file(folder / "DATA.BIN") == "a new game's", "and is written again once read");
+        {
+            Held held(saves() / names[1] / "PARAM.SFO");
+            (void)list_load();
+            check(rr7::take_save_note().find(names[1]) != std::string::npos, "a save left out of the list as it is held is named");
+        }
+        qilin::saves::held_wait_ms = 2000;
+    }
+#endif
 
     // Every save's disk work was done with the core token given up (other guest threads ran meanwhile), and the
     // token was back before the call returned to the game.

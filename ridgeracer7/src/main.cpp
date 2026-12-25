@@ -948,6 +948,7 @@ int main(int argc, char** argv) {
                 menu.notify("", 0);
             }
         }
+        if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");

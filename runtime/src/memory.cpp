@@ -18,6 +18,12 @@ constexpr size_t kSpace = size_t{1} << 32;
 // bytes from just below 4 GiB) faults there, rather than reaching whatever of the host's lies beyond it.
 constexpr size_t kGuard = size_t{1} << 16;
 
+#if defined(__linux__)
+// Linux backs memory with 2 MiB pages where it is asked to and a whole, aligned one fits: a 512th of the page faults, and
+// of the address translations the processor must keep. (512 4 KiB pages: what x86-64's and ARM64's page tables make one.)
+constexpr size_t kHugePage = size_t{2} << 20;
+#endif
+
 size_t page_size() {
 #if defined(_WIN32)
     SYSTEM_INFO info;
@@ -33,6 +39,15 @@ size_t page_size() {
 AddressSpace::AddressSpace() {
 #if defined(_WIN32)
     base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace + kGuard, MEM_RESERVE, PAGE_NOACCESS));
+#elif defined(__linux__)
+    // (On a 2 MiB boundary, so that the guest's own such boundaries are the host's: a little more reserved, and the ends
+    // given back.)
+    void* const p = mmap(nullptr, kSpace + kGuard + kHugePage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED) return;
+    const size_t before = (kHugePage - reinterpret_cast<uintptr_t>(p) % kHugePage) % kHugePage;
+    base_ = static_cast<uint8_t*>(p) + before;
+    if (before) munmap(p, before);
+    munmap(base_ + kSpace + kGuard, kHugePage - before);
 #else
     void* p = mmap(nullptr, kSpace + kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
@@ -56,7 +71,14 @@ bool AddressSpace::commit(uint32_t address, size_t size) {
 #if defined(_WIN32)
     return VirtualAlloc(base_ + from, to - from, MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
-    return mprotect(base_ + from, to - from, PROT_READ | PROT_WRITE) == 0;
+    if (mprotect(base_ + from, to - from, PROT_READ | PROT_WRITE) != 0) return false;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // (The large pieces only, the heaps' and the RSX's memory, which are zeroed or made resident whole as they are given,
+    // so no more memory is used for it. A kernel without huge pages, or with them off, refuses or does nothing.)
+    const size_t first = (from + kHugePage - 1) & ~(kHugePage - 1), last = to & ~(kHugePage - 1);
+    if (first < last) madvise(base_ + first, last - first, MADV_HUGEPAGE);
+#endif
+    return true;
 #endif
 }
 

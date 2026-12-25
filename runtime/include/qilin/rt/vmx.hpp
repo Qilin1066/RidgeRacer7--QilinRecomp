@@ -46,8 +46,23 @@
 
 #if !defined(QILIN_VMX_PORTABLE) && (defined(__x86_64__) || defined(_M_X64))
 #include <emmintrin.h>
+#if defined(__SSSE3__) || defined(__AVX__) || (defined(_MSC_VER) && !defined(__clang__))
+#include <tmmintrin.h>
+#define QILIN_VMX_SHUFFLE 1  // (byte shuffles: the project's x86-64 baseline, cmake/toolchain.cmake)
+#endif
 #if defined(__FMA__) || defined(__AVX2__)
+// (Clang has the multiply-add as a builtin, without the header, which is slow to read and read by every lifted file.)
+#if defined(__clang__) && defined(__has_builtin)
+#if __has_builtin(__builtin_elementwise_fma)
+#define QILIN_VMX_FMA(a, b, c) __builtin_elementwise_fma(a, b, c)
+#define QILIN_VMX_FMS(a, b, c) __builtin_elementwise_fma(a, b, -(c))  // (as its immintrin.h has _mm_fmsub_ps)
+#endif
+#endif
+#ifndef QILIN_VMX_FMA
 #include <immintrin.h>
+#define QILIN_VMX_FMA(a, b, c) _mm_fmadd_ps(a, b, c)
+#define QILIN_VMX_FMS(a, b, c) _mm_fmsub_ps(a, b, c)
+#endif
 #endif
 #define QILIN_VMX_SSE 1
 #elif !defined(QILIN_VMX_PORTABLE) && (defined(__aarch64__) || defined(_M_ARM64))
@@ -67,6 +82,27 @@ QILIN_INLINE void set_byte(Vec& v, unsigned i, unsigned b) {
 }
 
 // ---- memory: lvx and stvx ignore the low four bits of the address ----
+// (A whole vector at once where the host can shuffle bytes: the four words, each swapped.)
+#if QILIN_VMX_SHUFFLE
+QILIN_INLINE __m128i swapped_words(__m128i x) { return _mm_shuffle_epi8(x, _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3)); }
+QILIN_INLINE __m128i si(const Vec& v) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v.w)); }
+QILIN_INLINE Vec vec_of(__m128i x) {
+    Vec r;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(r.w), x);
+    return r;
+}
+QILIN_INLINE Vec lvx(const uint8_t* m, uint32_t ea) { return vec_of(swapped_words(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m + (ea & ~15u))))); }
+QILIN_INLINE void stvx(uint8_t* m, uint32_t ea, const Vec& v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(m + (ea & ~15u)), swapped_words(si(v))); }
+#elif QILIN_VMX_NEON
+QILIN_INLINE uint8x16_t bytes_of(const Vec& v) { return vreinterpretq_u8_u32(vld1q_u32(v.w)); }
+QILIN_INLINE Vec vec_of(uint8x16_t x) {
+    Vec r;
+    vst1q_u32(r.w, vreinterpretq_u32_u8(x));
+    return r;
+}
+QILIN_INLINE Vec lvx(const uint8_t* m, uint32_t ea) { return vec_of(vrev32q_u8(vld1q_u8(m + (ea & ~15u)))); }
+QILIN_INLINE void stvx(uint8_t* m, uint32_t ea, const Vec& v) { vst1q_u8(m + (ea & ~15u), vrev32q_u8(bytes_of(v))); }
+#else
 QILIN_INLINE Vec lvx(const uint8_t* m, uint32_t ea) {
     ea &= ~15u;
     return {{static_cast<uint32_t>(read32(m, ea)), static_cast<uint32_t>(read32(m, ea + 4)), static_cast<uint32_t>(read32(m, ea + 8)),
@@ -76,17 +112,15 @@ QILIN_INLINE void stvx(uint8_t* m, uint32_t ea, const Vec& v) {
     ea &= ~15u;
     for (unsigned i = 0; i < 4; ++i) write32(m, ea + 4 * i, v.w[i]);
 }
-// The permute controls for unaligned access: sixteen consecutive byte numbers, from the address's low four bits.
-inline Vec lvsl(uint32_t ea) {
-    Vec r{};
-    for (unsigned i = 0; i < 16; ++i) set_byte(r, i, (ea & 15) + i);
-    return r;
+#endif
+// The permute controls for unaligned access: sixteen consecutive byte numbers, from the address's low four bits (at
+// most 31 each, so four are added in one word without a carry between them).
+QILIN_INLINE Vec consecutive(uint32_t first) {
+    const uint32_t w = 0x00010203u + 0x01010101u * first;
+    return {{w, w + 0x04040404u, w + 0x08080808u, w + 0x0C0C0C0Cu}};
 }
-inline Vec lvsr(uint32_t ea) {
-    Vec r{};
-    for (unsigned i = 0; i < 16; ++i) set_byte(r, i, 16 - (ea & 15) + i);
-    return r;
-}
+QILIN_INLINE Vec lvsl(uint32_t ea) { return consecutive(ea & 15); }
+QILIN_INLINE Vec lvsr(uint32_t ea) { return consecutive(16 - (ea & 15)); }
 
 // ---- logical, select, permute, shift, merge, splat ----
 QILIN_INLINE Vec vand(const Vec& a, const Vec& b) { return {{a.w[0] & b.w[0], a.w[1] & b.w[1], a.w[2] & b.w[2], a.w[3] & b.w[3]}}; }
@@ -101,7 +135,7 @@ QILIN_INLINE Vec vsel(const Vec& a, const Vec& b, const Vec& c) {
     return r;
 }
 // Each byte chosen from the 32 of a and b by the low five bits of c's byte.
-inline Vec vperm(const Vec& a, const Vec& b, const Vec& c) {
+inline Vec vperm_bytes(const Vec& a, const Vec& b, const Vec& c) {
     uint8_t from[32] = {};
     for (unsigned i = 0; i < 4; ++i) {
         const uint32_t x = std::byteswap(a.w[i]), y = std::byteswap(b.w[i]);
@@ -116,6 +150,23 @@ inline Vec vperm(const Vec& a, const Vec& b, const Vec& c) {
     }
     return r;
 }
+// (The guest's byte n is the host's n ^ 3 of a vector, words being host integers; so is each control's place.)
+#if QILIN_VMX_SHUFFLE
+QILIN_INLINE Vec vperm(const Vec& a, const Vec& b, const Vec& c) {
+    const __m128i pick = _mm_xor_si128(_mm_and_si128(si(c), _mm_set1_epi8(31)), _mm_set1_epi8(3));  // 0 to 15 from a, 16 to 31 from b
+    // With 0x70 added, a byte number of 16 or more has its top bit set, for which the shuffle gives zero.
+    const __m128i from_a = _mm_shuffle_epi8(si(a), _mm_add_epi8(pick, _mm_set1_epi8(0x70)));
+    const __m128i from_b = _mm_shuffle_epi8(si(b), _mm_add_epi8(_mm_xor_si128(pick, _mm_set1_epi8(16)), _mm_set1_epi8(0x70)));
+    return vec_of(_mm_or_si128(from_a, from_b));
+}
+#elif QILIN_VMX_NEON
+QILIN_INLINE Vec vperm(const Vec& a, const Vec& b, const Vec& c) {
+    const uint8x16x2_t from = {{bytes_of(a), bytes_of(b)}};
+    return vec_of(vqtbl2q_u8(from, veorq_u8(vandq_u8(bytes_of(c), vdupq_n_u8(31)), vdupq_n_u8(3))));
+}
+#else
+QILIN_INLINE Vec vperm(const Vec& a, const Vec& b, const Vec& c) { return vperm_bytes(a, b, c); }
+#endif
 // Sixteen bytes of a and b end to end, from byte `shift` (0 to 15): whole words, and the bytes between two.
 QILIN_INLINE Vec vsldoi(const Vec& a, const Vec& b, unsigned shift) {
     const uint32_t w[8] = {a.w[0], a.w[1], a.w[2], a.w[3], b.w[0], b.w[1], b.w[2], b.w[3]};
@@ -394,8 +445,8 @@ QILIN_INLINE Vec vec(__m128 x) {
 QILIN_INLINE Vec vaddfp(const Vec& a, const Vec& b) { return vec(_mm_add_ps(ps(a), ps(b))); }
 QILIN_INLINE Vec vsubfp(const Vec& a, const Vec& b) { return vec(_mm_sub_ps(ps(a), ps(b))); }
 #if defined(__FMA__) || defined(__AVX2__)
-QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(_mm_fmadd_ps(ps(a), ps(c), ps(b))); }
-QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(_mm_xor_ps(_mm_fmsub_ps(ps(a), ps(c), ps(b)), _mm_set1_ps(-0.0f))); }
+QILIN_INLINE Vec vmaddfp(const Vec& a, const Vec& c, const Vec& b) { return vec(QILIN_VMX_FMA(ps(a), ps(c), ps(b))); }
+QILIN_INLINE Vec vnmsubfp(const Vec& a, const Vec& c, const Vec& b) { return vec(_mm_xor_ps(QILIN_VMX_FMS(ps(a), ps(c), ps(b)), _mm_set1_ps(-0.0f))); }
 #else
 // a * c + b (or minus) in doubles, two elements at a time: the product is exact, the sum rounded twice.
 QILIN_INLINE __m128 fused(__m128 a, __m128 c, __m128 b, bool subtract) {

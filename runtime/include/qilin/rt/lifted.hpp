@@ -13,11 +13,6 @@
 
 namespace qilin::rt {
 
-struct LiftedFunction {
-    uint32_t address;
-    GuestFn fn;
-};
-
 extern const LiftedFunction kLiftedFunctions[];  // in address order
 extern const size_t kLiftedFunctionCount;
 extern const char kLiftedFrom[];  // the SHA-256 of the program they were lifted from

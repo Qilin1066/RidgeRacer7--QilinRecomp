@@ -31,6 +31,13 @@ public:
             if (a % 4 || a < first_ || (i && a <= functions[i - 1].address)) fatal("the lifted functions' table is out of order or misaligned at %08x", a);
             slots_[(a - first_) / 4] = static_cast<uint16_t>(i);
         }
+        g_calls = {first_, static_cast<uint32_t>(slots_.size()), slots_.data(), functions_.data()};
+    }
+    // (Lifted code finds the last one made by g_calls: cpu.hpp's call_through. Made before the game's threads start.)
+    FunctionIndex(FunctionIndex&&) = default;
+    FunctionIndex& operator=(FunctionIndex&&) = default;
+    ~FunctionIndex() {
+        if (!slots_.empty() && g_calls.slots == slots_.data()) g_calls = {};
     }
     // The function starting at `address`, or nullptr.
     GuestFn find(uint32_t address) const {
@@ -41,7 +48,7 @@ public:
     }
 
 private:
-    static constexpr uint16_t kNone = 0xFFFF;
+    static constexpr uint16_t kNone = CallTable::kNone;
     std::span<const LiftedFunction> functions_;
     std::vector<uint16_t> slots_;
     uint32_t first_ = 0;

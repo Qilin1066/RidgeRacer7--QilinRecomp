@@ -73,7 +73,7 @@ void test_lift_dataflow() {
     const std::string after = lifted({0x2f830000, bl(0x10004), 0x419e0008, 0x38800001, 0x4e800020});
     CHECK(has(after, "(cr7 & 2u)") && !has(after, "k7a"));
     const std::string pc_link = lifted({0x7c0802a6, 0x48000005, 0x42000005, 0x7c6802a6, 0x7c0803a6, 0x4e800020});
-    CHECK(has(pc_link, "lr = 0x000000000001000Cull") && has(pc_link, "ctr -= 1ull"));
+    CHECK(has(pc_link, "lr = 0x1000Cull") && has(pc_link, "ctr -= 1ull"));
     // Fields set by different kinds of compare on two paths (signed, unsigned) can't be read either way.
     const std::string mixed = lifted({0x2f830000, 0x419e000c, 0x2b830005, 0x60000000, 0x419d0008, 0x38c00003, 0x4e800020});
     CHECK(has(mixed, "(cr7 & 4u)"));
@@ -1769,7 +1769,13 @@ void test_lift_effects() {
     CHECK(effects.size() == 4);
     CHECK(effects.at(0x10200).reads == slots({3}) && effects.at(0x10200).writes == slots({5}));
     CHECK(effects.at(0x10100).reads == slots({3}) && effects.at(0x10100).writes == slots({5, kLr}));  // (bl sets LR)
-    CHECK(effects.at(0x10300).reads.all() && effects.at(0x10300).writes.all());                        // a system call: everything
+    // A system call may write everything, always writes nothing known, and reads the arguments, its number, and what a
+    // function called through a register may (here r3, which the arguments have already).
+    CHECK(effects.at(0x10300).writes.all() && effects.at(0x10300).always.none() && effects.at(0x10300).reads[3] && effects.at(0x10300).reads[10] &&
+          effects.at(0x10300).reads[11] && effects.at(0x10300).reads[1] && !effects.at(0x10300).reads[20]);
+    CHECK(effects.unknown_reads[11] && !effects.unknown_reads[0] && effects.at(0x10100).always == slots({5, kLr}));
+    // What is read after a return: the runtime's part (abi_after_return) for all; the leaf's r5 by nobody.
+    CHECK(effects.at(0x10200).after[3] && effects.at(0x10200).after[31] && !effects.at(0x10200).after[5] && !effects.at(0x10200).after[0]);
     CHECK(effects.at(0x10400).reads == slots({3}) && effects.at(0x10400).writes == slots({5, kLr}));
     // A call to a function not among them: everything.
     const EffectsTable alone = register_effects({input(0x10100, {0x48000101, 0x4e800020})});
@@ -1782,10 +1788,87 @@ void test_lift_effects() {
     CHECK(narrowed.ok && narrowed.narrowed == 1);
     CHECK(has(narrowed.code, "c.r[3] = r3;  fn_00010200(c); r5 = c.r[5]; ") && has(narrowed.code, "c.r[4] = r4;") && has(narrowed.code, "c.lr = lr;"));
     CHECK(!has(narrowed.code, "r4 = c.r[4];") || has(narrowed.code, "uint64_t r4 = c.r[4];"));
+    // At the return r5 and r6 are nobody's (the caller isn't among the program: everything is written back, r6 too).
+    CHECK(has(narrowed.code, "c.r[6] = r6;"));
+    // In the program: a register read after the call by one caller is written back at the leaf's return, one that is
+    // written first (or never read) isn't.
+    std::vector<LiftInput> whole = {
+        input(0x10200, {0x38a30001, 0x38c30002, 0x38e30003, 0x4e800020}),              // leaf: r5, r6 and r7 from r3; blr
+        input(0x10000, {0x48000201, 0x38650000, 0x38c00000, 0x7c673214, 0x4e800020}),  // bl leaf; mr r3,r5; li r6,0; add r3,r7,r6; blr
+    };
+    whole[0].called_from_outside = false;
+    const EffectsTable seen = register_effects(whole);
+    whole[0].effects = whole[1].effects = &seen;
+    const Lifted leaf = lift(whole[0]);
+    CHECK(leaf.ok && has(leaf.code, "c.r[5] = r5;") && !has(leaf.code, "c.r[6] = r6;") && has(leaf.code, "c.r[7] = r7;"));
+    // A register the callee may write or may leave (written on one path) is in the Cpu before the call if it is read
+    // after it; one it always writes isn't.
+    std::vector<LiftInput> perhaps = {
+        input(0x10200, {0x2f830000, 0x419e0008, 0x38a00001, 0x38c00001, 0x4e800020}),  // cmpwi cr7,r3,0; beq +8; li r5,1; li r6,1; blr
+        input(0x10000, {0x38a00007, 0x38c00007, 0x480001f9, 0x7c653214, 0x4e800020}),  // li r5,7; li r6,7; bl leaf; add r3,r5,r6; blr
+    };
+    const EffectsTable table = register_effects(perhaps);
+    perhaps[1].effects = &table;
+    const Lifted before = lift(perhaps[1]);
+    CHECK(before.ok && has(before.code, "c.r[5] = r5;") && !has(before.code, "c.r[6] = r6;"));
     // Without the effects (or with --registers), the call syncs everything.
     caller.effects = nullptr;
     const Lifted full = lift(caller);
     CHECK(full.ok && full.narrowed == 0 && has(full.code, "fn_00010200(c); r3 = c.r[3]; r4 = c.r[4]; r5 = c.r[5]; r6 = c.r[6]; lr = c.lr;"));
+}
+
+// The lifted text of memory accesses, rotates, loops and calls through a register.
+void test_lift_text() {
+    const auto lifted = [](std::vector<uint32_t> words) {
+        LiftInput in;
+        in.start = 0x10000;
+        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(0x10000 + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
+        in.is_function = [](uint32_t a) { return a == 0x10100; };
+        const Lifted l = lift(in);
+        CHECK(l.ok);
+        return l.code;
+    };
+    const auto has = [](const std::string& text, std::string_view what) { return text.find(what) != std::string::npos; };
+    constexpr uint32_t kBlr = 0x4e800020;
+    // A displacement apart from its base; an update form moves the base afterwards; (0) is an address of its own.
+    const std::string memory = lifted({0x80640010, 0xf821ff71, 0x94a6fffc, 0xc0240008, 0x80600010, 0x7c64282e, kBlr});
+    CHECK(has(memory, "r3 = read32(m, r4, 16);") && has(memory, "write64(m, r1, -144, r1); r1 = r1 - 144ull;"));
+    CHECK(has(memory, "write32(m, r6, -4, r5); r6 = r6 - 4ull;") && has(memory, "read32(m, r4, 8)") && has(memory, "read32(m, static_cast<uint32_t>(0x10ull))"));
+    // Rotates: a shift where nothing that came round is kept (slwi, srwi, clrlwi; sldi, srdi, clrldi), else a rotate.
+    const std::string words = lifted({0x5464103a, 0x5465f0be, 0x546604fe, 0x5467801e, 0x5468f03e, kBlr});
+    CHECK(has(words, "r4 = (r3 << 2) & 0xFFFFFFFCull;") && has(words, "r6 = r3 & 0x1FFFull;"));
+    CHECK(has(words, "r5 = (r3 >> 2) & 0x3FFFFFFFull;") || has(words, "static_cast<uint32_t>(r3) >> 2"));
+    const std::string doubles = lifted({0x786407c6, 0x78650022, 0x78660020, 0x78670000, kBlr});
+    CHECK(has(doubles, "r4 = r3 << 32;") && has(doubles, "r6 = r3 & 0xFFFFFFFFull;") && has(doubles, "r5 = r3 >> 32;"));
+    // A loop that only CTR ends is no wait for another thread: no fence. One that memory may end has it; so has one
+    // with a call in it.
+    constexpr uint32_t kMtctr = 0x7c6903a6, kLoad = 0x80a40000;
+    const std::string_view fence = "atomic_signal_fence";
+    CHECK(!has(lifted({kMtctr, kLoad, 0x4200fffc, kBlr}), fence));                         // lwz; bdnz
+    CHECK(has(lifted({kLoad, 0x2f850000, 0x419efff8, kBlr}), fence));                      // lwz; cmpwi cr7,r5,0; beq cr7
+    CHECK(has(lifted({kMtctr, 0x480000fd, 0x4200fffc, kBlr}), fence));                     // bl; bdnz
+    CHECK(has(lifted({kMtctr, kLoad, kMtctr, 0x4200fff8, kBlr}), fence));                  // CTR set again each time
+    CHECK(has(lifted({0x4e800421, kBlr}), "call_through(c, static_cast<uint32_t>(ctr) & ~3u);"));  // bctrl
+}
+
+// Small functions copied in place of their calls (LiftInput::copies): on the caller's locals, a return going on after
+// the call, a tail call's copy returning for the caller.
+void test_lift_copies() {
+    const auto has = [](const std::string& text, std::string_view what) { return text.find(what) != std::string::npos; };
+    LiftInput in;
+    in.start = 0x10000;
+    in.is_function = [](uint32_t a) { return a == 0x10100; };
+    const auto add = [&](uint32_t at, std::vector<uint32_t> words) {
+        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(at + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
+    };
+    add(0x10000, {0x38600001, 0x480000fd, 0x38840001, 0x480000f4});     // li r3,1; bl leaf; addi r4,r4,1; b leaf
+    add(kCopies, {0x2f830000, 0x4d9e0020, 0x38a30001, 0x4e800020});     // leaf: cmpwi cr7,r3,0; beqlr cr7; addi r5,r3,1; blr
+    add(kCopies + 0x14, {0x2f830000, 0x4d9e0020, 0x38a30001, 0x4e800020});
+    in.copies = {{0x10004, kCopies, 0x10100, 0x10, 0x10008}, {0x1000c, kCopies + 0x14, 0x10100, 0x10, 0}};
+    const Lifted l = lift(in);
+    CHECK(l.ok && !has(l.code, "fn_00010100"));
+    CHECK(has(l.code, "lr = 0x10008ull; goto L_80000000;") && has(l.code, "{ goto L_00010008; }") && has(l.code, "    goto L_80000014;\n"));
+    CHECK(has(l.code, "L_80000014:") && has(l.code, "return; }") && has(l.code, "c.r[5] = r5;"));
 }
 
 void test_lift_exceptions() {
@@ -1827,6 +1910,8 @@ void test_lift_exceptions() {
 
 int main(int argc, char** argv) {
     test_lift_effects();
+    test_lift_text();
+    test_lift_copies();
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();

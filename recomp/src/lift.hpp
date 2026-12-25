@@ -35,12 +35,44 @@ namespace qilin {
 inline constexpr size_t kRegisterSlots = 109;
 struct RegisterEffects {
     std::bitset<kRegisterSlots> reads, writes;
+    std::bitset<kRegisterSlots> always;  // written on every way through the function to its return
+    std::bitset<kRegisterSlots> after;   // what may be read, once it has returned, before it is written again: all it writes back there
 };
-using EffectsTable = std::unordered_map<uint32_t, RegisterEffects>;
+struct EffectsTable : std::unordered_map<uint32_t, RegisterEffects> {
+    // What a call whose target isn't known (through a register, a system call, a hook) may read: whatever a function
+    // that can be called so may read, and the ABI's arguments, for the runtime's own functions.
+    std::bitset<kRegisterSlots> unknown_reads;
+    std::bitset<kRegisterSlots> unknown_after;  // what may be read after such a call returns
+    std::bitset<kRegisterSlots> pad_reads;      // what any landing pad may read: what a throw must leave in the Cpu
+};
+
+// A small function's instructions copied into its caller (lift_input), in place of the call: on the caller's own
+// locals, with nothing written back or read again. They lie in LiftInput::insns at addresses of their own, from
+// kCopies up, past any code's.
+inline constexpr uint32_t kCopies = 0x80000000u;
+// The largest function copied so. A function that is lifted in a way of its own (native_copy, host_before,
+// rr7_distance_loads: main.cpp) must be larger, or its copies would be lifted plainly.
+inline constexpr uint32_t kCopyWords = 24;
+struct InlineCopy {
+    uint32_t call = 0;  // the bl (or b) it stands for, as an address of `insns`
+    uint32_t at = 0;    // its first instruction, likewise
+    uint32_t of = 0;    // the function's own address
+    uint32_t size = 0;  // its length in bytes
+    uint32_t back = 0;  // where its return goes on, or 0: out of the function it was copied into (a tail call's copy)
+};
+
+// A function the runtime has a host version of (qilin/rt/<header>, called as qilin::rt::<function>(Cpu&)): that runs
+// first, and where it returns false the lifted body does the rest. It may read r3 to r10 and what the lifted body
+// reads, and may leave registers as they were that the body would write: main.cpp checks that no caller reads one.
+struct NativeBody {
+    const char* header = nullptr;
+    const char* function = nullptr;
+};
 
 struct LiftInput {
     uint32_t start = 0;
     std::vector<std::pair<uint32_t, ppu::Insn>> insns;  // the instructions reached, by address
+    std::vector<InlineCopy> copies;                     // by `at`
     std::vector<JumpTable> tables;
     std::vector<uint32_t> landing_pads;         // where the guest's unwinder enters the function (nothing in it branches there)
     uint32_t falls_into = 0;                    // the next function, if execution runs into it
@@ -50,10 +82,14 @@ struct LiftInput {
     // The program's functions' effects (register_effects): a call to one of them writes back and reads again only what
     // it may read or write. Without (or with keep_registers), every call syncs every register.
     const EffectsTable* effects = nullptr;
+    // May be called through a register or by the runtime, after which anything the ABI keeps or returns may be read
+    // (register_effects). false only where every caller is among the functions given to it.
+    bool called_from_outside = true;
     bool rr7_camera_update = false;
     // The C library's memcpy (recognised by its bytes: main.cpp's cmd_lift): lifted as a call of the host's
     // (qilin/rt/native_calls.hpp), the lifted body kept for a call whose two ranges overlap.
     bool native_copy = false;
+    NativeBody native;  // any other such function's
     std::vector<uint32_t> rr7_distance_loads;
     // Host code run before the instruction at an address (main.cpp's heap index): put in after the lifter's own passes
     // over the text, so it may only set locals the lifted code has already written there (and writes again on every
@@ -79,14 +115,17 @@ bool in_slice(const ppu::Insn& in, std::string* why = nullptr);
 
 Lifted lift(const LiftInput& f);
 
-// The input for one of Cfg's functions.
+// The input for one of Cfg's functions, with the small functions it calls copied into it.
 LiftInput lift_input(const Cfg& cfg, const Function& f);
 
 // Every function's effects over the whole program, to a fixed point over its calls. A function that may call through a
-// register, call the system, call a hook, throw (__builtin_eh_return's epilogue), or that has landing pads, or that
-// calls a function not among `functions` or not lifted, may read and write everything. (A trap doesn't come back:
-// what it would read is nobody's.) Functions that aren't lifted have no entry.
-EffectsTable register_effects(const std::vector<LiftInput>& functions);
+// register, call the system or a hook, or throw (__builtin_eh_return's epilogue) may write everything, and reads there
+// what any function called so, or any landing pad, may read; one that calls a function not among `functions` or not
+// lifted may read and write everything. (A trap doesn't come back: what it would read is nobody's.) Functions that
+// aren't lifted have no entry. `after_outside`: what may be read after a function called from outside returns to
+// something not among `functions` (the runtime); by default the ABI's kept registers and results.
+std::bitset<kRegisterSlots> abi_after_return();
+EffectsTable register_effects(const std::vector<LiftInput>& functions, const std::bitset<kRegisterSlots>& after_outside = abi_after_return());
 
 // Each call of `of` (a function lifted as the host's own, lift.hpp's native_copy) and what follows it reading of the
 // `watched` registers (those its lifted body would change and the host's leaves as they were) before writing them:

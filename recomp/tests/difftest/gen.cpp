@@ -8,6 +8,7 @@
 //
 //   qilin_difftest_gen <out.cpp> [cases-per-instruction]
 #include <algorithm>
+#include <bitset>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -75,7 +76,10 @@ struct Out {
             in.is_function = [starts](uint32_t a) { return std::ranges::find(starts, a) != starts.end(); };
             inputs.push_back(std::move(in));
         }
-        const EffectsTable effects = register_effects(inputs);
+        // (Everything the entry leaves is compared with the reference, so all of it is read after its return; the others are
+        // called by it alone.)
+        for (size_t i = 1; i < inputs.size(); ++i) inputs[i].called_from_outside = false;
+        const EffectsTable effects = register_effects(inputs, ~std::bitset<kRegisterSlots>{});
         // Callees first: each is declared before what calls it.
         for (size_t i = inputs.size(); i-- > 0;) {
             inputs[i].effects = &effects;
@@ -146,6 +150,34 @@ const uint32_t kEhWords[] = {
     0x7c215214, 0x4e800020,              // add r1,r1,r10; blr: __builtin_eh_return's epilogue
 };
 
+// .eh_frame at `at` in the file and `address` in the program: a CIE ("zLR": exception tables' addresses absolute, 4 bytes;
+// code addresses relative, 8) and an entry for each function: its start, its length and its exception table or 0.
+struct Frame {
+    uint32_t start, size, table;
+};
+size_t put_frames(elfb::Bytes& b, size_t at, uint32_t address, const std::vector<Frame>& frames) {
+    using namespace elfb;
+    put_be32(b, at, 0x10);
+    b[at + 8] = 1;
+    put_text(b, at + 9, std::string_view("zLR", 4));
+    b[at + 13] = 4;
+    b[at + 14] = 0x78;
+    b[at + 15] = 65;
+    b[at + 16] = 2;
+    b[at + 17] = 0x03;
+    b[at + 18] = 0x14;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        const size_t f = 0x14 + 0x20 * i;
+        put_be32(b, at + f, 0x1c);
+        put_be32(b, at + f + 4, static_cast<uint32_t>(f + 4));
+        put_be64(b, at + f + 8, uint64_t{frames[i].start} - (address + f + 8));
+        put_be64(b, at + f + 16, frames[i].size);
+        b[at + f + 24] = 4;
+        put_be32(b, at + f + 25, frames[i].table);
+    }
+    return 0x14 + 0x20 * frames.size() + 4;
+}
+
 // Writes the program's functions (declarations first), and its words for the reference, into `out`.
 bool eh_program(std::string& functions, std::string& data) {
     using namespace elfb;
@@ -156,27 +188,8 @@ bool eh_program(std::string& functions, std::string& data) {
     const auto file = [](uint32_t address) { return kTextAt + (address - kText); };
     for (size_t i = 0; i < std::size(kEhWords); ++i) put_be32(b, file(kEhA) + 4 * i, kEhWords[i]);
     put_section(b, 4, 0, 1, 6, kEhA, file(kEhA), sizeof kEhWords);
-    // .eh_frame: a CIE ("zLR": exception tables' addresses absolute, 4 bytes; code addresses relative, 8), three FDEs.
     const size_t eh = file(kEhFrame);
-    put_be32(b, eh, 0x10);
-    b[eh + 8] = 1;
-    put_text(b, eh + 9, std::string_view("zLR", 4));
-    b[eh + 13] = 4;
-    b[eh + 14] = 0x78;
-    b[eh + 15] = 65;
-    b[eh + 16] = 2;
-    b[eh + 17] = 0x03;
-    b[eh + 18] = 0x14;
-    const std::pair<uint32_t, uint32_t> fdes[] = {{kEhA, 0x60}, {kEhB, 0x24}, {kEhU, 0x38}};
-    for (size_t i = 0; i < 3; ++i) {
-        const size_t at = 0x14 + 0x20 * i;
-        put_be32(b, eh + at, 0x1c);
-        put_be32(b, eh + at + 4, static_cast<uint32_t>(at + 4));
-        put_be64(b, eh + at + 8, uint64_t{fdes[i].first} - (kEhFrame + at + 8));
-        put_be64(b, eh + at + 16, fdes[i].second);
-        b[eh + at + 24] = 4;
-        put_be32(b, eh + at + 25, i == 0 ? kEhTable : 0);
-    }
+    if (put_frames(b, eh, kEhFrame, {{kEhA, 0x60, kEhTable}, {kEhB, 0x24, 0}, {kEhU, 0x38, 0}}) != 0x78) return false;
     put_section(b, 5, 0, 1, 2, kEhFrame, eh, 0x78);
     // A's exception table: both calls land at the pad.
     const uint8_t table[] = {0xff, 0xff, 0x01, 8, 0x24, 4, 0x54, 0, 0x3c, 4, 0x54, 0};
@@ -194,12 +207,19 @@ bool eh_program(std::string& functions, std::string& data) {
         return false;
     }
     std::string code;
+    std::vector<LiftInput> inputs;
     for (const uint32_t start : {kEhA, kEhB, kEhU}) {
         if (!cfg->functions().contains(start)) {
             std::println(stderr, "difftest_gen: the unwinding program has no function at {:08x}", start);
             return false;
         }
-        const Lifted l = lift(lift_input(*cfg, cfg->functions().at(start)));
+        inputs.push_back(lift_input(*cfg, cfg->functions().at(start)));
+    }
+    const EffectsTable effects = register_effects(inputs, ~std::bitset<kRegisterSlots>{});
+    for (LiftInput& input : inputs) {
+        const uint32_t start = input.start;
+        input.effects = &effects;
+        const Lifted l = lift(input);
         const bool shaped = start == kEhA ? l.catches && cfg->functions().at(start).landing_pads == std::vector<uint32_t>{kEhPad}
                                           : !l.catches && l.eh_returns == (start == kEhU ? 1u : 0u);
         if (!l.ok || !shaped) {
@@ -434,6 +454,156 @@ bool add_call_programs(Out& out, std::mt19937& rng, int count, size_t& narrowed)
     return ok;
 }
 
+// ---- programs of three functions found by the control-flow pass, the small ones copied into their callers ----
+// As the game's are lifted (lift_input): main calls mid and leaf, both small enough to be copied in place of their calls,
+// leaf into mid's copy too. Between them they have what a copy must get right: returns in the middle, conditional ones,
+// tail calls and conditional tail calls, a link register saved and put back, calls that may not happen (which stay
+// calls); and main has loops counted down by CTR, their bodies calling or not.
+bool add_copied_programs(Out& out, std::mt19937& rng, size_t& copies) {
+    using namespace elfb;
+    constexpr uint32_t kCode = kText + 0x1000, kStride = 0x100, kMid = 0xa0, kLeaf = 0xd0, kPrograms = 110, kFrames = kText + 0xd000;
+    const std::vector<const ppu::Spec*> pool = program_pool();
+    Bytes b = make_elf();
+    b.resize(0x10000);
+    put_be16(b, 60, 6);
+    put_segment(b, 0, 1, 5, kTextAt, kText, 0xfc00, 0xfc00, 0x10000);
+    std::vector<Frame> frames;
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> programs;
+    const auto bits = [&] { return ((rng() % 2 ? 12u : 4u) << 21) | (static_cast<uint32_t>(rng() % 32) << 16); };  // BO (true, false) and BI
+    const auto to = [](uint32_t op, uint32_t mask, uint32_t from, uint32_t target) { return op | ((target - from) & mask); };
+    constexpr uint32_t kB = 0x48000000u, kBc = 16u << 26, kBclr = (19u << 26) | (16u << 1);
+    for (uint32_t p = 0; p < kPrograms; ++p) {
+        const uint32_t main_at = kCode + kStride * p, mid_at = main_at + kMid, leaf_at = main_at + kLeaf;
+        std::vector<unsigned> set;
+        for (unsigned i = 0; i < 6; ++i) set.push_back(3 + static_cast<unsigned>(rng() % 28));
+        const auto word = [&] { return rng() % 5 == 0 ? (memory_word(rng) & ~(31u << 21)) | (set[rng() % set.size()] << 21) : word_in(rng, pool, set); };
+        std::vector<uint32_t> leaf, mid, main;
+        // leaf: words, perhaps a return in the middle and a branch over some of them.
+        const unsigned size = static_cast<unsigned>(rng() % 5);
+        for (unsigned i = 0; i < size; ++i) leaf.push_back(word());
+        if (rng() % 2) leaf.push_back(kBclr | bits()), leaf.push_back(word());
+        if (rng() % 2) leaf.push_back(kBc | bits() | 8u), leaf.push_back(word());
+        leaf.push_back(kBlr);
+        // mid: saves the link register and calls leaf; or goes on to it as a tail call, always or on a condition.
+        const auto here = [](uint32_t at, const std::vector<uint32_t>& words) { return at + 4 * static_cast<uint32_t>(words.size()); };
+        switch (rng() % 4) {
+        case 0:
+            mid = {0x7fe802a6u, word()};  // mflr r31
+            mid.push_back(to(kB | 1u, 0x03fffffcu, here(mid_at, mid), leaf_at));
+            mid.insert(mid.end(), {word(), 0x7fe803a6u, kBlr});  // mtlr r31
+            break;
+        case 1:
+            mid = {word(), word()};
+            mid.push_back(to(kB, 0x03fffffcu, here(mid_at, mid), leaf_at));
+            break;
+        case 2:
+            mid = {word()};
+            mid.push_back(to(kBc | bits(), 0xfffcu, here(mid_at, mid), leaf_at));
+            mid.insert(mid.end(), {word(), kBlr});
+            break;
+        default:
+            mid = {word(), kBclr | bits(), word()};
+            mid.push_back(to(kB, 0x03fffffcu, here(mid_at, mid), leaf_at));
+            break;
+        }
+        main.push_back(0x7c0802a6u);  // mflr r0
+        const auto call = [&] {
+            const uint32_t callee = rng() % 2 ? mid_at : leaf_at;
+            main.push_back(rng() % 4 == 0 ? to(kBc | bits() | 1u, 0xfffcu, here(main_at, main), callee) : to(kB | 1u, 0x03fffffcu, here(main_at, main), callee));
+        };
+        const auto plain = [&] {
+            if (rng() % 3 == 0) main.push_back(memory_word(rng));
+            else main.push_back(program_word(rng, pool));
+        };
+        for (unsigned part = 0; part < 4; ++part) {
+            switch (rng() % 4) {
+            case 0: {  // a loop of a few rounds
+                main.push_back(0x3bc00000u | static_cast<uint32_t>(1 + rng() % 5));  // li r30
+                main.push_back(0x7fc903a6u);                                          // mtctr r30
+                const uint32_t head = here(main_at, main);
+                plain();
+                if (rng() % 2) call();
+                if (rng() % 2) plain();
+                main.push_back(to(kBc | (16u << 21), 0xfffcu, here(main_at, main), head));  // bdnz
+                break;
+            }
+            case 1:  // over an instruction and a call
+                main.push_back(kBc | bits() | 12u);
+                plain();
+                call();
+                break;
+            case 2: plain(); break;
+            default: call(); break;
+            }
+            plain();
+        }
+        main.push_back(0x7c0803a6u);  // mtlr r0
+        if (rng() % 3 == 0) main.push_back(to(kBc | bits(), 0xfffcu, here(main_at, main), rng() % 2 ? mid_at : leaf_at));
+        main.push_back(rng() % 3 == 0 ? to(kB, 0x03fffffcu, here(main_at, main), rng() % 2 ? mid_at : leaf_at) : kBlr);
+        std::vector<std::pair<uint32_t, uint32_t>> words;
+        for (const auto& [at, body] : {std::pair{main_at, &main}, std::pair{mid_at, &mid}, std::pair{leaf_at, &leaf}}) {
+            frames.push_back({at, 4 * static_cast<uint32_t>(body->size()), 0});
+            for (size_t i = 0; i < body->size(); ++i) {
+                const uint32_t a = at + 4 * static_cast<uint32_t>(i);
+                words.emplace_back(a, (*body)[i]);
+                put_be32(b, kTextAt + (a - kText), (*body)[i]);
+            }
+        }
+        if (main.size() > kMid / 4 || mid.size() > (kLeaf - kMid) / 4 || leaf.size() > (kStride - kLeaf) / 4) {
+            std::println(stderr, "difftest_gen: a program of copied functions too long for its place");
+            return false;
+        }
+        programs.push_back(std::move(words));
+    }
+    put_section(b, 4, 0, 1, 6, kCode, kTextAt + (kCode - kText), kStride * kPrograms);
+    const size_t frames_at = kTextAt + (kFrames - kText), frames_size = put_frames(b, frames_at, kFrames, frames);
+    put_section(b, 5, 0, 1, 2, kFrames, frames_at, frames_size);
+    const auto elf = Elf::parse(std::move(b));
+    if (!elf) {
+        std::println(stderr, "difftest_gen: the programs of copied functions: {}", elf.error());
+        return false;
+    }
+    const auto cfg = Cfg::build(*elf);
+    if (!cfg) {
+        std::println(stderr, "difftest_gen: the programs of copied functions: {}", cfg.error());
+        return false;
+    }
+    std::vector<LiftInput> inputs;
+    for (const Frame& f : frames) {
+        const auto it = cfg->functions().find(f.start);
+        if (it == cfg->functions().end() || it->second.words == 0) {
+            std::println(stderr, "difftest_gen: the programs of copied functions have none at {:08x}", f.start);
+            return false;
+        }
+        inputs.push_back(lift_input(*cfg, it->second));
+        inputs.back().called_from_outside = f.start % kStride == 0;
+        copies += inputs.back().copies.size();
+    }
+    const EffectsTable effects = register_effects(inputs, ~std::bitset<kRegisterSlots>{});
+    std::string code;
+    for (LiftInput& input : inputs) {
+        input.effects = &effects;
+        const Lifted l = lift(input);
+        if (!l.ok) {
+            std::println(stderr, "difftest_gen: a copied function's program, at {:08x}, didn't lift: {} (at {:08x})", input.start, l.why, l.why_at);
+            return false;
+        }
+        out.functions += std::format("void {}(Cpu& c);\n", fn_name(input.start));
+        code += l.code + "\n";
+    }
+    out.functions += code;
+    for (const auto& words : programs) {
+        const uint32_t pc = out.pc(), start = words[0].first;
+        out.programs += std::format("const ProgramWord kProgram{:08x}[] = {{", pc);
+        for (const auto& [a, w] : words) out.programs += std::format("{{0x{:08x}u, 0x{:08x}u}}, ", a, w);
+        out.programs += "};\n";
+        out.table += std::format("    {{Kind::Program, 0x{:08x}u, 0x{:08x}u, &{}, kProgram{:08x}, {}u, 0x{:08x}u}},  // small functions copied into it\n", words[0].second,
+                                 start, fn_name(start), pc, words.size(), start);
+        ++out.count;
+    }
+    return true;
+}
+
 bool d_form(const ppu::Spec& s) {
     for (const ppu::Opnd o : s.operands)
         if (o == ppu::Opnd::d_rA0 || o == ppu::Opnd::ds_rA0) return true;
@@ -538,6 +708,12 @@ int main(int argc, char** argv) {
         std::println(stderr, "difftest_gen: no call in the programs of three functions was narrowed by its callee's effects");
         return 1;
     }
+    size_t copies = 0;
+    ok &= add_copied_programs(out, rng, copies);
+    if (ok && copies < 300) {
+        std::println(stderr, "difftest_gen: only {} calls in the programs of small functions had them copied in", copies);
+        return 1;
+    }
     std::string eh_data;
     ok &= eh_program(out.functions, eh_data);
     if (!ok) return 1;
@@ -552,6 +728,7 @@ int main(int argc, char** argv) {
         std::println(stderr, "difftest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("difftest_gen: {} cases; {} instructions covered one at a time; {} calls in programs narrowed by their callees' effects", out.count, covered, narrowed);
+    std::println("difftest_gen: {} cases; {} instructions covered one at a time; {} calls in programs narrowed by their callees' effects, {} replaced by copies", out.count, covered,
+                 narrowed, copies);
     return 0;
 }

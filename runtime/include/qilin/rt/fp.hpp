@@ -474,23 +474,24 @@ QILIN_FP_INLINE double fctid(double b) {  // (from 2^52 up every double is an in
 // fsel: frC if frA >= 0 (minus zero counts; a NaN doesn't), else frB. Read from the bits: with denormals flushed
 // (relaxed mode) the host's compare took a negative denormal for zero and chose frC.
 QILIN_FP_INLINE double fsel(double a, double c, double b) {
-    const uint64_t u = bits(a), magnitude = u & ~kSign;
-    if (magnitude > 0x7FF0000000000000ull) return b;  // a NaN
-    return (u & kSign) == 0 || magnitude == 0 ? c : b;
+    const uint64_t u = bits(a);  // (above infinity's bits: a NaN, or negative)
+    return u <= 0x7FF0000000000000ull || u == kSign ? c : b;
 }
 
 // Compares as the PPU's float unit makes them, on denormals too: in relaxed mode the thread runs with denormals
 // treated as zero (DAZ), so the host's own compare took a denormal for zero (equal to 0, and a positive one not
-// greater than a negative one). In relaxed mode they are read from the bits: each double turned into an integer
-// in the order of its value (both zeros the same), a NaN unordered. Exact mode never flushes: the host's compare.
-QILIN_FP_INLINE bool fnan(double x) { return (bits(x) & ~kSign) > 0x7FF0000000000000ull; }
+// greater than a negative one). But only ever so: a denormal beside a normal number, a zero for it or not, orders the
+// same, and two denormals or a denormal and a zero come out equal. So where the host says less, greater or unordered,
+// that is the answer; where it says equal (seldom), the bits settle it: each double turned into an integer in the order
+// of its value, both zeros the same. Exact mode never flushes: the host's compare.
+QILIN_FP_INLINE bool fnan(double x) { return x != x; }
 QILIN_FP_INLINE int64_t fkey(double x) {
     const uint64_t u = bits(x), magnitude = u & ~kSign;
     return (u & kSign) ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
 }
-QILIN_FP_INLINE bool ordered_lt(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) < fkey(b); }
-QILIN_FP_INLINE bool ordered_gt(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) > fkey(b); }
-QILIN_FP_INLINE bool ordered_eq(double a, double b) { return !fnan(a) && !fnan(b) && fkey(a) == fkey(b); }
+QILIN_FP_INLINE bool ordered_lt(double a, double b) { return a < b || (a == b && fkey(a) < fkey(b)); }
+QILIN_FP_INLINE bool ordered_gt(double a, double b) { return a > b || (a == b && fkey(a) > fkey(b)); }
+QILIN_FP_INLINE bool ordered_eq(double a, double b) { return a == b && fkey(a) == fkey(b); }
 #if QILIN_FP_EXACT
 QILIN_FP_INLINE bool flt(double a, double b) { return a < b; }
 QILIN_FP_INLINE bool fgt(double a, double b) { return a > b; }

@@ -621,7 +621,7 @@ Named named(const Step& s, bool odd, std::string_view name) {
         for (const char c : name.substr(pyramid.size())) mip = mip * 10 + uint32_t(c - '0');
         return is(kInpaintingPyramid, std::min(mip, kPyramidUavs - 1));
     }
-    static constexpr std::pair<std::string_view, ImageId> kNames[] = {
+    static constexpr std::pair<std::string_view, uint32_t> kNames[] = {
         {"r_input_depth", kInDepth},
         {"r_input_motion_vectors", kInMotion},
         {"r_present_backbuffer", kInPresent},

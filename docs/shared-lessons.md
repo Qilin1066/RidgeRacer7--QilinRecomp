@@ -366,6 +366,11 @@ Each lesson: what went wrong and why, the rule, how to look for it in another pr
 - Look: `if (already) return true` at the head of a function that makes several things.
 - Model: RR7 `ridgeracer7/src/fsr3/fsr3_upscale.cpp` `make_shared`.
 
+**A shader instruction nobody switched on.** glslang writes `discard` as `OpTerminateInvocation` for Vulkan 1.3. Every 1.3 device has the feature, but `shaderTerminateInvocation` has to be asked for; 15 of 18 repositories used it without. Drivers mostly let it pass, which is why nobody noticed.
+- Rule: walk the built SPIR-V instruction by instruction (a search for the word also finds data) and compare its capabilities and instructions with the features the device is made with.
+- Look: the feature structures given to `vkCreateDevice`.
+- Model: GBTG `recomp/runtime/gfx/renderer.cpp`, `f13`.
+
 **A lost graphics device.** A driver update or reset costs the unsaved game.
 - Rule: make window, device and renderer again and go on, but stop after repeated losses. Everything that owns a Vulkan object must be able to be made again. The new device must be Vulkan 1.3 too.
 - Look: `VK_ERROR_DEVICE_LOST` that only prints a hint.
@@ -690,10 +695,15 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 
 ### 3.9 Systems
 
-**Windows: signing out ends the game in the middle of a save.** A program with a window never gets the console's shutdown events. It must answer `WM_QUERYENDSESSION` and `WM_ENDSESSION`, which SDL 3.4 doesn't pass on. This was found by reading the documentation, not by a report. Closing a console window is a different event with its own few seconds.
+**Windows: signing out ends the game in the middle of a save.** A program with a window never gets the console's shutdown events. It must answer `WM_QUERYENDSESSION` and `WM_ENDSESSION`, which SDL 3.4 doesn't pass on. This was found by reading the documentation, not by a report. The answer is a hidden top-level window on a thread of its own (a message-only window doesn't get the broadcast), made after the game's window, which asks for the ordinary quit and holds Windows a few seconds until the saves are down. Closing a console window is a different event with its own few seconds.
 - Rule: every way the system can end us leads to the same finishing function, bounded in time.
 - Look: `SetConsoleCtrlHandler` as the only handler.
-- Model: Sports `rp/src/main.cpp` `on_console_event` for the console's events; Toy `host/src/quit_request.cpp` for the shared quit request.
+- Model: Sports `rp/src/main.cpp` `on_console_event` for the console's events; Toy `host/src/quit_request.cpp` `watch_session_end`, `quit_done` for signing out.
+
+**A crash cut the save it fell upon.** The crash's report ended the process while another thread was writing.
+- Rule: count writes under way in an atomic; the crash waits for them with ONE deadline by the clock, takes no lock (the crashed thread may hold it) and doesn't wait for itself. Counting short sleeps is no deadline: Windows sleeps 15 ms for 1.
+- Look: `_exit`, `abort` and the exception filter, and what they wait for.
+- Model: Toy `host/src/writes_under_way.cpp`; Barbie and Road, the closer's and writer's `looks_idle`.
 
 **Windows: a second program, a scanner or a sleeping screen.** Modern standby doesn't show as a gap between two clocks on every machine; above-normal priority helps sound on a busy computer but must be switchable; system libraries are loaded from the system folder by full path.
 - Look: `LoadLibrary` with a bare name.
@@ -719,6 +729,14 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 - Look: the README's version against `LSMinimumSystemVersion` and the compiler's target.
 - Model: Billy `tools/player-kit/package-macos.sh`; Toad `runtime/include/qilin/rt/file.hpp`.
 
+**Android: a call newer than the oldest phone allowed.** `Path.of` came with Android 14 while the apps allow 13; the compiler has the newest SDK and doesn't mind, and D8 doesn't replace it.
+- Rule: the check that compiles the app also refuses calls newer than `minSdk`.
+- Look: `Path.of`, `List.of` and friends against the SDK's `api-versions.xml`.
+- Model: Toy `tools/player-kit/check-java.sh`.
+
+**Android: a permission that is missed in silence.** Rumble needs `VIBRATE` in the manifest; 14 apps drove a motor they were not allowed to use.
+- Model: AVF `AndroidManifest.xml`.
+
 **Android ends what isn't in front.** A build of many minutes stopped when the player looked at something else; with the screen off the processor slept; a phone was refused for "no room" that the system would have freed; a cloud folder was read while still loading.
 - Rule: build and import run in a foreground service with a wake lock and an answer to its time limit; ask for room with `getAllocatableBytes`; wait while the folder says it is loading.
 - Look: long work on a plain thread of an activity.
@@ -740,6 +758,18 @@ The launcher is one program in all 18. Change it in one place, copy it everywher
 - Model: AVF `tools/player-kit/build-android-apk.sh`, which runs `check-android-libs.py`; APB Android `LauncherActivity`.
 
 ### 3.10 CI, tests and method
+
+**A copy is not the end of a fix.** The one who carries a fix reads it with fresh eyes: Barbie found that GBTG's cure for read-only saves missed files opened to write in place; Party found that AVF's import didn't put back what it had replaced when it failed half way; Punch found that a page watch it shares with five others could fault without end.
+- Rule: after carrying a fix, ask what the donor missed and take that back to the donor and to all who had copied it. A round of sharing ends only when that second pass is done.
+
+**Lifted code changed: prove it on the disc.** A change to the recompiler that passes its unit tests can still lose a jump table in a real game.
+- Rule: translate the real disc with the old and the new version and explain every kind of difference: functions, jump tables, refused instructions, loops that now sleep.
+
+**A sanitizer has its own `operator new`.** A test that asks for an impossible size to see it refused ends the process under ASan and TSan.
+- Model: Toy `host/tests/crash_report_test.cpp`.
+
+**An empty vector's `data()` is null.** `memcpy(p, v.data(), 0)` is undefined and stops a sanitizer run. A damaged disc image said "entries of 0 bytes" and got that far: refuse the size where it is read.
+- Model: Party `recomp/src/compressed_disc.cpp`.
 
 **A test that isn't run is green.** Unregistered tests, a filter that matches nothing, a graphics test that skips itself for want of a device, a comparison with no reference.
 - Rule: `--no-tests=error`; `QILIN_REQUIRE_GRAPHICS` where CI has a device; print the number of tests and look at it. Plant a bug once to see the test fail.

@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #ifdef _WIN32
@@ -70,7 +72,20 @@ bool is_temporary(const std::filesystem::path& path) {
 // The temporaries of programs that ended while writing (a crash, a closed console): nothing else
 // would ever remove them, and a cache's is some 80 MB. Only those older than an hour: a younger
 // one may be another running game's.
+// Looked for once an hour in a folder, not before every write: a save writes its files one after another, and each
+// listed its folder whole.
+bool look_again(const std::filesystem::path& folder) {
+    static std::mutex mutex;
+    static std::map<std::filesystem::path, std::chrono::steady_clock::time_point> looked;
+    const auto now = std::chrono::steady_clock::now();
+    const std::lock_guard lock(mutex);
+    if (const auto it = looked.find(folder); it != looked.end() && now - it->second < std::chrono::hours(1)) return false;
+    if (looked.size() >= 64) looked.clear();  // (folders made for one save each)
+    looked[folder] = now;
+    return true;
+}
 void remove_abandoned(const std::filesystem::path& folder) {
+    if (!look_again(folder)) return;
     std::error_code ec;
     const auto now = std::filesystem::file_time_type::clock::now();
     for (std::filesystem::directory_iterator it(folder.empty() ? std::filesystem::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {

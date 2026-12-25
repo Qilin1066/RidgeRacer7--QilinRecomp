@@ -108,13 +108,17 @@ int main() {
     // What a write that never finished left goes at a later write, once it is old; a new one (another game's, writing
     // now) and files of other names stay.
     {
-        const auto old = root / ".qilin.tmp.cache.123.4", young = root / ".qilin.tmp.cache.123.5", other = root / ".qilin.tmp.cache.notes";
+        // (Looked for at the first write in a folder, then once an hour.)
+        const auto folder = root / "left";
+        fs::create_directories(folder, ec);
+        const auto kept = folder / "kept";
+        const auto old = folder / ".qilin.tmp.cache.123.4", young = folder / ".qilin.tmp.cache.123.5", other = folder / ".qilin.tmp.cache.notes";
         for (const auto& p : {old, young, other}) std::ofstream(p) << "x";
         for (const auto& p : {old, other}) fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(3), ec);
-        check(!ec && cache::write(target, "again") && !fs::exists(old) && fs::exists(young) && fs::exists(other),
+        check(!ec && cache::write(kept, "again") && !fs::exists(old) && fs::exists(young) && fs::exists(other),
               "an abandoned temporary is removed, a new one and other files are left");
-        fs::remove(young, ec);
-        fs::remove(other, ec);
+        for (const auto& p : {young, other, kept}) fs::remove(p, ec);
+        fs::remove(folder, ec);
     }
     fs::remove(target, ec);
     fs::remove(path, ec);

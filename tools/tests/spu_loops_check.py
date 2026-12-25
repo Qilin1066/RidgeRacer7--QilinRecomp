@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Whether the host versions of the sound core's loops (runtime/include/qilin/rt/spu_loops.hpp) do what the lifted loops do.
+"""Whether the host versions of the game's SPU loops (runtime/include/qilin/rt/spu_loops.hpp) do what the lifted loops do.
 
   spu_loops_check.py <the folder `qilin lift` wrote> <a .cpp to write>
 
@@ -27,8 +27,8 @@ def loops(text):
             sys.exit(f"spu_loops_check: {head} is gone round from {len(ends)} places, not one")
         body = lines[at - 1 : ends[0] + 1]
         inside = {l.split(":")[0] for l in body if l.startswith("L_")}
-        if outside := {g for l in body for g in re.findall(r"\bgoto (L_\w+);", l)} - inside:
-            sys.exit(f"spu_loops_check: the loop at {head} leaves by {outside}")
+        # (Other ways out of the loop all end what is compared.)
+        body += [f"{g}: ;" for g in sorted({g for l in body for g in re.findall(r"\bgoto (L_\w+);", l)} - inside)]
         yield head, call.group(1), [int(r) for r in re.findall(r"[kr](\d+)", call.group(2))], line, body
 
 
@@ -46,6 +46,7 @@ def main():
             used = sorted({int(r) for l in body for r in re.findall(r"\b[rp](\d+)\b", l)})
             before = [f"    [[maybe_unused]] SpuReg r{n} = r[{n}]; [[maybe_unused]] uint32_t p{n} = r{n}.w[0];" for n in used]
             before += [f"    [[maybe_unused]] uint32_t {hold} = 0;" for hold in sorted(set(re.findall(r"hold_\w+", "\n".join(body))))]
+            before += [f"    [[maybe_unused]] SpuReg {select}{{}};" for select in sorted(set(re.findall(r"\bi\d+\b", "\n".join(body))))]
             after = [f"    r[{n}] = r{n}; p[{n}] = p{n};" for n in used]
             code += [f"static void loop_{name}(SpuReg* r, uint32_t* p, uint8_t* ls) {{", *before, *body, *after, "}"]
             code += [f"static void host_{name}(SpuReg* r, uint32_t* p, uint8_t* ls) {{", *before, call, *after, "}"]

@@ -49,7 +49,7 @@ struct Room {
     }
 };
 
-static void set_up(const Loop& l, SpuReg* r, uint32_t hard_factor) {
+static void set_up(const Loop& l, SpuReg* r, uint32_t hard_in, uint32_t hard_factor) {
     const std::string_view kernel = l.kernel;
     const int* const n = l.r;
     Room room{below(8) == 0};
@@ -111,6 +111,43 @@ static void set_up(const Loop& l, SpuReg* r, uint32_t hard_factor) {
         at(0, step), at(1, 16 * step + 8 * m);
         for (int k = 2; k < 6; ++k) at(k, room.take(8 * limit));
         ones(14), mask(15), r[46] = splat(0), r[47] = splat(1);
+    } else if (kernel == "grain_scale") {
+        const uint32_t base = room.take(0), i = 4 * below(50), scale_at = below(8) ? room.take(16) + 4 * below(4) : base + 16 * i + 4 * below(200);
+        at(0, 16 * i), at(1, i), at(2, base), at(3, scale_at), at(4, i + 1 + below(4 * count)), at(5, below(2) ? 4096 : i + 1 + below(4 * count));
+        const uint32_t w = factor(hard_factor);
+        if (scale_at + 4 <= kSpuLocalStore && (scale_at & 3u) == 0) std::memcpy(g_start + scale_at, &w, 4);
+    } else if (kernel == "grain_rise") {
+        const uint32_t length = count * 5, i = below(3) ? below(20) : below(length);
+        r[n[0]] = splat(i), at(1, room.take(4 * length + 64) + 4 * i), at(3, length);
+        r[n[3]].w[1] = below(4000), r[n[3]].w[2] = below(12000), r[n[3]].w[3] = below(8) ? 0x40000000u + below(1u << 24) : below(2);
+        r[n[2]] = spu::cuflt(r[n[3]], 0);
+    } else if (kernel == "grain_fall") {
+        const uint32_t from = below(300), i = from + 4 * below(20), end = i + 1 + below(4 * count);
+        at(0, room.take(16 * count + 32) + 4 * below(4)), at(1, i), at(4, below(2) ? 0x3000 : i + 1 + below(4 * count));
+        r[n[2]] = quad(end, 100, from, 0x40000000u + below(1u << 24)), r[n[3]] = quad(from, 0x40000000u + below(1u << 24), below(8) ? end : from, 100);
+    } else if (kernel == "grain_add") {
+        const uint32_t i = 4 * below(50);
+        at(0, room.take(64 * count)), at(1, i), at(2, room.take(64 * count) - 16 * i), at(3, 4 * i + 1 + below(16 * count)), at(4, below(2) ? 3072 : i + 1 + below(4 * count));
+    } else if (kernel == "grain_mix") {
+        const uint32_t i = 4 * below(20);
+        at(0, below(8) ? 16 * below(64) : room.take(0) - 0x1DC80u), at(1, room.take(64 * count) & 0xffff), at(2, i), r[n[3]] = splat(factor(hard_factor)), at(4, i + 1 + below(4 * count));
+    } else if (kernel == "grain_clip") {
+        const uint32_t i = 4 * below(49), offset = 16 * i;
+        at(0, offset), at(1, below(16) ? 0x1DC80 + offset : 0x20000), at(2, i), at(3, below(8) ? 16 * below(0x1000) : 0x1DC80 + 16 * below(200));
+        r[10] = splat(0x1C), r[11] = splat(0xBF800000u), r[12] = splat(0x3F800000u);
+        for (uint32_t a = 0x1DC80; a < 0x1DC80 + 3200; a += 4) {  // (many past 1)
+            const uint32_t w = number(hard_factor ? 200 : 0) + (below(3) == 0 ? 0x01000000u : 0u);
+            std::memcpy(g_start + a, &w, 4);
+        }
+        const uint32_t w = factor(hard_factor);
+        std::memcpy(g_start + (r[n[3]].w[0] & 0x3fff0u) + 0x1C, &w, 4);
+    } else if (kernel == "grain_mean" || kernel == "grain_less_mean") {
+        const uint32_t rounds = below(4) ? 1 + below(400) : 800, i = 800 - rounds, length = below(8) ? 8 + below(60) : 1 + below(8);
+        const uint32_t to = room.take(4 * (rounds + 64)) + 4 * below(4);
+        at(0, to), at(1, to + 4 * length), at(4, i), at(6, 800);  // (the end is in the code as a number, too)
+        // (The words beside the length: which of the two loops, among them, and numbers as bits.)
+        r[n[5]] = spu::cuflt(quad(length, 0x40000000u + below(1u << 24), 0x3F000000u + below(1u << 23), kernel == "grain_mean" ? below(8) == 0 : 1), 0);
+        r[n[2]] = four(below(2) ? number : factor, hard_in);
     } else {
         std::printf("spu_loops_check: no registers known for %s\n", l.kernel);
         std::exit(2);
@@ -134,7 +171,7 @@ int main(int argc, char** argv) {
             SpuReg start[128]{}, with[128], without[128];
             uint32_t p_with[128]{}, p_without[128]{};
             for (SpuReg& r : start) r = four(number, hard_in);
-            set_up(l, start, hard_factor);
+            set_up(l, start, hard_in, hard_factor);
             if (std::string_view(l.kernel).starts_with("fft_first") || std::string_view(l.kernel) == "fft_groups") {
                 // Their factors are in memory: numbers of that size, mostly.
                 const uint32_t table = start[l.r[std::string_view(l.kernel) == "fft_first" ? 5 : 7]].w[0] & 0x3fff0u;

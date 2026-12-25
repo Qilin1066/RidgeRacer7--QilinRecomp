@@ -1,4 +1,4 @@
-// Host versions of the hottest loops of the game's sound core (an SPU program), which the lifter calls at the loops'
+// Host versions of the hottest loops of the game's SPU programs that make its sound, which the lifter calls at the loops'
 // heads (recomp/src/spu_loops.hpp says which, each known by a hash of its function's code).
 //
 // **What a call does.** The lifted loop stays as it is, and is what the loop means. At its head a kernel here may do the
@@ -75,6 +75,7 @@ QILIN_SPU_INLINE F4 zip_high(F4 x, F4 y) { return _mm_unpackhi_ps(x, y); }      
 QILIN_SPU_INLINE F4 pick(F4 x, F4 y, F4 mask) { return _mm_or_ps(_mm_andnot_ps(mask, x), _mm_and_ps(mask, y)); }  // y where the mask is ones
 QILIN_SPU_INLINE F4 every(float v) { return _mm_set1_ps(v); }
 QILIN_SPU_INLINE F4 zeros4() { return _mm_setzero_ps(); }
+QILIN_SPU_INLINE F4 held_between(F4 x, F4 low, F4 high) { return _mm_min_ps(_mm_max_ps(x, low), high); }
 // The largest exponent among the floats noted (as RunCheck has it).
 struct Largest4 {
     __m128i most = _mm_setzero_si128();
@@ -105,6 +106,7 @@ QILIN_SPU_INLINE F4 zip_high(F4 x, F4 y) { return vzip2q_f32(x, y); }
 QILIN_SPU_INLINE F4 pick(F4 x, F4 y, F4 mask) { return vbslq_f32(vreinterpretq_u32_f32(mask), y, x); }
 QILIN_SPU_INLINE F4 every(float v) { return vdupq_n_f32(v); }
 QILIN_SPU_INLINE F4 zeros4() { return vdupq_n_f32(0.0f); }
+QILIN_SPU_INLINE F4 held_between(F4 x, F4 low, F4 high) { return vminq_f32(vmaxq_f32(x, low), high); }
 struct Largest4 {
     uint32x4_t most = vdupq_n_u32(0);
     QILIN_SPU_INLINE void note(F4 v) { most = vmaxq_u32(most, vshlq_n_u32(vreinterpretq_u32_f32(v), 1)); }
@@ -129,7 +131,8 @@ QILIN_SPU_INLINE F4 fused_exactly(F4 x, F4 y, F4 z) {
         const __m128d product = _mm_mul_pd(_mm_cvtps_pd(a), _mm_cvtps_pd(b)), addend = _mm_cvtps_pd(c);
         return _mm_cvtpd_ps(negated ? _mm_sub_pd(addend, product) : _mm_add_pd(product, addend));
     };
-    return _mm_movelh_ps(half(x, y, z), half(_mm_movehl_ps(x, x), _mm_movehl_ps(y, y), _mm_movehl_ps(z, z)));
+    // (Not _mm_movelh_ps: spu_fp.hpp, fused_exact.)
+    return _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(half(x, y, z)), _mm_castps_pd(half(_mm_movehl_ps(x, x), _mm_movehl_ps(y, y), _mm_movehl_ps(z, z)))));
 #endif
 }
 QILIN_SPU_INLINE int reaches_254(F4 product, F4 sum) {
@@ -151,6 +154,8 @@ QILIN_SPU_INLINE F4 fused_from_tested(F4 x, F4 y, F4 z) {
 #else
 QILIN_SPU_INLINE F4 fused_add_tested(F4 x, F4 y, F4 z) { return fused_add(x, y, z); }
 QILIN_SPU_INLINE F4 fused_from_tested(F4 x, F4 y, F4 z) { return fused_from(x, y, z); }
+template <bool negated>
+QILIN_SPU_INLINE F4 fused_exactly(F4 x, F4 y, F4 z) { return negated ? fused_from(x, y, z) : fused_add(x, y, z); }  // (rounds once as it is)
 #endif
 
 // Which of a vector's quadwords have their fused form tested so (`last_often`: the last, where lanes are done again so often
@@ -168,6 +173,7 @@ QILIN_SPU_INLINE F8 mul(F8 x, F8 y) { return _mm256_mul_ps(x, y); }
 // (Two roundings, as the lifted code's on x86-64: not the processor's fused instruction.)
 QILIN_SPU_INLINE F8 fused_add(F8 x, F8 y, F8 z) { return _mm256_add_ps(_mm256_mul_ps(x, y), z); }
 QILIN_SPU_INLINE F8 fused_from(F8 x, F8 y, F8 z) { return _mm256_sub_ps(z, _mm256_mul_ps(x, y)); }
+QILIN_SPU_INLINE F8 held_between(F8 x, F8 low, F8 high) { return _mm256_min_ps(_mm256_max_ps(x, low), high); }
 QILIN_SPU_INLINE F8 swapped(F8 x) { return _mm256_permute_ps(x, _MM_SHUFFLE(2, 3, 0, 1)); }
 QILIN_SPU_INLINE F8 even_pairs(F8 x) { return _mm256_moveldup_ps(x); }
 QILIN_SPU_INLINE F8 low_halves(F8 x, F8 y) { return _mm256_shuffle_ps(x, y, _MM_SHUFFLE(1, 0, 1, 0)); }
@@ -754,6 +760,261 @@ QILIN_SPU_NOINLINE inline uint32_t accumulate_parts(uint8_t* ls, SpuReg& from, S
     if (k == 0) return kHoldOff;
     advance(from, 32, k), advance(real, 16, k), advance(imaginary, 16, k), advance(i, 1, k);
     return 0;
+}
+
+// ==== the race's engine sounds (SPU_Sound_r, once a frame) ====
+// Four recordings of up to 12,288 samples, each scaled, faded in and out and added up; that sum added into 1/60 s of sound
+// and what follows it, once for every place in a list; that filtered, held between -1 and 1 and scaled. A block of a
+// recording is 4,096 samples (`limit`, in the unit of the count, is where it ends), so most loops have two ends.
+
+// How many times round a loop goes before its last, whose count goes up by `step` while it is below both ends.
+QILIN_SPU_INLINE uint32_t rounds_but_one(uint32_t from, uint32_t end, uint32_t other_end, uint32_t step) {
+    const uint32_t to = end < other_end ? end : other_end;
+    return from < to && to <= kSpuLocalStore ? (to - from + step - 1) / step - 1 : 0;
+}
+// Whether the floats of `bytes` from `at` (to the ends of their quadwords) all have exponents below `exponent`.
+QILIN_SPU_INLINE bool all_below(const uint8_t* ls, uint32_t at, uint32_t bytes, int exponent) {
+    Largest4 most;
+    for (uint32_t a = at & ~15u; a < at + bytes; a += 16) most.note(load4(ls + a));
+    return !most.reaches(exponent);
+}
+QILIN_SPU_INLINE F4 word4(const uint8_t* ls, uint32_t at) { return floats(splat(ls_word(ls, at))); }
+
+// Sixty-four bytes an iteration, scaled where they are: `offset` is from `base`; the scale is read again for every
+// quadword, from `scale_at`, so it may not lie among them.
+QILIN_SPU_INLINE uint32_t scaled_in_place(uint8_t* ls, uint32_t d, uint32_t rounds, uint32_t scale_at) {
+    if ((scale_at & 3u) || !inside(scale_at & ~15u, 16) || !inside(d, uint64_t{64} * rounds) || !apart(scale_at & ~15u, 16, d, uint64_t{64} * rounds)) return 0;
+    const F4 scale = word4(ls, scale_at);
+    Largest4 factor;
+    factor.note(scale);
+    if (factor.reaches(kFactor + 1)) return 0;
+    using W = Widest;
+    const W::F by = W::both(scale);
+    uint32_t k = 0;
+    for (; k < rounds; ++k) {
+        W::F x[64 / W::kBytes];
+        W::Largest most;
+        for (uint32_t j = 0; j < 64 / W::kBytes; ++j) x[j] = W::load(ls + d + 64 * k + j * W::kBytes), most.note(x[j]);
+        if (most.reaches(kLarge)) [[unlikely]] break;
+        for (uint32_t j = 0; j < 64 / W::kBytes; ++j) put(ls + d + 64 * k + j * W::kBytes, mul(x[j], by));
+    }
+    return k;
+}
+QILIN_SPU_NOINLINE inline uint32_t grain_scale(uint8_t* ls, SpuReg& offset, SpuReg& i, const SpuReg& base, const SpuReg& scale_at, const SpuReg& limit, const SpuReg& quarter) {
+    if (!on()) return kHoldOff;
+    const uint32_t rounds = rounds_but_one(i.w[0], limit.w[0], quarter.w[0], 4);
+    if (rounds < 1) return 0;
+    const uint32_t k = scaled_in_place(ls, offset.w[0] + base.w[0], rounds, scale_at.w[0]);
+    if (k == 0) return kHoldOff;
+    advance(offset, 64, k), advance(i, 4, k);
+    return 0;
+}
+
+// x / d as the SPU's compilers write it: the estimate (its interpolated half here, `e`) times x, and one step towards what
+// is left. Every fused form of these loops is in a checked run, or has a product far below its sum: neither tests them
+// falsely while d's four lanes are what the loops ask below.
+template <typename F>
+QILIN_SPU_INLINE F divided(F x, F d, F e) {
+    const F near = mul(x, e);
+    return fused_add(fused_from(near, d, x), e, near);
+}
+QILIN_SPU_INLINE SpuReg estimate(const SpuReg& d) { return fi(d, frest(d)); }
+// Whole numbers from `first` on (all below 2^23: exact), a lane each, and as many more.
+template <typename W>
+QILIN_SPU_INLINE typename W::F counting(uint32_t first) {
+    alignas(32) float v[8];
+    for (uint32_t j = 0; j < 8; ++j) v[j] = static_cast<float>(static_cast<int32_t>(first + j));
+    return W::load(reinterpret_cast<const uint8_t*>(v));
+}
+
+// The fade in: sample i times i / length. The loop's iterations do four samples and go on by one, so that all but the
+// first and last three samples are multiplied four times over (the game's own doing, and how it sounds).
+QILIN_SPU_NOINLINE inline uint32_t grain_rise(uint8_t* ls, SpuReg& i, SpuReg& at, const SpuReg& length, const SpuReg& end) {
+    if (!on()) return kHoldOff;
+    const uint32_t first = i.w[0], rounds = rounds_but_one(first, end.w[0], end.w[0], 1), d = at.w[0];
+    if (rounds < 1) return 0;
+    if (rounds < 8 || (d & 3u) || !inside(d & ~15u, uint64_t{4} * rounds + 32) || i.w[1] != first || i.w[2] != first || i.w[3] != first) return kHoldOff;
+    // (All four lanes of the length are divided by, and one past the largest exponents would have the others done exactly.
+    // Whole numbers no less than a sixteenth of what they divide leave quotients below 16.)
+    for (const uint32_t w : length.w)
+        if (w < 0x3F800000u || w > 0x4F800000u || std::bit_cast<float>(w) * 16.0f < static_cast<float>(static_cast<int32_t>(first + rounds + 3))) return kHoldOff;
+    if (!all_below(ls, d, 4 * rounds + 12, kProduct)) return kHoldOff;
+    const F4 by = floats(splat(length.w[0])), e = floats(splat(estimate(length).w[0]));
+    uint8_t* const p = ls + d;
+    const auto sample = [&](uint32_t j, uint32_t times) {
+        const F4 factor = divided(every(static_cast<float>(static_cast<int32_t>(first + j))), by, e);
+        F4 x = word4(ls, d + 4 * j);
+        for (; times; --times) x = mul(x, factor);
+        set_ls_word(ls, d + 4 * j, plus_zero(x).w[0]);
+    };
+    for (uint32_t j = 0; j < 3; ++j) sample(j, j + 1), sample(rounds + 2 - j, j + 1);
+    using W = Widest;
+    constexpr uint32_t kAtOnce = W::kBytes / 4;
+    const W::F by_all = W::both(by), e_all = W::both(e), on_by = W::both(every(static_cast<float>(kAtOnce)));
+    W::F n = counting<W>(first + 3);
+    uint32_t j = 3;
+    for (; j + kAtOnce <= rounds; j += kAtOnce) {
+        const W::F factor = divided(n, by_all, e_all), x = W::load(p + 4 * j);
+        put(p + 4 * j, mul(mul(mul(mul(x, factor), factor), factor), factor));
+        n = add(n, on_by);
+    }
+    for (; j < rounds; ++j) sample(j, 4);
+    advance(i, 1, rounds), advance(at, 4, rounds);
+    return 0;
+}
+// The fade out: sample i times the square of (end - i) / (end - from), four an iteration, the first at `at` + 16 (the
+// loop's head is where it goes on, not where it is come to).
+QILIN_SPU_NOINLINE inline uint32_t grain_fall(uint8_t* ls, SpuReg& at, SpuReg& i, const SpuReg& end, const SpuReg& from, const SpuReg& limit) {
+    if (!on()) return kHoldOff;
+    const uint32_t first = i.w[0], rounds = rounds_but_one(first, limit.w[0], end.w[0], 4), d = at.w[0] + 16;
+    if (rounds < 1) return 0;
+    if (at.w[0] > kSpuLocalStore || (d & 3u) || !inside(d & ~15u, uint64_t{16} * rounds + 16) || end.w[0] > kSpuLocalStore || from.w[0] >= end.w[0]) return kHoldOff;
+    const SpuReg length = sf(from, end);
+    for (const uint32_t w : length.w)
+        if (w == 0) return kHoldOff;  // (as above: a lane's estimate is past the largest exponents then)
+    // (Other lanes' quotients reach 2^32, and are multiplied in twice.)
+    if (!all_below(ls, d, 16 * rounds, kProduct)) return kHoldOff;
+    const SpuReg by = cuflt(length, 0), e = estimate(by);
+    using W = Widest;
+    constexpr uint32_t kAtOnce = W::kBytes / 4;
+    const W::F by_all = W::both(floats(splat(by.w[0]))), e_all = W::both(floats(splat(e.w[0])));
+    const W::F ends = W::both(every(static_cast<float>(static_cast<int32_t>(end.w[0])))), on_by = W::both(every(static_cast<float>(kAtOnce)));
+    W::F n = counting<W>(first);
+    const uint32_t done = rounds * 16 / W::kBytes * (W::kBytes / 16);  // (in whole vectors)
+    if (done == 0) return kHoldOff;
+    for (uint32_t byte = 0; byte < 16 * done; byte += W::kBytes) {
+        const W::F factor = divided(sub(ends, n), by_all, e_all);
+        put(ls + d + byte, mul(factor, mul(factor, W::load(ls + d + byte))));
+        n = add(n, on_by);
+    }
+    advance(at, 16, done), advance(i, 4, done);
+    return 0;
+}
+
+// A recording added to the others: sixty-four bytes an iteration, to base + 16 * i.
+QILIN_SPU_NOINLINE inline uint32_t grain_add(uint8_t* ls, SpuReg& from, SpuReg& i, const SpuReg& base, const SpuReg& samples, const SpuReg& limit) {
+    if (!on()) return kHoldOff;
+    const uint32_t rounds = rounds_but_one(i.w[0], limit.w[0], samples.w[0] >> 2, 4), bytes = 64 * rounds;
+    if (rounds < 1) return 0;
+    const uint32_t d = base.w[0] + 16 * i.w[0], s = from.w[0];
+    if (!inside(d, bytes) || !inside(s, bytes) || !apart(d, bytes, s, bytes)) return kHoldOff;
+    using W = Widest;
+    uint32_t k = 0;
+    for (; k < rounds; ++k) {
+        W::F x[64 / W::kBytes];
+        W::Largest most;
+        for (uint32_t j = 0; j < 64 / W::kBytes; ++j) {
+            x[j] = add(W::load(ls + d + 64 * k + j * W::kBytes), W::load(ls + s + 64 * k + j * W::kBytes));
+            most.note(x[j]);
+        }
+        if (most.reaches(254)) [[unlikely]] break;
+        for (uint32_t j = 0; j < 64 / W::kBytes; ++j) put(ls + d + 64 * k + j * W::kBytes, x[j]);
+    }
+    if (k == 0) return kHoldOff;
+    advance(from, 64, k), advance(i, 4, k);
+    return 0;
+}
+
+// Where the sound of the frame and after lies in that program.
+inline constexpr uint32_t kGrainSound = 0x1DC80;
+// The sum of the recordings added in at one of its places: 64 bytes an iteration, each fused form outside a checked run.
+QILIN_SPU_NOINLINE inline uint32_t grain_mix(uint8_t* ls, SpuReg& offset, SpuReg& from, SpuReg& i, const SpuReg& scale, const SpuReg& end) {
+    if (!on()) return kHoldOff;
+    const uint32_t rounds = rounds_but_one(i.w[0], end.w[0], end.w[0], 4), bytes = 64 * rounds, d = offset.w[0] + kGrainSound, s = from.w[0];
+    if (rounds < 1) return 0;
+    if (!inside(d, bytes) || !inside(s, bytes) || !apart(d, bytes, s, bytes) || !factors_fit({&scale})) return kHoldOff;
+    using W = Widest;
+    const W::F by = W::both(floats(scale));
+    uint32_t k = 0;
+    for (; k < rounds; ++k) {
+        constexpr uint32_t kParts = 64 / W::kBytes;
+        W::F x[kParts], y[kParts];
+        W::Largest most;
+        for (uint32_t j = 0; j < kParts; ++j) {
+            x[j] = W::load(ls + s + 64 * k + j * W::kBytes), y[j] = W::load(ls + d + 64 * k + j * W::kBytes);
+            most.note(x[j]), most.note(y[j]);
+        }
+        if (most.reaches(kLarge)) [[unlikely]] break;
+        for (uint32_t j = 0; j < kParts; ++j) put(ls + d + 64 * k + j * W::kBytes, fused_add_as<Tested::every>(x[j], by, y[j]));
+    }
+    if (k == 0) return kHoldOff;
+    advance(offset, 64, k), advance(from, 64, k), advance(i, 4, k);
+    return 0;
+}
+
+// The frame's sound held between -1 and 1, and scaled by the word at `at` + 0x1C: sixteen samples an iteration, to 200.
+QILIN_SPU_NOINLINE inline uint32_t grain_clip(uint8_t* ls, SpuReg& offset, SpuReg& from, SpuReg& i, const SpuReg& at) {
+    if (!on()) return kHoldOff;
+    const uint32_t rounds = (i.w[0] & 3u) == 0 ? rounds_but_one(i.w[0], 200, 200, 4) : 0, d = from.w[0], scale_at = at.w[0] + 0x1C;
+    if (rounds < 1) return 0;
+    if (offset.w[0] + kGrainSound != d || (scale_at & 3u) || !inside(scale_at & ~15u, 16) || !inside(d, 64 * rounds) || !apart(scale_at & ~15u, 16, d, 64 * rounds)) return kHoldOff;
+    const F4 scale = word4(ls, scale_at);
+    Largest4 factor;
+    factor.note(scale);
+    if (factor.reaches(kFactor + 1)) return kHoldOff;
+    // (A number of the largest exponent is none to the host: its compare is the lifted code's.)
+    if (!all_below(ls, d, 64 * rounds, 255)) return kHoldOff;
+    using W = Widest;
+    const W::F by = W::both(scale), one = W::both(every(1.0f)), minus_one = W::both(every(-1.0f));
+    for (uint32_t byte = 0; byte < 64 * rounds; byte += W::kBytes) put(ls + d + byte, mul(held_between(W::load(ls + d + byte), minus_one, one), by));
+    advance(offset, 64, rounds), advance(from, 64, rounds), advance(i, 4, rounds);
+    return 0;
+}
+
+// The frame's sound less or as its running mean over `length` samples: sample by sample, the sum's four lanes each over a
+// quadword's words turned round to start at the sample (only the first is used). `ahead` is `length` samples past `at`.
+template <bool less>
+QILIN_SPU_INLINE uint32_t running_mean(uint8_t* ls, SpuReg& at, SpuReg& ahead, SpuReg& sum, SpuReg& old, SpuReg& i, const SpuReg& length, const SpuReg& end) {
+    if (!on()) return kHoldOff;
+    const uint32_t rounds = rounds_but_one(i.w[0], end.w[0], end.w[0], 1), d = at.w[0], s = ahead.w[0];
+    if (rounds < 1) return 0;
+    const uint32_t bytes = 4 * rounds;
+    if ((d & 3u) || (s & 3u) || !inside(d & ~15u, uint64_t{bytes} + 16) || !inside(s & ~15u, uint64_t{bytes} + 16) || s < d + 32) return kHoldOff;
+    // Each lane of the length is divided by. Those that are a whole number have quotients no larger than the sum. The last
+    // is zero in one of the two (it is the word that chooses between them), whose estimate is past the host's range: that
+    // lane then has the whole quadword's products done exactly (below).
+    for (unsigned j = 0; j < 4; ++j)
+        if ((length.w[j] < 0x3F800000u || length.w[j] > 0x4F800000u) && !(j == 3 && length.w[j] == 0)) return kHoldOff;
+    // (No sum of so many of these can then be large, nor their means, which are read again.)
+    Largest4 most;
+    most.note(floats(sum)), most.note(floats(old));
+    if (most.reaches(150) || !all_below(ls, d, bytes, 150) || !all_below(ls, s, bytes, 150)) return kHoldOff;
+    const SpuReg e = estimate(length);
+    const F4 by = floats(splat(length.w[0])), e0 = floats(splat(e.w[0]));
+    const bool past = length.w[3] == 0;
+    // The estimate of a zero as a number: 2^128 and more. Where it takes the sum's lane to 2^128, the second product is
+    // past the range too. (A sum of zero, or small, isn't: the first and the last are, always.)
+    const double huge = past ? std::bit_cast<double>((uint64_t{(e.w[3] >> 23 & 255u) + 1023 - 127} << 52) | uint64_t{e.w[3] & 0x7fffffu} << 29) : 1.0;
+    if (past && (e.w[3] >> 23 & 255u) != 255) return kHoldOff;
+    F4 total = floats(sum);
+    SpuReg before = old;
+    for (uint32_t k = 0; k < rounds; ++k) {
+        const uint32_t to = d + 4 * k;
+        total = sub(total, floats(before));
+        total = add(total, floats(rotqby(load(ls, (s + 4 * k) & ~15u), s + 4 * k)));
+        before = rotqby(load(ls, to & ~15u), to);
+        const F4 near = mul(total, e0);
+        F4 mean;
+        if (past) {
+            const SpuReg lanes = vec(vec_bits(total));
+            const double fourth = static_cast<double>(std::bit_cast<float>(lanes.w[3] & 0x7fffffffu));
+            const F4 rest = fourth * huge >= 0x1p128 ? fused_exactly<true>(near, by, total) : fused_from(near, by, total);
+            mean = fused_exactly<false>(rest, e0, near);
+        } else {
+            mean = fused_add(fused_from(near, by, total), e0, near);
+        }
+        if constexpr (less) mean = sub(floats(before), mean);
+        set_ls_word(ls, to, plus_zero(mean).w[0]);
+    }
+    sum = plus_zero(total), old = before;
+    advance(at, 4, rounds), advance(ahead, 4, rounds), advance(i, 1, rounds);
+    return 0;
+}
+QILIN_SPU_NOINLINE inline uint32_t grain_mean(uint8_t* ls, SpuReg& at, SpuReg& ahead, SpuReg& sum, SpuReg& old, SpuReg& i, const SpuReg& length, const SpuReg& end) {
+    return running_mean<false>(ls, at, ahead, sum, old, i, length, end);
+}
+QILIN_SPU_NOINLINE inline uint32_t grain_less_mean(uint8_t* ls, SpuReg& at, SpuReg& ahead, SpuReg& sum, SpuReg& old, SpuReg& i, const SpuReg& length, const SpuReg& end) {
+    return running_mean<true>(ls, at, ahead, sum, old, i, length, end);
 }
 
 }  // namespace loops

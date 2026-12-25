@@ -3,8 +3,9 @@
 //
 // A function is known by a hash of its code, a loop by where its head is in it. The lifter puts a call at the head, with
 // the registers the loop goes round with (the kernel moves them on by as many iterations as it did) and those it reads.
-// All were the time of the sound core's effects (bnusCoreSpu: its reverb's transform and spectra, resampler, volume
-// ramps and mixer), 70% of what that program ran.
+// Most were the time of the sound core's effects (bnusCoreSpu: its reverb's transform and spectra, resampler, volume
+// ramps and mixer), 70% of what that program ran; the rest are all the float loops of the race's engine sounds
+// (SPU_Sound_r, the longest of the tasks a frame starts).
 #pragma once
 
 #include <cstdint>
@@ -29,8 +30,8 @@ inline uint64_t spu_code_hash(std::span<const uint32_t> words) {
 }
 
 inline const std::vector<SpuLoop>& spu_loops() {
-    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull;
-    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704;
+    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull, kGrains = 0x6F277DD287126050ull;
+    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704, kGrainsWords = 877;
     static const std::vector<SpuLoop> loops = {
         {kMix, kMixWords, 0x28, "mix", {6, 7, 8}, {10}},
         {kResample, kResampleWords, 0x68, "resample", {12, 9, 10}, {13, 15, 14}},
@@ -48,6 +49,16 @@ inline const std::vector<SpuLoop>& spu_loops() {
         {kTransform, kTransformWords, 0x1978, "fft_group", {19, 93, 90, 91, 89, 82, 87, 86, 85}, {18, 81, 80, 88, 83, 81, 80}},
         {kTransform, kTransformWords, 0x1410, "fft_two_scaled", {14, 80, 81, 83, 82}, {16, 13}},
         {kTransform, kTransformWords, 0x16F0, "fft_two", {13, 80, 81, 83, 82}, {14}},
+        // The engine sounds: a recording scaled, faded in (at the loop's way back, where its count has gone on) and out,
+        // and added; the sum mixed in; the running mean taken, or taken away; and the end of it.
+        {kGrains, kGrainsWords, 0x2F0, "grain_scale", {9, 10}, {88, 8, 12, 13}},
+        {kGrains, kGrainsWords, 0x4A0, "grain_rise", {12, 11}, {13, 18}},
+        {kGrains, kGrainsWords, 0x5CC, "grain_fall", {8, 9}, {19, 25, 11}},
+        {kGrains, kGrainsWords, 0x3B0, "grain_add", {9, 10}, {87, 19, 11}},
+        {kGrains, kGrainsWords, 0x830, "grain_mix", {11, 13, 14}, {12, 16}},
+        {kGrains, kGrainsWords, 0x930, "grain_mean", {6, 7, 10, 8, 11}, {12, 13}},
+        {kGrains, kGrainsWords, 0xCA0, "grain_less_mean", {8, 9, 4, 7, 11}, {12, 13}},
+        {kGrains, kGrainsWords, 0x9A0, "grain_clip", {9, 8, 15}, {82}},
     };
     return loops;
 }

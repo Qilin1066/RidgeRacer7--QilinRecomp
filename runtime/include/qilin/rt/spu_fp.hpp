@@ -389,7 +389,8 @@ QILIN_SPU_INLINE __m128 fused_exact(const SpuReg& a, const SpuReg& b, const SpuR
     };
     const __m128d low = half(_mm_cvtps_pd(x), _mm_cvtps_pd(y), _mm_cvtps_pd(z));
     const __m128d high = half(_mm_cvtps_pd(_mm_movehl_ps(x, x)), _mm_cvtps_pd(_mm_movehl_ps(y, y)), _mm_cvtps_pd(_mm_movehl_ps(z, z)));
-    return _mm_movelh_ps(_mm_cvtpd_ps(low), _mm_cvtpd_ps(high));
+    // (Not _mm_movelh_ps: MSVC 19.44 can lose its first operand when the result's first lane is then splatted.)
+    return _mm_castpd_ps(_mm_unpacklo_pd(_mm_castps_pd(_mm_cvtpd_ps(low)), _mm_castps_pd(_mm_cvtpd_ps(high))));
 }
 // The same as a multiply then an add or subtract, each truncated (relaxed: x86-64 need not have a fused multiply-add); a
 // product past the host's range is tested with the result, so that the sum of an overflowing product is exact too.

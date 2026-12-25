@@ -83,6 +83,19 @@ inline constexpr std::string_view kDecryptedSuffix = ".unedat";
 bool is_edat_name(std::string_view name);
 // Whether a file's first bytes are an EDAT's header (encrypted).
 bool is_encrypted_edat(std::span<const uint8_t> head);
+// An EDAT's plain header (its first 0x40 bytes, before anything encrypted): "NPD\0", then big-endian words for the format's
+// version and the licence (1 network, 2 a .rap licence file, 3 free: the key comes from the game), the type, and the
+// content ID (up to 48 characters, as the PlayStation Store names the package: "JP0700-BLJS10001_00-..."). Nothing is
+// decrypted to read it; nullopt if the file isn't an EDAT or can't be read.
+struct EdatHeader {
+    uint32_t version = 0, licence = 0, type = 0;
+    std::string content_id;
+};
+inline constexpr uint32_t kEdatLicenceNetwork = 1, kEdatLicenceRap = 2, kEdatLicenceFree = 3;
+std::optional<EdatHeader> edat_header(const std::filesystem::path& edat);
+// The .rap licence file RPCS3 holds for `content_id` (installed in <dev_hdd0>/home/<user>/exdata/<content ID>.rap), under
+// `root` (RPCS3's folder, or its dev_hdd0); empty if there is none.
+std::filesystem::path find_rap(const std::filesystem::path& root, std::string_view content_id);
 // What to tell a player whose content is still encrypted.
 std::string how_to_decrypt_content(const std::filesystem::path& edat);
 // A folder's names as the game is shown them, in name order: X.edat.unedat (any case) as X.edat, and once, if X.edat is

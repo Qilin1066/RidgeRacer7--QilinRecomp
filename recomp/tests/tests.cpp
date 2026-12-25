@@ -1599,6 +1599,22 @@ void test_content() {
         write(right / "track one.edat", locked);
         const ContentReport more = check_content(hdd);
         CHECK(more.problems.size() == 3 && has(more.problems[1], "where the game doesn't look") && has(more.problems[2], "track one.edat"));
+        // GitHub issue 9: RPCS3's encrypted files and their .rap copied in. The header's licence and content ID are named (read
+        // from its plain header: nothing decrypted), and the .rap is said to be of no use here, only to RPCS3.
+        fs::remove_all(hdd);
+        std::string header("NPD\0\0\0\0\3\0\0\0\2\0\0\0\0", 16);
+        header += std::string("JP0700-BLJS10001_00-RIDGERACER7BGM01");
+        header.resize(0x40, '\0');
+        write(right / "BGM0000000000003.nub.edat", header + "body");
+        const auto parsed = edat_header(right / "BGM0000000000003.nub.edat");
+        CHECK(parsed && parsed->version == 3 && parsed->licence == kEdatLicenceRap && parsed->content_id == "JP0700-BLJS10001_00-RIDGERACER7BGM01");
+        CHECK(!edat_header(right / "missing.edat") && !edat_header(root / "nothing"));
+        write(hdd / "home" / "00000001" / "exdata" / "JP0700-BLJS10001_00-RIDGERACER7BGM01.rap", "licence");
+        const ContentReport rap = check_content(hdd);
+        CHECK(rap.music == 0 && rap.problems.size() == 2 && has(rap.problems[0], "JP0700-BLJS10001_00-RIDGERACER7BGM01.rap") &&
+              has(rap.problems[1], ".rap licence file(s)") && has(rap.problems[1], "RPCS3"));
+        CHECK(find_rap(hdd, "JP0700-BLJS10001_00-RIDGERACER7BGM01") == hdd / "home" / "00000001" / "exdata" / "JP0700-BLJS10001_00-RIDGERACER7BGM01.rap" &&
+              find_rap(root, "JP0700-BLJS10001_00-RIDGERACER7BGM01").empty() && find_rap(hdd, "").empty());
 
         const auto install = [&](const fs::path& from, const fs::path& to) {
             try {

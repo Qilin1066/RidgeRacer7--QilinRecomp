@@ -285,6 +285,23 @@ std::string install_content(const ContentOptions& o) {
     std::ranges::sort(files);
     fs::path program;
     size_t decrypted = 0, kept = 0;
+    // What the content's own header says of its licence, for the message when RPCS3 can't decrypt a file (title.hpp's
+    // edat_header: the plain header, nothing decrypted). A .rap that RPCS3 doesn't hold is the usual reason.
+    const auto licence_note = [&](const fs::path& edat) -> std::string {
+        const auto header = edat_header(edat);
+        if (!header || header->content_id.empty()) return {};
+        if (header->licence == kEdatLicenceFree)
+            return std::format(" It is free content ({}): its key (a KLIC) comes from the game, and RPCS3 asks for it.", header->content_id);
+        if (header->licence != kEdatLicenceRap) return std::format(" Its content ID is {}.", header->content_id);
+        if (const fs::path rap = find_rap(o.rpcs3, header->content_id); !rap.empty())
+            return std::format(" Its licence, {}, is in RPCS3 ({}).", utf8_path(rap.filename()), utf8_path(rap.parent_path()));
+        std::string where;
+        if (const fs::path copied = find_rap(hdd, header->content_id); !copied.empty())
+            where = std::format(" There is a copy in {}, where only RPCS3 could use it.", utf8_path(copied.parent_path()));
+        return std::format(" Its licence is the file {}.rap, which RPCS3 doesn't hold (in dev_hdd0/home/<user>/exdata under {}).{} Install it in "
+                           "RPCS3 with File > Install Packages/Raps/Edats.",
+                           header->content_id, utf8_path(o.rpcs3), where);
+    };
     for (const fs::path& listed : files) {
         // A copy the player had RPCS3 decrypt (X.edat.unedat) is dealt with at its X.edat, or stands for it if that is gone.
         fs::path file = listed;
@@ -330,12 +347,12 @@ std::string install_content(const ContentOptions& o) {
         }
         if (const std::string problem = check_plain(plain, file); !problem.empty()) {
             fs::remove(plain, ec);
-            fail(std::format("{}: {}. RPCS3 decrypts content with the licence it holds: install the content's .rap in RPCS3 (File > "
+            fail(std::format("{}: {}.{} RPCS3 decrypts content with the licence it holds: install the content's .rap in RPCS3 (File > "
                              "Install Packages/Raps/Edats) if it came with one, check that the game plays it in RPCS3, then run this "
                              "again. If that isn't enough, RPCS3 is asking for the file's key (a KLIC), which this tool can't give it: decrypt the "
                              "files in RPCS3's own window (Utilities > Decrypt PS3 Binaries), which asks you for it, leave the .unedat files it "
                              "makes beside the .edat files, and run this again: they are used as they are.",
-                             utf8_path(relative), problem));
+                             utf8_path(relative), problem, licence_note(file)));
         }
         ++decrypted;
         report += std::format("{} {}\n", already ? "copied   " : "decrypted", utf8_path(relative));

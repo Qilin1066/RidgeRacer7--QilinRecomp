@@ -14,6 +14,7 @@
 // std::format.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 #if defined(_WIN32)
 #include <share.h>
 #endif
@@ -32,10 +34,23 @@ namespace qilin::saves {
 
 inline unsigned held_wait_ms = 2000;  // (shorter in the tests)
 
+#if defined(_WIN32)
+// `path` as Windows opens it at any length: past about 250 characters only in its own form, which begins
+// with \\?\ and is absolute. (A held save so deep in folders was taken for one that isn't there.)
+inline std::wstring openable(const std::filesystem::path& path) {
+    std::error_code ec;
+    std::filesystem::path whole = std::filesystem::absolute(path, ec);
+    if (ec || whole.native().size() < 240) return path.native();
+    const std::wstring name = whole.lexically_normal().make_preferred().native();
+    if (name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\")) return name;
+    return name.starts_with(L"\\\\") ? L"\\\\?\\UNC" + name.substr(1) : L"\\\\?\\" + name;
+}
+#endif
+
 // Whether another program keeps `path` from being opened (with `write`, for writing) at this moment.
 inline bool held_by_another([[maybe_unused]] const std::filesystem::path& path, [[maybe_unused]] bool write = false) {
 #if defined(_WIN32)
-    if (std::FILE* const f = _wfsopen(path.c_str(), write ? L"r+b" : L"rb", _SH_DENYNO)) {
+    if (std::FILE* const f = _wfsopen(openable(path).c_str(), write ? L"r+b" : L"rb", _SH_DENYNO)) {
         std::fclose(f);
         return false;
     }
@@ -83,8 +98,7 @@ public:
     void add(const std::filesystem::path& path) {
         const std::lock_guard lock(mutex_);
         unread_.insert(key(path));
-        note_ = name(path) + " is being used by another program (a virus scanner, a cloud folder or a backup, say) and can't be read.\n"
-                             "Your save is kept as it is. Close that program and start the game again.";
+        tell(held_, path);
     }
     // The game has read from it: it is the game's again.
     void read(const std::filesystem::path& path) {
@@ -98,8 +112,8 @@ public:
         const std::string at = key(path);
         for (const std::string& save : unread_)
             if (save.starts_with(at) && (save.size() == at.size() || save[at.size()] == '/')) {
-                note_ = name(path) + " wasn't saved: another program was using your save, so the game couldn't read it.\n"
-                                     "The save from before is kept. Start the game again to go on with it.";
+                std::erase(held_, name(path));  // (said once, the graver of the two)
+                tell(refused_, path);
                 return true;
             }
         return false;
@@ -107,13 +121,31 @@ public:
     // Another program holds a save the game writes: the save stays as it was.
     void not_written(const std::filesystem::path& path) {
         const std::lock_guard lock(mutex_);
-        note_ = name(path) + " can't be saved: another program (a virus scanner, a cloud folder or a backup, say) is using it.\n"
-                             "The save from before is kept. Close that program and save again.";
+        tell(unwritten_, path);
     }
-    // What to tell the player, once each time ("": nothing).
+    // What to tell the player, once each time ("": nothing), every save it is about by its name.
     std::string take_note() {
         const std::lock_guard lock(mutex_);
-        return std::exchange(note_, {});
+        std::string note;
+        const auto say = [&](std::vector<std::string>& saves, const char* one, const char* more) {
+            if (saves.empty()) return;
+            if (!note.empty()) note += '\n';
+            note += names(saves) + (saves.size() == 1 ? one : more);
+            saves.clear();
+        };
+        say(held_, " is being used by another program (a virus scanner, a cloud folder or a backup, say) and can't be read.\n"
+                   "Your save is kept as it is. Close that program and start the game again.",
+            " are being used by another program (a virus scanner, a cloud folder or a backup, say) and can't be read.\n"
+            "Your saves are kept as they are. Close that program and start the game again.");
+        say(refused_, " wasn't saved: another program was using your save, so the game couldn't read it.\n"
+                      "The save from before is kept. Start the game again to go on with it.",
+            " weren't saved: another program was using your saves, so the game couldn't read them.\n"
+            "The saves from before are kept. Start the game again to go on with them.");
+        say(unwritten_, " can't be saved: another program (a virus scanner, a cloud folder or a backup, say) is using it.\n"
+                        "The save from before is kept. Close that program and save again.",
+            " can't be saved: another program (a virus scanner, a cloud folder or a backup, say) is using them.\n"
+            "The saves from before are kept. Close that program and save again.");
+        return note;
     }
 
 private:
@@ -122,6 +154,17 @@ private:
         return std::string(reinterpret_cast<const char*>(s.data()), s.size());
     }
     static std::string name(const std::filesystem::path& path) { return text(path.filename()); }
+    static void tell(std::vector<std::string>& saves, const std::filesystem::path& path) {
+        std::string save = name(path);
+        if (std::find(saves.begin(), saves.end(), save) == saves.end()) saves.push_back(std::move(save));
+    }
+    // "a", "a and b", "a, b and c", "a, b and 3 more".
+    static std::string names(const std::vector<std::string>& saves) {
+        const size_t shown = saves.size() <= 3 ? saves.size() : 2;
+        std::string all = saves[0];
+        for (size_t i = 1; i < shown; ++i) all += (i + 1 == saves.size() ? " and " : ", ") + saves[i];
+        return shown == saves.size() ? all : all + " and " + std::to_string(saves.size() - shown) + " more";
+    }
     static std::string key(const std::filesystem::path& path) {
         std::string k = text(path.lexically_normal());
 #if defined(_WIN32)  // (the same file in any case)
@@ -133,7 +176,7 @@ private:
     }
     std::mutex mutex_;
     std::set<std::string> unread_;
-    std::string note_;
+    std::vector<std::string> held_, refused_, unwritten_;  // the names to tell (take_note)
 };
 // (Never destroyed: a read may still be under way as the program ends.)
 inline UnreadSaves& unread_saves() {

@@ -510,6 +510,14 @@ int main() {
             (void)list_load();
             check(rr7::take_save_note().find(names[1]) != std::string::npos, "a save left out of the list as it is held is named");
         }
+        {   // two at once: both named
+            Held one(saves() / names[1] / "PARAM.SFO"), two(folder / "PARAM.SFO");
+            check(load() == 0x8002b402u, "with another save held as well, it is still an access error");
+            (void)list_load();
+            const std::string said = rr7::take_save_note();
+            check(said.find(names[1]) != std::string::npos && said.find("BLUS30001HELD") != std::string::npos, "two saves held at once are both named");
+        }
+        check(load() == 0, "and both are let go");
         qilin::saves::held_wait_ms = 2000;
     }
 #endif

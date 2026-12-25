@@ -283,7 +283,7 @@ std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, 
     if (!unread.empty()) {
         const std::lock_guard lock(g_list_note_lock);
         const bool one = unread.size() == 1;
-        g_list_note = unread.front() + (one ? " isn't" : " and " + std::to_string(unread.size() - 1) + " more aren't") +
+        g_list_note = unread.front() + (one ? " isn't" : " and " + (unread.size() == 2 ? unread[1] : std::to_string(unread.size() - 1) + " more") + " aren't") +
                       " in the list: another program (a virus scanner, a cloud folder or a backup, say) is using " + (one ? "it" : "them") +
                       ".\nNothing is lost. Close that program and open the list again.";
     }
@@ -736,9 +736,11 @@ stdfs::path savedata_folder(const stdfs::path& hdd) {
 std::span<const NativeImport> savedata_imports() { return kImports; }
 
 std::string take_save_note() {
-    if (std::string note = qilin::saves::unread_saves().take_note(); !note.empty()) return note;
+    // (Both together: the screen shows one message, and the second at once took the first one's place.)
+    std::string note = qilin::saves::unread_saves().take_note();
     const std::lock_guard lock(g_list_note_lock);
-    return std::exchange(g_list_note, {});
+    if (!note.empty() && !g_list_note.empty()) note += '\n';
+    return note + std::exchange(g_list_note, {});
 }
 
 int game_controller_config() { return g_controller_config.load(); }

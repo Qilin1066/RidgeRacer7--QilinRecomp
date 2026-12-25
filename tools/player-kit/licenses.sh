@@ -29,6 +29,10 @@ project_licenses() {
     to_text "$(source_of SDL3 sdl3-src)/LICENSE.txt" > "$lic/SDL3/LICENSE.txt"
     to_text "$(source_of IMGUI imgui-src)/LICENSE.txt" > "$lic/Dear ImGui/LICENSE.txt"
     to_text "$(source_of VULKANHEADERS vulkanheaders-src)/LICENSE.md" > "$lic/Vulkan-Headers/LICENSE.md"
+    mkdir -p "$lic/Vulkan-Headers/LICENSES"  # (the texts: LICENSE.md only names them)
+    for f in Apache-2.0.txt MIT.txt; do
+        to_text "$(source_of VULKANHEADERS vulkanheaders-src)/LICENSES/$f" > "$lic/Vulkan-Headers/LICENSES/$f"
+    done
     to_text "$(source_of VOLK volk-src)/LICENSE.md" > "$lic/volk/LICENSE.md"
     freetype=$(source_of FREETYPE freetype-src)
     to_text "$freetype/LICENSE.TXT" > "$lic/FreeType/LICENSE.TXT"
@@ -70,6 +74,7 @@ EOF
     to_text "$lic/FFmpeg/README.txt.tmp2" > "$lic/FFmpeg/README.txt"
     rm "$lic/FreeType/README.txt.tmp" "$lic/FFmpeg/README.txt.tmp" "$lic/FFmpeg/README.txt.tmp2"
     for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/Vulkan-Headers/LICENSE.md" \
+             "$lic/Vulkan-Headers/LICENSES/Apache-2.0.txt" "$lic/Vulkan-Headers/LICENSES/MIT.txt" \
              "$lic/volk/LICENSE.md" "$lic/FreeType/FTL.TXT" "$lic/FFmpeg/COPYING.LGPLv2.1" "$lic/SMAA/LICENSE.txt"              "$lic/FidelityFX-FSR/license.txt" "$lic/FidelityFX-FSR3/license.md"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }
     done

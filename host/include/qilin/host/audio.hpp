@@ -32,6 +32,8 @@
 #include <string>
 #include <vector>
 
+#include "qilin/host/audio_band_limit.hpp"
+
 struct SDL_AudioStream;
 
 namespace qilin::host {
@@ -108,6 +110,8 @@ private:
     void lost(const char* why, bool sdl_failed = true);
     bool ready();
     const int16_t* gained(const int16_t* lr, size_t frames);
+    bool send(const int16_t* lr, size_t frames);
+    void limit_band(uint32_t device);
 
     std::string wanted_;  // the device asked for by name ("": the default)
     std::string device_;  // the device asked for by name and found ("": the default)
@@ -121,6 +125,7 @@ private:
     float gain_ = 1.0f;          // the volume asked for (0 muted)
     float gain_applied_ = 1.0f;  // the volume the last frame put was given: the next frames ramp from it to gain_
     std::vector<int16_t> gained_;
+    AudioBandLimit band_limit_;  // what a low-rate card can't play, taken out last (send)
     size_t primed_ = 0;       // what put() was last asked to prime the queue to
     std::chrono::steady_clock::time_point retry_at_{}, checked_{}, wanted_checked_{};
     std::vector<std::string> notes_;

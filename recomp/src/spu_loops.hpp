@@ -30,8 +30,9 @@ inline uint64_t spu_code_hash(std::span<const uint32_t> words) {
 }
 
 inline const std::vector<SpuLoop>& spu_loops() {
-    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull, kGrains = 0x6F277DD287126050ull, kTrails = 0x965DA249E82226D2ull;
-    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704, kGrainsWords = 877, kTrailsWords = 1171;
+    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull, kGrains = 0x6F277DD287126050ull, kTrails = 0x965DA249E82226D2ull, kVoice = 0xCBE3D4ECDC1228A7ull,
+                       kNitro = 0xE8A4B0E115AC02AEull;
+    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704, kGrainsWords = 877, kTrailsWords = 1171, kVoiceWords = 770, kNitroWords = 748;
     static const std::vector<SpuLoop> loops = {
         {kMix, kMixWords, 0x28, "mix", {6, 7, 8}, {10}},
         {kResample, kResampleWords, 0x68, "resample", {12, 9, 10}, {13, 15, 14}},
@@ -59,6 +60,13 @@ inline const std::vector<SpuLoop>& spu_loops() {
         {kGrains, kGrainsWords, 0x930, "grain_mean", {6, 7, 10, 8, 11}, {12, 13}},
         {kGrains, kGrainsWords, 0xCA0, "grain_less_mean", {8, 9, 4, 7, 11}, {12, 13}},
         {kGrains, kGrainsWords, 0x9A0, "grain_clip", {9, 8, 15}, {82}},
+        // The sound core's compressed voices (4 bits a sample, each from the two before it): a block's samples taken from
+        // their halves of a byte, put through the filter, and given to all eight channels.
+        {kVoice, kVoiceWords, 0x430, "voice_steps", {10, 8}, {16, 12}},
+        {kVoice, kVoiceWords, 0x530, "voice_filter", {8, 9, 4}, {10, 11, 19}},
+        {kVoice, kVoiceWords, 0x5D0, "voice_out", {15, 8, 5, 4, 7}, {87, 93}},
+        // The nitro's flames: the past places a car's have, moved on by one.
+        {kNitro, kNitroWords, 0x638, "nitro_places", {4, 6, 8}, {21}},
         // The light trails behind the cars: one of a car's past places an iteration.
         {kTrails, kTrailsWords, 0x810, "light_trail", {19, 60, 51, 39, 41}, {67, 81, 82, 53, 63, 74, 43, 45, 44, 1}},
     };

@@ -384,6 +384,68 @@ void fills() {
         }
     }
 }
+void copies() {
+    for (const uint32_t rounds : {4u, 5u, 40u}) {
+        ready();
+        const SpuReg value = below(2) ? splat(0) : numbers(), shift = spu::a(quad(0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu), splat(below(16) * 0x01010101u));
+        const uint32_t filled = spu::fill_quads(g_host, 0x2000, value, rounds), copied = spu::copy_quads(g_host, 0x4000, 0x6000, rounds), turned = spu::copy_askew(g_host, 0x5000, 0x7003, shift, rounds);
+        for (uint32_t k = 0; k + 1 < rounds; ++k) {
+            store(g_plain, 0x2000 + 16 * k, value), store(g_plain, 0x4000 + 16 * k, load(g_plain, 0x6000 + 16 * k));
+            store(g_plain, 0x5000 + 16 * k, spu::shufb(load(g_plain, 0x7000 + 16 * k), load(g_plain, 0x7010 + 16 * k), shift));
+        }
+        compare("fill_quads", filled, rounds - 1), compare("copy_quads", copied, rounds - 1), compare("copy_askew", turned, rounds - 1);
+        compare("copy_quads over itself", spu::copy_quads(g_host, 0x4010, 0x4000, 8), 0), compare("copy_askew over itself", spu::copy_askew(g_host, 0x4010, 0x4000, shift, 8), 0);
+        compare("fill_quads past the end", spu::fill_quads(g_host, 0x3ffe0, value, 8), 0), compare("copy_askew past the end", spu::copy_askew(g_host, 0x4000, 0x3ffe0, shift, 3), 0);
+    }
+}
+// The sound core's compressed voices: a block taken apart, filtered, and given to the channels.
+void voices() {
+    for (const uint32_t shift : {0u, 5u, 12u, 15u}) {
+        const uint32_t block = 0x1002, samples = 0x2010 + 4 * below(4), bytes = 13;
+        ready();
+        SpuReg i = splat(0), to = splat(samples - 0x10);
+        spu::loops::voice_steps(g_host, i, to, splat(block), splat(shift));
+        for (uint32_t k = 0; k < 2 * bytes; ++k) {
+            const uint32_t half = g_plain[spu::ls_index(block + k / 2)] >> (k % 2 ? 4 : 0) & 15u;
+            const auto whole = static_cast<int32_t>(half >= 8 ? half * 4096 - 65536 : half * 4096);
+            spu::set_ls_word(g_plain, samples + 4 * k, bits(static_cast<float>(whole >> shift)));
+        }
+        compare("voice_steps", i.w[1], bytes), same("voice_steps", to, samples - 0x10 + 8 * bytes);
+
+        ready();
+        SpuReg older = numbers(), old = numbers(), at = splat(samples - 0x10), s1 = older, s0 = old;
+        const SpuReg k0 = splat(bits(1.796875f)), k1 = splat(bits(-0.8125f));
+        spu::loops::voice_filter(g_host, older, old, at, k0, k1, splat(samples - 0x10 + 0x70));
+        spu::RunCheck check;
+        for (uint32_t k = 0; k < 27; ++k) {
+            const SpuReg v = fa(spu::rotqby(load(g_plain, (samples + 4 * k) & ~15u), samples + 4 * k), fma(s0, k0, fm(s1, k1, check, spu::any_zero), check, spu::any_zero), check, spu::any_zero);
+            spu::set_ls_word(g_plain, samples + 4 * k, v.w[0] == 0x80000000u ? 0 : v.w[0]);
+            s1 = s0, s0 = v;
+        }
+        compare("voice_filter", (at.w[0] + 0x10 - samples) / 4, 27);
+        for (uint32_t w = 0; w < 4; ++w) same("voice_filter", splat(old.w[w] & 0x7fffffffu), s0.w[w] & 0x7fffffffu), same("voice_filter", splat(older.w[w] & 0x7fffffffu), s1.w[w] & 0x7fffffffu);
+
+        ready();
+        const uint32_t first = below(20), wanted = 1 + below(40), rounds = std::min(28 - first, wanted) - 1;
+        const SpuReg volume = splat(number());
+        SpuReg done = splat(100), n = splat(first), from = splat(samples - 0x10), out = splat(0x8000), left = splat(27 - first);
+        spu::loops::voice_out(g_host, done, n, from, out, left, splat(100 + wanted), volume);
+        for (uint32_t k = 0; k < 2 * rounds; ++k) store(g_plain, 0x8000 + 16 * k, fm(splat(spu::ls_word(g_plain, samples + 4 * (k / 2))), volume));
+        compare("voice_out", done.w[0] - 100, rounds), same("voice_out", n, first + rounds), same("voice_out", from, samples - 0x10 + 4 * rounds);
+        same("voice_out", out, 0x8000 + 32 * rounds), same("voice_out", left, 27 - first - rounds);
+    }
+}
+// The nitro's flames: the first 66 bytes of each record of 80.
+void records() {
+    for (const uint32_t rounds : {1u, 2u, 16u}) {
+        ready();
+        SpuReg to = splat(0x2000), from = splat(0x4000), next = splat(0x4050);
+        spu::loops::nitro_places(g_host, to, from, next, splat(0x4050 + 0x50 * rounds));
+        for (uint32_t k = 0; k + 1 < rounds; ++k)
+            for (uint32_t b = 0; b < 66; ++b) g_plain[spu::ls_index(0x2000 + 0x50 * k + b)] = g_plain[spu::ls_index(0x4000 + 0x50 * k + b)];
+        compare("nitro_places", (to.w[0] - 0x2000) / 0x50, rounds - 1), same("nitro_places", from, 0x4000 + 0x50 * (rounds - 1)), same("nitro_places", next, 0x4050 + 0x50 * (rounds - 1));
+    }
+}
 // Where a loop's memory overlaps, wraps or is askew, or its floats are large, nothing may be done.
 void refusals() {
     ready();
@@ -406,7 +468,7 @@ int main() {
     spu::g_loops_on = true;
     spu::enter_single_mode();
     if (!spu::relaxed_run()) return std::puts("spu_loops: not the relaxed mode, nothing to check"), 0;
-    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), engine_sounds(), engine_fades(), engine_means(), trails(), fills(), refusals();
+    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), engine_sounds(), engine_fades(), engine_means(), trails(), fills(), copies(), voices(), records(), refusals();
     std::puts(g_wrong ? "spu_loops: FAILED" : "spu_loops: ok");
     return g_wrong != 0;
 }

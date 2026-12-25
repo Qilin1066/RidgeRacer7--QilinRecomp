@@ -167,6 +167,33 @@ static void set_up(const Loop& l, SpuReg* r, uint32_t hard_in, uint32_t hard_fac
         half(record + 8, first), half(r[n[13]].w[0] + 0x9980u, below(200)), half(r[n[12]].w[0] + 4, below(64) ? below(200) : 0xfff0);
         std::memcpy(r[47].w, g_start + record, 16);
         r[20] = r[n[11]], r[29] = r[47], r[42] = splat(8), r[46] = splat(4), r[48] = splat(0x9980), r[49] = splat(0xC), r[57] = splat(0xFFFF);
+    } else if (kernel == "fill_quads" || kernel == "copy_quads" || kernel == "copy_askew") {
+        const uint32_t rounds = below(6) ? 1 + below(60) : 1 + below(0x1000), step = static_cast<uint32_t>(n[4]);
+        at(0, room.take(16 * rounds) + (below(8) ? 0 : below(16)));
+        if (n[1] >= 0) at(1, below(8) ? room.take(16 * rounds + 16) + below(16) : r[n[0]].w[0] + 16 * below(40));
+        if (kernel == "fill_quads") r[n[2]] = below(2) ? splat(0) : four(number, hard_in);
+        if (kernel == "copy_askew") {
+            const uint32_t from = below(16) * 0x01010101u;
+            r[n[2]] = below(4) ? spu::a(quad(0x00010203u, 0x04050607u, 0x08090A0Bu, 0x0C0D0E0Fu), splat(from)) : four(number, hard_in);
+        }
+        at(3, rounds * step + (n[5] ? 0 : below(step)));
+    } else if (kernel == "voice_steps") {
+        const uint32_t to = room.take(0x100) + (below(8) ? 0 : 4 * below(4));
+        at(1, to), at(2, room.take(32) + below(16)), at(3, below(16));
+        const uint32_t i = below(8) ? 0 : below(14);
+        r[n[0]] = quad(0, i, 0, i);
+        r[21] = quad(0, 1, 0, 1), r[20] = quad(0, 14, 0, 14), r[18] = splat(0xFFFF8000u), r[17] = splat(0xFFFF0000u);
+    } else if (kernel == "voice_filter") {
+        const uint32_t to = room.take(0x100) + (below(4) ? 0 : 4 * below(4)), past = below(8) ? 0 : 4 * below(28);
+        r[n[0]] = four(number, hard_in), r[n[1]] = four(number, hard_in);
+        r[n[2]] = splat(to + past), r[n[5]] = splat(to + 0x70);
+        for (const int k : {3, 4}) r[n[k]] = quad(any() & 0x80000000u | (122 + below(6)) << 23 | (any() & 0x7fffffu), factor(hard_factor), factor(hard_factor), factor(hard_factor));
+    } else if (kernel == "voice_out") {
+        const uint32_t i = below(4) ? 0 : below(28), done = below(300);
+        at(0, done), at(1, i), at(2, room.take(0x100) + (below(4) ? 0 : 4 * below(4))), at(3, room.take(32 * 28)), at(4, 27 - i), at(5, done + 1 + below(60)), r[n[6]] = splat(factor(hard_factor));
+    } else if (kernel == "nitro_places") {
+        const uint32_t rounds = below(4) ? 16 : 1 + below(16), from = room.take(80 * rounds);
+        at(1, from), at(2, from + 80), at(3, from + 80 * rounds + 80), at(0, below(3) ? room.take(80 * rounds) : from + 80 * below(3) - 80);
     } else if (kernel == "fill_ahead") {
         // (Then, by pairs to the end: other registers the loop reads, and the constant each holds.)
         const uint32_t from = below(2) ? 0 : below(30), limit = below(8) ? from + below(300) : below(0x10000), count_at = room.take(16) + 16 * below(64) - static_cast<uint32_t>(n[4]);

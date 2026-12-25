@@ -152,11 +152,17 @@ struct Spu {
     SpuReg r[128] = {};
     uint8_t* ls = nullptr;  // the local store: kSpuLocalStore bytes, in the host's word order (above)
     uint32_t fpscr[4] = {};
+    // The last words written to channels 16 to 22, a memory transfer's parts and the tags asked about, by the channel less
+    // 16: lifted code writes them here itself, and calls the hook only for the command (21) and what else a channel does.
+    uint32_t transfer[7] = {};
     const SpuHooks* hooks = nullptr;
     void* owner = nullptr;  // the runtime's own object for this SPU
 };
 
 namespace spu {
+
+// Whether a write to a channel only keeps the word (Spu::transfer).
+constexpr bool transfer_part(uint32_t channel) { return channel >= 16 && channel <= 22 && channel != 21; }
 
 // ---- the local store's order ----
 // Where SPU byte `a` of the local store is.
@@ -1131,6 +1137,44 @@ QILIN_SPU_NOINLINE inline uint32_t fill_ahead(uint8_t* ls, uint32_t to, const Sp
     }
     const SpuReg v = value;
     for (uint32_t at = 0; at < bytes; at += 16) std::memcpy(p + at, &v, 16);
+    return n;
+}
+
+// The rounds a loop has left whose counter goes down by `step` a round and that goes on while it isn't 0 (`to_zero`), or
+// while it is at least `step`. 0 if that is never, or later than here.
+QILIN_SPU_INLINE uint32_t rounds_down(uint32_t counter, uint32_t step, bool to_zero) { return to_zero && counter % step ? 0 : counter / step; }
+// A lifted loop stores `value` at `to` and on, a quadword a round: does all but the last of the rounds left, and says how
+// many (none where few are left, or the memory wraps).
+QILIN_SPU_NOINLINE inline uint32_t fill_quads(uint8_t* ls, uint32_t to, const SpuReg& value, uint32_t rounds) {
+    const uint32_t n = rounds - 1;
+    to &= 0x3fff0u;
+    if (!g_loops_on || n > (kSpuLocalStore - to) / 16) return 0;
+    const SpuReg v = value;
+    uint8_t* const p = ls + to;
+    if ((v.w[0] | v.w[1] | v.w[2] | v.w[3]) == 0) std::memset(p, 0, 16 * size_t{n});
+    else for (uint32_t i = 0; i < n; ++i) std::memcpy(p + 16 * i, &v, 16);
+    return n;
+}
+// One that copies: from `from` to `to`, a quadword a round. (None where one runs into the other.)
+QILIN_SPU_NOINLINE inline uint32_t copy_quads(uint8_t* ls, uint32_t to, uint32_t from, uint32_t rounds) {
+    const uint32_t n = rounds - 1;
+    to &= 0x3fff0u, from &= 0x3fff0u;
+    if (!g_loops_on || n > (kSpuLocalStore - to) / 16 || n > (kSpuLocalStore - from) / 16 || (to < from + 16 * n && from < to + 16 * n)) return 0;
+    std::memcpy(ls + to, ls + from, 16 * size_t{n});
+    return n;
+}
+// One that copies what lies askew: each quadword from two neighbours, by the shuffle `control`.
+QILIN_SPU_NOINLINE inline uint32_t copy_askew(uint8_t* ls, uint32_t to, uint32_t from, const SpuReg& control, uint32_t rounds) {
+    const uint32_t n = rounds - 1;
+    to &= 0x3fff0u, from &= 0x3fff0u;
+    if (!g_loops_on || n > (kSpuLocalStore - to) / 16 || n >= (kSpuLocalStore - from) / 16 || (to < from + 16 * n + 16 && from < to + 16 * n)) return 0;
+    const SpuReg by = control;
+    SpuReg before = load(ls, from);
+    for (uint32_t i = 0; i < n; ++i) {
+        const SpuReg after = load(ls, from + 16 * i + 16);
+        store(ls, to + 16 * i, shufb(before, after, by));
+        before = after;
+    }
     return n;
 }
 

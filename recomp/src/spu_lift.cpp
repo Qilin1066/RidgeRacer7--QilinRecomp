@@ -346,6 +346,7 @@ public:
                 loaded_.clear();
                 if (const auto loop = shape_.loops.find(a); loop != shape_.loops.end()) body += host_loop(*loop->second), out.host_loops = true;
                 if (const auto fill = fill_loop(at, k)) fills_[fill->load] = *fill;
+                if (const auto block = block_loop(at, k)) body += block_ahead(*block);
             }
             if (const auto fill = fills_.find(a); fill != fills_.end()) body += fill_ahead(fill->second);
             std::string line;
@@ -532,6 +533,98 @@ private:
         // (The load may take the place of what its own address, or the rotate's, came from.)
         if (has(back.rt()) != Has::more || (fill.turn.op == Op::rotqby && fill.turn.rb() == fill.from.rt())) return std::nullopt;
         return fill;
+    }
+    // A loop that fills or copies memory by quadwords, as the programs' compiler makes of memset and memcpy, all in one
+    // block, with a counter that goes down:
+    //     stqd value, 0(to);  ai to, to, 16;  ai n, n, -16;  brnz n    (or clgti x, n, 15;  brnz x)
+    // or with `lqd value, 0(from);  ai from, from, 16` before, or two such loads, a quadword apart, and a shufb of the two.
+    // At its head a host's fill or copy can stand in for all but the last of its rounds (spu.hpp, fill_quads), the counter
+    // and the addresses gone on by as many: the last leaves every other register as they would.
+    struct Block {
+        std::map<unsigned, uint32_t> steps;  // the registers that go on, and by how much a round
+        unsigned to = 0, from = 0, value = 0, control = 0, counter = 0;
+        uint32_t to_offset = 0, from_offset = 0, step = 0;
+        bool to_zero = false, copies = false, askew = false;
+    };
+    std::optional<Block> block_loop(const std::vector<uint32_t>& at, size_t k) const {
+        constexpr size_t kLongest = 16;
+        if (!cfg_) return std::nullopt;
+        const uint32_t head = at[k];
+        size_t end = k;
+        while (end < at.size() && end < k + kLongest && at[end] == head + 4 * (end - k) && (end == k || !labels_.contains(at[end])) && !(spu::spec(cfg_->at(at[end]).op).flags & spu::kBranch)) ++end;
+        if (end >= at.size() || end >= k + kLongest || at[end] != head + 4 * (end - k) || labels_.contains(at[end])) return std::nullopt;
+        const Insn back = cfg_->at(at[end]);
+        if (back.op != Op::brnz || back.relative(at[end]) != head) return std::nullopt;
+        SpuRegisters written;
+        for (size_t j = k; j < end; ++j) written |= spu_uses(cfg_->at(at[j])).written;
+        Block block;
+        std::map<unsigned, uint32_t> gone;     // by how much each has gone on so far this round
+        std::map<unsigned, uint32_t> loaded;   // the quadword each holds: its place from the first
+        std::optional<unsigned> joined, tested;  // the shuffle's result; the compare's
+        const auto place = [&](unsigned reg, const Insn& in) { return (static_cast<uint32_t>(in.i10()) << 4) + (gone.contains(reg) ? gone[reg] : 0u); };
+        bool stored = false;
+        for (size_t j = k; j < end; ++j) {
+            const Insn in = cfg_->at(at[j]);
+            const unsigned t = in.rt(), a = in.ra();
+            switch (in.op) {
+            case Op::nop: case Op::lnop: case Op::hbr: case Op::hbra: case Op::hbrr: break;
+            case Op::ai:
+                if (t != a || gone.contains(t) || loaded.contains(t) || joined == t || tested == t) return std::nullopt;
+                gone[t] = static_cast<uint32_t>(in.i10());
+                break;
+            case Op::lqd: {
+                if (stored || (block.copies && a != block.from) || loaded.size() == 2 || loaded.contains(t) || t == a || joined) return std::nullopt;
+                const uint32_t offset = place(a, in);
+                if (!block.copies) block.from = a, block.from_offset = offset, block.copies = true;
+                loaded[t] = offset - block.from_offset;
+                break;
+            }
+            case Op::shufb: {
+                const unsigned rt = in.rt4();
+                if (joined || loaded.size() != 2 || !loaded.contains(a) || !loaded.contains(in.rb()) || loaded[a] != 0 || loaded[in.rb()] != 16 || written.test(t)) return std::nullopt;
+                if (rt != a && rt != in.rb() && gone.contains(rt)) return std::nullopt;
+                joined = rt, block.control = t, block.askew = true;
+                break;
+            }
+            case Op::stqd:
+                if (stored) return std::nullopt;
+                stored = true, block.to = a, block.to_offset = place(a, in), block.value = t;
+                if (block.copies ? joined ? *joined != t : loaded.size() != 1 || !loaded.contains(t) : written.test(t)) return std::nullopt;
+                break;
+            case Op::clgti:
+                if (tested || !gone.contains(a) || loaded.contains(t) || joined == t || gone.contains(t)) return std::nullopt;
+                tested = t, block.counter = a;
+                if (static_cast<uint32_t>(in.i10()) + 1 != 0u - gone[a]) return std::nullopt;
+                break;
+            default: return std::nullopt;
+            }
+        }
+        if (!stored) return std::nullopt;
+        if (tested ? *tested != back.rt() : !gone.contains(back.rt())) return std::nullopt;
+        if (!tested) block.counter = back.rt(), block.to_zero = true;
+        block.step = 0u - gone[block.counter];
+        // (Its registers all different, each stepped by what its use asks for, and nothing else in it.)
+        if (block.step == 0 || block.step > 16 || block.counter == block.to || (block.copies && (block.counter == block.from || block.from == block.to))) return std::nullopt;
+        if (!gone.contains(block.to) || gone[block.to] != 16 || (block.copies && (!gone.contains(block.from) || gone[block.from] != 16))) return std::nullopt;
+        if (gone.size() != (block.copies ? 3u : 2u)) return std::nullopt;
+        for (const auto& [n, by] : gone)
+            if (loaded.contains(n) || joined == n || tested == n) return std::nullopt;
+        block.steps = std::move(gone);
+        return block;
+    }
+    std::string block_ahead(const Block& block) {
+        const auto place = [&](unsigned n, uint32_t offset) { return std::format("{} + {}", preferred_word(n), hex(offset)); };
+        std::string call = std::format("spu::{}({}, {}", block.askew ? "copy_askew" : block.copies ? "copy_quads" : "fill_quads", LS(), place(block.to, block.to_offset));
+        if (block.copies) call += ", " + place(block.from, block.from_offset);
+        if (!block.copies || block.askew) call += ", " + R(block.askew ? block.control : block.value);
+        // (Called for four rounds or more: fewer are as soon done.)
+        std::string line = std::format("    if (const uint32_t left = spu::rounds_down({}, {}u, {}); left > 3) {{ const uint32_t ahead = {}, left);", preferred_word(block.counter), block.step,
+                                       block.to_zero ? "true" : "false", call);
+        for (const auto& [n, by] : block.steps) {
+            line += std::format(" {} = spu::a({}, spu::splat(ahead * {}));", D(n), R(n), hex(by));
+            if (scalars_.contains(n)) line += std::format(" p{0} = r{0}.w[0];", n);
+        }
+        return line + " }\n";
     }
     // A preferred word read: its local, or a constant known here.
     std::string preferred_word(unsigned n) {
@@ -1094,9 +1187,16 @@ private:
 
         // ---------------------------------------------------------------- channels and stops
         // (The hooks but native_call don't see the registers: nothing is written back for them.)
-        case Op::rdch: hook(), line(std::format("{} = spu::scalar(s.hooks->read_channel(s, {}u, {}));", D(t), a, hex(pc))); return true;
+        // The parts of a memory transfer are fields (Spu::transfer): channel 24, which tags are complete, always says all
+        // that were asked about, and 23, when to say so, changes nothing.
+        case Op::rdch:
+            if (a == 24) return line(std::format("{} = spu::scalar(s.transfer[6]);", D(t))), true;
+            hook(), line(std::format("{} = spu::scalar(s.hooks->read_channel(s, {}u, {}));", D(t), a, hex(pc))); return true;
         case Op::rchcnt: hook(), line(std::format("{} = spu::scalar(s.hooks->channel_count(s, {}u, {}));", D(t), a, hex(pc))); return true;
-        case Op::wrch: hook(), line(std::format("s.hooks->write_channel(s, {}u, {}, {});", a, preferred(t), hex(pc))); return true;
+        case Op::wrch:
+            if (a >= 16 && a <= 22 && a != 21) return line(std::format("s.transfer[{}] = {};", a - 16, preferred(t))), true;
+            if (a == 23) return out = "    // wrch 23\n", true;
+            hook(), line(std::format("s.hooks->write_channel(s, {}u, {}, {});", a, preferred(t), hex(pc))); return true;
         case Op::stop: hook(), line(std::format("s.hooks->stop(s, {}, {});", hex(in.u14()), hex(pc))); return true;
         case Op::stopd: hook(), line(std::format("s.hooks->stop(s, 0x00003FFFu, {});", hex(pc))); return true;
         case Op::nop: case Op::lnop: case Op::sync: case Op::dsync: case Op::hbr: case Op::hbra: case Op::hbrr:

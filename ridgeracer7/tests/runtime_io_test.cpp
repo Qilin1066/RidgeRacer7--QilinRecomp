@@ -303,6 +303,47 @@ void file_semantics() {
     const auto nested = "a/b/c/d/e/f/g/h/i/j/../../../../../../../../../../probe.bin";
     check(open_file(nested, 0, fd) == rr7::kOk, "a deep guest path can pop overflow and inline parent components");
     close_file(fd);
+    {
+        // The disc's files: short reads one after another, seeks back and forth and past the end, long reads among them,
+        // each as the file has it.
+        const auto folder = info.hdd.parent_path() / "disc" / "PS3_GAME" / "USRDIR";
+        std::filesystem::create_directories(folder);
+        const auto before = std::exchange(info.usrdir, folder);
+        std::vector<uint8_t> whole(20000);
+        for (size_t i = 0; i < whole.size(); ++i) whole[i] = static_cast<uint8_t>(i * 31 + (i >> 8));
+        {
+            std::ofstream file(folder / "direct.bin", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(whole.data()), static_cast<std::streamsize>(whole.size()));
+        }
+        load_path("/app_home/direct.bin");
+        check(call("cellFsOpen", {0x1000, 0, kResult, 0, 0}) == rr7::kOk, "open a file of the disc's");
+        fd = rr7::load32(kResult);
+        uint64_t at = 0;
+        const auto read = [&](uint64_t bytes) {
+            const uint64_t expected = at >= whole.size() ? 0 : std::min<uint64_t>(bytes, whole.size() - at);
+            check(call("cellFsRead", {fd, 0x10000, bytes, kResult}) == rr7::kOk && rr7::load64(kResult) == expected &&
+                      (!expected || std::memcmp(memory.data() + 0x10000, whole.data() + at, expected) == 0),
+                  "a read of the disc's file gives its bytes at the descriptor's place");
+            at += expected;
+        };
+        const auto seek = [&](int64_t offset, uint64_t whence, uint64_t to) {
+            check(call("cellFsLseek", {fd, static_cast<uint64_t>(offset), whence, kResult}) == rr7::kOk && rr7::load64(kResult) == to, "a seek of the disc's file");
+            at = to;
+        };
+        for (const uint64_t n : {3, 100, 4000, 1, 4095, 4096, 5000, 17, 0, 9000}) read(n);
+        seek(-10, 2, 19990), read(4), read(100), read(1);
+        seek(4090, 0, 4090), read(20), seek(-15, 1, 4095), read(2), read(4094);
+        seek(30000, 0, 30000), read(8), seek(0, 0, 0), read(20001);
+        check(call("cellFsLseek", {fd, static_cast<uint64_t>(-1), 0, kResult}) == rr7::kEinval && call("cellFsLseek", {fd, 0, 3, kResult}) == rr7::kEinval,
+              "a place before the start is refused");
+        at = 20000, read(5);
+        close_file(fd);
+        load_path("/app_home");
+        check(call("cellFsOpen", {0x1000, 0, kResult, 0, 0}) == 0x80010012u, "a folder opened as a file is told so");
+        load_path("/app_home/missing.bin");
+        check(call("cellFsOpen", {0x1000, 0, kResult, 0, 0}) == rr7::kEnoent, "a file of the disc's that isn't there");
+        info.usrdir = before;
+    }
     check(call("cellFsOpen", {0x1000, 0, 0, 0, 0}) == rr7::kEfault, "open checks its output pointer");
     check(call("cellFsOpen", {0x1000, 0, 0xFFFFFFFEu, 0, 0}) == rr7::kEfault, "open refuses a descriptor output running off the end of memory");
     {

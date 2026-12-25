@@ -8,6 +8,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Added
 
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.18.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
 - Music packs in one step (#9): when the launcher finds the store's `.edat` files still encrypted, in RPCS3 or copied into the game's folder, it says so and offers **Unlock the music DLC with RPCS3**, which has your own RPCS3 (the one that made EBOOT.elf) decrypt them with its licence, shows each file as it goes, and then says how many tracks the game will offer, or why it couldn't, such as RPCS3 having no `.rap` licence for the pack. DISC 2: Net DISC can then be chosen at the next start.
 
 ### Fixed

@@ -9,11 +9,13 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include "kit.hpp"
+#include "platform.hpp"
 #include "version.hpp"
 
 namespace qilin::launcher {
@@ -42,10 +44,16 @@ struct UpdateProgress {
     std::atomic<bool> committing{false};  // past the last point it can be stopped
 };
 
+// How the release's file is fetched: platform.hpp's download, and in the tests a copy of a file
+// they made (update_swap_test.cpp).
+using Downloader = std::function<std::expected<void, std::string>(const std::string& url, const std::filesystem::path& to,
+                                                                  std::atomic<std::uint64_t>& received, const std::atomic<bool>& cancel,
+                                                                  std::atomic<bool>* waiting)>;
+
 // Downloads, unpacks and installs `release`: the new launcher's path (start
 // it, then quit). The error is a plain message.
 std::expected<std::filesystem::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
-                                                const std::atomic<bool>& cancel);
+                                                const std::atomic<bool>& cancel, const Downloader& fetch = download);
 
 // Removes what updates left behind: retired launchers, earlier launchers'
 // kit.old, LICENSES.old and staged launchers, and download folders of this

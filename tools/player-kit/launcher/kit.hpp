@@ -124,6 +124,11 @@ struct Kit {
     // companion (Windows): a PowerShell script in the kit, opened in a console of its own by the button
     // companion_label names (another program's game that comes with the download).
     std::string companion, companion_label;
+    // content_check, content_unlock and content_label: content the player owns that the game can't use yet (a PS3
+    // game's downloadable content, still encrypted). content_check prints a sentence when there is some (nothing when
+    // not); the button content_label names runs content_unlock, whose last line is shown as it works and at its end
+    // (exit 0: done). All three or none.
+    std::string content_check, content_unlock, content_label;
     std::string texture_packs;    // where the game reads the player's texture packs, relative to its data folder
     bool saves_commands = false;   // saves_commands = 1: the game has --list-saves, --export-saves, --import-saves and --restore-saves
     std::string run_options;       // run_options: the More page's switches for the game's options (parse_run_options)
@@ -184,7 +189,7 @@ struct Kit {
 // A game.txt command (`identify`, `step.N`) as the program and its
 // arguments, split by the launcher's own rules (kit_text.hpp's
 // split_command, no shell), each placeholder replaced within its argument:
-// {qilin}, {kit}, {input}, {gen}, {work}, {tool:NAME}, {game:KEY}.
+// {qilin}, {kit}, {input}, {gen}, {work}, {data} (the game's data folder), {tool:NAME}, {game:KEY}.
 std::expected<std::vector<std::string>, std::string> expand_command(const Kit& kit, std::string_view text, const std::filesystem::path& input);
 
 // Reads the kit beside `launcher`: every game it carries, in game.txt's

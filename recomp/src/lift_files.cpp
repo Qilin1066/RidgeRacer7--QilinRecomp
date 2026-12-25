@@ -2,6 +2,7 @@
 #include "lift_files.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <format>
@@ -88,10 +89,14 @@ std::expected<bool, std::string> write_if_changed(const fs::path& path, std::str
     if (const auto size = fs::file_size(path, ec); !ec && size == text.size())
         if (const auto old = read_file(path); old && old->size() == text.size() && (text.empty() || std::memcmp(old->data(), text.data(), text.size()) == 0))
             return false;
+    errno = 0;
     std::ofstream f(path, std::ios::binary);
-    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    if (f) f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    const int why = f ? 0 : errno;
+    errno = 0;
     f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here)
-    if (!f) return std::unexpected(std::format("cannot write {}: the disk may be full", utf8_path(path)));
+    if (const int reason = why ? why : errno; !f)
+        return std::unexpected(std::format("cannot write {}: {}", utf8_path(path), reason ? std::generic_category().message(reason) : "the disk may be full"));
     return true;
 }
 

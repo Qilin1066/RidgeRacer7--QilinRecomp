@@ -22,7 +22,10 @@
 // prepare_shaders (after a build); crash_report ("Save crash report" when
 // the game stops with an error); ios = 0 (no "Play on iPad" for a game);
 // run_options and run_once (switches for the game's own options) and
-// saves_commands (its saves taken out, put in and put back), on the More page.
+// saves_commands (its saves taken out, put in and put back), on the More page;
+// content_check, content_unlock and content_label (a download of one game:
+// content the player owns that the game can't use yet, and a button that
+// makes it usable).
 //
 // Started again while it is open, it brings its window, or the running
 // game's, forward and ends (bring_forward.hpp).
@@ -717,6 +720,10 @@ struct Game {
     std::optional<std::int64_t> build_took;  // the last whole build here, in seconds
     std::array<char, 1024> options{};        // the More page's line of options, as it is typed
     bool previous_playable = false;          // BuildFailed: the game in place was built from `disc` (built_from)
+    std::string content_found;               // content_check's sentence: content_label's button is shown under it
+    std::string content_said;                // content_unlock's newest line as it works, then how it ended
+    bool content_good = false;               // content_said isn't a failure
+    bool content_looked = false;             // content_check was run for this Ready screen
 };
 
 // One launcher per folder: whether it is this one. If another has it, its
@@ -921,6 +928,7 @@ public:
             if (!busy_ && playing_ < 0 && games_.front().screen == Screen::Ready) play(0);
         }
         if (playing_ >= 0) watch_game();
+        look_for_content();
         show_state();
         if (worker_.joinable() && !busy_) worker_.join();
         // The next build waiting its turn (not while "Play on iPad" builds).
@@ -1144,6 +1152,7 @@ private:
     std::atomic<bool> closing_{false};    // the window closes: no more reading of a whole disc, only to see whether the game is up to date
     std::atomic<bool> preparing_{false};  // a chosen disc being hashed or unpacked: Stop (cancel_) is offered
     std::thread worker_;
+    std::future<std::string> content_check_;  // content_check's run (look_for_content)
 #if defined(__APPLE__)
     AppleTools apple_tools_;
     IosInstall ios_;
@@ -1782,6 +1791,56 @@ private:
             else show_file(load);
         }
         quiet("Extract compatible PNG texture packs into this folder, keeping their subfolders.");
+    }
+
+    // content_check (a download of one game): run as the game is ready to play, and again after an unlock or a game.
+    void look_for_content() {
+        if (several() || games_.empty()) return;
+        Game& g = games_.front();
+        if (content_check_.valid()) {
+            if (content_check_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) g.content_found = content_check_.get();
+            return;
+        }
+        if (g.screen != Screen::Ready) {
+            g.content_looked = false;
+            return;
+        }
+        if (g.kit.content_check.empty() || g.content_looked || busy_ || !g.disc) return;
+        g.content_looked = true;
+        content_check_ = std::async(std::launch::async, [kit = g.kit, disc = *g.disc] { return content_note(kit, disc); });
+    }
+
+    // content_check's sentence, content_label's button, and what content_unlock says as it works and at its end.
+    void draw_content() {
+        Game& g = games_.front();
+        if (g.content_found.empty() && g.content_said.empty()) return;
+        ImGui::Spacing();
+        if (!g.content_found.empty()) {
+            wrapped(g.content_found);
+            ImGui::BeginDisabled(busy_);
+            if (ImGui::Button(g.kit.content_label.c_str())) unlock_content_now();
+            ImGui::EndDisabled();
+        }
+        if (!g.content_said.empty()) coloured(g.content_good ? kGood : kWarning, g.content_said);
+    }
+
+    void unlock_content_now() {
+        Game& g = games_.front();
+        if (busy_ || !g.disc) return;
+        g.content_said = "Working on it: this can take a minute or two.";
+        g.content_good = true;
+        run_task([this, kit = g.kit, disc = *g.disc] {
+            const ContentUnlock result = unlock_content(kit, disc, [this](const std::string& line) {
+                post([this, line] { games_.front().content_said = line; });
+            });
+            post([this, result] {
+                Game& done = games_.front();
+                done.content_said = result.message;
+                done.content_good = result.done;
+                done.content_found.clear();
+                done.content_looked = false;  // (looked at again: the button stays only for what is still to unlock)
+            });
+        });
     }
 
     // `once`: an option for this start only (run_once).
@@ -2768,6 +2827,7 @@ void App::draw() {
         draw_one(focus_primary);
         draw_stop_preparing();
         if (!g.kit.texture_packs.empty() && g.screen != Screen::Starting) draw_texture_packs(g.kit);
+        if (!g.kit.content_check.empty() && g.screen == Screen::Ready) draw_content();
     }
 
     if (const Kit& owner = games_.front().kit; !owner.companion.empty() && has_companion(owner)) {

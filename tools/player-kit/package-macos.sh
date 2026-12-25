@@ -57,7 +57,8 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 "$here/try-again.sh" cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
+# (A number for --parallel: without one, Unix Makefiles, CMake's own choice here, start every compiler at once.)
+cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel "$(sysctl -n hw.ncpu)"
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component "$game" --prefix "$contents/Resources"
 # (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the game again.)

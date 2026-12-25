@@ -90,6 +90,11 @@ write_game_txt() {
         printf 'step.1={qilin} lift {input} --out {gen} --file-kb %s\n' "$FILE_KB"
         printf 'step.2={qilin} shaders {input} --out {gen}\n'
         printf 'compile_memory_mb=%s\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n' "$COMPILE_MEMORY_MB"
+        # The store's music packs copied from RPCS3 still encrypted (issue 9): the launcher says so, and its button has the
+        # RPCS3 found from the game folder decrypt them into the data folder's dev_hdd0 (recomp/src/content.hpp).
+        printf 'content_check={qilin} dlc --check {input} --to {data}/dev_hdd0\n'
+        printf 'content_unlock={qilin} dlc --unlock {input} --to {data}/dev_hdd0\n'
+        printf 'content_label=Unlock the music DLC with RPCS3\n'
         printf '# Nothing from before the launcher is in a download folder (the .bat files build in a clone of the source).\n'
         printf 'old_files=\nold_input_file=\n'
         printf 'compiler=%s\n' "$3"

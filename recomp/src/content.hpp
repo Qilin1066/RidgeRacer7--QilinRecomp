@@ -11,7 +11,9 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace qilin {
 
@@ -25,6 +27,25 @@ struct ContentOptions {
 // Installs the content; returns what was done, a line a file. Throws std::runtime_error with a plain sentence for the
 // player when something is missing or RPCS3 can't decrypt a file.
 std::string install_content(const ContentOptions& options);
+// The same from `from`, the content's own folder (PARAM.SFO and USRDIR) used as it is, when it isn't empty: RPCS3's, or
+// this port's own (the files copied there still encrypted, issue 9), which are then decrypted where they are and kept.
+// `progress`, if given, is told of each file as RPCS3 is started on it ("Unlocking 3 of 20: BGM...").
+std::string install_content(const ContentOptions& options, const std::filesystem::path& from,
+                            const std::function<void(const std::string&)>& progress);
+
+// The launcher's button for it (game.txt's content_check and content_unlock, tools/player-kit/games.sh), one step for
+// the player, with the RPCS3 the launcher used for EBOOT.elf:
+// RPCS3's folders for the game folder `game` (where find_flash looks: flash_candidates' folders that hold a dev_hdd0),
+// leaving out this port's own data folder (`hdd`'s).
+std::vector<std::filesystem::path> rpcs3_folders(const std::filesystem::path& game, const std::filesystem::path& hdd);
+// One sentence when content the game can't use yet is found, still encrypted, in this port's `hdd` (its dev_hdd0) or in
+// RPCS3's (with no usable copy in `hdd`); "" when there is none.
+std::string content_waiting(const std::filesystem::path& game, const std::filesystem::path& hdd);
+// Has RPCS3 decrypt it into `hdd` (install_content), first saying why it can't where that is known without starting RPCS3
+// (none found, no .rap for the pack, free content whose key RPCS3 asks for). Returns what the game is now offered;
+// throws std::runtime_error with the reason.
+std::string unlock_content(const std::filesystem::path& game, const std::filesystem::path& hdd,
+                           const std::function<void(const std::string&)>& progress);
 
 // `qilin decrypt`: the game's program, EBOOT.elf, made by RPCS3 from the disc's EBOOT.BIN (what Utilities > Decrypt PS3
 // Binaries does, from RPCS3's command line: `rpcs3 --decrypt`). RPCS3 decrypts a copy in a folder of its own, and the

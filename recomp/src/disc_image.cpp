@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <condition_variable>
 #include <deque>
 #include <format>
@@ -98,8 +99,6 @@ bool safe_name(std::string_view name) {
     });
 }
 
-fs::path path_of(std::string_view utf8) { return fs::path(std::u8string(utf8.begin(), utf8.end())); }
-
 // Whether the image's file is one the game folder needs (disc_image.hpp).
 bool wanted(std::string_view path) {
     const std::string name = lower(path);
@@ -156,7 +155,7 @@ DiscImage::DiscImage(const fs::path& image) {
         std::error_code ec;
         const uint64_t size = fs::file_size(path, ec);
         Part part{std::ifstream(path, std::ios::binary), size_, size};
-        if (ec || !part.in) fail(std::format("{} can't be opened.", utf8_path(path)));
+        if (ec || !part.in) fail(std::format("{} can't be opened: another program may have it open, or it isn't yours to read.", utf8_path(path)));
         size_ += size;
         parts_.push_back(std::move(part));
     }
@@ -300,7 +299,11 @@ std::vector<uint8_t> DiscImage::read(const File& file, uint64_t most) {
 void DiscImage::write(const File& file, const fs::path& to) {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
+    // The system's own reason, taken where the writing first fails: a name it doesn't take was called a full drive.
+    int why = 0;
+    errno = 0;
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    if (!out) why = errno;
     constexpr size_t kChunk = 4 << 20;
     // Each part of the file in turn, read into `chunk` (kChunk at the most); false after the last.
     size_t extent = 0;
@@ -315,7 +318,9 @@ void DiscImage::write(const File& file, const fs::path& to) {
         return true;
     };
     const auto put = [&](const std::vector<uint8_t>& chunk) {
+        errno = 0;
         out.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+        if (!out && !why) why = errno;  // (errno is this thread's: `why` is read once the writer has ended)
         return static_cast<bool>(out);
     };
     if (file.size() <= kChunk) {
@@ -375,8 +380,13 @@ void DiscImage::write(const File& file, const fs::path& to) {
         }
         finish();
     }
+    const bool written = out.good();
+    errno = 0;
     out.close();
-    if (!out) fail(std::format("{} can't be written: the drive may be full, or the folder closed to writing.", utf8_path(to)));
+    if (written && !out) why = errno;
+    if (!out)
+        fail(std::format("{} can't be written: {}.", utf8_path(to),
+                         why ? std::generic_category().message(why) : "the drive may be full, or the folder closed to writing"));
 }
 
 std::string extract_image(const fs::path& image, const fs::path& out, const ExtractOptions& options) {
@@ -445,9 +455,9 @@ std::string extract_image(const fs::path& image, const fs::path& out, const Extr
                          gigabytes(space.available)));
 
     // The program first, encrypted and decrypted: seconds, before the minutes the rest takes.
-    const fs::path self_path = out / path_of(self_file->path);
-    const fs::path elf_path = out / path_of(kDecrypted);
-    disc.write(*sfo_file, out / path_of(sfo_file->path));
+    const fs::path self_path = out / native_path(self_file->path);
+    const fs::path elf_path = out / native_path(kDecrypted);
+    disc.write(*sfo_file, out / native_path(sfo_file->path));
     disc.write(*self_file, self_path);
     const auto self = Self::load(self_path);
     if (!self) fail_damaged("its EBOOT.BIN makes no sense");
@@ -477,7 +487,7 @@ std::string extract_image(const fs::path& image, const fs::path& out, const Extr
     size_t count = 2;
     for (const DiscImage::File& f : disc.files()) {
         if (!wanted(f.path) || &f == sfo_file || &f == self_file || &f == packed_elf) continue;
-        disc.write(f, out / path_of(f.path));
+        disc.write(f, out / native_path(f.path));
         ++count;
     }
     // The fonts go with the folder: where the image was, and RPCS3 with it, isn't known from there.

@@ -48,6 +48,7 @@
 #include "build.hpp"
 #include "crash_report.hpp"
 #include "disc_image.hpp"
+#include "extras.hpp"
 #include "input.hpp"
 #include "ios_archive.hpp"
 #include "ios_text.hpp"
@@ -749,6 +750,17 @@ int main(int argc, char** argv) {
         CHECK(error("texture_packs=../outside\n").starts_with("kit/game.txt says texture_packs = ../outside"));
         CHECK(error("companion=arcade/play.ps1\n").find("both or neither") != std::string::npos);
         CHECK(error("companion=arcade/play.exe\ncompanion_label=Play it\n").starts_with("kit/game.txt says companion = arcade/play.exe"));
+        // content_check, content_unlock and content_label: all three or none; {data} is the data folder, whole.
+        CHECK(error("content_check={qilin} dlc --check {input}\n").find("all three or none") != std::string::npos);
+        {
+            const auto content = with("content_check={qilin} dlc --check {input} --to {data}/dev_hdd0\ncontent_unlock={qilin} dlc --unlock {input}\n"
+                                      "content_label=Unlock it\n");
+            CHECK(content && content->content_label == "Unlock it" && content->content_unlock == "{qilin} dlc --unlock {input}");
+            if (content) {
+                const auto words = expand_command(*content, content->content_check, disc);
+                CHECK(words && words->size() == 6 && words->back() == show(fs::absolute(content->user)) + "/dev_hdd0");
+            }
+        }
         {
             put(top / "kit" / "game.txt", fixture_txt + "restarts=1\ntexture_packs=textures/load\ncompanion=arcade/play.ps1\ncompanion_label=Play it\n");
             const auto extras = load_kit(launcher);
@@ -820,6 +832,51 @@ int main(int argc, char** argv) {
         CHECK(run(for_build(shell)) == 0ul && read_file(said) == std::string("[]\n"));
         if (before.empty()) unsetenv("LD_LIBRARY_PATH");
         else setenv("LD_LIBRARY_PATH", before.c_str(), 1);
+    }
+    {
+        // A developer's include folders reach no compiler of the kit's; a frontend's AppImage (Quiver's)
+        // gives nothing of its own to anything the launcher starts.
+        const std::array names{"CPLUS_INCLUDE_PATH", "APPDIR", "APPIMAGE", "LD_LIBRARY_PATH", "PATH"};
+        std::array<std::string, 5> old;
+        for (std::size_t i = 0; i < names.size(); ++i) old[i] = environment(names[i]);
+        setenv("CPLUS_INCLUDE_PATH", "/opt/dev/include", 1);
+        setenv("APPDIR", "/tmp/.mount_QuiverX/", 1);
+        setenv("APPIMAGE", "/home/p/Quiver.AppImage", 1);
+        setenv("LD_LIBRARY_PATH", "/tmp/.mount_QuiverX/usr/lib:/opt/lib", 1);
+        setenv("PATH", "/tmp/.mount_QuiverX/usr/bin:/usr/bin:/bin", 1);
+        const fs::path said = top / "said.txt";
+        const Command shell = tool("/bin/sh", {"-c", "echo \"[$CPLUS_INCLUDE_PATH|$APPDIR|$APPIMAGE|$LD_LIBRARY_PATH|$PATH]\""}, top, said);
+#if defined(__linux__)
+        CHECK(run(shell) == 0ul && read_file(said) == std::string("[/opt/dev/include|||/opt/lib|/usr/bin:/bin]\n"));
+        CHECK(run(for_build(shell)) == 0ul && read_file(said) == std::string("[||||/usr/bin:/bin]\n"));
+        setenv("PATH", "/tmp/.mount_QuiverX/usr/bin", 1);
+        CHECK(run(shell) == 0ul && read_file(said) == std::string("[/opt/dev/include|||/opt/lib|/usr/local/bin:/usr/bin:/bin]\n"));
+#else
+        CHECK(run(for_build(shell)) == 0ul && read_file(said).value_or("").starts_with("[|/tmp/.mount_QuiverX/|"));
+#endif
+        for (std::size_t i = 0; i < names.size(); ++i)
+            if (old[i].empty()) unsetenv(names[i]);
+            else setenv(names[i], old[i].c_str(), 1);
+    }
+    {
+        // A disc beside the download, named through a link to its folder (Bazzite's /home, a link to
+        // /var/home): remembered by where it really is, so it is found again after the folder moves.
+        const fs::path real = top / "var-home" / "dl";
+        const fs::path home_link = top / "home";
+        fs::create_directories(real);
+        std::error_code linked;
+        fs::create_directory_symlink(top / "var-home", home_link, linked);
+        if (!linked) {
+            put(real / "disc.chd", "disc");
+            Kit at = kit;
+            at.top = real;
+            at.user = top / "linked-user";
+            fs::create_directories(at.user);
+            CHECK(remember_disc(at, home_link / "dl" / "disc.chd").has_value() && read_file(at.user / "launcher-disc-nearby.txt") == std::string("disc.chd"));
+        }
+    }
+    {
+        const fs::path said = top / "said.txt";
         // ...and with the execute bit an unpacker dropped.
         const fs::path plain = top / "a program";
         copy_program(stub, plain);

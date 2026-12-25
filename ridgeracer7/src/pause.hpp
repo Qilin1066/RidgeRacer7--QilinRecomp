@@ -30,7 +30,7 @@ namespace rr7 {
 enum class HoldPoint : unsigned { flip, vertical_blank, sound, count };
 
 // Who asks for the pause: the game goes on once nobody does (the menu closed while another window has the focus, say).
-enum class PauseFor : unsigned { menu = 1, unfocused = 2 };
+enum class PauseFor : unsigned { menu = 1, unfocused = 2, background = 4 };
 // From the window's thread: ask for the pause, or end it (every held thread goes on).
 void request_pause(bool on, PauseFor who = PauseFor::menu);
 bool pause_requested();

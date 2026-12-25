@@ -40,6 +40,42 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
 - A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
 - The log names ARM64 Linux boards instead of calling their processor unknown.
+- When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
+- Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
+- The download has the full licence texts of the Vulkan headers beside the page that names them.
+- Windows: a disc image is unpacked into a folder very deep in others too (a company's or a school's cloud folder, a download unpacked several folders down). It said that the drive may be full.
+- When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
+- A game folder or a file in it that another program has open, or that isn't yours to read, is named as that. It was called damaged, or a folder without a PS3 game.
+- Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
+- Android: "Remove or rebuild the game". Remove frees the space of the disc's copy and the build; Rebuild makes the game again from the copy that is there, for a game that doesn't start. Your saves stay either way.
+- Android: a removal the app was closed in the middle of can be finished: "Remove or rebuild the game" stays there until everything is gone.
+- Android: when the phone runs short of memory and ends the recompiler, the shader translator or the linker, the build starts that step again, up to twice, instead of stopping.
+- Android: a copy of the disc that was cut off or stopped goes on from the files it already has when you choose the same folder again.
+- Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
+- Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
+- Android: Rebuild counts the space the old build gives back, so it is no longer refused on a phone where the game fits.
+- Android: a cut-off copy that goes on copies a file again when its app doesn't say when it was last changed.
+
+## [0.18.1] - 2026-12-25
+
+### Added
+
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.18.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
+- Music packs in one step (#9): when the launcher finds the store's `.edat` files still encrypted, in RPCS3 or copied into the game's folder, it says so and offers **Unlock the music DLC with RPCS3**, which has your own RPCS3 (the one that made EBOOT.elf) decrypt them with its licence, shows each file as it goes, and then says how many tracks the game will offer, or why it couldn't, such as RPCS3 having no `.rap` licence for the pack. DISC 2: Net DISC can then be chosen at the next start.
+
+### Fixed
+
+- Saves: a save that a virus scanner, a cloud program or a backup has open is waited for (two seconds at most). If it is still held then, the game is told that it can't be read, not that there is none, the save is named on screen, and nothing is written over it before the game has read it. Before, the game started a new save, which then took the place of yours. A replay left out of the list for the same reason is named too.
+- Linux: started from a launcher that is an AppImage (Quiver's Linux download), the build and the game no longer get that launcher's own programs and libraries, and an update uses the system's curl and tar, not ones packed in the AppImage.
+- Linux: the bundled compiler ignores a developer's include and library settings (CPATH, LIBRARY_PATH, Nix's, ZIG_LIB_DIR), which could make it build the game against the wrong headers; build.log says when it left one out.
+- Linux: when the system's security rules (SELinux, AppArmor) refuse to start the bundled compiler from where the download was unpacked, the message says so, instead of saying the file isn't marked as a program.
+- Bazzite and Fedora Atomic: without Vulkan, the launcher suggests rpm-ostree, as dnf can't install there; and a disc kept in the download folder is still found after the folder is moved, though /home is a link there.
+- A game that gets ahead of its SPU work no longer stops: on a slow or hot phone the course select piled up more than 32 SPU tasks at once and the game closed with "a 33rd task" (#42, "crashes only when not screen recording"). v0.17.7 made room for 128; now a new task waits for one of them to end instead of being refused, and the log says when that happens.
+- A start that waits for ever on a disc file the game won't take now stops after ten seconds with which file and why, even while the game reads other files meanwhile or asks for two files in turn: one read of any other file used to restart the count, so the window could stay black with nothing said (#2).
+- Music packs copied from RPCS3 as they are (#9: the `.edat` files and a `.rap`, DISC 2: Net DISC greyed out): the message at the start now names the pack's content ID and its licence, and says that a `.rap` copied into the game's folder can't be used there, only by RPCS3. `qilin dlc`, when RPCS3 can't decrypt a file, says whether RPCS3 holds that file's `.rap` and where a copy of it is.
+- Phones, tablets and iPads: leaving the game for another app or the home screen stops it properly. The picture, the sound and the game's time stand still, your settings are written at once, and the game goes on where it was when you come back. The system's message that the app is leaving didn't reach the game before.
+- Android: closing the app from the list of recent apps gives the game up to five seconds to finish what it is writing, instead of one.
+- Plainer words for another version of a disc: it isn't officially supported, and the launcher and the texts say so.
 
 ## [0.18.0] - 2026-12-25
 

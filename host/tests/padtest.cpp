@@ -233,6 +233,24 @@ int main() {
     check(rumble.level.load() == 0, "rumble turned off stops at once");
     SDL_CloseJoystick(j2);
 
+    {
+        // A phone's or tablet's app sent to the background and back: SDL tells only its event watches, which may be all the
+        // app still runs. (Those calls are its own, on every system.)
+        int steps = 0;
+        d.set_background_step([&] { ++steps; });
+        SDL_OnApplicationWillEnterBackground();
+        SDL_OnApplicationDidEnterBackground();
+        check(d.in_background() && steps == 1, "leaving the front: what is only in memory is kept at once, and once");
+        d.poll();
+        check(d.in_background(), "... and it is still away after the next poll");
+        SDL_OnApplicationWillEnterForeground();
+        SDL_OnApplicationDidEnterForeground();
+        check(!d.in_background(), "in front again");
+        d.poll();
+        check(!d.in_background() && steps == 1, "... and after the next poll");
+        d.set_background_step({});
+    }
+
     std::printf("padtest: %s\n", g_failures ? "FAILED" : "passed");
     return g_failures ? 1 : 0;
 }

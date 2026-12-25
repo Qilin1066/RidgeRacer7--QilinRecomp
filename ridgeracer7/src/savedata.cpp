@@ -48,8 +48,10 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
+#include "held_save.hpp"
 #include "kernel.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "qilin/path.hpp"
@@ -202,6 +204,39 @@ void clear_block() {
     std::memset(guest_memory() + g_block, 0, kBlockSize);
 }
 
+// What is said of saves left out of a list (take_save_note).
+std::mutex g_list_note_lock;
+std::string g_list_note;
+
+// Whether a save's file is there and can be read. One another program holds (a virus scanner, a cloud folder) is
+// waited for, two seconds at most (held_save.hpp), the core token given up meanwhile; `once`: not waited for.
+enum class Readable { missing, yes, no };
+Readable readable(const stdfs::path& file, bool once = false) {
+    std::error_code error;
+    const auto status = stdfs::status(file, error);
+    if (status.type() == stdfs::file_type::not_found) return Readable::missing;
+    if (error) return Readable::no;
+    if (!stdfs::is_regular_file(status)) return Readable::missing;
+    const auto open = [&] {
+        std::FILE* f = qilin::open_file(file, "rb");
+        if (f) std::fclose(f);
+        return f != nullptr;
+    };
+    std::optional<ScopedBlocking> blocking;
+    bool held = false;
+    const bool opened = once ? open() : qilin::saves::open_waiting(file, false, &held, open, [&] { blocking.emplace(); });
+    return opened ? Readable::yes : Readable::no;
+}
+// PARAM.SFO's bytes read into `sfo`; false if they can't be read at all, with `why` set if they are no PARAM.SFO.
+bool read_description(const stdfs::path& file, std::optional<qilin::Sfo>& sfo, std::string& why) {
+    const auto bytes = read_whole_file(file);
+    if (!bytes) return false;
+    auto parsed = qilin::Sfo::parse({reinterpret_cast<const uint8_t*>(bytes->data()), bytes->size()});
+    if (parsed) sfo = std::move(*parsed);
+    else why = parsed.error();
+    return true;
+}
+
 // A save the list shows: its name, its list parameter and subtitle (from PARAM.SFO), and when it was last written.
 struct Listed {
     std::string name, list_param, subtitle;
@@ -220,6 +255,7 @@ std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, 
         rest.remove_prefix(bar + 1);
     }
     std::vector<Listed> saves;
+    std::vector<std::string> unread;
     std::error_code error;
     for (stdfs::directory_iterator it(savedata_folder(), error), end; !error && it != end; it.increment(error)) {
         std::error_code entry_error;
@@ -230,12 +266,26 @@ std::vector<Listed> list_saves(const std::string& prefixes, uint32_t sort_type, 
         const stdfs::path sfo_path = it->path() / "PARAM.SFO";
         const auto written = stdfs::last_write_time(sfo_path, entry_error);
         if (entry_error) continue;
-        const auto sfo = qilin::Sfo::load(sfo_path);
+        std::optional<qilin::Sfo> sfo;
+        std::string why;
+        // (Waited for once: a folder with every save held would keep the game waiting for each in turn.)
+        if (readable(sfo_path, !unread.empty()) != Readable::yes || !read_description(sfo_path, sfo, why)) {
+            qilin::rt::log("save data %s: not listed: its PARAM.SFO can't be opened (another program may have it open)", name.c_str());
+            unread.push_back(name);
+            continue;
+        }
         if (!sfo) {
-            qilin::rt::log("save data %s: not listed: %s", name.c_str(), sfo.error().c_str());
+            qilin::rt::log("save data %s: not listed: %s", name.c_str(), why.c_str());
             continue;
         }
         saves.push_back({name, sfo->text("SAVEDATA_LIST_PARAM").value_or(""), sfo->text("SUB_TITLE").value_or(""), written});
+    }
+    if (!unread.empty()) {
+        const std::lock_guard lock(g_list_note_lock);
+        const bool one = unread.size() == 1;
+        g_list_note = unread.front() + (one ? " isn't" : " and " + (unread.size() == 2 ? unread[1] : std::to_string(unread.size() - 1) + " more") + " aren't") +
+                      " in the list: another program (a virus scanner, a cloud folder or a backup, say) is using " + (one ? "it" : "them") +
+                      ".\nNothing is lost. Close that program and open the list again.";
     }
     const bool ascending = sort_order == 1;
     std::ranges::stable_sort(saves, [&](const Listed& a, const Listed& b) {
@@ -348,15 +398,32 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
     std::error_code error;
     std::optional<ScopedBlocking> looking;  // (the core token given up while the disk is looked at, until the game's function)
     looking.emplace();
-    bool exists = stdfs::is_regular_file(folder / "PARAM.SFO", error);
+    auto& unread = qilin::saves::unread_saves();
+    // A save that is there and can't be opened (another program holds it) is never one that isn't: told so, the game
+    // made a new one, whose first save went over the player's.
+    const auto cannot_read = [&](const std::string& file) {
+        qilin::rt::log("save data %s: %s is there but can't be opened (another program may have it open): the game is told so, "
+                       "and the save isn't written until it has been read", name.c_str(), file.c_str());
+        if (saving) unread.not_written(folder);
+        else unread.add(folder);
+        c.r[3] = kErrorAccess;
+    };
+    const Readable description_there = readable(folder / "PARAM.SFO");
+    if (description_there == Readable::no) return cannot_read("PARAM.SFO");
+    if (saving && unread.refuses(folder)) {
+        qilin::rt::log("save data %s: not written: the game couldn't read it, and hasn't since", name.c_str());
+        c.r[3] = kErrorAccess;
+        return;
+    }
+    bool exists = description_there == Readable::yes;
     std::optional<qilin::Sfo> described;
     if (exists) {
-        // A description that can't be read (a broken save) is a save that isn't there: the game makes a new one, and
+        // A description that isn't one (a broken save) is a save that isn't there: the game makes a new one, and
         // the broken files are kept in the save's history when it does. (It stopped the game.)
-        auto loaded = qilin::Sfo::load(folder / "PARAM.SFO");
-        if (loaded) described = std::move(*loaded);
-        else {
-            qilin::rt::log("save data %s: its PARAM.SFO can't be read (%s): the game is told it isn't there", name.c_str(), loaded.error().c_str());
+        std::string why;
+        if (!read_description(folder / "PARAM.SFO", described, why)) return cannot_read("PARAM.SFO");
+        if (!described) {
+            qilin::rt::log("save data %s: its PARAM.SFO can't be read (%s): the game is told it isn't there", name.c_str(), why.c_str());
             exists = false;
         }
     }
@@ -505,10 +572,13 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         uint32_t done = 0;
         switch (operation) {
         case 0: {  // read
+            bool held = false;
             const auto bytes = [&] {
                 const ScopedBlocking blocking;
-                return changes.read(file, offset, size);
+                held = !changes.has(file) && readable(folder / file) == Readable::no;
+                return held ? decltype(changes.read(file, offset, size)){} : changes.read(file, offset, size);
             }();
+            if (held) return cannot_read(file);
             if (!bytes) {
                 // A save cut short (its PARAM.SFO there, a file of it not: a copy that stopped part way, a file moved away)
                 // is an error the game is given, as a write that fails is: it stopped the game at every start, with no way
@@ -518,6 +588,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
                 c.r[3] = kErrorAccess;
                 return;
             }
+            unread.read(folder);
             done = static_cast<uint32_t>(bytes->size());
             if (done) {
                 const RendererGuestWrite write(data, done);
@@ -674,6 +745,14 @@ stdfs::path savedata_folder(const stdfs::path& hdd) {
 }
 
 std::span<const NativeImport> savedata_imports() { return kImports; }
+
+std::string take_save_note() {
+    // (Both together: the screen shows one message, and the second at once took the first one's place.)
+    std::string note = qilin::saves::unread_saves().take_note();
+    const std::lock_guard lock(g_list_note_lock);
+    if (!note.empty() && !g_list_note.empty()) note += '\n';
+    return note + std::exchange(g_list_note, {});
+}
 
 int game_controller_config() { return g_controller_config.load(); }
 

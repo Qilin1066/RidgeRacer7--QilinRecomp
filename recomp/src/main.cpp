@@ -36,6 +36,10 @@
 //   qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]
 //                                            the downloadable content installed in RPCS3, decrypted by RPCS3 into this
 //                                            port's hard disk (content.hpp)
+//   qilin dlc     --check|--unlock <game folder> --to <dev_hdd0>
+//                                            the launcher's button: whether content is still encrypted, in this port's
+//                                            hard disk or the RPCS3 found from the game folder (one sentence, or none),
+//                                            and RPCS3 decrypting it, a line a file, the result last (content.hpp)
 //   qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]
 //                                            EBOOT.elf, made by RPCS3 from the disc's EBOOT.BIN and put beside it
 //                                            (content.hpp)
@@ -51,6 +55,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -65,6 +70,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <system_error>
 #include <vector>
 
 #include "archive.hpp"
@@ -130,6 +136,7 @@ int usage(std::FILE* to = stderr) {
                "  qilin identify <game folder> [--json] [--build <name>]\n"
                "  qilin extract <disc image> --out <folder>\n"
                "  qilin dlc     <RPCS3 folder> [--rpcs3 <program>] [--to <dev_hdd0>]\n"
+               "  qilin dlc     --check|--unlock <game folder> --to <dev_hdd0>\n"
                "  qilin decrypt <game folder> <RPCS3 folder> [--rpcs3 <program>]\n"
                "  qilin insns   <game>\n"
                "  qilin profile <game>\n"
@@ -1476,7 +1483,34 @@ int cmd_extract(std::span<char*> argv) {
     }
 }
 
+// The launcher's (game.txt's content_check and content_unlock): everything on standard output, flushed a line at a time,
+// for it shows the last line, as progress and then as the result.
+int cmd_dlc_launcher(std::span<char*> argv) {
+    const bool unlock = std::string_view(argv[2]) == "--unlock";
+    if (argv.size() != 6 || std::string_view(argv[4]) != "--to") {
+        std::println(stderr, "qilin dlc: {} needs <game folder> --to <dev_hdd0>", argv[2]);
+        return 2;
+    }
+    const std::filesystem::path game = native_path(argv[3]), hdd = native_path(argv[5]);
+    try {
+        if (!unlock) {
+            if (const std::string waiting = content_waiting(game, hdd); !waiting.empty()) std::println("{}", waiting);
+            return 0;
+        }
+        const std::string done = unlock_content(game, hdd, [](const std::string& line) {
+            std::println("{}", line);
+            std::fflush(stdout);
+        });
+        std::println("{}", done);
+        return 0;
+    } catch (const std::exception& e) {
+        std::println("{}", e.what());
+        return 1;
+    }
+}
+
 int cmd_dlc(std::span<char*> argv) {
+    if (std::string_view(argv[2]) == "--check" || std::string_view(argv[2]) == "--unlock") return cmd_dlc_launcher(argv);
     ContentOptions o;
     o.rpcs3 = native_path(argv[2]);
     for (size_t i = 3; i < argv.size(); ++i) {

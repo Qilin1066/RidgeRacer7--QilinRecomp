@@ -13,6 +13,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -257,6 +258,8 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out = 0);
 uint32_t spurs_port_queue(uint32_t spurs, uint32_t port);
 void spurs_task_exited(const SpuTaskSetup& task, uint32_t status);
 void spurs_task_wait_signal(const SpuTaskSetup& task);
+// How long cellSpursCreateTask waits for a free id in a full taskset before it answers AGAIN (5 s; tests shorten it).
+void spurs_set_full_wait(std::chrono::milliseconds wait);
 // Woken whenever an SPU program's atomic put succeeds (with spu_atomic_mutex), for native code waiting on a line to change.
 std::condition_variable& spu_atomic_changed();
 // Called (without the lock) after each atomic put an SPU program makes, with the line's address: how SPURS sees what the
@@ -284,7 +287,12 @@ void clock_beat();
 std::recursive_timed_mutex& save_commit_lock();
 // The folder of saves on the console's hard disk, `hdd` (dev_hdd0).
 std::filesystem::path savedata_folder(const std::filesystem::path& hdd);
+// What the player should know of a save the game couldn't be given or let write (another program holds it), once each
+// time ("": nothing); from any thread. savedata.cpp.
+std::string take_save_note();
 [[noreturn]] void exit_process(int code);
+// The system ends the program itself in a few seconds (an app closed in the background): exit_process waits less.
+void little_time_left();
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);
 uint32_t try_allocate(uint32_t size, uint32_t alignment);

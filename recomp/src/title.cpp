@@ -326,6 +326,37 @@ bool is_edat_name(std::string_view name) { return name.size() > 5 && same_nocase
 
 bool is_encrypted_edat(std::span<const uint8_t> head) { return head.size() >= 4 && std::memcmp(head.data(), "NPD", 4) == 0; }
 
+std::optional<EdatHeader> edat_header(const fs::path& edat) {
+    std::ifstream in(edat, std::ios::binary);
+    uint8_t head[0x40] = {};
+    in.read(reinterpret_cast<char*>(head), sizeof head);
+    if (in.gcount() != static_cast<std::streamsize>(sizeof head) || !is_encrypted_edat(head)) return std::nullopt;
+    const auto word = [&](size_t at) { return uint32_t{head[at]} << 24 | uint32_t{head[at + 1]} << 16 | uint32_t{head[at + 2]} << 8 | head[at + 3]; };
+    EdatHeader header{word(4), word(8), word(12), {}};
+    for (size_t at = 0x10; at < 0x40 && head[at]; ++at) {
+        // (Letters, digits, '-' and '_' only: anything else is no content ID, and isn't put in a message or a file name.)
+        const char c = static_cast<char>(head[at]);
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            header.content_id.clear();
+            break;
+        }
+        header.content_id += c;
+    }
+    return header;
+}
+
+fs::path find_rap(const fs::path& root, std::string_view content_id) {
+    if (content_id.empty()) return {};
+    const std::string name = std::string(content_id) + ".rap";
+    std::error_code ec;
+    for (const fs::path& homes : {root / "dev_hdd0" / "home", root / "home"})
+        for (fs::directory_iterator it(homes, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code entry_ec;
+            if (const fs::path rap = it->path() / "exdata" / native_path(name); fs::is_regular_file(rap, entry_ec)) return rap;
+        }
+    return {};
+}
+
 std::string how_to_decrypt_content(const fs::path& edat) {
     return utf8_path(edat) +
            " is downloadable content as the PlayStation Store delivers it: encrypted (an EDAT file). This project has no PS3 keys and "
@@ -401,9 +432,9 @@ ContentReport check_content(const fs::path& hdd) {
     ContentReport report;
     const fs::path right = hdd / "game" / std::string(kContentFolder) / "USRDIR";
     std::error_code ec;
-    size_t encrypted = 0, unknown = 0, misplaced = 0;
-    std::string unknown_name;
-    fs::path misplaced_in;
+    size_t encrypted = 0, unknown = 0, misplaced = 0, raps = 0;
+    std::string unknown_name, licence;
+    fs::path misplaced_in, rap_in;
     // (Only as deep as a console's own folders go, and the folder the game reads told from the others by its path.)
     for (fs::recursive_directory_iterator it(hdd, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
         if (it.depth() >= 4) it.disable_recursion_pending();
@@ -414,6 +445,10 @@ ContentReport check_content(const fs::path& hdd) {
             name = utf8_path(it->path().filename());
         } catch (const std::system_error&) {
             continue;  // (a name with no UTF-8 spelling is none of the game's)
+        }
+        if (name.size() > 4 && same_nocase(std::string_view(name).substr(name.size() - 4), ".rap")) {
+            if (++raps == 1) rap_in = it->path().parent_path();
+            continue;
         }
         const bool copy = name.size() > kDecryptedSuffix.size() && same_nocase(std::string_view(name).substr(name.size() - kDecryptedSuffix.size()), kDecryptedSuffix);
         fs::path edat = it->path();
@@ -430,19 +465,31 @@ ContentReport check_content(const fs::path& hdd) {
         } else if (kind == ContentKind::other) {
             if (++unknown == 1) unknown_name = name;
         } else if (!content_readable(edat)) {
-            ++encrypted;
+            if (++encrypted == 1) {
+                if (const auto header = edat_header(edat); header && !header->content_id.empty())
+                    licence = header->licence == kEdatLicenceRap    ? " Their licence is a .rap file, " + header->content_id + ".rap."
+                              : header->licence == kEdatLicenceFree ? " They are free content (" + header->content_id + "), whose key RPCS3 asks for."
+                                                                    : " Their content ID is " + header->content_id + ".";
+            }
         } else {
             ++(kind == ContentKind::music ? report.music : kind == ContentKind::sticker ? report.stickers : report.events);
         }
     }
-    const std::string fix = " Run  qilin dlc <your RPCS3 folder>  (qilin is in the download's kit folder), then start the game again.";
+    const std::string fix = " In the launcher, click Unlock the music DLC with RPCS3 (or run  qilin dlc <your RPCS3 folder>  from the download's kit "
+                            "folder), then start the game again.";
+    const std::string elsewhere_fix = " Run  qilin dlc <your RPCS3 folder>  (qilin is in the download's kit folder), then start the game again.";
     if (encrypted)
         report.problems.push_back(std::to_string(encrypted) + " downloadable content file(s) in " + utf8_path(right) +
                                   " are still encrypted, and only RPCS3 can decrypt them (copying the .edat and .rap files isn't enough): the game leaves "
-                                  "them out, and DISC 2: Net DISC stays greyed out without any music." + fix);
+                                  "them out, and DISC 2: Net DISC stays greyed out without any music." + licence + fix);
+    // (A .rap copied in beside the content, as a player did for issue 9: only RPCS3 can use it.)
+    if (raps && encrypted)
+        report.problems.push_back(std::to_string(raps) + " .rap licence file(s) in " + utf8_path(rap_in) +
+                                  " do nothing here: this game has no PS3 keys and can't use a licence itself. Install each .rap in RPCS3 (File > "
+                                  "Install Packages/Raps/Edats), check that the content plays there, then run  qilin dlc <your RPCS3 folder>.");
     if (misplaced)
         report.problems.push_back(std::to_string(misplaced) + " downloadable content file(s) are in " + utf8_path(misplaced_in) +
-                                  ", where the game doesn't look: it reads only " + utf8_path(right) + "." + fix);
+                                  ", where the game doesn't look: it reads only " + utf8_path(right) + "." + elsewhere_fix);
     if (unknown)
         report.problems.push_back(std::to_string(unknown) + " .edat file(s) in " + utf8_path(right) + " (" + unknown_name +
                                   ") have names the game passes over: it takes BGM00000000000NN, STICKER0000000NN and EVENT000000000NN. Keep the "

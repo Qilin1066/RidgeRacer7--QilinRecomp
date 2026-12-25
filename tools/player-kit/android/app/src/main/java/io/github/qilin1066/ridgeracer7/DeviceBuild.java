@@ -85,9 +85,7 @@ final class DeviceBuild {
         if (!installed(context)) return true;
         try {
             Path build = installedBuild(work(context));
-            Path library = build.resolve("libmain.so");
-            return Files.isRegularFile(library) && Files.size(library) > 0 &&
-                   readText(build.resolve("complete")).equals(inputId(context, disc));
+            return Durable.whole(build.resolve("libmain.so"), build.resolve("complete"), inputId(context, disc));
         } catch (IOException e) {
             return false;
         }
@@ -173,7 +171,7 @@ final class DeviceBuild {
     }
 
     // A program Android ended (SIGKILL), for want of memory.
-    static final class KilledException extends IOException {
+    static final class KilledException extends Durable.Killed {
         KilledException(String stage) {
             super(stage + " was stopped by Android: the device ran out of memory. Close other apps, then tap Build game again: "
                 + "what is already compiled is kept.");
@@ -222,20 +220,19 @@ final class DeviceBuild {
         }
     }
 
+    // As run, for the long steps beside the compilers: one that Android ends for want of memory is started again (Durable).
+    // `into`: the folder it writes its files to, or null.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Path into)
+            throws IOException, InterruptedException {
+        Durable.again(stage, into, line -> appendLog(context, line), () -> run(context, directory, stage, args));
+    }
+
     static void checkDisc(Context context, File disc) throws IOException, InterruptedException {
         DeviceRecipe.checkDisc(context, work(context), disc);
     }
 
-    // What a build can take: less by what an earlier one keeps.
-    static long spaceNeeded(Context context) {
-        long kept = 0;
-        try (Stream<Path> files = Files.list(work(context).resolve("objects"))) {
-            for (Path file : (Iterable<Path>) files::iterator) kept += Files.size(file);
-        } catch (IOException | RuntimeException none) {
-            // (no earlier build)
-        }
-        return Math.max(Room.BUILD - kept, 256L << 20);
-    }
+    // Why there is no room for a build, or null (Room.toBuild).
+    static String roomProblem(Context context, boolean afresh, long free) { return Room.toBuild(work(context), afresh, free); }
 
     private interface Locked { void run() throws IOException, InterruptedException; }
 
@@ -264,9 +261,27 @@ final class DeviceBuild {
         }
     }
 
-    static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
+    // `afresh`: from nothing, for a build that is there and doesn't start (removeBuild).
+    static void build(Context context, boolean afresh, Consumer<String> progress) throws IOException, InterruptedException {
         Path root = work(context);
-        withBuildLock(root, () -> buildLocked(context, root, progress));
+        withBuildLock(root, () -> {
+            if (afresh) removeBuild(root);
+            buildLocked(context, root, progress);
+        });
+    }
+
+    // Everything a build made or unpacked. (At the folder's top: where an earlier version kept its library.)
+    private static void removeBuild(Path root) throws IOException {
+        for (String made : Room.MADE) DiscImport.remove(root.resolve(made));
+    }
+
+    // The game off this device: its build and the disc's copies. The saves are elsewhere, and stay.
+    static void removeGame(Context context, List<Path> discs) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            removeBuild(root);
+            for (Path disc : discs) DiscImport.removeAll(disc);
+        });
     }
 
     // The sources compiled and linked with the runtime into libmain.so in the stage folder (`generated`
@@ -388,7 +403,7 @@ final class DeviceBuild {
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-        run(context, stage, "Native linker", link);
+        runAgain(context, stage, "Native linker", link, null);
         return output;
     }
 
@@ -457,7 +472,7 @@ final class DeviceBuild {
 
     static void publishBuild(Path root, Path output, String input) throws IOException {
         Path release = Files.createDirectory(output.resolveSibling("published"));
-        writeText(release.resolve("complete"), input);
+        writeText(release.resolve("complete"), Durable.receipt(input, output));
         Files.move(output, release.resolve("libmain.so"), StandardCopyOption.ATOMIC_MOVE);
         DiscImport.publish(release, root.resolve("game-runtime"), root.resolve("game-runtime.previous"));
     }

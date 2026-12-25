@@ -87,9 +87,12 @@ std::set<fs::path>& active_staging = *new std::set<fs::path>;
 std::map<fs::path, FileLock>& staging_locks = *new std::map<fs::path, FileLock>;
 
 // Lets go of a download folder's in-use lock, before the folder is removed (an open lock file
-// can't be on Windows).
-void release_staging_lock(const fs::path& staging) {
-    const std::lock_guard lock(update_files);
+// can't be on Windows). `swapping`: the install's own hold of update_files, which it has from the
+// swap on and not before. Taken a second time by the same thread it never came back: every
+// update by launchers 40 to 42 put the new version in place and then stood still.
+void release_staging_lock(const fs::path& staging, const std::unique_lock<std::mutex>& swapping) {
+    std::unique_lock lock(update_files, std::defer_lock);
+    if (!swapping.owns_lock()) lock.lock();
     staging_locks.erase(staging);
 }
 
@@ -327,7 +330,7 @@ std::expected<Release, std::string> find_release(const Kit& kit, OtherRelease wh
 }
 
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
-                                                    const std::atomic<bool>& cancel) {
+                                                    const std::atomic<bool>& cancel, const Downloader& fetch) {
     progress.received = 0;
     progress.total = 0;
     progress.waiting = false;
@@ -363,6 +366,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                                         "). Move this folder to a place that can be written to, such as your home folder, then try again.");
     const auto& staging = *reserved;
     const StagingRelease release_staging{staging};
+    // Held from the swap to the end (and let go of before release_staging takes it).
+    std::unique_lock swapping(update_files, std::defer_lock);
     const auto give_up = [&](std::string message) {
 #if defined(__APPLE__)
         if (may_hold_mount(staging)) {
@@ -371,7 +376,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                                    " because the disk image may still be mounted. The installed app was kept.");
         }
 #endif
-        release_staging_lock(staging);
+        release_staging_lock(staging, swapping);
         std::error_code ignored;
         remove_tree(staging, ignored);
         return std::unexpected(std::move(message) + " Nothing was changed.");
@@ -392,7 +397,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return give_up("The update needs over " + show_bytes(need) + " free beside this folder, and there are " +
                        show_bytes(space.available) + ". Free some space, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
-    if (const auto got = download(release.asset_url, archive, progress.received, cancel, &progress.waiting); !got) {
+    if (const auto got = fetch(release.asset_url, archive, progress.received, cancel, &progress.waiting); !got) {
         if (cancel) return stopped();
         return give_up("The download failed: " + got.error() + "." + full_note(staging));
     }
@@ -426,7 +431,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (unpacked) settling = settle_on_disk(staging / "unpacked", 1 << 20, &cancel);
     if (settling.writing.valid()) {
         // Stopped while the drive still takes a large file: the folder goes once it has.
-        release_staging_lock(staging);
+        release_staging_lock(staging, swapping);
         progress.stopped = true;
         std::thread([at = staging, last = settling.writing] {
             last.wait();
@@ -488,7 +493,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const std::string exe = "Play " + title;
     if (!plain_file(app / "Contents" / "MacOS" / from_utf8(exe))) return give_up("The download's app has no " + exe + ".");
     const fs::path target = kit.top.parent_path() / app.filename();
-    const std::lock_guard lock(update_files);
+    swapping.lock();
     if (target != kit.top) {
         const auto status = fs::symlink_status(long_path(target), ec);
         if (status.type() != fs::file_type::not_found) {
@@ -512,7 +517,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (!failures.empty()) return stuck("Can't move the new app into place (" + moved.error() + ").", failures);
         return give_up("Can't move the new app into place (" + moved.error() + ").");
     }
-    release_staging_lock(staging);
+    release_staging_lock(staging, swapping);
     remove_tree(staging, ec);
     return target / "Contents" / "MacOS" / from_utf8(exe);  // the old app goes at the next start
 #else
@@ -534,7 +539,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const fs::path new_launcher = root / from_utf8(new_name);
     if (!plain_file(new_launcher)) return give_up("The download has no " + new_name + ".");
     const fs::path target = kit.top / from_utf8(new_name);
-    const std::lock_guard lock(update_files);
+    swapping.lock();
     const auto status = fs::symlink_status(long_path(target), ec);
     if (status.type() != fs::file_type::not_found) {
         if (ec) return give_up("Can't check the new launcher path (" + ec.message() + ").");
@@ -629,7 +634,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
             }
         }
     }
-    release_staging_lock(staging);
+    release_staging_lock(staging, swapping);
     std::error_code ignore;
     remove_tree(staging, ignore);
     return target;

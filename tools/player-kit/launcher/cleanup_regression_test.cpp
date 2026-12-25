@@ -35,6 +35,7 @@
 
 using namespace qilin::launcher;
 namespace fs = std::filesystem;
+int update_swap_test(const fs::path& root);  // update_swap_test.cpp
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     if (argc == 2 && std::string_view(argv[1]) == "--write-both") {
@@ -70,6 +71,13 @@ int main(int argc, char** argv) {
     if (std::error_code other; !fs::equivalent(root.parent_path(), fs::current_path(), other) || !root.filename().string().starts_with("cleanup")) {
         std::cerr << "usage: qilin_launcher_cleanup_test [cleanup<name>], a folder to make and remove in the current one\n";
         return 2;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--update") {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        const int result = update_swap_test(root);
+        fs::remove_all(root, ec);
+        return result;
     }
     if (argc == 3) {
         if (std::string_view(argv[2]) != "--existing-junction") return 2;

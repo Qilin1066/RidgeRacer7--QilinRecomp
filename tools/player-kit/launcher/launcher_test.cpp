@@ -404,6 +404,24 @@ void test_kit() {
     CHECK(steam_libraries("/home/p/.local/share/Steam/ubuntu12_32/steam-runtime/lib:/usr/lib") && !steam_libraries("/nix/store/x/lib") && !steam_libraries(""));
     CHECK(loader_variable("LD_LIBRARY_PATH=/app/lib") && loader_variable("LD_PRELOAD=") && !loader_variable("LD_LIBRARY_PATHS=x") &&
           !loader_variable("SYSTEM_LD_LIBRARY_PATH=/x") && !loader_variable("PATH=/usr/bin:LD_PRELOAD=x"));
+    CHECK(compiler_variable("CPLUS_INCLUDE_PATH=/home/linuxbrew/.linuxbrew/include") && compiler_variable("NIX_CFLAGS_COMPILE") &&
+          compiler_variable("ZIG_LIB_DIR=/x") && compiler_variable("LIBRARY_PATH=") && !compiler_variable("ZIG_GLOBAL_CACHE_DIR=/c") &&
+          !compiler_variable("LD_LIBRARY_PATH=/x") && !compiler_variable("PATH=/usr/bin") && !compiler_variable("CPATHS=x"));
+    CHECK(appimage_variable("APPDIR=/tmp/.mount_Q") && appimage_variable("APPIMAGE") && appimage_variable("ARGV0=x") && appimage_variable("OWD=/") &&
+          !appimage_variable("APPDATA=x") && !appimage_variable("PWD=/"));
+    CHECK(in_folder("/tmp/.mount_Q/usr/lib", "/tmp/.mount_Q/") && in_folder("/tmp/.mount_Q", "/tmp/.mount_Q") && in_folder("/tmp/.mount_Q/", "/tmp/.mount_Q") &&
+          !in_folder("/tmp/.mount_Q2/lib", "/tmp/.mount_Q") && !in_folder("/usr/lib", "") && !in_folder("/usr/lib", "/") && !in_folder("lib", "lib"));
+    CHECK(without_folders_in("/tmp/.mount_Q/usr/bin:/usr/bin:/tmp/.mount_Q:/bin", "/tmp/.mount_Q") == "/usr/bin:/bin" &&
+          without_folders_in("/tmp/.mount_Q/usr/lib", "/tmp/.mount_Q") == "" && without_folders_in("/a::/b", "/tmp/x") == "/a::/b" &&
+          without_folders_in("/a:/b", "relative") == "/a:/b" && without_folders_in("", "/tmp/x") == "");
+    {
+        // Bazzite and Fedora Atomic: rpm-ostree, not dnf, adds a package to the system.
+        GraphicsFacts atomic{system_family("ID=bazzite\nID_LIKE=\"fedora\"\n"), false, true, false, false, true};
+        CHECK(driver_advice(atomic, DriverFault::NoDriver).find("rpm-ostree install mesa-vulkan-drivers") != std::string::npos &&
+              driver_advice(atomic, DriverFault::NoDriver).find("dnf") == std::string::npos);
+        atomic.image_based = false;
+        CHECK(driver_advice(atomic, DriverFault::NoLoader).find("sudo dnf install vulkan-loader mesa-vulkan-drivers") != std::string::npos);
+    }
     CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
           zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
@@ -971,9 +989,13 @@ void test_words() {
     const std::string identify = source(recompiler / "identify.cpp") + source(recompiler / "xiso.cpp");
     const bool xbox = identify.find("There's no default.xbe in this folder") != std::string::npos;
     code += identify;
+    // A PS3 game's downloadable content (content_check and content_unlock: Ridge Racer 7's recompiler), its words too.
+    const std::string content = source(recompiler / "content.cpp") + source(recompiler / "title.cpp");
+    const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
+    code += content;
 
     std::set<std::string> seen;
-    bool from_recompiler = false;
+    bool from_recompiler = false, from_content = false;
     // From the recompiler (identify) and game.txt, or with a number inside.
     const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
                                                   "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
@@ -1005,6 +1027,11 @@ void test_words() {
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
         if (from_recompiler && !xbox) continue;
+        if (english == "Unlock the music DLC with RPCS3") from_content = true;
+        const bool content_end = english.starts_with("Decrypt the files in RPCS3's own window");
+        const bool skip_content = from_content && !ps3_content;
+        from_content = from_content && !content_end;
+        if (skip_content) continue;
         static const std::regex place("\\{[0-9NT]\\}");
         const std::string whole = phrase.english;
         for (std::sregex_token_iterator it(whole.begin(), whole.end(), place, -1), end; it != end; ++it) {

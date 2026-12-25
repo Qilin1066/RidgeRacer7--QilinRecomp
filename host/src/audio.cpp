@@ -259,6 +259,7 @@ bool AudioOut::adopt(Opening& opening) {
     device_state_.store(opened, std::memory_order_release);
     // The card's buffer, in this stream's frames: what it takes at a time until it has said.
     device_frames_ = buffer_frames_at_rate(opened, rate_);
+    limit_band(opened);
     pulls_->last_frames.store(0, std::memory_order_relaxed);
     pulls_->expecting.store(false, std::memory_order_relaxed);
     started_ = false;
@@ -326,6 +327,7 @@ bool AudioOut::ready() {
             uint64_t was = device_state_.load(std::memory_order_relaxed);
             const bool moved_on = !(was & kDeviceRemoved) && static_cast<uint32_t>(was) != on;
             if (moved_on) device_state_.compare_exchange_strong(was, on, std::memory_order_relaxed);
+            limit_band(on);
             if (const size_t frames = buffer_frames_at_rate(on, rate_); frames && (moved_on || frames != device_frames_)) {
                 device_frames_ = frames;
                 pulls_->last_frames.store(0, std::memory_order_relaxed);  // (until the new one has asked)
@@ -374,6 +376,15 @@ const int16_t* AudioOut::gained(const int16_t* lr, size_t frames) {
     return gained_.data();
 }
 
+// The band the card can play (AudioBandLimit), for the rate it is given sound at now.
+void AudioOut::limit_band(uint32_t device) {
+    SDL_AudioSpec card{};
+    if (SDL_GetAudioDeviceFormat(device, &card, nullptr) && card.freq > 0) band_limit_.set(rate_, static_cast<unsigned>(card.freq));
+}
+bool AudioOut::send(const int16_t* lr, size_t frames) {
+    return SDL_PutAudioStreamData(stream_, band_limit_.process(lr, frames, 2), static_cast<int>(frames * 4));
+}
+
 AudioOut::~AudioOut() {
     if (audio_up_) SDL_RemoveEventWatch(removal_watch, this);
     opening_.reset();  // (waited for)
@@ -395,7 +406,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
                         !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f))) {
             lost("can't change its rate");
         }
-        if (stream_) device_frames_ = buffer_frames_at_rate(SDL_GetAudioStreamDevice(stream_), rate_);
+        if (stream_) device_frames_ = buffer_frames_at_rate(SDL_GetAudioStreamDevice(stream_), rate_), limit_band(SDL_GetAudioStreamDevice(stream_));
         smoothed_ms_ = kTargetMs;
         ratio_ = 1.0;
         ratio_ppm_.store(1000000, std::memory_order_relaxed);
@@ -419,7 +430,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         const double sound_ms = double(frames) * 1000.0 / double(rate);
         if (sound_ms < kTargetMs) {
             silence_.assign(static_cast<size_t>((kTargetMs - sound_ms) * double(rate) / 1000.0) * 2, 0);
-            if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) return lost("can't be given sound");
+            if (!send(silence_.data(), silence_.size() / 2)) return lost("can't be given sound");
             ms = kTargetMs - sound_ms, smoothed_ms_ = kTargetMs;
         }
     }
@@ -440,7 +451,7 @@ void AudioOut::push(const int16_t* lr, size_t frames, unsigned rate) {
         empty_ += dry;
         dropped_ += drop;
     }
-    if (!SDL_PutAudioStreamData(stream_, gained(lr, frames), static_cast<int>(frames * 4))) lost("can't be given sound");
+    if (!send(gained(lr, frames), frames)) lost("can't be given sound");
 }
 
 AudioOut::Stats AudioOut::take_stats() {
@@ -473,11 +484,11 @@ void AudioOut::put(const int16_t* lr, size_t frames, size_t prime_frames) {
         const size_t queued_frames = static_cast<size_t>(queued) / 4;
         if (queued_frames + frames < prime_frames) {
             silence_.assign((prime_frames - queued_frames - frames) * 2, 0);
-            if (!SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2)))
+            if (!send(silence_.data(), silence_.size() / 2))
                 return "can't be given priming silence";
         }
         if (frames) lr = gained(lr, frames);
-        if (frames && !SDL_PutAudioStreamData(stream_, lr, static_cast<int>(frames * 4))) return "can't be given sound";
+        if (frames && !send(lr, frames)) return "can't be given sound";
         if (frames) {
             last_ = {lr[2 * (frames - 1)], lr[2 * (frames - 1) + 1]};
             if (!started_) {
@@ -528,7 +539,7 @@ void AudioOut::fade_out() {
         silence_.assign(frames * 2, 0);
     }
     last_ = {};
-    if (stream_ && !SDL_PutAudioStreamData(stream_, silence_.data(), static_cast<int>(silence_.size() * 2))) lost("can't be given sound");
+    if (stream_ && !send(silence_.data(), silence_.size() / 2)) lost("can't be given sound");
 }
 
 AudioOut::PacedStats AudioOut::take_paced_stats() {

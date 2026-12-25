@@ -1,13 +1,36 @@
 package io.github.qilin1066.ridgeracer7;
 
 import java.io.IOException;
+import java.nio.file.Path;
+import java.util.List;
 
 // The space a copy or a build needs, in words the player can act on (tested on a desktop JVM: LauncherRulesTest).
 final class Room {
     // The build's own needs: its compiler unpacked, the game's code and what is compiled from it.
     static final long BUILD = 768L << 20;
 
+    // What a build makes or unpacks in its folder, and a build from nothing removes first.
+    static final List<String> MADE = List.of("game-runtime", "game-runtime.previous", "complete", "libmain.so", "job", "objects", "kit",
+        "kit.previous");
+
     private Room() {}
+
+    // Whether there is room for a build in `root`: less is needed by what an earlier one keeps, and one from nothing
+    // (`afresh`) has the room as well that the build it removes gives back.
+    static String toBuild(Path root, boolean afresh, long free) {
+        if (!afresh) return problem("the build", Math.max(BUILD - size(root.resolve("objects")), 256L << 20), free);
+        long back = 0;
+        for (String made : MADE) back += size(root.resolve(made));
+        return problem("the build", BUILD, free <= 0 ? free : free + back);
+    }
+
+    private static long size(Path made) {
+        try {
+            return DiscImport.size(made);
+        } catch (IOException | RuntimeException e) {
+            return 0;
+        }
+    }
 
     // Whether there is room for `size` bytes with `free` usable (either -1 or 0: not known, so not refused).
     static String problem(String what, long size, long free) {

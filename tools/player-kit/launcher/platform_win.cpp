@@ -288,6 +288,7 @@ bool on_network(const fs::path& path) {
 }
 
 std::string programs_off_note(const fs::path&) { return {}; }
+std::string foreign_appimage_folder() { return {}; }
 
 bool same_drive(const fs::path& a, const fs::path& b) {
     // (Not by the letter: a folder can be another drive's mount point.)

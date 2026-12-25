@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -173,27 +174,41 @@ std::vector<Handle> g_handles(kDescriptors);  // by descriptor; 0 to 2 are never
 
 // The game's way of waiting for a disc file that is missing, unreadable or not the size its program expects: it opens the
 // file again and again, for ever, behind a black window (0x15480 and 0x153ec in the USA program, thousands of times a
-// second; GitHub issue 2). Any read that brings something ends the count; after this long of nothing but opens the run stops
-// and says which file and why. (Ten seconds: a file another program holds for a moment is still waited for.)
+// second; GitHub issue 2). Each file is counted by itself: a read of that file that brings something ends its count, and
+// ten seconds in which it was opened 10,000 times and never so read stop the run, saying which file and why. (Ten seconds:
+// a file another program holds for a moment is still waited for.) One count for all files, before, was ended by any read
+// of another file (a film's or the music's, on the game's other threads) and by opens of two files in turn: such a wait
+// then went on for ever with nothing said.
 class DiscRetries {
 public:
     void opened(const std::string& path, const stdfs::path& host, const std::string& why_not) {
         using namespace std::chrono_literals;
         const auto now = std::chrono::steady_clock::now();
         const std::lock_guard lock(mutex_);
-        if (path != path_ || now - last_ > 1s) path_ = path, count_ = 0, first_ = now, read_error_.clear();
         counting_.store(true, std::memory_order_relaxed);
-        last_ = now;
-        if (++count_ < kTries || now - first_ < 10s) return;
+        // (A file not asked for in a second is not being waited for: forgotten, so that the list stays short.)
+        std::erase_if(files_, [&](const auto& item) { return now - item.second.last > 1s; });
+        Asked& asked = files_[host];
+        if (asked.count == 0) asked.first = now;
+        asked.last = now;
+        ++asked.count;
+        if (now - asked.first < 10s) return;
+        if (asked.count < kTries) {
+            // (Slower than the game's wait: a look now and then, such as once a picture. A new ten seconds.)
+            asked.count = 0;
+            return;
+        }
         std::error_code error;
         const auto size = stdfs::file_size(host, error);
         const std::string name = qilin::utf8_path(host);
+        qilin::rt::log("the game opened %s %llu times in %.0f s without reading it (as it does for a disc file it won't take)", path.c_str(),
+                       static_cast<unsigned long long>(asked.count), std::chrono::duration<double>(now - asked.first).count());
         if (!why_not.empty())
             fatal("the game can't start: %s can't be opened (%s). Check that the file is there and can be read, and that no other program holds it; "
                   "or copy PS3_GAME from your disc again.", name.c_str(), why_not.c_str());
-        if (!read_error_.empty())
+        if (!asked.read_error.empty())
             fatal("%s can't be read (%s): the drive or the copy is damaged, or the drive was removed. Copy PS3_GAME from your disc again.", name.c_str(),
-                  read_error_.c_str());
+                  asked.read_error.c_str());
         fatal("the game won't take %s, which is %llu bytes: its program expects another size. The copy is incomplete, changed, or from another release "
               "than EBOOT.elf. Copy PS3_GAME from your disc again, whole.", name.c_str(), static_cast<unsigned long long>(error ? 0 : size));
     }
@@ -201,23 +216,27 @@ public:
         if (error.empty() && !got) return;
         if (error.empty() && !counting_.load(std::memory_order_relaxed)) return;  // (nothing opened since the last read)
         const std::lock_guard lock(mutex_);
+        const auto it = files_.find(host);
         if (error.empty()) {
-            count_ = 0, path_.clear();
-            counting_.store(false, std::memory_order_relaxed);
+            if (it != files_.end()) files_.erase(it);
+            if (files_.empty()) counting_.store(false, std::memory_order_relaxed);
             return;
         }
-        read_error_ = error;
+        if (it != files_.end()) it->second.read_error = error;
         if (logged_.insert(host).second) qilin::rt::log("reading %s failed: %s", qilin::utf8_path(host).c_str(), error.c_str());
     }
 
 private:
     // Far more than a look for an optional file once a picture comes to in ten seconds (600 at 60, 2,400 at 240).
     static constexpr uint64_t kTries = 10000;
+    struct Asked {
+        uint64_t count = 0;  // opens in the ten seconds from `first`
+        std::chrono::steady_clock::time_point first, last;
+        std::string read_error;
+    };
     std::mutex mutex_;
     std::atomic<bool> counting_{false};  // (an open is counted: a read that brings something has it to end)
-    std::string path_, read_error_;
-    uint64_t count_ = 0;
-    std::chrono::steady_clock::time_point first_, last_;
+    std::map<stdfs::path, Asked> files_;  // the disc files being opened again and again, by their host path
     std::set<stdfs::path> logged_;
 } g_disc_retries;
 

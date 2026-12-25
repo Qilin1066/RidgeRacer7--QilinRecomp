@@ -201,6 +201,26 @@ int main(int argc, char** argv) {
     const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash, "Ridge Racer 7"}};
     const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game, .make_program = nullptr};
 
+    // A file another program holds alone, or a folder that can't be listed, is called that: not damaged, not without a game.
+    make_game(game, elf, "BLUS30001", "01.02", true, true);
+#if defined(_WIN32)
+    for (const fs::path& held : {game / "PS3_GAME" / "PARAM.SFO", game / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", game / "PS3_GAME" / "USRDIR" / "EBOOT.elf", game,
+                                 game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {
+        const HANDLE h = CreateFileW(held.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        const Identity id = identify(game, options);
+        CHECK(id.code == 2 && has(id.message, "can't be opened: another program may ") && !has(id.message, "damaged"));
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+#else
+    fs::permissions(game, fs::perms::none);
+    if (std::error_code closed; fs::directory_iterator(game, closed), closed) {  // (root lists it all the same)
+        const Identity id = identify(game, options);
+        CHECK(id.code == 2 && has(id.message, "That folder can't be opened"));
+    }
+    fs::permissions(game, fs::perms::owner_all);
+#endif
+
     // The supported build, from the disc's folder, PS3_GAME or USRDIR.
     make_game(game, elf, "BLUS30001", "01.02", true, true);
     for (const fs::path& given : {game, game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {
@@ -356,7 +376,7 @@ int main(int argc, char** argv) {
         make_game(game, elf, "BLJS10001", "01.00", true, true);
         const Identity j = identify(game, any);
         CHECK(j.code == 0 && j.ok && j.title == "Ridge Racer 7 (Japan)" && j.id == "BLJS10001" && j.version == "01.00");
-        CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "hasn't been checked"));
+        CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "isn't officially supported"));
         // The downloads' older name is still the USA disc alone.
         CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game, .make_program = nullptr}).code == 3);
         // Still checked: the decrypted program is there, and is EBOOT.BIN's.
@@ -400,10 +420,10 @@ int main(int argc, char** argv) {
         const IdentifyOptions any{.want = "Ridge Racer 7", .builds = all, .flash = flash_in_game, .make_program = nullptr};
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         const Identity pinned = identify(game, any);
-        CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "hasn't been checked"));
+        CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "isn't officially supported"));
         make_game(game, elf, "BLUS30001", "01.00", true, true);
         const Identity older = identify(game, any);
-        CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "hasn't been checked"));
+        CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "isn't officially supported"));
         make_game(game, elf, "BCES00009", "01.00", true, true);
         const Identity europe = identify(game, any);
         CHECK(europe.code == 0 && europe.title == "Ridge Racer 7" && has(europe.message, "Ridge Racer 7, BCES00009 version 01.00"));
@@ -422,7 +442,7 @@ int main(int argc, char** argv) {
                 const IdentifyOptions regional{.want = want, .builds = supported_builds(), .flash = flash_in_game, .make_program = nullptr};
                 const Identity alternate = identify(game, regional);
                 CHECK(alternate.ok && alternate.title == name && alternate.id == serial && alternate.version == "02.00");
-                CHECK(has(alternate.message, "hasn't been checked"));
+                CHECK(has(alternate.message, "isn't officially supported"));
             }
         }
     }

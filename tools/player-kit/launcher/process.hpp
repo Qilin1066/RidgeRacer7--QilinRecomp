@@ -76,10 +76,14 @@ Command for_system(Command command);
 
 // The command for a program of the download's own (the recompiler, the compiler; never the
 // game). On Linux and macOS: without the libraries a frontend (a Flatpak, an AppImage, Steam)
-// put in place for itself (LD_LIBRARY_PATH, LD_PRELOAD), which the game does keep; with its
+// put in place for itself (LD_LIBRARY_PATH, LD_PRELOAD), which the game does keep, and without a
+// developer's include and library folders for compilers (CPATH, LIBRARY_PATH, NIX_*); with its
 // execute bit back where the program that unpacked the download dropped it; and zig with a
 // folder for its own cache where it couldn't write its usual one. Unchanged on Windows.
 Command for_build(Command command);
+
+// (Every program started on Linux: without what a frontend that is an AppImage, Quiver's, put in
+// place for its own programs: APPDIR and its kin, and its folders in PATH and LD_LIBRARY_PATH.)
 
 // The command as one line for build.log, quoted as this system's shell would.
 std::string describe_command(const Command& command);

@@ -101,6 +101,16 @@ std::filesystem::path saves_copy_path(const Kit& kit, const std::filesystem::pat
 // run without its window: its words, or why not.
 std::expected<std::string, std::string> run_saves_command(const Kit& kit, std::vector<std::string> args);
 
+// content_check on the game's `input`: its sentence, or "" (nothing to unlock, no content_check, or it failed).
+std::string content_note(const Kit& kit, const std::filesystem::path& input);
+// content_unlock on it, to its end (closing the window ends it too): `progress` is given its newest line as it works
+// (from another thread than the caller's, if the caller's is; at most a few times a second). `done`: it ended with 0.
+struct ContentUnlock {
+    bool done = false;
+    std::string message;  // its last line, or how it ended
+};
+ContentUnlock unlock_content(const Kit& kit, const std::filesystem::path& input, const std::function<void(const std::string&)>& progress);
+
 // Remembers the disc a game is set up from (launcher-disc.txt), and where it
 // is from the download's folder: with both moved together, or on a drive that
 // got another letter, find_remembered_disc() still finds it.

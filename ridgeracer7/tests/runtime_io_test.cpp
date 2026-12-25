@@ -488,41 +488,50 @@ void content() {
     check(call(rr7::fs_imports(), "cellFsOpen", {kPath, 0, kFd, kArgument, 8}) == rr7::kEnoent, "a missing track can't be opened");
 }
 
-// The game asking for a disc file it won't take, again and again (GitHub issue 2): reads end the count, a look
-// a picture is left alone however long it goes on, and nothing but opens as fast as they go stops the run. The stop is `fatal`, below, which ends this case.
+// The game asking for a disc file it won't take, again and again (GitHub issue 2): reads of it end the count, a look
+// a picture is left alone however long it goes on, and nothing but opens of it as fast as they go stops the run, even
+// with another file read all the while. The stop is `fatal`, below, which ends this case.
 const char* expected_fatal = nullptr;
 void disc_retries() {
     info.usrdir = info.hdd / "PS3_GAME" / "USRDIR";
     std::filesystem::create_directories(info.usrdir);
     { std::ofstream output(info.usrdir / "RR7.DAT", std::ios::binary); output << "short"; }
+    { std::ofstream output(info.usrdir / "BGM.nub", std::ios::binary); output << "music"; }
     std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1000), "/dev_bdvd/PS3_GAME/USRDIR/RR7.DAT");
-    const auto run = [](bool reading, std::chrono::milliseconds pause, std::chrono::seconds time) {
-        for (const auto end = std::chrono::steady_clock::now() + time; std::chrono::steady_clock::now() < end;) {
+    std::strcpy(reinterpret_cast<char*>(memory.data() + 0x1100), "/dev_bdvd/PS3_GAME/USRDIR/BGM.nub");
+    const auto open_read = [](uint32_t path, bool reading) {
+        for (const auto& entry : rr7::fs_imports())
+            if (std::strcmp(entry.name, "cellFsOpen") == 0) {
+                Cpu cpu{};
+                cpu.r[3] = path, cpu.r[5] = 0x2000;
+                entry.handler(cpu);
+                check(cpu.r[3] == rr7::kOk, "open the disc file");
+            }
+        const uint32_t fd = rr7::load32(0x2000);
+        if (reading)
             for (const auto& entry : rr7::fs_imports())
-                if (std::strcmp(entry.name, "cellFsOpen") == 0) {
+                if (std::strcmp(entry.name, "cellFsRead") == 0) {
                     Cpu cpu{};
-                    cpu.r[3] = 0x1000, cpu.r[5] = 0x2000;
+                    cpu.r[3] = fd, cpu.r[4] = 0x3000, cpu.r[5] = 4, cpu.r[6] = 0x4000;
                     entry.handler(cpu);
-                    check(cpu.r[3] == rr7::kOk, "open the disc file");
+                    check(cpu.r[3] == rr7::kOk && rr7::load64(0x4000) == 4, "read the disc file");
                 }
-            const uint32_t fd = rr7::load32(0x2000);
-            if (reading)
-                for (const auto& entry : rr7::fs_imports())
-                    if (std::strcmp(entry.name, "cellFsRead") == 0) {
-                        Cpu cpu{};
-                        cpu.r[3] = fd, cpu.r[4] = 0x3000, cpu.r[5] = 4, cpu.r[6] = 0x4000;
-                        entry.handler(cpu);
-                        check(cpu.r[3] == rr7::kOk && rr7::load64(0x4000) == 4, "read the disc file");
-                    }
-            close_file(fd);
+        close_file(fd);
+    };
+    // (`other`: another disc file opened and read every eighth pass, as the game's film and music threads read theirs.)
+    const auto run = [&](bool reading, bool other, std::chrono::milliseconds pause, std::chrono::seconds time) {
+        unsigned pass = 0;
+        for (const auto end = std::chrono::steady_clock::now() + time; std::chrono::steady_clock::now() < end;) {
+            open_read(0x1000, reading);
+            if (other && ++pass % 8 == 0) open_read(0x1100, true);
             if (pause.count()) std::this_thread::sleep_for(pause);
         }
     };
-    run(true, 0ms, 11s);
-    run(false, 5ms, 11s);
+    run(true, false, 0ms, 11s);
+    run(false, false, 5ms, 11s);
     expected_fatal = "the game won't take ";
-    run(false, 0ms, 25s);
-    check(false, "opening a file for ever and never reading it stops the run");
+    run(false, true, 0ms, 25s);
+    check(false, "opening a file for ever and never reading it stops the run, whatever other files are read meanwhile");
 }
 uint64_t request_thread(bool joinable, uint64_t stack_size) {
     rr7::store32(0x5000, 0x1234);

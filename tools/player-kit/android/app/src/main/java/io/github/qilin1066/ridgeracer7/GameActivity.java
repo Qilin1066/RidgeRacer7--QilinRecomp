@@ -3,6 +3,8 @@ package io.github.qilin1066.ridgeracer7;
 import org.libsdl.app.SDLActivity;
 
 public final class GameActivity extends SDLActivity {
+    // How long the game is given to end in when Android closes its screen (onDestroy).
+    private static final long EXIT_WAIT_MS = 5000;
     static final String DISC_FOLDER = "qilin.disc-folder";
 
     @Override public void setOrientationBis(int width, int height, boolean resizable, String hint) {
@@ -25,6 +27,18 @@ public final class GameActivity extends SDLActivity {
     }
 
     @Override protected void onDestroy() {
+        // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's
+        // onDestroy, which waits 1 s only and then frees what a running SDL thread would use.
+        Thread game = mSDLThread;
+        if (isFinishing() && !mBrokenLibraries && game != null && game.isAlive()) {
+            nativeSendQuit();
+            try {
+                game.join(EXIT_WAIT_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!game.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
+        }
         super.onDestroy();
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
     }

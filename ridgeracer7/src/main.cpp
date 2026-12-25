@@ -330,28 +330,28 @@ double clock_with_sleep() {
 #endif
 }
 
-#if defined(QILIN_IOS)
-// iPadOS: the app in the background (the display saw it at its last poll). The game is paused as the settings menu pauses
-// it (pause.hpp: its frames, vertical blanks and sound held; its clock isn't), nothing is drawn, and it goes on once the app
-// is in front again. A pause the menu asked for is left to the menu. The system allows no GPU work in the background, and
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+// iPadOS and Android: the app in the background (the display saw it at its last poll). The game is paused as the settings
+// menu pauses it (pause.hpp: its frames, vertical blanks and sound held; its clock isn't), nothing is drawn, and it goes on
+// once the app is in front again; the menu's own pause is left to the menu. iPadOS allows no GPU work in the background, and
 // the RSX's thread is held only at its next flip: the GPU's queue is kept here meanwhile, so what the renderer would
-// still submit of the frame it is in waits until the app is in front.
-void park_in_background(qilin::host::Display& display, std::mutex& queue) {
-    const bool ours = !rr7::pause_requested();
-    if (ours) rr7::request_pause(true);
-    {
-        const std::lock_guard held(queue);
-        while (display.in_background()) {
-            if (!display.poll()) {
-                qilin::rt::log("the window was closed");
-                rr7::exit_process(0);
-            }
-            SDL_Delay(50);  // the system suspends the app meanwhile: this runs only on the way out and back
-        }
+// still submit of the frame it is in waits until the app is in front. False if the app was closed there (the queue given
+// back: the way out writes the pipelines, and may need it).
+bool park_in_background(qilin::host::Display& display, std::atomic<uint64_t>& passes) {
+    rr7::request_pause(true, rr7::PauseFor::background);
+    display.hold_queue(true);
+    bool open = true;
+    while (display.in_background() && (open = display.poll())) {
+        passes.fetch_add(1, std::memory_order_relaxed);  // (for the watchdog)
+        SDL_Delay(50);  // (iPadOS stops the app meanwhile: this runs only on the way out and back)
     }
-    if (ours) rr7::request_pause(false);
+    display.hold_queue(false);
+    if (open) rr7::request_pause(false, rr7::PauseFor::background);
+    return open;
 }
+#endif
 
+#if defined(QILIN_IOS)
 // iPadOS and iOS: started by main at the end of this file, which finds the game's folder in the app's Documents.
 static int run_game(int argc, char** argv) {
 #else
@@ -934,6 +934,15 @@ int main(int argc, char** argv) {
             main_passes.fetch_add(1, std::memory_order_relaxed);
             show_picture();
         });
+    // Put away, the app may be ended without another word: the menu's changes, a save being written and the log's last lines
+    // are on the disk before the system hears that the app is ready for it. (Limited waits: the system ends one that takes
+    // more than some five seconds.)
+    display.set_background_step([&] {
+        menu.save_if_open();
+        (void)qilin::host::wait_for_files(std::chrono::seconds(1));
+        if (rr7::save_commit_lock().try_lock_for(std::chrono::seconds(1))) rr7::save_commit_lock().unlock();
+        qilin::rt::flush_log();
+    });
     // The host's other ways of asking the program to end (quit_request.hpp: Ctrl+C, the console closed, signing out): from
     // now, the loop below takes them. (The sign-out's window after the game's own: SDL has set the DPI awareness by then.)
     qilin::host::take_quit_requests(!quiet);
@@ -958,9 +967,12 @@ int main(int argc, char** argv) {
                 menu.pause_for("A controller was disconnected: the game is paused. Connect it again, then close this menu (Esc).");
             pads_there = pads;
         }
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(__ANDROID__)
         if (display.in_background()) {
-            park_in_background(display, queue);
+            if (!park_in_background(display, main_passes)) {
+                rr7::little_time_left();
+                break;
+            }
             continue;
         }
 #endif
@@ -979,6 +991,7 @@ int main(int argc, char** argv) {
                 menu.notify("", 0);
             }
         }
+        if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
         menu.tick();
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");

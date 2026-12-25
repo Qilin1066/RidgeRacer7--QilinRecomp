@@ -46,12 +46,18 @@ public final class LauncherActivity extends Activity {
     // The copy or build the player may stop, and the signal that reaches the app a copied file is in.
     private static Thread worker;
     private static CancellationSignal copying;
-    private Button play, choose, stop, log, backUp, restore;
+    private static File noted;  // where the copy or build under way is noted (WorkNote), if one is
+    private Button play, choose, stop, log, backUp, restore, remove;
     private TextView status;
     private boolean gameStopped;
     private static File discDestination(Context context) {
         File directory = context.getExternalFilesDir(null);
         return new File(directory != null ? directory : context.getFilesDir(), "disc");
+    }
+
+    // Every place a copy of the disc can be: beside external storage's, one made while that was unavailable.
+    private static List<Path> discs(Context context) {
+        return List.of(discDestination(context).toPath(), new File(context.getFilesDir(), "disc").toPath());
     }
 
     static File gameFolder(Context context) {
@@ -106,7 +112,7 @@ public final class LauncherActivity extends Activity {
                 gameStopped = false;
                 resultStatus = null;
                 startActivity(new Intent(this, GameActivity.class).putExtra(GameActivity.DISC_FOLDER, disc.getAbsolutePath()));
-            } else buildGame();
+            } else buildGame(false);
         });
         stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
         stop.setOnClickListener(v -> stopWork());
@@ -131,6 +137,21 @@ public final class LauncherActivity extends Activity {
             if (gameRunning()) { message("The game is running", "Leave the game first, then restore your saves."); return; }
             pick(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), RESTORE);
         });
+        // The disc's copy and the build take gigabytes; and a build that is there and won't start had no way out but clearing
+        // the app's storage, the saves with it (the same disc chosen again builds nothing new).
+        remove = new Button(this); remove.setText("Remove or rebuild the game…"); remove.setAllCaps(false); view.addView(remove);
+        remove.setOnClickListener(v -> {
+            if (workStatus != null) return;
+            if (gameRunning()) { message("The game is running", "Leave the game first."); return; }
+            AlertDialog.Builder ask = new AlertDialog.Builder(this).setTitle("Remove or rebuild the game?")
+                .setMessage("Remove takes the copy of your disc and the built game off this device. Your saves are kept: choose the "
+                    + "disc folder again to play on.\n\nRebuild keeps the copy of your disc and builds the game again from the "
+                    + "beginning, for a game that doesn't start.")
+                .setPositiveButton("Remove", (dialog, which) -> removeGame()).setNegativeButton("Cancel", null);
+            if (VulkanSupport.enough(vulkanVersion()) && DiscImport.complete(gameFolder(this).toPath()))
+                ask.setNeutralButton("Rebuild", (dialog, which) -> buildGame(true));
+            ask.show();
+        });
         ScrollView scroll = new ScrollView(this);
         scroll.setOnApplyWindowInsetsListener((window, insets) -> {
             Insets safe = insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -139,6 +160,11 @@ public final class LauncherActivity extends Activity {
         });
         scroll.addView(view); setContentView(scroll);
         scroll.requestApplyInsets();
+        // A copy or a build that the app was ended in the middle of: said as the screen comes to the front (refresh).
+        if (workStatus == null) {
+            String[] left = WorkNote.left(getFilesDir());
+            if (left != null && errorTitle == null) { errorTitle = left[0]; errorText = left[1]; }
+        }
         update();
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
@@ -195,6 +221,11 @@ public final class LauncherActivity extends Activity {
         WorkService.start(getApplicationContext(), status);
         return true;
     }
+    // The copy or build that has just begun, noted for the next start should the app be ended in the middle of it.
+    private void note(String what) {
+        noted = getFilesDir();
+        WorkNote.begin(noted, what);
+    }
     private void stopWork() {
         if (worker == null) return;
         workStatus = "Stopping…";
@@ -218,6 +249,8 @@ public final class LauncherActivity extends Activity {
             WorkService.stop();
             worker = null;
             copying = null;
+            if (noted != null) WorkNote.end(noted);
+            noted = null;
             if (app != null && visible.get() == null && (title != null || done != null))
                 WorkService.done(app, title != null ? title : app.getString(R.string.app_name), title != null ? details : done);
             workStatus = null;
@@ -326,6 +359,7 @@ public final class LauncherActivity extends Activity {
         log.setEnabled(workStatus == null);
         backUp.setEnabled(workStatus == null);
         restore.setEnabled(workStatus == null);
+        remove.setEnabled(workStatus == null);
         stop.setVisibility(worker != null ? android.view.View.VISIBLE : android.view.View.GONE);
         if (workStatus != null) {
             choose.setText("Choose game folder");
@@ -344,15 +378,33 @@ public final class LauncherActivity extends Activity {
         choose.setText(imported ? "Change game folder" : "Choose game folder");
         play.setText(ready ? "Play" : "Build game");
         play.setEnabled(supported && imported);
+        Path copy = discDestination(this).toPath();
+        boolean begun = CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)) != null;
+        if (!imported && begun && supported && resultStatus == null)
+            status.setText("Part of your disc is copied: choose the same folder again to go on");
+        remove.setVisibility(discs(this).stream().anyMatch(DiscImport::anything) ? android.view.View.VISIBLE : android.view.View.GONE);
     }
-    private void buildGame() {
+    private void removeGame() {
+        if (!beginWork("Removing the game…")) return;
+        Context context = getApplicationContext();
+        new Thread(() -> {
+            try {
+                DeviceBuild.removeGame(context, discs(context));
+                finishWork("The game is removed. Your saves are kept.", null, null);
+            } catch (Exception e) {
+                finishWork(null, "Could not remove the game", Room.explain(e));
+            }
+        }, "game-remove").start();
+    }
+    private void buildGame(boolean afresh) {
         if (!beginWork("Preparing the build…")) return;
+        note(WorkNote.BUILD);
         Context context = getApplicationContext();
         worker = new Thread(() -> {
             try {
-                String problem = Room.problem("the build", DeviceBuild.spaceNeeded(context), freeSpace(context, context.getFilesDir()));
+                String problem = DeviceBuild.roomProblem(context, afresh, freeSpace(context, context.getFilesDir()));
                 if (problem != null) throw new IOException(problem);
-                DeviceBuild.build(context, LauncherActivity::progress);
+                DeviceBuild.build(context, afresh, LauncherActivity::progress);
                 finishWork(context, null, null, null, "The game is built and ready to play.");
             } catch (Exception e) {
                 if (stopped(e)) finishWork("The build was stopped. It goes on from there when you build again.", null, null);
@@ -455,25 +507,37 @@ public final class LauncherActivity extends Activity {
             try {
                 if (request == IMPORT) {
                     Path disc = discDestination(context).toPath();
-                    Path temporary = disc.resolveSibling("disc.importing");
-                    DiscImport.remove(temporary);
-                    Files.createDirectory(temporary);
+                    Path temporary = DiscImport.importing(disc);
+                    // One that was cut off goes on from the files it has, if it is of the same folder.
+                    CopyMarks marks = new CopyMarks(DiscImport.marks(disc), uri.toString(), temporary);
+                    boolean copied = false;
                     try {
                         String folder = DocumentsContract.getTreeDocumentId(uri);
                         progress("Looking through the folder…");
                         long size = DocumentTree.size(context.getContentResolver(), uri, folder);
-                        String problem = Room.problem("the copy of the disc", size, freeSpace(context, temporary.toFile()));
+                        // (What an earlier copy left is part of it, or goes.)
+                        File beside = disc.getParent().toFile();
+                        long left = DiscImport.size(temporary);
+                        String problem = Room.problem("the copy of the disc", Math.max(size - left, 0), freeSpace(context, beside));
                         if (problem != null) throw new IOException(problem);
-                        makeRoom(context, temporary.toFile(), size);
-                        DocumentTree.copy(context.getContentResolver(), uri, folder, temporary, signal,
-                            copied -> progress("Preparing your game… " + (copied >> 20) + (size >= copied ? " of " + (size >> 20) : "") + " MB copied"));
+                        marks.begin();
+                        makeRoom(context, beside, size - DiscImport.size(temporary));
+                        DocumentTree.copy(context.getContentResolver(), uri, folder, temporary, marks, signal,
+                            bytes -> progress("Preparing your game… " + (bytes >> 20) + (size >= bytes ? " of " + (size >> 20) : "") + " MB copied"));
+                        marks.finish();
+                        copied = true;
                         if (!DiscImport.complete(temporary))
                             throw new IOException("The disc folder needs PS3_GAME/USRDIR/EBOOT.elf and both PS3 fonts "
                                 + "(SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF) in dev_flash/data/font.");
                         DeviceBuild.checkDisc(context, temporary.toFile());
+                        progress("Finishing the copy…");
                         DiscImport.publish(temporary, disc);
+                        marks.discard();
                     } catch (Exception failure) {
+                        // (Cut off part way: what is there is kept, for the same folder chosen again.)
+                        if (!copied || stopped(failure)) throw failure;
                         try {
+                            marks.discard();
                             DiscImport.remove(temporary);
                         } catch (IOException cleanupFailure) {
                             failure.addSuppressed(cleanupFailure);
@@ -488,13 +552,14 @@ public final class LauncherActivity extends Activity {
                 }
                 finishWork(request == IMPORT ? context : null, null, null, null, "The disc is copied. The game can be built now.");
             } catch (Exception e) {
-                if (request == IMPORT && stopped(e)) finishWork("The copy was stopped.", null, null);
+                if (request == IMPORT && stopped(e)) finishWork("The copy was stopped. Choose the same folder again: it goes on from what is there.", null, null);
                 else finishWork(request == IMPORT ? context : null, null, "Could not complete the copy", Room.explain(e), null);
             }
         }, "disc-copy");
         if (request == IMPORT) {
             worker = copy;
             copying = signal;
+            note(WorkNote.COPY);
         }
         copy.start();
         update();

@@ -37,7 +37,8 @@ std::filesystem::path extended_path(const std::filesystem::path& path) {
     std::error_code ec;
     const auto absolute = std::filesystem::absolute(path, ec);
     if (ec) return path;
-    const auto name = absolute.lexically_normal().make_preferred().wstring();
+    const auto name = normal_path(absolute).make_preferred().wstring();
+    if (name.starts_with(L"\\\\?\\")) return name;
     if (name.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + name.substr(2);
     return L"\\\\?\\" + name;
 }

@@ -3,6 +3,10 @@
 // it counted. The report names each thread's commonest functions, by its own time (the function it was in) and by the
 // time under it (anywhere on the stack): where its frame goes, our code's or the driver's.
 //
+// The threads SPURS tasks run on are sampled only while they run one, and their samples are the task's program's, whichever
+// thread it ran on: the report names each program's functions, and its hottest places (64 bytes of code each), which tell
+// a function's loops apart where the lifted code has no symbols.
+//
 // Windows on x64 only, where the system unwinds a stopped thread's stack itself (elsewhere the threads are not sampled).
 // Names come from the program's symbols (DbgHelp, at the report): built with RR7_HOST_SYMBOLS (CMakeLists.txt) they are
 // every function's; without, a function is its module and offset.
@@ -86,20 +90,25 @@ bool asked() {
 
 constexpr int kDepth = 48;
 
-struct HostThread {
-    std::string name;
-    HANDLE handle;
-    uint64_t samples = 0;
-    // Its processor time and the wall clock at its first sample in the window and at its last (100 ns units): how much of
-    // a core it took, whatever its samples say (a sample finds a thread in a wait as readily as at work).
-    uint64_t cpu_first = 0, cpu_last = 0, wall_first = 0, wall_last = 0;
+struct Samples {
+    uint64_t count = 0;
     std::unordered_map<uint64_t, uint64_t> self;   // by address: the function it was in
     std::unordered_map<uint64_t, uint64_t> under;  // by address: a function on its stack (each address once a sample)
     std::unordered_map<uint64_t, uint64_t> from;   // by address: where the function it was in was called from
 };
+struct HostThread {
+    std::string name;
+    HANDLE handle;
+    const std::atomic<const char*>* work = nullptr;  // a thread that runs named work (profile_work_thread): what, null when none
+    Samples samples;                                 // (not used by those)
+    // Its processor time and the wall clock at its first sample in the window and at its last (100 ns units): how much of
+    // a core it took, whatever its samples say (a sample finds a thread in a wait as readily as at work).
+    uint64_t cpu_first = 0, cpu_last = 0, wall_first = 0, wall_last = 0;
+};
 
 std::mutex g_mutex;
 std::deque<HostThread> g_threads;
+std::map<std::string, Samples> g_work;  // the named work's, by its name
 std::once_flag g_started;
 
 // The return addresses on a stopped thread's stack, the innermost first (no memory is allocated: the thread may hold the
@@ -126,6 +135,18 @@ int walk(HANDLE thread, uint64_t (&pcs)[kDepth]) {
     return n;
 }
 
+void count(Samples& s, const uint64_t (&pcs)[kDepth], int n) {
+    ++s.count;
+    ++s.self[pcs[0]];
+    if (n > 1) ++s.from[pcs[1] - 1];
+    for (int i = 0; i < n; ++i) {
+        const uint64_t pc = i ? pcs[i] - 1 : pcs[i];  // (a return address is past its call)
+        bool again = false;
+        for (int j = 0; j < i && !again; ++j) again = pcs[j] == pcs[i];
+        if (!again) ++s.under[pc];
+    }
+}
+
 void sample() {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -134,28 +155,42 @@ void sample() {
         const std::lock_guard lock(g_mutex);
         for (HostThread& t : g_threads) {
             uint64_t pcs[kDepth];
+            if (t.work && !t.work->load(std::memory_order_relaxed)) continue;  // (idle: not stopped for nothing)
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) continue;
             const int n = walk(t.handle, pcs);
+            const char* const work = t.work ? t.work->load(std::memory_order_relaxed) : nullptr;  // (while it is stopped)
             ResumeThread(t.handle);
             if (!n) continue;
+            if (t.work) {
+                if (work) count(g_work[work], pcs, n);
+                continue;
+            }
             FILETIME created, ended, kernel, user, now;
             if (GetThreadTimes(t.handle, &created, &ended, &kernel, &user)) {
                 GetSystemTimeAsFileTime(&now);
                 const auto ticks = [](const FILETIME& f) { return (uint64_t{f.dwHighDateTime} << 32) | f.dwLowDateTime; };
                 t.cpu_last = ticks(kernel) + ticks(user), t.wall_last = ticks(now);
-                if (!t.samples) t.cpu_first = t.cpu_last, t.wall_first = t.wall_last;
+                if (!t.samples.count) t.cpu_first = t.cpu_last, t.wall_first = t.wall_last;
             }
-            ++t.samples;
-            ++t.self[pcs[0]];
-            if (n > 1) ++t.from[pcs[1] - 1];
-            for (int i = 0; i < n; ++i) {
-                const uint64_t pc = i ? pcs[i] - 1 : pcs[i];  // (a return address is past its call)
-                bool again = false;
-                for (int j = 0; j < i && !again; ++j) again = pcs[j] == pcs[i];
-                if (!again) ++t.under[pc];
-            }
+            count(t.samples, pcs, n);
         }
     }
+}
+
+// The start of the function an address is in, from its unwinding data (0 if it has none). A function split into pieces has
+// data for each, those after the first chained to it: the first piece's start.
+uint64_t function_start(uint64_t pc) {
+    DWORD64 base = 0;
+    const RUNTIME_FUNCTION* entry = RtlLookupFunctionEntry(pc, &base, nullptr);
+    if (!entry) return 0;
+    constexpr uint8_t kChained = 4;  // (UNW_FLAG_CHAININFO, in the upper five bits of the data's first byte)
+    for (int most = 0; most < 32; ++most) {
+        const auto* const data = reinterpret_cast<const uint8_t*>(base + entry->UnwindData);
+        if (!((data[0] >> 3) & kChained)) break;
+        // (After its codes, two bytes each and an even number of them.)
+        entry = reinterpret_cast<const RUNTIME_FUNCTION*>(data + 4 + 2 * ((data[2] + 1u) & ~1u));
+    }
+    return base + entry->BeginAddress;
 }
 
 // A function's name by an address in it: its symbol, or its module and the offset there.
@@ -182,9 +217,8 @@ std::string name_of(uint64_t pc) {
     char s[MAX_PATH + 32];
     std::snprintf(s, sizeof s, "%s+%llx", module_name, static_cast<unsigned long long>(pc - reinterpret_cast<uint64_t>(module)));
     // (Without symbols, the function's start, so a function's addresses count together.)
-    DWORD64 base = 0;
-    if (const PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(pc, &base, nullptr))
-        std::snprintf(s, sizeof s, "%s+%llx", module_name, static_cast<unsigned long long>(base + entry->BeginAddress - reinterpret_cast<uint64_t>(module)));
+    if (const uint64_t start = function_start(pc))
+        std::snprintf(s, sizeof s, "%s+%llx", module_name, static_cast<unsigned long long>(start - reinterpret_cast<uint64_t>(module)));
     return s;
 }
 
@@ -210,13 +244,45 @@ void report(const char* what, const std::unordered_map<uint64_t, uint64_t>& by_a
         qilin::rt::log("profile:   %s %5.1f%% %s", what, 100.0 * static_cast<double>(top[i].second) / static_cast<double>(samples), top[i].first.c_str());
 }
 
-#endif
+// The hottest 64 bytes of code, each with the function it is in: a loop shows as the few that hold it.
+void report_places(const Samples& s, size_t most) {
+    std::unordered_map<uint64_t, uint64_t> by_place;
+    for (const auto& [pc, n] : s.self) by_place[pc & ~uint64_t{63}] += n;
+    std::vector<std::pair<uint64_t, uint64_t>> top(by_place.begin(), by_place.end());
+    std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    for (size_t i = 0; i < top.size() && i < most; ++i) {
+        const uint64_t place = top[i].first, middle = place + 32, start = function_start(middle);
+        qilin::rt::log("profile:   place %5.1f%% %s, %lld bytes in", 100.0 * static_cast<double>(top[i].second) / static_cast<double>(s.count), name_of(middle).c_str(),
+                       start ? static_cast<long long>(place) - static_cast<long long>(start) : 0ll);
+    }
+}
 
-}  // namespace
+// How much of its samples found it in a system call: waiting, mostly.
+double in_system(const Samples& s) {
+    const HMODULE system[] = {GetModuleHandleA("ntdll.dll"), GetModuleHandleA("win32u.dll")};
+    uint64_t n = 0;
+    for (const auto& [pc, times] : s.self) {
+        HMODULE module = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(pc), &module) && module &&
+            std::ranges::find(system, module) != std::end(system))
+            n += times;
+    }
+    return 100.0 * static_cast<double>(n) / static_cast<double>(s.count);
+}
 
-void profile_host_thread([[maybe_unused]] const char* name) {
-    if (!asked()) return;
-#ifdef RR7_HOST_PROFILE
+void report(const Samples& s) {
+    report("own  ", s.self, s.count, 30);
+    report("under", s.under, s.count, 40);
+    // RR7_PROFILE_LINES: by source line too (its own time, and the calls a line makes).
+    if (std::getenv("RR7_PROFILE_LINES")) {
+        report("line ", s.self, s.count, 60, true);
+        report("calls", s.under, s.count, 80, true);
+        report("from ", s.from, s.count, 40, true);  // (the line that called where it was: an inlined operation's out-of-line part's caller)
+    }
+}
+
+// The calling thread among those sampled.
+void add_thread(const char* name, const std::atomic<const char*>* work) {
     HANDLE handle = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &handle,
                          THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0))
@@ -224,9 +290,26 @@ void profile_host_thread([[maybe_unused]] const char* name) {
     {
         const std::lock_guard lock(g_mutex);
         HostThread& t = g_threads.emplace_back();
-        t.name = name, t.handle = handle;
+        t.name = name, t.handle = handle, t.work = work;
     }
     std::call_once(g_started, [] { std::thread(sample).detach(); });
+}
+
+#endif
+
+}  // namespace
+
+void profile_host_thread([[maybe_unused]] const char* name) {
+    if (!asked()) return;
+#ifdef RR7_HOST_PROFILE
+    add_thread(name, nullptr);
+#endif
+}
+
+void profile_work_thread([[maybe_unused]] const std::atomic<const char*>& work) {
+    if (!asked()) return;
+#ifdef RR7_HOST_PROFILE
+    add_thread("", &work);
 #endif
 }
 
@@ -263,18 +346,22 @@ void host_profile_report() {
     if (!asked()) return;
     const std::lock_guard lock(g_mutex);
     for (const HostThread& t : g_threads) {
-        if (t.samples < 100) continue;
+        if (t.work || t.samples.count < 100) continue;
         const double core = t.wall_last > t.wall_first ? 100.0 * static_cast<double>(t.cpu_last - t.cpu_first) / static_cast<double>(t.wall_last - t.wall_first) : 0.0;
-        qilin::rt::log("profile: host thread %s, %llu samples, %.0f%% of a core; by its own time, then by the time under each:", t.name.c_str(),
-                       static_cast<unsigned long long>(t.samples), core);
-        report("own  ", t.self, t.samples, 30);
-        report("under", t.under, t.samples, 40);
-        // RR7_PROFILE_LINES: by source line too (its own time, and the calls a line makes).
-        if (std::getenv("RR7_PROFILE_LINES")) {
-            report("line ", t.self, t.samples, 60, true);
-            report("calls", t.under, t.samples, 80, true);
-            report("from ", t.from, t.samples, 40, true);  // (the line that called where it was: an inlined operation's out-of-line part's caller)
-        }
+        qilin::rt::log("profile: host thread %s, %llu samples, %.0f%% of a core, %.0f%% of the samples in the system (waits, mostly); by its own time, then by the time under each:", t.name.c_str(),
+                       static_cast<unsigned long long>(t.samples.count), core, in_system(t.samples));
+        report(t.samples);
+        if (t.name.starts_with("SPU")) report_places(t.samples, 24);  // (lifted code: no symbols)
+    }
+    std::vector<std::pair<const std::string*, const Samples*>> work;
+    for (const auto& [name, samples] : g_work) work.emplace_back(&name, &samples);
+    std::ranges::sort(work, [](const auto& a, const auto& b) { return a.second->count > b.second->count; });
+    for (const auto& [name, samples] : work) {
+        if (samples->count < 50) continue;
+        qilin::rt::log("profile: SPU task %s, %llu samples on all its threads, %.0f%% of them in the system (waits, mostly); by its own time, then by the time under each, then its hottest places:",
+                       name->c_str(), static_cast<unsigned long long>(samples->count), in_system(*samples));
+        report(*samples);
+        report_places(*samples, 24);
     }
 #endif
 }

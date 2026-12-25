@@ -219,6 +219,104 @@ void passes() {
         compare("fft_first", done, done == left ? left : left - 1);  // (two at once where vectors are of eight)
     }
 }
+// x / d as the SPU's compilers write it, in one checked run: done again exactly if a lane is past the host's range.
+SpuReg plain_divided(const SpuReg& x, const SpuReg& d, const SpuReg& e) {
+    spu::RunCheck run;
+    const SpuReg near = fm(x, e, run, spu::any_zero), rest = fnms(near, d, x, run, spu::any_zero), mean = fma(rest, e, near, run);
+    if (!run.any()) return mean;
+    const SpuReg exact = fm(x, e);
+    return fma(fnms(exact, d, x), e, exact);
+}
+SpuReg plain_estimate(const SpuReg& d) { return spu::fi(d, spu::frest(d)); }
+SpuReg from_word(const uint8_t* ls, uint32_t at) { return spu::rotqby(load(ls, at & ~15u), at); }
+
+// The race's engine sounds (SPU_Sound_r): recordings scaled, faded, added and mixed in, held between -1 and 1.
+void engine_sounds() {
+    for (const uint32_t count : {3u, 8u, 33u}) {
+        ready();
+        const SpuReg scale = splat(bits(0.731f));
+        spu::set_ls_word(g_host, 0x800, scale.w[0]), spu::set_ls_word(g_plain, 0x800, scale.w[0]);
+        SpuReg offset = splat(0), i = splat(0);
+        spu::loops::grain_scale(g_host, offset, i, splat(0x1000), splat(0x800), splat(4 * count), splat(4096));
+        for (uint32_t at = 0; at < 16 * i.w[0]; at += 16) store(g_plain, 0x1000 + at, fm(load(g_plain, 0x1000 + at), scale));
+        compare("grain_scale", i.w[0], 4 * (count - 1)), same("grain_scale", offset, 64 * (count - 1));
+
+        ready();
+        SpuReg from = splat(0x4000), j = splat(0);
+        spu::loops::grain_add(g_host, from, j, splat(0x1000), splat(16 * count), splat(3072));
+        for (uint32_t at = 0; at < 16 * j.w[0]; at += 16) store(g_plain, 0x1000 + at, fa(load(g_plain, 0x1000 + at), load(g_plain, 0x4000 + at)));
+        compare("grain_add", j.w[0], 4 * (count - 1)), same("grain_add", from, 0x4000 + 64 * (count - 1));
+
+        ready();
+        const uint32_t sound = spu::loops::kGrainSound;
+        SpuReg to = splat(0x40), mixed = splat(0x4000), k = splat(0);
+        spu::loops::grain_mix(g_host, to, mixed, k, scale, splat(4 * count));
+        for (uint32_t at = 0; at < 16 * k.w[0]; at += 16) store(g_plain, sound + 0x40 + at, fma(load(g_plain, 0x4000 + at), scale, load(g_plain, sound + 0x40 + at)));
+        compare("grain_mix", k.w[0], 4 * (count - 1)), same("grain_mix", to, 0x40 + 64 * (count - 1));
+
+        ready();
+        const uint32_t first = 200 - 4 * count;
+        SpuReg out = splat(16 * first), in = splat(sound + 16 * first), n = splat(first);
+        spu::loops::grain_clip(g_host, out, in, n, splat(0x800));
+        const SpuReg one = splat(bits(1.0f)), minus_one = splat(bits(-1.0f)), last = splat(spu::ls_word(g_plain, 0x81C));
+        for (uint32_t at = sound + 16 * first; at < sound + 16 * n.w[0]; at += 16) {
+            SpuReg x = load(g_plain, at);
+            x = spu::selb(x, minus_one, spu::fcgt(minus_one, x)), x = spu::selb(x, one, spu::fcgt(x, one));
+            store(g_plain, at, fm(x, last));
+        }
+        compare("grain_clip", n.w[0] - first, 4 * (count - 1));
+    }
+}
+void engine_fades() {
+    for (const uint32_t length : {24u, 61u, 256u}) {
+        // The fade in: four samples an iteration, and on by one.
+        ready();
+        const uint32_t d = 0x1004;
+        const SpuReg by = splat(bits(static_cast<float>(length))), e = plain_estimate(by);
+        SpuReg i = splat(0), at = splat(d);
+        spu::loops::grain_rise(g_host, i, at, by, splat(length));
+        for (uint32_t k = 0; k < i.w[0]; ++k) {
+            const SpuReg factor = plain_divided(spu::cuflt(quad(k, k + 1, k + 2, k + 3), 0), by, e);
+            for (uint32_t j = 0; j < 4; ++j) spu::set_ls_word(g_plain, d + 4 * (k + j), fm(splat(spu::ls_word(g_plain, d + 4 * (k + j))), splat(factor.w[j])).w[0]);
+        }
+        compare("grain_rise", i.w[0], length - 1), same("grain_rise", at, d + 4 * (length - 1));
+
+        // The fade out: the square of what is left of it.
+        ready();
+        const uint32_t from = 40, end = from + length;
+        SpuReg to = splat(d), n = splat(from);
+        spu::loops::grain_fall(g_host, to, n, splat(end), splat(from), splat(0x3000));
+        for (uint32_t k = from; k < n.w[0]; k += 4) {
+            const SpuReg factor = plain_divided(fs(spu::cuflt(splat(end), 0), spu::cuflt(quad(k, k + 1, k + 2, k + 3), 0)), by, e);
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t a = d + 16 + 4 * (k - from + j);
+                spu::set_ls_word(g_plain, a, fm(splat(factor.w[j]), fm(splat(factor.w[j]), splat(spu::ls_word(g_plain, a)))).w[0]);
+            }
+        }
+        const uint32_t rounds = (length + 3) / 4 - 1, done = (n.w[0] - from) / 4;
+        compare("grain_fall", done, done == rounds ? rounds : rounds / 2 * 2);  // (two at once where vectors are of eight)
+        same("grain_fall", to, d + 16 * done);
+    }
+}
+void engine_means() {
+    for (const bool less : {false, true})
+        for (const uint32_t length : {8u, 23u}) {
+            ready();
+            const uint32_t d = 0x1008, first = 500, end = 800;
+            // (The length's last word is zero in one of the two loops: its lane is divided by nothing, exactly.)
+            const SpuReg by = quad(bits(static_cast<float>(length)), bits(1.0f), bits(3.0f), less ? bits(1.0f) : 0u), e = plain_estimate(by);
+            SpuReg at = splat(d), ahead = splat(d + 4 * length), sum = numbers(), old = numbers(), i = splat(first), total = sum, before = old;
+            const uint32_t held = less ? spu::loops::grain_less_mean(g_host, at, ahead, sum, old, i, by, splat(end)) : spu::loops::grain_mean(g_host, at, ahead, sum, old, i, by, splat(end));
+            for (uint32_t k = 0; k < i.w[0] - first; ++k) {
+                const uint32_t a = d + 4 * k;
+                total = fa(fs(total, before), from_word(g_plain, a + 4 * length)), before = from_word(g_plain, a);
+                const SpuReg mean = plain_divided(total, by, e);
+                spu::set_ls_word(g_plain, a, (less ? fs(before, mean) : mean).w[0]);
+            }
+            const char* const what = less ? "grain_less_mean" : "grain_mean";
+            compare(what, i.w[0] - first, end - first - 1), same(what, sum, total.w[0]), same(what, old, before.w[0]), same(what, splat(held), 0);
+        }
+}
 // Where a loop's memory overlaps, wraps or is askew, or its floats are large, nothing may be done.
 void refusals() {
     ready();
@@ -241,7 +339,7 @@ int main() {
     spu::g_loops_on = true;
     spu::enter_single_mode();
     if (!spu::relaxed_run()) return std::puts("spu_loops: not the relaxed mode, nothing to check"), 0;
-    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), refusals();
+    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), engine_sounds(), engine_fades(), engine_means(), refusals();
     std::puts(g_wrong ? "spu_loops: FAILED" : "spu_loops: ok");
     return g_wrong != 0;
 }

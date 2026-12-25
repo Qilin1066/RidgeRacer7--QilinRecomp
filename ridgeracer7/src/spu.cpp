@@ -40,11 +40,13 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <csetjmp>
 #include <cstring>
 #include <expected>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -70,6 +72,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 uint64_t since_ns(Clock::time_point t) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
 std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0}, g_task_load_ns{0};
+// How long the host thread a task was handed to had been waiting, in microseconds below each of these (and the rest): what
+// a thread that watched for its next task a little, before sleeping, would save the starter (TaskHosts).
+constexpr std::array<uint32_t, 4> kIdleBelow{5, 20, 50, 200};
+std::array<std::atomic<uint64_t>, kIdleBelow.size() + 1> g_task_idle{};
+std::atomic<uint64_t> g_task_hosts{0};  // the host threads made for tasks
 
 using qilin::rt::fatal;
 using qilin::rt::kSpuLocalStore;
@@ -101,7 +108,19 @@ struct Program {
     std::atomic<uint64_t> runs{0}, ns{0};                 // as SPURS tasks, for spu_report
     std::atomic<uint64_t> redone{0};                      // float lanes the host's unit couldn't stand in for (spu_fp.hpp's exact_lanes)
     std::atomic<uint32_t> trace_name{0};                  // its name's number in RR7_TRACE's table (0: not yet asked)
+    std::atomic<const char*> profile_name{nullptr};       // its name for RR7_PROFILE, which outlives it (null: not yet asked)
 };
+
+// The program's name as RR7_PROFILE's sampler has it: kept for ever, since a sample may name a program just gone.
+const char* profile_name(Program& p) {
+    if (const char* const name = p.profile_name.load(std::memory_order_acquire)) return name;
+    static std::mutex& mutex = *new std::mutex;
+    static std::set<std::string>& names = *new std::set<std::string>;
+    const std::lock_guard lock(mutex);
+    const char* const name = names.insert(p.image.name.empty() ? std::string("(no name)") : p.image.name).first->c_str();
+    p.profile_name.store(name, std::memory_order_release);
+    return name;
+}
 
 // The program's name's number in RR7_TRACE's table.
 uint32_t trace_name(Program& p) {
@@ -207,6 +226,24 @@ private:
 constexpr uint64_t kSpuUserEvent = 0xFFFFFFFF53505501ull;  // where a thread's own events say they come from
 constexpr uint32_t kJoinGroupExit = 1, kJoinAllThreadsExit = 2;
 
+// A program ends inside a hook, under its lifted functions' frames. Those hold nothing to be destroyed (registers, and
+// what an operation keeps for itself), so leaving them is a jump back to run_program, not an exception: an exception
+// walks every frame's unwinding data twice, some microseconds for every SPURS task of a frame. The hooks that end one
+// must hold nothing to be destroyed either by the time they do.
+#if defined(_WIN32)
+#define RR7_SET_ENDING(buffer) setjmp(buffer)
+#define RR7_JUMP_ENDING(buffer) longjmp(buffer, 1)
+#else
+// (Without the signal mask, which some systems' setjmp saves by a system call.)
+#define RR7_SET_ENDING(buffer) _setjmp(buffer)
+#define RR7_JUMP_ENDING(buffer) _longjmp(buffer, 1)
+#endif
+struct Ending {
+    std::jmp_buf back;
+    bool group = false;  // the program ends its thread's group, not only its thread
+    uint32_t status = 0;
+};
+
 struct Group;
 
 struct Thread {
@@ -234,6 +271,8 @@ struct Thread {
     bool reserved = false;
     uint32_t reserved_at = 0;
     std::array<uint8_t, 128> reserved_data{};
+
+    Ending ending;  // where its program ends, and how it did
 
     // A SPURS task (no group): how it was started.
     bool task = false;
@@ -321,12 +360,10 @@ std::mutex g_forbidden_mutex;  // (those adding)
 std::array<Forbidden, kMostForbidden> g_forbidden{};
 std::atomic<size_t> g_forbidden_count{0};
 
-struct ThreadExit {
-    uint32_t status;
-};
-struct GroupExit {
-    uint32_t status;
-};
+[[noreturn]] void end_program(Thread& t, bool group, uint32_t status) {
+    t.ending.group = group, t.ending.status = status;
+    RR7_JUMP_ENDING(t.ending.back);
+}
 
 Thread& self(Spu& s) { return *static_cast<Thread*>(s.owner); }
 
@@ -553,8 +590,8 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
         word = t.out_mailbox;
     }
     switch (code) {
-    case 0x101: throw GroupExit{word};
-    case 0x102: throw ThreadExit{word};
+    case 0x101: end_program(t, true, word);
+    case 0x102: end_program(t, false, word);
     case 0x110: {  // sys_spu_thread_receive_event: the queue's number is in the mailbox out; the answer comes in the mailbox in
         uint32_t queue = 0;
         {
@@ -592,7 +629,7 @@ void native_call(Spu& s, uint32_t target, uint32_t pc) {
     if (!t.task || target != kKernelEntry) halt(s, pc, "a branch through a register to an address that is not a function");
     const uint32_t call = s.r[3].w[0];
     switch (call) {
-    case 0: throw ThreadExit{0};
+    case 0: end_program(t, false, 0);
     case 2:
         spurs_task_wait_signal(t.setup);
         s.r[3] = SpuReg{};
@@ -627,6 +664,25 @@ void finish(Thread& t, uint32_t cause, uint32_t status) {
 
 void prepare(Thread& t);
 
+// Runs the thread's program until it ends (end_program). By itself, with no locals: nothing here is changed between the
+// two returns of setjmp.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4611)  // (setjmp and C++ objects: there are none in the frames it leaves; Ending)
+#endif
+void run_program(Thread& t) {
+    if (RR7_SET_ENDING(t.ending.back) != 0) return;
+#if defined(_WIN32)
+    // (Without a frame to unwind to, the system's longjmp only puts the registers back.)
+    reinterpret_cast<_JUMP_BUFFER*>(&t.ending.back)->Frame = 0;
+#endif
+    t.program->lifted->call(t.spu, t.program->image.entry, t.program->image.entry);
+    fatal("SPU thread %s: its program returned from its entry point", t.name.c_str());
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
+
 void run_thread(std::shared_ptr<Thread> thread) {
     Thread& t = *thread;
     set_current_thread(t.id);
@@ -646,31 +702,23 @@ void run_thread(std::shared_ptr<Thread> thread) {
     qilin::rt::spu::g_lanes_redone = 0;  // (counted again for this program: gather_redone)
     const Clock::time_point started = Clock::now();
     t.busy_since = started;
-    // (A task's time, from its start to its end, however it ends.)
-    struct Timed {
-        const Thread& t;
-        Clock::time_point started;
-        ~Timed() {
-            if (!t.task) return;
-            if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
-            gather_redone(t);
-            t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
-            t.program->runs.fetch_add(1, std::memory_order_relaxed);
-        }
-    } timed{t, started};
     if (t.task && trace::on()) trace::note(trace::Kind::TaskStart, trace_name(*t.program), t.setup.id);
-    try {
-        const uint32_t entry = t.program->image.entry;
-        t.program->lifted->call(t.spu, entry, entry);
-        fatal("SPU thread %s: its program returned from its entry point", t.name.c_str());
-    } catch (const ThreadExit& exit) {
-        finish(t, 0, exit.status);
-    } catch (const GroupExit& exit) {
-        // (The group's other threads go on until they exit themselves: a console ends them at once. The game's groups seen so far have one thread.)
-        if (t.task) fatal("SPURS task %s ends with the SPU thread group's exit (stop 0x101)", t.name.c_str());
-        if (t.group->size > 1) fatal("SPU thread %s ends its group of %u threads, which this runtime doesn't provide yet", t.name.c_str(), t.group->size);
-        finish(t, kJoinGroupExit, exit.status);
+    run_program(t);
+    if (t.task) {
+        if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
+        gather_redone(t);
+        t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
+        t.program->runs.fetch_add(1, std::memory_order_relaxed);
     }
+    const uint32_t status = t.ending.status;
+    if (!t.ending.group) {
+        finish(t, 0, status);
+        return;
+    }
+    // (The group's other threads go on until they exit themselves: a console ends them at once. The game's groups seen so far have one thread.)
+    if (t.task) fatal("SPURS task %s ends with the SPU thread group's exit (stop 0x101)", t.name.c_str());
+    if (t.group->size > 1) fatal("SPU thread %s ends its group of %u threads, which this runtime doesn't provide yet", t.name.c_str(), t.group->size);
+    finish(t, kJoinGroupExit, status);
 }
 
 // The host threads SPURS tasks run on. A task is handed to one waiting for work, or to a new one if none is (so every task
@@ -690,10 +738,13 @@ public:
             }
         }
         if (waiting) {
+            const uint64_t idle_us = since_ns(waiting->idle_since) / 1000;
+            g_task_idle[static_cast<size_t>(std::ranges::upper_bound(kIdleBelow, idle_us) - kIdleBelow.begin())].fetch_add(1, std::memory_order_relaxed);
             // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
             waiting->work.notify_one();
             return;
         }
+        g_task_hosts.fetch_add(1, std::memory_order_relaxed);
         GuestThread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
     }
 
@@ -701,11 +752,18 @@ private:
     struct Host {
         std::condition_variable work;
         std::shared_ptr<Thread> task;  // the one handed to it, until it takes it up
+        Clock::time_point idle_since{};  // (written before it is among those waiting)
+        std::atomic<const char*> program{nullptr};  // the one it runs, for RR7_PROFILE
     };
     void host(std::shared_ptr<Thread> task) {
-        Host self;
+        Host& self = *new Host;  // (its thread never ends)
+        const bool profiled = profile_asked();
+        if (profiled) profile_work_thread(self.program);
         for (;;) {
+            if (profiled) self.program.store(profile_name(*task->program), std::memory_order_relaxed);
             run_thread(std::move(task));
+            if (profiled) self.program.store(nullptr, std::memory_order_relaxed);
+            self.idle_since = Clock::now();
             std::unique_lock lock(mutex_);
             idle_.push_back(&self);
             self.work.wait(lock, [&] { return self.task != nullptr; });
@@ -1185,6 +1243,9 @@ void spu_report() {
     qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them, %.0f ms loading them on their own threads)", static_cast<unsigned long long>(g_tasks_started.load()),
                    static_cast<double>(g_task_setup_ns.load()) / 1e6, static_cast<double>(g_task_load_ns.load()) / 1e6);
     using ull = unsigned long long;
+    const auto idle = [](size_t i) { return ull{g_task_idle[i].load(std::memory_order_relaxed)}; };
+    qilin::rt::log("spu: %llu host threads for them; starts on one that had waited under %u us: %llu, under %u: %llu, under %u: %llu, under %u: %llu, longer: %llu",
+                   ull{g_task_hosts.load(std::memory_order_relaxed)}, kIdleBelow[0], idle(0), kIdleBelow[1], idle(1), kIdleBelow[2], idle(2), kIdleBelow[3], idle(3), idle(4));
     struct Times {
         std::string name;
         uint64_t runs, ns, redone;
@@ -1202,7 +1263,7 @@ void spu_report() {
         }
     }
     std::ranges::sort(top, std::ranges::greater{}, &Times::ns);
-    for (size_t i = 0; i < top.size() && i < 12; ++i)
+    for (size_t i = 0; i < top.size(); ++i)
         qilin::rt::log("spu: task %s: %llu runs, %.0f ms in all, %.3f ms each; %llu float lanes done again the exact way", top[i].name.c_str(), ull{top[i].runs},
                        static_cast<double>(top[i].ns) / 1e6, static_cast<double>(top[i].ns) / 1e6 / static_cast<double>(top[i].runs), ull{top[i].redone});
     for (const Times& t : redone) qilin::rt::log("spu: program %s: %llu float lanes done again the exact way", t.name.c_str(), ull{t.redone});

@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
@@ -142,6 +143,9 @@ void log_guest_threads();
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
+// The calling thread, which must never end, runs named work now and then (SPURS tasks): sampled while `work` names some,
+// its samples counted for that name with those of every other thread that ran it. `work` and its names live for ever.
+void profile_work_thread(const std::atomic<const char*>& work);
 void profile_flip(uint64_t flip);
 // RR7_PROFILE_HITCH=<ms> (kernel.cpp): each flip told (the RSX's thread, after profile_flip), and when it comes more than
 // <ms> after the one before, the guest threads' samples in the gap summed and logged.

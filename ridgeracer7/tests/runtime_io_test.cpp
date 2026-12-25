@@ -27,6 +27,7 @@
 
 #include "guest_thread.hpp"
 #include "kernel.hpp"
+#include "read_ahead.hpp"
 #include "renderer.hpp"
 #include "qilin/rt/report.hpp"
 
@@ -713,8 +714,138 @@ void log(const char* format, ...) {
 }
 }  // namespace qilin::rt
 
+// The archive read ahead of the game (read_ahead.hpp): the game's queue of packs found and followed, each read's bytes its
+// own, and nothing asked for past what the queue says.
+void read_ahead() {
+    using rr7::FileRange;
+    constexpr uint32_t kSector = 2048, kQueue = 0x20010, kProgram = 0x20000, kProgramSize = 0x10000, kTo = 0x40000;
+    const auto put = [](uint32_t at, uint32_t value) { rr7::store32(at, value); };
+    const auto request = [&](uint32_t at, uint32_t to, uint32_t sector, uint32_t sectors) {
+        std::memset(memory.data() + at, 0, 52);
+        put(at, 2), put(at + 8, to), put(at + 28, sector), put(at + 32, sectors);
+    };
+    const auto entry = [&](uint32_t i) { return kQueue + 52 + i * 52; };
+    // Three packs asked for, the queue wrapped round its end: the first under way.
+    request(kQueue, kTo, 100, 300);
+    request(entry(511), kTo, 100, 300), request(entry(0), kTo + 0x1000, 1000, 10), request(entry(1), kTo + 0x2000, 7, 1);
+    put(kQueue + 26676, 511), put(kQueue + 26680, 2);
+    constexpr int64_t kSize = int64_t{1100} * kSector;
+    const auto same = [](const std::vector<FileRange>& got, std::initializer_list<FileRange> wanted) {
+        return std::equal(got.begin(), got.end(), wanted.begin(), wanted.end(), [](const FileRange& a, const FileRange& b) { return a.at == b.at && a.end == b.end; });
+    };
+    rr7::ArchiveQueue queue;
+    queue.look_in({{0x1000, 64}, {kProgram, kProgramSize}});
+    std::vector<FileRange> out;
+    check(!queue.upcoming(memory.data(), kTo + 4, 100 * kSector, kSize, out) && !queue.found() && out.empty(), "a read the queue doesn't describe finds none");
+    check(!queue.upcoming(memory.data(), kTo, 101 * kSector, kSize, out) && !queue.found() && out.empty(), "nor does another place in the archive");
+    check(queue.upcoming(memory.data(), kTo, 100 * kSector, kSize, out) && queue.found(), "the queue is found by the read it describes");
+    check(same(out, {{100 * kSector, 400 * kSector}, {1000 * kSector, 1010 * kSector}, {7 * kSector, 8 * kSector}}), "the pack under way, then those waiting");
+    out.clear();
+    check(queue.upcoming(memory.data(), 0, 400 * kSector, kSize, out) && same(out, {{1000 * kSector, 1010 * kSector}, {7 * kSector, 8 * kSector}}),
+          "at the pack's end, those waiting only");
+    out.clear();
+    check(!queue.upcoming(memory.data(), 0, 401 * kSector, kSize, out) && out.empty(), "a read outside the pack under way isn't the queue's");
+    check(queue.upcoming(memory.data(), kTo, 100 * kSector, int64_t{1005} * kSector, out) && same(out, {{100 * kSector, 400 * kSector}, {7 * kSector, 8 * kSector}}),
+          "a pack past the file's end is left out");
+
+    // The packs by name, and a course's packs after its textures: a made-up table (36 bytes a pack) and its names.
+    {
+        std::vector<uint8_t> program(0x1000);
+        const std::pair<const char*, uint32_t> packs[] = {{"First", 3},     {"MainMenu4_Free", 5}, {"select_CAR_a_0_Free", 2}, {"Empty", 0},     {"A1N", 7},
+                                                          {"A1N_Tex_Free", 20}, {"A1N_Tex_1_Free", 4}, {"A1N_Mdl_Free", 9},    {"A1R", 1},      {"A1R_Tex_Free", 6},
+                                                          {"A1R_Mdl_Free", 2},  {"Result", 8}};
+        uint32_t name_at = 0x800, record = 0x104, sector = 0;
+        const auto big = [&](uint32_t at, uint32_t value) {
+            for (unsigned i = 0; i < 4; ++i) program[at + i] = static_cast<uint8_t>(value >> (24 - 8 * i));
+        };
+        for (const auto& [name, sectors] : packs) {
+            std::memcpy(program.data() + name_at, name, std::strlen(name) + 1);
+            big(record, 0x10000000 + name_at), big(record + 4, sector), big(record + 8, sectors << 16);
+            sector += sectors, record += 36, name_at += static_cast<uint32_t>(std::strlen(name)) + 1;
+        }
+        const rr7::PackOrder::Memory memories[] = {{0x10000000, program}};
+        rr7::PackOrder order;
+        check(!order.read(memories, int64_t{sector + 1} * kSector), "a table of another archive's size isn't this one's");
+        check(order.read(memories, int64_t{sector} * kSector), "the table of packs is found");
+        const auto packs_from = [&](int64_t place) {
+            std::vector<FileRange> with;
+            order.with(place, with);
+            return with;
+        };
+        check(order.front().at == 0 && order.front().end == 8 * kSector && same(order.always(), {{8 * kSector, 10 * kSector}, {59 * kSector, 67 * kSector}}),
+              "the start's packs, and what every race loads");
+        check(same(packs_from(17 * kSector), {{37 * kSector, 41 * kSector}, {41 * kSector, 50 * kSector}, {10 * kSector, 17 * kSector}}), "a course's other packs, its own last");
+        check(same(packs_from(50 * kSector - 1), {{10 * kSector, 17 * kSector}}), "after its model, its own only");
+        check(same(packs_from(51 * kSector), {{57 * kSector, 59 * kSector}, {50 * kSector, 51 * kSector}}), "a course without second textures");
+        check(packs_from(0).empty() && packs_from(10 * kSector).empty() && packs_from(60 * kSector).empty(), "nothing follows any other pack");
+    }
+
+    // The threads: every block of what is wanted once, none twice, nothing past the window or after the file is given up.
+    const auto folder = info.hdd / "PS3_GAME" / "USRDIR";
+    std::filesystem::create_directories(folder);
+    std::vector<uint8_t> bytes(static_cast<size_t>(kSize));
+    uint32_t seed = 1;
+    for (uint8_t& b : bytes) seed = seed * 1664525u + 1013904223u, b = static_cast<uint8_t>(seed >> 24);
+    {
+        std::ofstream output(folder / "RR7.DAT", std::ios::binary);
+        output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        check(output.good(), "write the made-up archive");
+    }
+    {
+        rr7::ReadAhead ahead;
+#ifdef _WIN32
+        std::FILE* const file = _wfopen((folder / "RR7.DAT").c_str(), L"rb");
+#else
+        std::FILE* const file = std::fopen((folder / "RR7.DAT").c_str(), "rb");
+#endif
+        check(file != nullptr, "open the made-up archive");
+        const auto again = rr7::ReadAhead::File::again(file);
+        check(again != nullptr, "open it again");
+        std::fclose(file);  // (what is read ahead has an opening of its own)
+        const FileRange most[] = {{1000, 1'500'000}, {1'600'000, 1'700'000}};
+        ahead.want(again, most, 1'549'000);
+        ahead.settle();
+        check(ahead.bytes() == 1'549'000, "as much as the window lets");
+        ahead.want(again, most, 1'549'000);
+        ahead.settle();
+        check(ahead.bytes() == 1'549'000, "what was read isn't read again");
+        const FileRange past[] = {{kSize - 1000, kSize + 1000}, {0, 1000}};
+        ahead.want(again, past, 1 << 20);
+        ahead.settle();
+        const uint64_t before = ahead.bytes();
+        check(before == 1'549'000 || before == 1'550'000, "a block past the end is a failed one, and counts for nothing");
+    }
+
+    // The game's own reads, with it on: the bytes of the file, whole and in pieces, and short at its end.
+    info.usrdir = folder;
+    rr7::prepare_read_ahead({}, {{kProgram, kProgramSize}}, nullptr, true);
+    const char path[] = "/app_home/RR7.DAT";
+    std::memcpy(memory.data() + 0x1000, path, sizeof path);
+    Cpu open;
+    open.r[3] = 0x1000, open.r[5] = 0x2000;
+    file_call("cellFsOpen")(open);
+    check(open.r[3] == rr7::kOk, "open the archive");
+    const uint32_t fd = rr7::load32(0x2000);
+    const auto read = [&](int64_t at, uint32_t size) {
+        Cpu seek;
+        seek.r[3] = fd, seek.r[4] = static_cast<uint64_t>(at);
+        file_call("cellFsLseek")(seek);
+        Cpu c;
+        c.r[3] = fd, c.r[4] = kTo, c.r[5] = size, c.r[6] = 0x2010;
+        file_call("cellFsRead")(c);
+        check(seek.r[3] == rr7::kOk && c.r[3] == rr7::kOk, "read the archive");
+        const uint64_t got = uint64_t{rr7::load32(0x2010)} << 32 | rr7::load32(0x2014);
+        check(got == std::min<uint64_t>(size, static_cast<uint64_t>(kSize - at)), "as many bytes as there are");
+        check(std::memcmp(memory.data() + kTo, bytes.data() + at, static_cast<size_t>(got)) == 0, "the file's own bytes");
+    };
+    read(100 * kSector, 300 * kSector);
+    read(1000 * kSector, 10 * kSector);
+    for (int64_t at = 0; at < kSize; at += 200'000) read(at, 200'000);
+    read(kSize - 100, 65536);
+    close_file(fd);
+}
 int main(int argc, char** argv) {
-    check(argc == 2, "select open, read-close, files, content, threads, stack or tty");
+    check(argc == 2, "select open, read-close, files, content, disc-retries, read-ahead, threads, stack or tty");
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     info.hdd = std::filesystem::temp_directory_path() / ("qilin-rr7-io-" + std::to_string(stamp));
     std::filesystem::create_directories(info.hdd);
@@ -726,10 +857,14 @@ int main(int argc, char** argv) {
     else if (mode == "files") file_semantics();
     else if (mode == "content") content();
     else if (mode == "disc-retries") disc_retries();
+    else if (mode == "read-ahead") read_ahead();
     else if (mode == "threads") threads();
     else if (mode == "stack") stack();
     else if (mode == "tty") tty();
     else check(false, "unknown test case");
-    std::filesystem::remove_all(info.hdd);
+    // (A block being read ahead keeps the archive open for as long as that takes.)
+    std::error_code busy;
+    for (int tries = 0; tries < 500 && (std::filesystem::remove_all(info.hdd, busy), busy); ++tries) std::this_thread::sleep_for(10ms);
+    check(!busy, "the test's folder goes: nothing holds a file of it");
     std::puts("runtime I/O regression passed");
 }

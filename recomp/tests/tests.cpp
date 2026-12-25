@@ -632,6 +632,35 @@ void test_self() {
     CHECK(has(error(make_self(elf_file, "crt0:")), "malformed"));
     CHECK(has(error(make_self(elf_file, ":p1")), "malformed"));
     for (size_t n = 0; n < file.size(); ++n) CHECK(!Self::parse(std::span(file).first(n)));
+    {
+        // Only its headers wanted: a large file's two ends are enough, and one with its section headers elsewhere is read whole.
+        namespace fs = std::filesystem;
+        const fs::path path = fs::temp_directory_path() / "qilin-rr7-self-test.bin";
+        const auto be64 = [&](size_t at) {
+            uint64_t value = 0;
+            for (size_t i = 0; i < 8; ++i) value = value << 8 | file[at + i];
+            return value;
+        };
+        const size_t sections = static_cast<size_t>(be64(0x40)), added = size_t{1} << 20;
+        for (const size_t place : {file.size() + added, file.size() + added / 2}) {
+            Bytes large = file;
+            large.resize(file.size() + added + 4 * 64);
+            std::copy_n(file.begin() + static_cast<std::ptrdiff_t>(sections), 4 * 64, large.begin() + static_cast<std::ptrdiff_t>(place));
+            put_be64(large, 0x40, place);
+            put_be64(large, 0x18, be64(0x18) + added + 4 * 64);
+            {
+                std::ofstream out(path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(large.data()), static_cast<std::streamsize>(large.size()));
+            }
+            const auto whole = Self::load(path), headers = Self::load(path, false);
+            CHECK(whole && headers && headers->sha256.empty() && headers->libraries.empty() && whole->libraries.size() == 3);
+            if (!whole || !headers) continue;
+            CHECK(headers->file_size == large.size() && differs_from(*headers, whole->elf).empty() && headers->segments.size() == kSegments);
+            CHECK(headers->elf.sections.size() == 4 && headers->elf.sections[1].address == kText && headers->elf.sections[3].size == whole->elf.sections[3].size);
+        }
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
 
     auto stamps = parse_sdk_stamps("libm:p102002libstdc++:p102002libm:p102002libsysutil_np_matching_int_stub_03:p102002");
     CHECK(stamps && stamps->size() == 3 && (*stamps)[0].objects == 2 && (*stamps)[1].name == "libstdc++" &&

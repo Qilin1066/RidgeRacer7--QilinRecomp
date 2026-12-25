@@ -56,6 +56,7 @@
 
 #include "kernel.hpp"
 #include "machine.hpp"
+#include "read_ahead.hpp"
 #include "title.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
@@ -99,6 +100,10 @@ struct Handle {
     std::unique_ptr<uint8_t[]> recent;
     int64_t recent_at = 0;
     size_t recent_size = 0;
+    std::shared_ptr<ReadAhead::File> ahead;  // a disc file's second opening, for what is read ahead of the game (read_on)
+    bool ahead_tried = false;
+    int64_t size = 0;       // with it: the file's
+    bool archive = false;   // RR7.DAT: the game's own queue says what comes next
     bool reserved = false;  // given to an open still making its file (outside the table's lock), not yet open
 };
 // A development aid: with RR7_FILES in the environment, every file opened and every read is logged.
@@ -436,18 +441,68 @@ int64_t read_at(std::FILE* file, uint8_t* to, size_t bytes, int64_t at) {
     return static_cast<int64_t>(got);
 }
 
-// Tells the host that these bytes are wanted soon, where it has a way to be told: it reads them in while this thread hands
-// on what it has. (Windows has none for a file that isn't mapped: its own read-ahead does this.)
-void read_soon([[maybe_unused]] std::FILE* file, [[maybe_unused]] int64_t at, [[maybe_unused]] uint64_t bytes) {
-    constexpr uint64_t kMost = 8u << 20;
-    bytes = std::min(bytes, kMost);
-#if defined(__APPLE__)
-    radvisory advice{};
-    advice.ra_offset = static_cast<off_t>(at), advice.ra_count = static_cast<int>(bytes);
-    (void)fcntl(fileno(file), F_RDADVISE, &advice);
-#elif defined(__linux__)
-    (void)posix_fadvise(fileno(file), static_cast<off_t>(at), static_cast<off_t>(bytes), POSIX_FADV_WILLNEED);
-#endif
+// ---- Reading ahead (read_ahead.hpp) ----
+//
+// Of the disc's files only: they don't change under the game. RR7_READ_AHEAD=0 leaves it out (a development aid: what it
+// gains).
+const bool g_read_ahead = [] {
+    const char* const asked = std::getenv("RR7_READ_AHEAD");
+    return !asked || std::strcmp(asked, "0") != 0;
+}();
+// (Never destroyed: the process ends with its threads running.)
+ReadAhead& read_ahead() {
+    static ReadAhead* const it = new ReadAhead;
+    return *it;
+}
+int64_t g_ahead_window = 16 << 20;  // how far ahead of the game its archive is read (prepare_read_ahead)
+// The game's queue of packs.
+std::mutex g_archive_queue_mutex;
+ArchiveQueue g_archive_queue;
+PackOrder g_pack_order;  // (read before the game runs, only looked at after)
+std::atomic<uint64_t> g_queue_said{0};  // reads whose followers the queue named
+
+// A read of `bytes` from `from` begins (`to`: where it goes), or has ended at `from` (`to` 0, `bytes` as long as it was):
+// what comes after its first piece is read ahead. In the archive that is the rest of the pack and the packs the game has
+// asked for already. Elsewhere, and where the queue says nothing, it is the rest of a long read, and as much again when
+// reads follow one another (a film, the music) or when one was as long as the loader ever makes them (there is more of
+// that pack).
+void read_on(Handle& h, uint32_t to, int64_t from, uint64_t bytes, bool follows) {
+    if (!g_read_ahead || !h.direct || !h.read_only) return;
+    constexpr int64_t kPiece = ReadAhead::kBlock, kLongest = 2 << 20;
+    constexpr uint64_t kWorthIt = 16 * 1024;  // (short reads aren't worth a second opening)
+    const int64_t length = static_cast<int64_t>(std::min<uint64_t>(bytes, uint64_t{1} << 32));
+    const bool more = length >= kLongest || (follows && bytes >= kWorthIt);
+    if (!h.archive && !more && !(to && length > kPiece)) return;
+    if (!h.ahead) {
+        if (h.ahead_tried) return;
+        h.ahead_tried = true;
+        int64_t seconds = 0;
+        if (!status_host(h.file, h.size, seconds)) return;
+        h.ahead = ReadAhead::File::again(h.file);
+        if (!h.ahead) return;
+    }
+    const int64_t begin = to ? from + std::min(length, kPiece) : from;
+    thread_local std::vector<FileRange> ranges;
+    ranges.clear();
+    int64_t window = g_ahead_window;
+    bool named = false;
+    if (h.archive) {
+        const std::lock_guard one(g_archive_queue_mutex);
+        named = g_archive_queue.upcoming(guest_memory(), to, from, h.size, ranges);
+    }
+    if (named) {
+        g_queue_said.fetch_add(1, std::memory_order_relaxed);
+        if (!ranges.empty() && ranges.front().at < begin && ranges.front().end >= begin) ranges.front().at = begin;
+        g_pack_order.with(to ? from : std::max<int64_t>(from - 1, 0), ranges);
+    } else {
+        int64_t end = to ? from + length : from;
+        // (To a block's edge, so that short reads one after another don't each ask for a little more.)
+        if (more) end = (end + std::clamp(length, kPiece, kLongest) + kPiece - 1) / kPiece * kPiece;
+        end = std::min(end, h.size);
+        if (begin < end) ranges.push_back({begin, end});
+        window = std::min(window, std::max<int64_t>(end - begin, 0));
+    }
+    read_ahead().want(h.ahead, ranges, window);
 }
 
 // The next `bytes` of a file read by position (Handle::direct), its place moved on: as read_at.
@@ -657,6 +712,7 @@ void cellFsOpen(Cpu& c) {
     h.writable = writing;
     h.read_only = where.read_only;
     h.direct = !writing;
+    h.archive = where.read_only && path.ends_with("/RR7.DAT");
     store32(out, fd);
     if (g_trace) qilin::rt::log("(files) open %s -> %u", path.c_str(), fd);
     c.r[3] = kOk;
@@ -677,6 +733,7 @@ void cellFsClose(Cpu& c) {
             return;
         }
         file = h.file;
+        if (h.ahead) read_ahead().forget(h.ahead);
         h = Handle{};
     }
     c.r[3] = std::fclose(file) ? file_error(errno) : kOk;
@@ -713,7 +770,8 @@ void cellFsRead(Cpu& c) {
     if (bytes > kShort && !for_long) for_long = std::make_unique_for_overwrite<uint8_t[]>(kLong);
     uint8_t* const staging = bytes > kShort ? for_long.get() : on_stack.data();
     const size_t most = bytes > kShort ? kLong : kShort;
-    if (h->direct && bytes > kLong) read_soon(file, h->at + static_cast<int64_t>(kLong), bytes - kLong);
+    const bool follows = h->direct && h->last_end == from;
+    if (bytes) read_on(*h, buffer, from, bytes, follows);
     size_t got = 0;
     uint64_t result = kOk;
     do {
@@ -740,9 +798,9 @@ void cellFsRead(Cpu& c) {
         if (read < wanted || result != kOk) break;
     } while (got < bytes);
     if (h->read_only && got && result == kOk) g_disc_retries.read(h->path, got, {});
-    if (h->direct && bytes >= 64 * 1024 && got == bytes) {
-        if (h->last_end == from) read_soon(file, h->at, bytes);  // (read on from the last: the next as long is likely)
+    if (h->direct && got && got == bytes) {
         h->last_end = h->at;
+        read_on(*h, 0, h->at, bytes, follows);
     }
     ++g_lock_stats.reads, g_lock_stats.read_bytes += got;
     g_lock_stats.read_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - reading).count());
@@ -1034,6 +1092,20 @@ void fs_report() {
                    ms(s.disk_ns.load()), ms(s.publish_ns.load()), static_cast<unsigned long long>(s.waits.load()), ms(s.wait_ns.load()), ms(s.worst_ns.load()),
                    s.worst_thread, s.worst_call, static_cast<unsigned long long>(s.worst_bytes), s.worst_lock, s.worst_ahead_thread, s.worst_ahead_call,
                    static_cast<unsigned long long>(s.worst_ahead_bytes));
+    qilin::rt::log("files: %llu MB read ahead of the game%s; its own queue of packs said what came next at %llu of its looks%s",
+                   static_cast<unsigned long long>(g_read_ahead ? read_ahead().bytes() >> 20 : 0), g_read_ahead ? "" : " (RR7_READ_AHEAD=0)",
+                   static_cast<unsigned long long>(g_queue_said.load()), g_archive_queue.found() ? "" : " (the queue wasn't found in its memory)");
+}
+
+void prepare_read_ahead(std::span<const PackOrder::Memory> program, std::vector<std::pair<uint32_t, uint32_t>> writable, std::FILE* archive, bool small) {
+    if (!g_read_ahead) return;
+    if (small) g_ahead_window = 4 << 20;
+    g_archive_queue.look_in(std::move(writable));
+    int64_t size = 0, seconds = 0;
+    if (!archive || !status_host(archive, size, seconds) || !g_pack_order.read(program, size)) return;
+    std::vector<FileRange> soon{g_pack_order.front()};
+    if (!small) std::ranges::copy(g_pack_order.always(), std::back_inserter(soon));
+    read_ahead().want(ReadAhead::File::again(archive), soon, small ? 12 << 20 : 128 << 20, true);
 }
 
 ContentFile find_content(const std::string& path) {

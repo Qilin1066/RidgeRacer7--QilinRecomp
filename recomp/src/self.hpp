@@ -51,7 +51,8 @@ struct Self {
 
     static bool is_self(std::span<const uint8_t> file);
     static std::expected<Self, std::string> parse(std::span<const uint8_t> file, bool hash = true);
-    // `hash` false: `sha256` left empty, for a caller that only compares the headers.
+    // `hash` false: `sha256` and `libraries` left empty, for a caller that only compares the headers. Then only the file's
+    // two ends are read, where they are.
     static std::expected<Self, std::string> load(const std::filesystem::path& path, bool hash = true);
 };
 

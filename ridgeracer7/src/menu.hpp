@@ -110,6 +110,10 @@ private:
     unsigned frames_wanted_ = 0;
     qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file worker's thread)
     uint64_t capture_last_frame_ms_ = 0, frames_shown_ = 0;
+    // The overlay drawn last was F3's frame times alone, and for which picture.
+    bool only_times_ = false;
+    uint64_t times_drawn_at_ = 0;
+    void overlay_use();
     bool capture_stuck_ = false;
     std::string banner_;
     uint64_t banner_until_ = 0;

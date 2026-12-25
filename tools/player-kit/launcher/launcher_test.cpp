@@ -971,9 +971,13 @@ void test_words() {
     const std::string identify = source(recompiler / "identify.cpp") + source(recompiler / "xiso.cpp");
     const bool xbox = identify.find("There's no default.xbe in this folder") != std::string::npos;
     code += identify;
+    // A PS3 game's downloadable content (content_check and content_unlock: Ridge Racer 7's recompiler), its words too.
+    const std::string content = source(recompiler / "content.cpp") + source(recompiler / "title.cpp");
+    const bool ps3_content = content.find("RPCS3 can unlock it for") != std::string::npos;
+    code += content;
 
     std::set<std::string> seen;
-    bool from_recompiler = false;
+    bool from_recompiler = false, from_content = false;
     // From the recompiler (identify) and game.txt, or with a number inside.
     const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
                                                   "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
@@ -1005,6 +1009,11 @@ void test_words() {
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
         if (from_recompiler && !xbox) continue;
+        if (english == "Unlock the music DLC with RPCS3") from_content = true;
+        const bool content_end = english.starts_with("Decrypt the files in RPCS3's own window");
+        const bool skip_content = from_content && !ps3_content;
+        from_content = from_content && !content_end;
+        if (skip_content) continue;
         static const std::regex place("\\{[0-9NT]\\}");
         const std::string whole = phrase.english;
         for (std::sregex_token_iterator it(whole.begin(), whole.end(), place, -1), end; it != end; ++it) {

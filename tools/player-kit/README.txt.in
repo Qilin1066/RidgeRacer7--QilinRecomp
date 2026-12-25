@@ -47,7 +47,11 @@ The music packs, stickers and events sold on the PlayStation Store are
 encrypted (.edat files), and this project can't decrypt them, so RPCS3
 does it, once. Install the content in RPCS3 as for playing it there
 (File > Install Packages/Raps/Edats: its .pkg, and its .rap licence if it
-came with one), then run, from a terminal:
+came with one). Then, once the game is built, the launcher says so when
+it finds such files still encrypted (in RPCS3, or copied into the game's
+own folder), and its button "Unlock the music DLC with RPCS3" does the
+rest with the RPCS3 that made EBOOT.elf, showing how many tracks are ready
+or why it couldn't. Or run, from a terminal:
 
   kit\qilin.exe dlc <your RPCS3 folder>
 

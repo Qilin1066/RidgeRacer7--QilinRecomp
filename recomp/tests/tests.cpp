@@ -1635,6 +1635,36 @@ void test_content() {
         CHECK(has(install(root / "files", root / "two"), "1 file(s) decrypted"));
         CHECK(!fs::exists(root / "two" / "game" / "BLJS10001" / "USRDIR" / "holiday.txt"));
         CHECK(has(install(root / "nothing", root / "four"), "No Ridge Racer 7 content"));
+        // The launcher's button (issue 9): the files copied into the port's own folder still encrypted, and the RPCS3 beside the
+        // game folder found from it (not the rpcs3 folder above, beside the folder holding the game folder, which would be
+        // found too); the .rap RPCS3 lacks is said before RPCS3 is started (no RPCS3 needed here).
+        const fs::path games = root / "shelf" / "games", disc = games / "RR7", port = root / "port" / "dev_hdd0";
+        write(disc / "PS3_GAME" / "PARAM.SFO", "sfo");
+        write(disc / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", "self");
+        CHECK(content_waiting(disc, port).empty());
+        const fs::path own = port / "game" / "BLJS10001" / "USRDIR";
+        write(own / "BGM0000000000003.nub.edat", header + "body");
+        CHECK(has(content_waiting(disc, port), "still encrypted: 1 file(s), 1 of them music"));
+        const auto unlocked = [&] {
+            try {
+                return unlock_content(disc, port, {});
+            } catch (const std::exception& e) {
+                return std::string("failed: ") + e.what();
+            }
+        };
+        const bool system_rpcs3 = !rpcs3_folders(disc, port).empty();  // (a computer's own, ~/.config/rpcs3: found too)
+        CHECK(system_rpcs3 || has(unlocked(), "failed: RPCS3 wasn't found"));
+        fs::create_directories(games / "RPCS3" / "dev_hdd0");
+        const auto folders = rpcs3_folders(disc, port);
+        CHECK(!folders.empty() && fs::equivalent(folders.front(), games / "RPCS3"));
+        write(port / "home" / "00000001" / "exdata" / "JP0700-BLJS10001_00-RIDGERACER7BGM01.rap", "licence");
+        const std::string no_rap = unlocked();
+        CHECK(has(no_rap, "failed: RPCS3 has no licence (.rap) for this pack (JP0700-BLJS10001_00-RIDGERACER7BGM01)") &&
+              has(no_rap, "only RPCS3 can use it"));
+        CHECK(fs::exists(own / "BGM0000000000003.nub.edat"));  // (the player's own file stays)
+        // Decrypted beside it already: nothing waits, and what is ready is said.
+        write(own / "BGM0000000000003.nub.edat.unedat", "track");
+        CHECK(content_waiting(disc, port).empty() && has(unlocked(), "Nothing to unlock: 1 music track(s), 0 sticker(s) and 0 event(s)"));
         fs::remove_all(root);
     }
 

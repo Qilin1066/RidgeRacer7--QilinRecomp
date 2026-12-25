@@ -749,6 +749,17 @@ int main(int argc, char** argv) {
         CHECK(error("texture_packs=../outside\n").starts_with("kit/game.txt says texture_packs = ../outside"));
         CHECK(error("companion=arcade/play.ps1\n").find("both or neither") != std::string::npos);
         CHECK(error("companion=arcade/play.exe\ncompanion_label=Play it\n").starts_with("kit/game.txt says companion = arcade/play.exe"));
+        // content_check, content_unlock and content_label: all three or none; {data} is the data folder, whole.
+        CHECK(error("content_check={qilin} dlc --check {input}\n").find("all three or none") != std::string::npos);
+        {
+            const auto content = with("content_check={qilin} dlc --check {input} --to {data}/dev_hdd0\ncontent_unlock={qilin} dlc --unlock {input}\n"
+                                      "content_label=Unlock it\n");
+            CHECK(content && content->content_label == "Unlock it" && content->content_unlock == "{qilin} dlc --unlock {input}");
+            if (content) {
+                const auto words = expand_command(*content, content->content_check, disc);
+                CHECK(words && words->size() == 6 && words->back() == show(fs::absolute(content->user)) + "/dev_hdd0");
+            }
+        }
         {
             put(top / "kit" / "game.txt", fixture_txt + "restarts=1\ntexture_packs=textures/load\ncompanion=arcade/play.ps1\ncompanion_label=Play it\n");
             const auto extras = load_kit(launcher);

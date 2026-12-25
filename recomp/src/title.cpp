@@ -475,7 +475,9 @@ ContentReport check_content(const fs::path& hdd) {
             ++(kind == ContentKind::music ? report.music : kind == ContentKind::sticker ? report.stickers : report.events);
         }
     }
-    const std::string fix = " Run  qilin dlc <your RPCS3 folder>  (qilin is in the download's kit folder), then start the game again.";
+    const std::string fix = " In the launcher, click Unlock the music DLC with RPCS3 (or run  qilin dlc <your RPCS3 folder>  from the download's kit "
+                            "folder), then start the game again.";
+    const std::string elsewhere_fix = " Run  qilin dlc <your RPCS3 folder>  (qilin is in the download's kit folder), then start the game again.";
     if (encrypted)
         report.problems.push_back(std::to_string(encrypted) + " downloadable content file(s) in " + utf8_path(right) +
                                   " are still encrypted, and only RPCS3 can decrypt them (copying the .edat and .rap files isn't enough): the game leaves "
@@ -487,7 +489,7 @@ ContentReport check_content(const fs::path& hdd) {
                                   "Install Packages/Raps/Edats), check that the content plays there, then run  qilin dlc <your RPCS3 folder>.");
     if (misplaced)
         report.problems.push_back(std::to_string(misplaced) + " downloadable content file(s) are in " + utf8_path(misplaced_in) +
-                                  ", where the game doesn't look: it reads only " + utf8_path(right) + "." + fix);
+                                  ", where the game doesn't look: it reads only " + utf8_path(right) + "." + elsewhere_fix);
     if (unknown)
         report.problems.push_back(std::to_string(unknown) + " .edat file(s) in " + utf8_path(right) + " (" + unknown_name +
                                   ") have names the game passes over: it takes BGM00000000000NN, STICKER0000000NN and EVENT000000000NN. Keep the "

@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Music packs in one step (#9): when the launcher finds the store's `.edat` files still encrypted, in RPCS3 or copied into the game's folder, it says so and offers **Unlock the music DLC with RPCS3**, which has your own RPCS3 (the one that made EBOOT.elf) decrypt them with its licence, shows each file as it goes, and then says how many tracks the game will offer, or why it couldn't, such as RPCS3 having no `.rap` licence for the pack. DISC 2: Net DISC can then be chosen at the next start.
+
 ### Fixed
 
 - A game that gets ahead of its SPU work no longer stops: on a slow or hot phone the course select piled up more than 32 SPU tasks at once and the game closed with "a 33rd task" (#42, "crashes only when not screen recording"). v0.17.7 made room for 128; now a new task waits for one of them to end instead of being refused, and the log says when that happens.

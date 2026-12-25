@@ -85,6 +85,11 @@ std::expected<std::vector<std::string>, std::string> expand_command(const Kit& k
         if (name == "input") return show(path_for_tools(input));
         if (name == "gen") return show(kit.work / "gen");
         if (name == "work") return show(kit.work);
+        if (name == "data") {
+            std::error_code ec;
+            const fs::path data = fs::absolute(kit.user, ec);  // (the recompiler runs in work/)
+            return show(ec ? kit.user : data);
+        }
         if (name.starts_with("tool:")) {
             const std::string_view tool = name.substr(5);
             if (!plain_name(tool)) return std::nullopt;
@@ -228,6 +233,11 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     if (k.companion.empty() != k.companion_label.empty()) return bad("has one of companion and companion_label (both or neither)");
     if (!k.companion.empty() && (!inside_relative(k.companion) || !k.companion.ends_with(".ps1")))
         return bad("says companion = " + k.companion + " (a .ps1 file inside kit/)");
+    k.content_check = get("content_check");
+    k.content_unlock = get("content_unlock");
+    k.content_label = get("content_label");
+    if (k.content_check.empty() != k.content_unlock.empty() || k.content_check.empty() != k.content_label.empty())
+        return bad("has some of content_check, content_unlock and content_label (all three or none)");
     k.texture_packs = portable_relative_path(get("texture_packs"));
     if (!k.texture_packs.empty() && !inside_relative(k.texture_packs))
         return bad("says texture_packs = " + k.texture_packs + " (a folder inside the game's data folder)");
@@ -359,6 +369,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     // Every command must expand now, not halfway through a build.
     std::vector<std::pair<std::string, std::string>> commands = {{"identify", k.identify}, {"run_args", "game " + k.run_args}};
     for (std::size_t i = 0; i < k.steps.size(); ++i) commands.emplace_back("step." + std::to_string(i + 1), k.steps[i]);
+    if (!k.content_check.empty()) {
+        commands.emplace_back("content_check", k.content_check);
+        commands.emplace_back("content_unlock", k.content_unlock);
+    }
     for (const auto& [key, text] : commands)
         if (const auto words = expand_command(k, text, "input"); !words) return bad("has a " + key + " that can't be used (" + words.error() + ")");
     // "Play on iPad"'s own build settings (NAME=value, placeholders and all).

@@ -50,6 +50,7 @@ Every project's recompiler implements it. The launcher runs `game.txt`'s `identi
 | `restarts` | `0` | `1`: exit status 5 is the game asking to be started again (a console's Reset): the launcher does so, with its window hidden, and gives up when it is asked three times within seconds of starting. The game gets `QILIN_LAUNCHED=1`, so it can leave the restart, and showing why it stopped, to the launcher. |
 | `texture_packs` | (none) | The folder in the data folder where the game reads the player's texture packs (`textures/load`). The window then has "Open texture packs folder", which makes it. |
 | `companion`, `companion_label` | (none) | Windows: a PowerShell script in `kit/` (`arcade/tools/play-arcade.ps1`) and the words of the button that opens it in a console of its own, for something else that comes with the download. It is given `-PauseOnError`. Without the file there is no button. |
+| `content_check`, `content_unlock`, `content_label` | (none) | All three or none; a download of one game. Content the player owns that the game can't use yet (Ridge Racer 7: the PlayStation Store's music packs, still encrypted). When the game is ready to play, `content_check` is run on the input (in `work/`, its output in `work/logs/content-check.txt`): a sentence it prints is shown, with the button `content_label` names under it; nothing printed, or an exit other than 0, shows nothing. The button runs `content_unlock` (Play waits meanwhile; `work/logs/content-unlock.txt`): its newest line is shown as it works, and its last as the result (exit 0: done, in green). The check is run again afterwards and after each game. |
 
 ### The data
 
@@ -103,6 +104,7 @@ The chosen file or folder is remembered in the data folder (`launcher-disc.txt`)
 | `{input}` | the player's file or folder |
 | `{gen}` | `work/gen` |
 | `{work}` | `work/` |
+| `{data}` | the game's data folder (its saves and settings), whole |
 | `{game:KEY}` | game.txt's own `KEY` (`{game:build}`) |
 | `{{`, `}}` | a brace |
 

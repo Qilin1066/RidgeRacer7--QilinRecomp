@@ -244,8 +244,10 @@ std::string decrypt_program(const fs::path& game, const ContentOptions& o) {
     return std::format("{}: made by RPCS3 from EBOOT.BIN, and checked against it.\n", utf8_path(target));
 }
 
-std::string install_content(const ContentOptions& o) {
-    const Source source = content_source(o.rpcs3);
+std::string install_content(const ContentOptions& o) { return install_content(o, {}, {}); }
+
+std::string install_content(const ContentOptions& o, const fs::path& from, const std::function<void(const std::string&)>& progress) {
+    const Source source = from.empty() ? content_source(o.rpcs3) : Source{from, from / "USRDIR"};
     fs::path hdd = o.hdd;
     if (hdd.empty()) {
         const fs::path data = user_data_folder();
@@ -283,6 +285,11 @@ std::string install_content(const ContentOptions& o) {
     }
     if (ec) fail(std::format("{} can't be read: {}", utf8_path(usrdir), ec.message()));
     std::ranges::sort(files);
+    // The port's own folder (its files copied in still encrypted): each is decrypted where it is, and kept.
+    std::error_code same_ec;
+    const bool in_place = fs::equivalent(usrdir, target / "USRDIR", same_ec);
+    const size_t edats = static_cast<size_t>(std::ranges::count_if(files, [](const fs::path& f) { return is_edat_name(utf8_path(f.filename())); }));
+    size_t edat_number = 0;
     fs::path program;
     size_t decrypted = 0, kept = 0;
     // What the content's own header says of its licence, for the message when RPCS3 can't decrypt a file (title.hpp's
@@ -318,6 +325,7 @@ std::string install_content(const ContentOptions& o) {
             if (!fs::exists(to, ec)) copy_to(file, to);
             continue;
         }
+        ++edat_number;
         fs::path plain = to;
         plain += std::string(kDecryptedSuffix);
         if (fs::exists(plain, ec) && check_plain(plain, file).empty()) {
@@ -333,17 +341,19 @@ std::string install_content(const ContentOptions& o) {
             copy_to(file, plain);
         } else {
             if (program.empty()) program = find_program(o);
+            if (progress) progress(std::format("Unlocking {} of {}: {}", edat_number, edats, utf8_path(file.filename())));
             fs::remove(plain, ec);
-            copy_to(file, to);
+            if (!in_place) copy_to(file, to);
             // (The encrypted copy goes whatever happens: left in the port's folder when RPCS3 couldn't be started, the game
-            // found it and stopped on an encrypted file, where without it the content is only absent.)
+            // found it and stopped on an encrypted file, where without it the content is only absent. One that was there
+            // to begin with is the player's own, and stays.)
             try {
                 run_decrypt(program, to);
             } catch (...) {
-                fs::remove(to, ec);
+                if (!in_place) fs::remove(to, ec);
                 throw;
             }
-            fs::remove(to, ec);
+            if (!in_place) fs::remove(to, ec);
         }
         if (const std::string problem = check_plain(plain, file); !problem.empty()) {
             fs::remove(plain, ec);
@@ -361,6 +371,133 @@ std::string install_content(const ContentOptions& o) {
         fail(std::format("{} holds no EDAT files: there is no downloadable content to install.", utf8_path(usrdir)));
     report += std::format("{} file(s) decrypted, {} there already, in {}\n", decrypted, kept, utf8_path(target));
     return report;
+}
+
+std::vector<fs::path> rpcs3_folders(const fs::path& game, const fs::path& hdd) {
+    GameFiles files;
+    if (auto found = find_game(game)) files = std::move(*found);
+    std::vector<fs::path> out;
+    for (const fs::path& flash : flash_candidates(files)) {
+        const fs::path folder = flash.parent_path();
+        std::error_code ec;
+        if (!fs::is_directory(folder / "dev_hdd0", ec)) continue;
+        // (This port's own data folder, which has a dev_hdd0 too: the one the launcher gives, and the usual one.)
+        if (fs::equivalent(folder, hdd.parent_path(), ec) || fs::equivalent(folder, user_data_folder(), ec)) continue;
+        if (std::ranges::any_of(out, [&](const fs::path& known) {
+                std::error_code same_ec;
+                return fs::equivalent(known, folder, same_ec);
+            }))
+            continue;  // (RPCS3 and rpcs3 beside the game, where names ignore case)
+        out.push_back(folder);
+    }
+    return out;
+}
+
+namespace {
+
+// The content files in `usrdir` (its own folder, not below) still encrypted and with no usable copy in the port's
+// `right` (its game folder's USRDIR): what the launcher's button would unlock.
+std::vector<fs::path> waiting_in(const fs::path& usrdir, const fs::path& right) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    for (fs::directory_iterator it(usrdir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec)) continue;
+        std::string name;
+        try {
+            name = utf8_path(it->path().filename());
+        } catch (const std::system_error&) {
+            continue;
+        }
+        if (!is_edat_name(name) || content_kind(name) == ContentKind::other) continue;
+        if (fs::exists(right / it->path().filename(), entry_ec) && content_readable(right / it->path().filename())) continue;
+        if (content_readable(it->path())) continue;  // (decrypted already: install_content copies it without RPCS3)
+        out.push_back(it->path());
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+struct Waiting {
+    fs::path rpcs3;               // RPCS3's folder that holds them; empty: they are in the port's own folder
+    fs::path from;                // the content's folder (PARAM.SFO and USRDIR)
+    std::vector<fs::path> files;  // still encrypted
+};
+
+// RPCS3's content first (what it installed from the .pkg, and its own .rap with it), then the port's own folder.
+Waiting find_waiting(const std::vector<fs::path>& folders, const fs::path& hdd) {
+    const fs::path own = hdd / "game" / std::string(kContentFolder);
+    for (const fs::path& rpcs3 : folders) {
+        Source source;
+        try {
+            source = content_source(rpcs3);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (source.folder.empty()) continue;
+        if (auto files = waiting_in(source.usrdir, own / "USRDIR"); !files.empty()) return {rpcs3, source.folder, std::move(files)};
+    }
+    if (auto files = waiting_in(own / "USRDIR", own / "USRDIR"); !files.empty()) return {{}, own, std::move(files)};
+    return {};
+}
+
+}  // namespace
+
+std::string content_waiting(const fs::path& game, const fs::path& hdd) {
+    const Waiting waiting = find_waiting(rpcs3_folders(game, hdd), hdd);
+    if (waiting.files.empty()) return {};
+    const size_t music = static_cast<size_t>(std::ranges::count_if(waiting.files, [](const fs::path& f) {
+        return content_kind(utf8_path(f.filename())) == ContentKind::music;
+    }));
+    return std::format("Downloadable content was found still encrypted: {} file(s), {} of them music for DISC 2: Net DISC. RPCS3 can unlock it for "
+                       "this game.",
+                       waiting.files.size(), music);
+}
+
+std::string unlock_content(const fs::path& game, const fs::path& hdd, const std::function<void(const std::string&)>& progress) {
+    const std::vector<fs::path> folders = rpcs3_folders(game, hdd);
+    const Waiting waiting = find_waiting(folders, hdd);
+    if (waiting.files.empty()) {
+        const ContentReport ready = check_content(hdd);
+        if (ready.music + ready.stickers + ready.events)
+            return std::format("Nothing to unlock: {} music track(s), {} sticker(s) and {} event(s) are ready already.", ready.music, ready.stickers,
+                               ready.events);
+        fail("No downloadable content was found, in RPCS3 or in this game's folder. Install the content's .pkg in RPCS3 first (File > Install "
+             "Packages/Raps/Edats), then try again.");
+    }
+    if (folders.empty())
+        fail("RPCS3 wasn't found. Unlocking needs the RPCS3 that made EBOOT.elf: put its folder beside your game folder, or run "
+             "qilin dlc <your RPCS3 folder> from the download's kit folder.");
+    // What RPCS3 would fail on, said before it is started 20 times: the licence the files' plain header names (title.hpp's
+    // edat_header: nothing decrypted). RPCS3's own folder is only read.
+    fs::path rpcs3 = waiting.rpcs3.empty() ? folders.front() : waiting.rpcs3;
+    if (const auto header = edat_header(waiting.files.front()); header && !header->content_id.empty()) {
+        if (header->licence == kEdatLicenceRap) {
+            fs::path rap;
+            for (const fs::path& f : waiting.rpcs3.empty() ? folders : std::vector<fs::path>{waiting.rpcs3})
+                if (rap = find_rap(f, header->content_id); !rap.empty()) {
+                    rpcs3 = f;
+                    break;
+                }
+            if (rap.empty()) {
+                std::string text = std::format("RPCS3 has no licence (.rap) for this pack ({}): install {}.rap in RPCS3 (File > Install "
+                                               "Packages/Raps/Edats), then try again.",
+                                               header->content_id, header->content_id);
+                if (const fs::path copied = find_rap(hdd, header->content_id); !copied.empty())
+                    text += std::format(" The copy in {} can't be used there: only RPCS3 can use it.", utf8_path(copied.parent_path()));
+                fail(text);
+            }
+        } else if (header->licence == kEdatLicenceFree) {
+            fail(std::format("This pack is free content ({}): RPCS3 asks for its key (a KLIC) as it decrypts, which can't be answered from "
+                             "here. Decrypt the files in RPCS3's own window (Utilities > Decrypt PS3 Binaries), leave the .unedat files "
+                             "beside the .edat files, then try again.",
+                             header->content_id));
+        }
+    }
+    (void)install_content(ContentOptions{rpcs3, {}, hdd}, waiting.from, progress);
+    const ContentReport ready = check_content(hdd);
+    return std::format("Done: {} music track(s), {} sticker(s) and {} event(s) can now be used. The game finds them the next time it starts.",
+                       ready.music, ready.stickers, ready.events);
 }
 
 }  // namespace qilin

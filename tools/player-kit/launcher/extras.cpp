@@ -540,6 +540,50 @@ std::expected<std::string, std::string> run_saves_command(const Kit& kit, std::v
     return std::unexpected(why.empty() ? describe_exit(*code) : why);
 }
 
+namespace {
+
+// A game.txt command (content_check, content_unlock) as build.cpp runs its steps: the program in the kit, run in work/,
+// all it prints to `name` in work/logs.
+std::expected<Command, std::string> content_command(const Kit& kit, std::string_view text, const fs::path& input, std::string_view name) {
+    const auto words = expand_command(kit, text, input);
+    if (!words) return std::unexpected(words.error());
+    fs::path exe = from_utf8(words->front());
+    if (exe.is_relative()) exe = kit.kit / exe;
+    const fs::path logs = kit.work / "logs";
+    std::error_code ec;
+    fs::create_directories(long_path(logs), ec);
+    return for_build(tool(exe, {words->begin() + 1, words->end()}, kit.work, logs / from_utf8(name)));
+}
+
+}  // namespace
+
+std::string content_note(const Kit& kit, const fs::path& input) {
+    if (kit.content_check.empty()) return {};
+    const auto command = content_command(kit, kit.content_check, input, "content-check.txt");
+    if (!command) return {};
+    const auto code = run(*command);
+    if (!code || *code != 0) return {};
+    return std::string(trim(tail(command->out, 1)));
+}
+
+ContentUnlock unlock_content(const Kit& kit, const fs::path& input, const std::function<void(const std::string&)>& progress) {
+    const auto command = content_command(kit, kit.content_unlock, input, "content-unlock.txt");
+    if (!command) return {false, "It can't be started: " + command.error() + "."};
+    std::string shown;
+    auto looked = std::chrono::steady_clock::now();
+    const auto code = run_until(*command, [&] {
+        if (const auto now = std::chrono::steady_clock::now(); progress && now - looked > std::chrono::milliseconds(250)) {
+            looked = now;
+            if (std::string line(trim(tail(command->out, 1))); !line.empty() && line != shown) progress(shown = std::move(line));
+        }
+        return false;
+    });
+    if (!code) return {false, "It can't be started: " + code.error() + "."};
+    std::string last(trim(tail(command->out, 1)));
+    if (last.empty()) last = "It ended with " + describe_exit(*code) + ".";
+    return {*code == 0, std::move(last)};
+}
+
 std::expected<void, std::string> remember_disc(const Kit& kit, const fs::path& disc) {
     {
         auto saved = write_file(kit.disc_file(), show(disc));

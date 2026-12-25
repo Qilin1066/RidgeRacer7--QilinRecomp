@@ -169,7 +169,7 @@ void write_line(const char* prefix, const char* format, std::va_list arguments) 
     std::call_once(started, [] {
         try {
             std::thread(writer).detach();
-        } catch (const std::system_error&) {
+        } catch (const std::exception&) {
             direct = true;
         }
         std::atexit(flush_at_exit);

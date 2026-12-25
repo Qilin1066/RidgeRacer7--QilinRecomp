@@ -752,6 +752,10 @@ void Cfg::run() {
         }
         if (!changed || rounds_ == 64) break;
     }
+    for (const auto& [start, f] : functions_)
+        for (const uint32_t a : f.insns)
+            if (const Insn in = insn(a); in.op == Op::b && !in.link_next(a))
+                if (const uint32_t to = in.branch_target(a); in.lk() || to < f.start || to >= f.bound) ++call_sites_[to];
 }
 
 // Can the function return to its caller, if the ones in `returning` are the functions that can? From its start and

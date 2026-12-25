@@ -48,6 +48,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "elf.hpp"
@@ -127,6 +128,11 @@ public:
     // The functions that never return to their caller: every path from their start and their landing pads ends in a
     // call of one that doesn't (sys_process_exit and sys_ppu_thread_exit to begin with), a trap, or a loop.
     const std::set<uint32_t>& no_return() const { return no_return_; }
+    // How many direct calls and tail calls (bl, b) of a function the program has.
+    uint32_t call_sites(uint32_t start) const {
+        const auto it = call_sites_.find(start);
+        return it == call_sites_.end() ? 0 : it->second;
+    }
     // A text report: counts, the system calls made, and everything that needs looking at.
     std::string summary() const;
     // The decoded word at a code address (invalid outside the code).
@@ -162,6 +168,7 @@ private:
     std::set<uint32_t> exit_stubs_;  // the stubs of the imports that end the process or the thread
     std::set<uint32_t> no_return_;   // found after each round, used by the next
     std::map<uint32_t, Function> functions_;
+    std::unordered_map<uint32_t, uint32_t> call_sites_;
     Coverage coverage_;
     int rounds_ = 0;
 };

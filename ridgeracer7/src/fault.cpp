@@ -249,6 +249,10 @@ void describe(const char* what, uintptr_t address, bool has_address) {
         // (The guard reserved past the 4 GiB, runtime/src/memory.cpp: an access that ran off the end of guest memory.)
         qilin::rt::crash_line("stopped: %s at %llu bytes past the end of the guest's 4 GiB of memory (thread %08x)", what,
                               static_cast<unsigned long long>(address - g_guest_base - (uint64_t{1} << 32)), current_thread());
+    else if (has_address && g_guest_base && address < g_guest_base && g_guest_base - address <= 0x10000)
+        // (The guard below it: an access through a null pointer with a negative displacement.)
+        qilin::rt::crash_line("stopped: %s at %llu bytes before the start of the guest's memory (thread %08x)", what,
+                              static_cast<unsigned long long>(g_guest_base - address), current_thread());
     else if (has_address)
         qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
     else

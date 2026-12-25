@@ -1,10 +1,12 @@
 #include "lift.hpp"
+#include "parallel.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bitset>
 #include <format>
 #include <map>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
@@ -26,7 +28,7 @@ uint64_t mask64(unsigned mb, unsigned me) {
     return mb <= me ? (from & to) : (from | to);
 }
 
-std::string hex64(uint64_t v) { return std::format("0x{:016X}ull", v); }
+std::string hex64(uint64_t v) { return v < 10 ? std::format("{}ull", v) : std::format("0x{:X}ull", v); }
 std::string hex32(uint32_t v) { return std::format("0x{:08X}u", v); }
 
 // " + 16ull" or " - 16ull": a signed constant added to a 64-bit value.
@@ -109,24 +111,81 @@ using Slots = std::bitset<kRegisterSlots>;
 // ---- what a callee reads and writes (register_effects) ----
 // Each function's own part, read off its lifted text as the lifter's dataflow reads it (assigned and used below): per
 // instruction, its pieces of text in order, each with what it reads and assigns, and its direct calls (and tail calls);
-// and whether anything in it reaches everything (a call through a register, a system call, a hook, a throw, a landing
-// pad). A call to a function gives its effects at that point; a return and a trap give nothing.
+// and its calls of what isn't known (through a register, a system call, a hook) and throws. A call to a function gives
+// its effects at that point; a trap gives nothing.
 struct FactEvent {
     Slots uses, defs;
     bool call = false;
     uint32_t callee = 0;
-    // For read_after_return only (register_effects reads none of these): the event is where the function leaves (a
-    // return or a trap, or with `call` a tail call), or a call or leave whose callee isn't known (`unknown`).
+    // The event is where the function leaves (a return or a trap, or with `call` a tail call), or a call or leave whose
+    // callee isn't known (`unknown`).
     bool leaves = false, unknown = false;
+    bool maybe = false;   // a call that may not happen
+    bool trap = false;    // a trap: doesn't come back
+    bool system = false;  // a system call: its number in r11
+    bool throws = false;  // __builtin_eh_return's epilogue, the pad's address in lr
+    int site = -1;        // the lifter's sync site there
 };
 struct FunctionFacts {
     uint32_t start = 0;
-    bool everything = false;
-    bool unread = false;  // a local declared that the text wasn't seen to read or write (everything for read_after_return too)
+    bool unread = false;   // a local declared that the text wasn't seen to read or write: taken to read and write everything
+    bool outside = true;   // LiftInput::called_from_outside
+    bool replaced = false; // LiftInput::native: the host's function may run instead, and write less
+    Slots entry;           // read before its first instruction
+    std::vector<size_t> pads;  // its landing pads' instructions
     std::vector<std::vector<FactEvent>> events;
     std::vector<std::vector<size_t>> succ;
     std::vector<uint32_t> callees;
 };
+
+// A backward pass over one function: what is read at each instruction's start before it is written, with the program's
+// effects at its calls and `after` read after its returns. `at_call(event, live)` sees each call and what is read after
+// it (after a tail call: `after`), growing from round to round. A call that may come back at a landing pad reads what
+// the pads do (`pads`); one that may not happen leaves everything as it was.
+struct Live {
+    std::vector<Slots> in;
+    Slots pads;
+};
+template <class AtCall>
+Live liveness(const FunctionFacts& f, const EffectsTable& table, const Slots& after, const AtCall& at_call) {
+    const size_t n = f.events.size();
+    Live out;
+    out.in.resize(n);
+    Slots thrown = table.pad_reads;  // (eh_return reads the stack pointer and the pad's address)
+    thrown.set(1).set(104);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t k = n; k-- > 0;) {
+            Slots live;
+            for (const size_t s : f.succ[k]) live |= out.in[s];
+            for (size_t i = f.events[k].size(); i-- > 0;) {
+                const FactEvent& ev = f.events[k][i];
+                if (ev.trap) continue;
+                if (ev.throws) {
+                    live |= thrown;
+                } else if (ev.call || ev.unknown) {
+                    const Slots next = ev.leaves ? after : live;
+                    at_call(ev, next);
+                    const auto known = ev.call ? table.find(ev.callee) : table.end();
+                    Slots reads = known != table.end() ? known->second.reads : table.unknown_reads;
+                    if (ev.call && known == table.end()) reads.set();  // (not lifted, or not one of the program's)
+                    if (ev.system) reads.set(11);
+                    if (!ev.leaves && !ev.maybe) live.reset();
+                    live |= reads | (known != table.end() ? next & ~known->second.always : next) | out.pads;
+                } else if (ev.leaves) {
+                    live |= after;
+                } else {
+                    live = (live & ~ev.defs) | ev.uses;
+                }
+            }
+            if (live != out.in[k]) out.in[k] = live, changed = true;
+        }
+        Slots pads = out.pads;
+        for (const size_t k : f.pads) pads |= out.in[k];
+        if (pads != out.pads) out.pads = pads, changed = true;
+    }
+    return out;
+}
 
 class Emitter {
 public:
@@ -148,19 +207,19 @@ public:
             if (labels_.contains(f_.insns[k].first)) body += std::format("L_{:08X}:\n", f_.insns[k].first);
             // A loop's head: guest memory read again each time round (another thread, an SPU or the RSX may change
             // it), and a loop that only reads memory is not one the compiler may take to end or drop.
-            if (loop_heads_.contains(f_.insns[k].first)) body += "std::atomic_signal_fence(std::memory_order_seq_cst);\n";
+            if (loop_heads_.contains(f_.insns[k].first)) body += "loop_fence();\n";
             for (const auto& [before, code] : f_.host_before)
                 if (before == f_.insns[k].first) body += code;
             body += text_[k];
         }
         body = expand(body);
         out.code = f_.landing_pads.empty() ? std::format("void {}(Cpu& c) {{\n{}{}}}\n", fn_name(f_.start), prologue(), body) : entered_at_pads(body);
-        if (f_.native_copy && f_.landing_pads.empty()) {
-            // (Its instructions as a body of their own, called only where the host's copy can't stand in.)
+        if (const NativeBody host = native(); host.function && f_.landing_pads.empty()) {
+            // (Its instructions as a body of their own, called only where the host's can't stand in.)
             const std::string name = fn_name(f_.start);
-            out.code = std::format("#include \"qilin/rt/native_calls.hpp\"\nstatic void {0}_lifted(Cpu& c) {{\n{1}{2}}}\n"
-                                   "void {0}(Cpu& c) {{\n{3}    if (!native_copy(c)) {0}_lifted(c);\n}}\n",
-                                   name, prologue(), body, f_.keep_pc ? std::format("    c.pc = 0x{:08X}u;\n", f_.start) : std::string());
+            out.code = std::format("{4}\nstatic void {0}_lifted(Cpu& c) {{\n{1}{2}}}\n"
+                                   "void {0}(Cpu& c) {{\n{3}    if (!{5}(c)) {0}_lifted(c);\n}}\n",
+                                   name, prologue(), body, f_.keep_pc ? std::format("    c.pc = 0x{:08X}u;\n", f_.start) : std::string(), host.include, host.function);
         }
         if (f_.rr7_camera_update)
             out.code.insert(0, "namespace rr7 { void update_camera_draw_distance(uint8_t*, uint32_t); }\n");
@@ -178,8 +237,22 @@ public:
     bool facts(FunctionFacts& out) {
         Lifted unused;
         if (!prepare(unused) || !cut()) return false;
+        collect(out);
+        return true;
+    }
+
+private:
+    NativeBody native() const { return f_.native_copy ? NativeBody{"#include \"qilin/rt/native_calls.hpp\"", "native_copy"} : f_.native; }
+
+    // cut()'s events as register_effects and read_after_return take them.
+    void collect(FunctionFacts& out) const {
         out.start = f_.start;
-        out.everything = !f_.landing_pads.empty();  // (a pad's body reads every register from the Cpu)
+        out.outside = f_.called_from_outside;
+        out.replaced = native().function != nullptr;
+        if (out.replaced) out.entry |= Slots(0x7F8);  // (the host's reads its arguments: r3 to r10)
+        if (f_.rr7_camera_update) out.entry.set(3);
+        if (!f_.landing_pads.empty()) out.entry.set(1);  // (run_with_landing_pads)
+        for (const uint32_t pad : f_.landing_pads) out.pads.push_back(index(pad));
         out.succ = succ_;
         out.events.resize(events_.size());
         Locals mentioned;
@@ -194,10 +267,14 @@ public:
                     if (e.reload) continue;
                     const Site& site = sites_[static_cast<size_t>(e.site)];
                     if (site.kind == Site::kFlush) continue;
-                    if (site.reach == Site::kAll) out.everything = true;
+                    fe.site = e.site;
                     fe.leaves = site.kind == Site::kLeave;
+                    fe.maybe = site.kind == Site::kCallIf;
+                    fe.trap = site.reach == Site::kTrap;
+                    fe.system = site.reach == Site::kSystem;
+                    fe.throws = site.reach == Site::kThrow;
                     if (site.reach != Site::kDirect) {
-                        fe.unknown = site.reach == Site::kAll;
+                        fe.unknown = site.reach != Site::kNothing && site.reach != Site::kTrap;
                         if (fe.leaves || fe.unknown) out.events[k].push_back(fe);
                         continue;
                     }
@@ -209,13 +286,46 @@ public:
             }
         // Every local the function declares must be one its text was seen to read or write: else the reading of the
         // text above has missed something, and the function is taken to read and write everything.
-        if ((declared() & ~mentioned).any()) out.everything = out.unread = true;
+        if ((declared() & ~mentioned).any()) out.unread = true;
         std::ranges::sort(out.callees);
         out.callees.erase(std::ranges::unique(out.callees).begin(), out.callees.end());
-        return true;
     }
 
-private:
+    // ---- small functions copied in (LiftInput::copies) ----
+    // The copy an address of `insns` lies in, or nullptr: the function's own code.
+    const InlineCopy* copy_of(uint32_t a) const {
+        if (a < kCopies) return nullptr;
+        const auto it = std::ranges::upper_bound(f_.copies, a, {}, &InlineCopy::at);
+        return &*std::prev(it);
+    }
+    // The copy that stands for the call (or tail call) at `a`, or nullptr.
+    const InlineCopy* copy_for(uint32_t a) const {
+        const auto it = calls_copied_.find(a);
+        return it == calls_copied_.end() ? nullptr : it->second;
+    }
+    // The guest's own address of an instruction.
+    uint32_t real(uint32_t a) const {
+        const InlineCopy* const c = copy_of(a);
+        return c ? a - c->at + c->of : a;
+    }
+    // Where a branch at `a` goes: an instruction of the same body (`inside`, an address of `insns`), or a function.
+    struct Target {
+        uint32_t to;
+        bool inside;
+    };
+    Target goes_to(uint32_t a, const Insn& in) const {
+        const InlineCopy* const c = copy_of(a);
+        const uint32_t t = in.branch_target(real(a));
+        if (!c) return {t, present_.contains(t)};
+        if (in.lk()) return {t, false};  // (a call, of the copied function itself perhaps: of the function, not the copy)
+        return t >= c->of && t - c->of < c->size && present_.contains(t - c->of + c->at) ? Target{t - c->of + c->at, true} : Target{t, false};
+    }
+    // The label a return at `a` goes to, in a copy whose call was not a tail call; or 0.
+    uint32_t goes_back(uint32_t a) const {
+        const InlineCopy* const c = copy_of(a);
+        return c ? c->back : 0;
+    }
+
     // The function's text, with placeholders: false (and why in `out`) if it isn't lifted.
     bool prepare(Lifted& out) {
         for (const auto& [a, in] : f_.insns) {
@@ -226,12 +336,17 @@ private:
                 return false;
             }
         }
+        for (const InlineCopy& c : f_.copies) {
+            calls_copied_[c.call] = &c;
+            labels_.insert(c.at);
+            if (c.back) labels_.insert(c.back);
+        }
         // Labels: every branch target inside the function, every switch target, every landing pad.
         for (const auto& [a, in] : f_.insns) {
             if ((in.op == Op::b || in.op == Op::bc) && !in.lk()) {
-                const uint32_t t = in.branch_target(a);
-                if (present_.contains(t)) labels_.insert(t);
-                if (present_.contains(t) && t <= a) loop_heads_.insert(t);
+                const Target t = goes_to(a, in);
+                if (t.inside) labels_.insert(t.to);
+                if (t.inside && t.to <= a && !counted_loop(t.to, a)) loop_heads_.insert(t.to);
             }
             if (const auto it = tables_.find(a); it != tables_.end())
                 for (const uint32_t t : it->second->targets) {
@@ -262,7 +377,7 @@ private:
                 return false;
             }
             if (f_.keep_pc && (line.find("read") != std::string::npos || line.find("write") != std::string::npos))
-                line = std::format("    c.pc = 0x{:08X}u;{}\n", a, f_.keep_registers ? " " + site(Site::kFlush) : std::string()) + line;
+                line = std::format("    c.pc = 0x{:08X}u;{}\n", real(a), f_.keep_registers ? " " + site(Site::kFlush) : std::string()) + line;
             const bool last = k + 1 == f_.insns.size();
             const uint32_t next = last ? 0 : f_.insns[k + 1].first;
             if (!terminator(in) && !tables_.contains(a) && (last || next != a + 4)) {
@@ -297,6 +412,20 @@ private:
                            "static void {0}_pad(Cpu& c, uint32_t pad) {{\n{1}    switch (pad) {{{2} default: c.hooks->trap(c, {5}, \"not a landing pad\"); return; }}\n{3}}}\n"
                            "void {0}(Cpu& c) {{\n    static constexpr uint32_t kPads[] = {{{4}}};\n    run_with_landing_pads(c, &{0}_start, &{0}_pad, kPads);\n}}\n",
                            name, prologue(), enter, body, pads, hex32(f_.start));
+    }
+
+    // Is the branch at `a` back to `head` one that counts CTR down, with nothing between that sets CTR, calls or leaves
+    // by a call? Then the loop ends whatever memory holds, so nothing in it waits for another thread, and its loads
+    // need not be made again each time round.
+    bool counted_loop(uint32_t head, uint32_t a) const {
+        const Insn* const latch = at(a);
+        if (!latch || latch->op != Op::bc || (latch->rd() & 4) || latch->lk()) return false;
+        for (auto it = std::ranges::lower_bound(f_.insns, head, {}, &std::pair<uint32_t, Insn>::first); it != f_.insns.end() && it->first <= a; ++it) {
+            const Insn& in = it->second;
+            const bool branch = in.op == Op::b || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr;
+            if ((branch && in.lk()) || in.op == Op::sc || (in.op == Op::mtspr && in.spr() == kCtr) || in.op == Op::bcctr) return false;
+        }
+        return true;
     }
 
     // The instruction at `a`, if the function has one there.
@@ -383,8 +512,8 @@ private:
             kFlush,   // written back, and the function goes on (--registers: before each memory access)
         } kind;
         // What runs there: nothing of the guest's (a return; a trap, which doesn't come back), a lifted function by its
-        // address, or anything at all (a call through a register, a system call, a hook, a throw).
-        enum Reach : uint8_t { kNothing, kDirect, kAll } reach = kAll;
+        // address, or anything at all (a call through a register; a system call, which reads r11 too; a hook; a throw).
+        enum Reach : uint8_t { kNothing, kTrap, kDirect, kAll, kSystem, kThrow } reach = kAll;
         uint32_t callee = 0;
     };
     // What each condition-register bit's reaching definitions are, as the dataflow carries them.
@@ -406,8 +535,8 @@ private:
     }
     // A call's sync site: the write-back before it and what is read again after it. `callee` is the lifted function
     // called, or 0 for anything else (a call through a register, a system call, a hook).
-    std::pair<std::string, std::string> call_site(bool conditional, uint32_t callee = 0) {
-        std::string out = site(conditional ? Site::kCallIf : Site::kCall, callee ? Site::kDirect : Site::kAll, callee);
+    std::pair<std::string, std::string> call_site(bool conditional, uint32_t callee = 0, Site::Reach unknown = Site::kAll) {
+        std::string out = site(conditional ? Site::kCallIf : Site::kCall, callee ? Site::kDirect : unknown, callee);
         return {std::move(out), std::format("@L{}@", sites_.size() - 1)};
     }
     // Notes the current instruction's definition of condition-register bits, of a kind a later read can fold; the
@@ -570,11 +699,17 @@ private:
             const auto& [a, in] = f_.insns[k];
             if (const auto it = tables_.find(a); it != tables_.end()) {
                 for (const uint32_t t : it->second->targets) succ[k].push_back(index(t));
+            } else if (const InlineCopy* const copy = copy_for(a)) {
+                succ[k].push_back(index(copy->at));
             } else {
                 if (!terminator(in) && k + 1 < n && f_.insns[k + 1].first == a + 4) succ[k].push_back(k + 1);
-                if ((in.op == Op::b || in.op == Op::bc) && !in.lk() && present_.contains(in.branch_target(a))) succ[k].push_back(index(in.branch_target(a)));
+                const bool branch = in.op == Op::b || in.op == Op::bc, leaves = in.op == Op::bclr || in.op == Op::bcctr;
+                if (branch && !in.lk() && goes_to(a, in).inside) succ[k].push_back(index(goes_to(a, in).to));
+                else if ((branch || leaves) && !in.lk() && goes_back(a)) succ[k].push_back(index(goes_back(a)));
             }
             const std::string_view t = text_[k];
+            for (const auto& [before, code] : f_.host_before)  // (what the host's code there reads is read)
+                if (before == a) events[k].push_back({-1, assigned(code), used(code)});
             size_t from = 0;
             for (size_t p = 0; (p = t.find('@', p)) != std::string_view::npos;) {
                 const size_t end = t.find('@', p + 1);
@@ -591,33 +726,55 @@ private:
             }
             events[k].push_back({-1, assigned(t.substr(from)), used(t.substr(from))});
             assigns[k] = assigned(t);
+            for (const auto& [before, code] : f_.host_before)
+                if (before == a) assigns[k] |= assigned(code);
         }
         return true;
     }
 
-    // The callee's effects at a call site, where they are known (register_effects): what is written back before it
-    // (what the callee may read or write: what it may write and doesn't must be in the Cpu too, since the local is
-    // read again after it) and what is read again after it (what it may write; with SO, every CR field, whose lazy
-    // forms take SO from its local). Elsewhere, everything.
+    // What each sync site writes back and reads again, by what is known of the whole program (register_effects):
+    // - before a call, what the callee may read, and of what it may write and what is read after it before being written
+    //   (`live`), all but what it always writes: a register it may write and on some path doesn't must be in the Cpu,
+    //   since the local is read again after the call; one nobody reads after it needn't be;
+    // - after it, what it may write (with SO, every CR field, whose lazy forms take SO from its local);
+    // - at a return, what any caller may read before writing it.
+    // What the callee neither reads nor writes stays in the local, still to be written back. In a function with landing
+    // pads, a call may come back at one: what the pads read is in the Cpu before each. Where nothing is known, everything.
     void site_masks() {
         Locals all;
         all.set();
         site_write_.assign(sites_.size(), all);
         site_read_.assign(sites_.size(), all);
         if (!f_.effects || f_.keep_registers) return;
+        FunctionFacts facts;
+        collect(facts);
+        if (facts.unread) return;
+        const auto self = f_.effects->find(f_.start);
+        const Locals after = self == f_.effects->end() ? all : self->second.after;
+        std::vector<Locals> live(sites_.size());
+        const Locals pads = liveness(facts, *f_.effects, after, [&](const FactEvent& ev, const Locals& next) { live[static_cast<size_t>(ev.site)] |= next; }).pads;
         Locals fields;
         for (unsigned n = 0; n < 8; ++n) fields.set(kCrAt + n);
         for (size_t i = 0; i < sites_.size(); ++i) {
             const Site& site = sites_[i];
-            if ((site.kind != Site::kCall && site.kind != Site::kCallIf) || site.reach != Site::kDirect) continue;
-            const auto it = f_.effects->find(site.callee);
-            if (it == f_.effects->end()) continue;
-            const Locals reads = it->second.reads;
-            Locals writes = it->second.writes;
-            if (writes[kSoAt]) writes |= fields;
-            site_write_[i] = reads | writes;
-            site_read_[i] = writes;
-            narrowed_ += (reads | writes) != all;
+            if (site.kind == Site::kFlush || site.reach == Site::kTrap || site.reach == Site::kThrow) continue;
+            if (site.reach == Site::kNothing) {
+                site_write_[i] = after;
+                continue;
+            }
+            const auto known = site.reach == Site::kDirect ? f_.effects->find(site.callee) : f_.effects->end();
+            if (site.reach == Site::kDirect && known == f_.effects->end()) continue;
+            RegisterEffects callee = known != f_.effects->end() ? known->second : RegisterEffects{f_.effects->unknown_reads, all, {}, {}};
+            if (site.reach == Site::kSystem) callee.reads.set(11);
+            if (site.kind == Site::kLeave) {
+                site_write_[i] = callee.reads | (after & ~callee.always) | pads;
+                narrowed_ += site_write_[i] != all;
+                continue;
+            }
+            if (callee.writes[kSoAt]) callee.writes |= fields;
+            site_write_[i] = callee.reads | (live[i] & callee.writes & ~callee.always) | pads;
+            site_read_[i] = callee.writes;
+            narrowed_ += site_write_[i] != all;
         }
     }
 
@@ -661,7 +818,9 @@ private:
                     // After a call: what was written back is in the Cpu, what is read again is the Cpu's; the rest
                     // (neither read nor written by the callee) is as it was. A call that may not happen changes nothing.
                     const Site::Kind kind = sites_[site].kind;
-                    if (kind == Site::kCall || kind == Site::kFlush) cur &= ~site_write_[site];
+                    // (What the callee may write is read again, so it is the Cpu's even where nothing needed it written back.)
+                    if (kind == Site::kCall) cur &= ~(site_write_[site] | site_read_[site]);
+                    if (kind == Site::kFlush) cur.reset();
                 }
                 std::array<Fold, 32> fold = fold_in[k];
                 for (unsigned field = 0; field < 8; ++field)
@@ -952,14 +1111,41 @@ private:
         return c;
     }
 
-    // A transfer to `target` that leaves the function: a tail call.
-    bool tail_to(uint32_t target, std::string& out) {
-        if (!f_.is_function || !f_.is_function(target)) {
-            error_ = std::format("branch to {:08X}, which is neither in the function nor a function", target);
+    // A transfer at `pc` to `to` that leaves the function: a tail call. In a copy, a call that goes on after the copy's.
+    bool tail_to(uint32_t pc, uint32_t to, bool conditional, std::string& out) {
+        if (!f_.is_function || !f_.is_function(to)) {
+            error_ = std::format("branch to {:08X}, which is neither in the function nor a function", to);
             return false;
         }
-        out = std::format("{} {}(c); return;", site(Site::kLeave, Site::kDirect, target), fn_name(target));
+        if (const uint32_t label = goes_back(pc)) {
+            const auto [out_s, in_s] = call_site(conditional, to);
+            out = std::format("{} {}(c); {} goto L_{:08X};", out_s, fn_name(to), in_s, label);
+        } else {
+            out = std::format("{} {}(c); return;", site(Site::kLeave, Site::kDirect, to), fn_name(to));
+        }
         return true;
+    }
+    // A return: in a copy, to after its call.
+    std::string give_back(uint32_t pc) {
+        if (const uint32_t label = goes_back(pc)) return std::format("goto L_{:08X};", label);
+        return site(Site::kLeave, Site::kNothing) + " return;";
+    }
+
+    // The low word of register `x` rotated left by n and masked, m's upper half zero: as a shift where the mask leaves
+    // nothing that came round. (The general form, rot32, repeats the word in both halves.)
+    static std::string rotate32(const std::string& x, unsigned n, uint64_t m) {
+        if (m >> 32) return std::format("rot32({}, {}u) & {}", x, n, hex64(m));
+        if (n == 0) return std::format("{} & {}", x, hex64(m));
+        if ((m & ((uint64_t{1} << n) - 1)) == 0) return std::format("({} << {}) & {}", x, n, hex64(m));
+        if (m >> n == 0) return std::format("({} >> {}) & {}", x, 32 - n, hex64(m));
+        return std::format("rotw({}, {}u) & {}", x, n, hex64(m));
+    }
+    static std::string rotate64(const std::string& x, unsigned n, uint64_t m) {
+        if (n == 0) return m == ~uint64_t{0} ? x : std::format("{} & {}", x, hex64(m));
+        const uint64_t low = (uint64_t{1} << n) - 1;  // the bits that came round from the top
+        if ((m & low) == 0) return m == ~low ? std::format("{} << {}", x, n) : std::format("({} << {}) & {}", x, n, hex64(m));
+        if ((m & ~low) == 0) return m == low ? std::format("{} >> {}", x, 64 - n) : std::format("({} >> {}) & {}", x, 64 - n, hex64(m));
+        return m == ~uint64_t{0} ? std::format("std::rotl({}, {})", x, n) : std::format("std::rotl({}, {}) & {}", x, n, hex64(m));
     }
 
     // One bit of the condition register, as 0 or 1.
@@ -987,6 +1173,17 @@ private:
         const auto ea_x = [&] { return a ? std::format("{} + {}", R(a), R(b)) : R(b); };
         const auto addr = [](const std::string& ea) { return std::format("static_cast<uint32_t>({})", ea); };
         // Loads: `wrap` turns what was read into the register's value ("{}" is the read).
+        // With a displacement (_d), the base register and the displacement apart: cpu.hpp's read32(m, base, disp).
+        const auto place = [&](int32_t disp) { return a ? std::format("{}, {}", R(a), disp) : addr(imm64(disp)); };
+        const auto moved = [&](int32_t disp) { return std::format("{0} = {0}{1};", R(a), plus(disp)); };
+        const auto load_d = [&](const char* read, int32_t disp, bool update, const char* wrap = "$") {
+            const std::string value = fill(wrap, std::format("{}({}, {})", read, mem(), place(disp)));
+            line(update ? std::format("{} = {}; {}", R(d), value, moved(disp)) : std::format("{} = {};", R(d), value));
+        };
+        const auto store_d = [&](const char* write, int32_t disp, bool update) {
+            const std::string s = std::format("{}({}, {}, {});", write, mem(), place(disp), R(d));
+            line(update ? s + " " + moved(disp) : s);
+        };
         const auto load = [&](const char* read, const std::string& ea, bool update, const char* wrap = "$") {
             if (update) {
                 line(std::format("{{ const uint64_t ea = {}; {} = {}; {} = ea; }}", ea, R(d),
@@ -1019,9 +1216,9 @@ private:
                              saves(kBool, d, "bit != 0u")));
         };
         const auto trap = [&](const std::string& x, const std::string& y) {
-            const std::string leave = site(Site::kLeave, Site::kNothing);  // (a trap doesn't come back)
-            if (d == 31) line(std::format("{} c.hooks->trap(c, {}, \"trap\"); return;", leave, hex32(pc)));
-            else line(std::format("if (trap_on({}u, {}, {})) {{ {} c.hooks->trap(c, {}, \"trap\"); return; }}", d, x, y, leave, hex32(pc)));
+            const std::string leave = site(Site::kLeave, Site::kTrap);  // (a trap doesn't come back)
+            if (d == 31) line(std::format("{} c.hooks->trap(c, {}, \"trap\"); return;", leave, hex32(real(pc))));
+            else line(std::format("if (trap_on({}u, {}, {})) {{ {} c.hooks->trap(c, {}, \"trap\"); return; }}", d, x, y, leave, hex32(real(pc))));
         };
         // Floating-point loads, stores and operations: the helpers are cpu.hpp's fp:: functions.
         const auto fload = [&](const char* read, const std::string& ea, bool update, const char* wrap) {
@@ -1031,6 +1228,14 @@ private:
         const auto fstore = [&](const char* write, const std::string& ea, bool update, const char* wrap) {
             if (update) line(std::format("{{ const uint64_t ea = {}; {}({}, static_cast<uint32_t>(ea), {}); {} = ea; }}", ea, write, mem(), fill(wrap, F(d)), R(a)));
             else line(std::format("{}({}, {}, {});", write, mem(), addr(ea), fill(wrap, F(d))));
+        };
+        const auto fload_d = [&](const char* read, int32_t disp, bool update, const char* wrap) {
+            const std::string s = std::format("{} = {};", F(d), fill(wrap, std::format("{}({}, {})", read, mem(), place(disp))));
+            line(update ? s + " " + moved(disp) : s);
+        };
+        const auto fstore_d = [&](const char* write, int32_t disp, bool update, const char* wrap) {
+            const std::string s = std::format("{}({}, {}, {});", write, mem(), place(disp), fill(wrap, F(d)));
+            line(update ? s + " " + moved(disp) : s);
         };
         const auto fp1 = [&](const char* fn) { line(std::format("{} = fp::{}({});", F(d), fn, F(b))); };
         const auto fp2 = [&](const char* fn, unsigned x, unsigned y) { line(std::format("{} = fp::{}({}, {});", F(d), fn, F(x), F(y))); };
@@ -1045,10 +1250,14 @@ private:
         const auto s64 = [&](unsigned n) { return std::format("static_cast<int64_t>({})", R(n)); };
         const auto u32 = [&](unsigned n) { return std::format("static_cast<uint32_t>({})", R(n)); };
 
+        if (const InlineCopy* const copy = copy_for(pc)) {
+            line(in.lk() ? std::format("{} = {}; goto L_{:08X};", LR(), hex64(real(pc) + 4), copy->at) : std::format("goto L_{:08X};", copy->at));
+            return true;
+        }
         if (in.link_next(pc)) {
             std::string pre;
             if (in.op == Op::bc && !(in.rd() & 4)) pre = std::format("{} -= 1ull; ", CTR());
-            line(std::format("{}{} = {};", pre, LR(), hex64(pc + 4)));
+            line(std::format("{}{} = {};", pre, LR(), hex64(real(pc) + 4)));
             return true;
         }
 
@@ -1070,7 +1279,7 @@ private:
                 const std::string by = R(a == 1 ? b : a);
                 LR();  // (synced for eh_return, which reads the pad from it)
                 ++eh_returns_;
-                line(std::format("{0} = {0} + {1}; if ({1} != 0ull) {{ {2} eh_return(c); }}", R(1), by, site(Site::kLeave)));
+                line(std::format("{0} = {0} + {1}; if ({1} != 0ull) {{ {2} eh_return(c); }}", R(1), by, site(Site::kLeave, Site::kThrow)));
                 return true;
             }
             result(d, std::format("{} + {}", R(a), R(b)));
@@ -1141,19 +1350,19 @@ private:
         case Op::cntlzd: result(a, std::format("static_cast<uint64_t>(std::countl_zero({}))", R(d))); return true;
 
         // ---------------------------------------------------------------- rotate and shift
-        case Op::rlwinm: result(a, std::format("rot32({}, {}u) & {}", R(d), b, hex64(mask64(in.mb() + 32, in.me() + 32)))); return true;
+        case Op::rlwinm: result(a, rotate32(R(d), b, mask64(in.mb() + 32, in.me() + 32))); return true;
         case Op::rlwnm: result(a, std::format("rot32({}, static_cast<unsigned>({})) & {}", R(d), R(b), hex64(mask64(in.mb() + 32, in.me() + 32)))); return true;
         case Op::rlwimi: {
             const uint64_t m = mask64(in.mb() + 32, in.me() + 32);
-            result(a, std::format("(rot32({}, {}u) & {}) | ({} & {})", R(d), b, hex64(m), R(a), hex64(~m)));
+            result(a, std::format("({}) | ({} & {})", rotate32(R(d), b, m), R(a), hex64(~m)));
             return true;
         }
-        case Op::rldicl: result(a, std::format("std::rotl({}, {}) & {}", R(d), in.sh6(), hex64(mask64(in.mb6(), 63)))); return true;
-        case Op::rldicr: result(a, std::format("std::rotl({}, {}) & {}", R(d), in.sh6(), hex64(mask64(0, in.mb6())))); return true;
-        case Op::rldic: result(a, std::format("std::rotl({}, {}) & {}", R(d), in.sh6(), hex64(mask64(in.mb6(), 63 - in.sh6())))); return true;
+        case Op::rldicl: result(a, rotate64(R(d), in.sh6(), mask64(in.mb6(), 63))); return true;
+        case Op::rldicr: result(a, rotate64(R(d), in.sh6(), mask64(0, in.mb6()))); return true;
+        case Op::rldic: result(a, rotate64(R(d), in.sh6(), mask64(in.mb6(), 63 - in.sh6()))); return true;
         case Op::rldimi: {
             const uint64_t m = mask64(in.mb6(), 63 - in.sh6());
-            result(a, std::format("(std::rotl({}, {}) & {}) | ({} & {})", R(d), in.sh6(), hex64(m), R(a), hex64(~m)));
+            result(a, std::format("({}) | ({} & {})", rotate64(R(d), in.sh6(), m), R(a), hex64(~m)));
             return true;
         }
         case Op::rldcl: result(a, std::format("std::rotl({}, static_cast<int>({} & 63u)) & {}", R(d), R(b), hex64(mask64(in.mb6(), 63)))); return true;
@@ -1197,27 +1406,27 @@ private:
         case Op::crorc: cr_logic("$ | ~#"); return true;
 
         // ---------------------------------------------------------------- loads
-        case Op::lbz: load("read8", ea_d(in.simm()), false); return true;
-        case Op::lbzu: load("read8", ea_d(in.simm()), true); return true;
+        case Op::lbz: load_d("read8", in.simm(), false); return true;
+        case Op::lbzu: load_d("read8", in.simm(), true); return true;
         case Op::lbzx: load("read8", ea_x(), false); return true;
         case Op::lbzux: load("read8", ea_x(), true); return true;
-        case Op::lhz: load("read16", ea_d(in.simm()), false); return true;
-        case Op::lhzu: load("read16", ea_d(in.simm()), true); return true;
+        case Op::lhz: load_d("read16", in.simm(), false); return true;
+        case Op::lhzu: load_d("read16", in.simm(), true); return true;
         case Op::lhzx: load("read16", ea_x(), false); return true;
         case Op::lhzux: load("read16", ea_x(), true); return true;
-        case Op::lha: load("read16", ea_d(in.simm()), false, kSext16); return true;
-        case Op::lhau: load("read16", ea_d(in.simm()), true, kSext16); return true;
+        case Op::lha: load_d("read16", in.simm(), false, kSext16); return true;
+        case Op::lhau: load_d("read16", in.simm(), true, kSext16); return true;
         case Op::lhax: load("read16", ea_x(), false, kSext16); return true;
         case Op::lhaux: load("read16", ea_x(), true, kSext16); return true;
-        case Op::lwz: load("read32", ea_d(in.simm()), false); return true;
-        case Op::lwzu: load("read32", ea_d(in.simm()), true); return true;
+        case Op::lwz: load_d("read32", in.simm(), false); return true;
+        case Op::lwzu: load_d("read32", in.simm(), true); return true;
         case Op::lwzx: load("read32", ea_x(), false); return true;
         case Op::lwzux: load("read32", ea_x(), true); return true;
-        case Op::lwa: load("read32", ea_d(in.ds()), false, kSext32); return true;
+        case Op::lwa: load_d("read32", in.ds(), false, kSext32); return true;
         case Op::lwax: load("read32", ea_x(), false, kSext32); return true;
         case Op::lwaux: load("read32", ea_x(), true, kSext32); return true;
-        case Op::ld: load("read64", ea_d(in.ds()), false); return true;
-        case Op::ldu: load("read64", ea_d(in.ds()), true); return true;
+        case Op::ld: load_d("read64", in.ds(), false); return true;
+        case Op::ldu: load_d("read64", in.ds(), true); return true;
         case Op::ldx: load("read64", ea_x(), false); return true;
         case Op::ldux: load("read64", ea_x(), true); return true;
         case Op::lhbrx: load("read16", ea_x(), false, "uint64_t{std::byteswap(static_cast<uint16_t>($))}"); return true;
@@ -1225,20 +1434,20 @@ private:
         case Op::ldbrx: load("read64", ea_x(), false, kSwap64); return true;
 
         // ---------------------------------------------------------------- stores
-        case Op::stb: store("write8", ea_d(in.simm()), false); return true;
-        case Op::stbu: store("write8", ea_d(in.simm()), true); return true;
+        case Op::stb: store_d("write8", in.simm(), false); return true;
+        case Op::stbu: store_d("write8", in.simm(), true); return true;
         case Op::stbx: store("write8", ea_x(), false); return true;
         case Op::stbux: store("write8", ea_x(), true); return true;
-        case Op::sth: store("write16", ea_d(in.simm()), false); return true;
-        case Op::sthu: store("write16", ea_d(in.simm()), true); return true;
+        case Op::sth: store_d("write16", in.simm(), false); return true;
+        case Op::sthu: store_d("write16", in.simm(), true); return true;
         case Op::sthx: store("write16", ea_x(), false); return true;
         case Op::sthux: store("write16", ea_x(), true); return true;
-        case Op::stw: store("write32", ea_d(in.simm()), false); return true;
-        case Op::stwu: store("write32", ea_d(in.simm()), true); return true;
+        case Op::stw: store_d("write32", in.simm(), false); return true;
+        case Op::stwu: store_d("write32", in.simm(), true); return true;
         case Op::stwx: store("write32", ea_x(), false); return true;
         case Op::stwux: store("write32", ea_x(), true); return true;
-        case Op::std: store("write64", ea_d(in.ds()), false); return true;
-        case Op::stdu: store("write64", ea_d(in.ds()), true); return true;
+        case Op::std: store_d("write64", in.ds(), false); return true;
+        case Op::stdu: store_d("write64", in.ds(), true); return true;
         case Op::stdx: store("write64", ea_x(), false); return true;
         case Op::stdux: store("write64", ea_x(), true); return true;
         case Op::sthbrx: store("write16", ea_x(), false, kSwap16); return true;
@@ -1247,22 +1456,22 @@ private:
 
         // ---------------------------------------------------------------- floating point (cpu.hpp's fp::)
         case Op::lfs:
-            fload(std::ranges::find(f_.rr7_distance_loads, pc) != f_.rr7_distance_loads.end() ? "rr7::read_draw_distance" : "read32",
-                  ea_d(in.simm()), false, "fp::load_single($)");
+            if (std::ranges::find(f_.rr7_distance_loads, pc) != f_.rr7_distance_loads.end()) fload("rr7::read_draw_distance", ea_d(in.simm()), false, "fp::load_single($)");
+            else fload_d("read32", in.simm(), false, "fp::load_single($)");
             return true;
-        case Op::lfsu: fload("read32", ea_d(in.simm()), true, "fp::load_single($)"); return true;
+        case Op::lfsu: fload_d("read32", in.simm(), true, "fp::load_single($)"); return true;
         case Op::lfsx: fload("read32", ea_x(), false, "fp::load_single($)"); return true;
         case Op::lfsux: fload("read32", ea_x(), true, "fp::load_single($)"); return true;
-        case Op::lfd: fload("read64", ea_d(in.simm()), false, "fp::from_bits($)"); return true;
-        case Op::lfdu: fload("read64", ea_d(in.simm()), true, "fp::from_bits($)"); return true;
+        case Op::lfd: fload_d("read64", in.simm(), false, "fp::from_bits($)"); return true;
+        case Op::lfdu: fload_d("read64", in.simm(), true, "fp::from_bits($)"); return true;
         case Op::lfdx: fload("read64", ea_x(), false, "fp::from_bits($)"); return true;
         case Op::lfdux: fload("read64", ea_x(), true, "fp::from_bits($)"); return true;
-        case Op::stfs: fstore("write32", ea_d(in.simm()), false, "fp::store_single($)"); return true;
-        case Op::stfsu: fstore("write32", ea_d(in.simm()), true, "fp::store_single($)"); return true;
+        case Op::stfs: fstore_d("write32", in.simm(), false, "fp::store_single($)"); return true;
+        case Op::stfsu: fstore_d("write32", in.simm(), true, "fp::store_single($)"); return true;
         case Op::stfsx: fstore("write32", ea_x(), false, "fp::store_single($)"); return true;
         case Op::stfsux: fstore("write32", ea_x(), true, "fp::store_single($)"); return true;
-        case Op::stfd: fstore("write64", ea_d(in.simm()), false, "fp::bits($)"); return true;
-        case Op::stfdu: fstore("write64", ea_d(in.simm()), true, "fp::bits($)"); return true;
+        case Op::stfd: fstore_d("write64", in.simm(), false, "fp::bits($)"); return true;
+        case Op::stfdu: fstore_d("write64", in.simm(), true, "fp::bits($)"); return true;
         case Op::stfdx: fstore("write64", ea_x(), false, "fp::bits($)"); return true;
         case Op::stfdux: fstore("write64", ea_x(), true, "fp::bits($)"); return true;
         case Op::stfiwx: fstore("write32", ea_x(), false, "fp::bits($)"); return true;  // the low word of the register's bits
@@ -1274,7 +1483,7 @@ private:
         case Op::mtfsf:
         {
             const auto [out_s, in_s] = call_site(true);
-            line(std::format("c.fpscr = fpscr_fields(c.fpscr, {}u, {}); if (c.fpscr & 0xFFu) {{ {} c.hooks->fpscr_mode(c, {}); {} }}", in.fm(), F(b), out_s, hex32(pc), in_s));
+            line(std::format("c.fpscr = fpscr_fields(c.fpscr, {}u, {}); if (c.fpscr & 0xFFu) {{ {} c.hooks->fpscr_mode(c, {}); {} }}", in.fm(), F(b), out_s, hex32(real(pc)), in_s));
         }
             return true;
         case Op::fneg: fp1("fneg"); return true;
@@ -1361,10 +1570,10 @@ private:
         // game's stores past them, and an ARM host's memory reorders them too. sync: a full fence; lwsync and eieio
         // (which orders stores, as the game uses it): acquire and release, a compiler barrier on x86; isync: acquire.
         case Op::sync:
-            line(in.ls() == 1 ? "std::atomic_thread_fence(std::memory_order_acq_rel);  // lwsync" : "std::atomic_thread_fence(std::memory_order_seq_cst);  // sync");
+            line(in.ls() == 1 ? "fence_ordered();  // lwsync" : "fence_full();  // sync");
             return true;
-        case Op::eieio: line("std::atomic_thread_fence(std::memory_order_acq_rel);  // eieio"); return true;
-        case Op::isync: line("std::atomic_thread_fence(std::memory_order_acquire);  // isync"); return true;
+        case Op::eieio: line("fence_ordered();  // eieio"); return true;
+        case Op::isync: line("fence_acquire();  // isync"); return true;
 
         // ---------------------------------------------------------------- nothing to do on a host
         case Op::dcbt: case Op::dcbtst: case Op::dcbst: case Op::dcbf: case Op::icbi:
@@ -1377,8 +1586,8 @@ private:
         case Op::td: trap(s64(a), s64(b)); return true;
         case Op::tdi: trap(s64(a), std::format("{}", in.simm())); return true;
         case Op::sc: {
-            const auto [out_s, in_s] = call_site(false);
-            line(std::format("{} c.hooks->system_call(c, {}); {}", out_s, hex32(pc), in_s));
+            const auto [out_s, in_s] = call_site(false, 0, Site::kSystem);
+            line(std::format("{} c.hooks->system_call(c, {}); {}", out_s, hex32(real(pc)), in_s));
             return true;
         }
         case Op::mftb:  // the whole time base, or (register 269) its upper half
@@ -1387,27 +1596,27 @@ private:
 
         // ---------------------------------------------------------------- branches
         case Op::b: {
-            const uint32_t t = in.branch_target(pc);
+            const auto [t, inside] = goes_to(pc, in);
             if (in.lk()) {
                 if (!f_.is_function || !f_.is_function(t)) {
                     error_ = std::format("call to {:08X}, which is not a function", t);
                     return false;
                 }
                 const auto [out_s, in_s] = call_site(false, t);
-                line(std::format("{} = {}; {} {}(c); {}", LR(), hex64(pc + 4), out_s, fn_name(t), in_s));
+                line(std::format("{} = {}; {} {}(c); {}", LR(), hex64(real(pc) + 4), out_s, fn_name(t), in_s));
                 return true;
             }
-            if (present_.contains(t)) {
+            if (inside) {
                 line(std::format("goto L_{:08X};", t));
                 return true;
             }
             std::string s;
-            if (!tail_to(t, s)) return false;
+            if (!tail_to(pc, t, false, s)) return false;
             line(s);
             return true;
         }
         case Op::bc: {
-            const uint32_t t = in.branch_target(pc);
+            const auto [t, inside] = goes_to(pc, in);
             std::string pre;
             const std::string cond = condition(in, pre);
             if (in.lk()) {
@@ -1416,13 +1625,13 @@ private:
                     return false;
                 }
                 const auto [out_s, in_s] = call_site(cond != "true", t);
-                line(cond == "true" ? std::format("{}{} = {}; {} {}(c); {}", pre, LR(), hex64(pc + 4), out_s, fn_name(t), in_s)
-                                    : std::format("{}{} = {}; if ({}) {{ {} {}(c); {} }}", pre, LR(), hex64(pc + 4), cond, out_s, fn_name(t), in_s));
+                line(cond == "true" ? std::format("{}{} = {}; {} {}(c); {}", pre, LR(), hex64(real(pc) + 4), out_s, fn_name(t), in_s)
+                                    : std::format("{}{} = {}; if ({}) {{ {} {}(c); {} }}", pre, LR(), hex64(real(pc) + 4), cond, out_s, fn_name(t), in_s));
                 return true;
             }
             std::string go;
-            if (present_.contains(t)) go = std::format("goto L_{:08X};", t);
-            else if (!tail_to(t, go)) return false;
+            if (inside) go = std::format("goto L_{:08X};", t);
+            else if (!tail_to(pc, t, cond != "true", go)) return false;
             line(cond == "true" ? pre + go : std::format("{}if ({}) {{ {} }}", pre, cond, go));
             return true;
         }
@@ -1431,14 +1640,14 @@ private:
             const std::string cond = condition(in, pre);
             if (in.lk()) {  // a call through LR
                 const auto [out_s, in_s] = call_site(cond != "true");
-                line(cond == "true" ? std::format("{}{{ const uint64_t to = {}; {} = {}; {} c.hooks->call(c, static_cast<uint32_t>(to) & ~3u); {} }}", pre, LR(), LR(),
-                                                  hex64(pc + 4), out_s, in_s)
-                                    : std::format("{}{{ const uint64_t to = {}; {} = {}; if ({}) {{ {} c.hooks->call(c, static_cast<uint32_t>(to) & ~3u); {} }} }}", pre,
-                                                  LR(), LR(), hex64(pc + 4), cond, out_s, in_s));
+                line(cond == "true" ? std::format("{}{{ const uint64_t to = {}; {} = {}; {} call_through(c, static_cast<uint32_t>(to) & ~3u); {} }}", pre, LR(), LR(),
+                                                  hex64(real(pc) + 4), out_s, in_s)
+                                    : std::format("{}{{ const uint64_t to = {}; {} = {}; if ({}) {{ {} call_through(c, static_cast<uint32_t>(to) & ~3u); {} }} }}", pre,
+                                                  LR(), LR(), hex64(real(pc) + 4), cond, out_s, in_s));
                 return true;
             }
-            const std::string leave = site(Site::kLeave, Site::kNothing);
-            line(cond == "true" ? std::format("{}{} return;", pre, leave) : std::format("{}if ({}) {{ {} return; }}", pre, cond, leave));
+            const std::string go = give_back(pc);
+            line(cond == "true" ? pre + go : std::format("{}if ({}) {{ {} }}", pre, cond, go));
             return true;
         }
         case Op::bcctr: {
@@ -1446,8 +1655,8 @@ private:
             const std::string cond = condition(in, pre);
             if (in.lk()) {
                 const auto [out_s, in_s] = call_site(cond != "true");
-                line(cond == "true" ? std::format("{}{} = {}; {} c.hooks->call(c, static_cast<uint32_t>({}) & ~3u); {}", pre, LR(), hex64(pc + 4), out_s, CTR(), in_s)
-                                    : std::format("{}{} = {}; if ({}) {{ {} c.hooks->call(c, static_cast<uint32_t>({}) & ~3u); {} }}", pre, LR(), hex64(pc + 4), cond,
+                line(cond == "true" ? std::format("{}{} = {}; {} call_through(c, static_cast<uint32_t>({}) & ~3u); {}", pre, LR(), hex64(real(pc) + 4), out_s, CTR(), in_s)
+                                    : std::format("{}{} = {}; if ({}) {{ {} call_through(c, static_cast<uint32_t>({}) & ~3u); {} }}", pre, LR(), hex64(real(pc) + 4), cond,
                                                   out_s, CTR(), in_s));
                 return true;
             }
@@ -1462,13 +1671,19 @@ private:
                     }
                     s += std::format(" case {}: goto L_{:08X};", hex32(t), t);
                 }
-                s += std::format(" default: {} c.hooks->trap(c, {}, \"a switch jumped outside its table\"); return; }}", site(Site::kLeave, Site::kNothing), hex32(pc));
+                s += std::format(" default: {} c.hooks->trap(c, {}, \"a switch jumped outside its table\"); return; }}", site(Site::kLeave, Site::kTrap), hex32(pc));
                 line(s);
                 return true;
             }
+            if (const uint32_t label = goes_back(pc)) {  // in a copy: a call through CTR, then on after the copy's own
+                const auto [out_s, in_s] = call_site(cond != "true");
+                const std::string go = std::format("{} call_through(c, static_cast<uint32_t>({}) & ~3u); {} goto L_{:08X};", out_s, CTR(), in_s, label);
+                line(cond == "true" ? pre + go : std::format("{}if ({}) {{ {} }}", pre, cond, go));
+                return true;
+            }
             const std::string leave = site(Site::kLeave);
-            line(cond == "true" ? std::format("{}{} c.hooks->call(c, static_cast<uint32_t>({}) & ~3u); return;", pre, leave, CTR())
-                                : std::format("{}if ({}) {{ {} c.hooks->call(c, static_cast<uint32_t>({}) & ~3u); return; }}", pre, cond, leave, CTR()));
+            line(cond == "true" ? std::format("{}{} call_through(c, static_cast<uint32_t>({}) & ~3u); return;", pre, leave, CTR())
+                                : std::format("{}if ({}) {{ {} call_through(c, static_cast<uint32_t>({}) & ~3u); return; }}", pre, cond, leave, CTR()));
             return true;
         }
         default:
@@ -1503,6 +1718,7 @@ private:
     size_t k_ = 0;                                // the instruction being emitted
     std::set<uint32_t> present_, labels_, loop_heads_;
     std::map<uint32_t, const JumpTable*> tables_;
+    std::map<uint32_t, const InlineCopy*> calls_copied_;  // the calls that copies stand for
     std::set<unsigned> gprs_, crs_, fprs_, vrs_;
     std::set<std::string> specials_;
     std::string error_;
@@ -1513,85 +1729,208 @@ private:
 
 Lifted lift(const LiftInput& f) { return Emitter(f).run(); }
 
-// The effects, from each function's own part (Emitter::facts) and its callees' effects, to a fixed point: least, so
-// that a recursion adds only what its other paths read or write. What a function may write: all it assigns, and all
-// its callees may write. What it may read before writing: a backward pass over its instructions, from its returns,
-// where each piece of text reads what it uses after killing what it assigns, and each call reads what the callee may
-// read (a callee's writes may not happen, so they kill nothing).
-EffectsTable register_effects(const std::vector<LiftInput>& functions) {
-    std::vector<FunctionFacts> facts;
-    facts.reserve(functions.size());
-    for (const LiftInput& f : functions) {
+std::bitset<kRegisterSlots> abi_after_return() {
+    // The registers it keeps, r1, r2, r13-r31, f14-f31, v20-v31 and CR2-CR4, and the results the runtime reads: r3, f1.
+    Slots s;
+    s.set(1).set(2).set(3).set(32 + 1).set(96 + 2).set(96 + 3).set(96 + 4);
+    for (unsigned r = 13; r < 32; ++r) s.set(r);
+    for (unsigned r = 14; r < 32; ++r) s.set(32 + r);
+    for (unsigned r = 20; r < 32; ++r) s.set(64 + r);
+    return s;
+}
+
+namespace {
+
+// Each function's own part, of those that lift, in their order; read on every processor.
+std::vector<std::pair<const LiftInput*, FunctionFacts>> own_facts(const std::vector<LiftInput>& functions) {
+    std::vector<std::optional<FunctionFacts>> read(functions.size());
+    for_each_index(functions.size(), [&](size_t i) {
         FunctionFacts one;
-        if (Emitter(f).facts(one)) facts.push_back(std::move(one));
-    }
-    EffectsTable table;
-    std::unordered_map<uint32_t, size_t> at;
-    for (size_t i = 0; i < facts.size(); ++i) {
-        table[facts[i].start] = {};
-        at[facts[i].start] = i;
-    }
+        if (Emitter(functions[i]).facts(one)) read[i] = std::move(one);
+    });
+    std::vector<std::pair<const LiftInput*, FunctionFacts>> out;
+    out.reserve(functions.size());
+    for (size_t i = 0; i < functions.size(); ++i)
+        if (read[i]) out.emplace_back(&functions[i], std::move(*read[i]));
+    return out;
+}
+
+}  // namespace
+
+// The effects, from each function's own part (Emitter::facts) and its callees' effects, each to a fixed point over the
+// program's calls (a recursion adds only what its other paths do):
+// - `always`: the greatest set each way to a return writes, forward from the start and the landing pads;
+// - `writes`: all it assigns and all its callees may write;
+// - `reads`: backward from its returns (`liveness`), each piece of text reading what it uses after killing what it
+//   assigns, each call what its callee may read, less what follows it and the callee always writes;
+// - `after`: from the callers down, what each reads after its calls; a function called from outside also what is read
+//   after any call through a register, and `after_outside`.
+EffectsTable register_effects(const std::vector<LiftInput>& functions, const Slots& after_outside) {
+    std::vector<FunctionFacts> facts;
+    for (auto& [f, one] : own_facts(functions)) facts.push_back(std::move(one));
+    const size_t count = facts.size();
     Slots all;
     all.set();
+    EffectsTable table;
+    table.reserve(count);
+    std::vector<RegisterEffects*> effects(count);
+    std::unordered_map<uint32_t, size_t> at;
+    std::unordered_map<uint32_t, std::vector<size_t>> callers;
+    std::vector<size_t> reach_unknown, throwing;
+    for (size_t i = 0; i < count; ++i) {
+        const FunctionFacts& f = facts[i];
+        effects[i] = &table[f.start];  // (a map's elements stay where they are)
+        *effects[i] = f.unread ? RegisterEffects{all, all, {}, all} : RegisterEffects{{}, {}, f.replaced ? Slots{} : all, {}};
+        at[f.start] = i;
+        for (const uint32_t callee : f.callees) callers[callee].push_back(i);
+        bool unknown = false, throws = false;
+        for (const auto& events : f.events)
+            for (const FactEvent& ev : events) unknown |= ev.unknown && !ev.throws, throws |= ev.throws;
+        if (unknown) reach_unknown.push_back(i);
+        if (throws) throwing.push_back(i);
+    }
+    // Functions still to be looked at (again), callees before callers to begin with, as the addresses mostly have it.
+    std::vector<size_t> work;
+    std::vector<bool> queued(count, false);
+    const auto queue = [&](size_t i) {
+        if (!queued[i]) queued[i] = true, work.push_back(i);
+    };
+    const auto queue_callers = [&](uint32_t start) {
+        if (const auto it = callers.find(start); it != callers.end())
+            for (const size_t c : it->second) queue(c);
+    };
+    const auto each = [&](const auto& visit) {
+        for (size_t i = count; i-- > 0;) queue(i);
+        while (!work.empty()) {
+            const size_t i = work.back();
+            work.pop_back();
+            queued[i] = false;
+            if (!facts[i].unread) visit(facts[i], *effects[i]);
+        }
+    };
+    // always
+    each([&](const FunctionFacts& f, RegisterEffects& e) {
+        const size_t n = f.events.size();
+        if (!n || f.replaced) return;
+        std::vector<Slots> in(n, all);
+        in[0].reset();
+        for (const size_t pad : f.pads) in[pad].reset();
+        Slots at_returns;
+        for (bool again = true; again;) {
+            again = false;
+            at_returns = all;
+            for (size_t k = 0; k < n; ++k) {
+                Slots now = in[k];
+                for (const FactEvent& ev : f.events[k]) {
+                    if (ev.trap || ev.throws) continue;
+                    if (ev.call) {
+                        const auto it = table.find(ev.callee);
+                        const Slots callee = it == table.end() ? Slots{} : it->second.always;
+                        if (ev.leaves) at_returns &= now | callee;
+                        else if (!ev.maybe) now |= callee;
+                    } else if (ev.leaves) {
+                        at_returns &= now;
+                    } else if (!ev.unknown) {
+                        now |= ev.defs;
+                    }
+                }
+                for (const size_t s : f.succ[k])
+                    if (const Slots met = in[s] & now; met != in[s]) in[s] = met, again = true;
+            }
+        }
+        if (at_returns != e.always) e.always = at_returns, queue_callers(f.start);
+    });
+    // writes
+    each([&](const FunctionFacts& f, RegisterEffects& e) {
+        Slots writes;
+        for (const auto& events : f.events)
+            for (const FactEvent& ev : events) {
+                if (ev.trap) continue;
+                if (ev.call) {
+                    const auto it = table.find(ev.callee);
+                    writes |= it == table.end() ? all : it->second.writes;
+                } else {
+                    writes |= ev.unknown ? all : ev.defs;
+                }
+            }
+        if (writes != e.writes) e.writes = writes, queue_callers(f.start);
+    });
+    // reads: with what a call of something unknown reads, and what a throw does, growing with them
+    for (unsigned r = 1; r <= 10; ++r) table.unknown_reads.set(r);
+    table.unknown_reads.set(13).set(104);
+    for (unsigned r = 1; r <= 13; ++r) table.unknown_reads.set(32 + r);
+    for (unsigned r = 2; r <= 13; ++r) table.unknown_reads.set(64 + r);
+    for (const FunctionFacts& f : facts)
+        if (f.unread) table.unknown_reads.set(), table.pad_reads.set();
+    const auto ignore = [](const FactEvent&, const Slots&) {};
+    each([&](const FunctionFacts& f, RegisterEffects& e) {
+        const Live live = liveness(f, table, {}, ignore);
+        const Slots reads = f.entry | (live.in.empty() ? Slots{} : live.in[0]);
+        if ((live.pads & ~table.pad_reads).any()) {
+            table.pad_reads |= live.pads;
+            for (const size_t i : throwing) queue(i);
+        }
+        if (reads == e.reads) return;
+        e.reads = reads;
+        queue_callers(f.start);
+        if (f.outside && (reads & ~table.unknown_reads).any()) {
+            table.unknown_reads |= reads;
+            for (const size_t i : reach_unknown) queue(i);
+        }
+    });
+    // after
+    const auto grow = [&](size_t i, const Slots& by) {
+        if ((by & ~effects[i]->after).none()) return;
+        effects[i]->after |= by;
+        queue(i);
+    };
+    for (const FunctionFacts& f : facts)
+        if (f.unread)
+            for (const uint32_t callee : f.callees)
+                if (const auto it = at.find(callee); it != at.end()) effects[it->second]->after = all;
+    const auto grow_outside = [&](const Slots& by) {
+        if ((by & ~table.unknown_after).none()) return;
+        table.unknown_after |= by;
+        for (size_t i = 0; i < count; ++i)
+            if (facts[i].outside) grow(i, table.unknown_after);
+    };
+    grow_outside(after_outside);
+    each([&](const FunctionFacts& f, RegisterEffects& e) {
+        const Slots after = e.after;  // (a recursion may add to it: then the function is queued again)
+        liveness(f, table, after, [&](const FactEvent& ev, const Slots& live) {
+            if (ev.unknown) grow_outside(live);
+            else if (const auto it = at.find(ev.callee); it != at.end()) grow(it->second, live);
+        });
+    });
+    return table;
+}
+
+namespace {
+
+// Functions still to be looked at (again): each once to begin with, the last first (callees before callers, as the
+// addresses mostly have it), then the callers of one that changed (`visit` returns whether it did).
+template <class Visit>
+void to_fixed_point(const std::vector<FunctionFacts>& facts, const Visit& visit) {
     std::unordered_map<uint32_t, std::vector<size_t>> callers;
     for (size_t i = 0; i < facts.size(); ++i)
         for (const uint32_t callee : facts[i].callees) callers[callee].push_back(i);
-    const auto effects_of = [&](const FunctionFacts& f) {
-        if (f.everything) return RegisterEffects{all, all};
-        RegisterEffects e;
-        for (const auto& events : f.events)
-            for (const FactEvent& ev : events) {
-                if (!ev.call) {
-                    e.writes |= ev.defs;
-                    continue;
-                }
-                const auto it = table.find(ev.callee);
-                if (it == table.end()) return RegisterEffects{all, all};  // not lifted, or not one of the program's
-                e.writes |= it->second.writes;
-            }
-        const size_t n = f.events.size();
-        std::vector<Slots> live_in(n);
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (size_t k = n; k-- > 0;) {
-                Slots live;
-                for (const size_t s : f.succ[k]) live |= live_in[s];
-                for (size_t i = f.events[k].size(); i-- > 0;) {
-                    const FactEvent& ev = f.events[k][i];
-                    if (ev.call) live |= table.at(ev.callee).reads;
-                    else live = (live & ~ev.defs) | ev.uses;
-                }
-                if (live != live_in[k]) {
-                    live_in[k] = live;
-                    changed = true;
-                }
-            }
-        }
-        if (n) e.reads = live_in[0];
-        return e;
-    };
     std::vector<size_t> work(facts.size());
+    for (size_t i = 0; i < work.size(); ++i) work[i] = i;
     std::vector<bool> queued(facts.size(), true);
-    for (size_t i = 0; i < facts.size(); ++i) work[i] = facts.size() - 1 - i;
     while (!work.empty()) {
         const size_t i = work.back();
         work.pop_back();
         queued[i] = false;
-        const RegisterEffects e = effects_of(facts[i]);
-        RegisterEffects& old = table[facts[i].start];
-        if (e.reads == old.reads && e.writes == old.writes) continue;
-        old = e;
+        if (!visit(facts[i])) continue;
         if (const auto it = callers.find(facts[i].start); it != callers.end())
             for (const size_t c : it->second)
-                if (!queued[c]) {
-                    queued[c] = true;
-                    work.push_back(c);
-                }
+                if (!queued[c]) queued[c] = true, work.push_back(c);
     }
-    return table;
 }
 
-ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of, const Slots& watched, bool wanted_where) {
+}  // namespace
+
+std::vector<ReadAfter> read_after_return(const std::vector<LiftInput>& functions, const std::vector<Replaced>& replaced, bool wanted_where) {
     Slots args, results, all;
     all.set();
     for (unsigned r = 3; r <= 10; ++r) args.set(r);
@@ -1610,11 +1949,7 @@ ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of
     for (unsigned f = 1; f <= 4; ++f) results.set(32 + f);
     std::vector<FunctionFacts> facts;
     std::vector<const LiftInput*> inputs;
-    facts.reserve(functions.size());
-    for (const LiftInput& f : functions) {
-        FunctionFacts one;
-        if (Emitter(f).facts(one)) facts.push_back(std::move(one)), inputs.push_back(&f);
-    }
+    for (auto& [f, one] : own_facts(functions)) facts.push_back(std::move(one)), inputs.push_back(f);
     // What each function may read before writing it, as register_effects has it, but with a call or leave whose
     // callee isn't known reading the argument registers (not everything), and a landing pad reading nothing (it is
     // entered from the unwinder, with what that sets).
@@ -1654,14 +1989,13 @@ ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of
         return n ? live_in[0] : Slots{};
     };
     const auto ignore = [](uint32_t, size_t, const Slots&) {};
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (const FunctionFacts& f : facts) {
-            const Slots r = f.unread ? all : pass(f, false, ignore);
-            Slots& old = reads[f.start];
-            if ((r & ~old).any()) old |= r, changed = true;
-        }
-    }
+    to_fixed_point(facts, [&](const FunctionFacts& f) {
+        const Slots r = f.unread ? all : pass(f, false, ignore);
+        Slots& old = reads[f.start];
+        const bool changed = (r & ~old).any();
+        old |= r;
+        return changed;
+    });
     // What each function writes on every way through it to a return (all, where none returns: the code after a call of
     // it isn't reached), its callees' included: the greatest fixed point, from everything down.
     std::unordered_map<uint32_t, Slots> always;
@@ -1670,48 +2004,40 @@ ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of
         const auto it = always.find(callee);
         return it == always.end() ? Slots{} : it->second;
     };
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (const FunctionFacts& f : facts) {
-            const size_t n = f.events.size();
-            if (!n || f.unread) continue;
-            std::vector<Slots> in(n, all);
-            in[0].reset();
-            Slots at_returns = all;
-            for (bool again = true; again;) {
-                again = false;
-                at_returns = all;
-                for (size_t k = 0; k < n; ++k) {
-                    Slots now = in[k];
-                    for (const FactEvent& ev : f.events[k]) {
-                        if (ev.call) {
-                            if (ev.leaves) at_returns &= now | always_of(ev.callee);
-                            else now |= always_of(ev.callee);
-                        } else if (ev.leaves) {
-                            at_returns &= now;
-                        } else {
-                            now |= ev.defs;
-                        }
+    to_fixed_point(facts, [&](const FunctionFacts& f) {
+        const size_t n = f.events.size();
+        if (!n || f.unread) return false;
+        std::vector<Slots> in(n, all);
+        in[0].reset();
+        for (const size_t pad : f.pads) in[pad].reset();
+        Slots at_returns = all;
+        for (bool again = true; again;) {
+            again = false;
+            at_returns = all;
+            for (size_t k = 0; k < n; ++k) {
+                Slots now = in[k];
+                for (const FactEvent& ev : f.events[k]) {
+                    if (ev.call) {
+                        if (ev.leaves) at_returns &= now | always_of(ev.callee);
+                        else if (!ev.maybe) now |= always_of(ev.callee);
+                    } else if (ev.leaves) {
+                        at_returns &= now;
+                    } else {
+                        now |= ev.defs;
                     }
-                    for (const size_t next : f.succ[k])
-                        if (const Slots met = in[next] & now; met != in[next] && next != 0) in[next] = met, again = true;
                 }
+                for (const size_t next : f.succ[k])
+                    if (const Slots met = in[next] & now; met != in[next] && next != 0) in[next] = met, again = true;
             }
-            Slots& old = always[f.start];
-            if (at_returns != old) old = at_returns, changed = true;
         }
-    }
-    ReadAfter out;
-    std::map<uint32_t, Slots> sites;  // (a pass's sets only grow, so the union of what each round sees is the last)
-    for (size_t i = 0; i < facts.size(); ++i) {
-        if (facts[i].unread) continue;
-        pass(facts[i], true, [&](uint32_t callee, size_t k, const Slots& live) {
-            if (callee == of) sites[inputs[i]->insns[k].first] |= live;
-        });
-    }
+        Slots& old = always[f.start];
+        const bool changed = at_returns != old;
+        old = at_returns;
+        return changed;
+    });
     // What the caller's own code reads of the call's set, forward from the call to its returns, through its later
     // calls (which may leave a register as it was); and where each register is first read, passed or returned.
-    const auto walk_from = [&](const FunctionFacts& f, const LiftInput& in, size_t at, const Slots& wanted, ReadAfter::Site& site) {
+    const auto walk_from = [&](const FunctionFacts& f, const LiftInput& in, size_t at, const Replaced& of, ReadAfter::Site& site) {
         std::vector<Slots> seen(f.events.size());
         std::vector<std::pair<size_t, Slots>> work;
         const auto say = [&](const Slots& which, size_t k, const std::string& how) {
@@ -1725,16 +2051,18 @@ ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of
                     const Slots passed = open & (ev.call ? reads_of(ev.callee) & args : args);
                     if (passed.any() && wanted_where) say(passed, k, ev.call ? std::format("passed to {:08X}", ev.callee) : std::string("passed through a register"));
                     if (ev.leaves && (open & results).any() && wanted_where) say(open & results, k, "returned by a tail call");
-                    open &= ev.call ? ~always_of(ev.callee) : ~volatiles;
+                    if (!ev.maybe) open &= ev.call ? ~always_of(ev.callee) : ~volatiles;
                     continue;
                 }
                 if (ev.leaves) {
                     if ((open & results).any() && wanted_where) say(open & results, k, "returned");
                     continue;
                 }
-                if ((open & ev.uses).any()) {
-                    site.read |= open & ev.uses;
-                    if (wanted_where) say(open & ev.uses, k, "read");
+                // (A copied function's argument registers are passed to it, as to one that is called: lift_input.)
+                const Slots read = open & ev.uses & (in.insns[k].first >= kCopies ? ~args : all);
+                if (read.any()) {
+                    site.read |= read;
+                    if (wanted_where) say(read, k, "read");
                 }
                 open &= ~(ev.uses | ev.defs);
             }
@@ -1742,30 +2070,111 @@ ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of
                 if ((open & ~seen[next]).any()) seen[next] |= open, work.emplace_back(next, open);
         };
         size_t from = 0;
-        while (from < f.events[at].size() && !(f.events[at][from].call && f.events[at][from].callee == of)) ++from;
-        walk(at, from + 1, wanted);
+        while (from < f.events[at].size() && !(f.events[at][from].call && f.events[at][from].callee == of.start)) ++from;
+        walk(at, from + 1, of.watched);
         while (!work.empty()) {
             const auto [k, open] = work.back();
             work.pop_back();
             walk(k, 0, open);
         }
     };
-    for (size_t i = 0; i < facts.size(); ++i) {
-        if (facts[i].unread) continue;
-        for (size_t k = 0; k < facts[i].events.size(); ++k)
-            for (const FactEvent& ev : facts[i].events[k])
-                if (ev.call && ev.callee == of) {
-                    ReadAfter::Site site{inputs[i]->insns[k].first, {}, {}, {}};
-                    walk_from(facts[i], *inputs[i], k, watched, site);
-                    if (const auto it = sites.find(site.at); it != sites.end()) site.live = it->second;
-                    out.sites.push_back(std::move(site));
-                    break;
-                }
-    }
-    for (size_t i = 0; i < facts.size(); ++i)
-        if (facts[i].unread && std::ranges::find(facts[i].callees, of) != facts[i].callees.end()) out.unread.push_back(facts[i].start);
+    // Each caller of one of them on its own, on every processor; then its sites in the callers' order.
+    std::vector<std::vector<ReadAfter>> found(facts.size());
+    for_each_index(facts.size(), [&](size_t i) {
+        const FunctionFacts& f = facts[i];
+        const auto calls = [&](const Replaced& r) { return std::ranges::binary_search(f.callees, r.start); };
+        if (std::ranges::none_of(replaced, calls)) return;
+        found[i].resize(replaced.size());
+        if (f.unread) {
+            for (size_t r = 0; r < replaced.size(); ++r)
+                if (calls(replaced[r])) found[i][r].unread.push_back(f.start);
+            return;
+        }
+        std::map<std::pair<uint32_t, uint32_t>, Slots> live_after;  // (a pass's sets only grow: the union of what each round sees is the last)
+        pass(f, true, [&](uint32_t callee, size_t k, const Slots& live) { live_after[{callee, inputs[i]->insns[k].first}] |= live; });
+        for (size_t r = 0; r < replaced.size(); ++r)
+            for (size_t k = 0; k < f.events.size(); ++k)
+                for (const FactEvent& ev : f.events[k])
+                    if (ev.call && ev.callee == replaced[r].start) {
+                        ReadAfter::Site site{inputs[i]->insns[k].first, {}, {}, {}};
+                        walk_from(f, *inputs[i], k, replaced[r], site);
+                        if (const auto it = live_after.find({ev.callee, site.at}); it != live_after.end()) site.live = it->second;
+                        found[i][r].sites.push_back(std::move(site));
+                        break;
+                    }
+    });
+    std::vector<ReadAfter> out(replaced.size());
+    for (std::vector<ReadAfter>& one : found)
+        for (size_t r = 0; r < one.size(); ++r) {
+            for (ReadAfter::Site& site : one[r].sites) out[r].sites.push_back(std::move(site));
+            out[r].unread.insert(out[r].unread.end(), one[r].unread.begin(), one[r].unread.end());
+        }
     return out;
 }
+
+ReadAfter read_after_return(const std::vector<LiftInput>& functions, uint32_t of, const Slots& watched, bool wanted_where) {
+    return std::move(read_after_return(functions, {{of, watched}}, wanted_where).front());
+}
+
+namespace {
+
+// Is the function one that lift_input copies into its callers? Small, entered only at its start, left only by returns,
+// tail calls and calls that are the lifter's plain ones; the smaller, the more of its callers get a copy.
+bool copied(const Cfg& cfg, const Function& f) {
+    if (f.words == 0 || f.words > kCopyWords || !f.landing_pads.empty() || !f.pads_beyond.empty() || !f.tables.empty() || !f.bad.empty() || f.runs_off) return false;
+    if (cfg.no_return().contains(f.start)) return false;
+    bool leaf = f.system_calls.empty() && f.calls.empty() && f.tails.empty() && f.indirect_calls.empty() && f.indirect_tails.empty();
+    if (f.words > (leaf ? kCopyWords : 20)) return false;
+    for (const uint32_t a : f.insns) {
+        const Insn in = cfg.insn(a);
+        if (a < f.start || a >= f.end || !in_slice(in)) return false;
+        if (in.op == Op::add && in.rd() == 1) return false;  // __builtin_eh_return's epilogue
+        if (in.op == Op::mtfsf || in.op == Op::mffs) return false;
+    }
+    return f.words <= 12 || cfg.call_sites(f.start) <= (leaf ? 12u : 6u);
+}
+
+// The small functions copied in place of their calls (InlineCopy), the ones the copies call too, a few deep.
+void copy_small(const Cfg& cfg, LiftInput& in) {
+    struct Call {
+        uint32_t at, to, back;
+        std::vector<uint32_t> in;  // the functions it is a copy of, outermost first
+    };
+    std::vector<Call> work;
+    const auto look = [&](uint32_t a, uint32_t of, const Insn& i, uint32_t back, const std::vector<uint32_t>& inside, bool next) {
+        if (i.op != Op::b || i.link_next(of) || (i.lk() && !next)) return;
+        const uint32_t to = i.branch_target(of);
+        const auto it = cfg.functions().find(to);
+        if (it == cfg.functions().end() || to == in.start || std::ranges::find(inside, to) != inside.end() || !copied(cfg, it->second)) return;
+        work.push_back({a, to, i.lk() ? a + 4 : back, inside});
+    };
+    std::set<uint32_t> own;
+    for (const auto& [a, i] : in.insns) own.insert(a);
+    for (const auto& [a, i] : in.insns)
+        if (i.op == Op::b && (i.lk() || !own.contains(i.branch_target(a)))) look(a, a, i, 0, {}, own.contains(a + 4));
+    size_t room = 300 + in.insns.size() / 2;  // (instructions added at most: no function grows out of hand)
+    uint32_t at = kCopies;
+    for (size_t w = 0; w < work.size(); ++w) {
+        const Call call = work[w];
+        const Function& f = cfg.functions().at(call.to);
+        if (f.words > room) continue;
+        room -= f.words;
+        const uint32_t size = f.end - f.start;
+        in.copies.push_back({call.at, at, f.start, size, call.back});
+        std::vector<uint32_t> inside = call.in;
+        inside.push_back(f.start);
+        const std::set<uint32_t> body(f.insns.begin(), f.insns.end());
+        for (const uint32_t a : f.insns) {
+            const Insn i = cfg.insn(a);
+            in.insns.emplace_back(a - f.start + at, i);
+            if (inside.size() < 4 && i.op == Op::b && (i.lk() || !body.contains(i.branch_target(a))))
+                look(a - f.start + at, a, i, call.back, inside, body.contains(a + 4));
+        }
+        at += size + 4;  // (a gap: no copy runs into the next)
+    }
+}
+
+}  // namespace
 
 LiftInput lift_input(const Cfg& cfg, const Function& f) {
     LiftInput in;
@@ -1776,6 +2185,7 @@ LiftInput lift_input(const Cfg& cfg, const Function& f) {
     in.landing_pads = f.landing_pads;
     if (f.runs_off && cfg.functions().contains(f.bound)) in.falls_into = f.bound;
     in.is_function = [&cfg](uint32_t a) { return cfg.functions().contains(a); };
+    copy_small(cfg, in);
     return in;
 }
 

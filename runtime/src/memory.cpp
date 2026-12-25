@@ -38,28 +38,31 @@ size_t page_size() {
 
 AddressSpace::AddressSpace() {
 #if defined(_WIN32)
-    base_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace + kGuard, MEM_RESERVE, PAGE_NOACCESS));
+    // (A guard on each side: lifted code adds a load's displacement to the host's address, so one through a null pointer with
+    // a negative displacement lands just below the guest's memory.)
+    auto* const p = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace + 2 * kGuard, MEM_RESERVE, PAGE_NOACCESS));
+    base_ = p ? p + kGuard : nullptr;
 #elif defined(__linux__)
     // (On a 2 MiB boundary, so that the guest's own such boundaries are the host's: a little more reserved, and the ends
     // given back.)
-    void* const p = mmap(nullptr, kSpace + kGuard + kHugePage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void* const p = mmap(nullptr, kSpace + 2 * kGuard + kHugePage, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return;
-    const size_t before = (kHugePage - reinterpret_cast<uintptr_t>(p) % kHugePage) % kHugePage;
-    base_ = static_cast<uint8_t*>(p) + before;
+    const size_t before = (kHugePage - (reinterpret_cast<uintptr_t>(p) + kGuard) % kHugePage) % kHugePage;
+    base_ = static_cast<uint8_t*>(p) + before + kGuard;
     if (before) munmap(p, before);
     munmap(base_ + kSpace + kGuard, kHugePage - before);
 #else
-    void* p = mmap(nullptr, kSpace + kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    void* p = mmap(nullptr, kSpace + 2 * kGuard, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    base_ = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p) + kGuard;
 #endif
 }
 
 AddressSpace::~AddressSpace() {
     if (!base_) return;
 #if defined(_WIN32)
-    VirtualFree(base_, 0, MEM_RELEASE);
+    VirtualFree(base_ - kGuard, 0, MEM_RELEASE);
 #else
-    munmap(base_, kSpace + kGuard);
+    munmap(base_ - kGuard, kSpace + 2 * kGuard);
 #endif
 }
 

@@ -1087,9 +1087,15 @@ int cmd_lift(const Args& a) {
     // The C library's memcpy, as the PS3's SDK builds it into a program: known by a hash (64-bit FNV-1a) of its
     // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
     // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
-    // instead (lift.hpp's native_copy).
-    struct NativeCopy { uint64_t hash; uint32_t words; };
-    constexpr NativeCopy kNativeCopies[] = {{0x7D5753C11D755AEEull, 485}};
+    // instead (lift.hpp's NativeBody). Its memset likewise, called from 261 places; and the game's own unpacker of its
+    // archive's packs, whose hash differs between the USA's and Japan's programs by its two calls of memcpy.
+    struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
+    constexpr KnownBody kKnownBodies[] = {
+        {0x7D5753C11D755AEEull, 485, {"#include \"qilin/rt/native_calls.hpp\"", "native_copy"}, "the C library's memcpy"},
+        {0x71EBD579E1BF8FD4ull, 72, {"#include \"qilin/rt/native_calls.hpp\"", "native_set"}, "the C library's memset"},
+        {0x6978E7FBFB8EAA56ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
+        {0x0D923E1B5F613286ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
+    };
     const auto code_hash = [&](const Function& f) {
         const auto bytes = elf.bytes_at(f.start, uint64_t{f.end} - f.start);
         uint64_t h = 0xCBF29CE484222325ull;
@@ -1139,8 +1145,9 @@ int cmd_lift(const Args& a) {
         input.keep_registers = a.keep_registers;
         if (std::ranges::find(hash_of, start) != hash_of.end())
             std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
-        if (f.landing_pads.empty() && std::ranges::any_of(kNativeCopies, [&](const NativeCopy& n) { return n.words == f.words && n.hash == code_hash(f); }))
-            input.native_copy = true, ++native_copies;
+        if (f.landing_pads.empty())
+            for (const KnownBody& known : kKnownBodies)
+                if (known.words == f.words && known.hash == code_hash(f)) input.native = known.host, ++native_copies;
         if (f.landing_pads.empty())
             for (const HeapFunction& h : heap_functions) {
                 if (h.words != f.words || h.hash != code_hash(f)) continue;
@@ -1163,36 +1170,47 @@ int cmd_lift(const Args& a) {
     }
     const Clock::time_point functions_found = Clock::now();
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
-    // A function run as the host's copy leaves the registers its lifted body would change (all but r3, which it sets)
-    // as they were: volatile ones, which compiled code doesn't read after a call without writing them first. Each of
-    // its calls is checked for that (lift.hpp's read_after_return), and a function any of whose callers might read
-    // one keeps its lifted body alone.
+    // A function run as the host's own leaves the registers its lifted body would change (all but r3, the result) as they
+    // were. Those the ABI keeps, the body gives back as it found them (memcpy and memset touch none, the unpacker's one
+    // return restores r23 to r31 and the stack pointer: read off their code, which the hash pins). The volatile ones
+    // compiled code doesn't read after a call without writing them first: each of its calls is checked for that
+    // (lift.hpp's read_after_return), and a function any of whose callers might read one keeps its lifted body alone.
     size_t native_dropped = 0;
     const EffectsTable own_effects = a.keep_registers && native_copies ? register_effects(inputs) : EffectsTable{};
     const EffectsTable& body_effects = a.keep_registers ? own_effects : effects;
-    for (LiftInput& input : inputs) {
-        if (!input.native_copy) continue;
+    std::vector<Replaced> replaced;
+    for (const LiftInput& input : inputs) {
+        if (!input.native.function) continue;
         const auto it = body_effects.find(input.start);
         std::bitset<kRegisterSlots> left = it == body_effects.end() ? ~std::bitset<kRegisterSlots>{} : it->second.writes;
-        left.reset(3);
-        const bool explain = std::getenv("QILIN_LIFT_READ_AFTER") != nullptr;  // (a development aid: every call, and where)
-        const ReadAfter after = read_after_return(inputs, input.start, left, explain);
+        std::bitset<kRegisterSlots> kept = abi_after_return();
+        kept.reset(32 + 1);  // (f1, a result)
+        left &= ~kept;
+        replaced.push_back({input.start, left});
+    }
+    const bool explain = std::getenv("QILIN_LIFT_READ_AFTER") != nullptr;  // (a development aid: every call, and where)
+    const std::vector<ReadAfter> read_after = replaced.empty() ? std::vector<ReadAfter>{} : read_after_return(inputs, replaced, explain);
+    for (size_t r = 0; r < replaced.size(); ++r) {
+        LiftInput& input = *std::ranges::find(inputs, replaced[r].start, &LiftInput::start);
+        const ReadAfter& after = read_after[r];
+        const char* const name = std::ranges::find_if(kKnownBodies, [&](const KnownBody& k) { return k.host.function == input.native.function; })->name;
         size_t reading = 0, passing = 0;
         for (const ReadAfter::Site& site : after.sites) {
+            const bool passes = (site.live & replaced[r].watched).any();
             reading += site.read.any();
-            passing += (site.live & left).any();
-            if (explain && (site.read.any() || (site.live & left).any())) {
+            passing += passes;
+            if (explain && (site.read.any() || passes)) {
                 std::string read;
                 for (size_t slot = 0; slot < kRegisterSlots; ++slot)
                     if (site.read[slot]) read += std::format(" {}", slot);
                 std::println("function {:08X}, its call at {:08X}{}{}:{}", input.start, site.at, read.empty() ? "" : ", read after it:", read, site.where);
             }
         }
-        std::println("function {:08X} as the host's copy: {} calls, {} of them followed by reading what its lifted body leaves, {} by passing it on unset",
-                     input.start, after.sites.size(), reading, passing);
+        std::println("function {:08X}, {}, as the host's own: {} calls, {} of them followed by reading what its lifted body leaves, {} by passing it on unset",
+                     input.start, name, after.sites.size(), reading, passing);
         if (!reading && after.unread.empty()) continue;
         std::println("function {:08X} kept lifted: {} callers read what it leaves, {} callers' code unread", input.start, reading, after.unread.size());
-        input.native_copy = false, --native_copies, ++native_dropped;
+        input.native = {}, --native_copies, ++native_dropped;
     }
     size_t narrowed = 0, calls_known = 0;
     for (const auto& [address, e] : effects) calls_known += e.reads.count() < kRegisterSlots || e.writes.count() < kRegisterSlots;
@@ -1245,7 +1263,7 @@ int cmd_lift(const Args& a) {
     std::println("{} of {} functions lifted ({} of {} instructions)", lifted, cfg->functions().size(), lifted_words, words);
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
-    std::println("the C library's memcpy found {} times run as the host's, {} kept lifted for what its callers read", native_copies, native_dropped);
+    std::println("functions run as the host's own: {}, {} more kept lifted for what their callers read", native_copies, native_dropped);
     std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
@@ -1357,7 +1375,7 @@ int cmd_lift(const Args& a) {
                 body += code;
                 code = {};
             }
-            write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <atomic>\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" +
+            write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" +
                                                     declarations_for(body) + body);
         }, std::min<size_t>(4, std::thread::hardware_concurrency()));
         write("stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n\n" + stubs);

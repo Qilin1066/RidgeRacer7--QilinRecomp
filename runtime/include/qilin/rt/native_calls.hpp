@@ -23,4 +23,14 @@ inline bool native_copy(Cpu& c) {
     return true;
 }
 
+// memset(r3 to, r4 the byte in its low 8 bits, r5 bytes), returning r3 as it was. Not for a range that ends at or past the
+// guest's 4 GiB (the guest compares its end's low word), nor one starting in the first 64 bytes, where the guest's
+// 64-byte rounds count wrongly: false, for the lifted body.
+inline bool native_set(Cpu& c) {
+    const uint64_t to = static_cast<uint32_t>(c.r[3]), n = static_cast<uint32_t>(c.r[5]);
+    if (to < 64 || to + n >= uint64_t{1} << 32) return false;
+    if (n) std::memset(c.mem + to, static_cast<int>(c.r[4] & 0xFF), static_cast<size_t>(n));
+    return true;
+}
+
 }  // namespace qilin::rt

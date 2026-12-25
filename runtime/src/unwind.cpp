@@ -5,7 +5,7 @@ namespace qilin::rt {
 
 void eh_return(const Cpu& c) { throw GuestUnwind{static_cast<uint32_t>(c.lr) & ~3u, static_cast<uint32_t>(c.r[1])}; }
 
-void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), std::span<const uint32_t> pads) {
+void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), const uint32_t* pads, size_t pad_count) {
     // This activation's frame: its function makes its frame below the stack pointer it was entered with, and the
     // frame's first word (the back chain, which `stdu r1` writes) is that stack pointer. The unwinder sends an exception
     // to a pad with the stack pointer of the frame it belongs to, so a recursive call of the same function (another
@@ -19,7 +19,7 @@ void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uin
             return;
         } catch (const GuestUnwind& e) {
             bool own = false;
-            for (const uint32_t p : pads) own |= p == e.pad;
+            for (size_t i = 0; i < pad_count; ++i) own |= pads[i] == e.pad;
             if (!own || static_cast<uint32_t>(read64(c, e.sp)) != entered) throw;
             pad = e.pad;
         }

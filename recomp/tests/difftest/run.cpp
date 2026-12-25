@@ -168,9 +168,9 @@ bool interpret(ref::State& s, uint32_t pc, const difftest::ProgramWord* words, s
             pc = taken ? in.branch_target(pc) : pc + 4;
             break;
         }
-        case ppu::Op::bclr:  // (only the unconditional return is in the program)
-            if (in.lk() || (in.rd() & 0x14) != 0x14) return false;
-            pc = static_cast<uint32_t>(s.lr) & ~3u;
+        case ppu::Op::bclr:
+            if (in.lk()) return false;
+            pc = ref::branch_taken(s, in.rd(), in.ra()) ? static_cast<uint32_t>(s.lr) & ~3u : pc + 4;
             break;
         default:
             if (!ref::step(s, in)) return false;
@@ -428,6 +428,22 @@ DIFFTEST_NOINLINE void check_flushed(Report report) {
         const bool right = rt::fp::ordered_gt(denormal, 0.0) && !rt::fp::ordered_eq(denormal, 0.0) && rt::fp::ordered_lt(negative_denormal, denormal) &&
                            rt::fp::ordered_eq(negative_zero, 0.0) && !rt::fp::ordered_lt(negative_zero, 0.0) && rt::fp::ordered_lt(negative_denormal, negative_zero);
         if (!right) ++differ, report("double compares of denormals", 1, 0, 0, 0);
+        // Every pair of these, against what their bits say: infinities, NaNs, zeros, denormals and their neighbours.
+        static constexpr uint64_t kEdges[] = {0, 1, 0x000fffffffffffffull, 0x0010000000000000ull, 0x3ff0000000000000ull, 0x3ff0000000000001ull, 0x7fefffffffffffffull,
+                                              0x7ff0000000000000ull, 0x7ff0000000000001ull, 0x7ff8000000000000ull};
+        for (unsigned i = 0; i < 2 * std::size(kEdges); ++i)
+            for (unsigned k = 0; k < 2 * std::size(kEdges); ++k) {
+                const auto edge = [&](unsigned n) { return kEdges[n / 2] | (n % 2 ? 0x8000000000000000ull : 0); };
+                w = edge(i);
+                const double x = std::bit_cast<double>(static_cast<uint64_t>(w));
+                w = edge(k);
+                const double y = std::bit_cast<double>(static_cast<uint64_t>(w));
+                const auto key = [](uint64_t u) { return u >> 63 ? -static_cast<int64_t>(u & 0x7fffffffffffffffull) : static_cast<int64_t>(u); };
+                const bool ordered = kEdges[i / 2] <= 0x7ff0000000000000ull && kEdges[k / 2] <= 0x7ff0000000000000ull;
+                const int64_t a = key(edge(i)), b = key(edge(k));
+                if (rt::fp::ordered_lt(x, y) != (ordered && a < b) || rt::fp::ordered_gt(x, y) != (ordered && a > b) || rt::fp::ordered_eq(x, y) != (ordered && a == b))
+                    ++differ, report("double compares of edge values", i, k, 0, 0);
+            }
     }
     for (const auto& [what, r] : flushed)
         for (unsigned i = 0; i < 4; ++i)
@@ -586,13 +602,29 @@ RelaxedCounts run_relaxed() {
 }
 
 // ---- the function index (dispatch.hpp): calls through a register find the function by address ----
-void f_a(rt::Cpu&) {}
-void f_b(rt::Cpu&) {}
-void f_c(rt::Cpu&) {}
+void f_a(rt::Cpu& c) { c.r[3] = 1; }
+void f_b(rt::Cpu& c) { c.r[3] = 2; }
+void f_c(rt::Cpu& c) { c.r[3] = 3; }
+// Lifted code's way to them (cpu.hpp's call_through): straight, or by the hook where no function starts.
+int reached(uint32_t target) {
+    rt::Cpu c;
+    c.hooks = &kHooks;
+    g_did_call = false;
+    rt::call_through(c, target);
+    return g_did_call ? (g_called == target ? -1 : -2) : static_cast<int>(c.r[3]);
+}
 bool check_index() {
     static const rt::LiftedFunction table[] = {{0x00010000u, &f_a}, {0x00010010u, &f_b}, {0x00010100u, &f_c}};
+    bool ok = reached(0x00010010u) == -1;  // (none published yet)
+    {
+        rt::FunctionIndex first(table);
+        const rt::FunctionIndex moved = std::move(first);  // (as the runtime keeps it)
+        ok &= reached(0x00010000u) == 1 && reached(0x00010010u) == 2 && reached(0x00010100u) == 3;
+        for (const uint32_t none : {0x00010004u, 0x0000FFFCu, 0x00010104u, 0xFFFFFFFCu, 0u}) ok &= reached(none) == -1;
+    }
+    ok &= reached(0x00010010u) == -1;  // (gone with it)
     const rt::FunctionIndex index(table);
-    bool ok = index.find(0x00010000u) == &f_a && index.find(0x00010010u) == &f_b && index.find(0x00010100u) == &f_c;
+    ok &= index.find(0x00010000u) == &f_a && index.find(0x00010010u) == &f_b && index.find(0x00010100u) == &f_c;
     for (const uint32_t none : {0x00010004u, 0x0000FFFCu, 0x00010102u, 0x00010104u, 0xFFFFFFFCu, 0u}) ok &= index.find(none) == nullptr;
     if (!ok) std::println(stderr, "FAIL the function index finds a function wrongly");
     return ok;

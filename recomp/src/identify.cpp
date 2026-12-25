@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <format>
+#include <fstream>
 #include <optional>
 #include <print>
 #include <system_error>
@@ -11,6 +12,7 @@
 #include "archive.hpp"
 #include "content.hpp"
 #include "json_text.hpp"
+#include "qilin/path.hpp"
 #include "self.hpp"
 #include "sfo.hpp"
 #include "sha256.hpp"
@@ -115,6 +117,9 @@ std::string program_sha256(const Elf& elf) {
     return sha256_hex(bytes);
 }
 
+// Whether a file that is there opens for reading (not one another program holds alone, or another account's).
+static bool opens(const fs::path& file) { return std::ifstream(file, std::ios::binary).is_open(); }
+
 Identity identify(const fs::path& input, const IdentifyOptions& options) {
     // Which builds are wanted: --build's, or every one this port supports.
     std::vector<const SupportedBuild*> wanted;
@@ -144,6 +149,20 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
                                                          : "That's a file, not a game folder.";
         return answer(2, what + " Choose the folder holding PS3_GAME, the copy of your Ridge Racer 7 disc. " + needed);
     }
+    // A folder that can't be listed: not one without a game in it, as it was called.
+    for (const fs::path& folder : {input, input / "PS3_GAME", input / "USRDIR", input / "PS3_GAME" / "USRDIR"}) {
+        if (!fs::is_directory(folder, ec)) continue;
+        const fs::directory_iterator listing(folder, ec);
+        if (!ec) continue;
+        std::println(stderr, "qilin identify: cannot list {}: {}", utf8_path(folder), ec.message());
+        return answer(2, (folder == input ? std::string("That folder") : "That folder's " + utf8_path(folder.filename())) +
+                             " can't be opened: another program may hold it, or it isn't yours to read. " + needed);
+    }
+    // What to say of a file of the game's that doesn't load: held or closed to this account, or damaged.
+    const auto unread = [&](const char* name, const fs::path& file) {
+        return std::string("The game folder's ") + name + " can't be " +
+               (opens(file) ? "read: it may be damaged. Copy the disc again. " : "opened: another program may have it open, or it isn't yours to read. ");
+    };
     const auto files = find_game(input);
     // (The names after " in it (": the folder's own path, before them, may hold a parenthesis too, "D:/Games (PS3)".)
     if (const size_t list = files ? std::string::npos : files.error().find(" in it ("); list != std::string::npos)
@@ -160,7 +179,7 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         return answer(2, "That folder has a PS3 game's USRDIR but no PARAM.SFO beside it, so it can't be checked. Choose the folder holding PS3_GAME, "
                          "copied whole from your disc. " + needed);
     const auto sfo = Sfo::load(files->sfo);
-    if (!sfo) return answer(2, "The game folder's PARAM.SFO can't be read: it may be damaged. Copy the disc again. " + needed);
+    if (!sfo) return answer(2, unread("PARAM.SFO", files->sfo) + needed);
 
     Identity id;
     id.title = sfo->text("TITLE").value_or("");
@@ -194,7 +213,7 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     std::optional<Self> self;
     if (!files->self.empty()) {
         auto loaded = Self::load(files->self);
-        if (!loaded) return with(2, "The game folder's EBOOT.BIN can't be read: it may be damaged. Copy the disc again. " + needed);
+        if (!loaded) return with(2, unread("EBOOT.BIN", files->self) + needed);
         self = std::move(*loaded);
         if (build->pinned() && self->sha256 != build->self_sha256)
             return with(3, "This is " + std::string(build->name) + ", but its EBOOT.BIN isn't the one on the disc (it may be from a game update, or "
@@ -231,6 +250,8 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
     const auto elf = Elf::load(elf_path);
     const std::string again = " Make it again with RPCS3 (Utilities > Decrypt PS3 Binaries, then pick EBOOT.BIN in PS3_GAME/USRDIR), then choose the "
                               "game folder again.";
+    if (!elf && !opens(elf_path))
+        return with(2, "This is " + what + ", but its EBOOT.elf can't be opened: another program may have it open, or it isn't yours to read.");
     if (!elf) return with(3, "This is " + what + ", but its EBOOT.elf isn't a program that can be read: it may be damaged." + again);
     const std::string program_hash = program_sha256(*elf);
     if (build->pinned() && program_hash != build->program_sha256)

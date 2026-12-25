@@ -39,6 +39,10 @@ inline unsigned held_wait_ms = 2000;  // (shorter in the tests)
 // with \\?\ and is absolute. (A held save so deep in folders was taken for one that isn't there.)
 inline std::wstring openable(const std::filesystem::path& path) {
     std::error_code ec;
+    // (Already in that form: its beginning kept, which libc++'s lexically_normal takes off, and "." and ".." resolved in
+    // the rest, as Windows doesn't there.)
+    if (path.native().starts_with(L"\\\\?\\"))
+        return L"\\\\?\\" + std::filesystem::path(path.native().substr(4)).lexically_normal().make_preferred().native();
     std::filesystem::path whole = std::filesystem::absolute(path, ec);
     if (ec || whole.native().size() < 240) return path.native();
     const std::wstring name = whole.lexically_normal().make_preferred().native();

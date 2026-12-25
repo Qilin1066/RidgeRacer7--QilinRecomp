@@ -7,6 +7,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
 - Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
 - The download has the full licence texts of the Vulkan headers beside the page that names them.
+- Windows: a disc image is unpacked into a folder very deep in others too (a company's or a school's cloud folder, a download unpacked several folders down). It said that the drive may be full.
+- When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
+- A game folder or a file in it that another program has open, or that isn't yours to read, is named as that. It was called damaged, or a folder without a PS3 game.
 - Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
 - Android: "Remove or rebuild the game". Remove frees the space of the disc's copy and the build; Rebuild makes the game again from the copy that is there, for a game that doesn't start. Your saves stay either way.
 - Android: a removal the app was closed in the middle of can be finished: "Remove or rebuild the game" stays there until everything is gone.

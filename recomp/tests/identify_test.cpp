@@ -201,6 +201,26 @@ int main(int argc, char** argv) {
     const SupportedBuild builds[] = {{"Ridge Racer 7 (USA)", "BLUS30001", "01.02", self_hash, program_hash, "Ridge Racer 7"}};
     const IdentifyOptions options{.want = "Ridge Racer 7 (USA)", .builds = builds, .flash = flash_in_game, .make_program = nullptr};
 
+    // A file another program holds alone, or a folder that can't be listed, is called that: not damaged, not without a game.
+    make_game(game, elf, "BLUS30001", "01.02", true, true);
+#if defined(_WIN32)
+    for (const fs::path& held : {game / "PS3_GAME" / "PARAM.SFO", game / "PS3_GAME" / "USRDIR" / "EBOOT.BIN", game / "PS3_GAME" / "USRDIR" / "EBOOT.elf", game,
+                                 game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {
+        const HANDLE h = CreateFileW(held.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        const Identity id = identify(game, options);
+        CHECK(id.code == 2 && has(id.message, "can't be opened: another program may ") && !has(id.message, "damaged"));
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+#else
+    fs::permissions(game, fs::perms::none);
+    if (std::error_code closed; fs::directory_iterator(game, closed), closed) {  // (root lists it all the same)
+        const Identity id = identify(game, options);
+        CHECK(id.code == 2 && has(id.message, "That folder can't be opened"));
+    }
+    fs::permissions(game, fs::perms::owner_all);
+#endif
+
     // The supported build, from the disc's folder, PS3_GAME or USRDIR.
     make_game(game, elf, "BLUS30001", "01.02", true, true);
     for (const fs::path& given : {game, game / "PS3_GAME", game / "PS3_GAME" / "USRDIR"}) {

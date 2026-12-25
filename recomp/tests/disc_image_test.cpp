@@ -15,6 +15,7 @@
 #include <tuple>
 #include <vector>
 
+#include "deep_folder.hpp"
 #include "disc_image.hpp"
 #include "elf_builder.hpp"
 #include "identify.hpp"
@@ -163,10 +164,7 @@ std::vector<Node> disc(const std::vector<Node>& more = {}, std::string_view titl
                                 folder("USRDIR", usrdir)})};
 }
 
-}  // namespace
-
-int main() {
-    const fs::path root = fs::temp_directory_path() / "qilin-rr7-disc-image-test";
+void test_images(const fs::path& root) {
     std::error_code ec;
     fs::remove_all(root, ec);
     const fs::path flash = root / "RPCS3" / "dev_flash";
@@ -301,7 +299,27 @@ int main() {
         CHECK(has(e.what(), "isn't an empty folder") && fs::exists(out / "mine.txt"));
     }
 
+    // What can't be written is said with the system's reason (here a folder is in the file's place).
+    try {
+        DiscImage whole(iso);
+        whole.write(whole.files().front(), root / "games");
+        CHECK(false);
+    } catch (const std::exception& e) {
+        CHECK(has(e.what(), "can't be written: ") && !has(e.what(), "drive may be full"));
+    }
+
     fs::remove_all(root, ec);
+}
+
+}  // namespace
+
+int main() {
+    test_images(fs::temp_directory_path() / "qilin-rr7-disc-image-test");
+    {
+        // The same in a folder very deep in others, as the launcher names one on Windows (\\?\C:\...).
+        const deep::Folder far_down("qilin-rr7-disc-image");
+        test_images(far_down.path / "test");
+    }
     if (failures) {
         std::println(stderr, "{} checks failed", failures);
         return 1;

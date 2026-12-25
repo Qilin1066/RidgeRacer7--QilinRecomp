@@ -53,6 +53,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +66,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include "archive.hpp"
@@ -896,10 +898,15 @@ int cmd_shaders(const Args& a) {
             old && std::string_view(reinterpret_cast<const char*>(old->data()), old->size()) == text) {
             std::println("{} is up to date", utf8_path(folder / "shaders.cpp"));
         } else {
+            errno = 0;
             std::ofstream f(folder / "shaders.cpp", std::ios::binary);
-            f << text;
+            if (f) f << text;
+            const int why = f ? 0 : errno;
+            errno = 0;
             f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
-            if (!f) throw Failure{std::format("cannot write {}: the disk may be full", utf8_path(folder / "shaders.cpp"))};
+            if (const int reason = why ? why : errno; !f)
+                throw Failure{std::format("cannot write {}: {}", utf8_path(folder / "shaders.cpp"),
+                                          reason ? std::generic_category().message(reason) : "the disk may be full")};
             std::println("written to {}", utf8_path(folder / "shaders.cpp"));
         }
     }

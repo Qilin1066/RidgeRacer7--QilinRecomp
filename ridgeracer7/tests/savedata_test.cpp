@@ -497,6 +497,8 @@ int main() {
         payload = "a new game's";
         for (const char* name : {"PARAM.SFO", "DATA.BIN"}) {
             Held held(folder / name);
+            const std::filesystem::path whole = std::filesystem::absolute(folder / name).make_preferred();
+            check(qilin::saves::held_by_another(L"\\\\?\\" + whole.native()), "held, also by its name in Windows' long form");
             check(load() == 0x8002b402u, "a save held for longer is an access error, not a save that isn't there");
             check(rr7::take_save_note().find("BLUS30001HELD") != std::string::npos, "and the player is told");
             held.release();

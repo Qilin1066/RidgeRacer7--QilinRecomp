@@ -49,6 +49,9 @@ public:
     // foreground", as of the last poll). Nothing is presented meanwhile (the system allows no GPU work there): the
     // caller should stop its own drawing too. Always false elsewhere.
     bool in_background() const;
+    // Run as the app leaves the front, or the system ends it, before the system may stop it (which it does without another
+    // word): what is only in memory is written there. Inside poll().
+    void set_background_step(std::function<void()> step);
     // The pads' buttons and the mouse's left button held now (PadButton bits),
     // as of the last poll. Every controller connected is read, as one (the
     // sticks and triggers are whichever is pushed furthest). Nothing is held
@@ -184,6 +187,8 @@ public:
     // image, its own fence), so that the others' submissions don't wait for
     // the screen's refresh. Without one, the caller locks as it sees fit.
     void set_queue_lock(std::mutex* lock);
+    // That lock taken by the window's thread, and given back, from outside a picture (the game parked in the background).
+    void hold_queue(bool on);
     Gpu& gpu();
     // Headless: the last frame presented, as RGBA8 at the target's size. Opaque black before the first frame.
     std::vector<uint8_t> read_back();

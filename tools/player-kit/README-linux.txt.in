@@ -6,7 +6,7 @@ program translated into C++ and compiled for your computer, drawn with
 Vulkan. Some drawing is still wrong.
 
 No game data is included, and no PS3 keys. You need your own copy of the
-game: @RELEASE@. Another version of a disc is taken unchecked: if one
+game: @RELEASE@. Another version of a disc isn't officially supported: if one
 stops, please report it.
 
 

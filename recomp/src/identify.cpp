@@ -251,10 +251,10 @@ Identity identify(const fs::path& input, const IdentifyOptions& options) {
         return with(3, "This is " + what + ", the right game, with its EBOOT.elf. " + how_to_get_fonts());
     if (!build->pinned()) {
         // For the player to report, so that the build can be pinned (the launcher shows only that it is the right folder).
-        std::println(stderr, "qilin identify: {} is a release the project hasn't checked yet: EBOOT.BIN {}, program {}", what,
+        std::println(stderr, "qilin identify: {} isn't a release this version has a description of: EBOOT.BIN {}, program {}", what,
                      self ? self->sha256 : std::string("(not there)"), program_hash);
-        return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts. This release hasn't been "
-                       "checked by the project yet: if building or playing it stops, please report it, with the hashes this check printed." + made);
+        return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts. This release isn't "
+                       "officially supported: if building or playing it stops, please report it, with the hashes this check printed." + made);
     }
     return with(0, "This is " + what + ": the right game folder, with its decrypted EBOOT.elf and the PS3's fonts." + made);
 }

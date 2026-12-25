@@ -10,7 +10,7 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 
 ## Your disc
 
-**Expanded identification.** Reissues with a listed PlayStation 3 title ID can be recognized through that ID. If a disc has an unfamiliar ID, identification uses the game name in `PARAM.SFO`. Builds outside the pinned versions in the table are accepted unchecked.
+**Expanded identification.** Reissues with a listed PlayStation 3 title ID can be recognized through that ID. If a disc has an unfamiliar ID, identification uses the game name in `PARAM.SFO`. Builds outside the pinned versions in the table are accepted, but not officially supported.
 
 **Supported releases**, each pinned by its hashes (`recomp/src/identify.cpp`):
 
@@ -21,7 +21,7 @@ A static recompilation of **Ridge Racer 7** (Namco Bandai Games, PlayStation 3, 
 | Asia | `BCAS20001` | 01.00 |
 | Europe | `BCES00009` | 01.01 |
 
-Another version of these, or another release whose `PARAM.SFO` names the game, is taken unchecked ([below](#your-copy-of-the-game)).
+Another version of these, or another release whose `PARAM.SFO` names the game, is taken too, but isn't officially supported ([below](#your-copy-of-the-game)).
 
 **What to choose:** the disc's folder (the one holding `PS3_GAME`), copied as it is, with `EBOOT.elf`, which RPCS3 decrypts from its `EBOOT.BIN`, in `PS3_GAME/USRDIR`, and the PS3's fonts (`dev_flash`) where the game finds them. Or a **decrypted disc image**: an `.iso`, or the first part of one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`), with your `RPCS3` folder beside it ([below](#a-disc-image-iso)). An image that is still encrypted, a PlayStation Store `.pkg` or an archive (`.zip`, `.7z`, `.rar`) isn't read. Nothing is uploaded, and the project has no PS3 keys.
 
@@ -107,7 +107,7 @@ An image as a PC drive reads it off the disc is encrypted, and is recognised and
 
 Each disc's program is its own, so a game built from one plays only that one (it says so, naming both). Nothing in the tools or the runtime is tied to either program's addresses: the code, the archive's directory, the shaders and the SPU programs are all found by their shape. The language is the console's, `language` in the settings file's `[console]` (or the settings menu): `english` and `japanese` on every disc; `french`, `german`, `spanish` and `italian` on Europe's (another disc shows its English). In Japanese, the Japanese and Asian discs confirm with Circle whatever the console says, as on a Japanese console; Europe's follows the console's `enter_button` (Cross unless set to `circle`). Both programs keep their play data under one name, `BLJS10001GAME`, in the port's one data folder, so a save carries over from one release to the other (tried: the USA disc's save, read by the Japanese disc, its distance driven and its profile kept).
 
-**Other releases** are taken unchecked: another version of any disc, and any other release whose `PARAM.SFO` names the game (a reprint's, or another region's), with its `EBOOT.elf` checked against its `EBOOT.BIN` and every step stopping with a clear message on anything it doesn't know. `qilin identify` prints their hashes. If building or playing one stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned too.
+**Other releases** are taken too, but aren't officially supported: another version of any disc, and any other release whose `PARAM.SFO` names the game (a reprint's, or another region's), with its `EBOOT.elf` checked against its `EBOOT.BIN` and every step stopping with a clear message on anything it doesn't know. `qilin identify` prints their hashes. If building or playing one stops, please [open an issue](https://github.com/Qilin1066/RidgeRacer7--QilinRecomp/issues) with that message and those hashes; once one copy is known to work, its build is pinned too.
 
 ### Downloadable content (the music packs, stickers and events)
 

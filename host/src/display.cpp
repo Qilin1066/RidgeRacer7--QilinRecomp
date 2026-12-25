@@ -273,8 +273,15 @@ struct Display::Impl {
         if (const std::string said = show_watch.missed(std::chrono::steady_clock::now(), why); !said.empty()) note("window: %s", said.c_str());
     }
     std::chrono::steady_clock::time_point hidden_next{};  // minimised: the next present's time
-    // iPadOS: the app isn't in front (in the background, or the system's view over it). Nothing is drawn or submitted.
+    // iPadOS and Android: the app isn't in front (in the background, or the system's view over it). Nothing is drawn or submitted.
     bool background = false;
+    // The system's word on the app itself (app_event_watch), and what is done as it goes (set_background_step).
+    std::thread::id loop_thread;  // the one that made the window: SDL's events come on it, inside poll
+    bool app_watched = false;
+    bool surface_stale = false;  // (Android: the app was away, and the system took its native window: made again before the next picture)
+    std::function<void()> on_background;
+    static bool SDLCALL app_event_watch(void* user, SDL_Event* event);
+    void finish_submitted();
     // With vsync and VK_KHR_present_wait: each present has an id, and the next
     // frame waits until the one before is on screen, so at most one waits in
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
@@ -576,6 +583,7 @@ struct Display::Impl {
 
     // The queue's lock (set_queue_lock), held for what follows; none if there is no lock.
     std::mutex* queue_lock = nullptr;
+    bool queue_held = false;  // the window's thread has it (hold_queue)
     std::unique_lock<std::mutex> lock_queue() { return queue_lock ? std::unique_lock<std::mutex>(*queue_lock) : std::unique_lock<std::mutex>(); }
 
     bool restore_surface() {
@@ -630,7 +638,7 @@ struct Display::Impl {
         retire_swapchain();
         vkDestroySurfaceKHR(gpu.instance, surface, nullptr);
         surface = VK_NULL_HANDLE;
-        need_rebuild = true;
+        need_rebuild = true, surface_stale = false;
         suboptimal_rebuilds = 0;  // the replacement surface gets its own retry budget
     }
 
@@ -910,6 +918,11 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // (What the system's sound mixer and the like call the program, where SDL would say "SDL Application".)
         SDL_SetHint(SDL_HINT_APP_NAME, options.title);
         if (!SDL_GetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE)) use_controller_db(SDL_GetBasePath());  // (the caller's folder first)
+#if defined(__ANDROID__)
+        // By default SDL stops this thread inside SDL_PollEvent for as long as the app is in the background, while the
+        // game's own threads run on. The main loop pauses the game there instead (main.cpp, park_in_background).
+        SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+#endif
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL can't start: %s", SDL_GetError());
         d.log_input = std::getenv("RIDGERACER7_INPUT_LOG") != nullptr;
         d.open_all_pads();  // those already connected (not only the ones SDL announces later)
@@ -952,6 +965,8 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
+        d.loop_thread = std::this_thread::get_id();
+        d.app_watched = SDL_AddEventWatch(Impl::app_event_watch, &d);
         d.cursor_activity_at = SDL_GetTicks();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
         // (Dragged down to a few pixels, the menu couldn't be used in it.)
@@ -993,6 +1008,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
 
 Display::~Display() {
     Impl& d = *impl_;
+    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
     if (d.gpu.device) {
         {
             const auto q = d.lock_queue();
@@ -1076,25 +1092,6 @@ bool Display::poll() {
             (e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED && (!d.window || e.display.displayID == SDL_GetDisplayForWindow(d.window))))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
-#if defined(QILIN_IOS)
-        // iPadOS allows no GPU work in the background: from "will enter the background" (Control Centre, a call, the
-        // home screen) nothing is presented, and what was submitted is let finish; the game is paused (main.cpp) until
-        // the app is in front again, when the window's images are made again.
-        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
-            if (!d.background) {
-                d.background = true;
-                {
-                    const auto q = d.lock_queue();
-                    vkDeviceWaitIdle(d.gpu.device);
-                }
-                say("the app is in the background: the game is paused");
-            }
-        } else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND && d.background) {
-            d.background = false;
-            d.need_rebuild = true;
-            say("the app is in front again: the game goes on");
-        }
-#endif
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
             if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);
             else list_controllers();  // say why it isn't used
@@ -1388,7 +1385,9 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
     uint32_t index = 0;
     VkResult acquired_result = VK_SUCCESS;
     if (d.window) {
-        if (d.background) return false;  // iPadOS: nothing drawn in the background
+        if (d.background) return false;  // iPadOS and Android: nothing drawn in the background
+        // (Not every driver answers a surface whose native window is gone with VK_ERROR_SURFACE_LOST_KHR.)
+        if (d.surface_stale && d.surface) d.recreate_surface();
         const bool rebuild = d.need_rebuild || d.vsync_built != d.picture.vsync ||
                              (!d.picture.vsync && d.variable_refresh_built != d.picture.variable_refresh) || !d.swapchain;
         if ((rebuild && !d.build_swapchain()) || !d.swapchain) {
@@ -1797,6 +1796,79 @@ VkFormat Display::swap_format() const { return impl_->window ? impl_->swap_forma
 uint32_t Display::swap_image_count() const { return static_cast<uint32_t>(impl_->swap_images.size()); }
 void Display::set_event_hook(std::function<bool(const void*)> hook) { impl_->hook = std::move(hook); }
 void Display::set_pad_filter(std::function<uint32_t(uint32_t, uint32_t)> filter) { impl_->pad_filter = std::move(filter); }
+// The system's word on the app itself (iPadOS, Android): SDL queues none of these events, it only tells its event watches,
+// as the system may stop the app the moment they return. poll looked for them in the queue, where they never came, so the
+// game and its sound went on behind the home screen.
+bool Display::Impl::app_event_watch(void* user, SDL_Event* event) {
+    Impl& d = *static_cast<Impl*>(user);
+    switch (event->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+    case SDL_EVENT_TERMINATING:
+        if (std::this_thread::get_id() != d.loop_thread) break;
+        // iPadOS allows no GPU work in the background, and Android takes the window's surface away: from "will enter the
+        // background" (the app no longer in front: Control Centre, a call, the home screen) nothing is presented, and what
+        // was submitted is let finish. The caller stops its own drawing too (in_background).
+        if (!std::exchange(d.background, true)) {
+            d.finish_submitted();
+            say("the app is in the background: the game is paused");
+            if (d.on_background) d.on_background();
+        }
+        break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        if (std::this_thread::get_id() != d.loop_thread) break;
+        // The window's images are made again (they may have changed size, or be out of date).
+        if (std::exchange(d.background, false)) {
+            d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+#if defined(__ANDROID__)
+            d.surface_stale = true, d.surfaces_lost = 0;
+#endif
+            say("the app is in front again: the game goes on");
+        }
+        break;
+    case SDL_EVENT_WILL_ENTER_FOREGROUND:
+    case SDL_EVENT_LOW_MEMORY: break;
+    default: return true;
+    }
+    // Into the queue, for poll and the menu, in its place among the others. (Not SDL_PushEvent, which would come back here.)
+    if (!event->common.timestamp) event->common.timestamp = SDL_GetTicksNS();
+    (void)SDL_PeepEvents(event, 1, SDL_ADDEVENT, 0, 0);
+    return true;
+}
+// Everything submitted so far finished, two seconds at the most: vkDeviceWaitIdle has no limit, and the system ends an app
+// that keeps it waiting as it leaves the front. (A device that is lost is found out by the next picture.) The queue is the
+// renderer's thread's too: its turn is waited for no longer, and is this thread's already while the game is parked
+// (hold_queue), where the app may come to the front and leave it again within one poll.
+void Display::Impl::finish_submitted() {
+    if (!gpu.device) return;
+    std::unique_lock<std::mutex> turn;
+    if (queue_lock && !queue_held) {
+        turn = std::unique_lock<std::mutex>(*queue_lock, std::try_to_lock);
+        for (int waited = 0; !turn && waited < 200; ++waited) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            (void)turn.try_lock();
+        }
+        if (!turn) return;
+    }
+    const VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence all = VK_NULL_HANDLE;
+    if (vkCreateFence(gpu.device, &fi, nullptr, &all) != VK_SUCCESS) return;
+    VkResult r = vkQueueSubmit2(gpu.queue, 0, nullptr, all);
+    if (r == VK_SUCCESS && (r = vkWaitForFences(gpu.device, 1, &all, VK_TRUE, 2'000'000'000)) == VK_TIMEOUT) {
+        say("the graphics card hasn't finished the last pictures in two seconds: left to it");
+        return;  // (the fence too: it is still the card's)
+    }
+    vkDestroyFence(gpu.device, all, nullptr);
+}
+void Display::hold_queue(bool on) {
+    Impl& d = *impl_;
+    if (!d.queue_lock || on == d.queue_held) return;
+    if (on) d.queue_lock->lock();
+    else d.queue_lock->unlock();
+    d.queue_held = on;
+}
+void Display::set_background_step(std::function<void()> step) { impl_->on_background = std::move(step); }
+
 // Windows runs a window's move and resize in a loop of its own, inside the message pump: poll's SDL_PollEvent doesn't
 // return until the mouse is let go, so the picture stood still for as long as the window was held, while the game and its
 // sound went on. SDL ticks that loop (every 10 ms or so) with an expose event marked as a live resize, which an event

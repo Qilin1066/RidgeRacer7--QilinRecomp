@@ -226,11 +226,15 @@ bool camera_aspect_known(const qilin::Elf& elf) {
     });
 }
 
+static std::atomic<bool> g_little_time{false};
+void little_time_left() { g_little_time = true; }
+
 void exit_process(int code) {
     // The settings and an F9 capture asked of the file worker (menu.cpp), written before the end. (Signing out or the console
     // closed: the system ends the game itself after some five seconds, so the waits are shorter and the rest still done.)
     bool soon = false;
     (void)qilin::host::quit_requested(&soon);
+    soon = soon || g_little_time;
     if (!qilin::host::wait_for_files(std::chrono::seconds(soon ? 2 : 5))) log("files were still being written after %d seconds: ending anyway", soon ? 2 : 5);
     // (Not released: the process ends holding it, so no save starts after.)
     if (!save_commit_lock().try_lock_for(std::chrono::seconds(soon ? 1 : 2))) log("a save was still being written: ending anyway");

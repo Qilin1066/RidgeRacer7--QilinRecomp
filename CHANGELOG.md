@@ -17,6 +17,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A game that gets ahead of its SPU work no longer stops: on a slow or hot phone the course select piled up more than 32 SPU tasks at once and the game closed with "a 33rd task" (#42, "crashes only when not screen recording"). v0.17.7 made room for 128; now a new task waits for one of them to end instead of being refused, and the log says when that happens.
 - A start that waits for ever on a disc file the game won't take now stops after ten seconds with which file and why, even while the game reads other files meanwhile or asks for two files in turn: one read of any other file used to restart the count, so the window could stay black with nothing said (#2).
 - Music packs copied from RPCS3 as they are (#9: the `.edat` files and a `.rap`, DISC 2: Net DISC greyed out): the message at the start now names the pack's content ID and its licence, and says that a `.rap` copied into the game's folder can't be used there, only by RPCS3. `qilin dlc`, when RPCS3 can't decrypt a file, says whether RPCS3 holds that file's `.rap` and where a copy of it is.
+- Phones, tablets and iPads: leaving the game for another app or the home screen stops it properly. The picture, the sound and the game's time stand still, your settings are written at once, and the game goes on where it was when you come back. The system's message that the app is leaving didn't reach the game before.
+- Android: closing the app from the list of recent apps gives the game up to five seconds to finish what it is writing, instead of one.
+- Plainer words for another version of a disc: it isn't officially supported, and the launcher and the texts say so.
 
 ## [0.18.0] - 2026-12-25
 

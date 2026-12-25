@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
         make_game(game, elf, "BLJS10001", "01.00", true, true);
         const Identity j = identify(game, any);
         CHECK(j.code == 0 && j.ok && j.title == "Ridge Racer 7 (Japan)" && j.id == "BLJS10001" && j.version == "01.00");
-        CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "hasn't been checked"));
+        CHECK(has(j.message, "BLJS10001 version 01.00") && has(j.message, "isn't officially supported"));
         // The downloads' older name is still the USA disc alone.
         CHECK(identify(game, IdentifyOptions{.want = "Ridge Racer 7 (USA)", .builds = both, .flash = flash_in_game, .make_program = nullptr}).code == 3);
         // Still checked: the decrypted program is there, and is EBOOT.BIN's.
@@ -400,10 +400,10 @@ int main(int argc, char** argv) {
         const IdentifyOptions any{.want = "Ridge Racer 7", .builds = all, .flash = flash_in_game, .make_program = nullptr};
         make_game(game, elf, "BLUS30001", "01.02", true, true);
         const Identity pinned = identify(game, any);
-        CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "hasn't been checked"));
+        CHECK(pinned.code == 0 && pinned.title == "Ridge Racer 7 (USA)" && !has(pinned.message, "isn't officially supported"));
         make_game(game, elf, "BLUS30001", "01.00", true, true);
         const Identity older = identify(game, any);
-        CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "hasn't been checked"));
+        CHECK(older.code == 0 && older.title == "Ridge Racer 7 (USA)" && has(older.message, "BLUS30001 version 01.00") && has(older.message, "isn't officially supported"));
         make_game(game, elf, "BCES00009", "01.00", true, true);
         const Identity europe = identify(game, any);
         CHECK(europe.code == 0 && europe.title == "Ridge Racer 7" && has(europe.message, "Ridge Racer 7, BCES00009 version 01.00"));
@@ -422,7 +422,7 @@ int main(int argc, char** argv) {
                 const IdentifyOptions regional{.want = want, .builds = supported_builds(), .flash = flash_in_game, .make_program = nullptr};
                 const Identity alternate = identify(game, regional);
                 CHECK(alternate.ok && alternate.title == name && alternate.id == serial && alternate.version == "02.00");
-                CHECK(has(alternate.message, "hasn't been checked"));
+                CHECK(has(alternate.message, "isn't officially supported"));
             }
         }
     }

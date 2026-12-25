@@ -279,6 +279,8 @@ std::recursive_timed_mutex& save_commit_lock();
 // The folder of saves on the console's hard disk, `hdd` (dev_hdd0).
 std::filesystem::path savedata_folder(const std::filesystem::path& hdd);
 [[noreturn]] void exit_process(int code);
+// The system ends the program itself in a few seconds (an app closed in the background): exit_process waits less.
+void little_time_left();
 // Zeroed guest memory for the runtime's own use (thread-local blocks, the arguments): never freed.
 uint32_t allocate(uint32_t size, uint32_t alignment);
 uint32_t try_allocate(uint32_t size, uint32_t alignment);

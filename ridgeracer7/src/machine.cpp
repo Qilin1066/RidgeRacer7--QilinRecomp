@@ -42,7 +42,6 @@ struct Import {
 struct Machine {
     qilin::rt::AddressSpace space;
     std::span<const qilin::rt::LiftedFunction> functions;
-    qilin::rt::FunctionIndex function_index;  // the functions by address, for calls through a register
     std::span<const qilin::rt::LiftedSpuProgram> spu_programs;
     std::vector<Import> imports;
     std::chrono::steady_clock::time_point started;
@@ -54,6 +53,14 @@ struct Machine {
     uint32_t natives_count = 0;
 };
 Machine* g_machine = nullptr;
+// What every call through a register needs, by itself: the functions by address, and of each import only what its calls use
+// (its handler, null if it isn't provided, and its name, which lives as long as the machine).
+qilin::rt::FunctionIndex g_functions;
+struct ImportCall {
+    void (*handler)(Cpu&) = nullptr;
+    const char* name = nullptr;
+};
+std::vector<ImportCall> g_import_calls;
 // A development aid: with RR7_ERRORS in the environment, every error code the system hands the game is logged (a game may ignore one).
 bool g_log_errors = false;
 // An error code from a library (CELL_..._ERROR: 0x80 then the library's facility, cellAtrac's 0x8061, cellSysutil's 0x8002,
@@ -69,29 +76,50 @@ std::array<uint32_t, 2> g_draw_distance_addresses{};
 // Another: with RR7_CALLS=<a thread's id in hex, or "all">, every call that thread makes to the system is logged with its first arguments and its result.
 uint32_t g_trace_thread = 0;
 bool g_trace_all = false;
+// Whether any of these is asked for: all a call looks at when none is.
+bool g_watch_calls = false;
 bool traced() { return g_trace_all || (g_trace_thread && current_thread() == g_trace_thread); }
 
-qilin::rt::GuestFn find_function(uint32_t address) { return g_machine->function_index.find(address); }
+qilin::rt::GuestFn find_function(uint32_t address) { return g_functions.find(address); }
 
 // ---- the hooks lifted code calls ----
 
-void on_call(Cpu& c, uint32_t target) {
-    if (target >= kImportCode && target < kImportCode + 4 * g_machine->imports.size() && target % 4 == 0) {
-        const Import& import = g_machine->imports[(target - kImportCode) / 4];
-        if (!import.handler)
-            fatal("the game called %s (%s, id %08x), which this runtime doesn't provide yet; it would return to %08x", import.name.empty() ? "a function with no name" : import.name.c_str(),
-                  import.library.c_str(), import.id, static_cast<uint32_t>(c.lr));
-        trace::note(trace::Kind::Enter, trace::kImport | (target - kImportCode) / 4, static_cast<uint32_t>(c.r[3]));
-        thread_enters(import.name.c_str(), 0, static_cast<uint32_t>(c.lr));
-        const bool logged = traced();
-        const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
+[[noreturn]] void not_provided(const Cpu& c, const Import& import) {
+    fatal("the game called %s (%s, id %08x), which this runtime doesn't provide yet; it would return to %08x", import.name.empty() ? "a function with no name" : import.name.c_str(),
+          import.library.c_str(), import.id, static_cast<uint32_t>(c.lr));
+}
+
+void on_import(Cpu& c, uint32_t index) {
+    const ImportCall import = g_import_calls[index];
+    if (!import.handler) not_provided(c, g_machine->imports[index]);
+    trace::note(trace::Kind::Enter, trace::kImport | index, static_cast<uint32_t>(c.r[3]));
+    thread_enters(import.name, 0, static_cast<uint32_t>(c.lr));
+    if (!g_watch_calls) {
         import.handler(c);
         thread_leaves();
-        trace::note(trace::Kind::Leave, trace::kImport | (target - kImportCode) / 4);
-        if (logged)
-            log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, to %08x", current_thread(), import.name.c_str(), static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
-                static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), static_cast<uint32_t>(c.lr));
-        if (g_log_errors && library_error(c.r[3])) log("(errors) %s returned %08x to %08x", import.name.c_str(), static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(c.lr));
+        trace::note(trace::Kind::Leave, trace::kImport | index);
+        return;
+    }
+    const bool logged = traced();
+    const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
+    import.handler(c);
+    thread_leaves();
+    trace::note(trace::Kind::Leave, trace::kImport | index);
+    if (logged)
+        log("(calls) %08x %s(%llx, %llx, %llx, %llx) = %llx, to %08x", current_thread(), import.name, static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1),
+            static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3), static_cast<unsigned long long>(c.r[3]), static_cast<uint32_t>(c.lr));
+    if (g_log_errors && library_error(c.r[3])) log("(errors) %s returned %08x to %08x", import.name, static_cast<uint32_t>(c.r[3]), static_cast<uint32_t>(c.lr));
+}
+
+void on_call(Cpu& c, uint32_t target) {
+    // (The game's own functions first: nearly every call through a register is a virtual function's or a callback's, and
+    // the addresses below, the runtime's own, are none of the program's.)
+    if (const qilin::rt::GuestFn fn = find_function(target)) {
+        fn(c);
+        return;
+    }
+    if (target >= kImportCode && target < kImportCode + 4 * g_import_calls.size() && target % 4 == 0) {
+        on_import(c, (target - kImportCode) / 4);
         return;
     }
     if (target >= kNativeCode && target < kNativeCode + 4 * kNativeFunctions && target % 4 == 0) {
@@ -101,9 +129,7 @@ void on_call(Cpu& c, uint32_t target) {
         return;
     }
     if (target == kReturnToHost) fatal("a jump to the address a thread's first function returns to (LR %08x)", static_cast<uint32_t>(c.lr));
-    const qilin::rt::GuestFn fn = find_function(target);
-    if (!fn) fatal("a call through a register to %08x, which is not a function (it would return to %08x)", target, static_cast<uint32_t>(c.lr));
-    fn(c);
+    fatal("a call through a register to %08x, which is not a function (it would return to %08x)", target, static_cast<uint32_t>(c.lr));
 }
 
 void on_system_call(Cpu& c, uint32_t pc) {
@@ -111,6 +137,12 @@ void on_system_call(Cpu& c, uint32_t pc) {
     if (const auto handler = find_native_system_call(number)) {
         trace::note(trace::Kind::Enter, number, static_cast<uint32_t>(c.r[3]));
         thread_enters("a system call", number, pc);
+        if (!g_watch_calls) {
+            handler(c);
+            thread_leaves();
+            trace::note(trace::Kind::Leave, number);
+            return;
+        }
         const bool logged = traced();
         const uint64_t a0 = c.r[3], a1 = c.r[4], a2 = c.r[5], a3 = c.r[6];
         handler(c);
@@ -344,7 +376,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
     machine.spu_programs = spu_programs;
     machine.info = std::move(info);
     machine.functions = functions;
-    machine.function_index = qilin::rt::FunctionIndex(functions);
+    g_functions = qilin::rt::FunctionIndex(functions);
     machine.started = std::chrono::steady_clock::now();
     g_clock.on_gap = [](int64_t ns) {
         qilin::rt::log("the game didn't run for %.0f s (the computer slept?): that time is left out of its clock", static_cast<double>(ns) / 1e9);
@@ -411,6 +443,9 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
             if (!import.name.empty()) import.handler = find_native_import(import.library, import.name);
             machine.imports.push_back(std::move(import));
         }
+    g_import_calls.clear();
+    for (const Import& import : machine.imports) g_import_calls.push_back({import.handler, import.name.c_str()});
+    if (find_function(kImportCode)) fatal("the program has a function at %08x, where the runtime puts its own", kImportCode);
     commit(kImportDescriptors, static_cast<uint32_t>(8 * machine.imports.size()));
     Cpu cpu;
     cpu.mem = memory;
@@ -474,6 +509,7 @@ int run(const qilin::Elf& elf, std::span<const qilin::rt::LiftedFunction> functi
                 fatal("RR7_CALLS requires \"all\" or a 32-bit hexadecimal thread ID. Received \"%s\".", who);
         }
     }
+    g_watch_calls = g_log_errors || g_trace_all || g_trace_thread != 0;
     set_current_cpu(&cpu);
     const qilin::rt::GuestFn entry = find_function(elf.entry_code());
     if (!entry) fatal("the program's entry point %08x is not among the lifted functions", elf.entry_code());

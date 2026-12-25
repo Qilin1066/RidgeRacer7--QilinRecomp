@@ -49,6 +49,7 @@ struct GraphicsFacts {
     std::string system;    // os-release's ID and ID_LIKE: "ubuntu debian"
     bool nvidia = false, amd = false, intel = false;  // the cards' makers (PCI)
     bool refused = false;  // the card's device file is there, and this account may not open it
+    bool image_based = false;  // an image-based system (rpm-ostree: Fedora Atomic, Bazzite), whose /usr dnf can't change
 };
 
 // os-release's ID and ID_LIKE, without their quotes, one after the other.
@@ -91,6 +92,9 @@ inline std::string driver_advice(const GraphicsFacts& facts, DriverFault fault) 
         if (facts.intel || !facts.amd) command += " vulkan-intel";
     } else if (like("debian") || like("ubuntu")) {
         command = std::string("sudo apt install") + (loader ? " libvulkan1" : "") + " mesa-vulkan-drivers";
+    } else if ((like("fedora") || like("rhel")) && facts.image_based) {
+        return std::string("In a terminal: rpm-ostree install") + (loader ? " vulkan-loader" : "") +
+               " mesa-vulkan-drivers - then restart the computer and start this again (or update the system: rpm-ostree upgrade).";
     } else if (like("fedora") || like("rhel")) {
         command = std::string("sudo dnf install") + (loader ? " vulkan-loader" : "") + " mesa-vulkan-drivers";
     } else if (like("suse") || like("opensuse")) {
@@ -121,6 +125,54 @@ inline bool loader_variable(std::string_view entry) {
     const std::string_view name = entry.substr(0, entry.find('='));
     return name == "LD_LIBRARY_PATH" || name == "LD_PRELOAD" || name == "LD_AUDIT" || name == "DYLD_LIBRARY_PATH" ||
            name == "DYLD_FRAMEWORK_PATH" || name == "DYLD_INSERT_LIBRARIES";
+}
+
+// Whether an environment variable (`NAME=value`, or its name) makes the compiler read headers,
+// libraries or parts of itself from outside the kit: a developer's setting (Nix, Homebrew, a
+// toolbox, a shell profile) that the kit's zig and the Clang in it follow (zig 0.17's
+// std/zig/system/NativePaths.zig and its main.zig read the NIX_, *_INCLUDE_PATH and
+// LIBRARY_PATH ones; ZIG_LIB_DIR replaces the headers and libraries zig ships with).
+inline constexpr std::string_view kCompilerVariables[] = {"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+                                                          "OBJCPLUS_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+                                                          "CCC_OVERRIDE_OPTIONS", "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_LINK", "NIX_LDFLAGS",
+                                                          "ZIG_LIB_DIR", "ZIG_LIBC"};
+inline bool compiler_variable(std::string_view entry) {
+    const std::string_view name = entry.substr(0, entry.find('='));
+    return std::ranges::find(kCompilerVariables, name) != std::end(kCompilerVariables);
+}
+
+// What an AppImage's runtime gives the program in it, and so every program that one starts: the
+// launcher started by a frontend that is an AppImage (Quiver's Linux download) has them too.
+inline bool appimage_variable(std::string_view entry) {
+    const std::string_view name = entry.substr(0, entry.find('='));
+    return name == "APPDIR" || name == "APPIMAGE" || name == "ARGV0" || name == "OWD";
+}
+
+// Whether `path` is `folder` or below it, by their text (both absolute, as Linux spells them).
+inline bool in_folder(std::string_view path, std::string_view folder) {
+    while (folder.size() > 1 && folder.ends_with('/')) folder.remove_suffix(1);
+    while (path.size() > 1 && path.ends_with('/')) path.remove_suffix(1);
+    if (folder.size() < 2 || folder.front() != '/') return false;
+    return path.starts_with(folder) && (path.size() == folder.size() || path[folder.size()] == '/');
+}
+
+// A list of folders with ':' between them (PATH, LD_LIBRARY_PATH) without those in `folder` or
+// below it (an AppImage's mounted contents, $APPDIR). Unchanged for a folder that isn't absolute.
+inline std::string without_folders_in(std::string_view list, std::string_view folder) {
+    std::string out;
+    bool first = true;
+    for (std::string_view rest = list;;) {
+        const std::size_t end = std::min(rest.find(':'), rest.size());
+        const std::string_view entry = rest.substr(0, end);
+        if (!in_folder(entry, folder)) {
+            if (!first) out += ':';
+            out += entry;
+            first = false;
+        }
+        if (end == rest.size()) break;
+        rest.remove_prefix(end + 1);
+    }
+    return out;
 }
 
 // Where zig keeps its own cache (its C++ library, compiled for this computer): the folder it

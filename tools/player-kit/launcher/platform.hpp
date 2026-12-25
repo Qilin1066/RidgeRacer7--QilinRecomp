@@ -93,6 +93,11 @@ bool same_drive(const std::filesystem::path& a, const std::filesystem::path& b);
 // drive is mounted with that turned off (noexec). "" where it can; Linux and macOS only.
 std::string programs_off_note(const std::filesystem::path& folder);
 
+// Linux: the folder of the AppImage that started this launcher ($APPDIR, a frontend's such as
+// Quiver's), which passes on its own programs (PATH) and libraries (LD_LIBRARY_PATH) to what it
+// starts; "" when there is none, or this launcher is itself in it. "" elsewhere.
+std::string foreign_appimage_folder();
+
 // Milliseconds the computer was awake: a build that slept half the night in
 // the middle took no longer for it (Windows' and macOS's steady_clock count the sleep).
 std::int64_t awake_ms();

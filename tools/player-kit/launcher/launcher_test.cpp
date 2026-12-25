@@ -404,6 +404,24 @@ void test_kit() {
     CHECK(steam_libraries("/home/p/.local/share/Steam/ubuntu12_32/steam-runtime/lib:/usr/lib") && !steam_libraries("/nix/store/x/lib") && !steam_libraries(""));
     CHECK(loader_variable("LD_LIBRARY_PATH=/app/lib") && loader_variable("LD_PRELOAD=") && !loader_variable("LD_LIBRARY_PATHS=x") &&
           !loader_variable("SYSTEM_LD_LIBRARY_PATH=/x") && !loader_variable("PATH=/usr/bin:LD_PRELOAD=x"));
+    CHECK(compiler_variable("CPLUS_INCLUDE_PATH=/home/linuxbrew/.linuxbrew/include") && compiler_variable("NIX_CFLAGS_COMPILE") &&
+          compiler_variable("ZIG_LIB_DIR=/x") && compiler_variable("LIBRARY_PATH=") && !compiler_variable("ZIG_GLOBAL_CACHE_DIR=/c") &&
+          !compiler_variable("LD_LIBRARY_PATH=/x") && !compiler_variable("PATH=/usr/bin") && !compiler_variable("CPATHS=x"));
+    CHECK(appimage_variable("APPDIR=/tmp/.mount_Q") && appimage_variable("APPIMAGE") && appimage_variable("ARGV0=x") && appimage_variable("OWD=/") &&
+          !appimage_variable("APPDATA=x") && !appimage_variable("PWD=/"));
+    CHECK(in_folder("/tmp/.mount_Q/usr/lib", "/tmp/.mount_Q/") && in_folder("/tmp/.mount_Q", "/tmp/.mount_Q") && in_folder("/tmp/.mount_Q/", "/tmp/.mount_Q") &&
+          !in_folder("/tmp/.mount_Q2/lib", "/tmp/.mount_Q") && !in_folder("/usr/lib", "") && !in_folder("/usr/lib", "/") && !in_folder("lib", "lib"));
+    CHECK(without_folders_in("/tmp/.mount_Q/usr/bin:/usr/bin:/tmp/.mount_Q:/bin", "/tmp/.mount_Q") == "/usr/bin:/bin" &&
+          without_folders_in("/tmp/.mount_Q/usr/lib", "/tmp/.mount_Q") == "" && without_folders_in("/a::/b", "/tmp/x") == "/a::/b" &&
+          without_folders_in("/a:/b", "relative") == "/a:/b" && without_folders_in("", "/tmp/x") == "");
+    {
+        // Bazzite and Fedora Atomic: rpm-ostree, not dnf, adds a package to the system.
+        GraphicsFacts atomic{system_family("ID=bazzite\nID_LIKE=\"fedora\"\n"), false, true, false, false, true};
+        CHECK(driver_advice(atomic, DriverFault::NoDriver).find("rpm-ostree install mesa-vulkan-drivers") != std::string::npos &&
+              driver_advice(atomic, DriverFault::NoDriver).find("dnf") == std::string::npos);
+        atomic.image_based = false;
+        CHECK(driver_advice(atomic, DriverFault::NoLoader).find("sudo dnf install vulkan-loader mesa-vulkan-drivers") != std::string::npos);
+    }
     CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
           zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.

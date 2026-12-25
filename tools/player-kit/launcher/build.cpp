@@ -24,6 +24,7 @@
 #include <unistd.h>
 #endif
 
+#include "desktop_text.hpp"
 #include "disc_files.hpp"
 #include "files_folder.hpp"
 #include "hash.hpp"
@@ -1234,6 +1235,14 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     };
     for (const auto& [name, value] : compiler_tool({}, {}).environment)
         log.line("The compiler can't keep its own files in the home folder: " + name + " is " + value + ".");
+#if !defined(_WIN32)
+    // What the kit's programs are started without (process.hpp), for whoever reads a failed build's log.
+    for (const std::string_view name : kCompilerVariables)
+        if (const std::string value = environment(std::string(name).c_str()); !value.empty())
+            log.line("Left out for the compiler: " + std::string(name) + " (" + for_the_log(value) + ").");
+    if (const std::string appimage = foreign_appimage_folder(); !appimage.empty())
+        log.line("Started by a program in an AppImage (" + for_the_log(appimage) + "): its folders are left out of PATH and LD_LIBRARY_PATH for what this starts.");
+#endif
 
     if (options.check_input) {
         const InputCheck check = check_input(kit, input);

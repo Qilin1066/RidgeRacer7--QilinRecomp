@@ -596,7 +596,20 @@ std::expected<void, std::string> remember_disc(const Kit& kit, const fs::path& d
     }
     std::error_code ec;
     const fs::path nearby = kit.user / "launcher-disc-nearby.txt";
-    const fs::path relative = fs::absolute(disc, ec).lexically_normal().lexically_relative(fs::absolute(kit.top, ec).lexically_normal());
+    // By where each really is: one folder has two names where a link leads to it (Fedora Atomic's
+    // and Bazzite's /home is a link to /var/home, and this launcher knows its own folder by the second),
+    // and a disc beside the download, named by the first, was "../../../home/...", which led
+    // nowhere once the download folder moved.
+    const auto real = [](const fs::path& p) {
+        std::error_code e;
+#if !defined(_WIN32)  // (Windows: as before, by the names given; a junction there stays as named)
+        if (fs::path r = fs::weakly_canonical(p, e); !e) return r;
+#endif
+        return fs::absolute(p, e).lexically_normal();
+    };
+    // (The disc's own name kept: a link to a disc is found by its name, as its tracks are.)
+    const fs::path named = fs::absolute(disc, ec).lexically_normal();
+    const fs::path relative = (real(named.parent_path()) / named.filename()).lexically_relative(real(kit.top));
     // (Nothing for another drive, or a disc unpacked in the data folder, which doesn't move with the download.)
     if (relative.empty() || relative.is_absolute() || within(disc, kit.user) || within(disc, kit.discs())) fs::remove(nearby, ec);
     else (void)write_file(nearby, show(relative));

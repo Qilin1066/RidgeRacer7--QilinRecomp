@@ -250,6 +250,18 @@ std::string programs_off_note(const fs::path& folder) {
            ": its drive is mounted with that turned off (noexec). Move it to another drive, your home folder for example, or mount the drive without noexec, then try again.";
 }
 
+std::string foreign_appimage_folder() {
+#if defined(__linux__)
+    const std::string appdir = environment("APPDIR");
+    if (appdir.empty() || appdir.front() != '/') return {};
+    // (This launcher in it, as if it were packed as one: its own folders are its own.)
+    if (in_folder(own_path().string(), appdir)) return {};
+    return appdir;
+#else
+    return {};
+#endif
+}
+
 bool same_drive(const fs::path& a, const fs::path& b) {
     struct stat first{}, second{};
     return ::stat(a.c_str(), &first) == 0 && ::stat(b.c_str(), &second) == 0 && first.st_dev == second.st_dev;
@@ -355,6 +367,7 @@ namespace {
 fs::path find_program(std::string_view name) {
     std::string path = environment("PATH");
     path += ":/usr/bin:/bin:/usr/local/bin";
+    const std::string appimage = foreign_appimage_folder();
     for (std::string_view rest = path; !rest.empty();) {
         const size_t end = std::min(rest.find(':'), rest.size());
         const std::string_view dir = rest.substr(0, end);
@@ -366,6 +379,8 @@ fs::path find_program(std::string_view name) {
         // A snap's curl can't write into the shared temporary folder or a hidden one: it ends well, and the
         // download isn't there. Its wget and tar are shut in the same way.
         if (dir.starts_with("/snap/") || dir.starts_with("/var/lib/snapd/")) continue;
+        // Nor one of a frontend's AppImage (Quiver's): its programs need the libraries in it.
+        if (in_folder(dir, appimage)) continue;
         const fs::path p = fs::path(std::string(dir)) / std::string(name);
         struct stat st{};
         if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0) return p;

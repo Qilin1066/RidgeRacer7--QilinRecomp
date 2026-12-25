@@ -10,6 +10,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- Linux: started from a launcher that is an AppImage (Quiver's Linux download), the build and the game no longer get that launcher's own programs and libraries, and an update uses the system's curl and tar, not ones packed in the AppImage.
+- Linux: the bundled compiler ignores a developer's include and library settings (CPATH, LIBRARY_PATH, Nix's, ZIG_LIB_DIR), which could make it build the game against the wrong headers; build.log says when it left one out.
+- Linux: when the system's security rules (SELinux, AppArmor) refuse to start the bundled compiler from where the download was unpacked, the message says so, instead of saying the file isn't marked as a program.
+- Bazzite and Fedora Atomic: without Vulkan, the launcher suggests rpm-ostree, as dnf can't install there; and a disc kept in the download folder is still found after the folder is moved, though /home is a link there.
 - A game that gets ahead of its SPU work no longer stops: on a slow or hot phone the course select piled up more than 32 SPU tasks at once and the game closed with "a 33rd task" (#42, "crashes only when not screen recording"). v0.17.7 made room for 128; now a new task waits for one of them to end instead of being refused, and the log says when that happens.
 - A start that waits for ever on a disc file the game won't take now stops after ten seconds with which file and why, even while the game reads other files meanwhile or asks for two files in turn: one read of any other file used to restart the count, so the window could stay black with nothing said (#2).
 - Music packs copied from RPCS3 as they are (#9: the `.edat` files and a `.rap`, DISC 2: Net DISC greyed out): the message at the start now names the pack's content ID and its licence, and says that a `.rap` copied into the game's folder can't be used there, only by RPCS3. `qilin dlc`, when RPCS3 can't decrypt a file, says whether RPCS3 holds that file's `.rap` and where a copy of it is.

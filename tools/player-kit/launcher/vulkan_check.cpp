@@ -47,6 +47,8 @@ GraphicsFacts graphics_facts() {
     GraphicsFacts facts;
     facts.system = system_family(text_of(fs::exists("/etc/os-release") ? "/etc/os-release" : "/usr/lib/os-release"));
     std::error_code ec;
+    std::error_code ostree;
+    facts.image_based = fs::exists("/run/ostree-booted", ostree);  // (Fedora Atomic, Bazzite: rpm-ostree's mark)
     for (fs::directory_iterator it("/sys/class/drm", ec), end; !ec && it != end; it.increment(ec)) {
         const std::string maker = text_of(it->path() / "device" / "vendor");
         facts.nvidia = facts.nvidia || maker.starts_with("0x10de");

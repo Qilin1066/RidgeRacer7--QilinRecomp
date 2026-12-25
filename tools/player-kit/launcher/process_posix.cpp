@@ -182,14 +182,29 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     for (std::string& a : args_text) argv.push_back(a.data());
     argv.push_back(nullptr);
 
+    // A frontend that is an AppImage (Quiver's) gave this launcher its own name, programs and
+    // libraries: none of that is for what the launcher starts, the game neither.
+    const std::string appimage = foreign_appimage_folder();
     std::vector<std::string> env_text;
     for (char** e = environ; e && *e; ++e) {
         const std::string_view entry(*e);
-        if (command.kit_program && loader_variable(entry)) continue;
+        // (The compiler's own too: a developer's include and library folders aren't the kit's.)
+        if (command.kit_program && (loader_variable(entry) || compiler_variable(entry))) continue;
         bool replaced = false;
         for (const auto& [name, value] : command.environment)
             if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
-        if (!replaced) env_text.emplace_back(entry);
+        if (replaced) continue;
+        if (!appimage.empty()) {
+            if (appimage_variable(entry)) continue;
+            const std::string_view name = entry.substr(0, entry.find('='));
+            if (name == "PATH" || name == "LD_LIBRARY_PATH") {
+                const std::string kept = without_folders_in(entry.substr(std::min(entry.size(), name.size() + 1)), appimage);
+                if (!kept.empty()) env_text.push_back(std::string(name) + "=" + kept);
+                else if (name == "PATH") env_text.emplace_back("PATH=/usr/local/bin:/usr/bin:/bin");
+                continue;
+            }
+        }
+        env_text.emplace_back(entry);
     }
     // A variable given twice takes its last value, as on Windows (whose block keeps one entry a
     // name): both were passed here, and the C library's getenv() found the first.
@@ -214,6 +229,12 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             const int e = errno;
             if (command.kit_program && e == EACCES) {
                 if (const std::string note = programs_off_note(program.parent_path()); !note.empty()) return std::unexpected(note);
+                // Marked as a program all the same: refused by the system's security rules (SELinux,
+                // AppArmor, an administrator's), which allow programs from some folders only.
+                if (struct stat st{}; stat(program.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR) && st.st_uid == geteuid())
+                    return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e) +
+                                           "; it is marked as a program, but this system's security rules (SELinux, AppArmor) don't let it start from " +
+                                           program.parent_path().string() + ": unpack the download into your home folder, as yourself, and start it from there");
                 return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e) +
                                        "; it isn't marked as a program, and that couldn't be changed: unpack the download again, as yourself, into your home folder");
             }

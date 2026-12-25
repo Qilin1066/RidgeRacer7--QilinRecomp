@@ -17,6 +17,7 @@
 #include "import_names.hpp"
 #include "kernel.hpp"
 #include "qilin/host/file_worker.hpp"
+#include "qilin/host/quit_request.hpp"
 #include "qilin/rt/dispatch.hpp"
 #include "qilin/rt/memory.hpp"
 #include "qilin/rt/report.hpp"
@@ -226,10 +227,13 @@ bool camera_aspect_known(const qilin::Elf& elf) {
 }
 
 void exit_process(int code) {
-    // The settings and an F9 capture asked of the file worker (menu.cpp), written before the end.
-    if (!qilin::host::wait_for_files()) log("files were still being written after five seconds: ending anyway");
+    // The settings and an F9 capture asked of the file worker (menu.cpp), written before the end. (Signing out or the console
+    // closed: the system ends the game itself after some five seconds, so the waits are shorter and the rest still done.)
+    bool soon = false;
+    (void)qilin::host::quit_requested(&soon);
+    if (!qilin::host::wait_for_files(std::chrono::seconds(soon ? 2 : 5))) log("files were still being written after %d seconds: ending anyway", soon ? 2 : 5);
     // (Not released: the process ends holding it, so no save starts after.)
-    if (!save_commit_lock().try_lock_for(std::chrono::seconds(2))) log("a save was still being written after two seconds: ending anyway");
+    if (!save_commit_lock().try_lock_for(std::chrono::seconds(soon ? 1 : 2))) log("a save was still being written: ending anyway");
     // The pipelines made since the cache was last written (it is written once the game has made none for three seconds:
     // a race quit soon after its first corners kept none of them, and they were compiled again, stuttering, next time).
     renderer_pipelines_save();
@@ -244,6 +248,7 @@ void exit_process(int code) {
     __gcov_dump();
 #endif
     qilin::rt::flush_log();  // (the log's own thread writes its lines: all of them, before the end)
+    qilin::host::quit_done();  // (signing out of Windows waits for this)
     // At once: other threads may be running, and the objects they use must not be torn down under them.
     std::_Exit(code);
 }

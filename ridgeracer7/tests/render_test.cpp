@@ -567,9 +567,10 @@ void test_block_space() {
     const auto again = b.take(128, 128);        // (256 is free again: 128 bytes at 256)
     CHECK(again && *again == 128);
     b.give(*again, 128), b.give(*x, 100), b.give(*z, 600);
-    CHECK(b.free_bytes() == 1024);
+    CHECK(b.free_bytes() == 1024 && b.empty());
     const auto all = b.take(1024, 1024);        // (every piece joined into one)
     CHECK(all && *all == 0 && !b.take(1, 1));
+    CHECK(!b.empty());
     CHECK(!b.take(0, 16) && !b.take(16, 3));    // (nothing, or an alignment no power of two)
 }
 

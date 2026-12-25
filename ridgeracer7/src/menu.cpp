@@ -106,6 +106,18 @@ void name_field(const char* label, std::string& value, size_t most) {
     }
 }
 
+// The scale of the display the window is on.
+float window_scale(SDL_Window* window) {
+    float dpi = SDL_GetWindowDisplayScale(window);
+#if defined(QILIN_IOS)
+    // UIKit's window is in points already: the display's scale is mostly its pixel density, which ImGui's framebuffer
+    // scale covers.
+    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
+    if (dpi < 1.0f) dpi = 1.0f;
+#endif
+    return std::isfinite(dpi) && dpi > 0.0f ? dpi : 1.0f;
+}
+
 }  // namespace
 
 Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path folder, std::mutex& queue)
@@ -118,19 +130,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui::StyleColorsDark();
-    // 1.25x, as the other recomps have it, times the display's own scale.
-    float dpi = SDL_GetWindowDisplayScale(window);
-#if defined(QILIN_IOS)
-    // UIKit's window is in points already: the display's scale is mostly its pixel density, which ImGui's framebuffer
-    // scale covers.
-    if (const float density = SDL_GetWindowPixelDensity(window); density > 0.0f) dpi /= density;
-    if (dpi < 1.0f) dpi = 1.0f;
-#endif
-    if (!(dpi > 0.0f)) dpi = 1.0f;
-    ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
-    ImGui::GetStyle().FontScaleMain = 1.25f;
-    ImGui::GetStyle().FontScaleDpi = dpi;
+    follow_scale();
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists (which can be a virtual pad, or a wheel's base).
@@ -148,7 +148,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, display.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
@@ -199,6 +199,21 @@ Menu::~Menu() {
     if (open_ || opening_) request_pause(false);
 }
 
+// 1.25x, as the other recomps have it, times the display's own scale and the player's menu size. Made again when either
+// changes: the window moved to a display of another scale kept the first one's, too small to read or too large to fit.
+void Menu::follow_scale() {
+    const float dpi = window_scale(static_cast<SDL_Window*>(display_.sdl_window()));
+    const unsigned zoom = std::clamp(s_.menu_scale, kMenuScaleMin, kMenuScaleMax);
+    if (dpi == scaled_dpi_ && zoom == scaled_for_) return;
+    scaled_dpi_ = dpi, scaled_for_ = zoom;
+    ImGuiStyle style;  // (a new one: ScaleAllSizes multiplies what is there)
+    ImGui::StyleColorsDark(&style);
+    style.FontScaleMain = 1.25f * static_cast<float>(zoom) / 100.0f;
+    style.FontScaleDpi = dpi;
+    style.ScaleAllSizes(style.FontScaleMain * dpi);
+    ImGui::GetStyle() = style;
+}
+
 void Menu::notify(const std::string& text, uint64_t ms) {
     if (!ok_) return;
     banner_ = text;
@@ -226,6 +241,7 @@ void save_settings_later(const std::filesystem::path& folder, const Settings& s,
 
 void Menu::save() {
     s_.fullscreen = display_.fullscreen();
+    if (!s_.save_allowed) return notify("Settings changes won't be saved this run: a copy of the damaged settings file couldn't be kept.");
     // On screen too, when it fails: a full disk, or the file held by a sync client or a virus scanner, and the player
     // thought the changes kept (as Toy Commander's).
     save_settings_later(folder_, s_, [mail = mail_](const std::string& where) {
@@ -263,6 +279,12 @@ bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
     if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) menu_shortcut_.clear();
+    // A control waiting for its press takes none made in another program (a controller's come here whichever window has the
+    // keyboard); on a phone or tablet the app put away.
+    if (capture_ >= 0 && (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)) {
+        capture_ = -1, wait_release_ = true;
+        note_ = "Nothing was set: the window lost the keyboard.";
+    }
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED) menu_shortcut_.remove(e.gdevice.which);
     bool pad_shortcut = false;
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
@@ -452,6 +474,7 @@ void Menu::tick() {
         drawn_ = false;
         return;
     }
+    follow_scale();
     ImGui_ImplVulkan_NewFrame();
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
@@ -1001,6 +1024,15 @@ void Menu::display_page() {
     ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency);
     ImGui::EndDisabled();
     ImGui::Checkbox("Frame times (F3)", &s_.performance_overlay);
+    {
+        // (Taken when the slider is let go: the menu growing under the mouse moved the slider away from it.)
+        static int size = 0;
+        static bool sliding = false;
+        if (!sliding) size = int(s_.menu_scale);
+        ImGui::SliderInt("Menu size", &size, int(kMenuScaleMin), int(kMenuScaleMax), "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        sliding = ImGui::IsItemActive();
+        if (!sliding) s_.menu_scale = unsigned(size);
+    }
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
@@ -1073,6 +1105,30 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", display_.device_name().c_str());
+    if (const std::string& why = display_.gpu().not_preferred; !why.empty()) ImGui::TextWrapped("%s", why.c_str());
+
+    ImGui::Separator();
+    // Asked first, as the controls' own.
+    if (ImGui::Button("Back to the default picture settings")) ImGui::OpenPopup("Back to the default picture settings?");
+    if (ImGui::BeginPopupModal("Back to the default picture settings?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Put this page's picture settings back to the defaults? The window, the display and\nthe graphics device stay as they are.");
+        if (ImGui::Button("Keep mine") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();
+        ImGui::SameLine();
+        if (ImGui::Button("Back to the defaults##picture")) {
+            default_picture(s_);
+            renderer_set_anisotropy(s_.anisotropy);
+            renderer_set_interpolation(s_.interpolate);
+            set_draw_distance_patch(s_.draw_distance);
+            display_.set_picture(picture_of(s_));
+#if !defined(QILIN_IOS)
+            if (display_.fullscreen()) display_.set_fullscreen(true);  // the mode for the refresh settings as they are now
+#endif
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void Menu::game_page() {
@@ -1092,6 +1148,9 @@ void Menu::game_page() {
                 if (ImGui::Selectable(name.c_str(), name == s_.sound_device)) s_.sound_device = name;
             ImGui::EndCombo();
         }
+        int extra = int(s_.sound_extra_ms);
+        if (ImGui::SliderInt("Extra sound latency", &extra, 0, int(kSoundExtraMost), "%d ms", ImGuiSliderFlags_AlwaysClamp)) s_.sound_extra_ms = unsigned(extra);
+        ImGui::TextDisabled("For a computer whose sound crackles: more is kept ready, and heard that much later.");
     }
 
     ImGui::SeparatorText("The console's own settings (read the next time the game starts)");
@@ -1148,6 +1207,8 @@ void Menu::game_page() {
     }
     ImGui::SameLine();
 #endif
+    if (ImGui::Button("Save a screenshot (F12)")) screenshot();  // (a phone or a pad has no F12)
+    ImGui::SameLine();
     if (ImGui::Button("Copy details for a report")) copy_details();
     if (!data_note_.empty()) ImGui::TextWrapped("%s", data_note_.c_str());
 }

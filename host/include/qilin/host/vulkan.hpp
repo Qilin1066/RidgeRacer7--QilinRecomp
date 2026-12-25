@@ -11,6 +11,7 @@
 #include <volk.h>
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,7 +38,13 @@ VkResult image_memory(const Gpu& gpu, const VkMemoryRequirements& need, VkDevice
 // is said: in the log after 5 s, and after 30 s the program stops with a message naming the wait (`what`) and what to
 // do (a hung driver, or a Vulkan layer of another program's that holds the queue), instead of a window that never
 // changes again. A device lost stops it at once, as check does.
+// (A software renderer, the processor drawing, is only slow: it is waited for as long as it takes.)
 void wait_fence(VkDevice device, VkFence fence, const char* what);
+// Submits to gpu.queue (the caller holds its lock, where it is shared). Memory short for a moment (another program's, the
+// frames under way) refuses a submission that works a moment later: what runs is waited for, `give_back` (may be null)
+// lets go of memory kept in reserve, and it is tried again for some three seconds before the program stops for it.
+void queue_submit(const Gpu& gpu, const VkSubmitInfo& work, VkFence fence, const std::function<void()>& give_back = {});
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& work, VkFence fence, const std::function<void()>& give_back = {});
 
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
@@ -85,6 +92,10 @@ struct Gpu {
     bool texture_bc = false;
     // Every device here that could draw (the settings menu offers them).
     std::vector<std::string> usable;
+    // The processor draws (llvmpipe, SwiftShader): no graphics card's driver was found. Slow; said in the log and on screen.
+    bool software = false;
+    // Why the graphics device the settings name isn't the one in use, as a sentence; empty when it is, or none is named.
+    std::string not_preferred;
     // For the start-up log: the driver ("NVIDIA 566.36, Vulkan 1.3.289, loader 1.4.304") and every Vulkan layer the
     // loader offers, "<name> (<what it says it is>)". Another program's implicit layer (an overlay, a recorder, a
     // shader cache: Steam's, OBS's, RivaTuner's...) is loaded into the game without being asked for.

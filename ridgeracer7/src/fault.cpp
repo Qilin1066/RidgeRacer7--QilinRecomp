@@ -34,6 +34,7 @@
 #include "guest_thread.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
+#include "qilin/host/writes_under_way.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
 
@@ -201,6 +202,8 @@ void begin_report() {
 // What stopped the game, kept for the box shown at the end (report.hpp's show_stop).
 char g_stop_reason[512] = "";
 [[noreturn]] void end_report() {
+    // (A save, the settings or a capture another thread is writing: two seconds at most, and never for this thread's own.)
+    if (!qilin::host::settle_writes()) qilin::rt::crash_line("  (a file was still being written when the game ended)");
     qilin::rt::show_stop(g_stop_reason);
     std::_Exit(70);
 }

@@ -21,6 +21,8 @@ public:
         if (size) free_.emplace(0, size);
     }
     uint64_t size() const { return size_; }
+    // Nothing taken: its memory can be let go.
+    bool empty() const { return free_.size() == 1 && free_.begin()->second == size_; }
     uint64_t free_bytes() const {
         uint64_t n = 0;
         for (const auto& [at, bytes] : free_) n += bytes;

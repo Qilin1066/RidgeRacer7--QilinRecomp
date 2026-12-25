@@ -19,6 +19,12 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: the disc's copy and the game's build have a **Stop** button, a build that was stopped goes on where it was, and a notification says when either is done.
 - Android: why the game ended is said when Android closed it for want of memory, it stopped answering, or it failed. The app has an icon, and a device without Vulkan 1.3 is told the version it has.
 - The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full; later ones recompile only what changed.
+- **Menu size** on the menu's Display page, 75 to 200%. The menu also follows the display's own scale when its window moves to another one.
+- **Extra sound latency** on the Game page, up to 100 ms, for a computer whose sound crackles. It is off unless you set it.
+- A button on the Display page puts the picture settings back to their defaults, asked first. The window, the display, the graphics device and the menu's size stay as they are.
+- A button on the Game page saves a screenshot, for a phone or a controller without F12.
+- Linux and macOS: after a run that stopped by itself, the next start says why and where its log is.
+- The game says on screen when it is drawn by the processor for want of a graphics driver, and the Display page says why when the chosen graphics card isn't the one in use.
 - The log says which system, processor and memory the computer has, and which settings aren't at their defaults.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - The launcher takes a decrypted PS3 disc image as well as the disc's folder (asked for in #46): an `.iso`, or one split in parts (`.iso.0`, `.iso.001`, `.iso.66600`). It is unpacked once, with `EBOOT.elf` made by RPCS3 and the fonts copied from it when RPCS3 is beside the image. `qilin extract <disc image> --out <folder>` does the same from a command line. An image that is still encrypted is recognised and refused.
@@ -29,8 +35,22 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The downloads are smaller: no debug information in the Linux one's libraries, no symbols in the Windows one's programs.
 - The hint with the driving keys is shown at the first start only; the Controls page has it at any time.
 
+- Every push checks the whole history for game data and lifted code, and that a download has every header the game's build needs. The Linux checks keep compiled files between runs, and the Android app waits three hours for the release it belongs to.
+
 ### Fixed
 
+- Windows: signing out or shutting down ends the game properly: the save being written, the settings and the pipelines made are finished first. Windows never told the game before.
+- A crash waits up to two seconds for a save that is being written.
+- macOS and iPad: saves and settings are written through to the drive itself, so a power cut right after a save doesn't lose it.
+- A window the system refuses a picture for a moment (a display switched, a driver restarting) is asked again for ten seconds before the game stops.
+- A graphics card out of memory for a moment is given back what isn't needed and asked again before the game stops. The settings menu could also run out of its own small share.
+- A second damaged settings file no longer replaces the copy kept of the first one. Where no copy can be kept, the file is left alone and the menu says that nothing is saved.
+- A settings file left empty or full of zeros by a power cut is replaced by the last start's settings.
+- A control waiting for its button takes none pressed while another program has the keyboard.
+- Going from one graphics card to another and back no longer makes every pipeline again: each card keeps its own file.
+- The window can't be made too small to use the menu in.
+- The Mac download tells Finder it needs macOS 14.5, where it said 13.3 and the first build then failed.
+- The recompiler took a jump table's size from a comparison whose branch could still reach the jump. No table is trusted on that ground any more.
 - Android: a disc folder in an online app (Drive, OneDrive) is waited for until its list is whole, and a file that came through cut short is said instead of being kept.
 - Android: too little free space is said before the disc is copied or the game built, not after; a compiler Android ended for want of memory is run again on its own.
 - Windows: the game opens files in folders deeper than 260 characters where Windows allows long paths.

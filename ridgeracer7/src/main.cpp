@@ -39,6 +39,7 @@
 #include "gcm.hpp"
 #include "guest_thread.hpp"
 #include "kernel_sched.hpp"
+#include "last_stop.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
@@ -51,6 +52,8 @@
 #include "qilin/host/display.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
+#include "qilin/host/quit_request.hpp"
+#include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/command_line.hpp"
@@ -297,35 +300,6 @@ std::vector<Press> presses_asked() {
     return out;
 }
 
-// The host asking the program to end other than at the window's close button: Ctrl+C, Ctrl+Break, the console window
-// closed, the session ending (Windows), or SIGINT, SIGTERM or SIGHUP where SDL doesn't turn them into its quit event. They
-// ended the process on the spot: a save being written was cut off, the settings and the pipelines made were lost. Counted
-// here, and taken by the main loop as the window's close is.
-std::atomic<int> g_host_quit{0};
-#if defined(_WIN32)
-BOOL WINAPI on_console_event(DWORD event) {
-    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT) {
-        if (g_host_quit.fetch_add(1) >= 2) return FALSE;  // (a third: the main loop isn't answering)
-        return TRUE;
-    }
-    g_host_quit.fetch_add(1);
-    // Windows ends the process as soon as this returns: wait for the main loop to end it (it doesn't return from that),
-    // within the 5 s the system gives.
-    Sleep(4800);
-    return TRUE;
-}
-#elif !defined(QILIN_IOS) && !defined(__ANDROID__)
-void on_quit_signal(int) {
-    if (g_host_quit.fetch_add(1) >= 2) _exit(130);  // a third: the main loop isn't answering
-}
-void catch_quit_signal(int number) {
-    struct sigaction action {};
-    action.sa_handler = on_quit_signal;
-    sigemptyset(&action.sa_mask);
-    sigaction(number, &action, nullptr);
-}
-#endif
-
 // Seconds on a clock that counts the time the computer sleeps (Linux's steady clock doesn't).
 double clock_with_sleep() {
 #if defined(_WIN32)
@@ -421,8 +395,8 @@ int main(int argc, char** argv) {
     }
     // The host layer's fatal errors (Vulkan, SDL, the sound device) go through rt::fatal: into the log too.
     qilin::host::set_fatal_handler([](const char* message) { qilin::rt::fatal("%s", message); });
-    // A fatal stop waits (briefly) for the settings and a capture being written: they were lost half written.
-    qilin::rt::set_before_fatal([] { (void)qilin::host::wait_for_files(std::chrono::seconds(3)); });
+    // A fatal stop waits (briefly) for the settings, a save and a capture being written: they were lost half written.
+    qilin::rt::set_before_fatal([] { (void)qilin::host::settle_writes(std::chrono::seconds(3)); });
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
     const auto elf = qilin::load_game_elf(*files);
@@ -478,12 +452,17 @@ int main(int argc, char** argv) {
     }
     // The settings file (ridgeracer7.ini), in the data folder with the saves; the console's settings the game reads from it.
     const std::filesystem::path data_folder = qilin::host::user_folder();
+    std::string last_stop;  // what stopped the run before this one, if it didn't end as asked
     // The log, beside the console's: ridgeracer7.log in the data folder for this run (F9's capture takes it), and
     // ridgeracer7.old.log the run before, so that starting the game again after a crash doesn't lose what the crash said.
     {
         const std::filesystem::path log = data_folder / "ridgeracer7.log";
         std::error_code ec;
         std::filesystem::rename(log, data_folder / "ridgeracer7.old.log", ec);
+#if !defined(_WIN32) && !defined(QILIN_IOS) && !defined(__ANDROID__)
+        // (Windows has a message box for it, the iPad and Android their own. Told once: the log is turned over each start.)
+        if (!ec) last_stop = rr7::stop_in_log(data_folder / "ridgeracer7.old.log");
+#endif
         const bool append = ec && ec != std::errc::no_such_file_or_directory;
         if (append) {
             std::fprintf(stderr, "ridgeracer7: can't rotate %s (%s), appending this session\n",
@@ -501,6 +480,10 @@ int main(int argc, char** argv) {
     qilin::host::set_log_handler([](const char* line) { qilin::rt::log("%s", line); });
     rr7::run_above_background();  // (Windows: above the machine's other programs; RR7_PRIORITY=normal leaves it)
     std::vector<std::string> settings_problems;  // lines of the file that didn't read (shown once the window is up)
+    if (!last_stop.empty()) {
+        settings_problems.push_back("The game stopped by itself the last time: " + last_stop);
+        settings_problems.push_back("  To report it, send " + qilin::utf8_path(data_folder / "ridgeracer7.old.log"));
+    }
     // A data folder that can't be written (full, read-only, or kept from the game by a virus scanner's folder guard) keeps
     // nothing past this run: saves, settings, the log, the pipelines made (so each start makes them again). It was only
     // logged where each file failed: said on screen too.
@@ -595,6 +578,7 @@ int main(int argc, char** argv) {
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
     std::pair published_volume{settings.volume, false};
     rr7::set_audio_volume(published_volume.first, published_volume.second);
+    rr7::set_audio_extra_latency(settings.sound_extra_ms);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
     host::Display::Options o;
@@ -629,6 +613,9 @@ int main(int argc, char** argv) {
         // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
         const host::Gpu& gpu = display.gpu();
         qilin::rt::log("graphics driver: %s", gpu.driver.c_str());
+        if (gpu.software)  // (said in the log as the device was chosen: vulkan.cpp)
+            settings_problems.push_back(gpu.name + " is a software renderer: the processor draws everything, slowly. Install the graphics card's own\n"
+                                        "  driver, one with Vulkan 1.3.");
         std::string offered;
         for (const std::string& layer : gpu.layers) offered += (offered.empty() ? "" : "; ") + layer;
         qilin::rt::log("Vulkan layers the loader offers (another program's implicit ones load into the game unasked): %s", offered.empty() ? "none" : offered.c_str());
@@ -904,19 +891,15 @@ int main(int argc, char** argv) {
             main_passes.fetch_add(1, std::memory_order_relaxed);
             show_picture();
         });
-    // The host's other ways of asking the program to end (g_host_quit): from now, the loop below takes them.
-#if defined(_WIN32)
-    SetConsoleCtrlHandler(on_console_event, TRUE);
-#elif !defined(QILIN_IOS) && !defined(__ANDROID__)
-    // With a window SDL makes SIGINT and SIGTERM its quit event, the window's close; without one, here.
-    if (quiet) catch_quit_signal(SIGINT), catch_quit_signal(SIGTERM);
-    catch_quit_signal(SIGHUP);  // (the terminal it was started from closing)
-#endif
+    // The host's other ways of asking the program to end (quit_request.hpp: Ctrl+C, the console closed, signing out): from
+    // now, the loop below takes them. (The sign-out's window after the game's own: SDL has set the DPI awareness by then.)
+    qilin::host::take_quit_requests(!quiet);
+    if (!quiet) qilin::host::watch_session_end();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
     bool away = false;                          // (pause_unfocused holds the game)
 #endif
     unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
-    while (display.poll() && !g_host_quit.load(std::memory_order_relaxed)) {
+    while (display.poll() && !qilin::host::quit_requested()) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         rr7::clock_beat();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
@@ -974,6 +957,7 @@ int main(int argc, char** argv) {
             published_volume = volume;
         }
         display.set_stick_deadzone(settings.stick_deadzone);
+        rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
         rr7::renderer_set_interpolation(settings.interpolate);
@@ -1072,7 +1056,7 @@ int main(int argc, char** argv) {
         }
         show_picture();
     }
-    qilin::rt::log(g_host_quit.load() ? "asked to end (Ctrl+C, the console closed or the session ending)" : "the window was closed");
+    qilin::rt::log(qilin::host::quit_requested() ? "asked to end (Ctrl+C, the console closed or the session ending)" : "the window was closed");
     finish_saves();
     menu.save_if_open();
     remember_window();

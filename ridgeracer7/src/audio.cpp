@@ -96,6 +96,8 @@ uint32_t g_running_ports = 0;  // one bit per running port, maintained under g_m
 struct Notification { uint64_t key; uint32_t queue; };
 std::vector<Notification> g_notify;
 std::function<std::unique_ptr<qilin::host::AudioOut>()> g_output;
+// Sound kept queued beyond the usual, in milliseconds (set_audio_extra_latency).
+std::atomic<uint32_t> g_extra_ms{0};
 // The volume asked for (set_audio_volume): its percent and the muted bit in one word, for the mixer to compare.
 std::atomic<uint32_t> g_volume{100};
 bool g_output_set = false;
@@ -196,8 +198,9 @@ void mixer() {
     // (More of it while the card keeps running dry: qilin/host/audio_cushion.hpp.)
     qilin::host::AudioCushion cushion;
     int cushion_ms = 0;
-    const auto target_for = [&cushion_ms](size_t frames) {
-        return double(frames) / 2 + kCushionBlocks * kBlockSamples + double(cushion_ms) * kRate / 1000.0;
+    uint32_t extra_ms = g_extra_ms.load(std::memory_order_relaxed);  // (the player's own, on top: the settings' extra_latency)
+    const auto target_for = [&cushion_ms, &extra_ms](size_t frames) {
+        return double(frames) / 2 + kCushionBlocks * kBlockSamples + double(cushion_ms + static_cast<int>(extra_ms)) * kRate / 1000.0;
     };
     size_t pull = out ? out->pull_frames() : 0;
     uint32_t volume = g_volume.load(std::memory_order_relaxed);
@@ -255,6 +258,11 @@ void mixer() {
         }
         if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
             volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
+        if (const uint32_t asked = g_extra_ms.load(std::memory_order_relaxed); out && asked != extra_ms) {
+            extra_ms = asked;
+            config.target_frames = target_for(pull);
+            pacer.set_target_frames(config.target_frames);
+        }
         second.missed += taken.missed;
         const int16_t* pcm = silence.data();
         if (taken.mixed) {
@@ -528,6 +536,8 @@ constexpr NativeImport kImports[] = {
 void set_audio_volume(unsigned percent, bool muted) {
     g_volume.store(std::min(percent, 100u) | (muted ? 0x100u : 0u), std::memory_order_relaxed);
 }
+
+void set_audio_extra_latency(unsigned ms) { g_extra_ms.store(std::min(ms, 100u), std::memory_order_relaxed); }
 
 void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> open) {
     const std::lock_guard lock(g_mutex);

@@ -30,6 +30,15 @@ namespace qilin::host::cache_file {
 namespace {
 #if !defined(_WIN32)
 bool sync_descriptor(int fd) {
+    // macOS and iOS: their fsync only hands the data to the drive, whose own cache a power cut still empties; F_FULLFSYNC has
+    // the drive write it out. A file system that doesn't take it (some network and FAT ones) gets the fsync.
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    int full;
+    do {
+        full = fcntl(fd, F_FULLFSYNC);
+    } while (full == -1 && errno == EINTR);
+    if (full == 0) return true;
+#endif
     int result;
     do {
         result = fsync(fd);

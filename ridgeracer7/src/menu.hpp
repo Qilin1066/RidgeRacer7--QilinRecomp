@@ -77,6 +77,7 @@ private:
     void toggle();
     void close();
     void save();
+    void follow_scale();
     void draw_menu();
     void controls_page();
     void display_page();
@@ -99,6 +100,8 @@ private:
     std::mutex& queue_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
+    unsigned scaled_for_ = 0;
     VkFormat overlay_format_ = VK_FORMAT_UNDEFINED;
     bool hint_ = false, drawn_ = false, peek_ = false, controls_changed_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)

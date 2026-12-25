@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "last_stop.hpp"
 #include "pause.hpp"
 #include "qilin/host/pad.hpp"
 #include "settings.hpp"
@@ -416,6 +417,52 @@ int main() {
         check(file_text("ridgeracer7.ini.bad") == broken, "the file as it was is kept as ridgeracer7.ini.bad");
         Settings reread;
         check(parse_settings(file_text("ridgeracer7.ini"), reread, error) && settings_text(reread) == settings_text(kept), "and ridgeracer7.ini is written back clean");
+        {
+            // A second damaged file: a copy of its own, the first left as it was.
+            const std::string second = "[sound]\nvolume = loud\n";
+            { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << second; }
+            std::vector<std::string> said;
+            const Settings after = load_settings(dir, &said);
+            check(after.save_allowed && file_text("ridgeracer7.ini.bad") == broken && file_text("ridgeracer7.ini.bad.1") == second &&
+                      !said.empty() && said[0].find("ridgeracer7.ini.bad.1") != std::string::npos,
+                  "a second damaged file doesn't take the first one's copy");
+            Settings held = after;
+            held.volume = 12, held.save_allowed = false;
+            const std::string before = file_text("ridgeracer7.ini");
+            check(!save_settings(dir, held) && file_text("ridgeracer7.ini") == before, "a run that may not save writes nothing");
+        }
+        {
+            // Cut off by a power cut: the last start's.
+            Settings mine = d;
+            mine.volume = 33, mine.menu_scale = 150, mine.sound_extra_ms = 40;
+            check(save_settings(dir, mine) && load_settings(dir).volume == 33 && file_text("ridgeracer7.ini.last") == settings_text(mine),
+                  "a good start keeps the file as it was");
+            for (const std::string& left : {std::string(), std::string(300, '\0')}) {
+                { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << left; }
+                std::vector<std::string> said;
+                const Settings kept = load_settings(dir, &said);
+                check(settings_text(kept) == settings_text(mine) && !said.empty() && file_text("ridgeracer7.ini") == settings_text(mine),
+                      "an empty or zeroed file: the last good start's settings, said so");
+            }
+        }
+        {
+            Settings changed_picture = d;
+            changed_picture.smaa = true, changed_picture.volume = 5, changed_picture.window_width = 900, changed_picture.gpu = "A card", changed_picture.menu_scale = 120;
+            default_picture(changed_picture);
+            check(!changed_picture.smaa && changed_picture.volume == 5 && changed_picture.window_width == 900 && changed_picture.gpu == "A card" &&
+                      changed_picture.menu_scale == 120,
+                  "the default picture leaves the window, the device and the sound alone");
+            Settings t;
+            check(refused("[display]\nmenu_scale = 74\n", "line 2: ") && refused("[sound]\nextra_latency = 101\n", "line 2: ") &&
+                      parse_settings("[display]\nmenu_scale = 200\n[sound]\nextra_latency = 100\n", t, error) && t.menu_scale == 200 && t.sound_extra_ms == 100,
+                  "the menu's size and the extra latency, within their limits");
+        }
+        {
+            { std::ofstream(dir / "a.log", std::ios::binary) << "0.1 s: started\nstopped: first\nstopped: the disc's gone\n  in here\n"; }
+            { std::ofstream(dir / "b.log", std::ios::binary) << "0.1 s: stopped: a line of the log's\nthe process ended with code 0\n"; }
+            check(stop_in_log(dir / "a.log") == "the disc's gone" && stop_in_log(dir / "b.log").empty() && stop_in_log(dir / "none.log").empty(),
+                  "what stopped the last run, from its log");
+        }
         std::vector<std::string> errors;
         const Settings going = parse_settings_keeping_going(broken, errors);
         check(errors.size() == 5 && settings_text(going) == settings_text(kept), "reading on past mistakes gives the same, with each mistake said");

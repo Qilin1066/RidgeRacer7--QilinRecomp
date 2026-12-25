@@ -6,11 +6,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -111,6 +113,38 @@ void check(VkResult r, const char* what) {
     die("Vulkan: %s failed with %s (%d)%s%s%s", what, result_name(r), static_cast<int>(r), hint, done ? ". " : "", done ? done : "");
 }
 
+namespace {
+std::atomic<bool> g_software{false};  // (Gpu::create: the processor draws)
+
+template <typename Submit>
+void submit_or_wait(const Gpu& gpu, const std::function<void()>& give_back, const char* what, Submit&& submit) {
+    constexpr int kTries = 60;
+    VkResult r = submit();
+    for (int tried = 0; tried < kTries && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
+        if (tried == 0) {
+            static std::atomic<int64_t> said{INT64_MIN};  // (once a minute at most)
+            const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (int64_t last = said.load(); (last == INT64_MIN || now - last >= 60) && said.compare_exchange_strong(last, now))
+                note("Vulkan: %s failed with %s: memory is short, tried again for some three seconds", what, result_name(r));
+            // (What the queue runs holds memory: done first. A device lost meanwhile is told by the next try.)
+            (void)vkQueueWaitIdle(gpu.queue);
+            if (give_back) give_back();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        r = submit();
+    }
+    check(r, what);
+}
+}  // namespace
+
+void queue_submit(const Gpu& gpu, const VkSubmitInfo& work, VkFence fence, const std::function<void()>& give_back) {
+    submit_or_wait(gpu, give_back, "vkQueueSubmit", [&] { return vkQueueSubmit(gpu.queue, 1, &work, fence); });
+}
+void queue_submit(const Gpu& gpu, const VkSubmitInfo2& work, VkFence fence, const std::function<void()>& give_back) {
+    submit_or_wait(gpu, give_back, "vkQueueSubmit2", [&] { return vkQueueSubmit2(gpu.queue, 1, &work, fence); });
+}
+
 void wait_fence(VkDevice device, VkFence fence, const char* what) {
     // In one-second waits, counted (not the clock: a PC asleep part way through isn't the GPU's time).
     constexpr unsigned kSaid = 5, kGiveUp = 30;
@@ -122,7 +156,7 @@ void wait_fence(VkDevice device, VkFence fence, const char* what) {
         }
         if (r != VK_TIMEOUT) check(r, what);
         if (waited + 1 == kSaid) note("Vulkan: the GPU hasn't finished %s in %u s (still waiting)", what, kSaid);
-        if (waited + 1 == kGiveUp)
+        if (waited + 1 == kGiveUp && !g_software.load(std::memory_order_relaxed))
             die("Vulkan: the GPU hasn't finished %s in %u s: the graphics driver has hung, or a Vulkan layer of another "
                 "program's (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. "
                 "Start the game again; if it happens again, close those programs or start the game with "
@@ -398,14 +432,21 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         g.driver = text + numbers;
     }
     // (Said in the log, and why when it is here but can't be used: it was told to standard error only, as not here.)
+    g.software = g.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
+    g_software.store(g.software, std::memory_order_relaxed);
+    if (g.software)
+        note("%s is a software renderer: the processor draws everything, slowly. The graphics card's own Vulkan 1.3 driver is missing%s", g.name.c_str(),
+             rejected.empty() ? "" : (", or can't be used:" + rejected).c_str());
     if (!g_preferred.empty() && g.name != g_preferred) {
         const std::string prefix = "\n  " + g_preferred + ": ";
         if (const size_t at = rejected.find(prefix); at != std::string::npos) {
             const size_t end = rejected.find('\n', at + 1);
             const std::string why = rejected.substr(at + prefix.size(), end == std::string::npos ? std::string::npos : end - at - prefix.size());
             note("the settings' graphics device \"%s\" is here but can't be used (%s): using %s", g_preferred.c_str(), why.c_str(), g.name.c_str());
+            g.not_preferred = g_preferred + " is here but can't be used: " + why + ".";
         } else {
             note("the settings' graphics device \"%s\" isn't here: using %s", g_preferred.c_str(), g.name.c_str());
+            g.not_preferred = g_preferred + " isn't connected, or its driver doesn't offer it.";
         }
     }
     vkGetPhysicalDeviceMemoryProperties(g.physical, &g.memory);
@@ -417,6 +458,13 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     qci.pQueuePriorities = &priority;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     for (const auto& r : kRequired13) f13.*r.f13 = VK_TRUE;
+    {
+        // SMAA's first pass, compiled for 1.3, ends a discarded pixel with OpTerminateInvocation, a feature every 1.3 device has.
+        VkPhysicalDeviceVulkan13Features has13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 has{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &has13};
+        vkGetPhysicalDeviceFeatures2(g.physical, &has);
+        f13.shaderTerminateInvocation = has13.shaderTerminateInvocation;
+    }
     // Optional features: on where the device has them.
     VkPhysicalDeviceFeatures have{};
     vkGetPhysicalDeviceFeatures(g.physical, &have);

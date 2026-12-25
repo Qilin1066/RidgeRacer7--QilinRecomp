@@ -634,6 +634,19 @@ struct Display::Impl {
         suboptimal_rebuilds = 0;  // the replacement surface gets its own retry budget
     }
 
+    // The window's images refused for the moment: tried again a frame later, and the game stops only once they have been
+    // refused for ten seconds (one refusal ended it).
+    detail::FailingFor images_refused;
+    static constexpr auto kRefusedFor = std::chrono::seconds(10);
+    bool swapchain_refused(VkResult result, const char* what) {
+        if (!detail::swapchain_refused_for_now(result)) return false;
+        const auto time = images_refused.failed(std::chrono::steady_clock::now());
+        if (time >= kRefusedFor) return false;  // (the caller's check stops the game)
+        if (time == time.zero()) note("window: %s failed with %s: tried again for ten seconds", what, result_name(result));
+        need_rebuild = true;
+        return true;
+    }
+
     bool swapchain_retry(VkResult result) {
         if (result == VK_ERROR_SURFACE_LOST_KHR) {
             recreate_surface();
@@ -668,7 +681,7 @@ struct Display::Impl {
         if (!surface && !restore_surface()) return false;
         VkSurfaceCapabilitiesKHR caps;
         const VkResult caps_result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu.physical, surface, &caps);
-        if (swapchain_retry(caps_result)) return false;
+        if (swapchain_retry(caps_result) || swapchain_refused(caps_result, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")) return false;
         check(caps_result, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
         if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) die("the window's surface can't be drawn into");
         int w = 0, h = 0;
@@ -730,13 +743,13 @@ struct Display::Impl {
         const VkResult create_result = vkCreateSwapchainKHR(gpu.device, &sci, nullptr, &next);
         // Passing oldSwapchain retires it even when creation of its replacement fails.
         retire_swapchain();
-        if (swapchain_retry(create_result)) return false;
+        if (swapchain_retry(create_result) || swapchain_refused(create_result, "vkCreateSwapchainKHR")) return false;
         check(create_result, "vkCreateSwapchainKHR");
         swapchain = next;
         const VkResult images_result = detail::vulkan_list(swap_images, [&](uint32_t* count, VkImage* entries) {
             return vkGetSwapchainImagesKHR(gpu.device, swapchain, count, entries);
         });
-        if (swapchain_retry(images_result)) return false;
+        if (swapchain_retry(images_result) || swapchain_refused(images_result, "vkGetSwapchainImagesKHR")) return false;
         check(images_result, "vkGetSwapchainImagesKHR");
         if (swap_images.empty()) die("the swapchain contains no images");
         if (remade && next_extent.width == extent.width && next_extent.height == extent.height)
@@ -763,6 +776,7 @@ struct Display::Impl {
         make_pipelines(swap_format);
         need_rebuild = false;
         acquire_stuck = false;
+        images_refused.worked();
         return true;
     }
 
@@ -939,6 +953,10 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_DestroyProperties(props);
         if (!d.window) die("can't open a window: %s", SDL_GetError());
         d.cursor_activity_at = SDL_GetTicks();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        // (Dragged down to a few pixels, the menu couldn't be used in it.)
+        SDL_SetWindowMinimumSize(d.window, 320, 180);
+#endif
 #if defined(QILIN_IOS)
         static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
         d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
@@ -1491,7 +1509,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signal;
     }
-    check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+    queue_submit(d.gpu, si, d.done);
     bool presented = true;
     if (d.window) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1635,7 +1653,7 @@ std::vector<uint8_t> Display::read_back() {
         si.pCommandBufferInfos = &cbi;
         {
             const auto q = d.lock_queue();
-            check(vkQueueSubmit2(d.gpu.queue, 1, &si, d.done), "vkQueueSubmit2");
+            queue_submit(d.gpu, si, d.done);
         }
         wait_fence(d.gpu.device, d.done, "the window's last picture");
         if (!d.readback_coherent) {

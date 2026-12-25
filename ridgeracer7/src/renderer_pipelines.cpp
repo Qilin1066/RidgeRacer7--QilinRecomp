@@ -662,7 +662,21 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     std::vector<uint8_t> file;
     std::span<const uint8_t> data;
     if (!folder_.empty()) {
-        file = read_file(folder_ / kCacheFile);
+        // One card's cache in kCacheFile; another's (a laptop's second one, an external one) in a file with its numbers in the
+        // name, so that going from one to the other and back doesn't make every pipeline again. (The same card with
+        // another driver writes over its own.)
+        cache_path_ = folder_ / kCacheFile;
+        file = read_file(cache_path_);
+        if (file.size() >= sizeof(CacheHeader)) {
+            CacheHeader h;
+            std::memcpy(&h, file.data(), sizeof h);
+            if (std::memcmp(h.magic, kCacheMagic, sizeof h.magic) == 0 && (h.vendor != gpu.properties.vendorID || h.device != gpu.properties.deviceID)) {
+                char own[64];
+                std::snprintf(own, sizeof own, "pipelines-%04x-%04x.cache", gpu.properties.vendorID, gpu.properties.deviceID);
+                cache_path_ = folder_ / own;
+                file = read_file(cache_path_);
+            }
+        }
         if (file.size() >= sizeof(CacheHeader)) {
             CacheHeader h;
             std::memcpy(&h, file.data(), sizeof h);
@@ -766,7 +780,7 @@ void PipelineCache::write_files(bool now) {
     std::error_code e;
     std::filesystem::create_directories(folder_, e);
     const bool keys_written = write_file(folder_ / kKeysFile, out);
-    const bool cache_written = write_driver_cache(*gpu_, vk_cache_, folder_ / kCacheFile);
+    const bool cache_written = write_driver_cache(*gpu_, vk_cache_, cache_path_);
     const bool saved = keys_written && cache_written;
     {
         const std::lock_guard lock(mutex_);

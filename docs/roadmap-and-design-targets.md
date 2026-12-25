@@ -90,3 +90,20 @@ Everything is kept in `ridgeracer7.ini` in the game's data folder, `qilin/ridger
 7. **Widescreen 16:9 → 21:9:** Hor+ projection, HUD and menus re-anchored, pillarboxing where a scene can't widen. ✅ the cameras widened and the 2D narrowed back into the middle (21:9 and 32:9). ✅ (after v0.16.0) Auto (the screen's shape), 21:9 as 64:27, and the race's HUD at the screen's edges: the renderer groups each frame's 2D draws that touch, and a group wholly outside the picture's middle fifth moves out to its side (a menu on its backdrop is one group and stays in the middle); HUD placement Custom moves those groups in by 0-25% (`renderer_set_hud`). A HUD part that appears is placed from its second frame. 4:3 and 16:10 aren't offered: the game draws only 16:9.
 8. **High refresh rate:** investigate the game's tick model first (the console runs it at 60 frames a second); that decides between interpolation and a faster tick.
 9. **Extras:** steering wheels, texture replacement packs, etc.
+
+## Later
+
+Things the sister ports have or plan and this one doesn't yet, with what each takes:
+
+- **Going on after the graphics card is lost** (a driver update or reset): the game stops with a message now. It takes making the device, the swapchain, every surface, texture and pipeline again, and writing back what only the card held. AV-Flipper's is the model.
+- **Touch controls** on Android and the iPad: a drawn pad with the pressure of R2 and L2, places the player can move, and its own page in the menu. It needs trying on a phone.
+- **The menu, and the Android app's screens, in the player's language:** every text of the menu through one table, with fonts for Japanese. The launcher has five languages already.
+- **At most 30 frames a second while a phone is hot:** Android's thermal status read by the app, and a decision on the game's 60 Hz clock, which 30 shown frames must not slow.
+- **Brightness, contrast, gamma, saturation, an aid for colour blindness, night mode, mono sound and balance:** a last pass over the picture and a step in the mixer. The settings' names should be the sister ports'.
+- **Averaging a larger picture down in linear light, with up to 8 by 8 taps** (`host/shaders/plain.frag`; 4 by 4 now, in the picture's own light): the shader is ready in AV-Flipper; the committed SPIR-V has to be made again with it.
+- **Removing the unpacked game on the phone** from the app, to free its space: which files are the app's own copies has to be certain first.
+- **Presentation fences** (`VK_EXT_swapchain_maintenance1`), so an old swapchain is destroyed when its last picture has left the screen, not after waiting for the device; and **the display's own mode for each frame rate**. Both need trying on several displays.
+- **Lowering the render resolution in the running game** when graphics memory runs out: the next start does it now.
+- **Recompiler:** the generated files' standard headers in one file, only if a measured compile gets faster by it; the summary overflow flag left out where nothing reads it; and a jump table's bound taken only from a comparison of the table's own index register, followed through the copies the compiler makes of it. The last two change lifted code, so they need the whole differential test and a race compared.
+- **Vsync changed without a new swapchain** (the switchable present modes of `VK_EXT_swapchain_maintenance1`), with the presentation fences above.
+- **CI:** the scheduler's and the file thread's tests under ThreadSanitizer, and the unit tests under AddressSanitizer and UndefinedBehaviorSanitizer, each as a job of its own; the guest's 4 GiB reservation has to be left out of the sanitizers' maps.

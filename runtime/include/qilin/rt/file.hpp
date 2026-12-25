@@ -5,6 +5,8 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -15,7 +17,19 @@ inline bool sync_file(std::FILE* file) {
 #if defined(_WIN32)
     return _commit(_fileno(file)) == 0;
 #else
-    return fsync(fileno(file)) == 0;
+    const int fd = fileno(file);
+    // macOS and iOS: their fsync only hands the data to the drive, whose own cache a power cut still empties; F_FULLFSYNC has
+    // the drive write it out. A file system that doesn't take it (some network and FAT ones) gets the fsync.
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    int full;
+    do full = fcntl(fd, F_FULLFSYNC);
+    while (full == -1 && errno == EINTR);
+    if (full == 0) return true;
+#endif
+    int result;
+    do result = fsync(fd);
+    while (result == -1 && errno == EINTR);  // (a signal meanwhile isn't a failed write)
+    return result == 0;
 #endif
 }
 }  // namespace qilin::rt

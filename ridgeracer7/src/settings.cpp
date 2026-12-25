@@ -19,6 +19,7 @@
 #include "qilin/host/cache_file.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/path.hpp"
+#include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
 
 namespace rr7 {
@@ -314,6 +315,18 @@ Settings default_settings() {
     return s;
 }
 
+void default_picture(Settings& s) {
+    const Settings d = default_settings();
+    s.scaling = d.scaling, s.smooth = d.smooth, s.draw_distance = d.draw_distance, s.anisotropy = d.anisotropy;
+    s.render_resolution = d.render_resolution, s.aspect_ratio = d.aspect_ratio;
+    s.hud = d.hud, s.hud_placement = d.hud_placement, s.hud_inset_x = d.hud_inset_x, s.hud_inset_y = d.hud_inset_y;
+    s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.interpolate = d.interpolate;
+    s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
+    s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.vsync = d.vsync, s.low_latency = d.low_latency, s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
+    s.performance_overlay = d.performance_overlay;
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -588,12 +601,14 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.variable_refresh)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
+            } else if (name == "menu_scale") {
+                if (!number(s.menu_scale, kMenuScaleMin, kMenuScaleMax)) return false;
             } else if (name == "performance_overlay") {
                 if (!boolean(s.performance_overlay)) return false;
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
-                            "variable_refresh gpu "
+                            "variable_refresh gpu menu_scale "
                             "performance_overlay)");
             }
             return true;
@@ -605,8 +620,10 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.mute_unfocused)) return false;
             } else if (name == "device") {
                 s.sound_device = value;
+            } else if (name == "extra_latency") {
+                if (!number(s.sound_extra_ms, 0, kSoundExtraMost)) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume mute_unfocused device)");
+                return fail("[sound] has no '" + name + "' (volume mute_unfocused device extra_latency)");
             }
             return true;
         }
@@ -805,6 +822,8 @@ std::string settings_text(const Settings& s) {
         "variable_refresh = " + b(s.variable_refresh) + "\n"
         "# The graphics device, by name (empty: the best one). From the next start.\n"
         "gpu = " + q(s.gpu) + "\n"
+        "# The settings menu's size, percent of its usual, 75 to 200.\n"
+        "menu_scale = " + std::to_string(s.menu_scale) + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
         "# (MSAA is still to come.)\n"
@@ -839,6 +858,9 @@ std::string settings_text(const Settings& s) {
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
         "device = " + q(s.sound_device) + "\n"
+        "# extra_latency: sound kept ready for the device beyond the usual, 0 to 100 milliseconds, against crackling on a slow\n"
+        "# or busy computer; the sound comes that much later.\n"
+        "extra_latency = " + std::to_string(s.sound_extra_ms) + "\n"
         "\n"
         "[console]\n"
          "# What the game reads as the console's own settings, from the next start.\n"
@@ -873,6 +895,7 @@ static bool file_bytes(const std::filesystem::path& file, std::string& bytes) {
 }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    if (!s.save_allowed) return false;
     const std::filesystem::path file = settings_file(folder);
     const std::string text = settings_text(s);
     const std::lock_guard lock(g_seen_mutex);
@@ -983,6 +1006,33 @@ std::string settings_text_from_file(const std::string& bytes) {
     return out;
 }
 
+namespace {
+// The file's bytes in a file of its own beside it, <name>.bad, .bad.1 and on: none that is there is written over (a second
+// damaged file took the first one's place, with the player's bindings in it). Its name, or empty where it can't be kept.
+std::string keep_aside(const std::filesystem::path& file, const std::string& bytes) {
+    for (unsigned n = 0; n < 1000; ++n) {
+        std::filesystem::path aside = file;
+        aside += n ? ".bad." + std::to_string(n) : std::string(".bad");
+        errno = 0;
+        std::FILE* f = qilin::open_file(aside, "wbx");
+        if (!f) {
+            if (errno == EEXIST) continue;
+            std::error_code ec;
+            if (std::filesystem::exists(aside, ec)) continue;
+            return {};
+        }
+        const bool written = (bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size()) && qilin::rt::sync_file(f);
+        if ((std::fclose(f) == 0) && written) return qilin::utf8_path(aside.filename());
+        std::error_code ec;
+        std::filesystem::remove(aside, ec);
+        return {};
+    }
+    return {};
+}
+// Nothing in it, or zeros: what a power cut leaves of a file being written, not what an edit does.
+bool cut_off(const std::string& text) { return text.find('\0') != std::string::npos || trim(text).empty(); }
+}  // namespace
+
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
     const std::filesystem::path file = settings_file(folder);
     const std::string name = qilin::utf8_path(file);
@@ -1002,30 +1052,45 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
         const std::lock_guard lock(g_seen_mutex);
         g_seen[file] = raw;
     }
+    std::filesystem::path good = file;
+    good += ".last";  // (the file as it was at the last start that read it whole)
     if (read) {
         Settings s;
-        std::string error;
+        std::string error, last;
+        if (cut_off(text) && file_bytes(good, last) && !cut_off(settings_text_from_file(last)) && parse_settings(settings_text_from_file(last), s, error)) {
+            const std::string aside = keep_aside(file, raw);
+            s.save_allowed = !aside.empty();
+            const bool kept = save_settings(folder, s);
+            qilin::rt::log("settings: %s was empty or damaged%s%s: the last start's settings are used", name.c_str(), aside.empty() ? "" : ", kept as ", aside.c_str());
+            if (problems) {
+                problems->push_back("ridgeracer7.ini was damaged (the computer went off as it was written?): the last start's settings are used.");
+                if (!kept) problems->push_back("  Settings changes won't be saved this run.");
+            }
+            return s;
+        }
         if (parse_settings(text, s, error)) {
             qilin::rt::log("settings: read %s", name.c_str());
+            if (!cut_off(text) && (!file_bytes(good, last) || last != raw)) (void)host::cache_file::write(good, raw);
             return s;
         }
         // A mistake in the file (an edit, a setting from another version) needn't stop the game: the
         // lines that read are kept, the others go back to their defaults, and the file as it was is
-        // kept beside it as ridgeracer7.ini.bad.
+        // kept beside it as ridgeracer7.ini.bad (or .bad.1 and on). Where it can't be, this run writes no settings.
         std::vector<std::string> errors;
         s = parse_settings_keeping_going(text, errors);
-        std::filesystem::path bad = file;
-        bad += ".bad";
-        const bool backed_up = host::cache_file::write(bad, raw);  // (as it was, in its own encoding)
+        const std::string bad = keep_aside(file, raw);  // (as it was, in its own encoding)
+        const bool backed_up = !bad.empty();
+        s.save_allowed = backed_up;
         for (const std::string& e : errors) qilin::rt::log("settings: %s, %s: left at its default", name.c_str(), e.c_str());
         const bool kept = backed_up && save_settings(folder, s);
         if (!kept) qilin::rt::log("settings: could not repair %s on disk", name.c_str());
         qilin::rt::log("settings: %zu line%s of %s didn't read%s", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
-                       kept ? " (the file as it was is ridgeracer7.ini.bad; the rest is kept)" : "");
+                       kept ? (" (the file as it was is " + bad + "; the rest is kept)").c_str() : "");
         if (problems) {
             problems->push_back("ridgeracer7.ini: " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                                " didn't read and went back to the default" + (backed_up ? " (the old file is ridgeracer7.ini.bad)" : "") + ":");
-            if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
+                                " didn't read and went back to the default" + (backed_up ? " (the old file is " + bad + ")" : "") + ":");
+            if (!backed_up) problems->push_back("  No copy of the file could be kept, so it is left as it is. Settings changes won't be saved this run.");
+            else if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
             for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
             if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
         }

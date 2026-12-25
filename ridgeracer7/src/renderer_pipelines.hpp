@@ -180,6 +180,7 @@ private:
     bool float_blend_ = false, float_linear_ = false;  // R32_SFLOAT: blended as a colour attachment, filtered when sampled
     VkPipelineCache vk_cache_ = VK_NULL_HANDLE;
     std::filesystem::path folder_;
+    std::filesystem::path cache_path_;  // the driver's cache in it: this graphics card's own (start)
     std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders_;  // by key
 
     std::mutex modules_mutex_;

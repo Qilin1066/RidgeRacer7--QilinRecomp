@@ -1049,13 +1049,19 @@ add_test(NAME qilin_spu_difftest COMMAND qilin_spu_difftest)
 
 # Checked cache persistence is part of the host archive shipped in player kits.
 if(TARGET qilin_host)
-    target_sources(qilin_host PRIVATE host/src/cache_file.cpp host/src/file_worker.cpp)
+    target_sources(qilin_host PRIVATE host/src/cache_file.cpp host/src/file_worker.cpp host/src/writes_under_way.cpp host/src/quit_request.cpp)
 endif()
 # The file worker the settings and F9's captures are written on (off the main loop's thread): order, newest-wins, waits.
-add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp host/src/file_worker.cpp)
+add_executable(qilin_file_worker_test host/tests/file_worker_test.cpp host/src/file_worker.cpp host/src/writes_under_way.cpp)
 target_include_directories(qilin_file_worker_test PRIVATE host/include)
 target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
+# The system asking the game to end, Windows' sign-out among it (its messages go to the test's own hidden window only).
+add_executable(qilin_quit_request_test host/tests/quit_request_test.cpp host/src/quit_request.cpp)
+target_include_directories(qilin_quit_request_test PRIVATE host/include)
+target_link_libraries(qilin_quit_request_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_quit_request_test COMMAND qilin_quit_request_test)
+add_test(NAME qilin_session_end_test COMMAND qilin_quit_request_test session)
 
 # Requested texture dumps survive normal shutdown of the asynchronous worker.
 add_executable(qilin_texture_shutdown_test ridgeracer7/tests/texture_shutdown_test.cpp ridgeracer7/src/texture_packs.cpp runtime/src/report.cpp)

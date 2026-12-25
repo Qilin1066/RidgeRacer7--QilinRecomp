@@ -135,19 +135,22 @@ public:
         int32_t block = -1;  // -1: the image's own memory (host::Image::memory), or none yet
         VkDeviceSize at = 0, bytes = 0;
     };
-    // Memory for the image: bound in a block (returned), or of its own (in `own`, the slot's block -1).
-    Slot bind(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own) {
+    // Memory for the image: bound in a block (returned), or of its own (in `own`, the slot's block -1). Where there is none
+    // left, `give_back` is asked for the blocks nothing is in, and it is tried again for some three seconds: another
+    // program's hold on the memory passes, and the game stopped for it at once.
+    Slot bind(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own, const std::function<void()>& give_back) {
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(gpu.device, image, &req);
         if (req.size <= kBlockBytes / 4) {
             for (size_t i = 0; i <= blocks_.size(); ++i) {
-                if (i == blocks_.size()) {
+                if (i == blocks_.size() || !blocks_[i].memory) {  // (one more, or a block let go made again)
                     const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
                     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
                     mai.allocationSize = kBlockBytes, mai.memoryTypeIndex = type;
                     VkDeviceMemory memory = VK_NULL_HANDLE;
                     if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) break;  // (no room for a block: its own, below)
-                    blocks_.push_back(Block{memory, type, BlockSpace(kBlockBytes)});
+                    if (i == blocks_.size()) blocks_.push_back(Block{memory, type, BlockSpace(kBlockBytes)});
+                    else blocks_[i] = Block{memory, type, BlockSpace(kBlockBytes)};
                 }
                 Block& b = blocks_[i];
                 if (!((req.memoryTypeBits >> b.type) & 1)) continue;
@@ -158,13 +161,29 @@ public:
             }
         }
         // (Where the GPU's own memory is full, the computer's: slower, but the game goes on.)
-        host::check(host::image_memory(gpu, req, own), "vkAllocateMemory");
+        VkResult r = host::image_memory(gpu, req, own);
+        for (int tried = 0; tried < 60 && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
+            if (tried == 0) {
+                qilin::rt::log("the graphics memory is full: %llu MB more is asked for again for some three seconds", static_cast<unsigned long long>(req.size >> 20));
+                give_back();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            r = host::image_memory(gpu, req, own);
+        }
+        host::check(r, "vkAllocateMemory");
         host::check(vkBindImageMemory(gpu.device, image, own, 0), "vkBindImageMemory");
         return {};
     }
     // The place a slot held, free again (its image destroyed first, and no batch in flight using it).
     void release(const Slot& s) {
         if (s.block >= 0) blocks_[static_cast<size_t>(s.block)].space.give(s.at, s.bytes);
+    }
+    // The blocks nothing is in, back to the system (their numbers stay: slots name blocks by them). No work on the GPU can
+    // be using one: a place is given back only once none does.
+    void let_go(const host::Gpu& gpu) {
+        for (Block& b : blocks_)
+            if (b.memory && b.space.empty()) vkFreeMemory(gpu.device, b.memory, nullptr), b.memory = VK_NULL_HANDLE;
     }
 
 private:
@@ -173,7 +192,7 @@ private:
         uint32_t type;
         BlockSpace space;
     };
-    std::vector<Block> blocks_;  // (never freed: the game's textures come and go within them)
+    std::vector<Block> blocks_;  // (kept: the game's textures come and go within them; let go only where memory is short)
 };
 
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
@@ -1330,7 +1349,14 @@ VkFormat texel_format(const TextureLayout& t) {
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TexturePool& pool, TexturePool::Slot& slot) {
+// The pools' blocks nothing is in, let go where memory is short (the RSX's thread only).
+void let_go_of_spares(Renderer& r) {
+    r.texture_pool.let_go(*r.gpu);
+    r.surface_pool.let_go(*r.gpu);
+}
+
+host::Image texture_image(Renderer& r, const TextureLayout& t, TexturePool::Slot& slot) {
+    const host::Gpu& gpu = *r.gpu;
     host::Image im;
     im.format = texel_format(t);
     im.width = t.width, im.height = t.height, im.levels = t.levels;
@@ -1342,7 +1368,7 @@ host::Image texture_image(const host::Gpu& gpu, const TextureLayout& t, TextureP
     ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    slot = pool.bind(gpu, im.image, im.memory);
+    slot = r.texture_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = im.format;
     if (t.float32) {
@@ -1904,7 +1930,7 @@ void write_back_pages(uint64_t from, uint64_t to) {
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.demand_cmd;
     {
         const std::lock_guard lock(*r.queue);
-        host::check(vkQueueSubmit(gpu.queue, 1, &submit, r.demand_fence), "vkQueueSubmit");
+        host::queue_submit(gpu, submit, r.demand_fence);  // (any thread: the pools aren't this one's to touch)
     }
     host::wait_fence(gpu.device, r.demand_fence, "the renderer's work a read of a surface waits for");
     host::check(vkResetFences(gpu.device, 1, &r.demand_fence), "vkResetFences");
@@ -2067,7 +2093,7 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
     ici.mipLevels = 1, ici.arrayLayers = 1, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage, ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory);
+    r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = VK_IMAGE_VIEW_TYPE_2D, vci.format = format;
     vci.subresourceRange = {host::is_depth(format) ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 1, 0, 1};
@@ -2543,7 +2569,7 @@ void renderer_flush(const char* why) {
     t_holding_pending = true;
     {
         const std::lock_guard lock(*r.queue);
-        host::check(vkQueueSubmit(gpu.queue, 1, &submit, r.fence), "vkQueueSubmit");
+        host::queue_submit(gpu, submit, r.fence, [&r] { let_go_of_spares(r); });
     }
     batch.submitted = true, batch.number = r.flushes;
     if (batch.arena.size > kArenaBytes) batch.small_batches = r.arena_used <= kArenaBytes ? batch.small_batches + 1 : 0;
@@ -4167,7 +4193,7 @@ void renderer_draw(const Draw& d) {
             }
             if (!image.image) {
                 const Clock::time_point image_start = Clock::now();
-                image = texture_image(gpu, up.texels, r.texture_pool, up.cached->slot);
+                image = texture_image(r, up.texels, up.cached->slot);
                 ++g_stats.images, g_stats.image_ns += since(image_start);
             }
             images[i] = {up.sampler, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4575,7 +4601,7 @@ void submit_flip_commands(Renderer& r) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.flip_cmd;
     const std::lock_guard lock(*r.queue);
-    host::check(vkQueueSubmit(r.gpu->queue, 1, &submit, r.flip_fence), "vkQueueSubmit");
+    host::queue_submit(*r.gpu, submit, r.flip_fence);
     r.flip_submitted = true;
 }
 

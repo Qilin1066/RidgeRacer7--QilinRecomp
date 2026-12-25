@@ -51,6 +51,7 @@
 #include <vector>
 
 #include "kernel.hpp"
+#include "qilin/host/writes_under_way.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/report.hpp"
 #include "renderer.hpp"
@@ -573,6 +574,8 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
             // lock, so it is taken back after it. Nothing here touches guest memory or calls the game.
             const ScopedBlocking blocking;
             const std::lock_guard writing(save_commit_lock());
+            qilin::host::write_posted();  // (a crash on another thread waits for it: settle_writes)
+            const qilin::host::WriteRunning running;
             written = changes.commit(game().hdd.parent_path() / "save-history" / name, &why);
         }
         if (!written) {

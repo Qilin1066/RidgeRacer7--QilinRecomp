@@ -93,10 +93,15 @@ const ConsoleSettings& console_settings();
 
 // Settings::window_x and window_y for a window centred on its display.
 inline constexpr int kWindowCentered = INT_MIN;
+inline constexpr unsigned kMenuScaleMin = 75, kMenuScaleMax = 200;
+inline constexpr unsigned kSoundExtraMost = 100;
 
 struct Settings {
     // The settings file wasn't there: a first start (the menu's hint is shown on one). Not kept in the file.
     bool first_start = false;
+    // False where the settings file didn't read and a copy of it couldn't be kept: this run doesn't write over it. Not kept
+    // in the file.
+    bool save_allowed = true;
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or with match_refresh, where the
@@ -145,11 +150,13 @@ struct Settings {
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     std::string gpu;                  // the graphics device's name (empty: the best one); from the next start
+    unsigned menu_scale = 100;        // the menu's (and the overlays') size, percent of its usual
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     // [sound]
     unsigned volume = 100;            // 0-100
     bool mute_unfocused = false;      // silent while another window has the keyboard
     std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
+    unsigned sound_extra_ms = 0;      // sound kept queued for the device beyond the usual, 0 to kSoundExtraMost
     // [controls]
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
@@ -163,6 +170,9 @@ struct Settings {
 };
 
 Settings default_settings();
+// The Display page's picture settings back at their defaults; the window's place, full screen, the display, the graphics
+// device, the menu's size and the pauses stay as they are.
+void default_picture(Settings& s);
 // How to drive, for the menu's Controls page: nothing in the game or the port said which key accelerates (a player's
 // report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
 // `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a
@@ -196,9 +206,13 @@ void hud_insets(const Settings& s, float& across, float& down);
 // ridgeracer7.ini in `folder`: read it, or write the defaults there if it's
 // missing (a folder that can't be written: the defaults, said in the log).
 // Lines that don't read are left at their defaults: the file as it was is
-// copied to ridgeracer7.ini.bad, the rest written back, and what was wrong
-// added to `problems` (for the screen) and the log. A file that is there but
-// can't be read at all stops the program, so that it isn't overwritten.
+// copied to ridgeracer7.ini.bad (.bad.1, .bad.2 ... where one is there: no copy
+// is written over), the rest written back, and what was wrong added to
+// `problems` (for the screen) and the log; where no copy can be kept, the file
+// is left as it is and the run saves no settings. A file that is empty or holds
+// zeros (a power cut as it was written) is taken from ridgeracer7.ini.last, the
+// file as it was at the last good start. A file that is there but can't be read
+// at all stops the program, so that it isn't overwritten.
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems = nullptr);
 // The file's bytes as the text parse_settings reads: UTF-16 (with its byte-order mark, either order, as Notepad's
 // "Unicode" saves it) made UTF-8, and line ends of CR alone (an old Mac editor's) or CR LF made LF. Others as they are.

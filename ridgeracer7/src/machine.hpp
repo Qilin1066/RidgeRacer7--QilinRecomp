@@ -205,6 +205,8 @@ void set_audio_output(std::function<std::unique_ptr<qilin::host::AudioOut>()> op
 // The sound's loudness, 0 to 100%, or silent (the settings' volume, and mute_unfocused): any thread; the mixer takes it
 // up before its next block.
 void set_audio_volume(unsigned percent, bool muted);
+// Sound kept queued for the device beyond the usual, 0 to 100 ms (the settings' extra_latency): any thread, at any time.
+void set_audio_extra_latency(unsigned ms);
 // Widescreen (renderer_set_widescreen): the game's cameras given an aspect `wide` times its 16:9, so that its projection
 // (and what it culls) sees that much wider, the height kept. Before run.
 void set_aspect_patch(float wide);

@@ -1,4 +1,5 @@
 #include "qilin/host/file_worker.hpp"
+#include "qilin/host/writes_under_way.hpp"
 
 #include <system_error>
 #include <utility>
@@ -30,12 +31,14 @@ void FileWorker::enqueue(uint32_t key, std::function<void()> job) {
             }
         }
         if (thread_.joinable()) {
+            bool counted = false;  // (one of the same key not begun was: this one takes its place, counted once)
             if (key != 0) {
                 for (auto it = jobs_.begin(); it != jobs_.end();) {
-                    if (it->key == key) it = jobs_.erase(it);
+                    if (it->key == key) it = jobs_.erase(it), counted = true;
                     else ++it;
                 }
             }
+            if (!counted) write_posted();  // (a crash waits for it: settle_writes)
             jobs_.push_back(Job{key, std::move(job)});
             job = nullptr;
         }
@@ -44,6 +47,8 @@ void FileWorker::enqueue(uint32_t key, std::function<void()> job) {
         wake_.notify_one();
         return;
     }
+    write_posted();
+    const WriteRunning running;
     run_guarded(job);
 }
 
@@ -56,7 +61,10 @@ void FileWorker::loop() {
         jobs_.pop_front();
         busy_ = true;
         hold.unlock();
-        run_guarded(job);
+        {
+            const WriteRunning running;
+            run_guarded(job);
+        }
         job = nullptr;  // (what it holds let go of off the lock too)
         hold.lock();
         busy_ = false;

@@ -53,6 +53,18 @@ int main() {
         check(said == 1, "made again over and over: said once");
     }
     {
+        using std::chrono::milliseconds;
+        const auto at = [](int ms) { return std::chrono::steady_clock::time_point{} + std::chrono::hours(1) + milliseconds(ms); };
+        detail::FailingFor f;
+        check(f.failed(at(0)) == milliseconds(0) && f.failed(at(1500)) == milliseconds(1500), "the window's images refused: the time they have been");
+        check(f.failed(at(60000)) == milliseconds(0), "a minute away from the game isn't a minute of refusals");
+        f.worked();
+        check(f.failed(at(60500)) == milliseconds(0), "given once: from the start");
+        check(detail::swapchain_refused_for_now(VK_ERROR_INITIALIZATION_FAILED) && detail::swapchain_refused_for_now(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) &&
+                  !detail::swapchain_refused_for_now(VK_ERROR_DEVICE_LOST) && !detail::swapchain_refused_for_now(VK_SUCCESS),
+              "refusals that pass, and those that don't");
+    }
+    {
         VkSurfaceCapabilitiesKHR caps{};
         caps.supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;
         caps.currentTransform = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR;

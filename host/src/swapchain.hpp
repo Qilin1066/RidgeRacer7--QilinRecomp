@@ -3,11 +3,36 @@
 #include <volk.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace qilin::host::detail {
+
+// How long something has gone on failing, counting only while it is tried: a break of two seconds or more (the window
+// minimised, the computer asleep) starts the time anew.
+class FailingFor {
+public:
+    std::chrono::steady_clock::duration failed(std::chrono::steady_clock::time_point now) {
+        if (!since_ || now - last_ > std::chrono::seconds(2)) since_ = now;
+        last_ = now;
+        return now - *since_;
+    }
+    void worked() { since_.reset(); }
+
+private:
+    std::optional<std::chrono::steady_clock::time_point> since_;
+    std::chrono::steady_clock::time_point last_{};
+};
+
+// Refusals of the window's images that pass by themselves: another program's hold on the window (a recorder, the window
+// before this one still being let go), or memory gone for a moment.
+inline bool swapchain_refused_for_now(VkResult r) {
+    return r == VK_ERROR_INITIALIZATION_FAILED || r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || r == VK_ERROR_OUT_OF_HOST_MEMORY ||
+           r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
 
 inline VkExtent2D swapchain_extent(const VkSurfaceCapabilitiesKHR& caps, int width, int height) {
     if (caps.currentExtent.width != UINT32_MAX) return caps.currentExtent;

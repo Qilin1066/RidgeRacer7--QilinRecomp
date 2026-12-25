@@ -245,6 +245,18 @@ struct RsxState {
         if (method < 0x2000 && word != argument) changed |= kChanges[method / 4];
         word = argument;
     }
+    // `count` of them from `method` on (below 0x2000), big-endian: without a branch, as vector code.
+    void set_run(uint32_t method, const uint8_t* from, uint32_t count) {
+        uint32_t* const words = &state[method / 4];
+        const uint32_t* const changes = &kChanges[method / 4];
+        uint32_t what = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t argument = load_be32(from + 4 * i);
+            what |= words[i] != argument ? changes[i] : 0;
+            words[i] = argument;
+        }
+        changed |= what;
+    }
     // Between SET_BEGIN_END's begin and its end: the primitive, and the ranges of vertices drawn.
     uint32_t primitive = 0;
     struct Range {
@@ -388,8 +400,7 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
                 return;
             }
             const uint32_t n = std::min(run, left);
-            if (m < 0x2000)
-                for (uint32_t k = 0; k < n; ++k) s.set(m + 4 * k, load_be32(args + 4 * (i + k)));
+            if (m < 0x2000) s.set_run(m, args + 4 * i, n);
             else load_be32s(&s.state[m / 4], args + 4 * i, n);
             i += n;
             continue;

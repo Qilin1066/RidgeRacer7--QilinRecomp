@@ -4627,8 +4627,8 @@ void renderer_draw(const Draw& d) {
         depth = &depth_entry(r, d.depth);
         if (overlaps(d.depth.address, surface_bytes(d.depth), d.color.address, surface_bytes(d.color))) fatal("a draw's depth surface overlaps its colour surface");
     }
-    if (same_surfaces) {
-    } else if (touched_overlap(r, d.color.address, surface_bytes(d.color), &target) || (depth && touched_overlap(r, d.depth.address, surface_bytes(d.depth), depth))) {
+    if (!same_surfaces &&
+        (touched_overlap(r, d.color.address, surface_bytes(d.color), &target) || (depth && touched_overlap(r, d.depth.address, surface_bytes(d.depth), depth)))) {
         log_conflict(r, "surface", d.color.address, d.color.format, d.color.width, d.color.height, d.color.pitch);
         const Clock::time_point flush_start = Clock::now();
         renderer_flush("a surface overlapping one drawn");
@@ -5382,61 +5382,61 @@ void renderer_draw(const Draw& d) {
     const bool state_alone = !target.wide && !scene && d.state_version && !(flat && (vs.inputs & 1u) && is_display_size(target.desc));
     const bool same_window = state_alone && bound.window_of == d.state_version;
     VkRect2D scissor{};
-    std::array<float, 8> vertex_push;
+    std::array<float, 8> vertex_push{};
     float shift_x = 0.0f, shift_y = 0.0f;  // (the HUD's, in the viewport's pixels)
     const auto across = [&](uint32_t x) { return static_cast<uint32_t>(std::lround(static_cast<double>(x) * r.area_xk)); };
     if (!same_window) {
-    if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
-        r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
-        ++r.depth_ranges_logged, r.logged_depth_range = range;
-        qilin::rt::log("renderer: a draw's depth range %g to %g, zmin/max control %#x, viewport z scale %g offset %g", static_cast<double>(d.clip_min),
-                       static_cast<double>(d.clip_max), d.zmin_max_control, static_cast<double>(d.viewport_scale[2]), static_cast<double>(d.viewport_offset[2]));
-    }
-    // (Across, r.area_xk: k, or more when the surface is made wide.)
-    scissor = VkRect2D{{static_cast<int32_t>(across(window.x0)), static_cast<int32_t>(window.y0 * k)},
-                     {across(window.x1) - across(window.x0), (window.y1 - window.y0) * k}};
-    // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
-    // stretched. rsx_spirv.hpp.)
-    vertex_push = window.push;
-    const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
-    const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
-    const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
-    if (target.wide) {
-        vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
-        vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
-        if (flat && from_memory && hud != 2) {
-            // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
-            const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
-            const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
-            const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
-            scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+        if (const std::array<uint32_t, 3> range{std::bit_cast<uint32_t>(d.clip_min), std::bit_cast<uint32_t>(d.clip_max), d.zmin_max_control};
+            r.depth_ranges_logged < 8 && range != r.logged_depth_range) {
+            ++r.depth_ranges_logged, r.logged_depth_range = range;
+            qilin::rt::log("renderer: a draw's depth range %g to %g, zmin/max control %#x, viewport z scale %g offset %g", static_cast<double>(d.clip_min),
+                           static_cast<double>(d.clip_max), d.zmin_max_control, static_cast<double>(d.viewport_scale[2]), static_cast<double>(d.viewport_offset[2]));
         }
-    }
-    // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
-    // edge of a wider picture and in by the insets.
-    const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
-    const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
-    HudRect place;
-    if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
-        // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
-        // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
-        // menu on it together in the middle.)
-        if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
-        int side = 0, end = 0;
-        if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
-        if (side != 0) {
-            const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
-            const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
-            shift_x = static_cast<float>(side) * (out - inset_x * width);
-            if (end != 0) shift_y = static_cast<float>(-end) * inset_y * height;
-            const int64_t x0 = std::clamp<int64_t>(scissor.offset.x + std::llround(shift_x), 0, static_cast<int64_t>(width));
-            const int64_t x1 = std::clamp<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width + std::llround(shift_x), 0, static_cast<int64_t>(width));
-            const int64_t y0 = std::clamp<int64_t>(scissor.offset.y + std::llround(shift_y), 0, static_cast<int64_t>(height));
-            const int64_t y1 = std::clamp<int64_t>(int64_t{scissor.offset.y} + scissor.extent.height + std::llround(shift_y), 0, static_cast<int64_t>(height));
-            scissor.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
-            scissor.extent = {static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0)), static_cast<uint32_t>(std::max<int64_t>(0, y1 - y0))};
+        // (Across, r.area_xk: k, or more when the surface is made wide.)
+        scissor = VkRect2D{{static_cast<int32_t>(across(window.x0)), static_cast<int32_t>(window.y0 * k)},
+                         {across(window.x1) - across(window.x0), (window.y1 - window.y0) * k}};
+        // (Widescreen: the 2D narrowed back into the middle; a quad over the whole picture from surfaces, or untextured,
+        // stretched. rsx_spirv.hpp.)
+        vertex_push = window.push;
+        const uint64_t hud_options = g_hud_options.load(std::memory_order_relaxed);
+        const unsigned hud = static_cast<unsigned>(hud_options >> kHudModeShift);
+        const bool from_memory = std::ranges::any_of(uploads, [](const Upload& up) { return up.faces == 0; });
+        if (target.wide) {
+            vertex_push[6] = hud == 2 ? 0.0f : 1.0f - 1.0f / r.wide;
+            vertex_push[7] = (from_memory ? 0.0f : 1.0f) + (flat ? 2.0f : 0.0f);
+            if (flat && from_memory && hud != 2) {
+                // (And kept to the middle, the game's picture: what it puts just past its edges, to be out of sight, stays so.)
+                const int64_t whole = across(d.color.width), middle = std::llround(static_cast<double>(whole) / r.wide);
+                const int64_t x0 = std::max<int64_t>(scissor.offset.x, (whole - middle) / 2);
+                const int64_t x1 = std::min<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width, (whole + middle) / 2);
+                scissor.offset.x = static_cast<int32_t>(x0), scissor.extent.width = static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0));
+            }
         }
-    }
+        // The HUD (renderer_set_hud): a 2D draw at a side of a display-sized surface moved, viewport and scissor alike, to the
+        // edge of a wider picture and in by the insets.
+        const float inset_x = std::bit_cast<float>(static_cast<uint32_t>(hud_options >> 32) & kHudInsetMask);
+        const float inset_y = std::bit_cast<float>(static_cast<uint32_t>(hud_options));
+        HudRect place;
+        if (flat && (vs.inputs & 1u) && is_display_size(target.desc) && hud_rect(d, window.push, place)) {
+            // (Grouped with the rest of the frame's 2D but a quad over the whole picture from a surface or untextured: an
+            // effect or a fade, not part of what it is drawn over. A whole-picture backdrop from memory, a menu's, keeps the
+            // menu on it together in the middle.)
+            if (!r.replaying && g_hud_now.size() < 4096 && (from_memory || place.x1 - place.x0 < 1.9f || place.y1 - place.y0 < 1.9f)) g_hud_now.push_back(place);
+            int side = 0, end = 0;
+            if (inset_x > 0.0f || inset_y > 0.0f || (target.wide && hud == 0)) hud_side(place, side, end);
+            if (side != 0) {
+                const float width = static_cast<float>(across(d.color.width)), height = static_cast<float>(d.color.height * k);
+                const float out = target.wide && hud == 0 ? (1.0f - 1.0f / r.wide) * width / 2.0f : 0.0f;
+                shift_x = static_cast<float>(side) * (out - inset_x * width);
+                if (end != 0) shift_y = static_cast<float>(-end) * inset_y * height;
+                const int64_t x0 = std::clamp<int64_t>(scissor.offset.x + std::llround(shift_x), 0, static_cast<int64_t>(width));
+                const int64_t x1 = std::clamp<int64_t>(int64_t{scissor.offset.x} + scissor.extent.width + std::llround(shift_x), 0, static_cast<int64_t>(width));
+                const int64_t y0 = std::clamp<int64_t>(scissor.offset.y + std::llround(shift_y), 0, static_cast<int64_t>(height));
+                const int64_t y1 = std::clamp<int64_t>(int64_t{scissor.offset.y} + scissor.extent.height + std::llround(shift_y), 0, static_cast<int64_t>(height));
+                scissor.offset = {static_cast<int32_t>(x0), static_cast<int32_t>(y0)};
+                scissor.extent = {static_cast<uint32_t>(std::max<int64_t>(0, x1 - x0)), static_cast<uint32_t>(std::max<int64_t>(0, y1 - y0))};
+            }
+        }
     }
 
     lap(DrawStep::rendering);
@@ -5468,78 +5468,78 @@ void renderer_draw(const Draw& d) {
     const bool same_dynamic = d.state_version && bound.have_dynamic && bound.dynamic_of == d.state_version && bound.dynamic.topology == topology && bound.dynamic.restart == list_restarts &&
                               bound.dynamic.bias == (raster->depth_bias ? VK_TRUE : VK_FALSE);
     if (!same_dynamic || draws_timed()) {
-    DynamicState dynamic = same_dynamic ? bound.dynamic : dynamic_state(d, topology, *raster, bounds_dynamic);
-    if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {
-        ++r.biases_logged, r.logged_bias = {dynamic.bias_slope, dynamic.bias_constant};
-        qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
-                       static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
-    }
-    // (A constant colour of 0 counts: it was left out when the constants' values were looked at.)
-    const bool constant_colour = blends_with_constant(d);
-    if (constant_colour && !r.reported_blend_constants) {
-        r.reported_blend_constants = true;
-        qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x %08x, surface format %u", d.blend_src, d.blend_dst,
-                       d.blend_color, d.blend_color2, d.color.format);
-    }
-    if ((d.zmin_max_control & 0xf00) && (d.zmin_max_control & 0xf) && !r.reported_ignore_w) {
-        r.reported_ignore_w = true;
-        qilin::rt::log("renderer: a draw clipped at the near and far planes with SET_ZMIN_MAX_CONTROL's ignore-w on (%#x): clipped as with w", d.zmin_max_control);
-    }
-    if (draws_timed()) {  // (for a timed run's report)
-        auto& c = r.census;
-        const auto count = [](std::atomic<uint64_t>& v, bool yes = true) {
-            if (yes) v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        };
-        count(c.draws);
-        if (d.blend) {
-            count(c.blended);
-            const auto equation = [&](uint32_t e) {
-                static constexpr std::array<uint32_t, 8> kEquations{0x8006, 0x8007, 0x8008, 0x800a, 0x800b, 0xf005, 0xf006, 0xf007};
-                for (size_t i = 0; i < kEquations.size(); ++i)
-                    if (kEquations[i] == e) count(c.equations[i]);
-            };
-            equation(d.blend_equation & 0xffff);
-            if ((d.blend_equation >> 16) != (d.blend_equation & 0xffff)) equation(d.blend_equation >> 16);
+        DynamicState dynamic = same_dynamic ? bound.dynamic : dynamic_state(d, topology, *raster, bounds_dynamic);
+        if (dynamic.bias && r.biases_logged < 4 && (dynamic.bias_slope != r.logged_bias[0] || dynamic.bias_constant != r.logged_bias[1])) {
+            ++r.biases_logged, r.logged_bias = {dynamic.bias_slope, dynamic.bias_constant};
+            qilin::rt::log("renderer: a draw with polygon offset: factor %g, units %g (surface %08x, depth at %08x)", static_cast<double>(dynamic.bias_slope),
+                           static_cast<double>(dynamic.bias_constant), d.color.address, d.depth.address);
         }
-        count(c.constant_colour, constant_colour), count(c.constant_colour2, constant_colour && d.blend_color2 != 0);
-        count(c.mrt_blend, (d.blend_enable_mrt & 0xe) != 0), count(c.mrt_mask, (d.color_mask_mrt & 0xfff0) != 0);
-        count(c.clip, (d.zmin_max_control & 0xf) != 0), count(c.clamp, (d.zmin_max_control & 0xf0) != 0), count(c.ignore_w, (d.zmin_max_control & 0xf00) != 0);
-        count(c.depth_range, window.depth_min != 0.0f || window.depth_max != 1.0f);
-        const uint32_t mask = d.color_mask & 0x01010101u;
-        count(c.logic, d.logic), count(c.partial_mask, mask != 0x01010101u && mask != 0);
-        count(c.bias, dynamic.bias == VK_TRUE), count(c.bounds, d.depth_bounds), count(c.stencil, d.stencil_test), count(c.two_sided, d.two_sided);
-        count(c.clip_planes, d.clip_planes != 0), count(c.flat, d.flat);
-    }
-    dynamic.restart = list_restarts;
-    if (!same_dynamic) set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
-    bound.dynamic = dynamic, bound.have_dynamic = true, bound.dynamic_of = d.state_version;
+        // (A constant colour of 0 counts: it was left out when the constants' values were looked at.)
+        const bool constant_colour = blends_with_constant(d);
+        if (constant_colour && !r.reported_blend_constants) {
+            r.reported_blend_constants = true;
+            qilin::rt::log("renderer: the first draw blending with a constant colour: factors %08x %08x, colour %08x %08x, surface format %u", d.blend_src, d.blend_dst,
+                           d.blend_color, d.blend_color2, d.color.format);
+        }
+        if ((d.zmin_max_control & 0xf00) && (d.zmin_max_control & 0xf) && !r.reported_ignore_w) {
+            r.reported_ignore_w = true;
+            qilin::rt::log("renderer: a draw clipped at the near and far planes with SET_ZMIN_MAX_CONTROL's ignore-w on (%#x): clipped as with w", d.zmin_max_control);
+        }
+        if (draws_timed()) {  // (for a timed run's report)
+            auto& c = r.census;
+            const auto count = [](std::atomic<uint64_t>& v, bool yes = true) {
+                if (yes) v.store(v.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            };
+            count(c.draws);
+            if (d.blend) {
+                count(c.blended);
+                const auto equation = [&](uint32_t e) {
+                    static constexpr std::array<uint32_t, 8> kEquations{0x8006, 0x8007, 0x8008, 0x800a, 0x800b, 0xf005, 0xf006, 0xf007};
+                    for (size_t i = 0; i < kEquations.size(); ++i)
+                        if (kEquations[i] == e) count(c.equations[i]);
+                };
+                equation(d.blend_equation & 0xffff);
+                if ((d.blend_equation >> 16) != (d.blend_equation & 0xffff)) equation(d.blend_equation >> 16);
+            }
+            count(c.constant_colour, constant_colour), count(c.constant_colour2, constant_colour && d.blend_color2 != 0);
+            count(c.mrt_blend, (d.blend_enable_mrt & 0xe) != 0), count(c.mrt_mask, (d.color_mask_mrt & 0xfff0) != 0);
+            count(c.clip, (d.zmin_max_control & 0xf) != 0), count(c.clamp, (d.zmin_max_control & 0xf0) != 0), count(c.ignore_w, (d.zmin_max_control & 0xf00) != 0);
+            count(c.depth_range, window.depth_min != 0.0f || window.depth_max != 1.0f);
+            const uint32_t mask = d.color_mask & 0x01010101u;
+            count(c.logic, d.logic), count(c.partial_mask, mask != 0x01010101u && mask != 0);
+            count(c.bias, dynamic.bias == VK_TRUE), count(c.bounds, d.depth_bounds), count(c.stencil, d.stencil_test), count(c.two_sided, d.two_sided);
+            count(c.clip_planes, d.clip_planes != 0), count(c.flat, d.flat);
+        }
+        dynamic.restart = list_restarts;
+        if (!same_dynamic) set_dynamic_state(cmd, dynamic, bound.have_dynamic ? &bound.dynamic : nullptr, bounds_dynamic, DepthBiasForm{gpu.depth_bias_unorm, gpu.depth_bias_exact});
+        bound.dynamic = dynamic, bound.have_dynamic = true, bound.dynamic_of = d.state_version;
     }
     if (!same_window) {
-    VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
-    if (scene) {
-        // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
-        const Fsr3State& f = r.fsr3;
-        viewport.x += f.jitter_x, viewport.y += f.jitter_y;
-        viewport.width *= f.viewport_scale_x;
-        viewport.height *= f.viewport_scale_y;
-        scissor = fsr3_rect(f, scissor);
-    }
-    if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
-        bound.viewport.height != viewport.height || bound.viewport.minDepth != viewport.minDepth || bound.viewport.maxDepth != viewport.maxDepth) {
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
-        bound.viewport = viewport;
-    }
-    if (!bound.have_viewport || bound.scissor.offset.x != scissor.offset.x || bound.scissor.offset.y != scissor.offset.y ||
-        bound.scissor.extent.width != scissor.extent.width || bound.scissor.extent.height != scissor.extent.height) {
-        vkCmdSetScissor(cmd, 0, 1, &scissor);
-        bound.scissor = scissor;
-    }
-    bound.have_viewport = true;
-    if (!bound.have_push || bound.vertex_push != vertex_push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vertex_push, vertex_push.data());
-    if (!bound.have_push || bound.fragment_push != d.alpha_test)
-        vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof d.alpha_test, d.alpha_test.data());
-    bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
-    bound.window_of = state_alone ? d.state_version : 0;
+        VkViewport viewport{shift_x, shift_y, static_cast<float>(across(d.color.width)), static_cast<float>(d.color.height * k), window.depth_min, window.depth_max};
+        if (scene) {
+            // FSR 3's scene: moved by this frame's jitter, and in the image's top left at the render size when upscaling.
+            const Fsr3State& f = r.fsr3;
+            viewport.x += f.jitter_x, viewport.y += f.jitter_y;
+            viewport.width *= f.viewport_scale_x;
+            viewport.height *= f.viewport_scale_y;
+            scissor = fsr3_rect(f, scissor);
+        }
+        if (!bound.have_viewport || bound.viewport.x != viewport.x || bound.viewport.y != viewport.y || bound.viewport.width != viewport.width ||
+            bound.viewport.height != viewport.height || bound.viewport.minDepth != viewport.minDepth || bound.viewport.maxDepth != viewport.maxDepth) {
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            bound.viewport = viewport;
+        }
+        if (!bound.have_viewport || bound.scissor.offset.x != scissor.offset.x || bound.scissor.offset.y != scissor.offset.y ||
+            bound.scissor.extent.width != scissor.extent.width || bound.scissor.extent.height != scissor.extent.height) {
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            bound.scissor = scissor;
+        }
+        bound.have_viewport = true;
+        if (!bound.have_push || bound.vertex_push != vertex_push) vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof vertex_push, vertex_push.data());
+        if (!bound.have_push || bound.fragment_push != d.alpha_test)
+            vkCmdPushConstants(cmd, r.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof d.alpha_test, d.alpha_test.data());
+        bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
+        bound.window_of = state_alone ? d.state_version : 0;
     }
     if (constant_offsets != bound.constant_offsets) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.constants_set, 2, constant_offsets.data());

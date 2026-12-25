@@ -36,7 +36,7 @@ uint32_t surface_location(uint32_t object) {
 namespace {
 
 // A vertex program's bytes, big-endian, from its words: one vector for the same program however often the game uploads it,
-// kept for good (the game has a few hundred, and one not among those translated stops it at its draw), so that a draw and
+// kept for good (one not among those translated with the game stops it at its draw, so there are only so many), so that a draw and
 // what the renderer knows of its program go by the pointer. Any thread.
 const std::vector<uint8_t>* program_bytes(std::span<const uint32_t> words) {
     struct Program {
@@ -272,7 +272,8 @@ void gather_state(RsxState& s, const GuestView& g, uint32_t first, uint32_t coun
         const uint32_t start = state(0x1ea0);
         if (start >= 512) fatal("a vertex program started at slot %u, past the 512", start);
         if (start != s.made_start || s.program_version != s.made_version) {
-            RsxState::MadeProgram& made = s.made_before[start % s.made_before.size()];
+            static_assert(std::tuple_size_v<decltype(s.made_before)> == size_t{1} << 5);
+            RsxState::MadeProgram& made = s.made_before[start * 0x9e3779b1u >> 27];
             if (!made.program || made.start != start) {
                 uint32_t last = start;
                 while (last < 512 && !(s.program[4 * last + 3] & 1)) ++last;

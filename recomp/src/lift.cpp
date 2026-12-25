@@ -1695,7 +1695,7 @@ private:
         case Op::vandc: vx2("vandc"); return true;
         case Op::vor: vx2("vor"); return true;
         case Op::vxor:  // (of a register with itself: zero, whatever it held, and so not a read of it)
-            if (a == b) line(std::format("{} = vmx::every(0u);", V(d)));
+            if (a == b) line(std::format("{} = vmx::zero();", V(d)));
             else vx2("vxor");
             return true;
         case Op::vnor: vx2("vnor"); return true;
@@ -1717,7 +1717,7 @@ private:
             return true;
         case Op::vnmsubfp: line(std::format("{} = vmx::vnmsubfp({}, {}, {});", V(d), V(a), V(in.rc_reg()), V(b))); return true;
         case Op::vspltw: line(std::format("{} = vmx::vspltw<{}>({});", V(d), a & 3, V(b))); return true;
-        case Op::vspltisw: line(std::format("{} = vmx::every({});", V(d), hex32(static_cast<uint32_t>(in.vsimm())))); return true;
+        case Op::vspltisw: line(in.vsimm() ? std::format("{} = vmx::every({});", V(d), hex32(static_cast<uint32_t>(in.vsimm()))) : std::format("{} = vmx::zero();", V(d))); return true;
         case Op::vrefp: line(std::format("{} = vmx::vrefp({});", V(d), V(b))); return true;
         case Op::vrsqrtefp: line(std::format("{} = vmx::vrsqrtefp({});", V(d), V(b))); return true;
         case Op::vcfsx: line(std::format("{} = vmx::vcfsx({}, {}u);", V(d), V(b), a)); return true;

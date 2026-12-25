@@ -456,10 +456,18 @@ QILIN_INLINE __m128 ps(Host x) { return _mm_castsi128_ps(x); }
 QILIN_INLINE Host bits(__m128 x) { return _mm_castps_si128(x); }
 QILIN_INLINE Host vaddfp(Host a, Host b) { return bits(_mm_add_ps(ps(a), ps(b))); }
 QILIN_INLINE Host vsubfp(Host a, Host b) { return bits(_mm_sub_ps(ps(a), ps(b))); }
+// Zero, as a value MSVC can't see: it takes _mm_add_ps(x, 0) for x, which is wrong for a -0 (-0 + 0 is +0) and leaves
+// a denormal unflushed. (Clang and GCC keep such an addition.)
+#if defined(_MSC_VER) && !defined(__clang__)
+inline Vec g_zero{};  // (never written; not const, so its value isn't assumed)
+QILIN_INLINE Host hidden_zero() { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(g_zero.w)); }
+#else
+QILIN_INLINE Host hidden_zero() { return _mm_setzero_si128(); }
+#endif
 #if defined(__FMA__) || defined(__AVX2__)
 QILIN_INLINE Host vmaddfp(Host a, Host c, Host b) { return bits(QILIN_VMX_FMA(ps(a), ps(c), ps(b))); }
 QILIN_INLINE Host vnmsubfp(Host a, Host c, Host b) { return bits(_mm_xor_ps(QILIN_VMX_FMS(ps(a), ps(c), ps(b)), _mm_set1_ps(-0.0f))); }
-QILIN_INLINE Host vmaddfp_zero(Host a, Host c) { return vmaddfp(a, c, _mm_setzero_si128()); }
+QILIN_INLINE Host vmaddfp_zero(Host a, Host c) { return vmaddfp(a, c, hidden_zero()); }
 #else
 // a * c + b (or minus) in doubles, two elements at a time: the product is exact, the sum rounded twice.
 QILIN_INLINE __m128 fused(__m128 a, __m128 c, __m128 b, bool subtract) {
@@ -560,6 +568,7 @@ using Reg = __m128i;
 QILIN_INLINE Reg get(const Vec& v) { return si(v); }
 QILIN_INLINE void put(Vec& v, Reg x) { _mm_storeu_si128(reinterpret_cast<__m128i*>(v.w), x); }
 QILIN_INLINE Reg every(uint32_t w) { return _mm_set1_epi32(static_cast<int32_t>(w)); }
+QILIN_INLINE Reg zero() { return relaxed::hidden_zero(); }
 QILIN_INLINE Reg load_reg(const uint8_t* at) { return swapped_words(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at))); }
 QILIN_INLINE void store_reg(uint8_t* at, Reg v) { _mm_storeu_si128(reinterpret_cast<__m128i*>(at), swapped_words(v)); }
 QILIN_INLINE Reg consecutive_reg(uint32_t first) { return _mm_add_epi32(every(0x01010101u * first), _mm_set_epi32(0x0C0D0E0F, 0x08090A0B, 0x04050607, 0x00010203)); }
@@ -605,6 +614,7 @@ using Reg = uint32x4_t;
 QILIN_INLINE Reg get(const Vec& v) { return vld1q_u32(v.w); }
 QILIN_INLINE void put(Vec& v, Reg x) { vst1q_u32(v.w, x); }
 QILIN_INLINE Reg every(uint32_t w) { return vdupq_n_u32(w); }
+QILIN_INLINE Reg zero() { return vdupq_n_u32(0); }
 QILIN_INLINE Reg load_reg(const uint8_t* at) { return vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(at))); }
 QILIN_INLINE void store_reg(uint8_t* at, Reg v) { vst1q_u8(at, vrev32q_u8(vreinterpretq_u8_u32(v))); }
 QILIN_INLINE Reg consecutive_reg(uint32_t first) { return get(consecutive(first)); }
@@ -673,6 +683,7 @@ using Reg = Vec;
 QILIN_INLINE Reg get(const Vec& v) { return v; }
 QILIN_INLINE void put(Vec& v, const Reg& x) { v = x; }
 QILIN_INLINE Reg every(uint32_t w) { return {{w, w, w, w}}; }
+QILIN_INLINE Reg zero() { return {}; }
 QILIN_INLINE Reg load_reg(const uint8_t* at) { return lvx(at, 0u); }
 QILIN_INLINE void store_reg(uint8_t* at, const Reg& v) { stvx(at, 0u, v); }
 QILIN_INLINE Reg consecutive_reg(uint32_t first) { return consecutive(first); }

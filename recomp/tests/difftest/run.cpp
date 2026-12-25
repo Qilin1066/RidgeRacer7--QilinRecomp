@@ -584,6 +584,14 @@ RelaxedCounts run_relaxed() {
         reg("vmrglw of registers", v::vmrglw(ra, rb), v::vmrglw(pa, any_bits));
         reg("vadduwm of registers", v::vadduwm(ra, rb), v::vadduwm(pa, any_bits));
         reg("vcmpequw of registers", v::vcmpequw(ra, rb), v::vcmpequw(pa, any_bits));
+#if QILIN_VMX_SSE || QILIN_VMX_NEON
+        // A cleared register added or taken away: -0 + 0 is +0. (MSVC takes x + 0 for x where it sees the zero.)
+        const rt::Vec signs{{0x80000000u, 0u, va.w[0], 0x80000000u}};
+        vsame("vaddfp of a cleared register", vr::words(vr::vaddfp(vr::host(signs), v::zero())), vx::vaddfp(signs, rt::Vec{}));
+        vsame("vaddfp to a cleared register", vr::words(vr::vaddfp(v::zero(), vr::host(signs))), vx::vaddfp(rt::Vec{}, signs));
+        vsame("vsubfp of a cleared register", vr::words(vr::vsubfp(vr::host(signs), v::zero())), vx::vsubfp(signs, rt::Vec{}));
+        vsame("vmaddfp of a cleared register", vr::words(vr::vmaddfp(vr::host(signs), vr::host(vb), v::zero())), vr::vmaddfp(signs, vb, rt::Vec{}));
+#endif
         const rt::Vec mask{{trial & 1 ? ~0u : 0u, trial & 2 ? ~0u : 0u, trial & 4 ? ~0u : 0u, trial & 8 ? ~0u : 0u}};
         vsame("cr6 of registers", rt::Vec{{v::cr6(v::get(mask)), 0u, 0u, 0u}}, rt::Vec{{v::cr6(mask), 0u, 0u, 0u}});
         reg("vspltw 0 of registers", v::vspltw<0>(rb), v::vspltw(any_bits, 0));

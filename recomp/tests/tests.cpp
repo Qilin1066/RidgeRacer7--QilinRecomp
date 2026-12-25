@@ -1952,6 +1952,7 @@ void test_lift_text() {
     constexpr uint32_t kClear = 0x10000000u | (10u << 21) | (10u << 16) | (10u << 11) | 1220u;                         // vxor v10,v10,v10
     constexpr uint32_t kProduct = 0x10000000u | (3u << 21) | (1u << 16) | (10u << 11) | (2u << 6) | 46u;               // vmaddfp v3,v1,v2,v10
     CHECK(has(lifted({kClear, kProduct, kBlr}), "v3 = vmx::vmaddfp_zero(v1, v2);"));
+    CHECK(has(lifted({kClear, kBlr}), "v10 = vmx::zero();") && has(lifted({0x1140038c, kBlr}), "v10 = vmx::zero();"));  // vspltisw v10,0
     CHECK(has(lifted({kClear, x_form(kLvx, 10, 0, 4), kProduct, kBlr}), "v3 = vmx::vmaddfp(v1, v2, v10);"));
     // Rotates: a shift where nothing that came round is kept (slwi, srwi, clrlwi; sldi, srdi, clrldi), else a rotate.
     const std::string words = lifted({0x5464103a, 0x5465f0be, 0x546604fe, 0x5467801e, 0x5468f03e, kBlr});

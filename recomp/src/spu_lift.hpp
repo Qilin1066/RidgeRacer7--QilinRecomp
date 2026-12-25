@@ -40,6 +40,7 @@ struct SpuLifted {
     std::string code;  // the definition, when ok
     std::string why;   // why not, when !ok
     uint32_t why_at = 0;
+    bool host_loops = false;  // it calls host versions of its loops: its file includes qilin/rt/spu_loops.hpp
 };
 
 // "fn_03010": a function's name in its program's lifted code.

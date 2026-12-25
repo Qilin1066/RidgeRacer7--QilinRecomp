@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "spu_loops.hpp"
+
 namespace qilin {
 
 using spu::Insn;
@@ -298,6 +300,7 @@ struct Shape {
     std::vector<SpuRegisters> signs;   // after each instruction: the registers in which a zero's sign may still tell
     std::vector<DoubleGroup> groups;
     std::map<uint32_t, DoubleResult> doubles;
+    std::map<uint32_t, const SpuLoop*> loops;  // at their heads: those with a host version (spu_loops.hpp)
 };
 
 // The registers a function uses are locals (`r3`), those it needs read from the Spu at its start. Around a call and before
@@ -341,6 +344,7 @@ public:
                 body += std::format("L_{:05X}: ;\n", a);
                 facts_ = shape_.facts.at(a);  // (what every way in knows)
                 loaded_.clear();
+                if (const auto loop = shape_.loops.find(a); loop != shape_.loops.end()) body += host_loop(*loop->second), out.host_loops = true;
             }
             std::string line;
             if (const size_t end = run_end(at, k); end > k) {
@@ -436,6 +440,21 @@ private:
         if (!extra_.empty() && !line.empty() && line.back() == '\n') line.insert(line.size() - 1, extra_);
         line.insert(0, first);
         return true;
+    }
+    // The call of a loop's host version at its head. The registers it moves on go through copies: a register's local whose
+    // address is taken would live in memory all through the function.
+    std::string host_loop(const SpuLoop& loop) {
+        std::string copies, arguments, back;
+        for (const unsigned n : loop.carried) {
+            copies += std::format(" SpuReg k{0} = {1};", n, R(n));
+            arguments += std::format(", k{}", n);
+        }
+        for (const unsigned n : loop.read) arguments += std::format(", {}", R(n));
+        for (const unsigned n : loop.carried) {
+            back += std::format(" {} = k{};", D(n), n);
+            if (scalars_.contains(n)) back += std::format(" p{0} = r{0}.w[0];", n);
+        }
+        return std::format("    {{{} spu::loops::{}({}{});{} }}\n", copies, loop.kernel, LS(), arguments, back);
     }
     // A double-precision instruction's place: its group's work (`first`), if it is the group's first, and its own result.
     void double_result(uint32_t pc, const Insn& in, const DoubleResult& result, std::string& first, std::string& line) {
@@ -1311,6 +1330,22 @@ void group_doubles(const SpuCfg& cfg, Shape& shape, const Ways& next) {
 // them): first all that want one (those whose preferred word the function reads, and those whose word another's is made
 // from), then of those only the ones that some instruction gives their word without the vector's, so that the others
 // don't cost a copy at every write for nothing.
+// The function's loops that have a host version. The hash settles what the code is; a head must also be a label here, and
+// nothing be taken as known there of a register the host version moves on.
+void find_loops(const SpuCfg& cfg, const SpuFunction& f, Shape& shape) {
+    static const std::vector<SpuLoop>& all = spu_loops();
+    const uint32_t count = (f.end - f.start) / 4;
+    if (std::ranges::none_of(all, [&](const SpuLoop& l) { return l.words == count; })) return;
+    std::vector<uint32_t> words;
+    for (uint32_t a = f.start; a < f.end; a += 4) words.push_back(cfg.at(a).word);
+    const uint64_t hash = spu_code_hash(words);
+    for (const SpuLoop& l : all) {
+        if (l.words != count || l.function != hash || !shape.labels.contains(f.start + l.head)) continue;
+        const Facts& facts = shape.facts.at(f.start + l.head);
+        if (std::ranges::none_of(l.carried, [&](unsigned n) { return facts.known(n) || facts.inserts[n]; })) shape.loops[f.start + l.head] = &l;
+    }
+}
+
 SpuLifted spu_lift(const SpuCfg& cfg, const SpuFunction& f) {
     std::set<unsigned> scalars;
     SpuLifted lifted;
@@ -1321,6 +1356,7 @@ SpuLifted spu_lift(const SpuCfg& cfg, const SpuFunction& f) {
     find_facts(cfg, shape, next);
     zero_signs(cfg, f, shape, next);
     group_doubles(cfg, shape, next);
+    find_loops(cfg, f, shape);
     for (int pass = 0; pass < 5; ++pass) {
         Emitter emitter(&cfg, f, shape, scalars);
         lifted = emitter.run();

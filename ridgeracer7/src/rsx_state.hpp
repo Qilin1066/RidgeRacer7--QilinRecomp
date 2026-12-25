@@ -333,6 +333,8 @@ void run_command(RsxState& s, uint32_t method, uint32_t count, bool same, const 
 struct GuestView {
     const uint8_t* memory = nullptr;
     uint32_t (*io_address)(uint32_t offset) = nullptr;
+    // The renderer's kept list for an index array (renderer_kept_indices), where the draw goes straight to it; else none.
+    bool (*kept_indices)(const IndexArray& array, KeptIndicesFound& found) = nullptr;
 };
 
 // An address in guest memory from an offset and the RSX's location for it: 0 its own memory, 1 the mapped main memory.

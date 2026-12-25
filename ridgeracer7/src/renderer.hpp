@@ -39,6 +39,21 @@ struct Surface {
 
 inline constexpr uint32_t kRestart = 0xffffffffu;
 
+// A draw's index array in guest memory as the RSX reads it, and what the list given to the GPU follows from besides.
+struct IndexArray {
+    uint32_t address = 0, count = 0, size = 0;  // `count` indices of `size` bytes (2 or 4) from `address`
+    uint32_t primitive = 0;
+    uint32_t restart = 0, restart_index = 0;  // whether restart_index ends a primitive (else 0)
+    bool operator==(const IndexArray&) const = default;
+};
+// Such a list as the renderer keeps it between draws (renderer.cpp), and what gathering a draw needs of it.
+struct KeptIndices;
+struct KeptIndicesFound {
+    const KeptIndices* list = nullptr;
+    uint32_t lowest = 0, vertices = 0;  // the lowest index, and how many vertices from it the list reaches
+    bool restarts = false;              // some primitive is ended by the restart index
+};
+
 // One draw, as the RSX's methods left it.
 struct Draw {
     Surface color;
@@ -47,6 +62,11 @@ struct Draw {
     bool indexed = false;
     std::vector<uint32_t> indices;  // when indexed: the order the vertices are drawn in, from 0 for `first`; kRestart ends a primitive
     bool restarts = false;          // ...and some kRestart is among them
+    // Where the indices are, if the renderer may keep their list (count 0: it may not); and its list, if it holds one of
+    // these very bytes: `indices` is then empty, never read (renderer_kept_indices).
+    IndexArray index_array;
+    const KeptIndices* kept_indices = nullptr;
+    size_t index_count() const { return kept_indices ? index_array.count : indices.size(); }
     // Vertex attributes: the raw format word (SET_VERTEX_DATA_ARRAY_FORMAT) and the address of the first vertex's.
     std::array<uint32_t, 16> attribute_format{}, attribute_address{};
     const float* vertex_constants = nullptr;  // 468 vec4
@@ -227,8 +247,12 @@ struct RendererCounters {
     uint64_t pipelines_ahead = 0, pipelines_drawing = 0, pipeline_waits = 0;  // made ahead, made for a draw, draws that waited
     uint64_t arena_bytes = 0;   // written by the CPU into the arenas: vertices, indices, constants, texels
     uint64_t copied_bytes = 0;  // copied by the GPU between buffers and images
+    uint64_t kept_lists = 0;    // draws whose index list was kept from an earlier one
 };
 RendererCounters renderer_counters();
+// The list the renderer keeps for this index array, if its guest bytes are still those it was made from; the draw then
+// needs none of them read (GuestView::kept_indices, rsx_state.hpp). On the renderer's thread, just before that draw.
+bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found);
 // The renderer's time so far, by part, in nanoseconds (a development aid: RR7_FRAME_TIMES, rsx.cpp, reports it a flip at
 // a time). Write-backs when touched are counted by whether the RSX's thread touched (renderer_on_rsx_thread) or another.
 // A draw's steps, timed with RR7_FRAME_TIMES besides the programs, textures, vertices and constants: what comes before the

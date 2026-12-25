@@ -716,6 +716,7 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     pci.initialDataSize = data.size(), pci.pInitialData = data.empty() ? nullptr : data.data();
     host::check(vkCreatePipelineCache(gpu.device, &pci, nullptr, &vk_cache_), "vkCreatePipelineCache");
     if (folder_.empty()) return;
+    elsewhere_bytes_ = cache_bytes();
     // The pipelines seen while making this build (the seed: Mario Kart Double Dash's and Billy Hatcher's design), then those
     // an earlier run made, each once, made again on the worker before the game draws.
     std::vector<PipelineKey> recorded;
@@ -809,6 +810,18 @@ void PipelineCache::wait_ahead() {
     if (folder_.empty()) return;
     std::unique_lock lock(mutex_);
     made_.wait(lock, [&] { return ahead_done_; });
+}
+
+size_t PipelineCache::cache_bytes() const {
+    size_t bytes = 0;
+    return vkGetPipelineCacheData(gpu_->device, vk_cache_, &bytes, nullptr) == VK_SUCCESS ? bytes : 0;
+}
+
+void PipelineCache::made_elsewhere() {
+    if (folder_.empty()) return;
+    // (Found in the cache as it was read from disk, they add nothing to it, and the files needn't be written again.)
+    const size_t bytes = cache_bytes();
+    if (bytes != elsewhere_bytes_.exchange(bytes)) ++made_since_save_;
 }
 
 void PipelineCache::save(bool now) {

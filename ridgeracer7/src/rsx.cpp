@@ -504,7 +504,9 @@ void trace_parts() {
 void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
     static Draw one;  // (one, reused, when the RSX is one thread; else the render thread's next slot)
     Draw& d = g_render.on ? g_render.next_draw() : one;
-    if (!gather_draw(r.s, guest(), first, count, indexed, at, d)) return;
+    GuestView view = guest();
+    if (!g_render.on && !draw_logged()) view.kept_indices = renderer_kept_indices;
+    if (!gather_draw(r.s, view, first, count, indexed, at, d)) return;
     // A development aid, never a way to play: RR7_SCENE_TEST=1 draws to main-memory surfaces (a race's scene) with no depth
     // test, culling or alpha test, to tell a fragment test's fault from the geometry's.
     // (RR7_SCENE_TEST=depth: only the depth test.)

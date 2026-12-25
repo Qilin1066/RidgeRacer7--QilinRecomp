@@ -11,7 +11,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Saving, listing replays and looking for downloadable content no longer hold up the game's other threads while the disk is at work.
 - A frame no longer waits up to 5 ms longer than it has to when the graphics side finishes just after the game looks.
 - The renderer does less for each thing it draws: pieces of a car or the track that share textures share their set-up, a picture the game draws and then uses as a texture is used where it is instead of being copied, and a picture the game reads back is copied only where it was drawn.
-- Computers with eight or more processor threads prepare each frame's graphics on two of them instead of one, which gives a higher frame rate where that work was the limit, as in a race with many cars.
+- Computers with four or more processor threads prepare each frame's graphics on two of them instead of one, which gives a higher frame rate where that work was the limit, as in a race with many cars.
 - The graphics card is told more exactly what has to wait for what, so it can prepare the next pieces while it still draws the last ones. Phones' graphics chips are built to work this way.
 - The game's shaders are less than half the size they were. Scenes that need no alpha test, and the widescreen adjustment at 16:9, are drawn with shaders that leave them out.
 - The game's own code does less: functions no longer save and reload registers nobody uses, and calls go straight to their target. The sound and effects programs likewise.

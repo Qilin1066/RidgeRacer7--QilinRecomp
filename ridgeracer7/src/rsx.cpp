@@ -96,12 +96,11 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 // rest in their order (rsx_render_thread.hpp, with why that is safe), so that the commands of one draw are read while the one
 // before is recorded. A race's frame was 8 ms of one thread, some 3 of them reading commands and gathering draws.
 //
-// Two threads where the computer has eight logical processors or more, but on phones and tablets, whose processors aren't
-// alike and share their heat. (Lakeshore Drive's first seconds, one build, four runs on 2026-12-25 with other programs
-// busy, a Ryzen 7 5800X: 9.03 and 9.00 ms a flip in one thread, 7.77 and 6.84 in two. Both threads are busy for much of a
-// frame, beside the game's own two, the SPU programs' and the driver's: with fewer processors they would take turns. That
-// limit is chosen from that count of threads, not measured on such a computer.) RR7_RSX_SPLIT=0 or 1 says which (a
-// development aid). Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
+// Two threads where the computer has four logical processors or more, but on phones and tablets, whose processors aren't
+// alike and share their heat. (Lakeshore Drive's first seconds, one build, 2026-12-25 with other programs busy, a Ryzen 7
+// 5800X, ms a flip in one thread and in two: 9.03 and 7.77, 9.00 and 6.84; the process held to four logical processors of
+// two cores, 7.95 and 6.72, 8.19 and 7.43; held to two, one pair of runs, 15.80 and 20.75, and the sound woke late more
+// often. No computer that has only so many was tried.) RR7_RSX_SPLIT=0 or 1 says which (a development aid). Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.
 //
 // (Before, the render thread was handed whole constants and copies of what a draw reads, the commands' thread wrote inline
 // transfers itself, and waited at each label for the render thread to finish: that lost, 47 to 57 flips a second where one
@@ -113,7 +112,7 @@ bool two_threads_wanted() {
 #if defined(__ANDROID__) || defined(QILIN_IOS)
     return false;
 #else
-    return std::thread::hardware_concurrency() >= 8;  // (0 where the system doesn't say: one thread)
+    return std::thread::hardware_concurrency() >= 4;  // (0 where the system doesn't say: one thread)
 #endif
 }
 

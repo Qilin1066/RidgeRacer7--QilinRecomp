@@ -87,7 +87,11 @@ final class LauncherRulesTest {
         Files.createDirectories(folder.resolve("disc.previous"));
         Files.writeString(saves, "saves");
         check(DiscImport.size(disc) == 4, "a copy's size");
+        // (A removal the app was ended in: what is left is no game, and can still be removed.)
+        Files.delete(disc.resolve("PS3_GAME/USRDIR/EBOOT.elf"));
+        check(!DiscImport.complete(disc) && DiscImport.anything(disc), "a removal's rest is seen");
         DiscImport.removeAll(disc);
+        check(!DiscImport.anything(disc), "nothing left to remove");
         check(!Files.exists(disc) && !Files.exists(folder.resolve("disc.previous")) && !Files.exists(copy) && !Files.exists(list), "all gone");
         check(Files.readString(saves).equals("saves"), "the saves stay");
         System.out.println("LauncherRulesTest: ok");

@@ -101,8 +101,17 @@ final class DiscImport {
     static Path marks(Path disc) { return disc.resolveSibling("disc.importing.files"); }
 
     // The disc's copy, the one it replaced and one that was cut off.
+    private static Path[] all(Path disc) { return new Path[] {disc, previous(disc), importing(disc), marks(disc)}; }
+
     static void removeAll(Path disc) throws IOException {
-        for (Path copy : new Path[] {disc, previous(disc), importing(disc), marks(disc)}) remove(copy);
+        for (Path copy : all(disc)) remove(copy);
+    }
+
+    // Whether anything of them is there, a removal's rest too: one the app was ended in the middle of leaves gigabytes
+    // of a copy that is no game any more.
+    static boolean anything(Path disc) {
+        for (Path copy : all(disc)) if (exists(copy)) return true;
+        return false;
     }
 
     // The launcher calls this after validation, with only one import running.

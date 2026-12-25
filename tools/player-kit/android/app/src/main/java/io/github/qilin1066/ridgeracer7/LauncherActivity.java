@@ -382,7 +382,7 @@ public final class LauncherActivity extends Activity {
         boolean begun = CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)) != null;
         if (!imported && begun && supported && resultStatus == null)
             status.setText("Part of your disc is copied: choose the same folder again to go on");
-        remove.setVisibility(imported || begun ? android.view.View.VISIBLE : android.view.View.GONE);
+        remove.setVisibility(discs(this).stream().anyMatch(DiscImport::anything) ? android.view.View.VISIBLE : android.view.View.GONE);
     }
     private void removeGame() {
         if (!beginWork("Removing the game…")) return;

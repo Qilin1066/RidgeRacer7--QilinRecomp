@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The download has the full licence texts of the Vulkan headers beside the page that names them.
 - Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
 - Android: "Remove or rebuild the game". Remove frees the space of the disc's copy and the build; Rebuild makes the game again from the copy that is there, for a game that doesn't start. Your saves stay either way.
+- Android: a removal the app was closed in the middle of can be finished: "Remove or rebuild the game" stays there until everything is gone.
 - Android: when the phone runs short of memory and ends the recompiler, the shader translator or the linker, the build starts that step again, up to twice, instead of stopping.
 - Android: a copy of the disc that was cut off or stopped goes on from the files it already has when you choose the same folder again.
 - Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.

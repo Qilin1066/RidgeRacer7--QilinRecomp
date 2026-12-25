@@ -41,6 +41,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -1105,6 +1106,32 @@ QILIN_SPU_INLINE uint32_t word_at(const uint8_t* ls, uint32_t a) {
     if ((a & 3u) == 0) [[likely]]
         return ls_word(ls, a & 0x3fffcu);
     return rotqby(load(ls, a), a).w[0];
+}
+
+// ---- loops the host does ----
+// Whether they are (spu_loops.hpp has the others): QILIN_SPU_LOOPS=0 in the environment leaves them to the lifted code.
+inline bool g_loops_on = [] {
+    const char* const text = std::getenv("QILIN_SPU_LOOPS");
+    return !(text && std::strcmp(text, "0") == 0);
+}();
+// A lifted loop stores `value` at to + 16 * i for a halfword i that goes on by one and stays below a count, the preferred
+// halfword (the first word's second) of the quadword at `count_at` turned by `turn` bytes, which it reads every time. With i's next value in
+// `i`: fills in all but the last of those left, and says how many. None where that could be told from the loop's own: the
+// memory wraps, or the count lies in it.
+QILIN_SPU_NOINLINE inline uint32_t fill_ahead(uint8_t* ls, uint32_t to, const SpuReg& i, const SpuReg& value, uint32_t count_at, uint32_t turn) {
+    const uint32_t count = rotqby(load(ls, count_at), turn).w[0] & 0xffffu, next = i.w[0] & 0xffffu;
+    if (count < next + 2 || !g_loops_on) return 0;
+    const uint32_t n = count - next - 1, from = (to + 16 * next) & 0x3fff0u, bytes = 16 * n, count_quad = count_at & 0x3fff0u;
+    if (bytes > kSpuLocalStore - from || (count_quad >= from && count_quad < from + bytes)) return 0;
+    uint8_t* const p = ls + from;
+    const uint32_t w = value.w[0];
+    if (w == (w & 0xffu) * 0x01010101u && w == value.w[1] && w == value.w[2] && w == value.w[3]) {
+        std::memset(p, static_cast<int>(w & 0xffu), bytes);
+        return n;
+    }
+    const SpuReg v = value;
+    for (uint32_t at = 0; at < bytes; at += 16) std::memcpy(p + at, &v, 16);
+    return n;
 }
 
 // ---- compares: all ones where true ----

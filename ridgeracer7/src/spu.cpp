@@ -32,8 +32,9 @@
 //
 // What a start costs is kept small, since a SPURS frame starts many tasks:
 // each ELF file is parsed once (and checked against its headers at every
-// use), local stores are kept zeroed between threads, and a task's host
-// thread is kept for the next task when it ends.
+// use), local stores are kept zeroed between threads, a task's host thread
+// is kept for the next task when it ends, and a task that starts another
+// as it ends hands it its own (TaskHosts).
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -42,6 +43,7 @@
 #include <condition_variable>
 #include <csetjmp>
 #include <cstring>
+#include <deque>
 #include <expected>
 #include <map>
 #include <memory>
@@ -77,6 +79,8 @@ std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0}, g_task_load_ns{0};
 constexpr std::array<uint32_t, 4> kIdleBelow{5, 20, 50, 200};
 std::array<std::atomic<uint64_t>, kIdleBelow.size() + 1> g_task_idle{};
 std::atomic<uint64_t> g_task_hosts{0};  // the host threads made for tasks
+// The tasks no thread was woken for: run after the task that started them, and taken by a thread whose task had ended.
+std::atomic<uint64_t> g_task_followed{0}, g_task_taken{0};
 
 using qilin::rt::fatal;
 using qilin::rt::kSpuLocalStore;
@@ -277,6 +281,11 @@ struct Thread {
     // A SPURS task (no group): how it was started.
     bool task = false;
     SpuTaskSetup setup;
+    // A task this one started, to run on this one's host thread when it ends: the effects' programs each start the next as
+    // the last thing they do, and waking another thread for it cost more than the rest of this one. Not kept back for
+    // long, nor from a task that may be waiting for it (let_go).
+    std::shared_ptr<Thread> successor;
+    uint32_t successor_transfers = 0;  // the memory transfers since it was started
 
     // A group's thread's time between its waits for the game (spu_report): for the sound core, what each sound period
     // costs it. Written by its own host thread only.
@@ -296,6 +305,16 @@ struct Thread {
         return word;
     }
 };
+
+// A task's successor goes to another host thread after all: wherever the task could be waiting for what it does. Its own
+// memory changes only by its own hand, so that takes a hook: a wait, a mailbox's count, or transfers over and over.
+void release_successor(Thread& t);
+void let_go(Thread& t) {
+    if (t.successor) release_successor(t);
+}
+// (Ending takes the programs seen a few transfers.)
+constexpr uint32_t kSuccessorTransfers = 8;
+thread_local Thread* g_running_task = nullptr;  // the task this host thread runs
 
 // The float lanes the thread's host float unit couldn't stand in for (spu_fp.hpp's count, kept by the host thread), added
 // to its program's: as a task ends, and as a group's thread waits.
@@ -422,6 +441,7 @@ void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     transfer_command_in_order(t, op, pc);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (t.successor && ++t.successor_transfers > kSuccessorTransfers) let_go(t);
 }
 
 void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
@@ -538,6 +558,7 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
     case 29: {  // the mailbox in: waits for a word
         std::unique_lock lock(t.mutex);
         if (!t.inbox_count) {
+            let_go(t);
             waiting(t);
             wait_marked(t.arrived, lock, [&] { return t.inbox_count != 0; });
             woken(t);
@@ -574,6 +595,7 @@ uint32_t channel_count(Spu& s, uint32_t channel, uint32_t pc) {
     switch (channel) {
     case 29: {
         const std::lock_guard lock(t.mutex);
+        if (!t.inbox_count) let_go(t);
         return static_cast<uint32_t>(t.inbox_count);
     }
     case 27: return t.atomic_pending ? 1 : 0;  // an atomic command's status, until it is read
@@ -604,6 +626,7 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
             if (const auto it = t.queues.find(word); it != t.queues.end()) queue = it->second;
         }
         Event event;
+        let_go(t);
         waiting(t);
         const uint64_t result = queue ? receive_event(queue, event) : kEinval;
         woken(t);
@@ -631,6 +654,7 @@ void native_call(Spu& s, uint32_t target, uint32_t pc) {
     switch (call) {
     case 0: end_program(t, false, 0);
     case 2:
+        let_go(t);
         spurs_task_wait_signal(t.setup);
         s.r[3] = SpuReg{};
         return;
@@ -683,8 +707,7 @@ void run_program(Thread& t) {
 #pragma warning(pop)
 #endif
 
-void run_thread(std::shared_ptr<Thread> thread) {
-    Thread& t = *thread;
+void run_thread(Thread& t) {
     set_current_thread(t.id);
     if (t.task) {
         // A task's program is loaded here, on the thread that runs it, as an SPU loads its own after the game has gone on:
@@ -703,7 +726,9 @@ void run_thread(std::shared_ptr<Thread> thread) {
     const Clock::time_point started = Clock::now();
     t.busy_since = started;
     if (t.task && trace::on()) trace::note(trace::Kind::TaskStart, trace_name(*t.program), t.setup.id);
+    g_running_task = t.task ? &t : nullptr;
     run_program(t);
+    g_running_task = nullptr;
     if (t.task) {
         if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
         gather_redone(t);
@@ -721,63 +746,113 @@ void run_thread(std::shared_ptr<Thread> thread) {
     finish(t, kJoinGroupExit, status);
 }
 
-// The host threads SPURS tasks run on. A task is handed to one waiting for work, or to a new one if none is (so every task
-// still starts at once, as when each had a thread of its own); a thread whose task has ended waits for the next. Making a
-// host thread costs more than many a task's whole run. Of those waiting, the one that waited least has the next task: its
-// processor's caches still hold what a task uses, and the processor has slept least.
+// The host threads SPURS tasks run on. A task goes to one waiting for work, or to a new one if none is, so every task
+// starts at once, as when each had a thread of its own. A thread whose task has ended takes the next that no thread has
+// yet, or waits for one. Making a host thread costs more than many a task's whole run. Of those waiting, the one that
+// waited least is woken: its processor's caches still hold what a task uses, and the processor has slept least.
+// Only one thread is being woken at a time: before it runs a task it wakes another for the next, if there is one. So a
+// burst of tasks started on a busy computer doesn't cost its starter a wake each, and a thread about to have no work
+// takes one of them without any.
 class TaskHosts {
 public:
     void run(std::shared_ptr<Thread> task) {
-        Host* waiting = nullptr;
+        Wake wake;
         {
             const std::lock_guard lock(mutex_);
-            if (!idle_.empty()) {
-                waiting = idle_.back();
-                idle_.pop_back();  // (so no other task is handed to it)
-                waiting->task = std::move(task);
-            }
+            tasks_.push_back(std::move(task));
+            wake = next_to_wake();
         }
-        if (waiting) {
-            const uint64_t idle_us = since_ns(waiting->idle_since) / 1000;
-            g_task_idle[static_cast<size_t>(std::ranges::upper_bound(kIdleBelow, idle_us) - kIdleBelow.begin())].fetch_add(1, std::memory_order_relaxed);
-            // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
-            waiting->work.notify_one();
-            return;
-        }
-        g_task_hosts.fetch_add(1, std::memory_order_relaxed);
-        GuestThread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
+        rouse(wake);
     }
 
 private:
     struct Host {
         std::condition_variable work;
-        std::shared_ptr<Thread> task;  // the one handed to it, until it takes it up
+        bool woken = false;  // (with the mutex)
         Clock::time_point idle_since{};  // (written before it is among those waiting)
         std::atomic<const char*> program{nullptr};  // the one it runs, for RR7_PROFILE
     };
-    void host(std::shared_ptr<Thread> task) {
+    // What there is to do once the mutex is let go: nothing, a thread to wake, or one to make.
+    struct Wake {
+        Host* host = nullptr;
+        bool make = false;
+    };
+    // With the mutex: if a task has no thread and none is on its way (waking_), one that is to have it.
+    Wake next_to_wake() {
+        if (tasks_.empty() || waking_) return {};
+        waking_ = true;
+        if (idle_.empty()) return {.make = true};
+        Host* const h = idle_.back();
+        idle_.pop_back();
+        h->woken = true;
+        return {.host = h};
+    }
+    void rouse(const Wake& wake) {
+        if (wake.host) {
+            const uint64_t idle_us = since_ns(wake.host->idle_since) / 1000;
+            g_task_idle[static_cast<size_t>(std::ranges::upper_bound(kIdleBelow, idle_us) - kIdleBelow.begin())].fetch_add(1, std::memory_order_relaxed);
+            // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
+            wake.host->work.notify_one();
+        } else if (wake.make) {
+            g_task_hosts.fetch_add(1, std::memory_order_relaxed);
+            GuestThread([this] { host(); }).detach();
+        }
+    }
+    // The next task, waited for if there is none; `woken`: this thread was woken (or made) for one.
+    std::shared_ptr<Thread> next(Host& self, bool woken) {
+        std::shared_ptr<Thread> task;
+        Wake wake;
+        {
+            std::unique_lock lock(mutex_);
+            for (;;) {
+                if (woken) waking_ = false;
+                else if (!tasks_.empty()) g_task_taken.fetch_add(1, std::memory_order_relaxed);
+                if (!tasks_.empty()) break;
+                // (A task there was may have gone to a thread that had just ended its own.)
+                self.idle_since = Clock::now();
+                idle_.push_back(&self);
+                self.work.wait(lock, [&] { return self.woken; });
+                self.woken = false;
+                woken = true;
+            }
+            task = std::move(tasks_.front());
+            tasks_.pop_front();
+            wake = next_to_wake();
+        }
+        rouse(wake);
+        return task;
+    }
+    void host() {
         Host& self = *new Host;  // (its thread never ends)
         const bool profiled = profile_asked();
         if (profiled) profile_work_thread(self.program);
-        for (;;) {
-            if (profiled) self.program.store(profile_name(*task->program), std::memory_order_relaxed);
-            run_thread(std::move(task));
+        for (bool woken = true;; woken = false) {
+            std::shared_ptr<Thread> task = next(self, woken);
+            while (task) {
+                if (profiled) self.program.store(profile_name(*task->program), std::memory_order_relaxed);
+                Thread& t = *task;
+                run_thread(t);
+                std::shared_ptr<Thread> after = std::move(t.successor);
+                if (after) g_task_followed.fetch_add(1, std::memory_order_relaxed);
+                task = std::move(after);  // (the ended one's memory is given back, and the next has it)
+            }
             if (profiled) self.program.store(nullptr, std::memory_order_relaxed);
-            self.idle_since = Clock::now();
-            std::unique_lock lock(mutex_);
-            idle_.push_back(&self);
-            self.work.wait(lock, [&] { return self.task != nullptr; });
-            task = std::move(self.task);
         }
     }
 
     std::mutex mutex_;
-    std::vector<Host*> idle_;  // threads waiting with no task handed to them, the last to wait last
+    std::deque<std::shared_ptr<Thread>> tasks_;  // started, and no thread's yet
+    std::vector<Host*> idle_;                    // the threads waiting, the last to wait last
+    bool waking_ = false;                        // a thread is on its way for a task: true whenever there is one in tasks_
 };
 // (Never destroyed: its threads wait on it as the process ends.)
 TaskHosts& task_hosts() {
     static TaskHosts& hosts = *new TaskHosts;
     return hosts;
+}
+void release_successor(Thread& t) {
+    t.successor_transfers = 0;
+    task_hosts().run(std::move(t.successor));
 }
 
 // The program's memory as the system leaves it for a new thread: its segments, zeroes elsewhere, the arguments in $3 to $6.
@@ -1017,7 +1092,7 @@ void sys_spu_thread_group_start(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     for (const auto& thread : group->threads) {
         prepare(*thread);
-        thread->host = GuestThread([thread] { run_thread(thread); });
+        thread->host = GuestThread([thread] { run_thread(*thread); });
     }
     c.r[3] = kOk;
 }
@@ -1207,7 +1282,8 @@ constexpr NativeImport kImports[] = {
 std::span<const NativeSystemCall> spu_system_calls() { return kCalls; }
 std::span<const NativeImport> spu_imports() { return kImports; }
 
-// A SPURS task: a thread of no group, started at once, on a host thread of its own (spurs.cpp: what SPURS makes of it).
+// A SPURS task: a thread of no group, on a host thread kept for tasks (TaskHosts): at once, or after the task that started
+// it, if one did. (spurs.cpp: what SPURS makes of it.)
 bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
     const Clock::time_point setup_start = Clock::now();
     auto program = program_at(setup.image);
@@ -1233,7 +1309,12 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
     }
     if (id_out) store32(id_out, setup.id);
     // (The task's record is dropped when it ends: finish.)
-    task_hosts().run(std::move(thread));
+    if (Thread* const starter = g_running_task) {
+        let_go(*starter);  // (an earlier one)
+        starter->successor = std::move(thread);
+    } else {
+        task_hosts().run(std::move(thread));
+    }
     ++g_tasks_started;
     g_task_setup_ns += since_ns(setup_start);
     return true;
@@ -1244,8 +1325,9 @@ void spu_report() {
                    static_cast<double>(g_task_setup_ns.load()) / 1e6, static_cast<double>(g_task_load_ns.load()) / 1e6);
     using ull = unsigned long long;
     const auto idle = [](size_t i) { return ull{g_task_idle[i].load(std::memory_order_relaxed)}; };
-    qilin::rt::log("spu: %llu host threads for them; starts on one that had waited under %u us: %llu, under %u: %llu, under %u: %llu, under %u: %llu, longer: %llu",
-                   ull{g_task_hosts.load(std::memory_order_relaxed)}, kIdleBelow[0], idle(0), kIdleBelow[1], idle(1), kIdleBelow[2], idle(2), kIdleBelow[3], idle(3), idle(4));
+    qilin::rt::log("spu: %llu host threads for them; starts on one that had waited under %u us: %llu, under %u: %llu, under %u: %llu, under %u: %llu, longer: %llu; %llu followed the task that started them, %llu were taken by a thread done with its own",
+                   ull{g_task_hosts.load(std::memory_order_relaxed)}, kIdleBelow[0], idle(0), kIdleBelow[1], idle(1), kIdleBelow[2], idle(2), kIdleBelow[3], idle(3), idle(4),
+                   ull{g_task_followed.load(std::memory_order_relaxed)}, ull{g_task_taken.load(std::memory_order_relaxed)});
     struct Times {
         std::string name;
         uint64_t runs, ns, redone;

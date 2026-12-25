@@ -5,7 +5,7 @@
 // the registers the loop goes round with (the kernel moves them on by as many iterations as it did) and those it reads.
 // Most were the time of the sound core's effects (bnusCoreSpu: its reverb's transform and spectra, resampler, volume
 // ramps and mixer), 70% of what that program ran; the rest are all the float loops of the race's engine sounds
-// (SPU_Sound_r, the longest of the tasks a frame starts).
+// (SPU_Sound_r) and the light trails' (LightBlurCreateVertex_r), the two longest of the tasks a frame starts.
 #pragma once
 
 #include <cstdint>
@@ -30,8 +30,8 @@ inline uint64_t spu_code_hash(std::span<const uint32_t> words) {
 }
 
 inline const std::vector<SpuLoop>& spu_loops() {
-    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull, kGrains = 0x6F277DD287126050ull;
-    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704, kGrainsWords = 877;
+    constexpr uint64_t kMix = 0xDE700F5909924824ull, kResample = 0x6F1F1D4329D457BFull, kReverb = 0x1D91D178C4D717AAull, kRamp = 0xFD50C0901BD0A551ull, kTransform = 0x3DF07EAFB4BFBA58ull, kGrains = 0x6F277DD287126050ull, kTrails = 0x965DA249E82226D2ull;
+    constexpr uint32_t kMixWords = 27, kResampleWords = 139, kReverbWords = 906, kRampWords = 137, kTransformWords = 1704, kGrainsWords = 877, kTrailsWords = 1171;
     static const std::vector<SpuLoop> loops = {
         {kMix, kMixWords, 0x28, "mix", {6, 7, 8}, {10}},
         {kResample, kResampleWords, 0x68, "resample", {12, 9, 10}, {13, 15, 14}},
@@ -59,6 +59,8 @@ inline const std::vector<SpuLoop>& spu_loops() {
         {kGrains, kGrainsWords, 0x930, "grain_mean", {6, 7, 10, 8, 11}, {12, 13}},
         {kGrains, kGrainsWords, 0xCA0, "grain_less_mean", {8, 9, 4, 7, 11}, {12, 13}},
         {kGrains, kGrainsWords, 0x9A0, "grain_clip", {9, 8, 15}, {82}},
+        // The light trails behind the cars: one of a car's past places an iteration.
+        {kTrails, kTrailsWords, 0x810, "light_trail", {19, 60, 51, 39, 41}, {67, 81, 82, 53, 63, 74, 43, 45, 44, 1}},
     };
     return loops;
 }

@@ -1,4 +1,4 @@
-// Host versions of the hottest loops of the game's SPU programs that make its sound, which the lifter calls at the loops'
+// Host versions of the hottest loops of the game's SPU programs, those that make its sound and one of its effects, which the lifter calls at the loops'
 // heads (recomp/src/spu_loops.hpp says which, each known by a hash of its function's code).
 //
 // **What a call does.** The lifted loop stays as it is, and is what the loop means. At its head a kernel here may do the
@@ -25,11 +25,14 @@
 // Included after spu_fp.hpp by the lifted program that has these loops. Runtime code: no std::format here.
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
+#include <utility>
 
 #include "qilin/rt/spu.hpp"
 #include "qilin/rt/spu_fp.hpp"
@@ -42,11 +45,6 @@
 #endif
 
 namespace qilin::rt::spu {
-
-inline bool g_loops_on = [] {
-    const char* const text = std::getenv("QILIN_SPU_LOOPS");
-    return !(text && std::strcmp(text, "0") == 0);
-}();
 
 #if QILIN_SPU_HOST_SINGLE
 namespace loops {
@@ -1015,6 +1013,178 @@ QILIN_SPU_NOINLINE inline uint32_t grain_mean(uint8_t* ls, SpuReg& at, SpuReg& a
 }
 QILIN_SPU_NOINLINE inline uint32_t grain_less_mean(uint8_t* ls, SpuReg& at, SpuReg& ahead, SpuReg& sum, SpuReg& old, SpuReg& i, const SpuReg& length, const SpuReg& end) {
     return running_mean<true>(ls, at, ahead, sum, old, i, length, end);
+}
+
+// ---- the light trails behind the cars (LightBlurCreateVertex_r) ----
+// Halfwords of the local store, which is in the host's word order; `at` even.
+QILIN_SPU_INLINE uint32_t ls_half(const uint8_t* ls, uint32_t at) { return at & 2u ? ls_word(ls, at & ~3u) & 0xffffu : ls_word(ls, at & ~3u) >> 16; }
+QILIN_SPU_INLINE void set_ls_half(uint8_t* ls, uint32_t at, uint32_t h) {
+    const uint32_t w = ls_word(ls, at & ~3u);
+    set_ls_word(ls, at & ~3u, at & 2u ? (w & 0xffff0000u) | (h & 0xffffu) : (w & 0xffffu) | h << 16);
+}
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE SpuReg whole_numbers(F4 v) { return vec(_mm_cvttps_epi32(_mm_max_ps(v, _mm_setzero_ps()))); }  // (0 below 0; each below 2^31)
+#else
+QILIN_SPU_INLINE SpuReg whole_numbers(F4 v) { return vec(vcvtq_u32_f32(v)); }
+#endif
+
+// Four words from or to memory of the host's own, and a vector with its last word put in.
+QILIN_SPU_INLINE SpuReg load_words(const uint32_t* p) {
+    SpuReg r;
+    std::memcpy(&r, p, 16);
+    return r;
+}
+QILIN_SPU_INLINE void store_words(uint32_t* p, const SpuReg& v) { std::memcpy(p, &v, 16); }
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE SpuReg with_last(const SpuReg& v, uint32_t w) {
+    return vec(_mm_or_si128(_mm_srli_si128(_mm_slli_si128(v.v, 4), 4), _mm_slli_si128(_mm_cvtsi32_si128(static_cast<int>(w)), 12)));
+}
+#else
+QILIN_SPU_INLINE SpuReg with_last(const SpuReg& v, uint32_t w) { return vec(vsetq_lane_u32(w, v.v, 3)); }
+#endif
+
+// One of a car's past places an iteration: the trail's points there, moved by the place's matrix (`place`, one of sixteen
+// in a ring) after the lamp's, and a strip between them and those of the place before: two vertices a point, and the
+// first point's again to close it, with their running indices. A vertex is a place and a colour, whose alpha the place
+// scales. The points moved last are kept in one of two buffers in turn (`now`, `then`).
+//
+// All its float instructions are in checked runs, so its fused forms aren't tested one by one. What its inputs are held
+// to keeps every result below 2^80; a colour past 2^31 stops it, where the conversion to whole numbers is the SPU's own.
+QILIN_SPU_NOINLINE inline uint32_t light_trail(uint8_t* ls, SpuReg& vertex, SpuReg& turn, SpuReg& place, SpuReg& then, SpuReg& now, const SpuReg& turns, const SpuReg& points,
+                                               const SpuReg& car, const SpuReg& matrices, const SpuReg& colour, const SpuReg& alpha_at, const SpuReg& index, const SpuReg& vertices,
+                                               const SpuReg& next, const SpuReg& stack) {
+    if (!on()) return kHoldOff;
+    const int64_t left = int64_t{static_cast<int32_t>(turns.w[0])} - static_cast<int32_t>(turn.w[0] & 0xffffu) - 1;
+    if (left < 1) return 0;
+    constexpr uint32_t kMostPoints = 16, kMostPlaces = 16;
+    const uint32_t from = points.w[0], ring = car.w[0], to = vertex.w[0], next_at = next.w[0] + 0x9980u, vertices_at = vertices.w[0] + 4, index_at = index.w[0];
+    if (left > kMostPlaces || !inside(from, 0x10 + 32 * kMostPoints + 16) || !inside(ring, 0x500) || !inside(index_at, 16) || (stack.w[0] & 15u)) return kHoldOff;
+    if ((next_at & 1u) || next_at >= kSpuLocalStore || (vertices_at & 1u) || vertices_at >= kSpuLocalStore || (alpha_at.w[0] & ~12u)) return kHoldOff;
+    const uint32_t rounds = static_cast<uint32_t>(left), count = ls_half(ls, from + 4), strip = 2 * (count + 1);
+    if (count == 0 || count > kMostPoints) return kHoldOff;
+    const uint32_t first_index = ls_half(ls, index_at + 8), first_vertex = ls_half(ls, next_at), vertices_before = ls_half(ls, vertices_at);
+    const uint32_t indices = ls_word(ls, index_at) + 2 * first_index;
+    if ((indices & 1u) || first_index + strip * rounds > 0xffff || first_vertex + strip * rounds > 0xffff || vertices_before + strip * rounds > 0xffff) return kHoldOff;
+    const auto place_at = [&](uint32_t k) { return ring + 0x50 * ((place.w[0] + 1 + k) & 15u); };
+    uint32_t last_matrix = 0;
+    for (uint32_t k = 0; k < rounds; ++k) last_matrix = std::max(last_matrix, ls_half(ls, place_at(k) + 0x48));
+    // What is written apart from what is read, and each thing written from the others.
+    struct Range {
+        uint32_t at, bytes;
+    };
+    const Range ranges[] = {{to, 16 * strip * rounds}, {indices & ~15u, 2 * strip * rounds + (indices & 15u)}, {then.w[0], 16 * count}, {now.w[0], 16 * count}, {index_at, 16}, {next_at & ~15u, 16}, {vertices_at & ~15u, 16},
+                            {from, 0x10 + 32 * count + 16}, {ring, 0x500}, {matrices.w[0], 64 * (last_matrix + 1)}};
+    constexpr size_t kWritten = 7;
+    for (const Range& r : ranges)
+        if (!inside(r.at, r.bytes)) return kHoldOff;
+    for (size_t i = 0; i < kWritten; ++i)
+        for (size_t j = i + 1; j < std::size(ranges); ++j)
+            if (!apart(ranges[i].at, ranges[i].bytes, ranges[j].at, ranges[j].bytes)) return kHoldOff;
+
+    using W = Widest;
+    constexpr uint32_t kEach = W::kBytes / 16;
+    constexpr int kInput = 150;
+    // The points, whose colours but for the alpha are the same at every place.
+    W::F x[kMostPoints / kEach] = {}, y[kMostPoints / kEach] = {}, z[kMostPoints / kEach] = {};
+    alignas(16) uint32_t opaque[kMostPoints] = {}, alphas[kMostPoints] = {};
+    const F4 tint = floats(colour), full = every(255.0f);
+    Largest4 most;
+    most.note(tint);
+    for (uint32_t i = 0; i < kMostPoints; i += kEach) {
+        const auto lanes = [&](uint32_t axis) {
+            const auto one = [&](uint32_t p) { return word4(ls, from + 0x10 + 32 * (p < count ? p : 0) + 4 * axis); };
+#if QILIN_SPU_LOOPS_AVX2
+            return joined(one(i), one(i + 1));
+#else
+            return one(i);
+#endif
+        };
+        if (i >= count) break;
+        x[i / kEach] = lanes(0), y[i / kEach] = lanes(1), z[i / kEach] = lanes(2);
+        for (uint32_t p = i; p < i + kEach && p < count; ++p) {
+            const SpuReg at = load(ls, from + 0x10 + 32 * p);
+            most.note(floats(quad(at.w[0], at.w[1], at.w[2], 0)));
+        }
+    }
+    Largest4 largest_colour;
+    for (uint32_t i = 0; i < count; ++i) {
+        const F4 own = load4(ls + from + 0x20 + 32 * i);
+        most.note(own);
+        const F4 tinted = mul(own, tint), scaled = mul(tinted, full);
+        const SpuReg numbers = plus_zero(tinted), bytes = whole_numbers(scaled);
+        largest_colour.note(floats(quad(numbers.w[0], numbers.w[1], numbers.w[2], 0)));
+        opaque[i] = (bytes.w[0] & 0xffu) << 24 | (bytes.w[1] & 0xffu) << 16 | (bytes.w[2] & 0xffu) << 8;
+        alphas[i] = numbers.w[3];
+    }
+    if (most.reaches(kInput) || largest_colour.reaches(150)) return kHoldOff;  // (times 255 below 2^31)
+
+    uint32_t k = 0;
+    uint8_t *before = ls + then.w[0], *moved = ls + now.w[0], *out = ls + to;
+    for (; k < rounds; ++k) {
+        const uint32_t at = place_at(k), matrix = matrices.w[0] + 64 * ls_half(ls, at + 0x48);
+        const F4 m0 = load4(ls + matrix), m1 = load4(ls + matrix + 16), m2 = load4(ls + matrix + 32), m3 = load4(ls + matrix + 48);
+        const F4 alpha = word4(ls, at + 0x40 + alpha_at.w[0]);
+        Largest4 inputs;
+        inputs.note(m0), inputs.note(m1), inputs.note(m2), inputs.note(m3), inputs.note(alpha);
+        for (uint32_t row = 0; row < 4; ++row) {
+            const SpuReg r = load(ls, at + 16 * row);
+            inputs.note(floats(quad(r.w[0], r.w[1], r.w[2], 0)));
+        }
+        if (inputs.reaches(kInput)) [[unlikely]] break;
+        // The alphas: four points at once.
+        alignas(16) uint32_t colours[kMostPoints];
+        Largest4 largest_alpha;
+        for (uint32_t i = 0; i < count; i += 4) {
+            const F4 scaled = mul(mul(mul(load4(reinterpret_cast<const uint8_t*>(alphas + i)), alpha), every(0.5f)), full);
+            largest_alpha.note(scaled);
+            const SpuReg whole = whole_numbers(scaled);
+            store_words(colours + i, or_(and_(whole, splat(0xffu)), load_words(opaque + i)));
+        }
+        if (largest_alpha.reaches(158)) [[unlikely]] break;
+        // The two matrices' product: its columns, and its move added the way the program does.
+        const auto turned = [&](uint32_t row) { return fused_add(m2, word4(ls, at + 16 * row + 8), fused_add(m1, word4(ls, at + 16 * row + 4), mul(m0, word4(ls, at + 16 * row)))); };
+        const W::F c0 = W::both(turned(0)), c1 = W::both(turned(1)), c2 = W::both(turned(2));
+        const W::F c3 = W::both(add(fused_add(m2, word4(ls, at + 56), mul(m0, word4(ls, at + 48))), fused_add(m1, word4(ls, at + 52), m3)));
+        for (uint32_t i = 0; i < count; i += kEach) {
+            const W::F sum = add(fused_add(c2, z[i / kEach], mul(c0, x[i / kEach])), fused_add(c1, y[i / kEach], c3));
+            const auto vertex_of = [&](F4 p, uint32_t n) {
+                const SpuReg v = with_last(plus_zero(p), colours[n]);
+                std::memcpy(out + 32 * n, before + 16 * n, 16);
+                std::memcpy(out + 32 * n + 16, &v, 16);
+                std::memcpy(moved + 16 * n, &v, 16);
+            };
+#if QILIN_SPU_LOOPS_AVX2
+            vertex_of(low(sum), i);
+            if (i + 1 < count) vertex_of(high(sum), i + 1);
+#else
+            vertex_of(sum, i);
+#endif
+        }
+        std::memcpy(out + 32 * count, before, 16);
+        std::memcpy(out + 32 * count + 16, moved, 16);
+        out += 16 * strip;
+        std::swap(before, moved);
+    }
+    if (k == 0) return kHoldOff;
+    // The indices only count up, and so do the three counts kept in memory.
+    // (A trail's first index is as often in the second half of a word as in the first.)
+    const uint32_t all = strip * k;
+    uint32_t i = indices >> 1 & 1u;
+    if (i) set_ls_half(ls, indices, first_vertex);
+    const auto pair = [&] { return (first_vertex + i) << 16 | (first_vertex + i + 1); };
+    SpuReg four = quad(pair(), pair() + 0x00020002u, pair() + 0x00040004u, pair() + 0x00060006u);
+    for (; i + 8 <= all; i += 8) {
+        std::memcpy(ls + indices + 2 * i, &four, 16);
+        four = spu::a(four, splat(0x00080008u));
+    }
+    for (; i + 2 <= all; i += 2) set_ls_word(ls, indices + 2 * i, pair());
+    if (i < all) set_ls_half(ls, indices + 2 * i, first_vertex + i);
+    set_ls_half(ls, index_at + 8, first_index + strip * k), set_ls_half(ls, next_at, first_vertex + strip * k), set_ls_half(ls, vertices_at, vertices_before + strip * k);
+    advance(vertex, 16 * strip, k);
+    turn = ah(turn, splat(0x00010001u * k));
+    place = and_(ah(place, splat(0x00010001u * k)), splat(0x000F000Fu));
+    if (k & 1u) std::swap(then, now);
+    return 0;
 }
 
 }  // namespace loops

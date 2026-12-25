@@ -12,6 +12,25 @@ import re
 import sys
 
 CALL = re.compile(r"spu::loops::(\w+)\(ls, ([^)]*)\)")
+FILL = re.compile(r"spu::fill_ahead\(ls, p(\d+), r(\d+), r(\d+), p(\d+) \+ 0x(\w+)u, ")
+# "r4 = spu::a(r7, r6); p4 = p7 + 0x00000018u;": what r6 holds, as the lifter knew it.
+HELD = re.compile(r"spu::\w+\(r(\d+), r(\d+)\); p\d+ = p\1 [&+] 0x(\w+)u;")
+
+
+def pieces(lines, body, head):
+    """The parts of the loop that lie outside it in the code: each from a label the loop goes to, straight on to a way back in."""
+    labels = {l.split(":")[0]: i for i, l in enumerate(lines) if l.startswith("L_") and l.endswith(": ;")}
+    inside = {l.split(":")[0] for l in body if l.startswith("L_")}
+    found = []
+    for label in sorted({g for l in body for g in re.findall(r"\bgoto (L_\w+);", l)} - inside):
+        for i in range(labels[label], len(lines)):
+            if i > labels[label] and lines[i].split(":")[0] in inside or lines[i] == "}":
+                break
+            if back := re.match(r"    goto (L_\w+);", lines[i]):
+                if back.group(1) in inside - {head}:
+                    found += lines[labels[label] : i + 1]
+                break
+    return found
 
 
 def loops(text):
@@ -26,10 +45,28 @@ def loops(text):
         if len(ends) != 1:
             sys.exit(f"spu_loops_check: {head} is gone round from {len(ends)} places, not one")
         body = lines[at - 1 : ends[0] + 1]
+        function = max(i for i in range(at) if lines[i].startswith("void "))
+        if outside := pieces(lines[function : lines.index("}", at)], body, head):
+            body += ["    goto the_end;", *outside, "the_end: ;"]
         inside = {l.split(":")[0] for l in body if l.startswith("L_")}
         # (Other ways out of the loop all end what is compared.)
         body += [f"{g}: ;" for g in sorted({g for l in body for g in re.findall(r"\bgoto (L_\w+);", l)} - inside)]
         yield head, call.group(1), [int(r) for r in re.findall(r"[kr](\d+)", call.group(2))], line, body
+
+
+def fills(text):
+    """The loops that fill memory, whose call stands before their count is read (spu_lift.cpp, fill_loop)."""
+    lines = text.split("\n")
+    for at, line in enumerate(lines):
+        if not (call := FILL.search(line)):
+            continue
+        first = max(i for i in range(at) if lines[i].startswith("L_"))
+        head = lines[first].split(":")[0]
+        last = next(i for i in range(at, len(lines)) if f"goto {head};" in lines[i])
+        body = lines[first : last + 1]
+        to, i, value, base = (int(call.group(n)) for n in range(1, 5))
+        held = sorted({(int(m.group(2)), int(m.group(3), 16)) for l in body for m in HELD.finditer(l)})
+        yield head, "fill_ahead", [i, to, value, base, int(call.group(5), 16), *(n for pair in held for n in pair)], line, body
 
 
 def main():
@@ -39,9 +76,7 @@ def main():
     code, table = [], []
     for path in sorted(folder.glob("spu_p*.cpp")):
         text = path.read_text(encoding="utf-8")
-        if "spu::loops::" not in text:
-            continue
-        for head, kernel, registers, call, body in loops(text):
+        for head, kernel, registers, call, body in [*loops(text), *fills(text)]:
             name = f"{path.stem}_{head}"
             used = sorted({int(r) for l in body for r in re.findall(r"\b[rp](\d+)\b", l)})
             before = [f"    [[maybe_unused]] SpuReg r{n} = r[{n}]; [[maybe_unused]] uint32_t p{n} = r{n}.w[0];" for n in used]

@@ -315,7 +315,7 @@ void note_crowd(Taskset& t, uint32_t taskset, uint32_t at_once) {
 // cellSpursCreateTask(taskset, uint32_t* task id, the task's SPU program (an ELF), context save area, its size, CellSpursTaskLsPattern*, CellSpursTaskArgument*)
 // The task is run at once, on a host thread of its own, as an SPU program (spu.cpp): $3 its argument (16 bytes), $4 the
 // taskset's (in the first doubleword), as the SDK's task entry main(qword, uint64) takes them. *Not as SPURS does it: no
-// SPU is shared between tasks and none waits for one; a context save area is never used, since no task is ever
+// SPU is shared between tasks and none waits for one (but a task another started, for that one to end or wait: spu.cpp); a context save area is never used, since no task is ever
 // swapped out. The game's tasks seen so far call nothing of a SPURS kernel and end as SPU threads do (stop 0x102).*
 void cellSpursCreateTask(Cpu& c) {
     const uint32_t taskset = static_cast<uint32_t>(c.r[3]), id_out = static_cast<uint32_t>(c.r[4]), elf = static_cast<uint32_t>(c.r[5]),

@@ -7,6 +7,8 @@
 // does around branches and calls (its registers in locals, and their
 // preferred words' own). (The switch is tested by the game's own programs
 // running.)
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -71,6 +73,8 @@ uint32_t rr(uint32_t opcode, unsigned rt, unsigned ra, unsigned rb) { return (op
 
 // How many float runs' programs (make_float_run).
 constexpr int kFloatRuns = 200;
+// How many programs that fill memory (make_fill), and those that nearly do.
+constexpr int kFills = 40;
 
 // Registers the programs keep for themselves: the link register, the stack pointer, the loop's counter.
 constexpr unsigned kCounter = 127;
@@ -225,6 +229,44 @@ Made make_float_run(std::mt19937& rng, bool fused) {
     return {w};
 }
 
+// A program that fills memory with one quadword, as the effects' do, which the lifter gives a host's fill (spu_lift.cpp,
+// fill_loop): in any registers, the count at an address of its own or an immediate from one, now and then in the memory
+// filled. `other`: a loop that is not quite one, which must stay as it is.
+Made make_fill(std::mt19937& rng, bool other) {
+    std::vector<uint32_t> w;
+    const auto pc = [&] { return 0x3000u + 4 * static_cast<uint32_t>(w.size()); };
+    std::array<unsigned, 9> r{};
+    for (size_t i = 0; i < r.size(); ++i)
+        do r[i] = 2 + static_cast<unsigned>(rng() % 125);
+        while (std::find(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(i), r[i]) != r.begin() + static_cast<std::ptrdiff_t>(i));
+    const auto [to, i, value, base, turn, offset, count, low, mask] = r;
+    const uint32_t first = rng() % 4, wrong = other ? rng() % 3 : 3, at = 0x4000 + 2 * (rng() % 8), immediate = rng() % 4;
+    const uint32_t from = rng() % 4 ? 0x5000 + (rng() % 0x100) * 16 : 0x4000 + 16 * immediate - 16 * (rng() % 40), limit = rng() % 8 ? rng() % 400 : rng() % 4;
+    w.push_back(ri16(0x081, value, rng() % 2 ? 0xffff : rng() % 500));  // il (its halfwords end the loop if they become the count)
+    w.push_back(ri16(0x081, base, at));
+    w.push_back(ri16(0x083, count, limit));                               // ilh: the count in every halfword
+    w.push_back(ri10(0x24, count, base, immediate));                      // stqd count, k(base)
+    w.push_back(ri16(0x083, i, first)), w.push_back(ri16(0x081, to, from)), w.push_back((0x21u << 25) | (0xffffu << 7) | mask);  // ilh, il, ila
+    const bool within = rng() % 2;
+    if (!within) w.push_back(ri10(0x1c, turn, base, 14));                 // ai turn, base, 14
+    const uint32_t loop = pc();
+    if (within) w.push_back(ri10(0x1c, turn, base, 14));
+    w.push_back(rr(0x0c1, low, i, mask));                                 // and low, i, mask
+    const bool early = rng() % 2;
+    if (early) w.push_back(ri10(0x1d, i, i, wrong == 0 ? 2 : 1));         // ahi i, i, 1
+    w.push_back(rr(0x07b, offset, low, wrong == 1 ? 5 : 4));              // shli offset, low, 4
+    if (rng() % 2) w.push_back(0x40200000u);                              // nop
+    w.push_back(rng() % 2 ? rr(0x144, value, offset, to) : rr(0x144, value, to, offset));  // stqx
+    if (!early) w.push_back(ri10(0x1d, i, i, wrong == 0 ? 2 : 1));
+    w.push_back(ri10(0x34, count, base, immediate));                      // lqd count, k(base)
+    w.push_back(rr(0x1dc, count, count, turn));                           // rotqby
+    if (wrong == 2) w.push_back(ri10(0x1d, count, count, 0x3ff));         // ahi count, count, -1
+    w.push_back(rr(0x2c8, count, count, i));                              // clgth
+    w.push_back(branch_rt(0x046, count, pc(), loop));                     // brhnz
+    w.push_back(indirect(0x1a8, 0, 0));                                   // bi $0
+    return {w};
+}
+
 // Lifts one program: its code (in a namespace of its own, `name`) and its table entry; it must have `functions` functions.
 bool lift_program(const Made& made, const std::string& name, size_t functions, std::string& code, std::string& table) {
     const std::vector<uint8_t> file = spu_elf(made.words);
@@ -337,6 +379,18 @@ int main(int argc, char** argv) {
     }
     std::string programs, program_table;
     if (!lift_programs(rng, 200, programs, program_table)) return 1;
+    // Loops that fill memory, and as many again that don't quite.
+    size_t fills = 0;
+    for (int k = 0; k < 2 * kFills; ++k) {
+        const size_t had = programs.size();
+        if (!lift_program(make_fill(rng, k >= kFills), std::format("fill_{}", k), 1, programs, program_table)) return 1;
+        const bool found = programs.find("fill_ahead(", had) != std::string::npos;
+        if (found != (k < kFills)) {
+            std::println(stderr, "spu_difftest_gen: fill_{} {} the host's fill", k, found ? "has" : "hasn't");
+            return 1;
+        }
+        fills += found;
+    }
     // The float runs: half with fused forms. (Their lifted code has checked runs, which the generator checks it made.)
     std::string runs, run_table, run_fused;
     size_t checked_runs = 0;
@@ -356,7 +410,7 @@ int main(int argc, char** argv) {
          "#include \"qilin/rt/spu_fp.hpp\"\n#include \"ref.hpp\"\n\nusing namespace qilin::rt;\n\n"
       << functions << "\nnamespace spu_difftest {\nconst Case kCases[] = {\n"
       << table << "};\nconst size_t kCaseCount = " << count << ";\n}  // namespace spu_difftest\n\n"
-      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = 200;\n}  // namespace spu_difftest\n"
+      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = " << 200 + 2 * kFills << ";\n}  // namespace spu_difftest\n"
       << runs << "\nnamespace spu_difftest {\nconst Program kFloatRuns[] = {\n" << run_table << "};\nconst bool kFloatRunFused[] = {" << run_fused
       << "};\nconst size_t kFloatRunCount = " << kFloatRuns << ";\n}  // namespace spu_difftest\n";
     f.close();
@@ -364,6 +418,6 @@ int main(int argc, char** argv) {
         std::println(stderr, "spu_difftest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("spu_difftest_gen: {} cases; {} instructions covered; 200 programs; {} float runs' programs ({} checked runs)", count, covered, kFloatRuns, checked_runs);
+    std::println("spu_difftest_gen: {} cases; {} instructions covered; {} programs ({} of them fill memory); {} float runs' programs ({} checked runs)", count, covered, 200 + 2 * kFills, fills, kFloatRuns, checked_runs);
     return 0;
 }

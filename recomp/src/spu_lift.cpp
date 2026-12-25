@@ -345,7 +345,9 @@ public:
                 facts_ = shape_.facts.at(a);  // (what every way in knows)
                 loaded_.clear();
                 if (const auto loop = shape_.loops.find(a); loop != shape_.loops.end()) body += host_loop(*loop->second), out.host_loops = true;
+                if (const auto fill = fill_loop(at, k)) fills_[fill->load] = *fill;
             }
+            if (const auto fill = fills_.find(a); fill != fills_.end()) body += fill_ahead(fill->second);
             std::string line;
             if (const size_t end = run_end(at, k); end > k) {
                 // A checked run, its last instruction's way on looked at below as any instruction's.
@@ -440,6 +442,111 @@ private:
         if (!extra_.empty() && !line.empty() && line.back() == '\n') line.insert(line.size() - 1, extra_);
         line.insert(0, first);
         return true;
+    }
+    // A loop that fills memory with one quadword, as the programs that make vertices do with the whole of their buffers
+    // first (compiled from `for (uint16_t i = 0; i < n; ++i) to[i] = value;`, with n read again each time):
+    //     and t, i, 0xffff;  shli t, t, 4;  ahi i, i, 1;  stqx value, t, to;  lqd x, n's;  rotqby x, x, n's;
+    //     clgth x, x, i;  brhnz x, the first of these
+    // in about that order, with n's address worked out among them. Before it reads n, a fill of all but the last of those
+    // left can stand in for as many times round (spu.hpp, fill_ahead), i gone on by as many; the last leaves every other
+    // register as they would.
+    struct Fill {
+        uint32_t load = 0;                // where n is read
+        unsigned to = 0, i = 0, value = 0;
+        Insn from, turn;                  // the load, and the rotate that brings n to its place
+    };
+    std::optional<Fill> fill_loop(const std::vector<uint32_t>& at, size_t k) const {
+        constexpr size_t kLongest = 16;
+        if (!cfg_) return std::nullopt;
+        const uint32_t head = at[k];
+        size_t end = k;
+        while (end < at.size() && end < k + kLongest && at[end] == head + 4 * (end - k) && (end == k || !labels_.contains(at[end])) && !(spu::spec(cfg_->at(at[end]).op).flags & spu::kBranch)) ++end;
+        if (end >= at.size() || end >= k + kLongest || at[end] != head + 4 * (end - k) || labels_.contains(at[end])) return std::nullopt;
+        const Insn back = cfg_->at(at[end]);
+        if (back.op != Op::brhnz || back.relative(at[end]) != head) return std::nullopt;
+        // Who writes what in it, and the values so far this time round: i's low half, that times 16, n's quadword, n, the compare.
+        SpuRegisters written;
+        for (size_t j = k; j < end; ++j) written |= spu_uses(cfg_->at(at[j])).written;
+        const Facts& known = shape_.facts.at(head);
+        const auto holds = [&](unsigned n, uint32_t w) {
+            const Words* const v = written.test(n) ? nullptr : known.known(n);
+            return v && *v == Words{w, w, w, w};
+        };
+        enum class Has { nothing, steady, low, offset, quadword, count, more };
+        std::map<unsigned, Has> now;
+        const auto has = [&](unsigned n) {
+            if (!written.test(n)) return Has::steady;
+            const auto it = now.find(n);
+            return it == now.end() ? Has::nothing : it->second;
+        };
+        Fill fill;
+        bool counted = false, stored = false, loaded = false;
+        const auto counter = [&](unsigned n) { return written.test(n) && (fill.i == n || fill.i == 0) && n != 0; };
+        for (size_t j = k; j < end; ++j) {
+            const Insn in = cfg_->at(at[j]);
+            const unsigned t = in.rt(), a = in.ra(), b = in.rb();
+            Has result = Has::nothing;
+            switch (in.op) {
+            case Op::nop: case Op::lnop: case Op::hbr: case Op::hbra: case Op::hbrr: continue;
+            case Op::and_:
+                if (counted || !counter(a) || !holds(b, 0xffffu)) return std::nullopt;
+                fill.i = a, result = Has::low;
+                break;
+            case Op::shli:
+                if (has(a) != Has::low || (in.i7() & 0x3f) != 4) return std::nullopt;
+                result = Has::offset;
+                break;
+            case Op::ahi: case Op::ah:
+                if (counted || t != a || fill.i != a || (in.op == Op::ahi ? in.i10() != 1 : !holds(b, 0x00010001u))) return std::nullopt;
+                counted = true;
+                continue;
+            case Op::a: case Op::ai:
+                // (Part of n's address: the same each time.)
+                if (has(a) != Has::steady || (in.op == Op::a && has(b) != Has::steady)) return std::nullopt;
+                result = Has::steady;
+                break;
+            case Op::stqx: {
+                const bool first = has(a) == Has::offset;
+                const unsigned to = first ? b : a;
+                if (stored || has(first ? a : b) != Has::offset || written.test(to) || written.test(t)) return std::nullopt;
+                stored = true, fill.to = to, fill.value = t;
+                continue;
+            }
+            case Op::lqd: case Op::lqx:
+                if (loaded || !stored || !counted || has(a) != Has::steady || (in.op == Op::lqx && has(b) != Has::steady)) return std::nullopt;
+                loaded = true, fill.load = at[j], fill.from = in, result = Has::quadword;
+                break;
+            case Op::rotqby: case Op::rotqbyi:
+                if (has(a) != Has::quadword || (in.op == Op::rotqby && has(b) != Has::steady)) return std::nullopt;
+                fill.turn = in, result = Has::count;
+                break;
+            case Op::clgth:
+                if (has(a) != Has::count || b != fill.i || !counted) return std::nullopt;
+                result = Has::more;
+                break;
+            default: return std::nullopt;
+            }
+            if (t == fill.i) return std::nullopt;
+            now[t] = result;
+        }
+        // (The load may take the place of what its own address, or the rotate's, came from.)
+        if (has(back.rt()) != Has::more || (fill.turn.op == Op::rotqby && fill.turn.rb() == fill.from.rt())) return std::nullopt;
+        return fill;
+    }
+    // A preferred word read: its local, or a constant known here.
+    std::string preferred_word(unsigned n) {
+        preferred_read_.insert(n);
+        if (const auto k = scalar(n)) return *k;
+        return std::format("{}.w[0]", R(n));
+    }
+    std::string fill_ahead(const Fill& fill) {
+        const std::string from = fill.from.op == Op::lqd ? std::format("{} + {}", preferred_word(fill.from.ra()), hex(static_cast<uint32_t>(fill.from.i10()) << 4))
+                                                         : std::format("{} + {}", preferred_word(fill.from.ra()), preferred_word(fill.from.rb()));
+        const std::string turn = fill.turn.op == Op::rotqby ? preferred_word(fill.turn.rb()) : hex(static_cast<uint32_t>(fill.turn.i7()));
+        const std::string call = std::format("spu::fill_ahead({}, {}, {}, {}, {}, {})", LS(), preferred_word(fill.to), R(fill.i), R(fill.value), from, turn);
+        std::string line = std::format("    if (const uint32_t ahead = {}) {{ {} = spu::ah(r{}, spu::splat(ahead * 0x00010001u));", call, D(fill.i), fill.i);
+        if (scalars_.contains(fill.i)) line += std::format(" p{0} = r{0}.w[0];", fill.i);
+        return line + " }\n";
     }
     // The call of a loop's host version at its head. The registers it moves on go through copies: a register's local whose
     // address is taken would live in memory all through the function.
@@ -685,12 +792,7 @@ private:
             line(std::format("{} = {};", D(t), constant(w)));
             set_scalar(t, hex(w[0]), true);
         };
-        // (A preferred word read: its local, or a constant known here.)
-        const auto preferred = [&](unsigned n) {
-            preferred_read_.insert(n);
-            if (const auto k = scalar(n)) return *k;
-            return std::format("{}.w[0]", R(n));
-        };
+        const auto preferred = [&](unsigned n) { return preferred_word(n); };
         // The preferred word of a result, from those of its operands, when they have them.
         // (An operand's, or nothing, and then the next pass gives it a local if the result has one.)
         const auto operand = [&](unsigned target, unsigned x) {
@@ -1091,6 +1193,7 @@ private:
         uint32_t offset;
     };
     std::map<unsigned, Loaded> loaded_;
+    std::map<uint32_t, Fill> fills_;  // by where each reads its count
     bool uses_ls_ = false;
     std::string error_;
 };

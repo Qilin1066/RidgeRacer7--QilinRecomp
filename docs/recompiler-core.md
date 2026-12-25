@@ -284,7 +284,12 @@ Measured the same way (a scratch lift of the game, the microbenchmark of real li
 - a call through a register or a system call may write everything, and reads what any function that can be called so may read (`unknown_reads`: the arguments, LR, r11 for the system's number, and so on), not everything.
 - what the runtime reads after a guest function it called returns is stated in `abi_after_return` (lift.hpp): the registers the ABI keeps, r3 and f1. *A runtime function that reads anything else of a guest function's results must add it there.*
 
-`--registers` turns all of it off, as before. On the game, with the copies above: the lifted text 101.4 to @TEXT@ MB, @CALLS@.
+`--registers` turns all of it off, as before. On the game, with the copies above: the lifted text 101.4 to 87.4 MB, the direct calls left in it 60,340 to 48,974.
+
+One thing the copies do change, in the relaxed mode only: a denormal single that is loaded and stored again. The mode
+flushes denormals in the conversion to double, but a compiler that sees the load and the store in one function drops both
+conversions, and the value stays as it was (what the console does). Kept in the Cpu across a call it becomes zero. It has
+always depended on where the compiler sees both; with a small callee copied in, it sees both in more places.
 
 **Relaxed floating point** (item 8; the owner's decision of 2026-11-28). `QILIN_FP_EXACT` (a build-time macro, the same for the lifted code and the runtime) picks the mode: **relaxed (0) is the default, the game's build; the differential test defines 1** (in `cases.hpp`, which stops a test file that includes `cpu.hpp` before it in the other mode). Both modes are always defined (`fp::exact` and `fp::relaxed`, `vmx::exact` and `vmx::relaxed`, `vmx::portable`), and the mode is a `using namespace` that decides which one `fp::fadds` and the rest name; so a test can call both, and the two can't break the one-definition rule.
 

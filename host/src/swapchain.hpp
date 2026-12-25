@@ -90,6 +90,35 @@ inline VkSurfaceFormatKHR swapchain_format(std::span<const VkSurfaceFormatKHR> f
     return chosen;
 }
 
+// Whether the picture that is already in the window is presented again. The main loop asked for it at every pass: with vsync
+// off as fast as the GPU would, and with it in every refresh between the game's frames (half of them on a 120 Hz display),
+// each one a whole drawing of the picture, and one more in the queue ahead of the game's next.
+enum class OverlayUse { none, with_pictures, always };  // what is drawn over the picture: nothing, something that changes as the pictures do, or a menu
+class Repeats {
+public:
+    using Clock = std::chrono::steady_clock;
+    // Now and then all the same: whatever else draws in the window's presents (another program's overlay), and a window
+    // system that lost the picture, see one twenty times a second.
+    static constexpr Clock::duration kAnyway = std::chrono::milliseconds(50);
+    static constexpr Clock::duration kPass = std::chrono::milliseconds(4);  // the longest wait between two passes of the loop
+
+    void presented(Clock::time_point now, OverlayUse overlay) { at_ = now, overlay_ = overlay, there_ = true; }
+    void lost() { there_ = false; }  // the window may show something else
+
+    // Zero: present it. Else how long the loop can wait before it asks again. `same`: the picture, its settings and the
+    // window are as they were. `paced`: presents wait for the display; else a menu's are a `refresh` apart.
+    Clock::duration wait(Clock::time_point now, bool same, OverlayUse overlay, bool paced, Clock::duration refresh) const {
+        if (!there_ || !same || overlay != overlay_ || (overlay == OverlayUse::always && paced)) return {};
+        const Clock::time_point due = at_ + (overlay == OverlayUse::always ? refresh : kAnyway);
+        return now >= due ? Clock::duration{} : std::min<Clock::duration>(due - now, kPass);
+    }
+
+private:
+    Clock::time_point at_{};
+    OverlayUse overlay_ = OverlayUse::none;
+    bool there_ = false;
+};
+
 inline bool swapchain_needs_refresh(VkResult acquired, VkResult presented, unsigned& suboptimal_rebuilds) {
     if (presented == VK_ERROR_OUT_OF_DATE_KHR) return true;
     if (presented != VK_SUBOPTIMAL_KHR && (presented != VK_SUCCESS || acquired != VK_SUBOPTIMAL_KHR)) return false;

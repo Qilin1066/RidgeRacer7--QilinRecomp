@@ -4,6 +4,7 @@
 // descriptor sets are rewritten and the images remade in place.
 #include "post.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <span>
 #include <vector>
@@ -33,6 +34,7 @@ namespace tables {
 }  // namespace tables
 
 constexpr VkFormat kFormat = VK_FORMAT_R8G8B8A8_UNORM;
+constexpr VkFormat kEdges = VK_FORMAT_R8G8_UNORM;  // SMAA's edges: a left one and a top one, two channels
 constexpr uint32_t kAreaW = 160, kAreaH = 560, kSearchW = 64, kSearchH = 16;
 
 VkShaderModule module(const Gpu& gpu, std::span<const uint32_t> code) {
@@ -193,7 +195,7 @@ void Post::make_smaa() {
         dyn.pDynamicStates = dynamic;
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
         ri.colorAttachmentCount = 1;
-        ri.pColorAttachmentFormats = &kFormat;
+        ri.pColorAttachmentFormats = pass == 0 ? &kEdges : &kFormat;
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
         info.stageCount = 2;
         info.pStages = stages;
@@ -268,13 +270,13 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
     fsr = fsr && compute_ && out_w && out_h;
     // Without the graphics memory for its images the picture is shown without the effect (it ended the game, and again at
     // each start with the setting kept): made here, first, so that what follows has them.
-    const auto images = [&](Image* set, size_t count, uint32_t iw, uint32_t ih, VkImageUsageFlags usage, const char* what, uint32_t& short_w,
+    const auto images = [&](Image* set, size_t count, uint32_t iw, uint32_t ih, VkFormat first_format, VkImageUsageFlags usage, const char* what, uint32_t& short_w,
                             uint32_t& short_h) {
         if (short_w == iw && short_h == ih) return false;
         if (set[0].image && set[0].width == iw && set[0].height == ih) return true;
         for (size_t i = 0; i < count; ++i) set[i].destroy(gpu);
         for (size_t i = 0; i < count; ++i) {
-            if (Image::try_create(set[i], gpu, iw, ih, kFormat, usage)) continue;
+            if (Image::try_create(set[i], gpu, iw, ih, i == 0 ? first_format : kFormat, usage)) continue;
             for (size_t j = 0; j < i; ++j) set[j].destroy(gpu);
             short_w = iw, short_h = ih;
             note("Vulkan: no graphics memory for %s at %ux%u: the picture is shown without it", what, iw, ih);
@@ -282,12 +284,23 @@ Post::Result Post::prepare(VkImageView source, uint32_t w, uint32_t h, bool smaa
         }
         return true;
     };
+    // An effect turned off gives its images back (three pictures of the game's size for SMAA, two of the window's for FSR:
+    // they were kept for the rest of the run), once it has been off for a while: a player trying it on and off doesn't wait
+    // for them each time. Nothing of ours is in flight here.
+    const auto unused = [&](bool on, uint32_t& pictures_off, std::span<Image> set) {
+        pictures_off = on ? 0 : std::min(pictures_off + 1, kOffPictures);
+        if (pictures_off == kOffPictures && set[0].image)
+            for (Image& im : set) im.destroy(gpu);
+    };
+    unused(smaa, smaa_off_, smaa_images_);
+    unused(fsr, fsr_off_, fsr_images_);
+    if (tables_uploaded_ && tables_.buffer) tables_.destroy(gpu);  // (copied by a present that is done)
     if (!smaa) smaa_short_w_ = smaa_short_h_ = 0;
     if (!fsr) fsr_short_w_ = fsr_short_h_ = 0;
     const uint32_t smaa_was_w = smaa_images_[0].width, smaa_was_h = smaa_images_[0].height;
     const uint32_t fsr_was_w = fsr_images_[0].width, fsr_was_h = fsr_images_[0].height;
-    smaa = smaa && images(smaa_images_, 3, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "SMAA", smaa_short_w_, smaa_short_h_);
-    fsr = fsr && images(fsr_images_, 2, out_w, out_h, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "FSR", fsr_short_w_, fsr_short_h_);
+    smaa = smaa && images(smaa_images_, 3, w, h, kEdges, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "SMAA", smaa_short_w_, smaa_short_h_);
+    fsr = fsr && images(fsr_images_, 2, out_w, out_h, kFormat, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "FSR", fsr_short_w_, fsr_short_h_);
     const bool same_input = fsr_ && w_ == w && h_ == h;
     const bool same_sharpness = fsr_ && sharpness_ == sharpness;
     smaa_ = smaa, fsr_ = fsr, w_ = w, h_ = h, sharpness_ = sharpness;

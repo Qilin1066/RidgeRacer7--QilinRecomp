@@ -36,6 +36,7 @@ struct Picture {
     // switch and no locking to the refresh; the display follows the game's
     // 60 Hz. (No program can see the driver's setting, so it's a switch.)
     bool variable_refresh = false;
+    bool operator==(const Picture&) const = default;
 };
 
 }  // namespace qilin::host

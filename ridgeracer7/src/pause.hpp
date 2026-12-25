@@ -23,6 +23,8 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <chrono>
+
 namespace rr7 {
 
 enum class HoldPoint : unsigned { flip, vertical_blank, sound, count };
@@ -40,5 +42,9 @@ inline bool frames_held() { return held_at(HoldPoint::flip); }
 // From the runtime's thread at that point: returns at once unless a pause is
 // asked for, or else waits until it's over. True if it waited.
 bool hold_while_paused(HoldPoint where);
+
+// From the window's thread, with nothing to do: until the game hands over another flip's picture (its thread comes to
+// HoldPoint::flip), or `most` is over. At once if one came since the last call.
+void wait_for_flip(std::chrono::nanoseconds most);
 
 }  // namespace rr7

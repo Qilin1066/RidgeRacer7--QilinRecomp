@@ -16,6 +16,10 @@ std::condition_variable g_changed;
 std::atomic<bool> g_requested{false};  // read without the lock on every flip, blank and block of sound
 std::array<bool, static_cast<size_t>(HoldPoint::count)> g_held{};
 
+std::mutex g_flip_mutex;
+std::condition_variable g_flip;
+unsigned g_flips = 0, g_flips_seen = 0;  // handed over; as of the last wait
+
 }  // namespace
 
 void request_pause(bool on, PauseFor who) {
@@ -36,7 +40,20 @@ bool held_at(HoldPoint where) {
     return g_held[static_cast<size_t>(where)];
 }
 
+void wait_for_flip(std::chrono::nanoseconds most) {
+    std::unique_lock lock(g_flip_mutex);
+    g_flip.wait_for(lock, most, [] { return g_flips != g_flips_seen; });
+    g_flips_seen = g_flips;
+}
+
 bool hold_while_paused(HoldPoint where) {
+    if (where == HoldPoint::flip) {
+        {
+            const std::lock_guard lock(g_flip_mutex);
+            ++g_flips;
+        }
+        g_flip.notify_one();
+    }
     if (!g_requested.load(std::memory_order_acquire)) return false;
     std::unique_lock lock(g_mutex);
     if (!g_requested.load(std::memory_order_relaxed)) return false;

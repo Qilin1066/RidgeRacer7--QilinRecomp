@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "fsr3/device_rules.hpp"
+#include "fsr3/image_memory.hpp"
 #include "qilin/host/display_names.hpp"
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
@@ -95,6 +96,44 @@ int main() {
         check(compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT).empty(), "subgroup arithmetic");
         least.maxPerStageDescriptorStorageImages = 12, least.maxComputeWorkGroupInvocations = least.maxComputeWorkGroupSize[0] = 256;
         check(compute_lacks(pass(256, 1, 1, 1), 12, least, 0).empty(), "a device with FSR 3's limits");
+    }
+    {
+        // The same picture is presented again only where that shows something, or a twentieth of a second later.
+        using std::chrono::milliseconds;
+        using detail::OverlayUse;
+        const auto at = [](int ms) { return detail::Repeats::Clock::time_point{} + std::chrono::hours(1) + milliseconds(ms); };
+        const milliseconds refresh(10);
+        detail::Repeats r;
+        const auto wait = [&](int ms, bool same, OverlayUse overlay, bool paced) { return r.wait(at(ms), same, overlay, paced, refresh); };
+        check(wait(0, true, OverlayUse::none, true) == milliseconds(0), "nothing in the window yet: presented");
+        r.presented(at(0), OverlayUse::none);
+        check(wait(1, true, OverlayUse::none, true) == milliseconds(4) && wait(48, true, OverlayUse::none, false) == milliseconds(2), "in the window: waits");
+        check(wait(50, true, OverlayUse::none, true) == milliseconds(0), "now and then all the same");
+        check(wait(1, false, OverlayUse::none, true) == milliseconds(0), "another picture or setting: presented");
+        check(wait(1, true, OverlayUse::always, true) == milliseconds(0) && wait(1, true, OverlayUse::with_pictures, true) == milliseconds(0),
+              "a menu opened over it: presented");
+        r.presented(at(100), OverlayUse::always);
+        check(wait(101, true, OverlayUse::always, true) == milliseconds(0), "a menu with vsync: the display paces it");
+        check(wait(103, true, OverlayUse::always, false) == milliseconds(4) && wait(108, true, OverlayUse::always, false) == milliseconds(2) &&
+                  wait(110, true, OverlayUse::always, false) == milliseconds(0),
+              "a menu without vsync: once a refresh");
+        check(wait(101, true, OverlayUse::none, false) == milliseconds(0), "the menu closed: presented without it");
+        r.lost();
+        check(wait(101, true, OverlayUse::always, false) == milliseconds(0), "the window uncovered: presented");
+    }
+    {
+        // FSR 3's images in a few blocks: in order, aligned, apart, by memory type, none past a block's size but one larger.
+        VkPhysicalDeviceMemoryProperties memory{};
+        memory.memoryTypeCount = 3;
+        memory.memoryTypes[1].propertyFlags = memory.memoryTypes[2].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const VkMemoryRequirements wants[] = {{100, 64, 0b111}, {10, 256, 0b010}, {30, 16, 0b100}, {700, 256, 0b110}, {5000, 1, 0b010}, {50, 8, 0b001}};
+        std::vector<rr7::fsr3::ImageBlock> blocks;
+        const auto places = rr7::fsr3::place_images(wants, memory, blocks, 1000);
+        check(places.size() == 6 && places[0].block == 0 && places[0].offset == 0 && places[1].block == 0 && places[1].offset == 256, "one after the other, aligned");
+        check(places[2].block == 1 && blocks[1].type == 2, "another memory type: another block");
+        check(places[3].block == 2 && places[3].offset == 0 && blocks[0].size == 266, "a full block: the next");
+        check(places[4].block == 3 && blocks[3].size == 5000, "a larger image: a block of its own");
+        check(blocks[places[5].block].type == 0, "no device-local memory allowed: the first there is");
     }
     if (failures) return 1;
     std::puts("host_rules_test: ok");

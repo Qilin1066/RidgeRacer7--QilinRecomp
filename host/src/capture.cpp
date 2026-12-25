@@ -212,14 +212,19 @@ public:
     void put(uint32_t value, unsigned count) {
         bits_ |= uint64_t{value} << count_;
         count_ += count;
-        for (; count_ >= 8; count_ -= 8, bits_ >>= 8) out_.push_back(static_cast<uint8_t>(bits_));
+        if (count_ < 32) return;
+        const uint8_t four[4] = {static_cast<uint8_t>(bits_), static_cast<uint8_t>(bits_ >> 8), static_cast<uint8_t>(bits_ >> 16),
+                                 static_cast<uint8_t>(bits_ >> 24)};
+        out_.insert(out_.end(), four, four + 4);
+        count_ -= 32, bits_ >>= 32;
     }
-    void code(uint32_t value, unsigned count) {  // a Huffman code: its bits reversed
-        uint32_t reversed = 0;
-        for (unsigned i = 0; i < count; ++i) reversed |= ((value >> i) & 1u) << (count - 1 - i);
-        put(reversed, count);
+    static constexpr uint32_t reversed(uint32_t value, unsigned count) {  // a Huffman code goes out its bits reversed
+        uint32_t r = 0;
+        for (unsigned i = 0; i < count; ++i) r |= ((value >> i) & 1u) << (count - 1 - i);
+        return r;
     }
     void flush() {
+        for (; count_ >= 8; count_ -= 8, bits_ >>= 8) out_.push_back(static_cast<uint8_t>(bits_));
         if (count_) out_.push_back(static_cast<uint8_t>(bits_));
         bits_ = 0, count_ = 0;
     }
@@ -229,26 +234,54 @@ private:
     uint64_t bits_ = 0;
     unsigned count_ = 0;
 };
-void deflate_symbol(DeflateBits& w, unsigned symbol) {  // a literal/length symbol's fixed code
-    if (symbol < 144) w.code(0x30 + symbol, 8);
-    else if (symbol < 256) w.code(0x190 + (symbol - 144), 9);
-    else if (symbol < 280) w.code(symbol - 256, 7);
-    else w.code(0xC0 + (symbol - 280), 8);
-}
+struct DeflateCode {
+    uint16_t bits;  // reversed, as they go out
+    uint8_t count;
+};
+constexpr auto kSymbols = [] {  // each literal's and length's fixed code
+    std::array<DeflateCode, 288> t{};
+    for (unsigned s = 0; s < t.size(); ++s) {
+        const unsigned count = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
+        const uint32_t code = s < 144 ? 0x30 + s : s < 256 ? 0x190 + (s - 144) : s < 280 ? s - 256 : 0xC0 + (s - 280);
+        t[s] = {static_cast<uint16_t>(DeflateBits::reversed(code, count)), static_cast<uint8_t>(count)};
+    }
+    return t;
+}();
+void deflate_symbol(DeflateBits& w, unsigned symbol) { w.put(kSymbols[symbol].bits, kSymbols[symbol].count); }
 constexpr std::array<uint16_t, 29> kLengthBase = {3,  4,  5,  6,  7,  8,  9,  10, 11,  13,  15,  17,  19,  23, 27,
                                                   31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
 constexpr std::array<uint8_t, 29> kLengthExtra = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
 constexpr std::array<uint16_t, 30> kDistanceBase = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
                                                     193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
 constexpr std::array<uint8_t, 30> kDistanceExtra = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+constexpr auto kLengthCode = [] {  // the code of each length
+    std::array<uint8_t, 259> t{};
+    for (unsigned length = 3, l = 0; length < t.size(); ++length) {
+        while (l + 1 < kLengthBase.size() && kLengthBase[l + 1] <= length) ++l;
+        t[length] = static_cast<uint8_t>(l);
+    }
+    return t;
+}();
+// How many bytes from `a` and from `b` are alike, `limit` at the most.
+size_t alike(const uint8_t* a, const uint8_t* b, size_t limit) {
+    size_t n = 0;
+    if constexpr (std::endian::native == std::endian::little)
+        for (; limit - n >= 8; n += 8) {
+            uint64_t x, y;
+            std::memcpy(&x, a + n, 8), std::memcpy(&y, b + n, 8);
+            if (x != y) return n + static_cast<size_t>(std::countr_zero(x ^ y)) / 8;
+        }
+    while (n < limit && a[n] == b[n]) ++n;
+    return n;
+}
 void deflate_match(DeflateBits& w, unsigned length, unsigned distance) {
-    size_t l = kLengthBase.size() - 1;
-    while (kLengthBase[l] > length) --l;
+    const size_t l = kLengthCode[length];
     deflate_symbol(w, 257 + static_cast<unsigned>(l));
     if (kLengthExtra[l]) w.put(length - kLengthBase[l], kLengthExtra[l]);
-    size_t d = kDistanceBase.size() - 1;
-    while (kDistanceBase[d] > distance) --d;
-    w.code(static_cast<uint32_t>(d), 5);
+    // (Two codes for each power of two from 4 on, told apart by the bit below the highest.)
+    const unsigned from_zero = distance - 1, high = from_zero < 4 ? 0 : static_cast<unsigned>(std::bit_width(from_zero)) - 1;
+    const size_t d = from_zero < 4 ? from_zero : 2 * high + ((from_zero >> (high - 1)) & 1);
+    w.put(DeflateBits::reversed(static_cast<uint32_t>(d), 5), 5);
     if (kDistanceExtra[d]) w.put(distance - kDistanceBase[d], kDistanceExtra[d]);
 }
 // A zlib stream of `data`: matches found through a hash of three bytes and a short chain (a screenshot's long runs of
@@ -275,8 +308,7 @@ std::vector<uint8_t> zlib_compress(const std::vector<uint8_t>& data) {
             for (size_t chain = kChain; candidate >= 0 && i - static_cast<size_t>(candidate) < kWindow && chain; --chain) {
                 const size_t from = static_cast<size_t>(candidate);
                 if (data[from + best] == data[i + best]) {
-                    size_t length = 0;
-                    while (length < limit && data[from + length] == data[i + length]) ++length;
+                    const size_t length = alike(&data[from], &data[i], limit);
                     if (length > best) {
                         best = length, best_distance = i - from;
                         if (length == limit) break;
@@ -309,9 +341,39 @@ std::vector<uint8_t> zlib_compress(const std::vector<uint8_t>& data) {
     put32(out, b << 16 | a);
     return out;
 }
-uint8_t paeth(uint8_t left, uint8_t up, uint8_t corner) {
-    const int p = int{left} + up - corner, pa = std::abs(p - left), pb = std::abs(p - up), pc = std::abs(p - corner);
-    return pa <= pb && pa <= pc ? left : pb <= pc ? up : corner;
+// One row through each of PNG's five filters, into `out`, and each result's cost: the sum of its bytes taken as signed. The
+// three bytes before `now` and `up` are zeros. (A loop for each filter, with nothing to decide inside it, which compilers
+// turn into vector code; one loop asked for each byte which filter it was and whether it was the row's first pixel.)
+template <typename Predict>
+uint64_t filter_row(const uint8_t* now, size_t n, uint8_t* out, Predict predict) {
+    uint64_t cost = 0;
+    for (size_t from = 0; from < n;) {
+        const size_t end = std::min(n, from + 4096);
+        uint32_t part = 0;
+        for (size_t i = from; i < end; ++i) {
+            const auto v = static_cast<uint8_t>(now[i] - predict(i));
+            out[i] = v;
+            part += v < 128 ? uint32_t{v} : 256u - v;
+        }
+        cost += part, from = end;
+    }
+    return cost;
+}
+std::array<uint64_t, 5> filter_rows(const uint8_t* now, const uint8_t* up, size_t n, std::array<std::vector<uint8_t>, 5>& out) {
+    const uint8_t* const left = now - 3;
+    const uint8_t* const corner = up - 3;
+    return {filter_row(now, n, out[0].data(), [](size_t) { return uint8_t{0}; }),
+            filter_row(now, n, out[1].data(), [=](size_t i) { return left[i]; }),
+            filter_row(now, n, out[2].data(), [=](size_t i) { return up[i]; }),
+            filter_row(now, n, out[3].data(), [=](size_t i) { return static_cast<uint8_t>((left[i] + up[i]) / 2); }),
+            filter_row(now, n, out[4].data(), [=](size_t i) {  // Paeth's
+                const auto a = static_cast<int16_t>(left[i]), b = static_cast<int16_t>(up[i]), c = static_cast<int16_t>(corner[i]);
+                const auto pa = static_cast<int16_t>(b > c ? b - c : c - b), pb = static_cast<int16_t>(a > c ? a - c : c - a);
+                const auto both = static_cast<int16_t>(a + b - 2 * c);
+                const auto pc = static_cast<int16_t>(both < 0 ? -both : both);
+                const auto other = static_cast<int16_t>(pb <= pc ? b : c);
+                return static_cast<uint8_t>(((pa <= pb) & (pa <= pc)) ? a : other);
+            })};
 }
 }  // namespace
 
@@ -327,25 +389,14 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     // Each row filtered by whichever of PNG's five filters gives the smallest sum of its bytes taken as signed (the
     // usual choice), then compressed: a capture was stored uncompressed, 6 MB for a 1080p picture.
     const size_t row_bytes = size_t{width} * 3, stride = row_bytes + 1;
-    std::vector<uint8_t> lines(stride * height), current(row_bytes), above(row_bytes, 0);
+    std::vector<uint8_t> lines(stride * height), current(row_bytes + 3, 0), above(row_bytes + 3, 0);  // (after three zeros)
     std::array<std::vector<uint8_t>, 5> tried;
     for (auto& t : tried) t.resize(row_bytes);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t* line = rgba.data() + size_t{y} * width * 4;
-        for (uint32_t x = 0; x < width; ++x) std::memcpy(&current[size_t{x} * 3], line + size_t{x} * 4, 3);
-        size_t best = 0;
-        uint64_t best_cost = UINT64_MAX;
-        for (size_t f = 0; f < tried.size(); ++f) {
-            uint64_t cost = 0;
-            for (size_t i = 0; i < row_bytes; ++i) {
-                const uint8_t left = i >= 3 ? current[i - 3] : 0, up = above[i], corner = i >= 3 ? above[i - 3] : 0;
-                const uint8_t predicted = f == 0 ? 0 : f == 1 ? left : f == 2 ? up : f == 3 ? static_cast<uint8_t>((left + up) / 2) : paeth(left, up, corner);
-                const uint8_t v = static_cast<uint8_t>(current[i] - predicted);
-                tried[f][i] = v;
-                cost += v < 128 ? uint64_t{v} : uint64_t{256u - v};
-            }
-            if (cost < best_cost) best = f, best_cost = cost;
-        }
+        for (uint32_t x = 0; x < width; ++x) std::memcpy(&current[3 + size_t{x} * 3], line + size_t{x} * 4, 3);
+        const std::array<uint64_t, 5> cost = filter_rows(&current[3], &above[3], row_bytes, tried);
+        const auto best = static_cast<size_t>(std::min_element(cost.begin(), cost.end()) - cost.begin());  // (the first of equals)
         uint8_t* out = lines.data() + size_t{y} * stride;
         out[0] = static_cast<uint8_t>(best);
         std::memcpy(out + 1, tried[best].data(), row_bytes);

@@ -4,6 +4,36 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- Loading: the game's data is read from the disc copy ahead of time, going by the game's own list of what it loads next, and the menus' data already while the game starts. What is read is unpacked by code made for your computer, byte for byte the same as the console's.
+- Starting: the game's program is loaded while the disc's files are checked, and the log says how long each part of the start took.
+- Saving, listing replays and looking for downloadable content no longer hold up the game's other threads while the disk is at work.
+- A frame no longer waits up to 5 ms longer than it has to when the graphics side finishes just after the game looks.
+- The renderer does less for each thing it draws: pieces of a car or the track that share textures share their set-up, a picture the game draws and then uses as a texture is used where it is instead of being copied, and a picture the game reads back is copied only where it was drawn.
+- The graphics card is told more exactly what has to wait for what, so it can prepare the next pieces while it still draws the last ones. Phones' graphics chips are built to work this way.
+- The game's shaders are less than half the size they were. Scenes that need no alpha test, and the widescreen adjustment at 16:9, are drawn with shaders that leave them out.
+- The game's own code does less: functions no longer save and reload registers nobody uses, and calls go straight to their target. The sound and effects programs likewise.
+- The window no longer shows the same picture again and again between the game's frames, which spares the graphics card on fast displays and with vertical sync off.
+- FSR 3 and its frame generation prepare their work once instead of in every frame. SMAA and FSR 1 give their memory back a few seconds after they are turned off.
+- Texture packs are read by several processor cores, behind the game's own work, and large pictures are copied in the background. Computers with less than 16 GB of memory keep fewer replacements in memory at a time.
+- Compressed textures stay compressed on graphics chips that support only some of their formats.
+- Letters already drawn are kept, instead of being drawn from the font each time.
+- ARM computers and phones: textures, vertices, sound and films use the processor's vector instructions, as on other computers.
+- Windows 11: the game asks not to be slowed down while its window is covered or another window has the focus.
+- Linux, Android, macOS and iOS: the threads that make the picture ask the system for a higher priority.
+- Building the game for the first time uses all of your processor's cores from the first step on, and more files are compiled at once where little memory is free. After an update, far fewer files need compiling again when little has changed in them.
+- Android and Windows: the downloads leave out compiler files the game never uses.
+
+### Fixed
+
+- A texture that changed at the same moment as another one was being drawn could stay the old one.
+- After a draw the graphics driver refused, the next one could get the wrong textures.
+- Three of the game's shaders, which move meshes by their bones, skipped that work.
+- A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
+- A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
+- The log names ARM64 Linux boards instead of calling their processor unknown.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

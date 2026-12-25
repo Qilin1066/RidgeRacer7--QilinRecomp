@@ -295,7 +295,7 @@ size_t run_rounding() {
                 // The element alone, and in a vector (whose fast path takes all four at once), beside three plain ones.
                 const rt::Vec va{{a, 0x3f800000u, c, 0x40000000u}}, vc{{c, 0x3f000000u, a, 0x3f800000u}}, vb{{b, 0x3f800000u, b, 0x00000000u}};
                 const uint32_t fast = (subtract != negate) ? rt::vmx::fused32(a, c, b, subtract, negate)
-                                    : subtract ? rt::vmx::vnmsubfp(va, vc, vb).w[0] : rt::vmx::vmaddfp(va, vc, vb).w[0];
+                                    : subtract ? rt::vmx::exact::vnmsubfp(va, vc, vb).w[0] : rt::vmx::exact::vmaddfp(va, vc, vb).w[0];
                 if (fast != general && ++failures <= 20)
                     std::println(stderr, "FAIL VMX fused element of {:08x} {:08x} {:08x} ({}{}): fast {:08x}, general {:08x}", a, c, b, subtract ? "subtract" : "add",
                                  negate ? ", negated" : "", fast, general);

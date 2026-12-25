@@ -1092,6 +1092,7 @@ int cmd_lift(const Args& a) {
     struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
     constexpr KnownBody kKnownBodies[] = {
         {0x7D5753C11D755AEEull, 485, {"#include \"qilin/rt/native_calls.hpp\"", "native_copy"}, "the C library's memcpy"},
+        {0xDC6FDF33BE58562Cull, 1152, {"#include \"qilin/rt/native_calls.hpp\"", "native_move"}, "the C library's memmove"},
         {0x71EBD579E1BF8FD4ull, 72, {"#include \"qilin/rt/native_calls.hpp\"", "native_set"}, "the C library's memset"},
         {0x6978E7FBFB8EAA56ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
         {0x0D923E1B5F613286ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},

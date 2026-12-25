@@ -199,6 +199,28 @@ void test_native_set() {
     CHECK(!rt::native_set(c) && memory == before);
 }
 
+void test_native_move() {
+    std::vector<uint8_t> memory(0x400);
+    rt::Cpu c;
+    c.mem = memory.data();
+    for (const uint32_t to : {64u, 65u, 200u, 207u})
+        for (const uint32_t from : {60u, 64u, 72u, 190u, 201u, 500u})
+            for (const uint32_t n : {0u, 1u, 8u, 33u, 130u, 400u}) {
+                for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 7 + (i >> 8));
+                const std::vector<uint8_t> before = memory;
+                c.r[3] = 0xABCD00000000ull | to, c.r[4] = 0x100000000ull | from, c.r[5] = n;
+                CHECK(rt::native_move(c) && c.r[3] == (0xABCD00000000ull | to));
+                bool right = true;
+                for (size_t i = 0; i < memory.size(); ++i) right &= memory[i] == (i >= to && i < to + n ? before[i - to + from] : before[i]);
+                CHECK(right);
+            }
+    const std::vector<uint8_t> before = memory;
+    c.r[3] = 0xFFFFFFF0u, c.r[4] = 0x40, c.r[5] = 16;  // (its end's low word is 0)
+    CHECK(!rt::native_move(c));
+    c.r[3] = 0x40, c.r[4] = 0x80, c.r[5] = 0x100000008ull;
+    CHECK(!rt::native_move(c) && memory == before);
+}
+
 void test_read_after_return() {
     const auto input = [](uint32_t at, std::vector<uint32_t> words) {
         LiftInput in;
@@ -2013,6 +2035,7 @@ int main(int argc, char** argv) {
     test_lift_dataflow();
     test_native_copy();
     test_native_set();
+    test_native_move();
     test_read_after_return();
     test_sha256();
     test_ppu();

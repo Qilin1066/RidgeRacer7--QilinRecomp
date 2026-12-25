@@ -38,6 +38,17 @@ const SpuSection* SpuImage::section(std::string_view section_name) const {
     return nullptr;
 }
 
+bool spu_constant_section(const SpuImage& image, const SpuSection& section) {
+    constexpr uint32_t kProgbits = 1, kWritable = 1, kLoaded = 2, kCode = 4;            // (SHT_PROGBITS, SHF_WRITE, SHF_ALLOC, SHF_EXECINSTR)
+    constexpr uint32_t kSegmentLoaded = 1, kSegmentWritable = 2;                        // (PT_LOAD, PF_W)
+    if (section.type != kProgbits || (section.flags & (kWritable | kLoaded | kCode)) != kLoaded || section.address % 4) return false;
+    for (const SpuSegment& g : image.segments)
+        if (g.type == kSegmentLoaded && !(g.flags & kSegmentWritable) && section.address >= g.address &&
+            uint64_t{section.address} + section.size <= uint64_t{g.address} + g.file_size)
+            return true;
+    return false;
+}
+
 std::expected<SpuImage, std::string> parse_spu_image(std::span<const uint8_t> file, uint32_t address) {
     if (file.size() < kHeader || std::memcmp(file.data(), kMagic, sizeof kMagic) != 0) return fail(address, "not a 32-bit big-endian ELF");
     const uint8_t* h = file.data();

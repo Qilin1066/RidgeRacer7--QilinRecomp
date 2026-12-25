@@ -224,7 +224,7 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size
             const fp::FloatControl saved = fp::float_control();
             fp::enter_single_mode(mode);
             const SpuReg x = fp::pinned(a);
-            const std::array<SpuReg, 2> r{fp::pinned(fp::csflt(x, scale)), fp::pinned(fp::cflts(x, scale))};
+            const std::array<SpuReg, 3> r{fp::pinned(fp::csflt(x, scale)), fp::pinned(fp::cflts(x, scale)), fp::pinned(fp::cuflt(x, scale))};
             fp::set_float_control(saved);
             return r;
         };
@@ -244,6 +244,8 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size
                     std::printf("FAIL relaxed csflt %d of %08x: exact %08x, relaxed %08x\n", scale, a.w[i], exact[0].w[i], relaxed[0].w[i]);
                 if (exact[1].w[i] != relaxed[1].w[i] && broken++ < 10)
                     std::printf("FAIL relaxed cflts %d of %08x: exact %08x, relaxed %08x\n", scale, a.w[i], exact[1].w[i], relaxed[1].w[i]);
+                if (exact[2].w[i] != relaxed[2].w[i] && broken++ < 10)
+                    std::printf("FAIL relaxed cuflt %d of %08x: exact %08x, relaxed %08x\n", scale, a.w[i], exact[2].w[i], relaxed[2].w[i]);
             }
         }
     }
@@ -254,6 +256,22 @@ size_t check_relaxed(std::mt19937& rng, size_t count, size_t& fused_differ, size
 #endif
 }
 
+// The base and step (as the low 23 bits of a result) for each of 32 pieces of [1, 2), for a function that falls and
+// curves upward there (2/m; 2/sqrt(m); sqrt(2)/sqrt(m)), as the top of the file says.
+template <typename G>
+inline std::array<uint32_t, 32> estimate_table(G g) {
+    std::array<uint32_t, 32> table{};
+    for (unsigned j = 0; j < 32; ++j) {
+        const double from = 1.0 + j / 32.0, to = 1.0 + (j + 1) / 32.0, middle = 1.0 + (2 * j + 1) / 64.0;
+        const double error = (g(from) + g(to)) / 2 - g(middle);  // how far the chord is above the curve at the middle
+        const double step = (g(from) - g(to)) * 2;                 // the fall over a sixteenth: what Y measures
+        // The base is the line's value where Y is 0: the start of the sixteenth this piece is in.
+        const double base = g(from) + ((j & 1) ? step / 2 : 0.0) - error / 2;
+        const uint32_t base_bits = static_cast<uint32_t>(std::floor((base - 1.0) * 8192.0 + 0.5)), step_bits = static_cast<uint32_t>(std::floor(step * 8192.0 + 0.5));
+        table[j] = (base_bits > 0x1fffu ? 0x1fffu : base_bits) << 10 | (step_bits > 0x3ffu ? 0x3ffu : step_bits);
+    }
+    return table;
+}
 size_t check_estimates(std::mt19937& rng, size_t count, size_t& worst_reciprocal, size_t& worst_root) {
     constexpr uint32_t kOne = 0x3f800000u, kHalf = 0x3f000000u;
     size_t broken = 0;
@@ -459,6 +477,30 @@ int main(int argc, char** argv) {
 #else
     std::printf("spu difftest: no host float unit for single precision here: every way is the whole numbers'\n");
 #endif
+    // The estimates' tables, written out in spu_fp.hpp, against the functions they are of.
+    const auto reciprocal = estimate_table([](double m) { return 2.0 / m; }), even = estimate_table([](double m) { return 2.0 / std::sqrt(m); }),
+               odd = estimate_table([](double m) { return std::sqrt(2.0) / std::sqrt(m); });
+    for (unsigned j = 0; j < 32; ++j)
+        if (fp::kReciprocalTable[j] != reciprocal[j] || fp::kReciprocalRootTable[j] != odd[j] || fp::kReciprocalRootTable[32 + j] != even[j]) {
+            std::printf("spu difftest: the estimates' tables differ from their functions at %u\n", j);
+            return 1;
+        }
+    // The vector forms of the interpolation and the estimates against the ones a word at a time, on words of every kind
+    // (the single instructions' cases above have few that borrow or leave the range).
+    for (size_t n = 0; n < 1000000; ++n) {
+        Spu both;
+        for (unsigned i = 0; i < 4; ++i) {
+            both.r[0].w[i] = n & 1 ? single_like(rng) : static_cast<uint32_t>(rng());
+            both.r[1].w[i] = n & 2 ? static_cast<uint32_t>(rng()) : (static_cast<uint32_t>(rng()) & 0x80fff3ffu) | ((rng() & 3u) << 23);
+        }
+        const qilin::rt::SpuReg &a = both.r[0], &b = both.r[1];
+        const qilin::rt::SpuReg interpolated = fp::fi(a, b), reciprocals = fp::frest(a), roots = fp::frsqest(a);
+        for (unsigned i = 0; i < 4; ++i)
+            if (interpolated.w[i] != fp::interpolate32(a.w[i], b.w[i]) || reciprocals.w[i] != fp::reciprocal_estimate32(a.w[i]) || roots.w[i] != fp::reciprocal_root_estimate32(a.w[i])) {
+                std::printf("spu difftest: fi, frest or frsqest of %08x %08x differs from its word's\n", a.w[i], b.w[i]);
+                return 1;
+            }
+    }
     size_t worst_reciprocal = 0, worst_root = 0;
     const size_t broken = check_estimates(rng, 2000000, worst_reciprocal, worst_root);
     if (broken) {

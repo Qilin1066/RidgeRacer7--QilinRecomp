@@ -5,7 +5,10 @@
 #include <format>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
+#include <string>
+#include <vector>
 
 namespace qilin {
 
@@ -70,6 +73,7 @@ bool run_checked(Op op) { return op == Op::fa || op == Op::fs || op == Op::fm ||
 // Instructions to which a zero's sign is nothing: a -0 operand gives what +0 would (a sum, difference or product that
 // isn't zero doesn't depend on a zero's sign, and the float compares take -0 for +0).
 bool zero_blind(Op op) { return run_checked(op) || op == Op::fceq || op == Op::fcgt || op == Op::fcmeq || op == Op::fcmgt; }
+bool zero_blind_read(Op op) { return zero_blind(op) || op == Op::cflts || op == Op::cfltu; }
 // The fewest of them that make a run worth its two copies.
 constexpr int kRunChecked = 3;
 
@@ -92,13 +96,219 @@ std::string constant(const Words& w) {
     return std::format("spu::quad({}, {}, {}, {})", hex(w[0]), hex(w[1]), hex(w[2]), hex(w[3]));
 }
 
-// The registers a function uses are locals (`r3`), read from the Spu at its start and after every call, and the ones it
-// writes written back before every call and return: the placeholders, filled in when the function's uses are known.
-constexpr std::string_view kOut = "@OUT@", kIn = "@IN@";
+uint32_t byte_of(const Words& w, unsigned i) { return (w[(i & 15) >> 2] >> (24 - 8 * (i & 3))) & 0xffu; }
+void set_byte(Words& w, unsigned i, uint32_t v) { w[i >> 2] |= v << (24 - 8 * (i & 3)); }
+// What cbd and its like give: `size` bytes of the first operand's preferred element put into the second's at `address`.
+Words insertion_control(uint32_t address, unsigned size) {
+    Words w{0x10111213u, 0x14151617u, 0x18191a1bu, 0x1c1d1e1fu};
+    const unsigned from = address & 15u & ~(size - 1), preferred = size < 4 ? 4 - size : 0;
+    for (unsigned i = 0; i < size; ++i) {
+        const unsigned at = from + i;
+        w[at >> 2] = (w[at >> 2] & ~(0xffu << (24 - 8 * (at & 3)))) | ((preferred + i) << (24 - 8 * (at & 3)));
+    }
+    return w;
+}
+unsigned insertion_size(Op op) {
+    switch (op) {
+    case Op::cbd: case Op::cbx: return 1;
+    case Op::chd: case Op::chx: return 2;
+    case Op::cwd: case Op::cwx: return 4;
+    case Op::cdd: case Op::cdx: return 8;
+    default: return 0;
+    }
+}
+bool is_move(const Insn& in) { return (in.op == Op::ori && in.i10() == 0) || (in.op == Op::shlqbyi && (in.i7() & 0x1f) == 0); }
+// A shuffle's control that takes whole words of its operands (or constants), each in its place in a word.
+bool whole_words(const Words& control) {
+    return std::ranges::all_of(control, [](uint32_t w) { return (w >> 24 & 0xe3u) == 0 && w == (w >> 24) * 0x01010101u + 0x00010203u; });
+}
+
+// What is known of the registers at a place in a function, whichever way execution came there: those that hold a constant;
+// those that hold cbd's or its like's mask for an element of some bytes, whose select (`i5`: spu::insertion_select) was
+// worked out where the mask was; and those of which every byte is below 32 (a shufb's control that only picks bytes).
+struct Facts {
+    SpuRegisters constant, picks;
+    std::array<Words, 128> values{};       // of the constants
+    std::array<uint8_t, 128> inserts{};    // the element's size, or 0
+    const Words* known(unsigned n) const { return constant.test(n) ? &values[n] : nullptr; }
+    void forget(unsigned n) { constant.reset(n), picks.reset(n), inserts[n] = 0; }
+    // Only what both ways in know the same. True if that is less than was known.
+    bool meet(const Facts& other) {
+        bool less = false;
+        for (unsigned n = 0; n < 128; ++n) {
+            if (constant.test(n) && !(other.constant.test(n) && other.values[n] == values[n])) constant.reset(n), less = true;
+            if (picks.test(n) && !other.picks.test(n)) picks.reset(n), less = true;
+            if (inserts[n] && inserts[n] != other.inserts[n]) inserts[n] = 0, less = true;
+        }
+        return less;
+    }
+};
+
+// The constant an instruction gives, if its operands are constants (or it loads one of the program's), worked out as the
+// SPU does.
+std::optional<Words> folded(const SpuCfg* cfg, uint32_t pc, const Insn& in, const Facts& facts) {
+    const auto at = [&](unsigned n) { return facts.known(n); };
+    const uint32_t i10 = static_cast<uint32_t>(in.i10()), i7 = static_cast<uint32_t>(in.i7()), u16 = in.u16();
+    const auto all = [](uint32_t w) { return Words{w, w, w, w}; };
+    const auto each = [](const Words& x, const Words& y, auto f) { return Words{f(x[0], y[0]), f(x[1], y[1]), f(x[2], y[2]), f(x[3], y[3])}; };
+    const auto load = [&](uint32_t address) -> std::optional<Words> { return cfg ? cfg->constant(address) : std::nullopt; };
+    switch (in.op) {
+    case Op::il: return all(static_cast<uint32_t>(in.i16()));
+    case Op::ilh: return all((u16 & 0xffffu) * 0x10001u);
+    case Op::ilhu: return all(u16 << 16);
+    case Op::ila: return all(in.u18());
+    case Op::fsmbi: return byte_mask(u16);
+    case Op::iohl:
+        if (const Words* x = at(in.rt())) return each(*x, all(u16), [](uint32_t p, uint32_t q) { return p | q; });
+        return std::nullopt;
+    case Op::lqa: return load(in.absolute());
+    case Op::lqr: return load(in.relative(pc));
+    case Op::brsl:
+        if (in.relative(pc) == pc + 4) return Words{pc + 4, 0, 0, 0};
+        return std::nullopt;
+    default: break;
+    }
+    const spu::Form form = spu::spec(in.op).form;
+    if (form == spu::Form::rrr) {
+        const Words *const x = at(in.ra()), *const y = at(in.rb()), *const z = at(in.rt());
+        if (!x || !y || !z) return std::nullopt;
+        Words r{};
+        if (in.op == Op::selb) {
+            for (unsigned i = 0; i < 4; ++i) r[i] = ((*x)[i] & ~(*z)[i]) | ((*y)[i] & (*z)[i]);
+            return r;
+        }
+        if (in.op == Op::shufb) {
+            for (unsigned i = 0; i < 16; ++i) {
+                const uint32_t c = byte_of(*z, i);
+                set_byte(r, i, c >= 0xe0u ? 0x80u : c >= 0xc0u ? 0xffu : c >= 0x80u ? 0u : byte_of(c & 0x10u ? *y : *x, c));
+            }
+            return r;
+        }
+        return std::nullopt;
+    }
+    if (form != spu::Form::rr && form != spu::Form::ri7 && form != spu::Form::ri7_index && form != spu::Form::ri10 && form != spu::Form::ri10_index) return std::nullopt;
+    const Words* const x = at(in.ra());
+    if (!x) return std::nullopt;
+    const auto plus = [](uint32_t p, uint32_t q) { return p + q; };
+    const auto from = [](uint32_t p, uint32_t q) { return q - p; };
+    const auto both = [](uint32_t p, uint32_t q) { return p & q; };
+    const auto either = [](uint32_t p, uint32_t q) { return p | q; };
+    const auto one_of = [](uint32_t p, uint32_t q) { return p ^ q; };
+    const uint32_t bytes = (i10 & 0xffu) * 0x01010101u;
+    switch (in.op) {
+    case Op::lqd: return load((*x)[0] + (i10 << 4));
+    case Op::ai: return each(*x, all(i10), plus);
+    case Op::sfi: return each(*x, all(i10), from);
+    case Op::andi: return each(*x, all(i10), both);
+    case Op::ori: return each(*x, all(i10), either);
+    case Op::xori: return each(*x, all(i10), one_of);
+    case Op::andbi: return each(*x, all(bytes), both);
+    case Op::orbi: return each(*x, all(bytes), either);
+    case Op::xorbi: return each(*x, all(bytes), one_of);
+    case Op::shli: return each(*x, all(i7 & 0x3fu), [](uint32_t p, uint32_t n) { return n > 31 ? 0u : p << n; });
+    case Op::rotmi: return each(*x, all((0u - i7) & 0x3fu), [](uint32_t p, uint32_t n) { return n > 31 ? 0u : p >> n; });
+    case Op::rotqbyi: case Op::shlqbyi: {
+        const unsigned n = in.op == Op::rotqbyi ? i7 & 15u : i7 & 31u;
+        Words r{};
+        for (unsigned i = 0; i < 16; ++i)
+            if (in.op == Op::rotqbyi || i + n < 16) set_byte(r, i, byte_of(*x, i + n));
+        return r;
+    }
+    case Op::cbd: case Op::chd: case Op::cwd: case Op::cdd: return insertion_control((*x)[0] + i7, insertion_size(in.op));
+    default: break;
+    }
+    const Words* const y = form == spu::Form::rr ? at(in.rb()) : nullptr;
+    if (!y) return std::nullopt;
+    switch (in.op) {
+    case Op::lqx: return load((*x)[0] + (*y)[0]);
+    case Op::a: return each(*x, *y, plus);
+    case Op::sf: return each(*x, *y, from);
+    case Op::and_: return each(*x, *y, both);
+    case Op::or_: return each(*x, *y, either);
+    case Op::xor_: return each(*x, *y, one_of);
+    case Op::cbx: case Op::chx: case Op::cwx: case Op::cdx: return insertion_control((*x)[0] + (*y)[0], insertion_size(in.op));
+    default: return std::nullopt;
+    }
+}
+
+constexpr uint32_t kNoTarget = 0xffffffffu;
+// The target of a branch whose target is in the instruction.
+uint32_t direct_target(const Insn& in, uint32_t pc) {
+    switch (in.op) {
+    case Op::br: case Op::brsl: case Op::brz: case Op::brnz: case Op::brhz: case Op::brhnz: return in.relative(pc);
+    case Op::bra: case Op::brasl: return in.absolute();
+    default: return kNoTarget;
+    }
+}
+// A branch and link to the next instruction: how SPU code reads its own address, and no call.
+bool own_address(const Insn& in, uint32_t pc) { return (in.op == Op::brsl || in.op == Op::brasl) && direct_target(in, pc) == pc + 4; }
+
+// What an instruction makes known, from what is known before it.
+struct Lesson {
+    std::optional<Words> value;
+    uint8_t insert = 0;
+    bool picks = false;
+    SpuRegisters forgotten, written;
+};
+Lesson lesson(const SpuCfg* cfg, uint32_t pc, const Insn& in, const Facts& facts) {
+    Lesson l;
+    l.value = folded(cfg, pc, in, facts);
+    if (l.value) l.picks = std::ranges::all_of(*l.value, [](uint32_t w) { return (w & 0xe0e0e0e0u) == 0; });
+    else l.insert = static_cast<uint8_t>(insertion_size(in.op)), l.picks = l.insert != 0;  // (0x10 to 0x1F, and 0 to 7)
+    if (is_move(in)) l.insert = facts.inserts[in.ra()], l.picks = facts.picks.test(in.ra());
+    if (in.op == Op::andbi && !l.value) l.picks = (in.i10() & 0xe0) == 0 || facts.picks.test(in.ra());
+    if (cfg && (spu::spec(in.op).flags & spu::kCall) && !own_address(in, pc)) l.forgotten = cfg->sync(pc).changed;
+    l.written = spu_uses(in).written;
+    return l;
+}
+void learn(Facts& facts, const Lesson& l) {
+    const SpuRegisters gone = l.forgotten | l.written;
+    if (gone.none()) return;
+    for (unsigned n = 0; n < 128; ++n) {
+        if (!gone.test(n)) continue;
+        facts.forget(n);
+        if (!l.written.test(n)) continue;
+        if (l.value) facts.constant.set(n), facts.values[n] = *l.value;
+        facts.inserts[n] = l.insert;
+        facts.picks.set(n, l.picks);
+    }
+}
+
+// The double-precision instructions of a block that can be worked out together, in a function of their own that sets the
+// float unit to round to nearest once for all of them (spu_fp.hpp, DoubleMode), where each alone sets it and puts it back.
+// A group is worked out at its first instruction (`at`), from registers as they are there and from earlier groups'
+// results; the others' results wait in its array until their own instruction's place.
+struct DoubleGroup {
+    uint32_t at = 0;
+    std::vector<std::string> inputs;   // expressions, where the group stands
+    std::vector<std::string> body;     // the statements between the inputs and the outputs
+    std::vector<std::pair<unsigned, bool>> outputs;  // the values left for the lifted code, and whether each is a frds's
+};
+struct DoubleResult {
+    size_t group = 0;
+    int slot = -1;  // the place of its result among the group's outputs; -1: only the group reads it
+};
+bool is_double(Op op) { return op == Op::dfa || op == Op::dfs || op == Op::dfm || op == Op::fesd || op == Op::frds; }
+
+// The function's shape that every pass of the emitter shares.
+struct Shape {
+    std::vector<uint32_t> at;          // its instructions' addresses
+    std::set<uint32_t> labels;
+    std::map<uint32_t, Facts> facts;   // at each label
+    std::vector<SpuRegisters> signs;   // after each instruction: the registers in which a zero's sign may still tell
+    std::vector<DoubleGroup> groups;
+    std::map<uint32_t, DoubleResult> doubles;
+};
+
+// The registers a function uses are locals (`r3`), those it needs read from the Spu at its start. Around a call and before
+// a return only what the other side needs is written back or read again (SpuCfg::sync): the placeholders, `@O:12@` and
+// `@I:12@` with an index into the emitter's list, filled in when the registers the function uses are known.
+constexpr std::string_view kOutAll = "@O:all@";
 
 class Emitter {
 public:
-    Emitter(const SpuCfg* cfg, const SpuFunction& f, std::set<unsigned> scalars = {}) : cfg_(cfg), f_(f), scalars_(std::move(scalars)) {
+    Emitter(const SpuCfg* cfg, const SpuFunction& f, const Shape& shape, std::set<unsigned> scalars = {})
+        : cfg_(cfg), f_(f), shape_(shape), labels_(shape.labels), scalars_(std::move(scalars)) {
         for (const SpuJumpTable& t : f.tables) tables_[t.at] = &t;
     }
     // The registers that want a local for their preferred word: those whose preferred word the function read, and those
@@ -115,38 +325,21 @@ public:
     bool one(uint32_t pc, const Insn& in, std::string& out) {
         std::string line;
         if (!instruction(pc, in, line)) return false;
-        out = finish(line + std::format("   {}\n", kOut));
+        out = finish(line + std::format("   {}\n", kOutAll));
         return true;
     }
 
     SpuLifted run() {
         SpuLifted out;
-        // The function's instructions: the code words from its start to its end.
-        std::vector<uint32_t> at;
-        for (uint32_t a = f_.start; a < f_.end; a += 4)
-            if (cfg_->is_code(a)) at.push_back(a), present_.insert(a);
-        for (const uint32_t a : at) {
-            std::string why;
-            if (!spu_in_slice(cfg_->at(a), &why)) {
-                out.why = why;
-                out.why_at = a;
-                return out;
-            }
-        }
-        // Labels: every branch target inside the function, and every switch target.
-        for (const uint32_t a : at) {
-            const Insn in = cfg_->at(a);
-            if (const uint32_t t = direct_target(in, a); t != kNoTarget && present_.contains(t) && !(spu::spec(in.op).flags & spu::kCall)) labels_.insert(t);
-            if (const auto it = tables_.find(a); it != tables_.end())
-                for (const uint32_t t : it->second->targets) labels_.insert(t);
-        }
+        const std::vector<uint32_t>& at = shape_.at;
+        present_.insert(at.begin(), at.end());
         std::string body;
         for (size_t k = 0; k < at.size(); ++k) {
             uint32_t a = at[k];
             Insn in = cfg_->at(a);
             if (labels_.contains(a)) {
                 body += std::format("L_{:05X}: ;\n", a);
-                known_.clear();  // (another way in: what this block knew is not known there)
+                facts_ = shape_.facts.at(a);  // (what every way in knows)
                 loaded_.clear();
             }
             std::string line;
@@ -166,8 +359,8 @@ public:
             body += line;
             if (ends(in, a) || present_.contains(a + 4)) continue;
             // Execution goes on past this instruction to something that isn't this function's next instruction.
-            if (cfg_->functions().contains(a + 4)) {
-                body += std::format("   {} {}(s); return;\n", kOut, spu_fn_name(a + 4));
+            if (in.word != 0 && cfg_->functions().contains(a + 4)) {
+                body += std::format("   {} {}(s); return;\n", before(a, true), spu_fn_name(a + 4));
             } else if (in.op == Op::stop || in.op == Op::stopd) {
                 body += std::format("    s.hooks->halt(s, {}, \"the program went on after a stop that ends it\");\n", hex(a));
             } else {
@@ -176,14 +369,13 @@ public:
                 return out;
             }
         }
-        out.code = std::format("void {}(Spu& s) {{\n{}}}\n", spu_fn_name(f_.start), finish(body));
+        for (size_t g = 0; g < shape_.groups.size(); ++g) out.code += double_group(g);
+        out.code += std::format("void {}(Spu& s) {{\n{}}}\n", spu_fn_name(f_.start), finish(body));
         out.ok = true;
         return out;
     }
 
 private:
-    static constexpr uint32_t kNoTarget = 0xffffffffu;
-
     // A register read, and one written (whose constant, if it held one, is no longer known).
     std::string R(unsigned n) {
         used_.insert(n);
@@ -193,7 +385,7 @@ private:
     std::string D(unsigned n) {
         written_.insert(n);
         written_now_.insert(n);
-        known_.erase(n);
+        facts_.forget(n);
         loaded_.erase(n);
         std::erase_if(loaded_, [n](const auto& entry) { return entry.second.base == n; });
         used_.insert(n);
@@ -202,7 +394,7 @@ private:
     // A register's preferred word as an expression, if it has one that doesn't read the register: a constant known
     // here, or its local.
     std::optional<std::string> scalar(unsigned n) {
-        if (const auto it = known_.find(n); it != known_.end()) return hex(it->second[0]);
+        if (const Words* const k = facts_.known(n)) return hex((*k)[0]);
         if (scalars_.contains(n)) {
             used_.insert(n);
             read_now_.insert(n);
@@ -225,12 +417,66 @@ private:
         written_now_.clear();
         read_now_.clear();
         scalar_now_.clear();
-        if (!insn(pc, in, line)) return false;
+        const Lesson learnt = lesson(cfg_, pc, in, facts_);
+        std::string first;  // (its double-precision group's work, before it)
+        const unsigned target = spu::spec(in.op).form == spu::Form::rrr ? in.rt4() : in.rt();
+        if (const auto it = shape_.doubles.find(pc); it != shape_.doubles.end()) {
+            double_result(pc, in, it->second, first, line);
+        } else if (learnt.value && learnt.written.test(target) && !(spu::spec(in.op).flags & spu::kBranch)) {
+            // A constant, whatever the instruction.
+            line = std::format("    {} = {};\n", D(target), constant(*learnt.value));
+            set_scalar(target, hex((*learnt.value)[0]), true);
+        } else if (!insn(pc, in, line)) {
+            return false;
+        }
+        learn(facts_, learnt);
         for (const unsigned n : written_now_)
             if (scalars_.contains(n) && !scalar_now_.contains(n))
                 extra_ += any_zero_ ? std::format(" p{0} = spu::word0_plus_zero(r{0});", n) : std::format(" p{0} = r{0}.w[0];", n);
         if (!extra_.empty() && !line.empty() && line.back() == '\n') line.insert(line.size() - 1, extra_);
+        line.insert(0, first);
         return true;
+    }
+    // A double-precision instruction's place: its group's work (`first`), if it is the group's first, and its own result.
+    void double_result(uint32_t pc, const Insn& in, const DoubleResult& result, std::string& first, std::string& line) {
+        const DoubleGroup& group = shape_.groups[result.group];
+        if (group.at == pc) {
+            first = "   ";
+            for (size_t i = 0; i < group.inputs.size(); ++i) {
+                const std::string& from = group.inputs[i];
+                if (from[0] == 'r') R(static_cast<unsigned>(std::stoul(from.substr(1))));
+                first += std::format(" d{}[{}] = {};", result.group, i, from);
+            }
+            first += std::format(" {}(d{});\n", double_group_name(result.group), result.group);
+        }
+        const std::string to = D(in.rt());
+        if (result.slot >= 0) {
+            line = std::format("    {} = d{}[{}];\n", to, result.group, group.inputs.size() + static_cast<size_t>(result.slot));
+        } else {
+            line = std::format("    // {}: read only by its group\n", spu::spec(in.op).name);
+            written_now_.erase(in.rt());  // (nothing reads the register: nor its preferred word)
+        }
+    }
+    std::string double_group_name(size_t g) const { return std::format("doubles_{:05X}", shape_.groups[g].at); }
+    std::string double_group(size_t g) const {
+        const DoubleGroup& group = shape_.groups[g];
+        std::string out = std::format("static QILIN_SPU_NOINLINE void {}(SpuReg* io) {{\n    const spu::DoubleMode mode;\n", double_group_name(g));
+        for (size_t i = 0; i < group.inputs.size(); ++i) out += std::format("    const SpuReg x{0} = spu::pinned_in(io[{0}]);\n", i);
+        for (const std::string& statement : group.body) out += std::format("    {}\n", statement);
+        for (size_t i = 0; i < group.outputs.size(); ++i)
+            out += std::format("    spu::pinned_out(io[{}], spu::{}(v{}));\n", group.inputs.size() + i, group.outputs[i].second ? "singles_result" : "doubles_result", group.outputs[i].first);
+        return out + "}\n";
+    }
+    // The placeholders for what a call, a tail call or a return at `at` needs written back before it (`past`: running on
+    // past it), and for what is read again after a call.
+    std::string before(uint32_t at, bool past = false) {
+        syncs_.push_back(cfg_->sync(at, past).needed);
+        return std::format("@O:{}@", syncs_.size() - 1);
+    }
+    std::string after(uint32_t at) {
+        const SpuSync& sync = cfg_->sync(at);
+        syncs_.push_back(sync.after & sync.changed);
+        return std::format("@I:{}@", syncs_.size() - 1);
     }
     // Where a checked run starting at at[k] ends (the index past it), or k: instructions one after another in a block (no
     // label but the first's), each one a run may hold, kRunChecked or more of them checked.
@@ -249,7 +495,7 @@ private:
     // registers the run read and then overwrote put back first), the instructions as outside a run. Both copies are made
     // from what the block knew before the run (its constants, its loads), and leave the same.
     bool checked_run(const std::vector<uint32_t>& at, size_t k, size_t end, std::string& out) {
-        const auto known = known_;
+        const Facts known = facts_;
         const auto loaded = loaded_;
         std::string fast, exact;
         std::set<unsigned> inputs, written;  // the registers read before the run writes them, and those it writes
@@ -264,21 +510,12 @@ private:
                 if (!written.contains(n)) inputs.insert(n);
             written.insert(written_now_.begin(), written_now_.end());
         }
-        // The checked results whose zero may stay -0 (spu_fp.hpp, AnyZero): those that only zero-blind instructions read
-        // before the run itself overwrites them. (One the run leaves in its register, or that anything else reads, is
-        // made +0.)
+        // The checked results whose zero may stay -0 (spu_fp.hpp, AnyZero): those whose zero's sign nothing can tell on any
+        // way on from here (zero_signs, below).
         std::vector<bool> any_zero(end - k, false);
-        for (size_t i = 0; i < end - k; ++i) {
-            if (!run_checked(cfg_->at(at[k + i]).op) || writes[i].size() != 1) continue;
-            const unsigned t = *writes[i].begin();
-            bool blind = true, overwritten = false;
-            for (size_t j = i + 1; j < end - k && blind && !overwritten; ++j) {
-                if (reads[j].contains(t) && !zero_blind(cfg_->at(at[k + j]).op)) blind = false;
-                overwritten = writes[j].contains(t);
-            }
-            any_zero[i] = blind && overwritten;
-        }
-        known_ = known, loaded_ = loaded;
+        for (size_t i = 0; i < end - k; ++i)
+            any_zero[i] = run_checked(cfg_->at(at[k + i]).op) && writes[i].size() == 1 && !shape_.signs[k + i].test(*writes[i].begin());
+        facts_ = known, loaded_ = loaded;
         for (size_t j = k; j < end; ++j) {
             std::string line;
             any_zero_ = any_zero[j - k];
@@ -286,7 +523,7 @@ private:
             fast += "    " + line;
         }
         run_check_ = any_zero_ = false;
-        known_ = known, loaded_ = loaded;
+        facts_ = known, loaded_ = loaded;
         for (size_t j = k; j < end; ++j) {
             std::string line;
             if (!instruction(at[j], cfg_->at(at[j]), line)) return false;
@@ -296,6 +533,7 @@ private:
         for (const unsigned n : inputs) {
             if (!written.contains(n)) continue;
             save += std::format(" const SpuReg q{0} = r{0};", n), restore += std::format(" r{0} = q{0};", n);
+            if (known.inserts[n]) save += std::format(" const SpuReg qi{0} = i{0};", n), restore += std::format(" i{0} = qi{0};", n);
             if (scalars_.contains(n)) save += std::format(" const uint32_t qp{0} = p{0};", n), restore += std::format(" p{0} = qp{0};", n);
         }
         out = std::format("    {{  // a checked run (spu_fp.hpp, RunCheck)\n"
@@ -330,32 +568,38 @@ private:
 
     // The locals' declarations, then the body with its placeholders filled in.
     std::string finish(const std::string& body) const {
-        std::string head, out_s, in_s;
+        std::string r;
         for (const unsigned n : used_) {
-            head += std::format("    SpuReg r{0} = s.r[{0}];\n", n);
-            in_s += std::format(" r{0} = s.r[{0}];", n);
+            // (A register the function doesn't need from its caller starts as nothing: every way to a read of it writes it.)
+            const bool needed = !cfg_ || cfg_->needed(f_.start).test(n);
+            r += needed ? std::format("    SpuReg r{0} = s.r[{0}];\n", n) : std::format("    SpuReg r{}{{}};\n", n);
         }
         for (const unsigned n : scalars_)
-            if (used_.contains(n)) {
-                head += std::format("    uint32_t p{0} = r{0}.w[0];\n", n);
-                in_s += std::format(" p{0} = r{0}.w[0];", n);
+            if (used_.contains(n)) r += std::format("    uint32_t p{0} = r{0}.w[0];\n", n);
+        for (const unsigned n : selects_) r += std::format("    SpuReg i{}{{}};\n", n);
+        for (size_t g = 0; g < shape_.groups.size(); ++g)
+            r += std::format("    SpuReg d{}[{}];\n", g, shape_.groups[g].inputs.size() + shape_.groups[g].outputs.size());
+        if (uses_ls_) r += "    uint8_t* const ls = s.ls;\n";
+        // The body with its placeholders filled in, in one walk.
+        r.reserve(r.size() + 2 * body.size());
+        size_t from = 0;
+        for (size_t at; (at = body.find('@', from)) != std::string::npos;) {
+            r.append(body, from, at - from);
+            const size_t end = body.find('@', at + 1);
+            const std::string what = body.substr(at, end + 1 - at);
+            const bool writes = what[1] == 'O';
+            const SpuRegisters which = what == kOutAll ? SpuRegisters{}.set() : syncs_[std::stoul(what.substr(3))];
+            for (const unsigned n : writes ? written_ : used_) {
+                if (!which.test(n)) continue;
+                r += writes ? std::format(" s.r[{0}] = r{0};", n) : std::format(" r{0} = s.r[{0}];", n);
+                if (!writes && scalars_.contains(n)) r += std::format(" p{0} = r{0}.w[0];", n);
             }
-        for (const unsigned n : written_) out_s += std::format(" s.r[{0}] = r{0};", n);
-        if (uses_ls_) head += "    uint8_t* const ls = s.ls;\n";
-        std::string r = head + body;
-        for (const auto& [placeholder, with] : {std::pair{kOut, out_s}, std::pair{kIn, in_s}})
-            for (size_t p; (p = r.find(placeholder)) != std::string::npos;) r.replace(p, placeholder.size(), with);
+            from = end + 1;
+        }
+        r.append(body, from);
         return r;
     }
 
-    // The target of a branch whose target is in the instruction.
-    static uint32_t direct_target(const Insn& in, uint32_t pc) {
-        switch (in.op) {
-        case Op::br: case Op::brsl: case Op::brz: case Op::brnz: case Op::brhz: case Op::brhnz: return in.relative(pc);
-        case Op::bra: case Op::brasl: return in.absolute();
-        default: return kNoTarget;
-        }
-    }
     // Nothing runs on past it.
     bool ends(const Insn& in, uint32_t) const { return in.op == Op::br || in.op == Op::bra || in.op == Op::bi; }
 
@@ -365,18 +609,18 @@ private:
     }
 
     // "goto L;" for a target in the function, or a tail call and a return for another function's start.
-    bool jump(uint32_t target, std::string& out) {
+    bool jump(uint32_t pc, uint32_t target, std::string& out) {
         if (present_.contains(target)) {
             out = std::format("goto L_{:05X};", target);
             return true;
         }
         if (cfg_->functions().contains(target)) {
-            out = std::format("{{{} {}(s); return; }}", kOut, spu_fn_name(target));
+            out = std::format("{{{} {}(s); return; }}", before(pc), spu_fn_name(target));
             return true;
         }
         return fail(std::format("a branch to {:05X}, which is neither in the function nor a function", target));
     }
-    static std::string ret() { return std::format("{{{} return; }}", kOut); }
+    std::string ret(uint32_t pc) { return std::format("{{{} return; }}", before(pc)); }
 
     bool insn(uint32_t pc, const Insn& in, std::string& out) {
         const unsigned t = in.rt(), a = in.ra(), b = in.rb();
@@ -409,10 +653,15 @@ private:
             const std::string x = R(a), y = R(b), z = R(t);
             line(std::format("{} = spu::{}({}, {}, {}, run_check{});", D(in.rt4()), f, x, y, z, any_zero_ ? ", spu::any_zero" : ""));
         };
-        // rt = a constant, known after it in the block.
+        // rt = the control that puts an element of `size` bytes at `address`, and its select.
+        const auto insertion = [&](const std::string& address, unsigned size) {
+            const std::string select = std::format("i{} = spu::insertion_select({}, {});", t, address, size);
+            line(std::format("{} {} = spu::insertion_mask({}, {});", select, D(t), address, size));
+            selects_.insert(t);
+        };
+        // rt = a constant.
         const auto set = [&](const Words& w) {
             line(std::format("{} = {};", D(t), constant(w)));
-            known_[t] = w;
             set_scalar(t, hex(w[0]), true);
         };
         // (A preferred word read: its local, or a constant known here.)
@@ -443,8 +692,10 @@ private:
         const auto move = [&](unsigned from) {
             const std::string x = R(from);
             const auto p = operand(t, from);
+            const bool select = facts_.inserts[from] != 0;
             line(std::format("{} = {};", D(t), x));
             if (p) set_scalar(t, *p);
+            if (select) extra_ += std::format(" i{} = i{};", t, from), selects_.insert(t);
         };
 
         switch (in.op) {
@@ -469,13 +720,13 @@ private:
         case Op::cbd: case Op::chd: case Op::cwd: case Op::cdd: {
             const unsigned size = in.op == Op::cbd ? 1 : in.op == Op::chd ? 2 : in.op == Op::cwd ? 4 : 8;
             const std::string x = preferred(a);
-            line(std::format("{} = spu::insertion_mask({} + {}, {});", D(t), x, hex(i7), size));
+            insertion(std::format("{} + {}", x, hex(i7)), size);
             return true;
         }
         case Op::cbx: case Op::chx: case Op::cwx: case Op::cdx: {
             const unsigned size = in.op == Op::cbx ? 1 : in.op == Op::chx ? 2 : in.op == Op::cwx ? 4 : 8;
             const std::string x = preferred(a), y = preferred(b);
-            line(std::format("{} = spu::insertion_mask({} + {}, {});", D(t), x, y, size));
+            insertion(std::format("{} + {}", x, y), size);
             return true;
         }
 
@@ -494,8 +745,8 @@ private:
         case Op::ila: set({in.u18(), in.u18(), in.u18(), in.u18()}); return true;
         case Op::iohl: {
             // (After the ilhu that comes before it in the block: one constant.)
-            if (const auto it = known_.find(t); it != known_.end()) {
-                Words w = it->second;
+            if (const Words* const k = facts_.known(t)) {
+                Words w = *k;
                 for (uint32_t& word : w) word |= u16;
                 set(w);
                 return true;
@@ -580,10 +831,21 @@ private:
         case Op::xorbi: ri("xor_", splat_byte(i10)); return true;
         case Op::selb: rrr("selb"); return true;
         case Op::shufb:
-            if (a == b) {
+            // (By a constant, or by a mask cbd or its like made.)
+            if (const Words* const k = facts_.known(t)) {
+                const Words c = *k;
+                const std::string x = R(a), y = R(b);
+                line(std::format("{} = spu::shuffle<{}, {}, {}, {}>({}, {});", D(in.rt4()), hex(c[0]), hex(c[1]), hex(c[2]), hex(c[3]), x, y));
+            } else if (const unsigned size = facts_.inserts[t]) {
+                const std::string x = R(a), y = R(b);
+                R(t);
+                line(std::format("{} = spu::insert<{}>({}, {}, i{});", D(in.rt4()), size, x, y, t));
+            } else if (a == b) {
                 const std::string x = R(a), control = R(t);
                 line(std::format("{} = spu::shufb_same({}, {});", D(in.rt4()), x, control));
-            } else rrr("shufb");
+            } else {
+                rrr(facts_.picks.test(t) ? "shufb_picks" : "shufb");
+            }
             return true;
 
         // ---------------------------------------------------------------- shifts and rotates
@@ -687,8 +949,18 @@ private:
                              "which this runtime doesn't provide\");",
                              R(a), hex(pc)));
             return true;
-        case Op::fma: run_check_ ? rrr_checked("fma") : rrr("fma"); return true;
-        case Op::fms: run_check_ ? rrr_checked("fms") : rrr("fms"); return true;
+        case Op::fma: case Op::fms: {
+            // (The addend zero, as compiled code has many: the product, cut off the same.)
+            const Words* const k = facts_.known(t);
+            if (k && std::ranges::all_of(*k, [](uint32_t w) { return (w & 0x7f800000u) == 0; })) {
+                const std::string x = R(a), y = R(b);
+                line(std::format("{} = spu::fm({}, {}{});", D(in.rt4()), x, y, !run_check_ ? "" : any_zero_ ? ", run_check, spu::any_zero" : ", run_check"));
+            } else {
+                const char* const f = in.op == Op::fma ? "fma" : "fms";
+                run_check_ ? rrr_checked(f) : rrr(f);
+            }
+            return true;
+        }
         case Op::fnms: run_check_ ? rrr_checked("fnms") : rrr("fnms"); return true;
         case Op::csflt: case Op::cuflt: case Op::cflts: case Op::cfltu: {
             const bool to_float = in.op == Op::csflt || in.op == Op::cuflt;
@@ -711,7 +983,7 @@ private:
         // ---------------------------------------------------------------- branches
         case Op::br: case Op::bra: {
             std::string go;
-            if (!jump(direct_target(in, pc), go)) return false;
+            if (!jump(pc, direct_target(in, pc), go)) return false;
             line(go);
             return true;
         }
@@ -726,14 +998,16 @@ private:
                 return true;
             }
             if (!cfg_->functions().contains(target)) return fail(std::format("a call to {:05X}, which is not a function", target));
-            line(std::format("{} = {};{} {}(s);{}", D(t), link, kOut, spu_fn_name(target), kIn));
-            known_.clear();  // (the callee may change any register, and the local store)
-            hook();
+            {
+                const std::string out_s = before(pc), in_s = after(pc);
+                line(std::format("{} = {};{} {}(s);{}", D(t), link, out_s, spu_fn_name(target), in_s));
+            }
+            hook();  // (the callee may change the local store, and registers)
             return true;
         }
         case Op::brz: case Op::brnz: case Op::brhz: case Op::brhnz: {
             std::string go;
-            if (!jump(direct_target(in, pc), go)) return false;
+            if (!jump(pc, direct_target(in, pc), go)) return false;
             const bool half = in.op == Op::brhz || in.op == Op::brhnz, zero = in.op == Op::brz || in.op == Op::brhz;
             line(std::format("if (({}{}) {} 0u) {}", preferred(t), half ? " & 0xFFFFu" : "", zero ? "==" : "!=", go));
             return true;
@@ -748,20 +1022,20 @@ private:
                 return true;
             }
             // $0 holds the address a call left there: this is the function's return.
-            if (a == 0) line(ret());
-            else line(std::format("{{ const uint32_t target = {} & 0x3FFFCu;{} call(s, target, {}); return; }}", preferred(a), kOut, hex(pc)));
+            if (a == 0) line(ret(pc));
+            else line(std::format("{{ const uint32_t target = {} & 0x3FFFCu;{} call(s, target, {}); return; }}", preferred(a), before(pc), hex(pc)));
             return true;
         }
         case Op::bisl: {
             const std::string target = preferred(a);
-            line(std::format("{{ const uint32_t target = {} & 0x3FFFCu; {} = {};{} call(s, target, {});{} }}", target, D(t), link, kOut, hex(pc), kIn));
-            known_.clear();
+            const std::string out_s = before(pc), in_s = after(pc);
+            line(std::format("{{ const uint32_t target = {} & 0x3FFFCu; {} = {};{} call(s, target, {});{} }}", target, D(t), link, out_s, hex(pc), in_s));
             hook();
             return true;
         }
         case Op::biz: case Op::binz: case Op::bihz: case Op::bihnz: {
             const bool half = in.op == Op::bihz || in.op == Op::bihnz, zero = in.op == Op::biz || in.op == Op::bihz;
-            const std::string go = a == 0 ? ret() : std::format("{{ const uint32_t target = {} & 0x3FFFCu;{} call(s, target, {}); return; }}", preferred(a), kOut, hex(pc));
+            const std::string go = a == 0 ? ret(pc) : std::format("{{ const uint32_t target = {} & 0x3FFFCu;{} call(s, target, {}); return; }}", preferred(a), before(pc), hex(pc));
             line(std::format("if (({}{}) {} 0u) {}", preferred(t), half ? " & 0xFFFFu" : "", zero ? "==" : "!=", go));
             return true;
         }
@@ -771,10 +1045,14 @@ private:
 
     const SpuCfg* cfg_;  // null for spu_lift_one: only branches and run() read it
     const SpuFunction& f_;
+    const Shape& shape_;
     std::map<uint32_t, const SpuJumpTable*> tables_;
-    std::set<uint32_t> present_, labels_;
+    std::set<uint32_t> present_;
+    const std::set<uint32_t>& labels_;
     std::set<unsigned> used_, written_;  // the registers the function reads or writes, and those it writes
-    std::map<unsigned, Words> known_;    // registers holding a known constant here, within a block
+    Facts facts_;                        // what is known of the registers here
+    std::set<unsigned> selects_;         // the registers that ever hold an insertion's mask: each has a select, `i5`
+    std::vector<SpuRegisters> syncs_;    // the placeholders' registers
     // The registers whose preferred word has a local of its own (`p3`), kept equal to it at every write: those whose
     // preferred word the function reads (as the first pass found). Where an instruction's result has a preferred word
     // that is cheaper to have from its operands' (a sum, a compare, the word a pointer points at), the local has it from
@@ -798,6 +1076,237 @@ private:
 
 }  // namespace
 
+namespace {
+
+// The function's instructions and labels: the code words from its start to its end, every branch's target inside it, and
+// every switch's. False, with `out` saying why, if the lifter doesn't know one of the instructions.
+bool find_labels(const SpuCfg& cfg, const SpuFunction& f, Shape& shape, SpuLifted& out) {
+    for (uint32_t a = f.start; a < f.end; a += 4) {
+        if (!cfg.is_code(a)) continue;
+        shape.at.push_back(a);
+        if (std::string why; !spu_in_slice(cfg.at(a), &why)) {
+            out.why = why;
+            out.why_at = a;
+            return false;
+        }
+    }
+    for (const uint32_t a : shape.at) {
+        const Insn in = cfg.at(a);
+        if (const uint32_t t = direct_target(in, a); t != kNoTarget && std::ranges::binary_search(shape.at, t) && !(spu::spec(in.op).flags & spu::kCall)) shape.labels.insert(t);
+    }
+    for (const SpuJumpTable& table : f.tables) shape.labels.insert(table.targets.begin(), table.targets.end());
+    return true;
+}
+
+using Ways = std::vector<std::vector<size_t>>;
+bool runs_on(const Ways& next, size_t k) { return std::ranges::find(next[k], k + 1) != next[k].end(); }
+
+// The places in `shape.at` execution goes on to from the one at `k`, inside the function.
+std::vector<size_t> goes_to(const SpuCfg& cfg, const SpuFunction& f, const Shape& shape, size_t k) {
+    std::vector<size_t> next;
+    const uint32_t a = shape.at[k];
+    const Insn in = cfg.at(a);
+    const uint32_t flags = spu::spec(in.op).flags;
+    const auto to = [&](uint32_t target) {
+        if (const auto it = std::ranges::lower_bound(shape.at, target); it != shape.at.end() && *it == target) next.push_back(static_cast<size_t>(it - shape.at.begin()));
+    };
+    if ((flags & spu::kBranch) && !(flags & spu::kCall)) {
+        if (const uint32_t t = direct_target(in, a); t != kNoTarget) {
+            to(t);
+        } else if (const auto table = std::ranges::find(f.tables, a, &SpuJumpTable::at); table != f.tables.end()) {
+            for (const uint32_t target : table->targets) to(target);
+        }
+        if (!(flags & spu::kConditional)) return next;
+    }
+    if (in.word != 0) to(a + 4);
+    return next;
+}
+
+// What is known at each label, whichever way in: each way's facts met, until nothing changes.
+void find_facts(const SpuCfg& cfg, Shape& shape, const Ways& next) {
+    std::map<uint32_t, Facts>& at = shape.facts;
+    if (shape.at.empty()) return;
+    if (shape.labels.contains(shape.at[0])) at[shape.at[0]];  // (from the caller: nothing known)
+    bool again = true;
+    const auto arrive = [&](uint32_t label, const Facts& with) {
+        const auto [it, first] = at.try_emplace(label, with);
+        if (first) {
+            again = true;
+            return;
+        }
+        if (it->second.meet(with)) again = true;
+    };
+    while (again) {
+        again = false;
+        std::optional<Facts> here = Facts{};
+        for (size_t k = 0; k < shape.at.size(); ++k) {
+            const uint32_t a = shape.at[k];
+            if (shape.labels.contains(a)) {
+                if (here && k && runs_on(next, k - 1)) arrive(a, *here);
+                const auto it = at.find(a);
+                if (it == at.end()) here.reset();  // (no way in seen yet)
+                else here = it->second;
+            } else if (k && !runs_on(next, k - 1)) {
+                here = Facts{};  // (reached by nothing seen: nothing is known there)
+            }
+            if (!here) continue;
+            learn(*here, lesson(&cfg, a, cfg.at(a), *here));
+            for (const size_t n : next[k])
+                if (n != k + 1 || shape.labels.contains(shape.at[n])) arrive(shape.at[n], *here);
+        }
+    }
+    for (const uint32_t label : shape.labels) at[label];
+}
+
+// Which registers hold, after each instruction, a value in which a zero's sign may still tell (something may read it as
+// bits, store it or hand it over): backwards along every path. A copy, and a shuffle of whole words by a constant, tell
+// it where their result's does.
+void zero_signs(const SpuCfg& cfg, const SpuFunction& f, Shape& shape, const Ways& next) {
+    const size_t count = shape.at.size();
+    std::vector<SpuUses> uses(count);
+    std::vector<bool> copies(count, false);
+    Facts facts;
+    for (size_t k = 0; k < count; ++k) {
+        const uint32_t a = shape.at[k];
+        const Insn in = cfg.at(a);
+        if (shape.labels.contains(a)) facts = shape.facts.at(a);
+        else if (k && !runs_on(next, k - 1)) facts = Facts{};
+        uses[k] = spu_uses(in);
+        if (is_move(in)) {
+            copies[k] = true;
+        } else if (in.op == Op::shufb) {
+            const Words* const control = facts.known(in.rt());
+            copies[k] = control && whole_words(*control);
+        } else if (zero_blind_read(in.op)) {
+            uses[k].read.reset();
+        }
+        learn(facts, lesson(&cfg, a, in, facts));
+    }
+    shape.signs.assign(count, {});
+    std::vector<SpuRegisters> live(count);
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t k = count; k-- > 0;) {
+            const uint32_t a = shape.at[k];
+            const Insn in = cfg.at(a);
+            const uint32_t flags = spu::spec(in.op).flags;
+            const bool call = (flags & spu::kCall) && !own_address(in, a), branch = (flags & spu::kBranch) && !(flags & spu::kCall);
+            SpuRegisters out;
+            for (const size_t n : next[k]) out |= live[n];
+            if (in.word != 0 && !runs_on(next, k) && (!branch || (flags & spu::kConditional)) && cfg.functions().contains(a + 4)) out |= cfg.sync(a, true).needed;
+            shape.signs[k] = out;
+            SpuRegisters before = out & ~uses[k].written;
+            if (call) {
+                const SpuSync& sync = cfg.sync(a);
+                before = (((out & ~sync.changed) | sync.needed) & ~uses[k].written) | uses[k].read;
+            } else if (copies[k]) {
+                if (out.test(in.op == Op::shufb ? in.rt4() : in.rt())) {
+                    before.set(in.ra());
+                    if (in.op == Op::shufb) before.set(in.rb());
+                }
+            } else {
+                before |= uses[k].read;
+                if (branch) {
+                    // (A way out of the function: a tail call, a return, a jump through a register.)
+                    const uint32_t target = direct_target(in, a);
+                    const bool leaves = target != kNoTarget ? !std::ranges::binary_search(shape.at, target) : std::ranges::find(f.tables, a, &SpuJumpTable::at) == f.tables.end();
+                    if (leaves) before |= cfg.sync(a).needed;
+                }
+            }
+            if (before != live[k]) live[k] = before, again = true;
+        }
+    }
+}
+
+// The double-precision instructions, block by block, each into the earliest group of its block that can have its operands
+// (DoubleGroup).
+void group_doubles(const SpuCfg& cfg, Shape& shape, const Ways& next) {
+    struct Value {
+        size_t group;      // among the block's
+        unsigned number;   // among its group's statements
+        bool single;       // a frds's
+    };
+    const size_t count = shape.at.size();
+    for (size_t from = 0, to = 0; from < count; from = to) {
+        // A block: up to a label, or past a branch or a call.
+        to = from + 1;
+        while (to < count && !shape.labels.contains(shape.at[to]) && !(spu::spec(cfg.at(shape.at[to - 1]).op).flags & spu::kBranch) && runs_on(next, to - 1)) ++to;
+        const size_t first_group = shape.groups.size();
+        std::map<size_t, Value> values;     // by the instruction's place
+        std::vector<size_t> places;         // the groups' first instructions' places
+        std::array<ptrdiff_t, 128> last{};  // the place each register was last written at in this block, or -1
+        last.fill(-1);
+        for (size_t k = from; k < to; ++k) {
+            const Insn in = cfg.at(shape.at[k]);
+            if (is_double(in.op)) {
+                const bool two = in.op != Op::fesd && in.op != Op::frds;
+                std::vector<unsigned> operands{in.ra()};
+                if (two) operands.push_back(in.rb());
+                // Whether a group can have an operand: its own result (a double, for all but fesd), an earlier group's, or
+                // a register written before it.
+                const auto has = [&](size_t g, unsigned n) {
+                    if (last[n] < 0) return true;
+                    const auto value = values.find(static_cast<size_t>(last[n]));
+                    if (value == values.end()) return static_cast<size_t>(last[n]) < places[g];
+                    if (value->second.group == g) return !value->second.single && in.op != Op::fesd;
+                    return value->second.group < g;
+                };
+                size_t g = 0;
+                while (g < places.size() && !std::ranges::all_of(operands, [&](unsigned n) { return has(g, n); })) ++g;
+                if (g == places.size()) places.push_back(k), shape.groups.emplace_back().at = shape.at[k];
+                DoubleGroup& group = shape.groups[first_group + g];
+                std::vector<std::string> names;
+                for (const unsigned n : operands) {
+                    const auto value = last[n] < 0 ? values.end() : values.find(static_cast<size_t>(last[n]));
+                    if (value != values.end() && value->second.group == g) {
+                        names.push_back(std::format("v{}", value->second.number));
+                        continue;
+                    }
+                    // (An earlier group's not yet in its register: its place filled in below, when its group's outputs are known.)
+                    const bool waits = value != values.end() && static_cast<size_t>(last[n]) >= places[g];
+                    const std::string text = waits ? std::format("d:{}", last[n]) : std::format("r{}", n);
+                    auto it = std::ranges::find(group.inputs, text);
+                    if (it == group.inputs.end()) group.inputs.push_back(text), it = group.inputs.end() - 1;
+                    const std::string input = std::format("x{}", it - group.inputs.begin());
+                    names.push_back(in.op == Op::fesd ? input : std::format("spu::to_doubles({})", input));
+                }
+                const unsigned number = static_cast<unsigned>(group.body.size());
+                const char* const name = in.op == Op::dfa ? "doubles_add" : in.op == Op::dfs ? "doubles_subtract" : in.op == Op::dfm ? "doubles_multiply"
+                                                          : in.op == Op::fesd ? "singles_to_doubles" : "doubles_to_singles";
+                group.body.push_back(two ? std::format("const auto v{} = spu::{}({}, {});", number, name, names[0], names[1]) : std::format("const auto v{} = spu::{}({});", number, name, names[0]));
+                values[k] = {g, number, in.op == Op::frds};
+                shape.doubles[shape.at[k]] = {first_group + g, -1};
+            }
+            const SpuRegisters written = spu_uses(in).written;
+            for (unsigned n = 0; n < 128; ++n)
+                if (written.test(n)) last[n] = static_cast<ptrdiff_t>(k);
+        }
+        // The results something outside their group reads, or that the block leaves in their register.
+        for (const auto& [k, value] : values) {
+            const unsigned t = cfg.at(shape.at[k]).rt();
+            bool read = false, gone = false;
+            for (size_t j = k + 1; j < to && !read && !gone; ++j) {
+                const SpuUses uses = spu_uses(cfg.at(shape.at[j]));
+                const auto other = values.find(j);
+                read = uses.read.test(t) && !(other != values.end() && other->second.group == value.group);
+                gone = uses.written.test(t);
+            }
+            if (gone && !read) continue;
+            DoubleGroup& group = shape.groups[first_group + value.group];
+            shape.doubles.at(shape.at[k]).slot = static_cast<int>(group.outputs.size());
+            group.outputs.emplace_back(value.number, value.single);
+        }
+        for (size_t g = first_group; g < shape.groups.size(); ++g)
+            for (std::string& input : shape.groups[g].inputs) {
+                if (!input.starts_with("d:")) continue;
+                const DoubleResult& result = shape.doubles.at(shape.at[std::stoul(input.substr(2))]);
+                input = std::format("d{}[{}]", result.group, shape.groups[result.group].inputs.size() + static_cast<size_t>(result.slot));
+            }
+    }
+}
+
+}  // namespace
+
 // Passes over the function for the registers to give a local for their preferred word (the code is right after any of
 // them): first all that want one (those whose preferred word the function reads, and those whose word another's is made
 // from), then of those only the ones that some instruction gives their word without the vector's, so that the others
@@ -805,8 +1314,15 @@ private:
 SpuLifted spu_lift(const SpuCfg& cfg, const SpuFunction& f) {
     std::set<unsigned> scalars;
     SpuLifted lifted;
+    Shape shape;
+    if (!find_labels(cfg, f, shape, lifted)) return lifted;
+    Ways next;
+    for (size_t k = 0; k < shape.at.size(); ++k) next.push_back(goes_to(cfg, f, shape, k));
+    find_facts(cfg, shape, next);
+    zero_signs(cfg, f, shape, next);
+    group_doubles(cfg, shape, next);
     for (int pass = 0; pass < 5; ++pass) {
-        Emitter emitter(&cfg, f, scalars);
+        Emitter emitter(&cfg, f, shape, scalars);
         lifted = emitter.run();
         if (!lifted.ok) return lifted;
         std::set<unsigned> wanted = emitter.wanted();
@@ -815,25 +1331,26 @@ SpuLifted spu_lift(const SpuCfg& cfg, const SpuFunction& f) {
         scalars = std::move(wanted);
     }
     for (int pass = 0; pass < 5; ++pass) {
-        Emitter emitter(&cfg, f, scalars);
+        Emitter emitter(&cfg, f, shape, scalars);
         lifted = emitter.run();
         std::set<unsigned> kept;
         std::ranges::set_intersection(scalars, emitter.given(), std::inserter(kept, kept.end()));
         if (kept == scalars) return lifted;
         scalars = std::move(kept);
     }
-    return Emitter(&cfg, f, scalars).run();
+    return Emitter(&cfg, f, shape, scalars).run();
 }
 
 std::optional<std::string> spu_lift_one(const Insn& in, uint32_t pc) {
     if (!spu_in_slice(in) || (spu::spec(in.op).flags & spu::kBranch)) return std::nullopt;
     // (No instruction but a branch looks at the program or the function.)
     static const SpuFunction no_function;
+    static const Shape no_shape;
     std::string body;
-    Emitter first(nullptr, no_function);
+    Emitter first(nullptr, no_function, no_shape);
     if (!first.one(pc, in, body)) return std::nullopt;
     body.clear();
-    if (!Emitter(nullptr, no_function, first.wanted()).one(pc, in, body)) return std::nullopt;
+    if (!Emitter(nullptr, no_function, no_shape, first.wanted()).one(pc, in, body)) return std::nullopt;
     return body;
 }
 

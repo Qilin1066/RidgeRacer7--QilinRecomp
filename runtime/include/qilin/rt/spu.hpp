@@ -42,6 +42,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 
 // (QILIN_SPU_PORTABLE: the plain C++ everywhere, as on a host with neither, for testing it. QILIN_SPU_NEON_TEST=<header>:
 // the NEON helpers on another host, through a header that provides NEON's intrinsics there, such as SIMDe's
@@ -58,6 +59,9 @@
 #endif
 #if QILIN_SPU_SSSE3
 #include <tmmintrin.h>
+#endif
+#if defined(__SSE4_1__)  // (a build for the player's own processor: -march=native; not all of immintrin.h, which takes a compiler longer than all else here)
+#include <smmintrin.h>
 #endif
 #if defined(_WIN32)  // (MinGW too: its <intrin.h>, which SDL includes, has a __cpuid that <cpuid.h>'s macro would break)
 #include <intrin.h>
@@ -178,12 +182,28 @@ inline void swap_words16(uint8_t* to, const uint8_t* from) { vst1q_u8(to, vrev32
 #else
 #define QILIN_SPU_SWAP16 0
 #endif
+#if QILIN_SPU_SSE2 && defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+// (And thirty-two, in a build for a processor that has AVX2: by the compiler's vectors, whose shuffle is one instruction.)
+#define QILIN_SPU_SWAP32 1
+inline void swap_words32(uint8_t* to, const uint8_t* from) {
+    using Bytes [[gnu::vector_size(32)]] = unsigned char;
+    Bytes b;
+    std::memcpy(&b, from, 32);
+    b = __builtin_shufflevector(b, b, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28);
+    std::memcpy(to, &b, 32);
+}
+#else
+#define QILIN_SPU_SWAP32 0
+#endif
 // `n` bytes in the SPU's order to and from the local store at SPU address `at` (within it).
 inline void ls_write(uint8_t* ls, uint32_t at, const uint8_t* from, size_t n) {
     if constexpr (kLsSwizzle == 0) {
         std::memcpy(ls + at, from, n);
     } else {
         for (; n && (at & 3); --n) ls[ls_index(at++)] = *from++;
+#if QILIN_SPU_SWAP32
+        for (; n >= 32; n -= 32, at += 32, from += 32) swap_words32(ls + at, from);
+#endif
 #if QILIN_SPU_SWAP16
         for (; n >= 16; n -= 16, at += 16, from += 16) swap_words16(ls + at, from);
 #endif
@@ -201,6 +221,9 @@ inline void ls_read(const uint8_t* ls, uint32_t at, uint8_t* to, size_t n) {
         std::memcpy(to, ls + at, n);
     } else {
         for (; n && (at & 3); --n) *to++ = ls[ls_index(at++)];
+#if QILIN_SPU_SWAP32
+        for (; n >= 32; n -= 32, at += 32, to += 32) swap_words32(to, ls + at);
+#endif
 #if QILIN_SPU_SWAP16
         for (; n >= 16; n -= 16, at += 16, to += 16) swap_words16(to, ls + at);
 #endif
@@ -369,7 +392,42 @@ inline constexpr std::array<uint32_t, 16> kByteMasks = [] {
 QILIN_SPU_INLINE SpuReg fsmbi(uint32_t bits) {
     return quad(kByteMasks[(bits >> 12) & 0xfu], kByteMasks[(bits >> 8) & 0xfu], kByteMasks[(bits >> 4) & 0xfu], kByteMasks[bits & 0xfu]);
 }
+// (By the host's vectors: the preferred word in every lane, each lane's own bit of it kept and compared.)
+#if QILIN_SPU_SSSE3
+QILIN_SPU_INLINE SpuReg fsmb(const SpuReg& a) {
+    // (SPU bytes 0 to 7 take the bits of the halfword's upper byte, host byte 1; 8 to 15 those of its lower, host byte 0.)
+    const __m128i spread = _mm_shuffle_epi8(a.v, _mm_setr_epi8(1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m128i bits = _mm_setr_epi8(0x10, 0x20, 0x40, -128, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, -128, 0x01, 0x02, 0x04, 0x08);
+    return vec(_mm_cmpeq_epi8(_mm_and_si128(spread, bits), bits));
+}
+#elif QILIN_SPU_NEON
+QILIN_SPU_INLINE SpuReg fsmb(const SpuReg& a) {
+    const uint8x16_t from = {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8x16_t bits = {0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08};
+    return vec(vtstq_u8(vqtbl1q_u8(u8(a), from), bits));
+}
+#else
 QILIN_SPU_INLINE SpuReg fsmb(const SpuReg& a) { return fsmbi(a.w[0] & 0xffffu); }
+#endif
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE SpuReg fsmh(const SpuReg& a) {
+    const __m128i bits = _mm_setr_epi16(0x40, 0x80, 0x10, 0x20, 0x04, 0x08, 0x01, 0x02);
+    return vec(_mm_cmpeq_epi16(_mm_and_si128(_mm_shuffle_epi32(_mm_shufflelo_epi16(a.v, 0), 0), bits), bits));
+}
+QILIN_SPU_INLINE SpuReg fsm(const SpuReg& a) {
+    const __m128i bits = _mm_setr_epi32(8, 4, 2, 1);
+    return vec(_mm_cmpeq_epi32(_mm_and_si128(_mm_shuffle_epi32(a.v, 0), bits), bits));
+}
+#elif QILIN_SPU_NEON
+QILIN_SPU_INLINE SpuReg fsmh(const SpuReg& a) {
+    const uint16x8_t bits = {0x40, 0x80, 0x10, 0x20, 0x04, 0x08, 0x01, 0x02};
+    return vec(vtstq_u16(vdupq_laneq_u16(u16(a), 0), bits));
+}
+QILIN_SPU_INLINE SpuReg fsm(const SpuReg& a) {
+    const uint32x4_t bits = {8, 4, 2, 1};
+    return vec(vtstq_u32(vdupq_laneq_u32(a.v, 0), bits));
+}
+#else
 QILIN_SPU_INLINE SpuReg fsmh(const SpuReg& a) {
     SpuReg r{};
     for (unsigned i = 0; i < 8; ++i)
@@ -381,7 +439,30 @@ QILIN_SPU_INLINE SpuReg fsm(const SpuReg& a) {
     for (unsigned i = 0; i < 4; ++i) r.w[i] = (a.w[0] & (8u >> i)) ? 0xffffffffu : 0u;
     return r;
 }
-// gbb, gbh, gb: the lowest bit of each byte, halfword or word, gathered into the preferred word.
+#endif
+// gbb, gbh, gb: the lowest bit of each byte, halfword or word, gathered into the preferred word. (The bits' bytes put in
+// the result's order, each lowest bit moved to its byte's top, and the tops gathered: `movemask`; NEON: each bit shifted
+// to its place, and the lanes added.)
+#if QILIN_SPU_SSSE3
+QILIN_SPU_INLINE SpuReg gbb(const SpuReg& a) {
+    const __m128i order = _mm_setr_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    return scalar(static_cast<uint32_t>(_mm_movemask_epi8(_mm_slli_epi16(_mm_shuffle_epi8(a.v, order), 7))));
+}
+QILIN_SPU_INLINE SpuReg gbh(const SpuReg& a) {
+    const __m128i order = _mm_setr_epi8(12, 14, 8, 10, 4, 6, 0, 2, -128, -128, -128, -128, -128, -128, -128, -128);
+    return scalar(static_cast<uint32_t>(_mm_movemask_epi8(_mm_slli_epi16(_mm_shuffle_epi8(a.v, order), 7))));
+}
+#elif QILIN_SPU_NEON
+QILIN_SPU_INLINE SpuReg gbb(const SpuReg& a) {
+    const int8x16_t places = {4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3};
+    const uint8x16_t bits = vshlq_u8(vandq_u8(u8(a), vdupq_n_u8(1)), places);
+    return scalar((uint32_t{vaddv_u8(vget_low_u8(bits))} << 8) | vaddv_u8(vget_high_u8(bits)));
+}
+QILIN_SPU_INLINE SpuReg gbh(const SpuReg& a) {
+    const int16x8_t places = {6, 7, 4, 5, 2, 3, 0, 1};
+    return scalar(vaddvq_u16(vshlq_u16(vandq_u16(u16(a), vdupq_n_u16(1)), places)));
+}
+#else
 QILIN_SPU_BULKY SpuReg gbb(const SpuReg& a) {
     uint32_t bits = 0;
     for (unsigned i = 0; i < 16; ++i) bits |= (byte(a, i) & 1u) << (15 - i);
@@ -392,7 +473,19 @@ QILIN_SPU_BULKY SpuReg gbh(const SpuReg& a) {
     for (unsigned i = 0; i < 8; ++i) bits |= ((a.w[i >> 1] >> (16 - 16 * (i & 1))) & 1u) << (7 - i);
     return {{bits, 0, 0, 0}};
 }
+#endif
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE SpuReg gb(const SpuReg& a) {
+    return scalar(static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(_mm_shuffle_epi32(a.v, _MM_SHUFFLE(0, 1, 2, 3)), 31)))));
+}
+#elif QILIN_SPU_NEON
+QILIN_SPU_INLINE SpuReg gb(const SpuReg& a) {
+    const int32x4_t places = {3, 2, 1, 0};
+    return scalar(vaddvq_u32(vshlq_u32(vandq_u32(a.v, vdupq_n_u32(1)), places)));
+}
+#else
 QILIN_SPU_INLINE SpuReg gb(const SpuReg& a) { return {{((a.w[0] & 1u) << 3) | ((a.w[1] & 1u) << 2) | ((a.w[2] & 1u) << 1) | (a.w[3] & 1u), 0, 0, 0}}; }
+#endif
 
 // ---- arithmetic ----
 // (Each helper's three forms: the plain C++ on the words, SSE2, NEON; the build takes one.)
@@ -423,12 +516,21 @@ QILIN_SPU_INLINE SpuReg sfh(const SpuReg& x, const SpuReg& y) {
     QILIN_SPU_VECTOR(halves(x, y, [](uint32_t p, uint32_t q) { return q - p; }), vec(_mm_sub_epi16(y.v, x.v)), vec(vsubq_u16(u16(y), u16(x))));
 }
 // addx, sfx: with the carry in the lowest bit of the target's old value. cg, bg, cgx, bgx: the carry out, or "no borrow".
+#if QILIN_SPU_HOST_VECTOR
+QILIN_SPU_INLINE SpuReg low_bits(const SpuReg& t) {
+    QILIN_SPU_VECTOR(t, vec(_mm_and_si128(t.v, _mm_set1_epi32(1))), vec(vandq_u32(t.v, vdupq_n_u32(1))));
+}
+QILIN_SPU_INLINE SpuReg addx(const SpuReg& x, const SpuReg& y, const SpuReg& t) { return a(a(x, y), low_bits(t)); }
+// (y + ~x is y - x - 1.)
+QILIN_SPU_INLINE SpuReg sfx(const SpuReg& x, const SpuReg& y, const SpuReg& t) { return a(sf(x, y), a(low_bits(t), splat(0xffffffffu))); }
+#else
 QILIN_SPU_INLINE SpuReg addx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
     return {{x.w[0] + y.w[0] + (t.w[0] & 1u), x.w[1] + y.w[1] + (t.w[1] & 1u), x.w[2] + y.w[2] + (t.w[2] & 1u), x.w[3] + y.w[3] + (t.w[3] & 1u)}};
 }
 QILIN_SPU_INLINE SpuReg sfx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
     return {{y.w[0] + ~x.w[0] + (t.w[0] & 1u), y.w[1] + ~x.w[1] + (t.w[1] & 1u), y.w[2] + ~x.w[2] + (t.w[2] & 1u), y.w[3] + ~x.w[3] + (t.w[3] & 1u)}};
 }
+#endif
 // (A carry out of p + q is a sum below p.)
 QILIN_SPU_INLINE SpuReg cg(const SpuReg& x, const SpuReg& y) {
     QILIN_SPU_VECTOR(words(x, y, [](uint32_t p, uint32_t q) { return static_cast<uint32_t>((uint64_t{p} + q) >> 32); }),
@@ -438,6 +540,17 @@ QILIN_SPU_INLINE SpuReg bg(const SpuReg& x, const SpuReg& y) {
     QILIN_SPU_VECTOR(words(x, y, [](uint32_t p, uint32_t q) { return p <= q ? 1u : 0u; }), vec(_mm_andnot_si128(_mm_cmpgt_epi32(flip32(x.v), flip32(y.v)), _mm_set1_epi32(1))),
                      vec(vshrq_n_u32(vcleq_u32(x.v, y.v), 31)));
 }
+#if QILIN_SPU_HOST_VECTOR
+// (The carry of x + y, or that of adding the carry in to a sum of all ones: never both.)
+QILIN_SPU_INLINE SpuReg cgx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
+    const SpuReg sum = a(x, y), in = low_bits(t);
+    QILIN_SPU_VECTOR(sum, vec(_mm_or_si128(cg(x, y).v, _mm_and_si128(_mm_cmpeq_epi32(sum.v, ones()), in.v))),
+                     vec(vorrq_u32(cg(x, y).v, vandq_u32(vceqq_u32(sum.v, vdupq_n_u32(0xffffffffu)), in.v))));
+}
+QILIN_SPU_INLINE SpuReg bgx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
+    QILIN_SPU_VECTOR(x, cgx(vec(_mm_xor_si128(x.v, ones())), y, t), cgx(vec(vmvnq_u32(x.v)), y, t));
+}
+#else
 QILIN_SPU_INLINE SpuReg cgx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
     SpuReg r;
     for (unsigned i = 0; i < 4; ++i) r.w[i] = static_cast<uint32_t>((uint64_t{x.w[i]} + y.w[i] + (t.w[i] & 1u)) >> 32);
@@ -448,6 +561,7 @@ QILIN_SPU_INLINE SpuReg bgx(const SpuReg& x, const SpuReg& y, const SpuReg& t) {
     for (unsigned i = 0; i < 4; ++i) r.w[i] = static_cast<uint32_t>((uint64_t{y.w[i]} + static_cast<uint32_t>(~x.w[i]) + (t.w[i] & 1u)) >> 32);
     return r;
 }
+#endif
 // The multiplies: of 16-bit halves of each word. (SSE2 multiplies halfwords to their low and high halves, `low` and
 // `high`: a word's lower halfword is the even one, its upper the odd. NEON narrows the words to the halves wanted and
 // multiplies them out to words.)
@@ -487,9 +601,17 @@ QILIN_SPU_INLINE SpuReg clz(const SpuReg& x) { return vec(vclzq_u32(x.v)); }
 QILIN_SPU_INLINE SpuReg cntb(const SpuReg& x) { return vec(vcntq_u8(u8(x))); }
 #else
 QILIN_SPU_INLINE SpuReg clz(const SpuReg& x) { return words(x, [](uint32_t p) { return static_cast<uint32_t>(std::countl_zero(p)); }); }
+#if QILIN_SPU_SSSE3
+// (Each half of a byte looked up in a table of sixteen counts.)
+QILIN_SPU_INLINE SpuReg cntb(const SpuReg& x) {
+    const __m128i counts = _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4), low = _mm_set1_epi8(0x0f);
+    return vec(_mm_add_epi8(_mm_shuffle_epi8(counts, _mm_and_si128(x.v, low)), _mm_shuffle_epi8(counts, _mm_and_si128(_mm_srli_epi16(x.v, 4), low))));
+}
+#else
 QILIN_SPU_BULKY SpuReg cntb(const SpuReg& x) {
     return bytes(x, x, [](uint32_t p, uint32_t) { return static_cast<uint32_t>(std::popcount(p)); });
 }
+#endif
 #endif
 QILIN_SPU_INLINE SpuReg avgb(const SpuReg& x, const SpuReg& y) {
     QILIN_SPU_VECTOR(bytes(x, y, [](uint32_t p, uint32_t q) { return (p + q + 1) >> 1; }), vec(_mm_avg_epu8(x.v, y.v)), vec(vrhaddq_u8(u8(x), u8(y))));
@@ -557,7 +679,19 @@ QILIN_SPU_INLINE SpuReg nor(const SpuReg& x, const SpuReg& y) {
 QILIN_SPU_INLINE SpuReg eqv(const SpuReg& x, const SpuReg& y) {
     QILIN_SPU_VECTOR(words(x, y, [](uint32_t p, uint32_t q) { return ~(p ^ q); }), vec(_mm_xor_si128(_mm_xor_si128(x.v, y.v), ones())), vec(vmvnq_u32(veorq_u32(x.v, y.v))));
 }
+#if QILIN_SPU_SSE2
+QILIN_SPU_INLINE SpuReg orx(const SpuReg& x) {
+    const __m128i two = _mm_or_si128(x.v, _mm_shuffle_epi32(x.v, _MM_SHUFFLE(3, 2, 3, 2)));
+    return vec(_mm_and_si128(_mm_or_si128(two, _mm_shuffle_epi32(two, _MM_SHUFFLE(1, 1, 1, 1))), _mm_setr_epi32(-1, 0, 0, 0)));
+}
+#elif QILIN_SPU_NEON
+QILIN_SPU_INLINE SpuReg orx(const SpuReg& x) {
+    const uint32x4_t two = vorrq_u32(x.v, vextq_u32(x.v, x.v, 2));
+    return vec(vandq_u32(vorrq_u32(two, vdupq_laneq_u32(two, 1)), uint32x4_t{0xffffffffu, 0, 0, 0}));
+}
+#else
 QILIN_SPU_INLINE SpuReg orx(const SpuReg& x) { return {{x.w[0] | x.w[1] | x.w[2] | x.w[3], 0, 0, 0}}; }
+#endif
 // selb: each bit from b where the mask c is set, from a where it is clear.
 QILIN_SPU_INLINE SpuReg selb(const SpuReg& x, const SpuReg& y, const SpuReg& c) {
 #if QILIN_SPU_SSE2
@@ -603,6 +737,11 @@ QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c)
     const __m128i from_b = _mm_shuffle_epi8(y.v, _mm_adds_epu8(_mm_xor_si128(index, _mm_set1_epi8(0x10)), _mm_set1_epi8(0x70)));
     return vec(_mm_or_si128(_mm_or_si128(from_a, from_b), shufb_constants(c)));
 }
+// By a control the lifter knows to be all picks (every byte below 32): no constants to put in, no saturating.
+QILIN_SPU_INLINE SpuReg shufb_picks(const SpuReg& x, const SpuReg& y, const SpuReg& c) {
+    const __m128i index = _mm_xor_si128(c.v, _mm_set1_epi8(0x03));
+    return vec(_mm_or_si128(_mm_shuffle_epi8(x.v, _mm_add_epi8(index, _mm_set1_epi8(0x70))), _mm_shuffle_epi8(y.v, _mm_sub_epi8(index, _mm_set1_epi8(0x10)))));
+}
 // Both input banks name the same bytes. pshufb already ignores bits 4 to 6.
 QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) {
     const __m128i index = _mm_xor_si128(c.v, _mm_set1_epi8(0x03));
@@ -619,13 +758,72 @@ QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c)
     const uint8x16x2_t both = {{u8(x), u8(y)}};
     return vec(vqtbx2q_u8(shufb_constants(c), both, index));
 }
+QILIN_SPU_INLINE SpuReg shufb_picks(const SpuReg& x, const SpuReg& y, const SpuReg& c) {
+    const uint8x16x2_t both = {{u8(x), u8(y)}};
+    return vec(vqtbl2q_u8(both, veorq_u8(u8(c), vdupq_n_u8(0x03))));
+}
 QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) {
     const uint8x16_t index = veorq_u8(vandq_u8(u8(c), vdupq_n_u8(0x8f)), vdupq_n_u8(0x03));
     return vec(vqtbx1q_u8(shufb_constants(c), u8(x), index));
 }
 #else
 QILIN_SPU_INLINE SpuReg shufb(const SpuReg& x, const SpuReg& y, const SpuReg& c) { return shufb_words(x, y, c); }
+QILIN_SPU_INLINE SpuReg shufb_picks(const SpuReg& x, const SpuReg& y, const SpuReg& c) { return shufb_words(x, y, c); }
 QILIN_SPU_INLINE SpuReg shufb_same(const SpuReg& x, const SpuReg& c) { return shufb_words(x, x, c); }
+#endif
+
+// shufb by a control the lifter knows (its four words), each byte's pick a constant: the host's own shuffle for it, which
+// the compiler chooses (an interleave, a word shuffle, one byte shuffle), where the general form is a dozen instructions.
+#if QILIN_SPU_HOST_VECTOR && (defined(__GNUC__) || defined(__clang__))
+struct KnownShuffle {
+    // Of the two operands side by side, the host byte each host byte takes; and of that result beside `constants`, likewise.
+    std::array<int, 16> pick{}, keep{};
+    std::array<uint8_t, 16> constants{};
+    bool any_constant = false, any_pick = false;
+};
+constexpr KnownShuffle known_shuffle(std::array<uint32_t, 4> control) {
+    KnownShuffle k;
+    for (unsigned h = 0; h < 16; ++h) {
+        const unsigned j = h ^ 3u;  // (SPU byte j is host byte j ^ 3)
+        const uint32_t c = (control[j >> 2] >> (24 - 8 * (j & 3u))) & 0xffu;
+        const int place = static_cast<int>(h);
+        if (c >= 0x80u) {
+            k.any_constant = true;
+            k.constants[h] = static_cast<uint8_t>(c < 0xc0u ? 0x00u : c < 0xe0u ? 0xffu : 0x80u);
+            k.pick[h] = place;
+            k.keep[h] = 16 + place;
+        } else {
+            k.any_pick = true;
+            k.pick[h] = static_cast<int>((c & 0x10u) + ((c & 0x0fu) ^ 3u));
+            k.keep[h] = place;
+        }
+    }
+    return k;
+}
+using HostBytes [[gnu::vector_size(16)]] = unsigned char;
+template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3, size_t... h>
+QILIN_SPU_INLINE SpuReg shuffle_known(const SpuReg& x, const SpuReg& y, std::index_sequence<h...>) {
+    constexpr KnownShuffle k = known_shuffle({c0, c1, c2, c3});
+    constexpr HostBytes constants = {k.constants[h]...};
+    HostBytes result = constants;
+    if constexpr (k.any_pick) {
+        result = __builtin_shufflevector(reinterpret_cast<HostBytes>(x.v), reinterpret_cast<HostBytes>(y.v), k.pick[h]...);
+        if constexpr (k.any_constant) result = __builtin_shufflevector(result, constants, k.keep[h]...);
+    }
+    SpuReg r;
+    r.v = reinterpret_cast<decltype(r.v)>(result);
+    return r;
+}
+template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3>
+QILIN_SPU_INLINE SpuReg shuffle(const SpuReg& x, const SpuReg& y) {
+    return shuffle_known<c0, c1, c2, c3>(x, y, std::make_index_sequence<16>{});
+}
+#else
+// (MSVC folds the general form's arithmetic on the control; what is left are the two byte shuffles.)
+template <uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3>
+QILIN_SPU_INLINE SpuReg shuffle(const SpuReg& x, const SpuReg& y) {
+    return shufb(x, y, quad(c0, c1, c2, c3));
+}
 #endif
 
 // ---- shifts and rotates of elements ----
@@ -913,6 +1111,60 @@ QILIN_SPU_INLINE SpuReg insertion_mask(uint32_t address, unsigned size) {
     return vec(vld1q_u32(m.data()));
 #else
     return {{m[0], m[1], m[2], m[3]}};
+#endif
+}
+
+// shufb by such a mask, known by the lifter to be one: `value`'s preferred element put into `quad` at `address`'s place. The
+// element in every place, and a select by a table's mask, where a shufb by any control is a dozen instructions.
+// (insertion_select is worked out where the cbd or its like stands, whose address registers may change before the shufb.)
+inline constexpr auto kInsertionSelects = [] {
+    std::array<std::array<std::array<uint32_t, 4>, 16>, 4> selects{};
+    for (unsigned k = 0; k < 4; ++k)
+        for (unsigned address = 0; address < 16; ++address)
+            for (unsigned b = 0; b < 16; ++b)
+                if (b >> k == address >> k) selects[k][address][b >> 2] |= 0xffu << (24 - 8 * (b & 3));
+    return selects;
+}();
+QILIN_SPU_INLINE SpuReg insertion_select(uint32_t address, unsigned size) {
+    const std::array<uint32_t, 4>& m = kInsertionSelects[size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3][address & 0xfu];
+#if QILIN_SPU_SSE2
+    return vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(m.data())));
+#elif QILIN_SPU_NEON
+    return vec(vld1q_u32(m.data()));
+#else
+    return {{m[0], m[1], m[2], m[3]}};
+#endif
+}
+template <unsigned size>
+QILIN_SPU_INLINE SpuReg every_element(const SpuReg& value) {
+    static_assert(size == 1 || size == 2 || size == 4 || size == 8);
+#if QILIN_SPU_SSE2
+    if constexpr (size == 8) return vec(_mm_shuffle_epi32(value.v, _MM_SHUFFLE(1, 0, 1, 0)));
+    else if constexpr (size == 4) return vec(_mm_shuffle_epi32(value.v, 0));
+    else if constexpr (size == 2) return vec(_mm_shuffle_epi32(_mm_shufflelo_epi16(value.v, 0), 0));
+#if QILIN_SPU_SSSE3
+    else return vec(_mm_shuffle_epi8(value.v, _mm_setzero_si128()));
+#else
+    else return splat((value.w[0] & 0xffu) * 0x01010101u);
+#endif
+#elif QILIN_SPU_NEON
+    if constexpr (size == 8) return vec(vreinterpretq_u32_u64(vdupq_laneq_u64(vreinterpretq_u64_u32(value.v), 0)));
+    else if constexpr (size == 4) return vec(vdupq_laneq_u32(value.v, 0));
+    else if constexpr (size == 2) return vec(vdupq_laneq_u16(u16(value), 0));
+    else return vec(vdupq_laneq_u8(u8(value), 0));
+#else
+    if constexpr (size == 8) return {{value.w[0], value.w[1], value.w[0], value.w[1]}};
+    else if constexpr (size == 4) return splat(value.w[0]);
+    else if constexpr (size == 2) return splat((value.w[0] & 0xffffu) * 0x10001u);
+    else return splat((value.w[0] & 0xffu) * 0x01010101u);
+#endif
+}
+template <unsigned size>
+QILIN_SPU_INLINE SpuReg insert(const SpuReg& value, const SpuReg& quadword, const SpuReg& select) {
+#if QILIN_SPU_SSE2 && defined(__SSE4_1__)
+    return vec(_mm_blendv_epi8(quadword.v, every_element<size>(value).v, select.v));
+#else
+    return selb(quadword, every_element<size>(value), select);
 #endif
 }
 

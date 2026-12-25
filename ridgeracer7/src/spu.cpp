@@ -41,7 +41,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <expected>
 #include <map>
 #include <memory>
@@ -70,7 +69,7 @@ namespace {
 // SPURS tasks' times (spu_report): starting them; running them is counted by program (Program).
 using Clock = std::chrono::steady_clock;
 uint64_t since_ns(Clock::time_point t) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
-std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0};
+std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0}, g_task_load_ns{0};
 
 using qilin::rt::fatal;
 using qilin::rt::kSpuLocalStore;
@@ -98,6 +97,7 @@ struct Program {
     const qilin::rt::LiftedSpuProgram* lifted = nullptr;  // null: not among the lifted (a thread of it stops the game)
     std::array<uint8_t, 52> header{};                     // the ELF header as parsed: where the two tables are
     std::vector<uint8_t> segments, sections;              // the program and section headers as parsed
+    std::vector<std::pair<uint32_t, uint32_t>> constants;  // its constant sections, from and to: the lifted code has them in it
     std::atomic<uint64_t> runs{0}, ns{0};                 // as SPURS tasks, for spu_report
     std::atomic<uint64_t> redone{0};                      // float lanes the host's unit couldn't stand in for (spu_fp.hpp's exact_lanes)
     std::atomic<uint32_t> trace_name{0};                  // its name's number in RR7_TRACE's table (0: not yet asked)
@@ -142,6 +142,8 @@ std::expected<std::shared_ptr<Program>, std::string> program_at(uint32_t address
     for (const qilin::rt::LiftedSpuProgram& lifted : spu_programs())
         if (lifted.address == address) program->lifted = &lifted;
     std::memcpy(program->header.data(), file, program->header.size());
+    for (const qilin::SpuSection& section : program->image.sections)
+        if (section.size && qilin::spu_constant_section(program->image, section)) program->constants.emplace_back(section.address, section.address + section.size);
     const Table segments = program_headers(file), sections = section_headers(file);  // (within the file: parsing checked)
     program->segments.assign(file + segments.offset, file + segments.offset + segments.bytes);
     program->sections.assign(file + sections.offset, file + sections.offset + sections.bytes);
@@ -343,6 +345,10 @@ uint32_t local(Thread& t, uint32_t address, uint32_t size, uint32_t pc) {
     return address;
 }
 void to_local(Thread& t, uint32_t address, const uint8_t* from, uint32_t size, uint32_t pc) {
+    // (The lifted code was made with the program's constants in it: spu_lift.cpp.)
+    for (const auto& [low, high] : t.program->constants)
+        if (size && address < high && low < uint64_t{address} + size)
+            fatal("SPU thread %s: a transfer of %u bytes to %05x of its memory, over its program's constants at %05x (at %05x)", t.name.c_str(), size, address, low, pc);
     qilin::rt::spu::ls_write(t.ls.data(), local(t, address, size, pc), from, size);
 }
 void from_local(Thread& t, uint32_t address, uint8_t* to, uint32_t size, uint32_t pc) { qilin::rt::spu::ls_read(t.ls.data(), local(t, address, size, pc), to, size); }
@@ -619,9 +625,18 @@ void finish(Thread& t, uint32_t cause, uint32_t status) {
     }
 }
 
+void prepare(Thread& t);
+
 void run_thread(std::shared_ptr<Thread> thread) {
     Thread& t = *thread;
     set_current_thread(t.id);
+    if (t.task) {
+        // A task's program is loaded here, on the thread that runs it, as an SPU loads its own after the game has gone on:
+        // the game's thread that started it needn't copy it, and the copy is in this processor's caches.
+        const Clock::time_point loading = Clock::now();
+        prepare(t);
+        g_task_load_ns.fetch_add(since_ns(loading), std::memory_order_relaxed);
+    }
     // The sound core runs every sound period (5.33 ms), on the sound's critical path: above the other threads.
     if (t.program->image.name == "bnusCoreSpu.elf") {
         qilin::host::set_audio_thread_priority(qilin::host::AudioThread::worker);
@@ -660,38 +675,46 @@ void run_thread(std::shared_ptr<Thread> thread) {
 
 // The host threads SPURS tasks run on. A task is handed to one waiting for work, or to a new one if none is (so every task
 // still starts at once, as when each had a thread of its own); a thread whose task has ended waits for the next. Making a
-// host thread costs more than many a task's whole run.
+// host thread costs more than many a task's whole run. Of those waiting, the one that waited least has the next task: its
+// processor's caches still hold what a task uses, and the processor has slept least.
 class TaskHosts {
 public:
     void run(std::shared_ptr<Thread> task) {
+        Host* waiting = nullptr;
         {
             const std::lock_guard lock(mutex_);
-            if (idle_ > 0) {
-                handed_.push_back(std::move(task));
-                --idle_;  // (that thread's: so no more tasks are handed over than there are threads waiting)
-                work_.notify_one();
-                return;
+            if (!idle_.empty()) {
+                waiting = idle_.back();
+                idle_.pop_back();  // (so no other task is handed to it)
+                waiting->task = std::move(task);
             }
+        }
+        if (waiting) {
+            // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
+            waiting->work.notify_one();
+            return;
         }
         GuestThread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
     }
 
 private:
+    struct Host {
+        std::condition_variable work;
+        std::shared_ptr<Thread> task;  // the one handed to it, until it takes it up
+    };
     void host(std::shared_ptr<Thread> task) {
+        Host self;
         for (;;) {
             run_thread(std::move(task));
             std::unique_lock lock(mutex_);
-            ++idle_;
-            work_.wait(lock, [&] { return !handed_.empty(); });
-            task = std::move(handed_.front());
-            handed_.pop_front();
+            idle_.push_back(&self);
+            self.work.wait(lock, [&] { return self.task != nullptr; });
+            task = std::move(self.task);
         }
     }
 
     std::mutex mutex_;
-    std::condition_variable work_;
-    std::deque<std::shared_ptr<Thread>> handed_;  // tasks handed over, not yet taken up
-    size_t idle_ = 0;                             // threads waiting, less the tasks handed over
+    std::vector<Host*> idle_;  // threads waiting with no task handed to them, the last to wait last
 };
 // (Never destroyed: its threads wait on it as the process ends.)
 TaskHosts& task_hosts() {
@@ -1150,7 +1173,6 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
         thread->id = g_next_thread++;
         g_threads.emplace(thread->id, thread);
     }
-    prepare(*thread);
     if (id_out) store32(id_out, setup.id);
     // (The task's record is dropped when it ends: finish.)
     task_hosts().run(std::move(thread));
@@ -1160,8 +1182,8 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
 }
 
 void spu_report() {
-    qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them)", static_cast<unsigned long long>(g_tasks_started.load()),
-                   static_cast<double>(g_task_setup_ns.load()) / 1e6);
+    qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them, %.0f ms loading them on their own threads)", static_cast<unsigned long long>(g_tasks_started.load()),
+                   static_cast<double>(g_task_setup_ns.load()) / 1e6, static_cast<double>(g_task_load_ns.load()) / 1e6);
     using ull = unsigned long long;
     struct Times {
         std::string name;

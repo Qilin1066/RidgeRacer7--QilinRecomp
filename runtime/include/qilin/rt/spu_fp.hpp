@@ -73,7 +73,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -81,8 +80,8 @@
 
 #include "qilin/rt/spu.hpp"
 
-#if QILIN_SPU_SSE2 || defined(QILIN_SPU_NEON_TEST)
-#include <immintrin.h>
+#if defined(QILIN_SPU_NEON_TEST)
+#include <immintrin.h>  // (the float unit's control register; spu.hpp has what the SSE2 helpers use)
 #endif
 #if QILIN_SPU_SSE2
 #define QILIN_SPU_HOST_SINGLE 1
@@ -727,7 +726,7 @@ inline SpuReg csflt_words(const SpuReg& a, int scale) {
         return pack(negative, negative ? uint64_t{0u - w} : uint64_t{w}, -scale);
     });
 }
-inline SpuReg cuflt(const SpuReg& a, int scale) { return words(a, [scale](uint32_t w) { return pack(false, w, -scale); }); }
+inline SpuReg cuflt_words(const SpuReg& a, int scale) { return words(a, [scale](uint32_t w) { return pack(false, w, -scale); }); }
 // The whole part of |x| * 2^scale, or 2^32 if it is that or more.
 inline uint64_t whole(const Single& x, int scale) {
     const int up = x.exponent + scale;
@@ -781,7 +780,24 @@ QILIN_SPU_INLINE SpuReg cflts(const SpuReg& a, int scale) {
     return vec(vbslq_u32(vmvnq_u32(vceqq_f32(x, x)), saturated, r));
 #endif
 }
+// (No conversion of whole numbers without a sign on SSE2: the halves apart, each exact in a single, and their sum
+// truncated once, which is the word truncated. AVX-512 has it, but no compiler here is asked for that.)
+QILIN_SPU_INLINE SpuReg cuflt(const SpuReg& a, int scale) {
+    if (float_mode() == FloatMode::whole || scale > 126) [[unlikely]]
+        return cuflt_words(a, scale);
+#if QILIN_SPU_SSE2
+    const __m128 high = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srli_epi32(a.v, 16)), _mm_set1_ps(65536.0f));
+    __m128 r = _mm_add_ps(high, _mm_cvtepi32_ps(_mm_and_si128(a.v, _mm_set1_epi32(0xffff))));
+    if (scale) r = _mm_mul_ps(r, _mm_castsi128_ps(_mm_set1_epi32((127 - scale) << 23)));
+    return vec(_mm_castps_si128(r));  // (never -0: no word is negative)
 #else
+    float32x4_t r = vcvtq_f32_u32(a.v);
+    if (scale) r = vmulq_f32(r, vreinterpretq_f32_u32(vdupq_n_u32(static_cast<uint32_t>(127 - scale) << 23)));
+    return vec(vreinterpretq_u32_f32(r));
+#endif
+}
+#else
+inline SpuReg cuflt(const SpuReg& a, int scale) { return cuflt_words(a, scale); }
 inline SpuReg csflt(const SpuReg& a, int scale) { return csflt_words(a, scale); }
 inline SpuReg cflts(const SpuReg& a, int scale) { return cflts_words(a, scale); }
 #endif
@@ -801,53 +817,104 @@ inline uint32_t interpolate32(uint32_t a, uint32_t b) {
     const uint64_t base = 0x2000u | ((b >> 10) & 0x1fffu), step = b & 0x3ffu, y = a & 0x7ffffu;
     return pack((b >> 31) != 0, (base << 19) - step * y, static_cast<int>((b >> 23) & 0xffu) - 127 - 32);
 }
-inline SpuReg fi(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return interpolate32(p, q); }); }
-
-// The base and step (as the low 23 bits of a result) for each of 32 pieces of [1, 2), for a function that falls and
-// curves upward there (2/m; 2/sqrt(m); sqrt(2)/sqrt(m)), as the top of the file says.
-template <typename G>
-inline std::array<uint32_t, 32> estimate_table(G g) {
-    std::array<uint32_t, 32> table{};
-    for (unsigned j = 0; j < 32; ++j) {
-        const double from = 1.0 + j / 32.0, to = 1.0 + (j + 1) / 32.0, middle = 1.0 + (2 * j + 1) / 64.0;
-        const double error = (g(from) + g(to)) / 2 - g(middle);  // how far the chord is above the curve at the middle
-        const double step = (g(from) - g(to)) * 2;                 // the fall over a sixteenth: what Y measures
-        // The base is the line's value where Y is 0: the start of the sixteenth this piece is in.
-        const double base = g(from) + ((j & 1) ? step / 2 : 0.0) - error / 2;
-        const uint32_t base_bits = static_cast<uint32_t>(std::floor((base - 1.0) * 8192.0 + 0.5)), step_bits = static_cast<uint32_t>(std::floor(step * 8192.0 + 0.5));
-        table[j] = (base_bits > 0x1fffu ? 0x1fffu : base_bits) << 10 | (step_bits > 0x3ffu ? 0x3ffu : step_bits);
-    }
-    return table;
+inline SpuReg fi_words(const SpuReg& a, const SpuReg& b) { return words(a, b, [](uint32_t p, uint32_t q) { return interpolate32(p, q); }); }
+#if QILIN_SPU_HOST_VECTOR
+// The same four at once. The base in 2^-32 units is 2^32 to 2^33 and the fall at most 2^29.01, so the result's top bit is
+// the base's or the one below it: base - step * Y, cut to 24 bits, from the 32-bit fraction `f` below the base's top bit,
+// (base's low bits << 19) - step * Y modulo 2^32. Where that has no borrow the result is 1.f, its fraction f's top 23 bits;
+// where it has, 2^32 less the borrow's f gives the fraction one place further down, and the exponent is one less. An
+// exponent that leaves the range (0, or 1 with a borrow) gives 0; none can pass 255.
+QILIN_SPU_INLINE SpuReg fi(const SpuReg& a, const SpuReg& b) {
+#if QILIN_SPU_SSE2
+    const __m128i low = _mm_slli_epi32(_mm_and_si128(b.v, _mm_set1_epi32(0x007ffc00)), 9);
+    // step * Y, 10 bits by 19: Y's low 16 bits and its high 3 apart, each product within a word.
+    const __m128i step = _mm_and_si128(b.v, _mm_set1_epi32(0x3ff)), y = _mm_and_si128(a.v, _mm_set1_epi32(0x7ffff));
+    const __m128i low_product = _mm_or_si128(_mm_mullo_epi16(step, y), _mm_slli_epi32(_mm_mulhi_epu16(step, y), 16));
+    const __m128i fall = _mm_add_epi32(low_product, _mm_slli_epi32(_mm_mullo_epi16(step, _mm_srli_epi32(y, 16)), 16));
+    // (Both below 2^32, the base's part a multiple of 2^19 below it: compared without their signs.)
+    const __m128i flip = _mm_set1_epi32(INT32_MIN), f = _mm_sub_epi32(low, fall);
+    const __m128i borrow = _mm_cmpgt_epi32(_mm_xor_si128(fall, flip), _mm_xor_si128(low, flip));
+    const __m128i exponent = _mm_add_epi32(_mm_and_si128(_mm_srli_epi32(b.v, 23), _mm_set1_epi32(0xff)), borrow);
+    const __m128i fraction = _mm_or_si128(_mm_andnot_si128(borrow, _mm_srli_epi32(f, 9)), _mm_and_si128(borrow, _mm_and_si128(_mm_srli_epi32(f, 8), _mm_set1_epi32(0x7fffff))));
+    const __m128i number = _mm_or_si128(_mm_or_si128(_mm_and_si128(b.v, flip), _mm_slli_epi32(exponent, 23)), fraction);
+    return vec(_mm_and_si128(number, _mm_cmpgt_epi32(exponent, _mm_setzero_si128())));
+#else
+    const uint32x4_t low = vshlq_n_u32(vandq_u32(b.v, vdupq_n_u32(0x007ffc00u)), 9);
+    const uint32x4_t fall = vmulq_u32(vandq_u32(b.v, vdupq_n_u32(0x3ffu)), vandq_u32(a.v, vdupq_n_u32(0x7ffffu)));
+    const uint32x4_t f = vsubq_u32(low, fall), borrow = vcgtq_u32(fall, low);
+    const uint32x4_t exponent = vaddq_u32(vandq_u32(vshrq_n_u32(b.v, 23), vdupq_n_u32(0xffu)), borrow);
+    const uint32x4_t fraction = vbslq_u32(borrow, vandq_u32(vshrq_n_u32(f, 8), vdupq_n_u32(0x7fffffu)), vshrq_n_u32(f, 9));
+    const uint32x4_t number = vorrq_u32(vorrq_u32(vandq_u32(b.v, vdupq_n_u32(0x80000000u)), vshlq_n_u32(exponent, 23)), fraction);
+    return vec(vandq_u32(number, vcgtq_s32(vreinterpretq_s32_u32(exponent), vdupq_n_s32(0))));
+#endif
 }
+#else
+inline SpuReg fi(const SpuReg& a, const SpuReg& b) { return fi_words(a, b); }
+#endif
+
+// The base and step (as the low 23 bits of a result) for each of 32 pieces of [1, 2), as the top of the file says, written
+// out: worked out at run time, each lookup went through the test of a table made at first use, for each of the four words
+// apart. (The differential test, run.cpp, works them out from their functions and holds these to them.) The root's by the exponent's lowest bit and the fraction's top five, as they lie in the word: an
+// even exponent's (an odd power of two: sqrt(2)/sqrt(m)), then an odd one's (2/sqrt(m)).
+inline constexpr std::array<uint32_t, 32> kReciprocalTable{
+    0x7ffbe1, 0x7f87a7, 0x70ef71, 0x708b40, 0x638b13, 0x633aea, 0x5792c4, 0x574aa0,
+    0x4cca7f, 0x4c8e61, 0x430a45, 0x42d62a, 0x3a2e12, 0x39fdfb, 0x3215e5, 0x31edd1,
+    0x2aa9be, 0x2a85ac, 0x23d59b, 0x23b58b, 0x1d897c, 0x1d6d6e, 0x17b561, 0x179954,
+    0x124949, 0x12313d, 0x0d3d32, 0x0d2928, 0x08891e, 0x087515, 0x04210c, 0x041104,
+};
+inline constexpr std::array<uint32_t, 64> kReciprocalRootTable{
+    0x350562, 0x34e552, 0x2f9d43, 0x2f8136, 0x2aa929, 0x2a911d, 0x261d12, 0x260908,
+    0x21e8fe, 0x21d4f5, 0x1e00ed, 0x1df0e4, 0x1a60dd, 0x1a50d6, 0x16fccf, 0x16ecc8,
+    0x13ccc2, 0x13c0bc, 0x10d0b7, 0x10c4b1, 0x0e00ac, 0x0df8a7, 0x0b58a3, 0x0b509f,
+    0x08d49a, 0x08cc96, 0x067492, 0x066c8f, 0x04348b, 0x042c88, 0x020c85, 0x020482,
+    0x7ffdf4, 0x7fd1de, 0x7859c9, 0x7835b6, 0x7159a4, 0x713994, 0x6aed84, 0x6acd75,
+    0x64f968, 0x64dd5b, 0x5f754f, 0x5f5d43, 0x5a5138, 0x5a3d2e, 0x558524, 0x55711b,
+    0x510512, 0x50f50a, 0x4ccd02, 0x4cbcfb, 0x48d0f4, 0x48c4ed, 0x4510e6, 0x4504e0,
+    0x4184da, 0x4178d5, 0x3e28cf, 0x3e1cca, 0x3af4c5, 0x3aecc0, 0x37e8bc, 0x37e0b7,
+};
 inline uint32_t reciprocal_estimate32(uint32_t w) {
-    static const std::array<uint32_t, 32> table = [] {
-        const NearestMode nearest;
-        return estimate_table([](double m) { return 2.0 / m; });
-    }();
     const uint32_t sign = w & 0x80000000u, exponent = (w >> 23) & 0xffu;
     if (exponent == 0) return sign | 0x7fffffffu;  // 1/0: the largest there is
     if (exponent >= 253) return 0;                 // too small to hold
-    return sign | ((253 - exponent) << 23) | table[(w >> 18) & 31u];
+    return sign | ((253 - exponent) << 23) | kReciprocalTable[(w >> 18) & 31u];
 }
 inline uint32_t reciprocal_root_estimate32(uint32_t w) {
-    static const std::array<uint32_t, 32> even = [] {
-        const NearestMode nearest;
-        return estimate_table([](double m) { return 2.0 / std::sqrt(m); });
-    }();
-    static const std::array<uint32_t, 32> odd = [] {
-        const NearestMode nearest;
-        return estimate_table([](double m) { return std::sqrt(2.0) / std::sqrt(m); });
-    }();
     const uint32_t exponent = (w >> 23) & 0xffu;
     if (exponent == 0) return 0x7fffffffu;
     // x = m * 2^e. With e even, 1/sqrt(x) = (2/sqrt(m)) * 2^(-e/2 - 1); with e odd, (sqrt(2)/sqrt(m)) * 2^(-(e-1)/2 - 1).
     const int e = static_cast<int>(exponent) - 127;
-    const bool is_odd = (e & 1) != 0;
-    const int half = (is_odd ? e - 1 : e) / 2;
-    return (static_cast<uint32_t>(126 - half) << 23) | (is_odd ? odd : even)[(w >> 18) & 31u];
+    const int half = ((e & 1) ? e - 1 : e) / 2;
+    return (static_cast<uint32_t>(126 - half) << 23) | kReciprocalRootTable[(w >> 18) & 63u];
 }
-inline SpuReg frest(const SpuReg& a) { return words(a, [](uint32_t w) { return reciprocal_estimate32(w); }); }
-inline SpuReg frsqest(const SpuReg& a) { return words(a, [](uint32_t w) { return reciprocal_root_estimate32(w); }); }
+#if QILIN_SPU_SSE2
+// The table's entry for each word's fraction (and exponent's lowest bit) top bits.
+template <size_t n>
+QILIN_SPU_INLINE __m128i estimates(const std::array<uint32_t, n>& table, __m128i w) {
+    const __m128i index = _mm_and_si128(_mm_srli_epi32(w, 18), _mm_set1_epi32(static_cast<int>(n - 1)));
+    const uint64_t low = static_cast<uint64_t>(_mm_cvtsi128_si64(index)), high = static_cast<uint64_t>(_mm_cvtsi128_si64(_mm_unpackhi_epi64(index, index)));
+    const auto entry = [&](uint64_t i) { return _mm_cvtsi32_si128(static_cast<int>(table[static_cast<uint32_t>(i)])); };
+    return _mm_unpacklo_epi64(_mm_unpacklo_epi32(entry(low), entry(low >> 32)), _mm_unpacklo_epi32(entry(high), entry(high >> 32)));
+}
+QILIN_SPU_INLINE SpuReg frest(const SpuReg& a) {
+    const __m128i e = _mm_and_si128(_mm_srli_epi32(a.v, 23), _mm_set1_epi32(0xff)), sign = _mm_and_si128(a.v, _mm_set1_epi32(INT32_MIN));
+    const __m128i normal = _mm_or_si128(_mm_or_si128(sign, _mm_slli_epi32(_mm_sub_epi32(_mm_set1_epi32(253), e), 23)), estimates(kReciprocalTable, a.v));
+    const __m128i zero = _mm_cmpeq_epi32(e, _mm_setzero_si128()), small = _mm_cmpgt_epi32(e, _mm_set1_epi32(252));
+    return vec(_mm_or_si128(_mm_andnot_si128(_mm_or_si128(zero, small), normal), _mm_and_si128(zero, _mm_or_si128(sign, _mm_set1_epi32(INT32_MAX)))));
+}
+QILIN_SPU_INLINE SpuReg frsqest(const SpuReg& a) {
+    const __m128i e = _mm_and_si128(_mm_srli_epi32(a.v, 23), _mm_set1_epi32(0xff)), half = _mm_srai_epi32(_mm_sub_epi32(e, _mm_set1_epi32(127)), 1);
+    const __m128i normal = _mm_or_si128(_mm_slli_epi32(_mm_sub_epi32(_mm_set1_epi32(126), half), 23), estimates(kReciprocalRootTable, a.v));
+    const __m128i zero = _mm_cmpeq_epi32(e, _mm_setzero_si128());
+    return vec(_mm_or_si128(_mm_andnot_si128(zero, normal), _mm_and_si128(zero, _mm_set1_epi32(INT32_MAX))));
+}
+#else
+QILIN_SPU_INLINE SpuReg frest(const SpuReg& a) {
+    return {{reciprocal_estimate32(a.w[0]), reciprocal_estimate32(a.w[1]), reciprocal_estimate32(a.w[2]), reciprocal_estimate32(a.w[3])}};
+}
+QILIN_SPU_INLINE SpuReg frsqest(const SpuReg& a) {
+    return {{reciprocal_root_estimate32(a.w[0]), reciprocal_root_estimate32(a.w[1]), reciprocal_root_estimate32(a.w[2]), reciprocal_root_estimate32(a.w[3])}};
+}
+#endif
 
 // ---- double precision: two to a register ----
 inline constexpr uint64_t kDefaultNan64 = 0x7ff8000000000000ull;
@@ -905,5 +972,116 @@ inline SpuReg frds(const SpuReg& a) {
     }
     return r;
 }
+
+// ---- a block's double-precision instructions together (recomp/src/spu_lift.cpp, DoubleGroup) ----
+// Each of the instructions above sets the float unit to round to nearest for itself and puts it back, its operands and its
+// result pinned a word at a time: dozens of cycles around one sum (the sound core's reverb has forty of them in the loop
+// that steps its twiddle factors). The lifter puts a block's into functions of their own, never inlined: the float unit set
+// once (DoubleMode), the inputs read after that and the outputs written before it is put back (pinned_in, pinned_out:
+// volatile, so that no compiler moves the arithmetic between them out from under the mode), and the sums and products
+// between them the host's own. The results are the ones above, bit for bit: a denormal operand is a zero of its sign (by
+// the float unit on x86-64, by hand on ARM64, whose flush would take the results too), a denormal result is kept, and a
+// NaN is the default one: the host's NaNs, whichever they are, go through as NaNs and are made the default at the outputs.
+#if QILIN_SPU_HOST_SINGLE
+struct DoubleMode {
+#if QILIN_SPU_SSE2 || defined(QILIN_SPU_NEON_TEST)
+    static constexpr FloatControl kWanted = QILIN_SPU_SSE2 ? 0x0040u : 0u;  // (operands' denormals zero, results' kept)
+#else
+    static constexpr FloatControl kWanted = 0;
+#endif
+    FloatControl saved;
+    DoubleMode() : saved(float_control()) { set_float_control((saved & ~kSingleMask) | kWanted); }
+    ~DoubleMode() { set_float_control(saved); }
+    DoubleMode(const DoubleMode&) = delete;
+    DoubleMode& operator=(const DoubleMode&) = delete;
+};
+#else
+struct DoubleMode {
+    DoubleMode() {}
+    DoubleMode(const DoubleMode&) = delete;
+    DoubleMode& operator=(const DoubleMode&) = delete;
+};
+#endif
+QILIN_SPU_INLINE SpuReg pinned_in(const SpuReg& from) {
+    SpuReg r;
+#if QILIN_SPU_HOST_VECTOR && (defined(__GNUC__) || defined(__clang__))
+    r.v = *const_cast<const volatile decltype(r.v)*>(&from.v);
+#else
+    for (unsigned i = 0; i < 4; ++i) r.w[i] = *const_cast<const volatile uint32_t*>(&from.w[i]);
+#endif
+    return r;
+}
+QILIN_SPU_INLINE void pinned_out(SpuReg& to, const SpuReg& value) {
+#if QILIN_SPU_HOST_VECTOR && (defined(__GNUC__) || defined(__clang__))
+    *const_cast<volatile decltype(to.v)*>(&to.v) = value.v;
+#else
+    for (unsigned i = 0; i < 4; ++i) *const_cast<volatile uint32_t*>(&to.w[i]) = value.w[i];
+#endif
+}
+#if QILIN_SPU_SSE2
+// (A register's two doubles are its words' pairs, the first the higher: the host has them the other way round.)
+QILIN_SPU_INLINE __m128d to_doubles(const SpuReg& x) { return _mm_castsi128_pd(_mm_shuffle_epi32(x.v, _MM_SHUFFLE(2, 3, 0, 1))); }
+QILIN_SPU_INLINE __m128d doubles_add(__m128d x, __m128d y) { return _mm_add_pd(x, y); }
+QILIN_SPU_INLINE __m128d doubles_subtract(__m128d x, __m128d y) { return _mm_sub_pd(x, y); }
+QILIN_SPU_INLINE __m128d doubles_multiply(__m128d x, __m128d y) { return _mm_mul_pd(x, y); }
+QILIN_SPU_INLINE __m128d singles_to_doubles(const SpuReg& x) { return _mm_cvtps_pd(_mm_castsi128_ps(_mm_shuffle_epi32(x.v, _MM_SHUFFLE(2, 0, 2, 0)))); }
+QILIN_SPU_INLINE __m128 doubles_to_singles(__m128d x) { return _mm_cvtpd_ps(x); }
+QILIN_SPU_INLINE SpuReg doubles_result(__m128d r) {
+    const __m128d nan = _mm_cmpunord_pd(r, r), kept = _mm_or_pd(_mm_andnot_pd(nan, r), _mm_and_pd(nan, _mm_castsi128_pd(_mm_set1_epi64x(int64_t{0x7ff8} << 48))));
+    return vec(_mm_shuffle_epi32(_mm_castpd_si128(kept), _MM_SHUFFLE(2, 3, 0, 1)));
+}
+QILIN_SPU_INLINE SpuReg singles_result(__m128 r) {
+    const __m128 nan = _mm_cmpunord_ps(r, r), kept = _mm_or_ps(_mm_andnot_ps(nan, r), _mm_and_ps(nan, _mm_castsi128_ps(_mm_set1_epi32(0x7fc00000))));
+    return vec(_mm_castps_si128(_mm_unpacklo_ps(kept, _mm_setzero_ps())));
+}
+#elif QILIN_SPU_NEON && QILIN_SPU_HOST_SINGLE
+QILIN_SPU_INLINE float64x2_t flushed(float64x2_t x) {
+    const uint64x2_t bits = vreinterpretq_u64_f64(x);
+    return vreinterpretq_f64_u64(vandq_u64(bits, vorrq_u64(vtstq_u64(bits, vdupq_n_u64(uint64_t{0x7ff} << 52)), vdupq_n_u64(uint64_t{1} << 63))));
+}
+QILIN_SPU_INLINE float64x2_t to_doubles(const SpuReg& x) { return vreinterpretq_f64_u32(vrev64q_u32(x.v)); }
+QILIN_SPU_INLINE float64x2_t doubles_add(float64x2_t x, float64x2_t y) { return vaddq_f64(flushed(x), flushed(y)); }
+QILIN_SPU_INLINE float64x2_t doubles_subtract(float64x2_t x, float64x2_t y) { return vsubq_f64(flushed(x), flushed(y)); }
+QILIN_SPU_INLINE float64x2_t doubles_multiply(float64x2_t x, float64x2_t y) { return vmulq_f64(flushed(x), flushed(y)); }
+QILIN_SPU_INLINE float64x2_t singles_to_doubles(const SpuReg& x) {
+    const uint32x4_t bits = vandq_u32(x.v, vorrq_u32(vtstq_u32(x.v, vdupq_n_u32(0x7f800000u)), vdupq_n_u32(0x80000000u)));
+    return vcvt_f64_f32(vget_low_f32(vreinterpretq_f32_u32(vuzp1q_u32(bits, bits))));
+}
+QILIN_SPU_INLINE float32x4_t doubles_to_singles(float64x2_t x) { return vcombine_f32(vcvt_f32_f64(flushed(x)), vdup_n_f32(0.0f)); }
+QILIN_SPU_INLINE SpuReg doubles_result(float64x2_t r) {
+    const uint64x2_t bits = vbslq_u64(vceqq_f64(r, r), vreinterpretq_u64_f64(r), vdupq_n_u64(kDefaultNan64));
+    return vec(vrev64q_u32(vreinterpretq_u32_u64(bits)));
+}
+QILIN_SPU_INLINE SpuReg singles_result(float32x4_t r) {
+    const uint32x4_t bits = vbslq_u32(vceqq_f32(r, r), vreinterpretq_u32_f32(r), vdupq_n_u32(0x7fc00000u));
+    return vec(vzip1q_u32(bits, vdupq_n_u32(0)));
+}
+#else
+struct TwoDoubles {
+    double of[2];
+};
+struct TwoSingles {
+    float of[2];
+};
+inline double flushed(double x) { return operand64(std::bit_cast<uint64_t>(x)); }
+inline TwoDoubles to_doubles(const SpuReg& x) { return {{std::bit_cast<double>(pair(x, 0)), std::bit_cast<double>(pair(x, 1))}}; }
+inline TwoDoubles doubles_add(TwoDoubles x, TwoDoubles y) { return {{flushed(x.of[0]) + flushed(y.of[0]), flushed(x.of[1]) + flushed(y.of[1])}}; }
+inline TwoDoubles doubles_subtract(TwoDoubles x, TwoDoubles y) { return {{flushed(x.of[0]) - flushed(y.of[0]), flushed(x.of[1]) - flushed(y.of[1])}}; }
+inline TwoDoubles doubles_multiply(TwoDoubles x, TwoDoubles y) { return {{flushed(x.of[0]) * flushed(y.of[0]), flushed(x.of[1]) * flushed(y.of[1])}}; }
+inline TwoDoubles singles_to_doubles(const SpuReg& x) {
+    const auto one = [](uint32_t w) { return static_cast<double>(std::bit_cast<float>((w & 0x7f800000u) ? w : w & 0x80000000u)); };
+    return {{one(x.w[0]), one(x.w[2])}};
+}
+inline TwoSingles doubles_to_singles(TwoDoubles x) { return {{static_cast<float>(flushed(x.of[0])), static_cast<float>(flushed(x.of[1]))}}; }
+inline SpuReg doubles_result(TwoDoubles r) {
+    const auto bits = [](double x) { return x == x ? std::bit_cast<uint64_t>(x) : kDefaultNan64; };
+    const uint64_t first = bits(r.of[0]), second = bits(r.of[1]);
+    return {{static_cast<uint32_t>(first >> 32), static_cast<uint32_t>(first), static_cast<uint32_t>(second >> 32), static_cast<uint32_t>(second)}};
+}
+inline SpuReg singles_result(TwoSingles r) {
+    const auto bits = [](float x) { return x == x ? std::bit_cast<uint32_t>(x) : 0x7fc00000u; };
+    return {{bits(r.of[0]), 0, bits(r.of[1]), 0}};
+}
+#endif
 
 }  // namespace qilin::rt::spu

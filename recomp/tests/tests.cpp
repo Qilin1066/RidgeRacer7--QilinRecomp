@@ -199,6 +199,28 @@ void test_native_set() {
     CHECK(!rt::native_set(c) && memory == before);
 }
 
+void test_native_move() {
+    std::vector<uint8_t> memory(0x400);
+    rt::Cpu c;
+    c.mem = memory.data();
+    for (const uint32_t to : {64u, 65u, 200u, 207u})
+        for (const uint32_t from : {60u, 64u, 72u, 190u, 201u, 500u})
+            for (const uint32_t n : {0u, 1u, 8u, 33u, 130u, 400u}) {
+                for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 7 + (i >> 8));
+                const std::vector<uint8_t> before = memory;
+                c.r[3] = 0xABCD00000000ull | to, c.r[4] = 0x100000000ull | from, c.r[5] = n;
+                CHECK(rt::native_move(c) && c.r[3] == (0xABCD00000000ull | to));
+                bool right = true;
+                for (size_t i = 0; i < memory.size(); ++i) right &= memory[i] == (i >= to && i < to + n ? before[i - to + from] : before[i]);
+                CHECK(right);
+            }
+    const std::vector<uint8_t> before = memory;
+    c.r[3] = 0xFFFFFFF0u, c.r[4] = 0x40, c.r[5] = 16;  // (its end's low word is 0)
+    CHECK(!rt::native_move(c));
+    c.r[3] = 0x40, c.r[4] = 0x80, c.r[5] = 0x100000008ull;
+    CHECK(!rt::native_move(c) && memory == before);
+}
+
 void test_read_after_return() {
     const auto input = [](uint32_t at, std::vector<uint32_t> words) {
         LiftInput in;
@@ -1908,6 +1930,30 @@ void test_lift_text() {
     const std::string memory = lifted({0x80640010, 0xf821ff71, 0x94a6fffc, 0xc0240008, 0x80600010, 0x7c64282e, kBlr});
     CHECK(has(memory, "r3 = read32(m, r4, 16);") && has(memory, "write64(m, r1, -144, r1); r1 = r1 - 144ull;"));
     CHECK(has(memory, "write32(m, r6, -4, r5); r6 = r6 - 4ull;") && has(memory, "read32(m, r4, 8)") && has(memory, "read32(m, static_cast<uint32_t>(0x10ull))"));
+    // An address written from the register it was made of, where that is known (known_addresses).
+    const auto addi = [](uint32_t d, uint32_t a, int32_t k) { return 0x38000000u | (d << 21) | (a << 16) | (static_cast<uint32_t>(k) & 0xffffu); };
+    const auto x_form = [](uint32_t xo, uint32_t d, uint32_t a, uint32_t b) { return 0x7c000000u | (d << 21) | (a << 16) | (b << 11) | (xo << 1); };
+    const auto lwz = [](uint32_t d, uint32_t a, uint32_t k) { return 0x80000000u | (d << 21) | (a << 16) | k; };
+    const auto clrldi32 = [](uint32_t a, uint32_t s) { return 0x78000020u | (s << 21) | (a << 16); };
+    constexpr uint32_t kAdd = 266, kLwzx = 23, kLvx = 103, kStvx = 231;
+    CHECK(has(lifted({addi(9, 1, 272), clrldi32(10, 9), lwz(3, 10, 4), kBlr}), "r3 = read32(m, r1, 276);"));
+    CHECK(has(lifted({addi(0, 0, 880), x_form(kStvx, 21, 1, 0), kBlr}), "vmx::stvx(m, r1, 880, v21);"));      // li r0,880; stvx v21,r1,r0
+    CHECK(has(lifted({addi(9, 1, 40), x_form(kLvx, 0, 0, 9), kBlr}), "vmx::lvx_reg(m, static_cast<uint32_t>(r9))"));  // 40 is no multiple of 16
+    // r0 as rA is zero in an indexed access, and r0 itself in an add.
+    CHECK(has(lifted({x_form(kLwzx, 3, 0, 6), kBlr}), "r3 = read32(m, r6, 0);"));
+    const std::string sum = lifted({addi(5, 6, 8), x_form(kAdd, 0, 0, 6), clrldi32(5, 0), lwz(3, 5, 14), kBlr});  // add r0,r0,r6
+    CHECK(!has(sum, "read32(m, r6, 14)") && (has(sum, "read32(m, r0, 14)") || has(sum, "read32(m, r5, 14)")));
+    // Not where the register it was made of has changed since, nor where two ways that differ meet.
+    CHECK(has(lifted({addi(9, 4, 8), addi(4, 4, 4), lwz(3, 9, 0), kBlr}), "r3 = read32(m, r9, 0);"));
+    CHECK(has(lifted({addi(9, 4, 8), 0x2f830000, 0x419e0008, addi(9, 4, 16), lwz(3, 9, 0), kBlr}), "r3 = read32(m, r9, 0);"));  // cmpwi cr7,r3,0; beq cr7,+8
+    // A call may change any register.
+    CHECK(!has(lifted({addi(31, 4, 8), 0x480000fd, lwz(3, 31, 0), kBlr}), "read32(m, r4, 8)"));
+    // A product with a zeroed addend; not once the register is written again.
+    constexpr uint32_t kClear = 0x10000000u | (10u << 21) | (10u << 16) | (10u << 11) | 1220u;                         // vxor v10,v10,v10
+    constexpr uint32_t kProduct = 0x10000000u | (3u << 21) | (1u << 16) | (10u << 11) | (2u << 6) | 46u;               // vmaddfp v3,v1,v2,v10
+    CHECK(has(lifted({kClear, kProduct, kBlr}), "v3 = vmx::vmaddfp_zero(v1, v2);"));
+    CHECK(has(lifted({kClear, kBlr}), "v10 = vmx::zero();") && has(lifted({0x1140038c, kBlr}), "v10 = vmx::zero();"));  // vspltisw v10,0
+    CHECK(has(lifted({kClear, x_form(kLvx, 10, 0, 4), kProduct, kBlr}), "v3 = vmx::vmaddfp(v1, v2, v10);"));
     // Rotates: a shift where nothing that came round is kept (slwi, srwi, clrlwi; sldi, srdi, clrldi), else a rotate.
     const std::string words = lifted({0x5464103a, 0x5465f0be, 0x546604fe, 0x5467801e, 0x5468f03e, kBlr});
     CHECK(has(words, "r4 = (r3 << 2) & 0xFFFFFFFCull;") && has(words, "r6 = r3 & 0x1FFFull;"));
@@ -1990,6 +2036,7 @@ int main(int argc, char** argv) {
     test_lift_dataflow();
     test_native_copy();
     test_native_set();
+    test_native_move();
     test_read_after_return();
     test_sha256();
     test_ppu();

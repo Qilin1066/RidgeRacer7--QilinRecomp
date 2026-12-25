@@ -50,8 +50,9 @@ struct Self {
     uint64_t file_size = 0;
 
     static bool is_self(std::span<const uint8_t> file);
-    static std::expected<Self, std::string> parse(std::span<const uint8_t> file);
-    static std::expected<Self, std::string> load(const std::filesystem::path& path);
+    static std::expected<Self, std::string> parse(std::span<const uint8_t> file, bool hash = true);
+    // `hash` false: `sha256` left empty, for a caller that only compares the headers.
+    static std::expected<Self, std::string> load(const std::filesystem::path& path, bool hash = true);
 };
 
 // "crt0:p102002crt1:p102002...": the SDK's stamps, run together.

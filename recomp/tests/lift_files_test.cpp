@@ -104,13 +104,42 @@ void test_split() {
     CHECK(split_lifted(std::vector<LiftedSize>{{0xFFFFFFF8u, 9}, {0xFFFFFFFCu, 9}}, 1, 0).size() == 2);
 }
 
+// The SPU programs' files: every program in one, in order, and no other file changed by a program that grew.
+void test_programs() {
+    CHECK(split_programs({}).empty());
+    const auto names = [](const std::vector<size_t>& bytes) {
+        std::map<std::string, std::string> files;
+        size_t next = 0;
+        for (const LiftedFile& f : split_programs(bytes)) {
+            CHECK(f.first == next && f.last > f.first);
+            size_t together = 0;
+            std::string text;
+            for (size_t i = f.first; i < f.last; ++i) together += bytes[i], text += std::to_string(bytes[i]) + " ";
+            CHECK(f.last - f.first == 1 || together <= (size_t{3} << 19));
+            files[std::to_string(f.first)] = text;
+            next = f.last;
+        }
+        CHECK(next == bytes.size());
+        return files;
+    };
+    std::vector<size_t> bytes(35, 180000);
+    bytes.insert(bytes.end(), 7, 1100000);
+    const auto before = names(bytes);
+    CHECK(before.size() == 12);
+    bytes[9] += 5000;
+    CHECK(changed(before, names(bytes)) == 1);
+    bytes[20] = 2000000;  // (larger than a file: its neighbours are split from it)
+    CHECK(names(bytes).at("20") == "2000000 ");
+}
+
 void test_declarations() {
+    const std::string kGuestFn = "#ifndef QILIN_GUEST_FN\n#define QILIN_GUEST_FN\n#endif\n";
     CHECK(declarations_for("") == "");
     CHECK(declarations_for("void fn_00010200(Cpu& c) { fn_000BFAF0(c); fn_00010200(c); call(&fn_0001022C); }") ==
-          "void fn_00010200(Cpu& c);\nvoid fn_0001022C(Cpu& c);\nvoid fn_000BFAF0(Cpu& c);\n");
+          kGuestFn + "QILIN_GUEST_FN void fn_00010200(Cpu& c);\nQILIN_GUEST_FN void fn_0001022C(Cpu& c);\nQILIN_GUEST_FN void fn_000BFAF0(Cpu& c);\n");
     // The parts a function is lifted in, other names, and what is cut off at the end.
     CHECK(declarations_for("fn_00010200_start(c); my_fn_00010200(c); fn_0001020(c); fn_0001020g(c); fn_000102") == "");
-    CHECK(declarations_for("fn_00010200") == "void fn_00010200(Cpu& c);\n");
+    CHECK(declarations_for("fn_00010200") == kGuestFn + "QILIN_GUEST_FN void fn_00010200(Cpu& c);\n");
 }
 
 // What a compiler makes of the literals spirv_definition writes: octal escapes, the closing zero of each array.
@@ -211,6 +240,7 @@ void test_parallel() {
 
 int main() {
     test_split();
+    test_programs();
     test_declarations();
     test_spirv();
     test_files();

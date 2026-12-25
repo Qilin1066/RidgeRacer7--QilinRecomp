@@ -39,10 +39,17 @@ struct LiftedFile {
 // `most_bytes` (0: any), but for a function that is larger on its own.
 std::vector<LiftedFile> split_lifted(std::span<const LiftedSize> functions, size_t most_functions, size_t most_bytes);
 
+// The files for the SPU programs, by the size of each one's text: LiftedFile's `first` and `last` are the programs'
+// numbers. The headers a program needs take a compiler as long as a small program itself, so the small ones share a
+// file: ranges of numbers, halved like the addresses above until they hold at most 1.5 MiB or one program.
+std::vector<LiftedFile> split_programs(std::span<const size_t> bytes);
+
 // "lifted_00160000.cpp"
 std::string lifted_file_name(uint32_t range);
 
-// The declaration ("void fn_00010200(Cpu& c);" and a line end) of every function `code` names, in address order.
+// The declaration ("QILIN_GUEST_FN void fn_00010200(Cpu& c);" and a line end) of every function `code` names, in address
+// order, after a definition of QILIN_GUEST_FN as nothing where cpu.hpp has none. It is how lifted functions are called: a
+// file declares its own functions too, and a definition takes the calling convention of the declaration before it.
 std::string declarations_for(std::string_view code);
 
 // Writes a file unless it already says the same: one left alone keeps its time, and a build compiles only what changed.

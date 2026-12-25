@@ -1276,7 +1276,7 @@ int cmd_lift(const Args& a) {
     std::println("not lifted, by the first instruction outside the slice:");
     for (size_t i = 0; i < reasons.size() && i < 40; ++i)
         std::println("  {:6}  {} (first at {:#x})", reasons[i].functions, reasons[i].why, reasons[i].first);
-    // The SPU programs, each lifted into a file of its own.
+    // The SPU programs, each in a namespace of its own, several of the small ones to a file (split_programs).
     const auto images = find_spu_images(elf);
     if (!images) throw Failure{images.error()};
     std::vector<std::pair<std::string, std::string>> spu_files;  // name, text
@@ -1288,6 +1288,7 @@ int cmd_lift(const Args& a) {
         struct Program {
             size_t functions = 0, lifted = 0;
             std::vector<SpuLifted> refused;  // (their code left empty)
+            bool host_loops = false;
             std::string text;
         };
         std::vector<Program> programs(images->size());
@@ -1298,13 +1299,12 @@ int cmd_lift(const Args& a) {
             if (!program) throw Failure{program.error()};
             const std::string space = std::format("spu_p{:02}", index);
             std::string own, definitions, cases;
-            bool host_loops = false;
             for (const auto& [start, f] : program->functions()) {
                 ++p.functions;
                 own += std::format("void {}(Spu& s);\n", spu_fn_name(start));
                 cases += std::format("    case 0x{:05X}u: {}(s); return;\n", start, spu_fn_name(start));
                 SpuLifted l = spu_lift(*program, f);
-                host_loops |= l.host_loops;
+                p.host_loops |= l.host_loops;
                 if (l.ok) {
                     ++p.lifted;
                     definitions += "\n" + l.code;
@@ -1316,11 +1316,10 @@ int cmd_lift(const Args& a) {
                 p.refused.push_back(std::move(l));
             }
             if (a.out)
-                p.text = std::format("// Lifted from one of the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\n{}using namespace qilin::rt;\n\n"
-                                     "namespace {} {{\n\nvoid call(Spu& s, uint32_t target, uint32_t pc);\n{}{}\n"
+                p.text = std::format("\nnamespace {} {{\n\nvoid call(Spu& s, uint32_t target, uint32_t pc);\n{}{}\n"
                                      "// The function at an address the program worked out.\nvoid call(Spu& s, uint32_t target, uint32_t pc) {{\n    switch (target) {{\n{}"
                                      "    default: s.hooks->native_call(s, target, pc);\n    }}\n}}\n\n}}  // namespace {}\n",
-                                     host_loops ? "#include \"qilin/rt/spu_loops.hpp\"\n" : "", space, own, definitions, cases, space);
+                                     space, own, definitions, cases, space);
         });
         for (size_t index = 0; index < programs.size(); ++index) {
             const SpuImage& image = (*images)[index];
@@ -1333,9 +1332,23 @@ int cmd_lift(const Args& a) {
                 if (it == spu_reasons.end()) it = spu_reasons.insert(spu_reasons.end(), Reason{l.why, 0, l.why_at});
                 ++it->functions;
             }
-            spu_files.emplace_back(space + ".cpp", std::move(p.text));
             spu_declarations += std::format("namespace {} {{ void call(Spu& s, uint32_t target, uint32_t pc); }}\n", space);
             spu_table += std::format("    {{0x{:08X}u, 0x{:X}u, 0x{:05X}u, &{}::call}},\n", image.address, image.size, image.entry, space);
+        }
+        std::vector<size_t> program_bytes;
+        for (const Program& p : programs) program_bytes.push_back(p.text.size());
+        for (const LiftedFile& file : a.out ? split_programs(program_bytes) : std::vector<LiftedFile>{}) {
+            bool host_loops = false;
+            std::string body;
+            for (size_t i = file.first; i < file.last; ++i) {
+                host_loops |= programs[i].host_loops;
+                body += programs[i].text;
+                programs[i].text = {};
+            }
+            spu_files.emplace_back(std::format("spu_p{:02}.cpp", file.first),
+                                   std::format("// Lifted from the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\n{}"
+                                               "using namespace qilin::rt;\n{}",
+                                               host_loops ? "#include \"qilin/rt/spu_loops.hpp\"\n" : "", body));
         }
         std::ranges::sort(spu_reasons, [](const Reason& x, const Reason& y) { return x.functions > y.functions; });
         std::println("SPU: {} of {} functions lifted, in {} programs", spu_lifted, spu_functions, images->size());
@@ -1380,7 +1393,7 @@ int cmd_lift(const Args& a) {
             write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" +
                                                     declarations_for(body) + body);
         }, std::min<size_t>(4, std::thread::hardware_concurrency()));
-        write("stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n\n" + stubs);
+        write("stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" + declarations_for(stubs) + "\n" + stubs);
         // Every function by address, in order, and which program they were lifted from.
         write("table.cpp", std::format("// Lifted from the game's program by qilin: do not share.\n#include \"qilin/rt/lifted.hpp\"\nusing namespace qilin::rt;\n{}\n"
                                        "namespace qilin::rt {{\nconst LiftedFunction kLiftedFunctions[] = {{\n{}}};\n"

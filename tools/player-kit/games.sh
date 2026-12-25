@@ -70,7 +70,7 @@ fill() (
 #
 # compile_memory_mb: measured, not guessed (2026-12-25, zig 0.17.1's Clang 22, the kit's cxxflags, one compile at a time,
 # every process of it together). A PPU file holds 3 MiB of C++ at most (qilin lift's split: 43 files), and the largest
-# peaked at 170 MB for x86-64 and 188 MB for ARM64; the largest SPU program (spu_p41.cpp, 1.4 MB, which no split changes)
+# peaked at 170 MB for x86-64 and 188 MB for ARM64; the largest file of SPU programs (1.5 MB)
 # at 160 and 191 MB; the translated shaders, the largest of all, at 403 MB. 700 leaves the rest for the other compilers
 # (llvm-mingw's, Apple's), -march=native and a larger file after a lifter change. The files are ranges of addresses, halved
 # until they fit, so 39.8% of the direct calls stay inside a file, where Clang can inline them (32.9% with 2 MiB a file in

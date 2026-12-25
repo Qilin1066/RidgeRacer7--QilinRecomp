@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <thread>
@@ -70,7 +71,8 @@ VertexInput vertex_input(uint8_t f);
 // places in memory), so that the keys a run made can be written down and made again by the next.
 //   0-1 the vertex program's key, 2-3 the fragment program's
 //   4   the vertex form | the fragment form << 8 | the topology's class << 16 (0 points, 1 lines, 2 triangles) | the polygon
-//       mode << 20 | a depth-stencil attachment << 24 | blending << 25 | a logic operation << 26
+//       mode << 20 | a depth-stencil attachment << 24 | blending << 25 | a logic operation << 26 | the depth clipped,
+//       not clamped << 27 | the specialised pipelines' two bits (kKeySpecial)
 //   5   the clip form's plane tests (as SET_USER_CLIP_PLANE_CONTROL: 4 bits a plane), 0 in other forms
 //   6   the colour attachment's VkFormat
 //   7   Vulkan's colour write mask
@@ -80,6 +82,11 @@ VertexInput vertex_input(uint8_t f);
 using PipelineKey = std::array<uint32_t, 16>;
 // The words a pipeline key's layout is in: bumped whenever it changes, so that keys written by another version are not read.
 inline constexpr uint32_t kPipelineKeyVersion = 1;
+// A specialised pipeline: made without what its draws have no use for (rsx_spirv.hpp's specialisation constants), the
+// alpha test where every fragment passes it, so that the GPU may test depth before the fragment program, and the wider
+// picture's arithmetic where the picture is the game's own. The same key without the bits is the general pipeline, which
+// draws the same; it stands in until the worker has made the specialised one. (Keys written before the bits are general.)
+inline constexpr uint32_t kKeyNoAlphaTest = 1u << 28, kKeyNeverWide = 1u << 29, kKeySpecial = kKeyNoAlphaTest | kKeyNeverWide;
 
 // The state a draw sets per draw rather than fixes in its pipeline, as Vulkan takes it.
 struct DynamicState {
@@ -136,9 +143,9 @@ public:
     // or the GPU can't do stops the game by name.
     PipelineKey key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,
                     VkPrimitiveTopology topology, const Rasterisation& rasterising, const std::array<uint8_t, 16>& vertex_formats) const;
-    // Its pipeline: made now if neither an earlier draw nor the worker has made it (or waited for, if the worker is making it).
+    // Its pipeline, or the general one standing in for a specialised one not made yet: made now if neither an earlier draw nor the worker has made it (or waited for, if the worker is making it).
     // (Null where the driver refused to make it: said in the log once, and the draw is to be left out.)
-    VkPipeline pipeline(const PipelineKey& key);
+    VkPipeline pipeline(const PipelineKey& wanted);
     // A texture unit's sampler, made once for each set of fields.
     VkSampler sampler(uint32_t unit, const SamplerFields& s);
     // How an attribute of this format word (SET_VERTEX_DATA_ARRAY_FORMAT) is given to the GPU (render_formats.hpp): in its own
@@ -157,7 +164,7 @@ public:
     // Waits until the worker has made every pipeline it found at the start (a development aid, for the bench).
     void wait_ahead();
     struct Counts {
-        uint64_t ahead = 0;    // pipelines made by the worker from the keys of an earlier run
+        uint64_t ahead = 0;    // pipelines made by the worker: from the keys of an earlier run, and the specialised ones
         uint64_t drawing = 0;  // made when a draw needed them
         uint64_t waited = 0;   // draws that waited for the worker
         uint64_t drawing_ns = 0;  // the time making those a draw needed took
@@ -192,11 +199,19 @@ private:
     std::unordered_map<PipelineKey, VkPipeline, WordsHash> pipelines_;
     std::unordered_set<PipelineKey, WordsHash> refused_;  // those the driver wouldn't make for a draw (under mutex_)
     PipelineKey last_key_{};                     // the last draw's key (the RSX's thread alone),
-    VkPipeline last_pipeline_ = VK_NULL_HANDLE;  // and its pipeline
+    VkPipeline last_pipeline_ = VK_NULL_HANDLE;  // and its pipeline,
+    bool standing_in_ = false;                   // whether that is the general one, for want of the specialised,
+    uint64_t special_seen_ = 0;                  // and how many of those had been made when it was looked for
 
     // The worker: the recorded keys to make, then saves when asked.
     std::vector<PipelineKey> ahead_;
     std::vector<bool> unrecorded_;  // by ahead_'s index: a built-in key the data folder's file doesn't hold
+    size_t general_ = 0;            // how many of ahead_ are general pipelines: they come first
+    std::deque<PipelineKey> special_;  // the specialised ones draws have asked for, to make (under mutex_, as the next three)
+    std::unordered_set<PipelineKey, WordsHash> special_asked_;  // every one asked for or recorded: each is made once
+    std::chrono::steady_clock::time_point last_special_{};
+    bool working_ = false;  // whether there is a worker
+    std::atomic<uint64_t> made_special_{0};
     bool ahead_done_ = false, save_asked_ = false;
     std::chrono::steady_clock::time_point retry_after_{};  // under mutex_
     std::condition_variable work_;

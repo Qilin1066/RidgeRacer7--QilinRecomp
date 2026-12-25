@@ -2,9 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <map>
 #include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "bytes.hpp"
 #include "spirv.hpp"
@@ -25,67 +32,271 @@ constexpr unsigned kVertexOutputs = 17, kNoOutput = 0x1F;  // a vertex program's
 constexpr unsigned kVertexConstants = 468;
 constexpr uint32_t kUniformVariability = 0x1006;
 
-// What the two translations share: the module, its common types, and the arithmetic on vec4s.
+// One component of a value: a component of a vector, or a scalar.
+struct Lane {
+    static constexpr uint8_t kScalar = 0xff;
+    uint32_t id = 0;
+    uint8_t c = kScalar;
+    auto operator<=>(const Lane&) const = default;
+};
+using Lanes = std::array<Lane, 4>;
+
+// Where a write is made: everywhere, nowhere, or in the components whose bool holds.
+struct Condition {
+    bool always = true, never = false;
+    std::array<uint32_t, 4> holds{};
+};
+
+// (The same program gives the same words whatever compiler built this: C++ leaves the order of a call's arguments open, so
+// no two of them write to the module; those in braces are taken in turn. ridgeracer7_shader_forms_test holds a digest.)
+//
+// What the two translations share: the module, its common types, and the arithmetic. A register is its four components,
+// each wherever it was computed: a move, a swizzle or a masked write computes nothing, an operation is written for the
+// components its mask asks for (once where several are the same), and what the driver's compiler gets is short.
 struct Common {
     Module m;
-    uint32_t f32 = 0, vec2 = 0, vec3 = 0, vec4 = 0, bvec4 = 0, i32 = 0, ivec4 = 0, b = 0;
-    uint32_t zero = 0, one = 0, zero4 = 0, one4 = 0, default_output = 0;
+    uint32_t f32 = 0, vec4 = 0, i32 = 0, b = 0;
+    Lane zero, one;
 
     Common() {
         f32 = m.type_float();
-        vec2 = m.type_vector(f32, 2);
-        vec3 = m.type_vector(f32, 3);
         vec4 = m.type_vec4();
-        bvec4 = m.type_bvec4();
         b = m.type_bool();
         i32 = m.type_int();
-        ivec4 = m.type_ivec4();
-        zero = m.constant_float(0.0f);
-        one = m.constant_float(1.0f);
-        zero4 = m.constant_vec4(0, 0, 0, 0);
-        one4 = m.constant_vec4(1, 1, 1, 1);
-        default_output = m.constant_vec4(0, 0, 0, 1);
+        zero = number(0.0f);
+        one = number(1.0f);
     }
-    uint32_t shuffle(uint32_t v, const std::array<uint8_t, 4>& s) {
-        if (s == std::array<uint8_t, 4>{0, 1, 2, 3}) return v;
-        return m.op(OpVectorShuffle, vec4, {v, v, s[0], s[1], s[2], s[3]});
+    uint32_t floats(size_t n) { return n == 1 ? f32 : m.type_vector(f32, static_cast<uint32_t>(n)); }
+    uint32_t bools(size_t n) { return n == 1 ? b : m.type_vector(b, static_cast<uint32_t>(n)); }
+    Lane number(float v) {
+        const uint32_t made = m.constant_float(v);
+        numbers_.emplace(made, v);
+        return {made};
     }
-    uint32_t splat(uint32_t scalar) { return m.op(OpCompositeConstruct, vec4, {scalar, scalar, scalar, scalar}); }
-    uint32_t x(uint32_t v) { return m.op(OpCompositeExtract, f32, {v, 0}); }
-    uint32_t xyz(uint32_t v) { return m.op(OpVectorShuffle, vec3, {v, v, 0, 1, 2}); }
-    uint32_t dot3(uint32_t a, uint32_t c) { return splat(m.op(OpDot, f32, {xyz(a), xyz(c)})); }
-    uint32_t dot4(uint32_t a, uint32_t c) { return splat(m.op(OpDot, f32, {a, c})); }
-    uint32_t add(uint32_t a, uint32_t c) { return m.op(OpFAdd, vec4, {a, c}); }
-    uint32_t mul(uint32_t a, uint32_t c) { return m.op(OpFMul, vec4, {a, c}); }
-    uint32_t glsl(uint32_t instruction, uint32_t a) { return m.ext(vec4, instruction, {a}); }
-    uint32_t glsl(uint32_t instruction, uint32_t a, uint32_t c) { return m.ext(vec4, instruction, {a, c}); }
-    uint32_t saturate(uint32_t v) { return m.ext(vec4, GlslFClamp, {v, zero4, one4}); }
-    // 1.0 where `condition` holds, 0.0 elsewhere.
-    uint32_t set_if(uint16_t comparison, uint32_t a, uint32_t c) { return m.op(OpSelect, vec4, {m.op(comparison, bvec4, {a, c}), one4, zero4}); }
-    // The condition codes' test for a condition (0 false to 7 true) on `cc`, component by component.
-    uint32_t test(unsigned cond, uint32_t cc) {
-        static constexpr uint16_t kCompare[] = {0, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFUnordNotEqual, OpFOrdGreaterThanEqual, 0};
-        if (cond == 0 || cond == 7) {
-            const uint32_t c = m.constant_bool(cond == 7);
-            return m.op(OpCompositeConstruct, bvec4, {c, c, c, c});
+    // The same number in each of n components.
+    uint32_t numbers(float v, size_t n) {
+        const std::array<Lane, 4> all{number(v), number(v), number(v), number(v)};
+        return gather(std::span(all).first(n));
+    }
+    static Lane lane(uint32_t value, size_t n, size_t i) { return n == 1 ? Lane{value} : Lane{value, static_cast<uint8_t>(i)}; }
+    static Lanes lanes_of(uint32_t vector) { return {Lane{vector, 0}, Lane{vector, 1}, Lane{vector, 2}, Lane{vector, 3}}; }
+
+    // An instruction whose result is a vector of n floats (a float for 1).
+    uint32_t op(uint16_t opcode, size_t n, std::initializer_list<uint32_t> operands) { return sized(m.op(opcode, floats(n), operands), n); }
+    uint32_t glsl(uint32_t instruction, size_t n, std::initializer_list<uint32_t> operands) { return sized(m.ext(floats(n), instruction, operands), n); }
+    uint32_t load4(uint32_t pointer) { return sized(m.load(vec4, pointer), 4); }
+
+    uint32_t scalar(const Lane& l) {
+        if (l.c == Lane::kScalar) return l.id;
+        const uint32_t r = m.op(OpCompositeExtract, f32, {l.id, l.c});
+        if (halves_.contains(l.id)) halves_.insert(r);
+        if (units_.contains(l.id)) units_.insert(r);
+        return r;
+    }
+    // These components as one value: the vector they are already, one shuffle of it or of two, or put together.
+    uint32_t gather(std::span<const Lane> lanes) {
+        const size_t n = lanes.size();
+        if (n == 1) return scalar(lanes[0]);
+        std::vector<uint32_t> roots, constants;  // the vectors they are of, and the constants among them
+        bool loose = false;                      // some are scalars computed
+        for (const Lane& l : lanes) {
+            auto& to = l.c != Lane::kScalar ? roots : constants;
+            if (l.c == Lane::kScalar && !numbers_.contains(l.id)) loose = true;
+            else if (std::ranges::find(to, l.id) == to.end()) to.push_back(l.id);
         }
-        return m.op(kCompare[cond], bvec4, {cc, zero4});
+        uint32_t r = 0;
+        if (!loose && roots.empty()) {
+            r = constant(lanes);
+        } else if (!loose && roots.size() + !constants.empty() <= 2) {
+            bool whole = constants.empty() && roots.size() == 1 && widths_.at(roots[0]) == n;
+            for (size_t i = 0; i < n; ++i) whole = whole && lanes[i].c == i;
+            if (whole) return roots[0];
+            uint32_t second = roots.back();
+            if (!constants.empty()) {
+                std::vector<Lane> all;
+                for (const uint32_t k : constants) all.push_back({k});
+                if (all.size() == 1) all.push_back(all[0]);  // (a vector has two at least)
+                second = constant(all);
+            }
+            std::vector<uint32_t> operands{roots[0], second};
+            for (const Lane& l : lanes)
+                operands.push_back(l.c == Lane::kScalar ? widths_.at(roots[0]) + static_cast<uint32_t>(std::ranges::find(constants, l.id) - constants.begin())
+                                                        : l.id == roots[0] ? l.c : widths_.at(roots[0]) + l.c);
+            r = m.op(OpVectorShuffle, floats(n), operands);
+        } else {
+            std::vector<uint32_t> parts;
+            for (const Lane& l : lanes) parts.push_back(scalar(l));
+            r = m.op(OpCompositeConstruct, floats(n), parts);
+        }
+        bool halves = true, units = true;
+        for (const Lane& l : lanes) halves = halves && half(l), units = units && unit(l);
+        if (halves) halves_.insert(r);
+        if (units) units_.insert(r);
+        return sized(r, n);
     }
-    // `value` into `var` for the components of `mask` (x = 8), and where `where` (a bvec4, or 0 for everywhere) holds.
-    void write(uint32_t var, uint32_t value, unsigned mask, uint32_t where) {
-        if (mask == 0) return;
-        const uint32_t old = m.op(OpLoad, vec4, {var});
-        uint32_t merged = value;
-        if (mask != 0xf)
-            merged = m.op(OpVectorShuffle, vec4, {old, value, (mask & 8) ? 4u : 0u, (mask & 4) ? 5u : 1u, (mask & 2) ? 6u : 2u, (mask & 1) ? 7u : 3u});
-        if (where) merged = m.op(OpSelect, vec4, {where, merged, old});
-        m.emit(OpStore, {var, merged});
+
+    // What is known of a value: every component is an fp16 number already (rounding it to one changes nothing), or lies
+    // in [0, 1] (saturating it changes nothing).
+    bool half(const Lane& l) const {
+        const auto k = numbers_.find(l.id);
+        return k != numbers_.end() ? k->second == 0.0f || k->second == 1.0f : halves_.contains(l.id);
     }
-    uint32_t make_local(uint32_t init) {
-        const uint32_t v = m.local(vec4);
-        m.emit(OpStore, {v, init});
+    bool unit(const Lane& l) const {
+        const auto k = numbers_.find(l.id);
+        return k != numbers_.end() ? k->second >= 0.0f && k->second <= 1.0f : units_.contains(l.id);
+    }
+    template <class Known>
+    static bool all(std::span<const Lane> lanes, Known known) {
+        return std::ranges::all_of(lanes, known);
+    }
+
+    // An operand: a register's components through its swizzle, then its absolute value and its negation.
+    struct Operand {
+        Lanes lane{};
+        bool abs = false, negate = false;
+    };
+    uint32_t value(const Operand& o, std::span<const Lane> lanes) {
+        const size_t n = lanes.size();
+        uint32_t v = gather(lanes);
+        const bool halves = all(lanes, [&](const Lane& l) { return half(l); });
+        const auto keep = [&](uint32_t r) {
+            if (halves) halves_.insert(r);
+            return r;
+        };
+        if (o.abs) v = keep(glsl(GlslFAbs, n, {v}));
+        if (o.negate) v = keep(op(OpFNegate, n, {v}));
         return v;
     }
+    uint32_t value(const Operand& o, size_t n) { return value(o, std::span(o.lane).first(n)); }
+    // (Its operands in an array: read one after the other.)
+    uint32_t dot(const std::array<Operand, 2>& o, size_t n) { return dot(o[0], o[1], n); }
+    uint32_t dot(const Operand& a, const Operand& c, size_t n) { return op(OpDot, 1, {value(a, n), value(c, n)}); }
+
+    // What an operation does to what is known of its operands: nothing is known of the result; it is one of the operands'
+    // numbers (or a whole number near one); it is 0 or 1.
+    enum class Result { any, among, flag };
+
+    // An operation done component by component: `f`, given the operands' values and how many components they have, for the
+    // components of `mask` (x = 8), each combination of source components computed once.
+    template <class F>
+    Lanes each(unsigned mask, std::span<const Operand> operands, Result kind, F f) {
+        std::vector<std::array<Lane, 3>> wanted;
+        std::array<size_t, 4> which{};
+        for (size_t p = 0; p < 4; ++p) {
+            if (!(mask & (8u >> p))) continue;
+            std::array<Lane, 3> from{};
+            for (size_t k = 0; k < operands.size(); ++k) from[k] = operands[k].lane[p];
+            const auto at = std::ranges::find(wanted, from);
+            which[p] = static_cast<size_t>(at - wanted.begin());
+            if (at == wanted.end()) wanted.push_back(from);
+        }
+        Lanes out{};
+        const size_t n = wanted.size();
+        if (!n) return out;
+        std::array<uint32_t, 3> values{};
+        bool halves = kind != Result::any, units = kind != Result::any;
+        for (size_t k = 0; k < operands.size(); ++k) {
+            std::vector<Lane> lanes;
+            for (const auto& from : wanted) lanes.push_back(from[k]);
+            values[k] = value(operands[k], lanes);
+            if (kind == Result::among) {
+                halves = halves && all(lanes, [&](const Lane& l) { return half(l); });
+                units = units && !operands[k].negate && all(lanes, [&](const Lane& l) { return unit(l); });
+            }
+        }
+        const uint32_t r = f(values, n);
+        if (halves) halves_.insert(r);
+        if (units) units_.insert(r);
+        for (size_t p = 0; p < 4; ++p)
+            if (mask & (8u >> p)) out[p] = lane(r, n, which[p]);
+        return out;
+    }
+    // One change (scale, saturation, rounding) to the result's components of `mask` that `needs` it: each distinct one once.
+    template <class Needs, class F>
+    void change(Lanes& result, unsigned mask, Needs needs, F f) {
+        std::vector<Lane> wanted;
+        for (size_t p = 0; p < 4; ++p)
+            if ((mask & (8u >> p)) && needs(result[p]) && std::ranges::find(wanted, result[p]) == wanted.end()) wanted.push_back(result[p]);
+        if (wanted.empty()) return;
+        const uint32_t r = f(gather(wanted), wanted.size());
+        for (size_t p = 0; p < 4; ++p)
+            if (const auto at = std::ranges::find(wanted, result[p]); (mask & (8u >> p)) && at != wanted.end())
+                result[p] = lane(r, wanted.size(), static_cast<size_t>(at - wanted.begin()));
+    }
+    void saturate(Lanes& result, unsigned mask) {
+        change(result, mask, [&](const Lane& l) { return !unit(l); }, [&](uint32_t v, size_t n) {
+            const uint32_t r = glsl(GlslFClamp, n, {v, numbers(0.0f, n), numbers(1.0f, n)});
+            units_.insert(r);
+            return r;
+        });
+    }
+    // 1.0 where the comparison holds, 0.0 elsewhere.
+    uint32_t set_if(uint16_t comparison, uint32_t a, uint32_t c, size_t n) {
+        return op(OpSelect, n, {m.op(comparison, bools(n), {a, c}), numbers(1.0f, n), numbers(0.0f, n)});
+    }
+
+    // A register: its components as they are known here. In a program with branches it also has a variable, written before
+    // a block ends (flush) and read again in one reached from several (forget).
+    struct Register {
+        Lanes lane{};
+        bool known = false, changed = false;
+        uint32_t variable = 0;
+    };
+    const Lanes& read(Register& r) {
+        if (!r.known) r.lane = lanes_of(sized(m.op(OpLoad, vec4, {r.variable}), 4)), r.known = true;
+        return r.lane;
+    }
+    // `value` into the register's components of `mask`, where the condition holds.
+    void write(Register& r, const Lanes& value_, unsigned mask, const Condition& where = {}) {
+        if (!mask || where.never) return;
+        Lanes now = mask == 0xf && where.always ? value_ : read(r);
+        std::vector<size_t> at;
+        for (size_t p = 0; p < 4; ++p)
+            if (mask & (8u >> p)) at.push_back(p);
+        if (where.always) {
+            for (const size_t p : at) now[p] = value_[p];
+        } else {
+            std::vector<Lane> then, otherwise;
+            std::vector<uint32_t> holds;
+            for (const size_t p : at) then.push_back(value_[p]), otherwise.push_back(now[p]), holds.push_back(where.holds[p]);
+            const uint32_t condition = holds.size() == 1 ? holds[0] : m.op(OpCompositeConstruct, bools(holds.size()), holds);
+            const uint32_t r2 = op(OpSelect, at.size(), {condition, gather(then), gather(otherwise)});
+            const auto both = [&](auto known) { return std::ranges::all_of(then, known) && std::ranges::all_of(otherwise, known); };
+            if (both([&](const Lane& l) { return half(l); })) halves_.insert(r2);
+            if (both([&](const Lane& l) { return unit(l); })) units_.insert(r2);
+            for (size_t i = 0; i < at.size(); ++i) now[at[i]] = lane(r2, at.size(), i);
+        }
+        r.lane = now, r.known = true, r.changed = true;
+    }
+    // The condition codes' test for a condition (0 false to 7 true) on `cc`'s components of `mask`, through the swizzle.
+    Condition test(unsigned cond, const std::array<uint8_t, 4>& swizzle, unsigned mask, Register& cc) {
+        static constexpr uint16_t kCompare[] = {0, OpFOrdLessThan, OpFOrdEqual, OpFOrdLessThanEqual, OpFOrdGreaterThan, OpFUnordNotEqual, OpFOrdGreaterThanEqual, 0};
+        Condition c;
+        if (cond == 0) c.never = true;
+        if (cond == 0 || cond == 7) return c;
+        c.always = false;
+        const Lanes& from = read(cc);
+        for (size_t p = 0; p < 4; ++p)
+            if (mask & (8u >> p)) c.holds[p] = m.op(kCompare[cond], b, {scalar(from[swizzle[p]]), zero.id});
+        return c;
+    }
+
+    uint32_t sized(uint32_t value_, size_t n) {
+        widths_[value_] = static_cast<uint32_t>(n);
+        return value_;
+    }
+    std::set<uint32_t> halves_, units_;
+
+private:
+    uint32_t constant(std::span<const Lane> lanes) {
+        const uint32_t type = floats(lanes.size());
+        const uint32_t r = lanes.size() == 2   ? m.constant_composite(type, {lanes[0].id, lanes[1].id})
+                           : lanes.size() == 3 ? m.constant_composite(type, {lanes[0].id, lanes[1].id, lanes[2].id})
+                                               : m.constant_composite(type, {lanes[0].id, lanes[1].id, lanes[2].id, lanes[3].id});
+        return sized(r, lanes.size());
+    }
+    std::map<uint32_t, uint32_t> widths_;  // how many components a value has, by its id
+    std::map<uint32_t, float> numbers_;    // the constants made, by their ids
 };
 
 // ---------------------------------------------------------------- vertex programs
@@ -114,7 +325,7 @@ public:
             if (in.index_input) refuse(std::format("instruction {} indexes its input", i));
             if (in.sca_op == kScaBra) {
                 branches = true;
-                if (in.cond_test && (in.cond_swizzle[1] != in.cond_swizzle[0] || in.cond_swizzle[2] != in.cond_swizzle[0] || in.cond_swizzle[3] != in.cond_swizzle[0]))
+                if (in.cond != 7 && in.cond != 0 && (in.cond_swizzle[1] != in.cond_swizzle[0] || in.cond_swizzle[2] != in.cond_swizzle[0] || in.cond_swizzle[3] != in.cond_swizzle[0]))
                     refuse(std::format("instruction {}: a branch on the condition codes of more than one component", i));
                 if (in.branch_target >= insns_.size()) refuse(std::format("instruction {}: a branch to {}, past the program's end", i, in.branch_target));
             }
@@ -201,41 +412,33 @@ public:
 
         const uint32_t fn = m.begin_function(m.type_void(), m.type_function(m.type_void()));
         m.label(m.id());
-        for (unsigned t = 0; t < 32; ++t) temps_[t] = make_local(zero4);
-        for (unsigned o = 0; o < 17; ++o) outputs_local_[o] = make_local(default_output);
-        cc_[0] = make_local(zero4), cc_[1] = make_local(zero4);
-        address_[0] = m.local(ivec4), address_[1] = m.local(ivec4);
-        const uint32_t izero = m.constant_int(0);
-        const uint32_t izero4 = m.constant_composite(ivec4, {izero, izero, izero, izero});
+        // Whether the picture may be wider than the game's (position): 1 unless the renderer's pipeline says it never is.
+        wide_ = m.spec_constant_bool(kWideSpecialisation, true);
 
         // The program, and its position through the viewport's conversion; the motion form runs it again on the last
         // frame's constants, from the same start.
-        const uint32_t clip = program(branches, izero, izero4);
+        const uint32_t clip = program(branches);
         if (variant_.motion) {
             m.emit(OpStore, {motion_vars_[0], clip});
-            for (unsigned t = 0; t < 32; ++t) m.emit(OpStore, {temps_[t], zero4});
-            for (unsigned o = 0; o < 17; ++o) m.emit(OpStore, {outputs_local_[o], default_output});
-            m.emit(OpStore, {cc_[0], zero4}), m.emit(OpStore, {cc_[1], zero4});
             constants_ = constants_before_;
-            m.emit(OpStore, {motion_vars_[1], program(branches, izero, izero4)});
+            m.emit(OpStore, {motion_vars_[1], program(branches)});
         }
         m.emit(OpStore, {position_, clip});
-        if (point_size_) m.emit(OpStore, {point_size_, x(m.op(OpLoad, vec4, {outputs_local_[kPointSize]}))});
+        if (point_size_) m.emit(OpStore, {point_size_, scalar(read(out_[kPointSize])[0])});
         // The clip distances: plane n's as its test has it (kept where the distance written is 0 or more): GE the distance, LT
         // its negation (*a distance of exactly 0 is then kept: a stated difference*), off 1.
         if (clip_distance_) {
             const uint32_t ptr = m.type_pointer(kStorageOutput, f32);
             const uint32_t lt = m.constant_int(1), ge = m.constant_int(2);
             for (unsigned n = 0; n < 6; ++n) {
-                const uint32_t reg = m.op(OpLoad, vec4, {outputs_local_[n < 3 ? 5 : 6]});
-                const uint32_t d = m.op(OpCompositeExtract, f32, {reg, n % 3 + 1});
+                const uint32_t d = scalar(read(out_[n < 3 ? 5 : 6])[n % 3 + 1]);
                 const uint32_t is_ge = m.op(OpIEqual, b, {clip_modes_[n], ge}), is_lt = m.op(OpIEqual, b, {clip_modes_[n], lt});
-                const uint32_t value = m.op(OpSelect, f32, {is_ge, d, m.op(OpSelect, f32, {is_lt, m.op(OpFNegate, f32, {d}), one})});
-                m.emit(OpStore, {m.op(OpAccessChain, ptr, {clip_distance_, m.constant_int(static_cast<int32_t>(n))}), value});
+                const uint32_t distance = m.op(OpSelect, f32, {is_ge, d, m.op(OpSelect, f32, {is_lt, m.op(OpFNegate, f32, {d}), one.id})});
+                m.emit(OpStore, {m.op(OpAccessChain, ptr, {clip_distance_, m.constant_int(static_cast<int32_t>(n))}), distance});
             }
         }
         for (unsigned o = 1; o < 17; ++o)
-            if (output_vars_[o]) m.emit(OpStore, {output_vars_[o], m.op(OpLoad, vec4, {outputs_local_[o]})});
+            if (output_vars_[o]) m.emit(OpStore, {output_vars_[o], gather(read(out_[o]))});
         m.emit(OpReturn, {});
         m.end_function();
         m.entry_point(kExecutionVertex, fn, "main", interface_);
@@ -250,210 +453,369 @@ public:
     }
 
 private:
-    // The program's instructions (the address registers set to 0 first), then its position as the renderer's viewport
-    // takes it: the clip position.
-    uint32_t program(bool branches, uint32_t izero, uint32_t izero4) {
-        m.emit(OpStore, {address_[0], izero4});
-        m.emit(OpStore, {address_[1], izero4});
-        if (!branches) {
-            for (const VpInsn& in : insns_) instruction(in);
-        } else {
-            // A program with branches runs as a loop round a switch on its instruction's number.
-            const uint32_t pc = m.local(i32), done = m.local(b);
-            m.emit(OpStore, {pc, izero});
-            m.emit(OpStore, {done, m.constant_bool(false)});
-            const uint32_t header = m.id(), body = m.id(), select_merge = m.id(), continue_block = m.id(), merge = m.id();
-            m.emit(OpBranch, {header});
-            m.label(header);
-            m.emit(OpLoopMerge, {merge, continue_block, kLoopControlNone});
-            m.emit(OpBranch, {body});
-            m.label(body);
-            const uint32_t pc_now = m.op(OpLoad, i32, {pc});
-            std::vector<uint32_t> cases;
-            std::vector<uint32_t> switch_operands{pc_now, select_merge};
-            for (size_t i = 0; i < insns_.size(); ++i) {
-                cases.push_back(m.id());
-                switch_operands.push_back(static_cast<uint32_t>(i));
-                switch_operands.push_back(cases.back());
-            }
-            m.emit(OpSelectionMerge, {select_merge, kSelectionControlNone});
-            m.emit(OpSwitch, switch_operands);
-            for (size_t i = 0; i < insns_.size(); ++i) {
-                m.label(cases[i]);
-                const VpInsn& in = insns_[i];
-                instruction(in);
-                const uint32_t next = m.constant_int(static_cast<int32_t>(i + 1));
-                uint32_t target = next;
-                if (in.sca_op == kScaBra) {
-                    const uint32_t jump = m.constant_int(static_cast<int32_t>(in.branch_target));
-                    if (in.cond_test) {
-                        const uint32_t cc = m.op(OpLoad, vec4, {cc_[in.cond_reg1 ? 1 : 0]});
-                        const uint32_t taken = m.op(OpCompositeExtract, b, {test(in.cond, shuffle(cc, in.cond_swizzle)), 0});
-                        target = m.op(OpSelect, i32, {taken, jump, next});
-                    } else {
-                        target = jump;
-                    }
-                }
-                m.emit(OpStore, {pc, target});
-                if (in.last && in.sca_op != kScaBra) m.emit(OpStore, {done, m.constant_bool(true)});
-                m.emit(OpBranch, {select_merge});
-            }
-            m.label(select_merge);
-            m.emit(OpBranch, {continue_block});
-            m.label(continue_block);
-            const uint32_t finished = m.op(OpLoad, b, {done});
-            m.emit(OpBranchConditional, {finished, merge, header});
-            m.label(merge);
+    // ---- The registers where the program branches: each block starts from their variables and ends writing them.
+    template <class F>
+    void every_register(F f) {
+        for (Register& r : temps_) f(r, false);
+        for (Register& r : out_) f(r, false);
+        for (Register& r : cc_) f(r, false);
+        for (Register& r : address_) f(r, true);
+    }
+    void flush() {
+        every_register([&](Register& r, bool whole_numbers) {
+            if (!r.changed) return;
+            r.changed = false;
+            const uint32_t type = whole_numbers ? m.type_ivec4() : vec4;
+            if (!r.variable) r.variable = m.local(type);
+            m.emit(OpStore, {r.variable, whole_numbers ? m.op(OpCompositeConstruct, type, {r.lane[0].id, r.lane[1].id, r.lane[2].id, r.lane[3].id}) : gather(r.lane)});
+        });
+    }
+    void forget() {
+        every_register([](Register& r, bool) { r.known = false; });
+    }
+    const Lanes& read_address(Register& r) {
+        if (!r.known) {
+            const uint32_t v = m.op(OpLoad, m.type_ivec4(), {r.variable});
+            for (uint32_t c = 0; c < 4; ++c) r.lane[c] = {m.op(OpCompositeExtract, i32, {v, c})};
+            r.known = true;
         }
-        // The position, through the viewport's conversion.
-        {
-            const uint32_t p = m.op(OpLoad, vec4, {outputs_local_[0]});
-            const uint32_t ptr = m.type_pointer(kStoragePushConstant, vec4);
-            const uint32_t xy = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {push_, m.constant_int(0)})});
-            const uint32_t z = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {push_, m.constant_int(1)})});
-            const uint32_t pw = m.op(OpCompositeExtract, f32, {p, 3});
-            const auto part = [&](uint32_t value, unsigned vi, uint32_t scale_vec, unsigned si, uint32_t offset_vec, unsigned oi) {
-                const uint32_t v = m.op(OpCompositeExtract, f32, {value, vi});
-                const uint32_t s = m.op(OpCompositeExtract, f32, {scale_vec, si}), o = m.op(OpCompositeExtract, f32, {offset_vec, oi});
-                return m.op(OpFAdd, f32, {m.op(OpFMul, f32, {v, s}), m.op(OpFMul, f32, {pw, o})});
-            };
-            // A wider picture than the game's (the renderer's widescreen): the game's 3D is drawn wider by its own
-            // projection, its 2D narrowed back by clip_z.z (1 less the factor: 0 leaves it) into the middle. 2D: w 1
-            // (within 0.001), or every vertex where clip_z.w is 2 or more (the renderer's word for the draw); but a corner of
-            // the picture stays one where clip_z.w is 1 or 3 (a quad over the whole picture, stretched to the edges).
-            uint32_t cx = part(p, 0, xy, 0, xy, 2);
-            const uint32_t cy = part(p, 1, xy, 1, xy, 3);
-            {
-                const uint32_t less = m.op(OpCompositeExtract, f32, {z, 2}), corners = m.op(OpCompositeExtract, f32, {z, 3});
-                const uint32_t edge = m.constant_float(0.999f);
-                const uint32_t at_corner = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cx}), edge}),
-                                                                  m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cy}), edge})});
-                const uint32_t flat = m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(1.5f)});
-                const uint32_t stretch = m.op(OpLogicalOr, b, {m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(0.5f)}),
-                                                                                    m.op(OpFOrdLessThan, b, {corners, m.constant_float(1.5f)})}),
-                                                               m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(2.5f)})});
-                const uint32_t three_d = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {m.ext(f32, GlslFAbs, {m.op(OpFSub, f32, {pw, one})}), m.constant_float(1e-3f)}),
-                                                                m.op(OpLogicalNot, b, {flat})});
-                const uint32_t kept = m.op(OpLogicalOr, b, {three_d, m.op(OpLogicalAnd, b, {at_corner, stretch})});
-                cx = m.op(OpSelect, f32, {kept, cx, m.op(OpFSub, f32, {cx, m.op(OpFMul, f32, {cx, less})})});
-            }
-            return m.op(OpCompositeConstruct, vec4, {cx, cy, part(p, 2, z, 0, z, 1), pw});
-        }
+        return r.lane;
     }
 
-    uint32_t source(const VpInsn& in, unsigned k) {
+    // The program's instructions (every register at its start first), then its position as the renderer's viewport takes
+    // it: the clip position.
+    uint32_t program(bool branches) {
+        const Lane izero{m.constant_int(0)};
+        every_register([&](Register& r, bool whole_numbers) {
+            r.lane = whole_numbers ? Lanes{izero, izero, izero, izero} : Lanes{zero, zero, zero, zero};
+            r.known = true, r.changed = branches;
+        });
+        for (Register& r : out_) r.lane[3] = one;  // (an output component not written: (0, 0, 0, 1)'s)
+        if (!branches) {
+            for (const VpInsn& in : insns_) instruction(in);
+        } else if (blocks_nest()) {
+            region(0, insns_.size(), {}, false);
+        } else {
+            as_switch();
+        }
+        return position();
+    }
+
+    // Whether an instruction may branch, and whether it always does: by its condition alone (rsx_program.hpp: `cond`).
+    static bool may_branch(const VpInsn& in) { return in.sca_op == kScaBra && in.cond != 0; }
+    static bool always_branches(const VpInsn& in) { return may_branch(in) && in.cond == 7; }
+    // The condition of a branch, once its instruction has run: a bool.
+    uint32_t taken(const VpInsn& in) { return test(in.cond, in.cond_swizzle, 8, cc_[in.cond_reg1 ? 1 : 0]).holds[0]; }
+
+    // A program whose branches are ifs and loops, one in another (as a compiler makes them), is written as those: a branch
+    // forward skips what lies between, one back closes a loop, one to just past the loop it is in leaves it.
+    struct Loop {
+        size_t start = SIZE_MAX, end = SIZE_MAX;  // its first instruction, and the one past its branch back
+        uint32_t exit = 0;                        // the block after it
+    };
+    bool blocks_nest() {
+        loops_.clear();
+        for (size_t i = 0; i < insns_.size(); ++i) {
+            if (insns_[i].last != (i + 1 == insns_.size())) return false;
+            if (may_branch(insns_[i]) && insns_[i].branch_target <= i && !loops_.emplace(insns_[i].branch_target, i).second) return false;
+        }
+        return !may_branch(insns_.back()) && region(0, insns_.size(), {}, true);
+    }
+    // Instructions [from, to) in `loop` (none by default); `only_look`: whether they can be written so, nothing written.
+    bool region(size_t from, size_t to, const Loop& loop, bool only_look) {
+        for (size_t i = from; i < to;) {
+            const VpInsn& in = insns_[i];
+            if (const auto l = loops_.find(i); l != loops_.end() && loop.start != i) {
+                const size_t back = l->second;
+                if (back >= to) return false;
+                Loop inner{i, back + 1, 0};
+                if (only_look) {
+                    if (!region(i, back, inner, true)) return false;
+                } else {
+                    inner.exit = m.id();
+                    const uint32_t header = m.id(), body = m.id(), again = m.id();
+                    flush();
+                    const Module::Memo before = m.memo();
+                    m.emit(OpBranch, {header});
+                    m.label(header);
+                    m.emit(OpLoopMerge, {inner.exit, again, kLoopControlNone});
+                    m.emit(OpBranch, {body});
+                    m.label(body);
+                    forget();
+                    region(i, back, inner, false);
+                    instruction(insns_[back]);
+                    const uint32_t repeats = always_branches(insns_[back]) ? 0 : taken(insns_[back]);
+                    flush();
+                    m.emit(OpBranch, {again});
+                    m.label(again);
+                    if (repeats) m.emit(OpBranchConditional, {repeats, header, inner.exit});
+                    else m.emit(OpBranch, {header});
+                    m.label(inner.exit);
+                    m.set_memo(before);
+                    forget();
+                }
+                i = back + 1;
+                continue;
+            }
+            if (!may_branch(in)) {
+                if (!only_look) instruction(in);
+                ++i;
+                continue;
+            }
+            const size_t target = in.branch_target;
+            if (always_branches(in) || target <= i) return false;
+            const bool leaves = target == loop.end;
+            if (!leaves && target > to) return false;
+            if (only_look) {
+                if (!leaves && !region(i + 1, target, loop, true)) return false;
+                i = leaves ? i + 1 : target;
+                continue;
+            }
+            instruction(in);
+            const uint32_t skips = taken(in), after = m.id(), inside = m.id();
+            flush();
+            m.emit(OpSelectionMerge, {after, kSelectionControlNone});
+            if (leaves) {
+                m.emit(OpBranchConditional, {skips, inside, after});
+                m.label(inside);
+                m.emit(OpBranch, {loop.exit});
+                m.label(after);  // (reached from this block alone: what is known stays so)
+                ++i;
+            } else {
+                const Module::Memo before = m.memo();
+                m.emit(OpBranchConditional, {skips, after, inside});
+                m.label(inside);
+                region(i + 1, target, loop, false);
+                flush();
+                m.emit(OpBranch, {after});
+                m.label(after);
+                m.set_memo(before);
+                forget();
+                i = target;
+            }
+        }
+        return true;
+    }
+
+    // Any other program with branches runs as a loop round a switch on its instruction's number.
+    void as_switch() {
+        const uint32_t pc = m.local(i32), done = m.local(b);
+        flush();
+        m.emit(OpStore, {pc, m.constant_int(0)});
+        m.emit(OpStore, {done, m.constant_bool(false)});
+        const Module::Memo before = m.memo();
+        const uint32_t header = m.id(), body = m.id(), select_merge = m.id(), continue_block = m.id(), merge = m.id();
+        m.emit(OpBranch, {header});
+        m.label(header);
+        m.emit(OpLoopMerge, {merge, continue_block, kLoopControlNone});
+        m.emit(OpBranch, {body});
+        m.label(body);
+        const uint32_t pc_now = m.op(OpLoad, i32, {pc});
+        std::vector<uint32_t> cases;
+        std::vector<uint32_t> switch_operands{pc_now, select_merge};
+        for (size_t i = 0; i < insns_.size(); ++i) {
+            cases.push_back(m.id());
+            switch_operands.push_back(static_cast<uint32_t>(i));
+            switch_operands.push_back(cases.back());
+        }
+        m.emit(OpSelectionMerge, {select_merge, kSelectionControlNone});
+        m.emit(OpSwitch, switch_operands);
+        for (size_t i = 0; i < insns_.size(); ++i) {
+            m.label(cases[i]);
+            m.set_memo(before);
+            forget();
+            const VpInsn& in = insns_[i];
+            instruction(in);
+            const uint32_t next = m.constant_int(static_cast<int32_t>(i + 1));
+            uint32_t target = next;
+            if (may_branch(in)) {
+                const uint32_t jump = m.constant_int(static_cast<int32_t>(in.branch_target));
+                target = always_branches(in) ? jump : m.op(OpSelect, i32, {taken(in), jump, next});
+            }
+            flush();
+            m.emit(OpStore, {pc, target});
+            if (in.last && in.sca_op != kScaBra) m.emit(OpStore, {done, m.constant_bool(true)});
+            m.emit(OpBranch, {select_merge});
+        }
+        m.label(select_merge);
+        m.emit(OpBranch, {continue_block});
+        m.label(continue_block);
+        const uint32_t finished = m.op(OpLoad, b, {done});
+        m.emit(OpBranchConditional, {finished, merge, header});
+        m.label(merge);
+        m.set_memo(before);
+        forget();
+    }
+
+    // The position, through the viewport's conversion.
+    uint32_t position() {
+        const Lanes p = read(out_[0]);
+        const uint32_t ptr = m.type_pointer(kStoragePushConstant, vec4);
+        const Lanes xy = lanes_of(load4(m.op(OpAccessChain, ptr, {push_, m.constant_int(0)})));
+        const Lanes z = lanes_of(load4(m.op(OpAccessChain, ptr, {push_, m.constant_int(1)})));
+        const uint32_t pw = scalar(p[3]);
+        const auto part = [&](const Lane& v, const Lane& scale, const Lane& offset) {
+            return op(OpFAdd, 1, {op(OpFMul, 1, {scalar(v), scalar(scale)}), op(OpFMul, 1, {pw, scalar(offset)})});
+        };
+        // A wider picture than the game's (the renderer's widescreen): the game's 3D is drawn wider by its own
+        // projection, its 2D narrowed back by clip_z.z (1 less the factor: 0 leaves it) into the middle. 2D: w 1
+        // (within 0.001), or every vertex where clip_z.w is 2 or more (the renderer's word for the draw); but a corner of
+        // the picture stays one where clip_z.w is 1 or 3 (a quad over the whole picture, stretched to the edges). Where the
+        // pipeline says the picture is never wider (wide_), all of it goes.
+        uint32_t cx = part(p[0], xy[0], xy[2]);
+        const uint32_t cy = part(p[1], xy[1], xy[3]);
+        {
+            const uint32_t less = scalar(z[2]), corners = scalar(z[3]);
+            const uint32_t edge = m.constant_float(0.999f);
+            const uint32_t at_corner = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cx}), edge}),
+                                                              m.op(OpFOrdGreaterThanEqual, b, {m.ext(f32, GlslFAbs, {cy}), edge})});
+            const uint32_t flat = m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(1.5f)});
+            const uint32_t stretch = m.op(OpLogicalOr, b, {m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(0.5f)}),
+                                                                                m.op(OpFOrdLessThan, b, {corners, m.constant_float(1.5f)})}),
+                                                           m.op(OpFOrdGreaterThan, b, {corners, m.constant_float(2.5f)})});
+            const uint32_t three_d = m.op(OpLogicalAnd, b, {m.op(OpFOrdGreaterThan, b, {m.ext(f32, GlslFAbs, {m.op(OpFSub, f32, {pw, one.id})}), m.constant_float(1e-3f)}),
+                                                            m.op(OpLogicalNot, b, {flat})});
+            const uint32_t kept = m.op(OpLogicalOr, b, {three_d, m.op(OpLogicalAnd, b, {at_corner, stretch})});
+            cx = op(OpSelect, 1, {m.op(OpLogicalOr, b, {m.op(OpLogicalNot, b, {wide_}), kept}), cx, m.op(OpFSub, f32, {cx, m.op(OpFMul, f32, {cx, less})})});
+        }
+        return m.op(OpCompositeConstruct, vec4, {cx, cy, part(p[2], z[0], z[1]), pw});
+    }
+
+    Operand source(const VpInsn& in, unsigned k) {
         const VpSource& s = in.src[k];
-        uint32_t v = 0;
+        Lanes from{};
         switch (s.type) {
-        case VpRegister::temp: v = m.op(OpLoad, vec4, {temps_[s.temp & 31]}); break;
-        case VpRegister::input: v = m.op(OpLoad, vec4, {attributes_[in.input]}); break;
+        case VpRegister::temp: from = read(temps_[s.temp & 31]); break;
+        case VpRegister::input: from = lanes_of(load4(attributes_[in.input])); break;
         case VpRegister::constant: {
             uint32_t index = m.constant_int(static_cast<int32_t>(in.constant));
             if (in.index_const) {
-                const uint32_t a = m.op(OpLoad, ivec4, {address_[in.addr_reg1 ? 1 : 0]});
-                const uint32_t offset = m.op(OpCompositeExtract, i32, {a, in.addr_swizzle});
+                const uint32_t offset = read_address(address_[in.addr_reg1 ? 1 : 0])[in.addr_swizzle].id;
                 // Held to the 468 constants, as the RSX's own fetch is: past them, Vulkan without robust access reads
                 // whatever lies there (or faults the device).
                 index = m.ext(i32, GlslSClamp, {m.op(OpIAdd, i32, {index, offset}), m.constant_int(0), m.constant_int(static_cast<int32_t>(kVertexConstants) - 1)});
             }
             const uint32_t ptr = m.type_pointer(kStorageUniform, vec4);
-            v = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {constants_, m.constant_int(0), index})});
+            from = lanes_of(load4(m.op(OpAccessChain, ptr, {constants_, m.constant_int(0), index})));
             break;
         }
         default: refuse("a source of register type 0");
         }
-        v = shuffle(v, s.swizzle);
-        if (s.abs) v = glsl(GlslFAbs, v);
-        if (s.negate) v = m.op(OpFNegate, vec4, {v});
-        return v;
+        Operand o{{}, s.abs, s.negate};
+        for (size_t p = 0; p < 4; ++p) o.lane[p] = from[s.swizzle[p]];
+        return o;
+    }
+
+    // The vector unit's result, for the components of its mask.
+    Lanes vector_unit(const VpInsn& in) {
+        const auto same = [](uint32_t value_) { const Lane l{value_}; return Lanes{l, l, l, l}; };
+        const auto two = [&](unsigned first, unsigned second, Result kind, auto f) {
+            const std::array<Operand, 2> o{source(in, first), source(in, second)};
+            return each(in.vec_mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], v[1], n); });
+        };
+        const auto alone = [&](Result kind, auto f) {
+            const std::array<Operand, 1> o{source(in, 0)};
+            return each(in.vec_mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], n); });
+        };
+        const auto comparison = [&](uint16_t compare) {
+            return two(0, 1, Result::flag, [&](uint32_t a, uint32_t c, size_t n) { return set_if(compare, a, c, n); });
+        };
+        switch (in.vec_op) {
+        case kVecMov: {
+            const Operand a = source(in, 0);
+            if (!a.abs && !a.negate) return a.lane;
+            return alone(Result::among, [](uint32_t v, size_t) { return v; });
+        }
+        case kVecMul: return two(0, 1, Result::any, [&](uint32_t a, uint32_t c, size_t n) { return op(OpFMul, n, {a, c}); });
+        case kVecAdd: return two(0, 2, Result::any, [&](uint32_t a, uint32_t c, size_t n) { return op(OpFAdd, n, {a, c}); });  // (its second source is in slot 2)
+        case kVecMad: {
+            const std::array<Operand, 3> o{source(in, 0), source(in, 1), source(in, 2)};
+            return each(in.vec_mask, o, Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) { return op(OpFAdd, n, {op(OpFMul, n, {v[0], v[1]}), v[2]}); });
+        }
+        case kVecDp3: return same(dot({source(in, 0), source(in, 1)}, 3));
+        case kVecDp4: return same(dot({source(in, 0), source(in, 1)}, 4));
+        case kVecDph: {
+            const Operand a = source(in, 0), c = source(in, 1);
+            return same(op(OpFAdd, 1, {dot(a, c, 3), value(c, std::span(c.lane).subspan(3))}));
+        }
+        case kVecMin: return two(0, 1, Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMin, n, {a, c}); });
+        case kVecMax: return two(0, 1, Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMax, n, {a, c}); });
+        case kVecSlt: return comparison(OpFOrdLessThan);
+        case kVecSge: return comparison(OpFOrdGreaterThanEqual);
+        case kVecSgt: return comparison(OpFOrdGreaterThan);
+        case kVecSle: return comparison(OpFOrdLessThanEqual);
+        case kVecSeq: return comparison(OpFOrdEqual);
+        case kVecSne: return comparison(OpFUnordNotEqual);
+        case kVecFlr:
+        case kVecArl: return alone(Result::among, [&](uint32_t a, size_t n) { return glsl(GlslFloor, n, {a}); });
+        case kVecFrc: return alone(Result::any, [&](uint32_t a, size_t n) { return op(OpFSub, n, {a, glsl(GlslFloor, n, {a})}); });
+        default: refuse("an unexpected vector operation");
+        }
     }
 
     void instruction(const VpInsn& in) {
         // Both units read their sources before either writes.
-        uint32_t vec = 0, sca = 0;
-        if (in.vec_op != kVecNop) {
-            const uint32_t a = source(in, 0);
-            const auto bsrc = [&] { return source(in, 1); };
-            switch (in.vec_op) {
-            case kVecMov: vec = a; break;
-            case kVecMul: vec = mul(a, bsrc()); break;
-            case kVecAdd: vec = add(a, source(in, 2)); break;  // (its second source is in slot 2)
-            case kVecMad: { const uint32_t c = bsrc(); vec = add(mul(a, c), source(in, 2)); break; }
-            case kVecDp3: vec = dot3(a, bsrc()); break;
-            case kVecDp4: vec = dot4(a, bsrc()); break;
-            case kVecDph: { const uint32_t c = bsrc(); vec = m.op(OpFAdd, vec4, {dot3(a, c), splat(m.op(OpCompositeExtract, f32, {c, 3}))}); break; }
-            case kVecMin: vec = glsl(GlslFMin, a, bsrc()); break;
-            case kVecMax: vec = glsl(GlslFMax, a, bsrc()); break;
-            case kVecSlt: vec = set_if(OpFOrdLessThan, a, bsrc()); break;
-            case kVecSge: vec = set_if(OpFOrdGreaterThanEqual, a, bsrc()); break;
-            case kVecSgt: vec = set_if(OpFOrdGreaterThan, a, bsrc()); break;
-            case kVecSle: vec = set_if(OpFOrdLessThanEqual, a, bsrc()); break;
-            case kVecSeq: vec = set_if(OpFOrdEqual, a, bsrc()); break;
-            case kVecSne: vec = set_if(OpFUnordNotEqual, a, bsrc()); break;
-            case kVecFlr: vec = glsl(GlslFloor, a); break;
-            case kVecFrc: vec = m.op(OpFSub, vec4, {a, glsl(GlslFloor, a)}); break;
-            case kVecArl: vec = glsl(GlslFloor, a); break;
-            default: refuse("an unexpected vector operation");
-            }
-            if (in.saturate) vec = saturate(vec);
+        const bool vec = in.vec_op != kVecNop, sca = in.sca_op != kScaNop && in.sca_op != kScaBra;
+        Lanes vector{}, repeated{};
+        if (vec) {
+            vector = vector_unit(in);
+            if (in.saturate) saturate(vector, in.vec_mask);
         }
-        if (in.sca_op != kScaNop && in.sca_op != kScaBra) {
-            const uint32_t s = x(source(in, 2));
+        if (sca) {
+            const Operand o = source(in, 2);
+            const uint32_t s = value(o, 1);
             uint32_t r = 0;
             switch (in.sca_op) {
             case kScaMov: r = s; break;
-            case kScaRcp: r = m.op(OpFDiv, f32, {one, s}); break;
-            case kScaRsq: r = m.ext(f32, GlslInverseSqrt, {m.ext(f32, GlslFAbs, {s})}); break;
-            case kScaEx2: r = m.ext(f32, GlslExp2, {s}); break;
-            case kScaLg2: r = m.ext(f32, GlslLog2, {m.ext(f32, GlslFAbs, {s})}); break;
+            case kScaRcp: r = op(OpFDiv, 1, {one.id, s}); break;
+            case kScaRsq: r = glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {s})}); break;
+            case kScaEx2: r = glsl(GlslExp2, 1, {s}); break;
+            case kScaLg2: r = glsl(GlslLog2, 1, {glsl(GlslFAbs, 1, {s})}); break;
             default: refuse("an unexpected scalar operation");
             }
-            sca = splat(r);
-            if (in.saturate) sca = saturate(sca);
+            repeated = {Lane{r}, Lane{r}, Lane{r}, Lane{r}};
+            if (in.saturate) saturate(repeated, in.sca_mask);
         }
         // The condition codes' test on the writes, and their update. *Stated choice: with both units at work the vector unit's
         // result sets them (in the game's two such instructions the vector half writes nothing else).*
-        uint32_t where = 0;
-        if (in.cond_test) where = test(in.cond, shuffle(m.op(OpLoad, vec4, {cc_[in.cond_reg1 ? 1 : 0]}), in.cond_swizzle));
+        Condition where;
+        if (in.cond_test) where = test(in.cond, in.cond_swizzle, (vec ? in.vec_mask : 0) | (sca ? in.sca_mask : 0), cc_[in.cond_reg1 ? 1 : 0]);
         if (vec) {
             if (in.vec_op == kVecArl) {
                 // The address register: whole numbers, in the components of the mask.
-                const uint32_t var = address_[in.addr_reg1 ? 1 : 0];
-                const uint32_t old = m.op(OpLoad, ivec4, {var});
-                const uint32_t value = m.op(OpConvertFToS, ivec4, {vec});
-                const unsigned mask = in.vec_mask;
-                const uint32_t merged = m.op(OpVectorShuffle, ivec4, {old, value, (mask & 8) ? 4u : 0u, (mask & 4) ? 5u : 1u, (mask & 2) ? 6u : 2u, (mask & 1) ? 7u : 3u});
-                m.emit(OpStore, {var, merged});
+                Register& r = address_[in.addr_reg1 ? 1 : 0];
+                Lanes now = read_address(r);
+                for (size_t p = 0; p < 4; ++p)
+                    if (in.vec_mask & (8u >> p)) now[p] = {m.op(OpConvertFToS, i32, {scalar(vector[p])})};
+                r.lane = now, r.changed = true;
             } else {
-                if (in.vec_result && in.dest != kNoOutput) write(outputs_local_[in.dest], vec, in.vec_mask, where);
-                if (in.vec_temp != 0x3F) write(temps_[in.vec_temp & 31], vec, in.vec_mask, where);
+                if (in.vec_result && in.dest != kNoOutput) write(out_[in.dest], vector, in.vec_mask, where);
+                if (in.vec_temp != 0x3F) write(temps_[in.vec_temp & 31], vector, in.vec_mask, where);
             }
         }
         if (sca) {
             if (in.sca_result) {
-                if (in.dest != kNoOutput) write(outputs_local_[in.dest], sca, in.sca_mask, where);
+                if (in.dest != kNoOutput) write(out_[in.dest], repeated, in.sca_mask, where);
             } else {
-                write(temps_[in.sca_temp], sca, in.sca_mask, where);
+                write(temps_[in.sca_temp & 31], repeated, in.sca_mask, where);
             }
         }
-        if (in.cond_update) {
-            const uint32_t result = vec ? vec : sca;
-            const unsigned mask = vec ? in.vec_mask : in.sca_mask;
-            if (result) write(cc_[in.cond_reg1 ? 1 : 0], result, mask, 0);
-        }
+        if (in.cond_update && (vec || sca)) write(cc_[in.cond_reg1 ? 1 : 0], vec ? vector : repeated, vec ? in.vec_mask : in.sca_mask);
     }
 
     Variant variant_;
     std::vector<VpInsn> insns_;
+    std::map<size_t, size_t> loops_;  // each loop's first instruction, and its branch back
     uint32_t inputs_ = 0, outputs_ = 0, clip_planes_ = 0;
     unsigned constants_low_ = ~0u, constants_high_ = 0;
     bool constants_indexed_ = false;
-    uint32_t clip_distance_ = 0;
+    uint32_t clip_distance_ = 0, wide_ = 0;
     std::array<uint32_t, 6> clip_modes_{};  // the clip form's specialisation constants, one a plane
     std::array<uint32_t, 16> attributes_{};
-    std::array<uint32_t, 17> output_vars_{}, outputs_local_{};
-    std::array<uint32_t, 32> temps_{};
-    std::array<uint32_t, 2> cc_{}, address_{};
+    std::array<uint32_t, 17> output_vars_{};
+    std::array<Register, 32> temps_{};
+    std::array<Register, 17> out_{};
+    std::array<Register, 2> cc_{}, address_{};
     uint32_t constants_ = 0, push_ = 0, position_ = 0, point_size_ = 0;
     uint32_t constants_before_ = 0;            // the motion form's: the last frame's constants
     std::array<uint32_t, 2> motion_vars_{};    // ...and its two positions, this frame's and the last's
@@ -564,30 +926,30 @@ public:
             m.decorate_member(push, 1, kDecorationOffset, {48});
             push_ = m.variable(kStoragePushConstant, push);
         }
-        // Colour outputs: 0 always; 1 to 3 if their registers are written.
-        const std::array<std::pair<bool, unsigned>, 4> colour{{{from_h0, from_h0 ? 0u : 0u}, {from_h0, from_h0 ? 4u : 2u}, {from_h0, from_h0 ? 6u : 3u}, {from_h0, from_h0 ? 8u : 4u}}};
-        for (unsigned t = 0; t < 4; ++t) {
-            const bool written = colour[t].first ? written_h_.contains(colour[t].second) : written_r_.contains(colour[t].second);
-            if (t == 0 || written) {
-                colour_vars_[t] = m.variable(kStorageOutput, vec4);
-                m.decorate(colour_vars_[t], kDecorationLocation, {t});
-                interface_.push_back(colour_vars_[t]);
-                outputs_ |= 1u << t;
-            }
-        }
+        // The colour targets its registers are (location 0 always; 1 to 3 where R2, R3, R4, or H4, H6, H8, are written), and
+        // the output: target 0's alone, the only one the renderer draws to (it stops at a draw to others). The game's
+        // programs use those registers as temporaries, whose values were given out as three more colours.
+        outputs_ = 1;
+        for (unsigned t = 1; t < 4; ++t)
+            if (from_h0 ? written_h_.contains(2 * t + 2) : written_r_.contains(t + 1)) outputs_ |= 1u << t;
+        colour_var_ = m.variable(kStorageOutput, vec4);
+        m.decorate(colour_var_, kDecorationLocation, {0});
+        interface_.push_back(colour_var_);
 
         const uint32_t fn = m.begin_function(m.type_void(), m.type_function(m.type_void()));
         m.label(m.id());
-        for (const unsigned r : used_r_) r_[r] = make_local(zero4);
-        for (const unsigned h : used_h_) h_[h] = make_local(zero4);
-        cc_ = make_local(zero4);
-        // Two-sided: COL0 and COL1 as the face drawn has them, chosen once.
+        const Lanes nothing{zero, zero, zero, zero};
+        for (Register* r : {&cc_, &r_[0], &h_[0]}) r->lane = nothing, r->known = true;
+        for (auto* file : {&r_, &h_})
+            for (auto& [number_, r] : *file) r.lane = nothing, r.known = true;
+        // The colours it reads: two-sided, COL0 and COL1 as the face drawn has them, chosen once.
+        for (unsigned n = 1; n < 14; ++n)
+            if (input_vars_[n]) inputs_read_[n] = lanes_of(load4(input_vars_[n]));
         if (front_facing_) {
-            const uint32_t front = m.op(OpLoad, b, {front_facing_});
-            const uint32_t where = m.op(OpCompositeConstruct, bvec4, {front, front, front, front});
+            const uint32_t front = m.load(b, front_facing_);
+            const uint32_t where = m.op(OpCompositeConstruct, bools(4), {front, front, front, front});
             for (unsigned n = 1; n <= 2; ++n)
-                if (back_vars_[n])
-                    colours_[n] = make_local(m.op(OpSelect, vec4, {where, m.op(OpLoad, vec4, {input_vars_[n]}), m.op(OpLoad, vec4, {back_vars_[n]})}));
+                if (back_vars_[n]) inputs_read_[n] = lanes_of(op(OpSelect, 4, {where, load4(input_vars_[n]), load4(back_vars_[n])}));
         }
         size_t slot = 0, at = 0;
         for (const FpInsn& in : insns_) {
@@ -598,12 +960,10 @@ public:
             }
             instruction(in, in.has_constant ? slot++ : 0);
         }
-        alpha_test(colour[0].first ? h_.at(colour[0].second) : r_.at(colour[0].second));
-        for (unsigned t = 0; t < 4; ++t)
-            if (colour_vars_[t]) {
-                const uint32_t var = colour[t].first ? h_.at(colour[t].second) : r_.at(colour[t].second);
-                m.emit(OpStore, {colour_vars_[t], m.op(OpLoad, vec4, {var})});
-            }
+        // The colour: R0, or H0 when the header says.
+        const Lanes colour = from_h0 ? read(h_[0]) : read(r_[0]);
+        alpha_test(scalar(colour[3]));
+        m.emit(OpStore, {colour_var_, gather(colour)});
         m.emit(OpReturn, {});
         m.end_function();
         m.entry_point(kExecutionFragment, fn, "main", interface_);
@@ -660,7 +1020,7 @@ private:
                 const FpSource& s = in.src[k];
                 if (s.type != FpRegister::temp) continue;
                 const unsigned reg = s.half ? s.index / 2 : s.index;
-                (s.half ? used_h_ : used_r_).insert(s.index);
+                (s.half ? h_ : r_).try_emplace(s.index);
                 const unsigned needed = (k == 1 && (in.op == kFpDiv || in.op == kFpDivsq)) ? (positions ? 0x1u : 0u) : positions;
                 for (unsigned position = 0; position < 4; ++position) {
                     if (!(needed & (1u << position))) continue;
@@ -673,75 +1033,102 @@ private:
             }
             if (!in.no_dest) {
                 const unsigned reg = in.out_half ? in.out / 2 : in.out;
-                (in.out_half ? used_h_ : used_r_).insert(in.out);
+                (in.out_half ? h_ : r_).try_emplace(in.out);
                 (in.out_half ? written_h_ : written_r_).insert(in.out);
                 for (unsigned c = 0; c < 4; ++c)
                     if (in.mask & (8u >> c)) last[reg][in.out_half ? quarters_h(in.out, c) : quarters_r(c)] = in.out_half ? 'H' : 'R';
             }
         }
-        used_r_.insert(0), used_h_.insert(0);
     }
 
-    uint32_t source(const FpInsn& in, unsigned k, size_t slot) {
+    Register& temp(bool half_view, unsigned index) { return (half_view ? h_ : r_).at(index); }
+
+    Operand source(const FpInsn& in, unsigned k, size_t slot) {
         const FpSource& s = in.src[k];
-        uint32_t v = 0;
+        Lanes from{};
         switch (s.type) {
-        case FpRegister::temp: v = m.op(OpLoad, vec4, {s.half ? h_.at(s.index) : r_.at(s.index)}); break;
-        case FpRegister::input: v = m.op(OpLoad, vec4, {in.input <= 2 && colours_[in.input] ? colours_[in.input] : input_vars_[in.input]}); break;
+        case FpRegister::temp: from = read(temp(s.half, s.index)); break;
+        case FpRegister::input: from = inputs_read_[in.input]; break;
         case FpRegister::constant: {
             const uint32_t ptr = m.type_pointer(kStorageUniform, vec4);
-            v = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {constants_, m.constant_int(0), m.constant_int(static_cast<int32_t>(slot))})});
+            from = lanes_of(load4(m.op(OpAccessChain, ptr, {constants_, m.constant_int(0), m.constant_int(static_cast<int32_t>(slot))})));
             break;
         }
         default: refuse("a source of register type 3");
         }
-        v = shuffle(v, s.swizzle);
-        if (s.abs) v = glsl(GlslFAbs, v);
-        if (s.negate) v = m.op(OpFNegate, vec4, {v});
-        return v;
+        Operand o{{}, s.abs, s.negate};
+        for (size_t p = 0; p < 4; ++p) o.lane[p] = from[s.swizzle[p]];
+        return o;
     }
 
     void instruction(const FpInsn& in, size_t slot) {
         if (in.op == kFpNop || in.op == kFpFenct || in.op == kFpFencb) return;  // *the fences order the RSX's work, and have no value: a stated reading*
         if (self_move(in)) return;
-        const uint32_t a = source(in, 0, slot);
-        const auto bsrc = [&] { return source(in, 1, slot); };
-        uint32_t r = 0;
+        const unsigned mask = in.mask;
+        if (!mask || (in.no_dest && !in.cond_write)) return;  // (it writes nothing)
+        const auto same = [](uint32_t value_) { const Lane l{value_}; return Lanes{l, l, l, l}; };
+        const auto two = [&](Result kind, auto f) {
+            const std::array<Operand, 2> o{source(in, 0, slot), source(in, 1, slot)};
+            return each(mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], v[1], n); });
+        };
+        const auto alone = [&](Result kind, auto f) {
+            const std::array<Operand, 1> o{source(in, 0, slot)};
+            return each(mask, o, kind, [&](const std::array<uint32_t, 3>& v, size_t n) { return f(v[0], n); });
+        };
+        const auto comparison = [&](uint16_t compare) {
+            return two(Result::flag, [&](uint32_t a, uint32_t c, size_t n) { return set_if(compare, a, c, n); });
+        };
+        const auto first = [&](unsigned k) { return value(source(in, k, slot), 1); };  // (a source's first component)
+        Lanes r{};
         switch (in.op) {
-        case kFpMov: r = a; break;
-        case kFpMul: r = mul(a, bsrc()); break;
-        case kFpAdd: r = add(a, bsrc()); break;
-        case kFpMad: { const uint32_t c = bsrc(); r = add(mul(a, c), source(in, 2, slot)); break; }
-        case kFpDp3: r = dot3(a, bsrc()); break;
-        case kFpDp4: r = dot4(a, bsrc()); break;
-        case kFpMin: r = glsl(GlslFMin, a, bsrc()); break;
-        case kFpMax: r = glsl(GlslFMax, a, bsrc()); break;
-        case kFpSlt: r = set_if(OpFOrdLessThan, a, bsrc()); break;
-        case kFpSge: r = set_if(OpFOrdGreaterThanEqual, a, bsrc()); break;
-        case kFpSgt: r = set_if(OpFOrdGreaterThan, a, bsrc()); break;
-        case kFpSle: r = set_if(OpFOrdLessThanEqual, a, bsrc()); break;
-        case kFpSeq: r = set_if(OpFOrdEqual, a, bsrc()); break;
-        case kFpSne: r = set_if(OpFUnordNotEqual, a, bsrc()); break;
-        case kFpFrc: r = m.op(OpFSub, vec4, {a, glsl(GlslFloor, a)}); break;
-        case kFpFlr: r = glsl(GlslFloor, a); break;
-        case kFpRcp: r = splat(m.op(OpFDiv, f32, {one, x(a)})); break;
-        case kFpRsq: r = splat(m.ext(f32, GlslInverseSqrt, {m.ext(f32, GlslFAbs, {x(a)})})); break;
-        case kFpEx2: r = splat(m.ext(f32, GlslExp2, {x(a)})); break;
-        case kFpLg2: r = splat(m.ext(f32, GlslLog2, {m.ext(f32, GlslFAbs, {x(a)})})); break;  // (of |x|, as the vertex unit's)
-        // DIV and DIVSQ divide by their second source's first component (or its square root), as a scalar: the game computes
-        // a length with DP3 into one component and then divides a vector by it (DP3R R1.x, R2, R2; DIVSQR R3.xyz, R2, R1).
-        case kFpDiv: r = m.op(OpFDiv, vec4, {a, splat(x(bsrc()))}); break;
-        case kFpDivsq: r = m.op(OpFDiv, vec4, {a, splat(m.ext(f32, GlslSqrt, {m.ext(f32, GlslFAbs, {x(bsrc())})}))}); break;
-        case kFpNrm: {
-            const uint32_t n = m.ext(vec3, GlslNormalize, {xyz(a)});
-            r = m.op(OpVectorShuffle, vec4, {n, zero4, 0, 1, 2, 3});
+        case kFpMov: {
+            const Operand a = source(in, 0, slot);
+            r = a.abs || a.negate ? alone(Result::among, [](uint32_t v, size_t) { return v; }) : a.lane;
             break;
         }
+        case kFpMul: r = two(Result::any, [&](uint32_t a, uint32_t c, size_t n) { return op(OpFMul, n, {a, c}); }); break;
+        case kFpAdd: r = two(Result::any, [&](uint32_t a, uint32_t c, size_t n) { return op(OpFAdd, n, {a, c}); }); break;
+        case kFpMad: {
+            const std::array<Operand, 3> o{source(in, 0, slot), source(in, 1, slot), source(in, 2, slot)};
+            r = each(mask, o, Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) { return op(OpFAdd, n, {op(OpFMul, n, {v[0], v[1]}), v[2]}); });
+            break;
+        }
+        case kFpDp3: r = same(dot({source(in, 0, slot), source(in, 1, slot)}, 3)); break;
+        case kFpDp4: r = same(dot({source(in, 0, slot), source(in, 1, slot)}, 4)); break;
+        case kFpMin: r = two(Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMin, n, {a, c}); }); break;
+        case kFpMax: r = two(Result::among, [&](uint32_t a, uint32_t c, size_t n) { return glsl(GlslFMax, n, {a, c}); }); break;
+        case kFpSlt: r = comparison(OpFOrdLessThan); break;
+        case kFpSge: r = comparison(OpFOrdGreaterThanEqual); break;
+        case kFpSgt: r = comparison(OpFOrdGreaterThan); break;
+        case kFpSle: r = comparison(OpFOrdLessThanEqual); break;
+        case kFpSeq: r = comparison(OpFOrdEqual); break;
+        case kFpSne: r = comparison(OpFUnordNotEqual); break;
+        case kFpFrc: r = alone(Result::any, [&](uint32_t a, size_t n) { return op(OpFSub, n, {a, glsl(GlslFloor, n, {a})}); }); break;
+        case kFpFlr: r = alone(Result::among, [&](uint32_t a, size_t n) { return glsl(GlslFloor, n, {a}); }); break;
+        case kFpRcp: r = same(op(OpFDiv, 1, {one.id, first(0)})); break;
+        case kFpRsq: r = same(glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first(0)})})); break;
+        case kFpEx2: r = same(glsl(GlslExp2, 1, {first(0)})); break;
+        case kFpLg2: r = same(glsl(GlslLog2, 1, {glsl(GlslFAbs, 1, {first(0)})})); break;  // (of |x|, as the vertex unit's)
+        // DIV and DIVSQ divide by their second source's first component (or its square root), as a scalar: the game computes
+        // a length with DP3 into one component and then divides a vector by it (DP3R R1.x, R2, R2; DIVSQR R3.xyz, R2, R1).
+        case kFpDiv:
+        case kFpDivsq: {
+            const Operand a = source(in, 0, slot);
+            // (By the reciprocal square root, a multiplication: what a GPU makes a square root and a division from, with two
+            // reciprocals more, each rounding again.)
+            const bool root = in.op == kFpDivsq;
+            const uint32_t divisor = root ? glsl(GlslInverseSqrt, 1, {glsl(GlslFAbs, 1, {first(1)})}) : first(1);
+            r = each(mask, std::span(&a, 1), Result::any, [&](const std::array<uint32_t, 3>& v, size_t n) {
+                const std::array<Lane, 4> repeated{Lane{divisor}, Lane{divisor}, Lane{divisor}, Lane{divisor}};
+                return op(root ? OpFMul : OpFDiv, n, {v[0], gather(std::span(repeated).first(n))});
+            });
+            break;
+        }
+        case kFpNrm: r = lanes_of(glsl(GlslNormalize, 3, {value(source(in, 0, slot), 3)})), r[3] = zero; break;
         case kFpTex: {
-            const uint32_t sampler = m.op(OpLoad, sampler_types_[in.tex_unit], {samplers_[in.tex_unit]});
+            const uint32_t sampler = m.load(sampler_types_[in.tex_unit], samplers_[in.tex_unit]);
             const bool cube = cubes_ & (1u << in.tex_unit);
-            const uint32_t coord = cube ? xyz(a) : m.op(OpVectorShuffle, vec2, {a, a, 0, 1});
-            r = m.op(OpImageSampleImplicitLod, vec4, {sampler, coord});
+            r = lanes_of(op(OpImageSampleImplicitLod, 4, {sampler, value(source(in, 0, slot), cube ? 3 : 2)}));
             break;
         }
         default: refuse("an unexpected operation");
@@ -749,58 +1136,76 @@ private:
         // The result's scale, its saturation, then its precision. *Fixed point (s1.10) is taken as a clamp to [-2, 2 - 1/1024]
         // and a rounding to 1/1024: a stated reading, to be compared with the console's picture.*
         static constexpr float kScale[] = {1, 2, 4, 8, 1, 0.5f, 0.25f, 0.125f};
-        if (in.scale) r = m.op(OpVectorTimesScalar, vec4, {r, m.constant_float(kScale[in.scale])});
-        if (in.saturate) r = saturate(r);
+        const auto every = [](const Lane&) { return true; };
+        if (in.scale) change(r, mask, every, [&](uint32_t v, size_t n) { return op(OpFMul, n, {v, numbers(kScale[in.scale], n)}); });
+        if (in.saturate) saturate(r, mask);
         if (in.precision == 2) {
-            const float top = 2.0f - 1.0f / 1024.0f;
-            r = m.ext(vec4, GlslFClamp, {r, m.constant_vec4(-2, -2, -2, -2), m.constant_vec4(top, top, top, top)});
-            const uint32_t k = m.constant_vec4(1024, 1024, 1024, 1024), inv = m.constant_vec4(1.0f / 1024, 1.0f / 1024, 1.0f / 1024, 1.0f / 1024);
-            r = mul(glsl(GlslRound, mul(r, k)), inv);
+            change(r, mask, [&](const Lane& l) { return !unit(l); },
+                   [&](uint32_t v, size_t n) { return glsl(GlslFClamp, n, {v, numbers(-2.0f, n), numbers(2.0f - 1.0f / 1024.0f, n)}); });
+            change(r, mask, every, [&](uint32_t v, size_t n) {
+                const uint32_t rounded = op(OpFMul, n, {glsl(GlslRound, n, {op(OpFMul, n, {v, numbers(1024.0f, n)})}), numbers(1.0f / 1024, n)});
+                halves_.insert(rounded);  // (at most eleven bits of whole 1024ths: an fp16 number as it is)
+                return rounded;
+            });
         }
-        if (in.precision == 1 || in.out_half) r = m.op(OpQuantizeToF16, vec4, {r});
-        uint32_t where = 0;
-        if (in.cond != 7 || in.cond_swizzle != std::array<uint8_t, 4>{0, 1, 2, 3})
-            where = test(in.cond, shuffle(m.op(OpLoad, vec4, {cc_}), in.cond_swizzle));
-        if (!in.no_dest) write(in.out_half ? h_.at(in.out) : r_.at(in.out), r, in.mask, where);
-        if (in.cond_write) write(cc_, r, in.mask, 0);
+        if (in.precision == 1 || in.out_half)
+            change(r, mask, [&](const Lane& l) { return !half(l); }, [&](uint32_t v, size_t n) {
+                const uint32_t rounded = op(OpQuantizeToF16, n, {v});
+                halves_.insert(rounded);
+                if (units_.contains(v)) units_.insert(rounded);
+                return rounded;
+            });
+        // (`write` tests the condition codes as they were: its test is made before they are written below.)
+        if (!in.no_dest) write(temp(in.out_half, in.out), r, mask, test(in.cond, in.cond_swizzle, mask, cc_));
+        if (in.cond_write) write(cc_, r, mask);
     }
-
-    const CgProgram& p_;
-    Variant variant_;
-    std::vector<FpInsn> insns_;
-    uint32_t inputs_ = 0, outputs_ = 0, textures_ = 0, cubes_ = 0, constants_ = 0, cc_ = 0, push_ = 0;
 
     // The alpha test, on colour 0's alpha (the RSX's is fixed function; here the renderer's push constants describe it, so
     // one translation serves with the test on and off): {reference, scale, -, -} and {less, equal, greater, -}, each 1 if
     // a value on that side of the reference passes. With a scale, the alpha is first clamped to [0, 1] and rounded to that
     // many steps, as an 8-bit surface would hold it (*a stated choice: the test on the value as stored*). A failing
-    // fragment is discarded. With the test off, all three pass.
-    void alpha_test(uint32_t colour) {
+    // fragment is discarded. With the test off, all three pass; and a pipeline made for draws with it off says so by the
+    // specialisation constant, when nothing of it is left: a program that may discard keeps a GPU from testing and
+    // writing depth before it runs.
+    void alpha_test(uint32_t a) {
         const uint32_t ptr = m.type_pointer(kStoragePushConstant, vec4);
-        const uint32_t p0 = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {push_, m.constant_int(0)})});
-        const uint32_t p1 = m.op(OpLoad, vec4, {m.op(OpAccessChain, ptr, {push_, m.constant_int(1)})});
-        const auto part = [&](uint32_t v, unsigned i) { return m.op(OpCompositeExtract, f32, {v, i}); };
-        const uint32_t a = part(m.op(OpLoad, vec4, {colour}), 3), reference = part(p0, 0), scale = part(p0, 1);
-        const uint32_t stored = m.ext(f32, GlslRound, {m.op(OpFMul, f32, {m.ext(f32, GlslFClamp, {a, zero, one}), scale})});
-        const uint32_t value = m.op(OpSelect, f32, {m.op(OpFOrdGreaterThan, b, {scale, zero}), stored, a});
-        const uint32_t half = m.constant_float(0.5f);
+        const uint32_t tested = m.spec_constant_bool(kAlphaTestSpecialisation, true);
+        const uint32_t test_block = m.id(), kill = m.id(), passed = m.id(), merge = m.id();
+        const Module::Memo before = m.memo();
+        m.emit(OpSelectionMerge, {merge, kSelectionControlNone});
+        m.emit(OpBranchConditional, {tested, test_block, merge});
+        m.label(test_block);
+        const Lanes p0 = lanes_of(load4(m.op(OpAccessChain, ptr, {push_, m.constant_int(0)})));
+        const Lanes p1 = lanes_of(load4(m.op(OpAccessChain, ptr, {push_, m.constant_int(1)})));
+        const uint32_t reference = scalar(p0[0]), scale = scalar(p0[1]);
+        const uint32_t stored = m.ext(f32, GlslRound, {m.op(OpFMul, f32, {m.ext(f32, GlslFClamp, {a, zero.id, one.id}), scale})});
+        const uint32_t compared = m.op(OpSelect, f32, {m.op(OpFOrdGreaterThan, b, {scale, zero.id}), stored, a});
+        const uint32_t middle = m.constant_float(0.5f);
         const auto fails = [&](Op compare, unsigned i) {
-            return m.op(OpLogicalAnd, b, {m.op(compare, b, {value, reference}), m.op(OpFOrdLessThan, b, {part(p1, i), half})});
+            return m.op(OpLogicalAnd, b, {m.op(compare, b, {compared, reference}), m.op(OpFOrdLessThan, b, {scalar(p1[i]), middle})});
         };
         const uint32_t killed = m.op(OpLogicalOr, b, {m.op(OpLogicalOr, b, {fails(OpFOrdLessThan, 0), fails(OpFOrdEqual, 1)}), fails(OpFOrdGreaterThan, 2)});
-        const uint32_t kill = m.id(), merge = m.id();
-        m.emit(OpSelectionMerge, {merge, kSelectionControlNone});
-        m.emit(OpBranchConditional, {killed, kill, merge});
+        m.emit(OpSelectionMerge, {passed, kSelectionControlNone});
+        m.emit(OpBranchConditional, {killed, kill, passed});
         m.label(kill);
         m.emit(OpKill, {});
+        m.label(passed);
+        m.emit(OpBranch, {merge});
         m.label(merge);
+        m.set_memo(before);
     }
-    std::set<unsigned> used_r_, used_h_, written_r_, written_h_;
-    std::map<unsigned, uint32_t> r_, h_;
+
+    const CgProgram& p_;
+    Variant variant_;
+    std::vector<FpInsn> insns_;
+    uint32_t inputs_ = 0, outputs_ = 0, textures_ = 0, cubes_ = 0, constants_ = 0, push_ = 0;
+    std::set<unsigned> written_r_, written_h_;
+    std::map<unsigned, Register> r_, h_;  // those the program uses
+    Register cc_;
     std::array<uint32_t, 16> input_vars_{}, samplers_{}, sampler_types_{};
-    std::array<uint32_t, 3> back_vars_{}, colours_{};  // the two-sided form's: BFC0 and BFC1, and COL0 and COL1 as the face has them
-    uint32_t front_facing_ = 0;
-    std::array<uint32_t, 4> colour_vars_{};
+    std::array<uint32_t, 3> back_vars_{};  // the two-sided form's: BFC0 and BFC1
+    std::array<Lanes, 16> inputs_read_{};
+    uint32_t front_facing_ = 0, colour_var_ = 0;
     std::vector<uint32_t> interface_;
 };
 

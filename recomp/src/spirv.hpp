@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace qilin::spirv {
@@ -23,7 +24,7 @@ enum Op : uint16_t {
     OpName = 5, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
     OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeImage = 25, OpTypeSampledImage = 27,
     OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
-    OpConstant = 43, OpConstantComposite = 44, OpSpecConstant = 50, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62,
+    OpConstant = 43, OpConstantComposite = 44, OpSpecConstantTrue = 48, OpSpecConstantFalse = 49, OpSpecConstant = 50, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62,
     OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80,
     OpCompositeExtract = 81, OpImageSampleImplicitLod = 87, OpConvertFToS = 110, OpConvertSToF = 111, OpQuantizeToF16 = 116,
     OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpFSub = 131, OpFMul = 133, OpFDiv = 136, OpVectorTimesScalar = 142, OpDot = 148,
@@ -80,6 +81,7 @@ public:
     uint32_t constant_composite(uint32_t type, std::initializer_list<uint32_t> parts);
     // A specialisation constant (a 32-bit signed integer) with its SpecId: one of its own, never shared.
     uint32_t spec_constant_int(uint32_t spec_id, int32_t default_value);
+    uint32_t spec_constant_bool(uint32_t spec_id, bool default_value);  // likewise a boolean (a VkBool32 to the renderer)
     // A capability beyond Shader, declared once.
     void capability(uint32_t c);
 
@@ -92,7 +94,9 @@ public:
     void execution_mode(uint32_t function, uint32_t mode);
     uint32_t glsl() const { return glsl_; }
 
-    // A function's body. `op` writes an instruction with a result of `type` and returns its id; `emit` one with none.
+    // A function's body. `op` writes an instruction with a result of `type` and returns its id; `emit` one with none. An
+    // instruction that only computes, written before with the same operands and still in reach, isn't written again: its
+    // first result is returned (memo). What ends up unused is left out of the module (end_function, words).
     uint32_t begin_function(uint32_t result_type, uint32_t function_type);
     uint32_t local(uint32_t type);  // a Function-storage variable, put at the top of the function's first block
     uint32_t op(uint16_t opcode, uint32_t type, std::initializer_list<uint32_t> operands);
@@ -100,7 +104,14 @@ public:
     void emit(uint16_t opcode, std::initializer_list<uint32_t> operands);
     void emit(uint16_t opcode, std::span<const uint32_t> operands);
     uint32_t ext(uint32_t type, uint32_t instruction, std::initializer_list<uint32_t> operands);  // GLSL.std.450
+    // A load of memory the function doesn't write (an input, a uniform block, a push constant, a texture): once each.
+    uint32_t load(uint32_t type, uint32_t pointer);
     void label(uint32_t id);
+    // The results that can be used again here, by their instruction. The writer of blocks keeps them right: at a block that
+    // those written since don't dominate, it puts back the memo of one that does.
+    using Memo = std::map<std::vector<uint32_t>, uint32_t>;
+    const Memo& memo() const { return memo_; }
+    void set_memo(Memo memo) { memo_ = std::move(memo); }
     void end_function();
 
     // The module, as words.
@@ -110,10 +121,12 @@ private:
     uint32_t cached(uint16_t opcode, std::initializer_list<uint32_t> operands);  // a type or constant: one id for one definition
     static void put(std::vector<uint32_t>& to, uint16_t opcode, std::span<const uint32_t> operands);
     static std::vector<uint32_t> text(std::string_view s);  // a literal string, as words
+    void drop_unused();  // from the function being ended: results nothing uses, and stores to locals nothing loads
 
     uint32_t next_ = 1, glsl_ = 0;
     std::vector<uint32_t> capabilities_, entries_, modes_, debug_, annotations_, globals_, function_head_, function_locals_, function_body_, functions_;
     std::map<std::vector<uint32_t>, uint32_t> cache_;
+    Memo memo_;
     bool in_function_ = false, first_block_ = false;
 };
 

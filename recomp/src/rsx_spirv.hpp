@@ -18,8 +18,13 @@
 //   - inline constants: set 0, binding 1, a uniform block of vec4, one for each constant slot in the order they come
 //     (`constant_slots` says where each is in the microcode, for the renderer to read the game's values from it);
 //   - textures: set 1, binding n for texture unit n: a 2D or cube sampler, as the program's Cg parameters say by default;
-//   - outputs: location 0 the colour (R0, or H0 when the header says), locations 1 to 3 R2, R3, R4 (H4, H6, H8)
-//     when the program writes them (the RSX's other colour targets).
+//   - outputs: location 0 the colour (R0, or H0 when the header says). The RSX's other colour targets (R2, R3, R4, or H4,
+//     H6, H8, when the program writes them) are said in Translation's `outputs` and not written: the renderer draws to the
+//     first alone, and most programs use those registers for something else.
+// Specialisation constants, booleans that are true unless the pipeline says otherwise (shaders.hpp):
+//   - 6 in a vertex program: the picture may be wider than the game's. False: clip_z.z and clip_z.w are taken as 0;
+//   - 0 in a fragment program: the alpha test its push constants (offset 32) describe is made. False: every fragment passes,
+//     and the program discards nothing.
 // The H registers are the halves of the R registers (H2n and H2n+1 of Rn: the programs' register counts show it).
 // The translation keeps them as separate values and refuses a program in which a value crosses between the two.
 #pragma once
@@ -58,6 +63,9 @@ constexpr Variant variant_of(bool vertex, unsigned number) {
     return vertex ? Variant{false, false, number == 1, number == 2} : Variant{(number & 1) != 0, (number & 2) != 0, false, false};
 }
 constexpr unsigned kVariants = 4;  // numbers 0 (the plain form) to 3
+
+// The specialisation constants above (the clip form's planes are 0 to 5 of its vertex program).
+constexpr uint32_t kWideSpecialisation = 6, kAlphaTestSpecialisation = 0;
 
 struct Translation {
     std::vector<uint32_t> spirv;

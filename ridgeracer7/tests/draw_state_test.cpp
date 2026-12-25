@@ -26,6 +26,9 @@
 #include "renderer.hpp"
 #include "renderer_pipelines.hpp"
 
+// (The renderer's, which a pipeline's key asks: there is none here.)
+float rr7::renderer_widescreen() { return 1.0f; }
+
 namespace {
 
 namespace host = qilin::host;

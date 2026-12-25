@@ -459,6 +459,9 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     k[0] = static_cast<uint32_t>(vs.key), k[1] = static_cast<uint32_t>(vs.key >> 32), k[2] = static_cast<uint32_t>(fs.key), k[3] = static_cast<uint32_t>(fs.key >> 32);
     k[4] = forms.vertex | forms.fragment << 8 | topology_class(topology) << 16 | static_cast<uint32_t>(rasterising.mode) << 20 | uint32_t{d.depth_surface} << 24 |
            uint32_t{blend} << 25 | uint32_t{hardware_logic} << 26 | uint32_t{d.depth_clipped()} << 27;
+    // What of its programs this draw has no use for (every side of the alpha test passing: it discards nothing).
+    if (d.alpha_test[4] >= 0.5f && d.alpha_test[5] >= 0.5f && d.alpha_test[6] >= 0.5f) k[4] |= kKeyNoAlphaTest;
+    if (renderer_widescreen() == 1.0f) k[4] |= kKeyNeverWide;
     k[5] = forms.vertex == 1 ? d.clip_planes : 0;
     k[6] = static_cast<uint32_t>(format);
     k[7] = suppress_writes ? 0u : write_mask;
@@ -494,13 +497,21 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     }
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = module_of(*vs, vertex_form), stages[0].pName = "main";
-    // The clip form's planes' tests, as its specialisation constants.
-    std::array<int32_t, 6> clip{};
-    for (uint32_t n = 0; n < 6; ++n) clip[n] = static_cast<int32_t>((k[5] >> (4 * n)) & 0xf);
-    std::array<VkSpecializationMapEntry, 6> clip_entries{};
-    for (uint32_t n = 0; n < 6; ++n) clip_entries[n] = {n, n * 4, 4};
-    const VkSpecializationInfo clip_info{6, clip_entries.data(), sizeof clip, clip.data()};
-    if (vertex_form == 1) stages[0].pSpecializationInfo = &clip_info;
+    // The vertex program's specialisation constants (rsx_spirv.hpp): the clip form's planes' tests, 0 to 5, and 6, whether the
+    // picture may be wider than the game's. A constant the program doesn't have is passed over.
+    std::array<uint32_t, 7> vertex_constants{};
+    for (uint32_t n = 0; n < 6; ++n) vertex_constants[n] = (k[5] >> (4 * n)) & 0xf;
+    vertex_constants[6] = k[4] & kKeyNeverWide ? VK_FALSE : VK_TRUE;
+    std::array<VkSpecializationMapEntry, 7> vertex_entries{};
+    for (uint32_t n = 0; n < 7; ++n) vertex_entries[n] = {n, n * 4, 4};
+    const uint32_t first_entry = vertex_form == 1 ? 0 : 6;
+    const VkSpecializationInfo vertex_info{7 - first_entry, &vertex_entries[first_entry], sizeof vertex_constants, vertex_constants.data()};
+    stages[0].pSpecializationInfo = &vertex_info;
+    // The fragment program's: 0, whether its alpha test is made.
+    const VkBool32 alpha_tested = k[4] & kKeyNoAlphaTest ? VK_FALSE : VK_TRUE;
+    const VkSpecializationMapEntry fragment_entry{0, 0, sizeof alpha_tested};
+    const VkSpecializationInfo fragment_info{1, &fragment_entry, sizeof alpha_tested, &alpha_tested};
+    stages[1].pSpecializationInfo = &fragment_info;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = module_of(*fs, fragment_form), stages[1].pName = "main";
     std::array<VkVertexInputBindingDescription, 16> bindings{};
     std::array<VkVertexInputAttributeDescription, 16> attributes{};
@@ -593,16 +604,31 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     return VK_NULL_HANDLE;
 }
 
-VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
-    // (A draw like the one before, as most are: its pipeline without a look in the table.)
-    if (last_pipeline_ && key == last_key_) return last_pipeline_;
+VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
+    // (A draw like the one before, as most are: its pipeline without a look in the table, unless that was a stand-in and
+    // the worker has made another specialised one since.)
+    if (last_pipeline_ && wanted == last_key_ && (!standing_in_ || made_special_.load(std::memory_order_acquire) == special_seen_)) return last_pipeline_;
+    PipelineKey key = wanted;
     std::unique_lock lock(mutex_);
+    // The specialised pipeline if it is there. If not, the general one, which draws the same, stands in for it while the
+    // worker makes it: a draw never waits for a specialised one.
+    standing_in_ = false;
+    if ((wanted[4] & kKeySpecial) != 0) {
+        special_seen_ = made_special_.load(std::memory_order_relaxed);
+        if (const auto it = pipelines_.find(wanted); it != pipelines_.end() && it->second) {
+            last_key_ = wanted;
+            return last_pipeline_ = it->second;
+        }
+        key[4] &= ~kKeySpecial;
+        if (working_ && special_asked_.insert(wanted).second) special_.push_back(wanted), work_.notify_one();
+        standing_in_ = true;
+    }
     if (!refused_.empty() && refused_.contains(key)) return VK_NULL_HANDLE;  // (the driver won't make it: said when it refused)
     for (bool waited = false;;) {
         const auto it = pipelines_.find(key);
         if (it == pipelines_.end()) break;
         if (it->second) {
-            last_key_ = key;
+            last_key_ = wanted;
             return last_pipeline_ = it->second;
         }
         // (The worker is making it.)
@@ -629,7 +655,7 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& key) {
     pipelines_[key] = p;
     made_.notify_all();
     ++made_drawing_, ++made_since_save_;
-    last_key_ = key;
+    last_key_ = wanted;
     return last_pipeline_ = p;
 }
 
@@ -707,16 +733,32 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     for (size_t i = 0; i < seeded; ++i) unrecorded_[i] = !on_disk.contains(ahead_[i]);
     for (const PipelineKey& k : recorded)
         if (seen.insert(k).second) ahead_.push_back(k);
+    // The specialised ones after all the general ones: any of those stands in for its own, and nothing for it.
+    std::vector<PipelineKey> special;
+    for (size_t i = 0; i < ahead_.size();) {
+        if (!(ahead_[i][4] & kKeySpecial)) {
+            ++i;
+            continue;
+        }
+        special.push_back(ahead_[i]);
+        ahead_.erase(ahead_.begin() + static_cast<std::ptrdiff_t>(i));
+        if (i < unrecorded_.size()) unrecorded_.erase(unrecorded_.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    general_ = ahead_.size();
+    ahead_.insert(ahead_.end(), special.begin(), special.end());
+    special_asked_.insert(special.begin(), special.end());
     qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run), with %zu bytes of the driver's cache",
                    ahead_.size(), seeded, ahead_.size() - seeded, data.size());
     qilin::rt::wanted_thread("making pipelines ahead", [this] {
         thread_ = std::thread([this] { worker(); });
         thread_.detach();  // (for the process's life: it ends without unwinding)
+        const std::lock_guard lock(mutex_);
+        working_ = true;
     });
 }
 
 void PipelineCache::worker() {
-    for (size_t i = 0; i < ahead_.size(); ++i) {
+    for (size_t i = 0; i < general_; ++i) {
         const PipelineKey& key = ahead_[i];
         {
             const std::lock_guard lock(mutex_);
@@ -730,10 +772,32 @@ void PipelineCache::worker() {
         made_.notify_all();
     }
     std::unique_lock lock(mutex_);
+    // Then the specialised: those the draws ask for before those an earlier run recorded.
+    const auto make_special = [&](const PipelineKey& key, bool recorded) {
+        if (pipelines_.contains(key)) return;
+        lock.unlock();
+        const VkPipeline p = make(key, true);
+        lock.lock();
+        if (!p) return;  // (the general one goes on standing in)
+        pipelines_[key] = p;
+        ++made_ahead_;
+        if (!recorded) ++made_since_save_, last_special_ = std::chrono::steady_clock::now();
+        made_special_.fetch_add(1, std::memory_order_release);
+    };
+    const auto make_asked = [&] {
+        while (!special_.empty()) {
+            const PipelineKey key = special_.front();
+            special_.pop_front();
+            make_special(key, false);
+        }
+    };
+    for (size_t i = general_; i < ahead_.size(); ++i) make_asked(), make_special(ahead_[i], true);
     ahead_done_ = true;
     made_.notify_all();
     for (;;) {
-        work_.wait(lock, [&] { return save_asked_; });
+        work_.wait(lock, [&] { return save_asked_ || !special_.empty(); });
+        make_asked();
+        if (!save_asked_) continue;
         save_asked_ = false;
         lock.unlock();
         write_files(false);
@@ -751,7 +815,9 @@ void PipelineCache::save(bool now) {
     if (folder_.empty()) return;
     if (now) return write_files(true);  // wait for any batch the worker has already taken
     const std::lock_guard lock(mutex_);
-    if (!made_since_save_.load() || save_asked_ || std::chrono::steady_clock::now() < retry_after_) return;
+    const auto time = std::chrono::steady_clock::now();
+    // (Nor while the worker is still making specialised ones, a few at a time as the game first draws with them.)
+    if (!made_since_save_.load() || save_asked_ || time < retry_after_ || !special_.empty() || time - last_special_ < std::chrono::seconds(3)) return;
     save_asked_ = true;
     work_.notify_one();
 }

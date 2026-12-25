@@ -161,6 +161,10 @@ public:
     // The pipeline cache and the keys to disk, if pipelines were made since they were last written (on the worker thread:
     // `now` false; or before returning). Called by the renderer when the game has made none for a while.
     void save(bool now);
+    // The driver's own cache, for pipelines made elsewhere (FSR 3's): they are found in it at the next start. After making some,
+    // made_elsewhere() has the files written again, if the driver's cache has grown for them.
+    VkPipelineCache driver_cache() const { return vk_cache_; }
+    void made_elsewhere();
     // Waits until the worker has made every pipeline it found at the start (a development aid, for the bench).
     void wait_ahead();
     struct Counts {
@@ -186,6 +190,8 @@ private:
     VkFormat depth_format_ = VK_FORMAT_UNDEFINED;
     bool float_blend_ = false, float_linear_ = false;  // R32_SFLOAT: blended as a colour attachment, filtered when sampled
     VkPipelineCache vk_cache_ = VK_NULL_HANDLE;
+    size_t cache_bytes() const;               // what the driver's cache would take on disk now (0: it doesn't say)
+    std::atomic<size_t> elsewhere_bytes_{0};  // ...and when last looked at for made_elsewhere: at the start, or since
     std::filesystem::path folder_;
     std::filesystem::path cache_path_;  // the driver's cache in it: this graphics card's own (start)
     std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders_;  // by key

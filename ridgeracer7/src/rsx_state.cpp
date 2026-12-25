@@ -135,6 +135,7 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     if (state(0x173c)) fatal("a draw with a base vertex index, which the renderer doesn't take yet (at offset %08x)", at);
     d.primitive = s.primitive, d.first = first, d.count = count;
     d.indexed = d.restarts = false;
+    d.index_array = {}, d.kept_indices = nullptr;
     if (indexed) {
         // The indices (SET_INDEX_ARRAY_ADDRESS, and INDEX_ARRAY_DMA: location in bit 0, type in bits 4 to 7, 0 32-bit and 1
         // 16-bit), big-endian, from `first`: the vertices fetched are the range they use, and the indices rebased to it.
@@ -150,27 +151,39 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         if (uint64_t{array} + (uint64_t{first} + count) * size > (uint64_t{1} << 32))
             fatal("an index array of %u indices from %u at %08x, past the end of memory (at offset %08x)", count, first, array, at);
         const uint32_t base = array + first * size;
-        d.indices.resize(count);
-        uint32_t* out = d.indices.data();
-        // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
-        // vector code of. As loops with branches, a race's indices were a third of the draws' gathering.)
-        const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart, restart_index);
-        if (range.lowest > range.highest) return false;  // (nothing but restarts)
-        const uint32_t lowest = range.lowest, highest = range.highest;
-        // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
-        if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
-            fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
-        d.restarts = range.restarts;
-        if (lowest != 0) {
-            if (!d.restarts)
-                for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
-            else if (highest == kRestart)
-                rebase_indices_with_max(d.indices, g.memory + base, lowest, restart_index);
-            else
-                for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
-        }
-        d.first = lowest, d.count = highest - lowest + 1;
         d.indexed = true;
+        // (A list the renderer has kept, its bytes unchanged: not read again. Flat shading makes another list of them.)
+        KeptIndicesFound kept;
+        if (g.kept_indices && !d.flat) {
+            d.index_array = {base, count, size, s.primitive, restart, restart ? restart_index : 0};
+            g.kept_indices(d.index_array, kept);
+        }
+        if (kept.list) {
+            d.indices.clear();
+            d.kept_indices = kept.list, d.restarts = kept.restarts;
+            d.first = kept.lowest, d.count = kept.vertices;
+        } else {
+            d.indices.resize(count);
+            uint32_t* out = d.indices.data();
+            // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
+            // vector code of. As loops with branches, a race's indices were a third of the draws' gathering.)
+            const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart, restart_index);
+            if (range.lowest > range.highest) return false;  // (nothing but restarts)
+            const uint32_t lowest = range.lowest, highest = range.highest;
+            // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
+            if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
+                fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
+            d.restarts = range.restarts;
+            if (lowest != 0) {
+                if (!d.restarts)
+                    for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
+                else if (highest == kRestart)
+                    rebase_indices_with_max(d.indices, g.memory + base, lowest, restart_index);
+                else
+                    for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
+            }
+            d.first = lowest, d.count = highest - lowest + 1;
+        }
     } else {
         d.indices.clear();
     }

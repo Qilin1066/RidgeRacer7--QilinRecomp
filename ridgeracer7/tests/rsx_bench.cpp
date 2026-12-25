@@ -232,6 +232,15 @@ std::unordered_map<VkDescriptorSet, std::vector<SetTexture>> g_sets;
 std::unordered_map<VkBuffer, FakeBuffer*> g_buffers;
 std::unordered_map<VkDescriptorSet, const uint8_t*> g_set_arenas;  // the buffer each set 0 points into
 // Calls and barriers since the bench began.
+// The index lists the draws are to be given (check_index_lists: null, not checked), as the plain reading of guest memory has
+// them, and where each was: compared once the batch's uploads, which come last here, have been done.
+struct ListGiven {
+    std::vector<uint32_t> wanted;
+    const uint8_t* given = nullptr;
+    uint32_t count = 0;
+    bool narrow = false;
+};
+std::vector<ListGiven>* g_lists = nullptr;
 struct Calls {
     uint64_t barrier_calls = 0, image_barriers = 0, vertex_binds = 0, vertex_buffers = 0, constant_binds = 0, set_updates = 0, buffer_copies = 0;
 } g_calls;
@@ -709,6 +718,10 @@ void stub_vulkan() {
     };
     vkCmdDrawIndexed = [](VkCommandBuffer, uint32_t indices, uint32_t, uint32_t first_index, int32_t, uint32_t) {
         ++g_vk_draws;
+        if (g_lists) {
+            const bool narrow = g_bound.index_type == VK_INDEX_TYPE_UINT16;
+            g_lists->back().given = g_bound.indices + size_t{first_index} * (narrow ? 2 : 4), g_lists->back().count = indices, g_lists->back().narrow = narrow;
+        }
         if (!g_digesting) return;
         rr7::renderer_vertices_read();
         digest_value(indices);
@@ -771,9 +784,7 @@ uint64_t mix_bytes(uint64_t h, const void* p, size_t n) {
     return h;
 }
 constexpr uint64_t kNothing = 0;  // contents: undefined
-struct Image {
-    uint32_t width = 0, height = 0, layers = 1, texel = 4;
-    std::array<uint64_t, 6> holds{};
+struct Layer {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool used = false;                        // any barrier or use yet
     VkPipelineStageFlags2 let = 0;            // the stages and accesses the last barrier let through,
@@ -781,14 +792,24 @@ struct Image {
     VkPipelineStageFlags2 read = 0, wrote = 0;  // and those that have used it since
     VkAccessFlags2 wrote_access = 0;
 };
+struct Image {
+    uint32_t width = 0, height = 0, layers = 1, texel = 4;
+    std::array<uint64_t, 6> holds{};
+    std::array<Layer, 6> each{};
+    bool drawn = false;  // a draw's target, ever
+};
+struct View {
+    VkImage image = VK_NULL_HANDLE;
+    uint32_t first = 0, count = 1;  // its layers
+};
 bool on = false;
 std::unordered_map<VkImage, Image> images;
-std::unordered_map<VkImageView, VkImage> views;
+std::unordered_map<VkImageView, View> views;
 std::unordered_map<VkCommandBuffer, std::vector<std::function<void()>>> commands;
 uint64_t seen = 0;  // what the draws were given and sampled, and the pictures shown
-uint64_t copies = 0, barriers = 0, sampled = 0;
+uint64_t copies = 0, barriers = 0, sampled = 0, cubes_drawn = 0;  // (the last: cube maps sampled whose image is drawn to)
 const float* constants = nullptr;  // the vertex constants a draw is to be given now (null: not checked)
-VkImage target = VK_NULL_HANDLE, depth = VK_NULL_HANDLE;  // of the rendering instance being done
+View target, depth;  // of the rendering instance being done
 VkRect2D area{};
 
 VkPipelineStageFlags2 stages(VkPipelineStageFlags2 s) {
@@ -802,12 +823,12 @@ Image& image_of(VkImage i, const char* what) {
     if (it == images.end()) qilin::rt::fatal("%s uses an image that was destroyed", what);
     return it->second;
 }
-Image& image_of(VkImageView v, const char* what) {
+const View& view_of(VkImageView v, const char* what) {
     const auto it = views.find(v);
     if (it == views.end()) qilin::rt::fatal("%s uses a view that was destroyed", what);
-    return image_of(it->second, what);
+    return it->second;
 }
-void use(Image& i, const char* what, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access, bool writes) {
+void use(Layer& i, const char* what, VkImageLayout layout, VkPipelineStageFlags2 stage, VkAccessFlags2 access, bool writes) {
     if (i.layout != layout) qilin::rt::fatal("%s finds its image in layout %d, not %d", what, static_cast<int>(i.layout), static_cast<int>(layout));
     if ((stage & ~i.let) || (access & ~i.let_access)) qilin::rt::fatal("%s isn't let through by its image's last barrier", what);
     if (i.wrote) qilin::rt::fatal("%s comes after a write to its image with no barrier between", what);
@@ -816,16 +837,22 @@ void use(Image& i, const char* what, VkImageLayout layout, VkPipelineStageFlags2
     else i.read |= stage;
 }
 void barrier(const VkImageMemoryBarrier2& b) {
-    Image& i = image_of(b.image, "a barrier");
-    if (b.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && b.oldLayout != i.layout)
-        qilin::rt::fatal("a barrier takes an image from layout %d that is in %d", static_cast<int>(b.oldLayout), static_cast<int>(i.layout));
-    const VkPipelineStageFlags2 from = stages(b.srcStageMask);
-    if (((i.read | i.wrote) & ~from) || (i.used && !(i.read | i.wrote) && !(i.let & from))) qilin::rt::fatal("a barrier doesn't wait for its image's last use");
-    if (i.wrote && !(i.wrote_access & accesses(b.srcAccessMask))) qilin::rt::fatal("a barrier doesn't make its image's last write available");
-    if (b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) i.holds.fill(kNothing);
-    i.layout = b.newLayout, i.let = stages(b.dstStageMask), i.let_access = accesses(b.dstAccessMask);
-    i.read = i.wrote = 0, i.wrote_access = 0, i.used = true;
+    Image& image = image_of(b.image, "a barrier");
+    const uint32_t first = b.subresourceRange.baseArrayLayer;
+    const uint32_t end = b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS ? image.layers : first + b.subresourceRange.layerCount;
+    if (first >= end || end > image.layers) qilin::rt::fatal("a barrier of layers its image hasn't");
     ++barriers;
+    for (uint32_t layer = first; layer < end; ++layer) {
+        Layer& i = image.each.at(layer);
+        if (b.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && b.oldLayout != i.layout)
+            qilin::rt::fatal("a barrier takes an image from layout %d that is in %d", static_cast<int>(b.oldLayout), static_cast<int>(i.layout));
+        const VkPipelineStageFlags2 from = stages(b.srcStageMask);
+        if (((i.read | i.wrote) & ~from) || (i.used && !(i.read | i.wrote) && !(i.let & from))) qilin::rt::fatal("a barrier doesn't wait for its image's last use");
+        if (i.wrote && !(i.wrote_access & accesses(b.srcAccessMask))) qilin::rt::fatal("a barrier doesn't make its image's last write available");
+        if (b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) image.holds.at(layer) = kNothing;
+        i.layout = b.newLayout, i.let = stages(b.dstStageMask), i.let_access = accesses(b.dstAccessMask);
+        i.read = i.wrote = 0, i.wrote_access = 0, i.used = true;
+    }
 }
 bool whole(const Image& i, VkOffset2D at, VkExtent2D size) { return at.x <= 0 && at.y <= 0 && size.width >= i.width && size.height >= i.height; }
 void clear(uint64_t& holds, const Image& i, uint64_t value, const VkRect2D& rect) {
@@ -851,7 +878,7 @@ void stub_images() {
     };
     vkCreateImageView = [](VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* out) {
         *out = fake_handle<VkImageView>();
-        model::views[*out] = info->image;
+        model::views[*out] = {info->image, info->subresourceRange.baseArrayLayer, info->subresourceRange.layerCount};
         return VK_SUCCESS;
     };
     vkDestroyImage = [](VkDevice, VkImage i, const VkAllocationCallbacks*) { model::images.erase(i); };
@@ -873,11 +900,11 @@ void stub_images() {
     vkCmdPipelineBarrier2 = [](VkCommandBuffer cmd, const VkDependencyInfo* d) {
         for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i) model::keep(cmd, [b = d->pImageMemoryBarriers[i]] { model::barrier(b); });
     };
-    vkCmdClearColorImage = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* value, uint32_t, const VkImageSubresourceRange*) {
-        model::keep(cmd, [=, v = *value] {
+    vkCmdClearColorImage = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* value, uint32_t, const VkImageSubresourceRange* range) {
+        model::keep(cmd, [=, v = *value, layer = range->baseArrayLayer] {
             model::Image& i = model::image_of(image, "a clear of an image");
-            model::use(i, "a clear of an image", layout, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
-            i.holds[0] = model::mix(1, model::mix_bytes(2, &v, sizeof v));
+            model::use(i.each.at(layer), "a clear of an image", layout, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            i.holds.at(layer) = model::mix(1, model::mix_bytes(2, &v, sizeof v));
         });
     };
     vkCmdCopyImage = [](VkCommandBuffer cmd, VkImage from, VkImageLayout from_layout, VkImage to, VkImageLayout to_layout, uint32_t, const VkImageCopy* copies) {
@@ -885,10 +912,8 @@ void stub_images() {
             ++model::copies;
             model::Image& a = model::image_of(from, "a copy");
             model::Image& b = model::image_of(to, "a copy");
-            model::use(a, "a copy's source", from_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
-            // (A cube map's faces are written one after another with no barrier between: each its own layer.)
-            const bool another_face = b.wrote && c.dstSubresource.baseArrayLayer > 0;
-            if (!another_face) model::use(b, "a copy's destination", to_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            model::use(a.each.at(c.srcSubresource.baseArrayLayer), "a copy's source", from_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
+            model::use(b.each.at(c.dstSubresource.baseArrayLayer), "a copy's destination", to_layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
             const uint64_t part = model::part_of(a, c.srcSubresource.baseArrayLayer, c.extent.width, c.extent.height);
             uint64_t& holds = b.holds.at(c.dstSubresource.baseArrayLayer);
             holds = model::whole(b, {c.dstOffset.x, c.dstOffset.y}, {c.extent.width, c.extent.height}) ? part : model::mix(model::mix_bytes(holds, &c, sizeof c), part);
@@ -900,7 +925,10 @@ void stub_images() {
     vkCmdCopyBufferToImage = [](VkCommandBuffer cmd, VkBuffer buffer, VkImage image, VkImageLayout layout, uint32_t count, const VkBufferImageCopy* copies) {
         model::keep(cmd, [=, list = std::vector<VkBufferImageCopy>(copies, copies + count)] {
             model::Image& i = model::image_of(image, "an upload");
-            model::use(i, "an upload", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
+            std::array<bool, 6> written{};
+            for (const VkBufferImageCopy& c : list)
+                if (!std::exchange(written.at(c.imageSubresource.baseArrayLayer), true))
+                    model::use(i.each.at(c.imageSubresource.baseArrayLayer), "an upload", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, true);
             for (const VkBufferImageCopy& c : list) {
                 const size_t bytes = size_t{c.imageExtent.width} * c.imageExtent.height * (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4);
                 const uint64_t hash = model::mix_bytes(0xcbf29ce484222325ull, g_buffers.at(buffer)->memory + c.bufferOffset, bytes);
@@ -915,14 +943,14 @@ void stub_images() {
     vkCmdCopyImageToBuffer = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, VkBuffer buffer, uint32_t count, const VkBufferImageCopy* copies) {
         model::keep(cmd, [=, list = std::vector<VkBufferImageCopy>(copies, copies + count)] {
             model::Image& i = model::image_of(image, "a copy to a buffer");
-            model::use(i, "a copy to a buffer", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
             for (const VkBufferImageCopy& c : list) {
+                model::use(i.each.at(c.imageSubresource.baseArrayLayer), "a copy to a buffer", layout, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, false);
                 const uint32_t texel = c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_STENCIL_BIT ? 1 : 4, row = c.bufferRowLength ? c.bufferRowLength : c.imageExtent.width;
                 for (uint32_t y = 0; y < c.imageExtent.height; ++y)
                     for (uint32_t x = 0; x < c.imageExtent.width; ++x) {
                         const uint64_t place = static_cast<uint64_t>(c.imageOffset.y + static_cast<int32_t>(y)) << 32 | static_cast<uint32_t>(c.imageOffset.x + static_cast<int32_t>(x));
                         // (A depth a D32 image can hold: a fraction.)
-                        uint32_t v = static_cast<uint32_t>(model::mix(i.holds[0], place));
+                        uint32_t v = static_cast<uint32_t>(model::mix(i.holds.at(c.imageSubresource.baseArrayLayer), place));
                         if (c.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) v = std::bit_cast<uint32_t>(static_cast<float>(v >> 8) / 16777216.0f);
                         std::memcpy(g_buffers.at(buffer)->memory + c.bufferOffset + (size_t{y} * row + x) * texel, &v, texel);
                     }
@@ -934,21 +962,27 @@ void stub_images() {
         const VkRenderingAttachmentInfo depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
         const VkRenderingAttachmentInfo stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
         model::keep(cmd, [colour, depth, stencil, area = info->renderArea] {
-            model::area = area, model::target = model::depth = VK_NULL_HANDLE;
+            model::area = area, model::target = model::depth = {};
             if (colour.imageView) {
-                model::Image& i = model::image_of(colour.imageView, "a rendering instance");
-                model::use(i, "a colour attachment", colour.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, model::kColourAccess, true);
-                model::target = model::views.at(colour.imageView);
-                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && i.holds[0] == model::kNothing) qilin::rt::fatal("a colour attachment is loaded that holds nothing");
-                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) model::clear(i.holds[0], i, model::mix_bytes(3, &colour.clearValue.color, 16), area);
+                const model::View to = model::view_of(colour.imageView, "a rendering instance");
+                model::Image& i = model::image_of(to.image, "a rendering instance");
+                uint64_t& holds = i.holds.at(to.first);
+                if (to.count != 1) qilin::rt::fatal("a rendering instance on a view of several layers");
+                model::use(i.each.at(to.first), "a colour attachment", colour.imageLayout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, model::kColourAccess, true);
+                model::target = to;
+                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && holds == model::kNothing) qilin::rt::fatal("a colour attachment is loaded that holds nothing");
+                if (colour.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) model::clear(holds, i, model::mix_bytes(3, &colour.clearValue.color, 16), area);
             }
             if (depth.imageView) {
-                model::Image& i = model::image_of(depth.imageView, "a rendering instance");
-                model::use(i, "a depth attachment", depth.imageLayout, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, model::kDepthAccess, true);
-                model::depth = model::views.at(depth.imageView);
-                if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && i.holds[0] == model::kNothing) qilin::rt::fatal("a depth attachment is loaded that holds nothing");
+                const model::View to = model::view_of(depth.imageView, "a rendering instance");
+                model::Image& i = model::image_of(to.image, "a rendering instance");
+                uint64_t& holds = i.holds.at(to.first);
+                if (to.count != 1) qilin::rt::fatal("a rendering instance on a view of several layers");
+                model::use(i.each.at(to.first), "a depth attachment", depth.imageLayout, VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT, model::kDepthAccess, true);
+                model::depth = to;
+                if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && holds == model::kNothing) qilin::rt::fatal("a depth attachment is loaded that holds nothing");
                 if (depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
-                    model::clear(i.holds[0], i, model::mix(model::mix_bytes(4, &depth.clearValue.depthStencil.depth, 4), stencil.clearValue.depthStencil.stencil), area);
+                    model::clear(holds, i, model::mix(model::mix_bytes(4, &depth.clearValue.depthStencil.depth, 4), stencil.clearValue.depthStencil.stencil), area);
             }
         });
     };
@@ -956,8 +990,9 @@ void stub_images() {
         for (uint32_t n = 0; n < count; ++n)
             model::keep(cmd, [c = clears[n], rect = rects[0].rect] {
                 const bool colour = c.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
-                model::Image& i = model::image_of(colour ? model::target : model::depth, "a clear");
-                model::clear(i.holds[0], i, model::mix_bytes(c.aspectMask, &c.clearValue, colour ? 16 : 8), rect);
+                const model::View& to = colour ? model::target : model::depth;
+                model::Image& i = model::image_of(to.image, "a clear");
+                model::clear(i.holds.at(to.first), i, model::mix_bytes(c.aspectMask, &c.clearValue, colour ? 16 : 8), rect);
             });
     };
     // A draw: what it is given (digest_draw) and what its textures hold when the GPU comes to it.
@@ -975,20 +1010,25 @@ void stub_images() {
         model::keep(cmd, [given, textures = g_bound.textures ? g_sets.at(g_bound.textures) : std::vector<SetTexture>{}] {
             uint64_t h = given;
             for (const SetTexture& t : textures) {
-                model::Image& i = model::image_of(t.view, "a draw's texture");
-                if (model::views.at(t.view) == model::target || model::views.at(t.view) == model::depth) qilin::rt::fatal("a draw samples what it draws to");
-                model::use(i, "a draw's texture", VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false);
+                const model::View view = model::view_of(t.view, "a draw's texture");
+                model::Image& i = model::image_of(view.image, "a draw's texture");
                 h = model::mix(h, t.binding);
-                for (uint32_t layer = 0; layer < i.layers; ++layer) {
+                if (view.count == 6 && i.drawn) ++model::cubes_drawn;
+                for (uint32_t layer = view.first; layer < view.first + view.count; ++layer) {
+                    for (const model::View& to : {model::target, model::depth})
+                        if (to.image == view.image && to.first == layer) qilin::rt::fatal("a draw samples what it draws to");
+                    model::use(i.each.at(layer), "a draw's texture", VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false);
                     if (i.holds.at(layer) == model::kNothing) qilin::rt::fatal("a draw samples an image that holds nothing");
                     h = model::mix(h, i.holds[layer]);
                 }
                 ++model::sampled;
             }
             model::seen = model::mix(model::seen, h);
-            for (const VkImage to : {model::target, model::depth})
-                if (to) {
-                    uint64_t& holds = model::image_of(to, "a draw").holds[0];
+            for (const model::View& to : {model::target, model::depth})
+                if (to.image) {
+                    model::Image& i = model::image_of(to.image, "a draw");
+                    i.drawn = true;
+                    uint64_t& holds = i.holds.at(to.first);
                     holds = model::mix(holds, h);
                 }
         });
@@ -1257,10 +1297,17 @@ struct Acts {
     rr7::RsxState* s = nullptr;
     uint64_t draws = 0;
     rr7::Draw d;
+    std::function<void(uint32_t)> before_index_list;  // (check_index_lists: called with the draw's number)
     void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
         ++draws;
+        if (g_lists && indexed) {
+            before_index_list(static_cast<uint32_t>(draws));
+            static rr7::Draw plain;
+            if (!rr7::gather_draw(*s, {rr7::guest_memory(), io_address}, first, count, indexed, at, plain)) return;
+            g_lists->push_back({plain.indices});
+        }
         if (depth == Depth::parse) return;
-        if (!rr7::gather_draw(*s, {rr7::guest_memory(), io_address}, first, count, indexed, at, d)) return;
+        if (!rr7::gather_draw(*s, {rr7::guest_memory(), io_address, depth == Depth::draw ? rr7::renderer_kept_indices : nullptr}, first, count, indexed, at, d)) return;
         if (depth == Depth::draw) rr7::renderer_draw(d);
     }
     void inline_word(uint32_t, uint32_t, uint32_t) { qilin::rt::fatal("no inline transfers in the bench"); }
@@ -1298,6 +1345,59 @@ void run_frame(rr7::RsxState& s, Acts& acts, uint32_t bytes) {
         rr7::run_command(s, method, count, (header & 0x40000000u) != 0, m + kIo + at + 4, at, acts);
         at += 4 + 4 * count;
     }
+}
+
+// Index lists kept between draws (renderer_kept_indices): frames whose index arrays the game leaves alone, changes once, at
+// every frame or at every other, or the RSX writes between two draws of a batch. Every draw must be given what a plain
+// reading of guest memory gives, and most of the lists come from an earlier draw.
+bool check_index_lists(rr7::RsxState& s, uint32_t bytes) {
+    std::vector<ListGiven> lists;
+    Acts acts;
+    acts.s = &s;
+    uint32_t frame = 0;
+    uint8_t* const arrays = g_space->base() + rr7::kRsxLocal + kIndices;
+    const auto change = [&](uint32_t d) {
+        uint8_t* const index = arrays + d * 512 + 2 * ((frame * 31 + d) % kIndicesPerDraw);
+        rr7::renderer_fault(rr7::kRsxLocal + static_cast<uint32_t>(index - arrays) + kIndices);  // (as the write's fault on a watched page has it)
+        index[0] = 0, index[1] = static_cast<uint8_t>((index[1] + 1) % kVerticesPerDraw);
+    };
+    acts.before_index_list = [&](uint32_t number) {
+        const uint32_t d = number - 1;
+        if (d / 2 % 8 != 4) return;
+        change(d);  // (an inline transfer of the RSX's)
+        rr7::renderer_guest_written(rr7::kRsxLocal + kIndices + d * 512, 2 * kIndicesPerDraw, "an index array written");
+    };
+    const uint64_t kept = rr7::renderer_counters().kept_lists;
+    const uint64_t vk_draws = g_vk_draws;
+    const bool digesting = std::exchange(g_digesting, false);
+    size_t checked = 0;
+    for (; frame < 12; ++frame) {
+        for (uint32_t d = 0; d < kDraws; d += 2)
+            if (const uint32_t kind = d / 2 % 8; kind == 2 || (kind == 1 && frame == 4) || (kind == 3 && frame % 2 == 1)) change(d);
+        lists.clear(), acts.draws = 0;
+        g_lists = &lists;
+        run_frame(s, acts, bytes);
+        g_lists = nullptr;
+        for (const ListGiven& list : lists) {
+            bool same = list.count == list.wanted.size();
+            for (uint32_t i = 0; i < list.count && same; ++i) {
+                uint32_t index = 0;
+                std::memcpy(&index, list.given + size_t{i} * (list.narrow ? 2 : 4), list.narrow ? 2 : 4);  // (a little-endian host's, as Vulkan's)
+                same = index == list.wanted[i];
+                if (!same) std::fprintf(stderr, "index %u of %u is %u, not %u\n", i, list.count, index, list.wanted[i]);
+            }
+            if (!same)
+                return std::fprintf(stderr, "frame %u: indexed draw %zu is given %u indices other than the %zu guest memory holds\n", frame, static_cast<size_t>(&list - lists.data()),
+                                    list.count, list.wanted.size()), false;
+            ++checked;
+        }
+    }
+    g_digesting = digesting, g_vk_draws = vk_draws;
+    const uint64_t from_before = rr7::renderer_counters().kept_lists - kept;
+    std::printf("index lists: %zu checked, %llu of them kept from an earlier draw\n", checked, static_cast<unsigned long long>(from_before));
+    const char* const keep = std::getenv("RR7_KEEP_VERTICES");
+    if (keep && std::strcmp(keep, "0") == 0) return from_before == 0;
+    return from_before > checked / 2 && from_before < checked * 3 / 4;
 }
 
 bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
@@ -1417,12 +1517,12 @@ bool verify_surfaces(rr7::RsxState& state) {
         ++shown, between += frame.between;
     });
     struct Result {
-        uint64_t seen, memory, copies, barriers, sampled;
+        uint64_t seen, memory, copies, barriers, sampled, cubes;
         unsigned shown, between;
     };
     const auto run = [&](uint32_t number, bool copy) {
         rr7::renderer_set_copy_surfaces(copy);
-        model::seen = 1, model::copies = model::barriers = model::sampled = 0, shown = between = 0;
+        model::seen = 1, model::copies = model::barriers = model::sampled = model::cubes_drawn = 0, shown = between = 0;
         const Source a{kA, kSide}, b{kB, kSide}, corner{kA, kSide / 2}, cube{kFaces, kSide, true}, face{kFaces + 2 * kBytes, kSide};
         const uint32_t grown = kGrown + number * 0x8000;
         for (uint32_t frame = 0; frame < 6; ++frame) {
@@ -1444,6 +1544,8 @@ bool verify_surfaces(rr7::RsxState& state) {
             for (uint32_t k = 0; k < 6; ++k) clear(kFaces + k * kBytes, 0xff000000u + k * 0x111111u + frame), draw(kFaces + k * kBytes, 0, k % 2 ? a : Source{});
             draw(screen, 3, face, cube, true);  // a cube map's six, and one of them by itself in the same draw
             draw(screen, 3, face, cube, true);
+            // One of its faces drawn from the cube it is in (what it samples of itself is what it was), then sampled again.
+            draw(kFaces + 4 * kBytes, 3, face, cube), draw(screen, 3, face, cube, true);
             if (frame == 3) {
                 // Surfaces of the batch before, waiting to be written back: sampled, then drawn; and touched by the game
                 // while a batch that uses them is recorded.
@@ -1469,7 +1571,7 @@ bool verify_surfaces(rr7::RsxState& state) {
         rr7::renderer_flush("the end");
         rr7::renderer_guest_access(rr7::kRsxLocal + kArea, kEnd - kArea);
         const uint8_t* const memory = rr7::guest_memory() + rr7::kRsxLocal;
-        return Result{model::seen, model::mix_bytes(model::mix_bytes(1, memory + kArea, kGrown - kArea), memory + grown, kBytes), model::copies, model::barriers, model::sampled, shown, between};
+        return Result{model::seen, model::mix_bytes(model::mix_bytes(1, memory + kArea, kGrown - kArea), memory + grown, kBytes), model::copies, model::barriers, model::sampled, model::cubes_drawn, shown, between};
     };
     // Constants written before most draws, now the same and now not, in and out of what the next draw's program reads: each draw
     // given the game's, and a block used again where it holds them.
@@ -1491,14 +1593,15 @@ bool verify_surfaces(rr7::RsxState& state) {
     rr7::set_present_sink({});
     for (const Result* one : {&as_they_are, &copied, &again}) {
         const Result& r = *one;
-        std::printf("surfaces %s: %llu textures sampled, digest %016llx, guest memory %016llx; %llu image copies, %llu image barriers; %u pictures shown, %u of them between\n",
+        std::printf("surfaces %s: %llu textures sampled, digest %016llx, guest memory %016llx; %llu image copies, %llu image barriers, %llu cube maps sampled as they are; %u pictures shown, %u of them between\n",
                     one == &copied ? "copied" : "sampled", static_cast<unsigned long long>(r.sampled), static_cast<unsigned long long>(r.seen), static_cast<unsigned long long>(r.memory),
-                    static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.barriers), r.shown, r.between);
+                    static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.barriers), static_cast<unsigned long long>(r.cubes), r.shown, r.between);
     }
     for (const Result* r : {&copied, &again})
         if (r->seen != as_they_are.seen || r->memory != as_they_are.memory || r->sampled != as_they_are.sampled || r->shown != as_they_are.shown)
             return std::fprintf(stderr, "surfaces sampled as they are and copied don't draw the same\n"), false;
     if (!as_they_are.between) return std::fprintf(stderr, "no interpolated frame was drawn\n"), false;
+    if (!as_they_are.cubes || copied.cubes) return std::fprintf(stderr, "cube maps drawn were%s sampled without a copy\n", copied.cubes ? "" : " never"), false;
     if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;
     return true;
 }
@@ -1824,5 +1927,6 @@ int main(int argc, char** argv) {
     }
     if (expect_ahead && (counted.pipelines_drawing != 0 || counted.pipelines_ahead == 0))
         return std::fprintf(stderr, "expected every pipeline made ahead, from the folder's record\n"), 1;
+    if (!check_index_lists(s, bytes)) return std::fprintf(stderr, "index lists kept between draws are wrong, or none are kept\n"), 1;
     return 0;
 }

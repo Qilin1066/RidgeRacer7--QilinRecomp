@@ -438,7 +438,7 @@ void FrameTimes::report(uint64_t flips) {
                    static_cast<double>(now.hash_bytes - was.hash_bytes) / 1e6 / count, per(now.decode_ns - was.decode_ns),
                    static_cast<double>(now.decode_bytes - was.decode_bytes) / 1e6 / count, each(now.surface_textures - was.surface_textures), each(now.images - was.images),
                    per(now.image_ns - was.image_ns), per(now.upload_ns - was.upload_ns));
-    qilin::rt::log("frames:   of the draws, programs found %.2f ms, vertices %.2f ms (%.1f MB drawn from runs kept, not converted; %.1f MB written to the arenas: vertices %.1f, indices %.1f, constants %.1f, texels %.1f), constants %.2f ms; textures not hashed (read-only pages) %.1f MB, writes to those pages %.1f",
+    qilin::rt::log("frames:   of the draws (one in eight timed step by step, for all), programs found %.2f ms, vertices %.2f ms (%.1f MB drawn from runs kept, not converted; %.1f MB written to the arenas: vertices %.1f, indices %.1f, constants %.1f, texels %.1f), constants %.2f ms; textures not hashed (read-only pages) %.1f MB, writes to those pages %.1f",
                    per(now.program_ns - was.program_ns), per(now.vertex_ns - was.vertex_ns), static_cast<double>(now.kept_vertex_bytes - was.kept_vertex_bytes) / 1e6 / count,
                    static_cast<double>(now.arena_bytes - was.arena_bytes) / 1e6 / count,
                    static_cast<double>(now.arena_kinds[0] - was.arena_kinds[0]) / 1e6 / count, static_cast<double>(now.arena_kinds[1] - was.arena_kinds[1]) / 1e6 / count,
@@ -504,7 +504,9 @@ void trace_parts() {
 void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
     static Draw one;  // (one, reused, when the RSX is one thread; else the render thread's next slot)
     Draw& d = g_render.on ? g_render.next_draw() : one;
-    if (!gather_draw(r.s, guest(), first, count, indexed, at, d)) return;
+    GuestView view = guest();
+    if (!g_render.on && !draw_logged()) view.kept_indices = renderer_kept_indices;
+    if (!gather_draw(r.s, view, first, count, indexed, at, d)) return;
     // A development aid, never a way to play: RR7_SCENE_TEST=1 draws to main-memory surfaces (a race's scene) with no depth
     // test, culling or alpha test, to tell a fragment test's fault from the geometry's.
     // (RR7_SCENE_TEST=depth: only the depth test.)

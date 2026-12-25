@@ -97,7 +97,7 @@ uint32_t state(uint32_t method) { return r.s[method]; }
 // before is recorded. A race's frame was 8 ms of one thread, some 3 of them reading commands and gathering draws.
 //
 // Two threads where the computer has four logical processors or more, but on phones and tablets, whose processors aren't
-// alike and share their heat. (Lakeshore Drive's first seconds, one build, 2026-12-25 with other programs busy, a Ryzen 7
+// alike and share their heat. (Rave City Riverfront's flyover, countdown and start, 2026-12-25, other programs busy, a Ryzen 7
 // 5800X, ms a flip in one thread and in two: 9.03 and 7.77, 9.00 and 6.84; the process held to four logical processors of
 // two cores, 7.95 and 6.72, 8.19 and 7.43; held to two, one pair of runs, 15.80 and 20.75, and the sound woke late more
 // often. No computer that has only so many was tried.) RR7_RSX_SPLIT=0 or 1 says which (a development aid). Always one with RR7_DRAWLOG or RR7_RSX_SURVEY, which look at each draw as its commands are read.

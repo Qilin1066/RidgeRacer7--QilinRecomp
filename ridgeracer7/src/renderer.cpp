@@ -1406,6 +1406,19 @@ bool draws_timed() {
     static const bool timed = parts_timed() || std::getenv("RR7_SECONDS") || std::getenv("RR7_TRACE");
     return timed;
 }
+// What the times of the draw now begun, step by step, count for: 0, they aren't taken; 1, a trace's, of every draw; 8, of a draw
+// in eight picked at random (a fixed eighth would be the same few draws of every frame), for the seven left alone. Every step
+// of every draw read the clock some twenty times a draw, and a race's report of 2.7 ms a flip held a fifth of a
+// millisecond and more of that. (A draw's time as a whole is taken for each.)
+constexpr uint32_t kTimedDraws = 8;
+uint32_t step_weight() {
+    if (!draws_timed()) return 0;
+    static const bool every = std::getenv("RR7_TRACE") != nullptr;
+    if (every) return 1;
+    static uint32_t random = 1;  // (the RSX's thread's alone)
+    random ^= random << 13, random ^= random >> 17, random ^= random << 5;
+    return random % kTimedDraws ? 0 : kTimedDraws;
+}
 Clock::time_point timed_now() { return draws_timed() ? Clock::now() : Clock::time_point{}; }
 thread_local bool t_rsx_thread = false;  // (renderer_on_rsx_thread)
 // What the RSX's command now is, for the log line of a new surface read in from guest memory (RR7_FRAME_TIMES).
@@ -4244,15 +4257,16 @@ void renderer_draw(const Draw& d) {
             if (ends) fsr3_end_scene(r);
         }
     }
-    const bool timing = parts_timed();
-    if (timing) g_stats.program_ns += since(draw_start);
+    const uint32_t weight = step_weight();
+    const bool timing = weight && parts_timed();
+    if (timing) g_stats.program_ns += since(draw_start) * weight;
     // (The other steps' times, each from the end of the one before: `lap` adds one and starts the next; `restart` starts the
     // next after a step timed on its own.)
     Clock::time_point mark = draw_start;
     const auto lap = [&](DrawStep step) {
         if (!timing) return;
         const Clock::time_point now = Clock::now();
-        g_stats.step_ns[static_cast<size_t>(step)] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count());
+        g_stats.step_ns[static_cast<size_t>(step)] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - mark).count()) * weight;
         mark = now;
     };
     const auto restart = [&] {
@@ -4425,7 +4439,7 @@ void renderer_draw(const Draw& d) {
     };
     lap(DrawStep::surfaces);
     if (!r.recording) r.packs.update();  // (as begin_batch would: before any replacement is taken)
-    const Clock::time_point texture_start = timed_now();
+    const Clock::time_point texture_start = weight ? Clock::now() : Clock::time_point{};
     const bool reused = texture_units && same_as_before();
     uint32_t upload_count = reused ? before.count : 0;
     if (reused)
@@ -4676,7 +4690,7 @@ void renderer_draw(const Draw& d) {
         ++g_stats.textures, g_stats.texture_bytes += uploaded;  // (decoded below, into the arena: VertexJobs::run times it)
         note_decode(r.decode_census, up.key, up.cached->hash, uploaded, up.packs, up.changed);
     }
-    add_draw_stat(g_stats.texture_ns, timed_since(texture_start));
+    if (weight) add_draw_stat(g_stats.texture_ns, since(texture_start) * weight);
     restart();
     bool any_decoded = false;  // (or copied from a surface: either is done outside a rendering instance, but uploads ahead)
     for (const Upload& up : uploads) any_decoded = any_decoded || (up.decode && !up.ahead) || up.copy;
@@ -4811,7 +4825,7 @@ void renderer_draw(const Draw& d) {
     }
     if (list) index_buffer = r.vertex_keep.buffer(list->block), index_at = list->at;
     const Clock::time_point constant_start = timing ? Clock::now() : Clock::time_point{};
-    if (timing) g_stats.vertex_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(constant_start - vertex_start).count());
+    if (timing) g_stats.vertex_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(constant_start - vertex_start).count()) * weight;
     // The constants.
     // (The vertex constants the program reads, at their places in a block of all 468 whose start is the descriptor's offset:
     // copied again only when the game has changed them since the batch's last copy, or the program reads some it hasn't,
@@ -4830,13 +4844,17 @@ void renderer_draw(const Draw& d) {
         const uint32_t from = same_constants ? std::min(constants_first, r.constants_first) : constants_first;
         const uint32_t to = same_constants ? std::max(constants_end, r.constants_end) : constants_end;
         if (parts_timed()) {
-            static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and place)
-            static uint64_t blocks_batch = UINT64_MAX;
-            if (blocks_batch != r.flushes) blocks.clear(), blocks_batch = r.flushes;
-            const bool known = !blocks.insert(hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from).second;
             if (!same_constants) ++g_frame_counts.constants_written;
             if (same_values) ++g_frame_counts.constants_same;
-            else if (known) ++g_frame_counts.constants_earlier;
+            // (Looked for in one batch of kTimedDraws, for them all: hashing every draw's 7 KB was itself most of the time
+            // reported for the constants.)
+            if ((r.flushes * 0x9e3779b97f4a7c15ull >> 32) % kTimedDraws == 0) {
+                static std::unordered_set<uint64_t> blocks;  // (those of the batch, by a hash of their values and place)
+                static uint64_t blocks_batch = UINT64_MAX;
+                if (blocks_batch != r.flushes) blocks.clear(), blocks_batch = r.flushes;
+                const bool known = !blocks.insert(hash_bytes(reinterpret_cast<const uint8_t*>(d.vertex_constants + 4 * from), size_t{to - from} * 16) ^ from).second;
+                if (known && !same_values) g_frame_counts.constants_earlier += kTimedDraws;
+            }
         }
         if (!same_values) {
             r.constants_at = arena_take_block(r, kVertexConstants * 16, VkDeviceSize{from} * 16, VkDeviceSize{to} * 16);
@@ -4879,7 +4897,7 @@ void renderer_draw(const Draw& d) {
                 qilin::rt::log("(draw)   fragment constant %zu (at byte %u): %g %g %g %g", i, static_cast<unsigned>(fs.constant_slots[i]), v[0], v[1], v[2], v[3]);
             }
     }
-    if (timing) g_stats.constant_ns += since(constant_start);
+    if (timing) g_stats.constant_ns += since(constant_start) * weight;
     restart();
     // Set 0's offsets: the batch's set, at the draw's blocks.
     const std::array<uint32_t, 2> constant_offsets{static_cast<uint32_t>(vertex_constants_at), static_cast<uint32_t>(fragment_constants_at)};

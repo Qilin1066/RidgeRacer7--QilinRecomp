@@ -438,7 +438,7 @@ void FrameTimes::report(uint64_t flips) {
                    static_cast<double>(now.hash_bytes - was.hash_bytes) / 1e6 / count, per(now.decode_ns - was.decode_ns),
                    static_cast<double>(now.decode_bytes - was.decode_bytes) / 1e6 / count, each(now.surface_textures - was.surface_textures), each(now.images - was.images),
                    per(now.image_ns - was.image_ns), per(now.upload_ns - was.upload_ns));
-    qilin::rt::log("frames:   of the draws, programs found %.2f ms, vertices %.2f ms (%.1f MB drawn from runs kept, not converted; %.1f MB written to the arenas: vertices %.1f, indices %.1f, constants %.1f, texels %.1f), constants %.2f ms; textures not hashed (read-only pages) %.1f MB, writes to those pages %.1f",
+    qilin::rt::log("frames:   of the draws (one in eight timed step by step, for all), programs found %.2f ms, vertices %.2f ms (%.1f MB drawn from runs kept, not converted; %.1f MB written to the arenas: vertices %.1f, indices %.1f, constants %.1f, texels %.1f), constants %.2f ms; textures not hashed (read-only pages) %.1f MB, writes to those pages %.1f",
                    per(now.program_ns - was.program_ns), per(now.vertex_ns - was.vertex_ns), static_cast<double>(now.kept_vertex_bytes - was.kept_vertex_bytes) / 1e6 / count,
                    static_cast<double>(now.arena_bytes - was.arena_bytes) / 1e6 / count,
                    static_cast<double>(now.arena_kinds[0] - was.arena_kinds[0]) / 1e6 / count, static_cast<double>(now.arena_kinds[1] - was.arena_kinds[1]) / 1e6 / count,

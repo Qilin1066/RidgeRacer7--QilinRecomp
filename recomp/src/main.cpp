@@ -1087,7 +1087,7 @@ int cmd_lift(const Args& a) {
     // The C library's memcpy, as the PS3's SDK builds it into a program: known by a hash (64-bit FNV-1a) of its
     // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
     // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
-    // instead (lift.hpp's NativeBody). Its memset likewise, called from 261 places; and the game's own unpacker of its
+    // instead (lift.hpp's NativeBody). Its memmove and memset likewise, the last called from 261 places; and the game's own unpacker of its
     // archive's packs, whose hash differs between the USA's and Japan's programs by its two calls of memcpy.
     struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
     constexpr KnownBody kKnownBodies[] = {
@@ -1119,18 +1119,19 @@ int cmd_lift(const Args& a) {
     // 33 samples in its longest gap. rr7::heap_* (ridgeracer7/src/heap_index.cpp) keep an index of each list beside
     // it and start the walk at the node just before the place, so the lifted code still does the walk's last step
     // and its compares, and every register and memory write is the walk's own. Known by a hash of the instructions,
-    // as memcpy is; `at` is from the function's start.
+    // as memcpy is; `at` is from the function's start. Japan's program has the same three 0xA4 further on, instruction for
+    // instruction but for where their calls go: two hashes each.
     struct HostBefore { uint32_t at; const char* code; };
-    struct HeapFunction { uint64_t hash; uint32_t words; std::vector<HostBefore> before; };
+    struct HeapFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
     const std::vector<HeapFunction> heap_functions = {
         // The heap's set-up (r3 the heap): a new list, so its index starts again.
-        {0x5C822ABFF0F73422ull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
+        {0x5C822ABFF0F73422ull, 0x1E6A4B9A263B808Aull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
         // Allocation (r27 the heap, r31 the block's node): at the walk's first compare, r3 the list's first node; at
         // the insert, r3 the node it goes before.
-        {0xA9600BF00E224F85ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
+        {0xA9600BF00E224F85ull, 0xF380999E978EE558ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
         // Free (r7 the heap, r4 the block's address): at the walk's first compare, r3 the list's first node; where it
         // finds the node, and where it doesn't.
-        {0x44CF9CFB387B63D9ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
+        {0x44CF9CFB387B63D9ull, 0xAF24CC883652C1A1ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
                      {0x1B0, "    rr7::heap_used_lost(m, r7);\n"}}},
     };
     constexpr const char* kHeapDeclarations =
@@ -1151,7 +1152,8 @@ int cmd_lift(const Args& a) {
                 if (known.words == f.words && known.hash == code_hash(f)) input.native = known.host, ++native_copies;
         if (f.landing_pads.empty())
             for (const HeapFunction& h : heap_functions) {
-                if (h.words != f.words || h.hash != code_hash(f)) continue;
+                if (h.words != f.words) continue;
+                if (const uint64_t hash = code_hash(f); hash != h.usa && hash != h.japan) continue;
                 // Each place must be an instruction of the function's (the hash pins the bytes, so this holds).
                 if (!std::ranges::all_of(h.before, [&](const HostBefore& b) {
                         return std::ranges::any_of(input.insns, [&](const auto& i) { return i.first == start + b.at; });

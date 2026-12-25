@@ -1231,8 +1231,9 @@ void add_draw_stat(std::atomic<uint64_t>& counter, uint64_t amount) {
 }
 
 // ---- vertices converted off the RSX's thread ----
-// A race frame's draws convert 20 to 60 MB of vertices from guest memory into the arena, 2 to 6 ms of the RSX's thread
-// (which must finish a frame within a vertical blank: the game drops to 30 frames a second for a second whenever it
+// Before runs were kept between frames, a race frame's draws converted 20 to 60 MB of vertices from guest memory into the
+// arena, 2 to 6 ms of the RSX's thread; runs that aren't kept still are. (That thread
+// must finish a frame within a vertical blank: the game drops to 30 frames a second for a second whenever it
 // doesn't). An attribute's run of more than kVertexJobBytes is converted by one of a few worker threads instead, into the
 // place in the arena the draw has taken for it, while the RSX's thread goes on. Every run is converted before the batch is
 // submitted (renderer_flush) and before anything the game could take to mean that the RSX has read those vertices: a label

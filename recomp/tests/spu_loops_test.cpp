@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "qilin/rt/spu.hpp"
 #include "qilin/rt/spu_fp.hpp"
@@ -317,6 +318,72 @@ void engine_means() {
             compare(what, i.w[0] - first, end - first - 1), same(what, sum, total.w[0]), same(what, old, before.w[0]), same(what, splat(held), 0);
         }
 }
+uint32_t half(const uint8_t* ls, uint32_t at) { return at & 2u ? spu::ls_word(ls, at - 2) & 0xffffu : spu::ls_word(ls, at) >> 16; }
+void set_half(uint8_t* ls, uint32_t at, uint32_t h) {
+    const uint32_t w = spu::ls_word(ls, at & ~3u);
+    spu::set_ls_word(ls, at & ~3u, at & 2u ? (w & 0xffff0000u) | (h & 0xffffu) : (w & 0xffffu) | h << 16);
+}
+// The light trails behind the cars: a strip of vertices and its indices, from a trail's points and a car's past places.
+void trails() {
+    for (const uint32_t count : {1u, 4u, 7u, 16u}) {
+        constexpr uint32_t kPoints = 0x1000, kCar = 0x2000, kMatrices = 0x3000, kTo = 0x8000, kIndices = 0x20000, kRecord = 0x5000, kVertices = 0x5100, kNext = 0x5200;
+        const uint32_t rounds = 1 + below(12), first = 2 * below(50), odd = below(2), before = below(16), alpha_at = 4 * below(2), strip = 2 * (count + 1);
+        set_half(g_start, kPoints + 4, count);
+        for (uint32_t k = 0; k < 16; ++k) set_half(g_start, kCar + 0x50 * k + 0x48, below(16));
+        spu::set_ls_word(g_start, kRecord, kIndices + 2 * odd), set_half(g_start, kRecord + 8, first), set_half(g_start, kNext, 7), set_half(g_start, kVertices + 4, 3);
+        ready();
+        const SpuReg colour = numbers();
+        SpuReg vertex = splat(kTo), turn = splat(0), place = splat(before * 0x00010001u), then = splat(0x6000), now = splat(0x7000);
+        spu::loops::light_trail(g_host, vertex, turn, place, then, now, splat(rounds + 1), splat(kPoints), splat(kCar), splat(kMatrices), colour, splat(alpha_at), splat(kRecord), splat(kVertices),
+                                splat(kNext - 0x9980u), splat(0x3f000));
+        uint32_t last = 0x6000, moved = 0x7000, to = kTo;
+        // (All its arithmetic is in the lifted code's checked runs, which test their results once, at the end.)
+        spu::RunCheck check;
+        const auto mul = [&](const SpuReg& a, const SpuReg& b) { return fm(a, b, check, spu::any_zero); };
+        const auto add = [&](const SpuReg& a, const SpuReg& b) { return fa(a, b, check, spu::any_zero); };
+        const auto mul_add = [&](const SpuReg& a, const SpuReg& b, const SpuReg& c) { return fma(a, b, c, check, spu::any_zero); };
+        const auto word = [&](uint32_t at) { return splat(spu::ls_word(g_plain, at)); };
+        const auto whole = [&](const SpuReg& v) { return spu::cfltu(mul(v, splat(bits(255.0f))), 0); };
+        for (uint32_t k = 0; k < rounds; ++k, to += 16 * strip, std::swap(last, moved)) {
+            const uint32_t at = kCar + 0x50 * ((before + 1 + k) & 15u), matrix = kMatrices + 64 * half(g_plain, at + 0x48);
+            const SpuReg m0 = load(g_plain, matrix), m1 = load(g_plain, matrix + 16), m2 = load(g_plain, matrix + 32), m3 = load(g_plain, matrix + 48);
+            const auto turned = [&](uint32_t row) { return mul_add(m2, word(at + 16 * row + 8), mul_add(m1, word(at + 16 * row + 4), mul(m0, word(at + 16 * row)))); };
+            const SpuReg c0 = turned(0), c1 = turned(1), c2 = turned(2), c3 = add(mul_add(m2, word(at + 56), mul(m0, word(at + 48))), mul_add(m1, word(at + 52), m3));
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t point = kPoints + 0x10 + 32 * i;
+                SpuReg v = add(mul_add(c2, word(point + 8), mul(c0, word(point))), mul_add(c1, word(point + 4), c3));
+                const SpuReg tinted = mul(load(g_plain, point + 16), colour), opaque = whole(tinted);
+                const SpuReg alpha = whole(mul(mul(splat(tinted.w[3]), word(at + 0x40 + alpha_at)), splat(bits(0.5f))));
+                for (uint32_t& w : v.w) w = w == 0x80000000u ? 0u : w;
+                v.w[3] = (opaque.w[0] & 0xffu) << 24 | (opaque.w[1] & 0xffu) << 16 | (opaque.w[2] & 0xffu) << 8 | (alpha.w[0] & 0xffu);
+                store(g_plain, to + 32 * i, load(g_plain, last + 16 * i)), store(g_plain, to + 32 * i + 16, v), store(g_plain, moved + 16 * i, v);
+            }
+            store(g_plain, to + 32 * count, load(g_plain, last)), store(g_plain, to + 32 * count + 16, load(g_plain, moved));
+        }
+        if (check.any()) ++g_wrong, std::puts("light_trail: numbers past the test's range");
+        for (uint32_t i = 0; i < strip * rounds; ++i) set_half(g_plain, kIndices + 2 * (odd + first + i), 7 + i);
+        set_half(g_plain, kRecord + 8, first + strip * rounds), set_half(g_plain, kNext, 7 + strip * rounds), set_half(g_plain, kVertices + 4, 3 + strip * rounds);
+        compare("light_trail", turn.w[0] & 0xffffu, rounds), same("light_trail", vertex, to), same("light_trail", then, last), same("light_trail", now, moved);
+        same("light_trail", place, ((before + rounds) & 15u) * 0x00010001u);
+    }
+}
+// Memory filled with one quadword, but for the last.
+void fills() {
+    for (const uint32_t count : {0u, 1u, 2u, 3u, 300u}) {
+        ready();
+        spu::set_ls_word(g_host, 0x1008, count), spu::set_ls_word(g_plain, 0x1008, count);
+        const SpuReg value = below(2) ? splat(0xffffffffu) : numbers();
+        const uint32_t next = below(3), expected = count > next + 1 ? count - next - 1 : 0;
+        const uint32_t done = spu::fill_ahead(g_host, 0x2000, splat(next * 0x00010001u), value, 0x1000, 8);
+        for (uint32_t i = 0; i < expected; ++i) store(g_plain, 0x2000 + 16 * (next + i), value);
+        compare("fill_ahead", done, expected);
+        // (Its count in what it would fill, and past the end of the memory.)
+        if (count == 300) {
+            compare("fill_ahead over its count", spu::fill_ahead(g_host, 0x800, splat(0), value, 0x1000, 8), 0);
+            compare("fill_ahead past the end", spu::fill_ahead(g_host, 0x3ff00, splat(0), value, 0x1000, 8), 0);
+        }
+    }
+}
 // Where a loop's memory overlaps, wraps or is askew, or its floats are large, nothing may be done.
 void refusals() {
     ready();
@@ -339,7 +406,7 @@ int main() {
     spu::g_loops_on = true;
     spu::enter_single_mode();
     if (!spu::relaxed_run()) return std::puts("spu_loops: not the relaxed mode, nothing to check"), 0;
-    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), engine_sounds(), engine_fades(), engine_means(), refusals();
+    for (int round = 0; round < 20; ++round) begin(), mixer(), ramps(), resampler(), spectra(), transform(), passes(), engine_sounds(), engine_fades(), engine_means(), trails(), fills(), refusals();
     std::puts(g_wrong ? "spu_loops: FAILED" : "spu_loops: ok");
     return g_wrong != 0;
 }

@@ -4,7 +4,7 @@
 // hooks), check what a thread is started with: its program's segments in a local store that is otherwise all zeroes
 // (also when the store was used before, and dirtied, by an earlier thread), its arguments, the SPURS kernel's data; and
 // what it can do: memory transfers (single and by list), the atomic line pair, the mailboxes, ending. `spu_test tasks`
-// starts tasks one after another and many at once; `spu_test group` runs a thread group twice; `spu_test bench` reports
+// starts tasks one after another, many at once and from tasks; `spu_test group` runs a thread group twice; `spu_test bench` reports
 // what a task's start and end cost.
 #include <algorithm>
 #include <atomic>
@@ -103,7 +103,7 @@ std::vector<uint8_t> make_program(std::string_view name) {
 }
 
 // Where things are in the stand-in guest memory.
-constexpr uint32_t kTaskProgram = 0x40000, kGroupProgram = 0x80000;
+constexpr uint32_t kTaskProgram = 0x40000, kGroupProgram = 0x80000, kChainProgram = 0x90000;
 constexpr uint32_t kSource = 0x8000, kTarget = 0x9000, kLine = 0xA000, kListTarget = 0xB000, kSpurs = 0xC000, kTaskset = 0xC100;
 
 uint32_t rdch(Spu& s, uint32_t channel) { return s.hooks->read_channel(s, channel, 0x3000); }
@@ -177,6 +177,26 @@ void task_program(Spu& s, uint32_t target, uint32_t) {
     check(false, "a task goes on after the kernel's call to end it");
 }
 
+// Tasks that start tasks, as the effects' do: $3 holds how many more there are to start, one by the other, and what this
+// one does once it has started its own. Each notes the host thread it ran on, by the number left.
+enum class Then : uint32_t { end, transfer, count };  // (all but the first until the one it started is under way)
+constexpr uint32_t kLongestChain = 16;
+std::array<std::atomic<std::thread::id>, kLongestChain + 1> chain_hosts{};
+void chain_program(Spu& s, uint32_t, uint32_t) {
+    const uint32_t left = s.r[3].w[0];
+    const Then then{s.r[3].w[1]};
+    chain_hosts[left] = std::this_thread::get_id();
+    if (left) {
+        rr7::start_spu_task({.image = kChainProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = left - 1, .r3 = {left - 1, s.r[3].w[1], 0, 0}});
+        const auto started = [&] { return chain_hosts[left - 1].load() != std::thread::id{}; };
+        while (then == Then::transfer && !started()) dma(s, 0x9000, kLine, 128, 0xD0);
+        while (then == Then::count && !started()) s.hooks->channel_count(s, 29, 0x3100);
+        if (then == Then::end) check(!started(), "a task's successor waits for it to end");
+    }
+    s.r[3] = {{0, 0, 0, 0}};
+    s.hooks->native_call(s, 0x2e00, 0x3100);
+}
+
 // The group's thread: takes a word from its mailbox and ends with it plus one, after dirtying its memory: the first time
 // as the thread's exit, the second as the group's.
 struct MailboxTest {
@@ -208,6 +228,7 @@ void group_program(Spu& s, uint32_t, uint32_t) {
 
 const qilin::rt::LiftedSpuProgram programs[] = {
     {kTaskProgram, 0, kCodeAt, task_program},
+    {kChainProgram, 0, kCodeAt, chain_program},
     {kGroupProgram, 0, kCodeAt, group_program},
 };
 
@@ -250,6 +271,15 @@ void tasks() {
     for (uint32_t i = 0; i < 24; ++i) rr7::start_spu_task(setup(i));
     wait_exits(64);
     check(be32(memory.data() + kLine) == 64, "every task's atomic increment counted once");
+    // Each started by the one before: on its host thread, if that one ends; on another, if it could be waiting for it.
+    uint32_t ended = 64;
+    for (const Then then : {Then::end, Then::transfer, Then::count}) {
+        for (auto& host : chain_hosts) host = std::thread::id{};
+        rr7::start_spu_task({.image = kChainProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = 0, .r3 = {kLongestChain, static_cast<uint32_t>(then), 0, 0}});
+        wait_exits(ended += kLongestChain + 1);
+        for (uint32_t i = 0; i < kLongestChain; ++i)
+            check((chain_hosts[i].load() == chain_hosts[i + 1].load()) == (then == Then::end), "a task's successor has its host thread if it ends, another if it waits");
+    }
 }
 
 void syscall(uint32_t number, Cpu& c) {
@@ -476,6 +506,7 @@ int main(int argc, char** argv) {
     const auto place = [](uint32_t at, const std::vector<uint8_t>& program) { std::memcpy(memory.data() + at, program.data(), program.size()); };
     place(kTaskProgram, make_program("Task_r.elf"));
     place(kGroupProgram, make_program("Group_r.elf"));
+    place(kChainProgram, make_program("Chain_r.elf"));
     for (uint32_t i = 0; i < 0x100; ++i) memory[kSource + i] = static_cast<uint8_t>(i * 7 + 3);
     const std::string mode = argv[1];
     if (mode == "tasks") tasks();

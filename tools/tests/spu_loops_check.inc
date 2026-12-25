@@ -148,6 +148,33 @@ static void set_up(const Loop& l, SpuReg* r, uint32_t hard_in, uint32_t hard_fac
         // (The words beside the length: which of the two loops, among them, and numbers as bits.)
         r[n[5]] = spu::cuflt(quad(length, 0x40000000u + below(1u << 24), 0x3F000000u + below(1u << 23), kernel == "grain_mean" ? below(8) == 0 : 1), 0);
         r[n[2]] = four(below(2) ? number : factor, hard_in);
+    } else if (kernel == "light_trail") {
+        // One of a car's trails: up to sixteen points at up to fifteen past places, and the program's numbers.
+        const uint32_t points = 1 + below(16), from = below(4), turns = from + 1 + below(16), kind = below(2);
+        const auto half = [](uint32_t a, uint32_t h) {
+            uint8_t* const p = g_start + ((a & (kSpuLocalStore - 1)) ^ 2u);
+            const auto v = static_cast<uint16_t>(h);
+            std::memcpy(p, &v, 2);
+        };
+        at(0, room.take(32 * (points + 1) * (turns - from))), r[n[1]] = splat(from * 0x00010001u), r[n[2]] = splat(below(16) * 0x00010001u);
+        r[n[3]] = splat(room.take(256)), r[n[4]] = splat(room.take(256)), at(5, turns), at(6, room.take(0x230)), at(7, room.take(0x580)), at(8, room.take(0x400));
+        r[n[9]] = four(factor, hard_factor), r[n[10]] = splat(4 * kind), at(11, room.take(16)), at(12, room.take(16) + 8 * kind), at(13, room.take(16) + 2 * kind - 0x9980u);
+        at(14, below(16) ? 0x3000 : 0x3004);
+        half(r[n[6]].w[0] + 4, below(16) ? points : below(18));
+        for (uint32_t k = 0; k < 16; ++k) half(r[n[7]].w[0] + 0x50 * k + 0x48, below(16));
+        const uint32_t record = r[n[11]].w[0] & 0x3fff0u, first = below(200), indices = room.take(4 * (points + 1) * (turns - from) + 0x200) + (below(16) ? 0 : below(4));
+        std::memcpy(g_start + record, &indices, 4);
+        half(record + 8, first), half(r[n[13]].w[0] + 0x9980u, below(200)), half(r[n[12]].w[0] + 4, below(64) ? below(200) : 0xfff0);
+        std::memcpy(r[47].w, g_start + record, 16);
+        r[20] = r[n[11]], r[29] = r[47], r[42] = splat(8), r[46] = splat(4), r[48] = splat(0x9980), r[49] = splat(0xC), r[57] = splat(0xFFFF);
+    } else if (kernel == "fill_ahead") {
+        // (Then, by pairs to the end: other registers the loop reads, and the constant each holds.)
+        const uint32_t from = below(2) ? 0 : below(30), limit = below(8) ? from + below(300) : below(0x10000), count_at = room.take(16) + 16 * below(64) - static_cast<uint32_t>(n[4]);
+        r[n[0]] = splat(from * 0x00010001u), at(1, below(8) ? count_at + 0x1000 + 16 * below(64) : any() & 0x3ffffu), at(3, count_at);
+        r[n[2]] = below(2) ? splat(0xffffffffu) : four(number, hard_in);
+        for (int k = 5; n[k + 1] != 0; k += 2) r[n[k]] = splat(static_cast<uint32_t>(n[k + 1]));
+        const SpuReg count = splat(limit * 0x00010001u);
+        std::memcpy(g_start + ((count_at + static_cast<uint32_t>(n[4])) & 0x3fff0u), &count, 16);
     } else {
         std::printf("spu_loops_check: no registers known for %s\n", l.kernel);
         std::exit(2);

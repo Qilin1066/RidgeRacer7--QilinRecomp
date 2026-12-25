@@ -141,6 +141,7 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
         // replaces is held: by another writer's rename to the same name (two at once fail this way on
         // some volumes every time), a virus scanner or the search indexer reading the new file. Tried
         // again for up to a second, not for a folder in its place. (One such moment failed the write.)
+        DWORD cleared = 0;  // the attributes of a read-only file made writable: put back if it can't be replaced after all
         for (int tries = 0;; ++tries) {
             ok = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
             if (ok || tries == 100) break;
@@ -148,14 +149,17 @@ bool replace(const std::filesystem::path& path, Write write_contents) {
             const DWORD attributes = GetFileAttributesW(destination.c_str());
             // A read-only file (copied from a disc or a read-only share) is never replaced however long it is
             // waited for: made writable and tried again at once, where each save stalled a second and failed.
-            if (error == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
-                !(attributes & FILE_ATTRIBUTE_DIRECTORY) && SetFileAttributesW(destination.c_str(), attributes & ~FILE_ATTRIBUTE_READONLY))
+            if (error == ERROR_ACCESS_DENIED && !cleared && attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) &&
+                !(attributes & FILE_ATTRIBUTE_DIRECTORY) && SetFileAttributesW(destination.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+                cleared = attributes;
                 continue;
+            }
             if ((error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
                 (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)))
                 break;
             Sleep(10);
         }
+        if (!ok && cleared) (void)SetFileAttributesW(destination.c_str(), cleared);
 #else
         std::filesystem::rename(temporary, destination, ec);
         ok = !ec;

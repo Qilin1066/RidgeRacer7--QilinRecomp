@@ -90,6 +90,14 @@ int main() {
     // A read-only file is replaced, not waited on for a second and left.
     check(fs::exists(target) && SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY) && cache::write(target, "third") && read(target) == "third",
           "a read-only file is replaced");
+    // One that another program holds isn't, and stays read-only.
+    if (const HANDLE held = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr); held != INVALID_HANDLE_VALUE) {
+        check(SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_READONLY) && !cache::write(target, "refused") && read(target) == "third" &&
+                  (GetFileAttributesW(target.c_str()) & FILE_ATTRIBUTE_READONLY) != 0,
+              "a read-only file that can't be replaced stays read-only");
+        CloseHandle(held);
+        SetFileAttributesW(target.c_str(), FILE_ATTRIBUTE_NORMAL);
+    }
 #else
     // The file's permissions are kept.
     fs::permissions(target, fs::perms::owner_read | fs::perms::owner_write, ec);

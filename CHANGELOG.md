@@ -41,6 +41,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 - Windows: signing out or shutting down ends the game properly: the save being written, the settings and the pipelines made are finished first. Windows never told the game before.
 - A crash waits up to two seconds for a save that is being written.
+- Windows: a read-only settings or save file that can't be replaced after all (another program holds it) stays read-only.
 - macOS and iPad: saves and settings are written through to the drive itself, so a power cut right after a save doesn't lose it.
 - A window the system refuses a picture for a moment (a display switched, a driver restarting) is asked again for ten seconds before the game stops.
 - A graphics card out of memory for a moment is given back what isn't needed and asked again before the game stops. The settings menu could also run out of its own small share.

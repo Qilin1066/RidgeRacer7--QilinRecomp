@@ -1,15 +1,20 @@
 """Checks and publication shared by the Qilin host shader build scripts."""
 import argparse
 import hashlib
+import http.client
 import os
 import pathlib
 import re
 import shutil
+import socket
+import ssl
 import stat
 import struct
 import subprocess
 import tempfile
 import sys
+import time
+import urllib.error
 import urllib.request
 
 _ARRAY = re.compile(r"inline constexpr uint32_t (\w+)\[\] = \{([^}]*)\};")
@@ -105,6 +110,30 @@ def sources_hash(src: pathlib.Path, shaders) -> str:
     return h.hexdigest()
 
 
+def _passes(error):
+    """Whether a failed download may work a moment later: a busy server (429, 5xx) or a broken connection."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code == 429 or 500 <= error.code < 600
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    return isinstance(error, (ConnectionError, TimeoutError, socket.gaierror, http.client.HTTPException, ssl.SSLError)) and \
+        not isinstance(error, (ssl.SSLCertVerificationError, http.client.InvalidURL))
+
+
+def download(url, agent=None, pauses=(3, 10, 30)):
+    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass."""
+    request = urllib.request.Request(url, headers={"User-Agent": agent} if agent else {})
+    for pause in (*pauses, None):
+        try:
+            with urllib.request.urlopen(request, timeout=60) as r:
+                return r.read()
+        except (OSError, http.client.HTTPException) as error:
+            if pause is None or not _passes(error):
+                raise
+            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+            time.sleep(pause)
+
+
 def third_party(root, src, tmp):
     """Stage verified headers in an include tree isolated from build caches."""
     pins = src / "third_party.txt"
@@ -141,8 +170,7 @@ def third_party(root, src, tmp):
             if hashlib.sha256(data).hexdigest() == digest:
                 break
         else:
-            with urllib.request.urlopen(url, timeout=60) as r:
-                data = r.read()
+            data = download(url)
             if hashlib.sha256(data).hexdigest() != digest:
                 raise ValueError(f"{url} does not match its pinned SHA-256")
         staged = tmp / "third_party" / relative

@@ -78,7 +78,7 @@ class Fsr3SdkTest(unittest.TestCase):
             self.assertEqual(installed.read_bytes(), b"complete compiler")
             self.assertEqual(installed.with_name("dxcompiler.dll").read_bytes(), b"complete library")
             self.assertEqual(Path(sdk.fetch_dxc(self.root)), installed)
-            download.assert_called_once_with(url)
+            download.assert_called_once_with(url, "fsr3_sdk.py")
 
     def test_dxc_does_not_publish_an_archive_missing_its_library(self):
         url = "https://example.invalid/dxc.zip"

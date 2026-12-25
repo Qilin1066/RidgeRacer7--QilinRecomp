@@ -3,10 +3,13 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
+import http.client
 import runpy
+import ssl
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 import validate_shaders
@@ -141,6 +144,47 @@ class ValidationInputsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ELF executable for x86_64"):
                 package(root, root, root / "zig", root, "x86_64")
             self.assertFalse((root / "device-builder").exists())
+
+    def test_download_tries_again(self):
+        class Answer:
+            def __init__(self, data):
+                self.data = data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                if isinstance(self.data, Exception):
+                    raise self.data
+                return self.data
+
+        def refused(code):
+            return urllib.error.HTTPError("https://example.invalid/a", code, "refused", None, None)
+
+        def tried(answers):
+            with patch.object(shader_build_common.urllib.request, "urlopen", side_effect=answers) as urlopen, \
+                 patch.object(shader_build_common.time, "sleep") as sleep, patch.object(shader_build_common.sys, "stderr", StringIO()):
+                try:
+                    data = shader_build_common.download("https://example.invalid/a")
+                except OSError as error:
+                    data = error
+                return data, urlopen.call_count, [call.args[0] for call in sleep.call_args_list]
+
+        # A busy server, a connection refused, one broken off in the middle: again, each time after a longer pause.
+        broken = http.client.IncompleteRead(b"par")
+        self.assertEqual(tried([refused(503), urllib.error.URLError(ConnectionResetError()), Answer(broken), Answer(b"whole")]),
+                         (b"whole", 4, [3, 10, 30]))
+        self.assertEqual(tried([refused(429), Answer(b"whole")]), (b"whole", 2, [3]))
+        # Not without end, and not for an answer that stays the same.
+        error, tries, _ = tried([refused(503)] * 9)
+        self.assertEqual((error.code, tries), (503, 4))
+        for lasting in (refused(404), refused(403), urllib.error.URLError(ssl.SSLCertVerificationError("not trusted"))):
+            error, tries, _ = tried([lasting] * 9)
+            self.assertIs(error, lasting)
+            self.assertEqual(tries, 1)
 
 
 if __name__ == "__main__":

@@ -371,6 +371,31 @@ int main() {
         pic.scaling = qilin::host::Scaling::stretch;
         pic.smaa = pic.fsr = false;
     }
+    {
+        // Off for long, their images are given back (post.cpp); on again, they are made anew and draw the same.
+        const auto plain = pic;
+        auto both = pic;
+        both.smaa = true, both.fsr = d.fsr_available();
+        std::vector<uint8_t> stairs(size_t{32} * 18 * 4, 255);  // (a slanted edge: something for SMAA to smooth)
+        for (size_t y = 0; y < 18; ++y)
+            for (size_t x = 0; x < 32; ++x)
+                if (x > y / 2 + 8) stairs[(y * 32 + x) * 4] = stairs[(y * 32 + x) * 4 + 1] = stairs[(y * 32 + x) * 4 + 2] = 0;
+        d.set_picture(both);
+        d.present(32, 18, stairs.data(), 16.0f / 9.0f, 18);
+        const auto before = d.read_back();
+        d.set_picture(plain);
+        for (int i = 0; i < 310; ++i) d.present_again();
+        const auto without = d.read_back();
+        d.set_picture(both);
+        const unsigned writes = repeat_writes();
+        const bool same = d.read_back() == before, seen = without != before;
+        const unsigned again = repeat_writes();
+        if (writes == 0 || !same || !seen || again != 0) {
+            std::printf("vktest: SMAA and FSR after a long time off: %u descriptors written, then %u, the picture %s, their effect %s\n", writes, again,
+                        same ? "the same" : "another", seen ? "seen" : "not seen");
+            ++failures;
+        }
+    }
     d.set_picture(pic);
     d.set_inset(0);
     d.present_pair(tv, pad);

@@ -43,8 +43,10 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -390,6 +392,25 @@ std::optional<std::string> choose_save(Cpu& c, bool saving, bool fixed, uint32_t
     return std::nullopt;
 }
 
+// The files of each save folder that couldn't be opened to read, until each has been (under g_save_gate): the folder is
+// written again only then. Any other file of it read let the next save go over the one the game never got.
+std::map<stdfs::path, std::set<std::string>>& unread_files() {
+    static auto& files = *new std::map<stdfs::path, std::set<std::string>>;
+    return files;
+}
+void file_was_read(const stdfs::path& folder, const std::string& file) {
+    const auto at = unread_files().find(folder);
+    if (at == unread_files().end()) return;
+    std::erase_if(at->second, [&](const std::string& other) {
+        std::error_code error;
+        // (Its description has been read to come this far. One taken away since, by the player, has nothing to keep.)
+        return other == file || other == "PARAM.SFO" || stdfs::symlink_status(folder / other, error).type() == stdfs::file_type::not_found;
+    });
+    if (!at->second.empty()) return;
+    unread_files().erase(at);
+    qilin::saves::unread_saves().read(folder);
+}
+
 // One load or save of the save `name`, whose status function (`status`) and file function (`file_function`) are the
 // game's: `saving` says which. `buffer` is the game's CellSaveDataSetBuf. The utility's lock is held and the block
 // cleared but for the list's step.
@@ -405,7 +426,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         qilin::rt::log("save data %s: %s is there but can't be opened (another program may have it open): the game is told so, "
                        "and the save isn't written until it has been read", name.c_str(), file.c_str());
         if (saving) unread.not_written(folder);
-        else unread.add(folder);
+        else unread.add(folder), unread_files()[folder].insert(file);
         c.r[3] = kErrorAccess;
     };
     const Readable description_there = readable(folder / "PARAM.SFO");
@@ -588,7 +609,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
                 c.r[3] = kErrorAccess;
                 return;
             }
-            unread.read(folder);
+            file_was_read(folder, file);
             done = static_cast<uint32_t>(bytes->size());
             if (done) {
                 const RendererGuestWrite write(data, done);
@@ -660,6 +681,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         }
         if (!written) {
             qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
+            qilin::saves::unread_saves().failed(name, why);
             c.r[3] = kErrorAccess;
             return;
         }

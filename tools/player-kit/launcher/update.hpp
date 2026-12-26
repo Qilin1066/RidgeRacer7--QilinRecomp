@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "kit.hpp"
 #include "platform.hpp"
@@ -72,6 +73,13 @@ void clean_after_update(const Kit& kit);
 // back, or waits while another launcher is doing its update. True: there is a
 // kit/ again.
 bool restore_cut_off_update(const std::filesystem::path& launcher);
+
+// The folders of earlier updates beside this download that clean_after_update leaves (KEPT.txt),
+// but for one in use, over a gigabyte each; and all of them removed, when the player says so: "", or
+// what is in the way. Refused while a file of the download here is missing or was cut by a power cut,
+// which they may hold the only copy of; licences that never came back from one are put back first.
+std::vector<std::filesystem::path> update_leftovers(const Kit& kit);
+std::string remove_update_leftovers(const Kit& kit);
 
 // Starts the installed launcher from its new installation folder, with `game` (a game's own
 // shortcut, --game) kept; or why it couldn't.

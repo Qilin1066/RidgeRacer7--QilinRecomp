@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace qilin::launcher {
@@ -35,6 +36,14 @@ std::filesystem::path path_for_tools(const std::filesystem::path& path, std::siz
 // its own path in that form, and paths built on it go into the commands the
 // launcher runs, where '/' is no separator in a \\?\ path (RidgeRacer7 #13).
 std::filesystem::path plain_path(const std::filesystem::path& path);
+// `path` in full, without "." and "..", to compare it with others or to take it apart. Never
+// lexically_normal() on a path as it was given: the library the downloads are built with makes
+// "C:a" of \\?\C:\a, another folder. The prefix goes first here (plain_path).
+std::filesystem::path spelled_out(const std::filesystem::path& path, std::error_code& ec);
+// `path` as text to compare or to sort by, UTF-8 with '/' between its parts. u8string() throws for a
+// name that Windows allows but that is no text (half of a letter that takes two units); here the
+// half is written out, so that two such names stay two.
+std::string generic_name(const std::filesystem::path& path);
 
 // libc++ can represent file-clock ticks with a 128-bit integer. Preserve
 // the full seconds and fractional ticks for the fingerprint on those builds.

@@ -2329,6 +2329,7 @@ void App::draw_more() {
         if (idle) free_space({}, {});  // (while a build runs: once it is done)
         quiet("Measuring...");
     } else {
+        if (storage_->download) wrapped("This download itself: " + show_bytes(storage_->download) + ".");
         if (storage_->builds) {
             std::string built = "The built game, with what it was built from: " + show_bytes(storage_->builds) + ".";
             if (storage_->used_discs) built += " Its unpacked " + first.input_noun + ": " + show_bytes(storage_->used_discs) + ".";
@@ -2339,6 +2340,12 @@ void App::draw_more() {
         if (storage_->unused_discs) {
             wrapped("Unpacked disc images no game here uses any more: " + show_bytes(storage_->unused_discs) + ".");
             if (ImGui::Button("Remove the unused discs")) free_space(remove_unused_discs, "Removed.");
+        }
+        if (storage_->update_leftovers) {
+            wrapped("Left beside this download by updates that didn't finish: " + show_bytes(storage_->update_leftovers) +
+                    ". The version before is in there: it isn't needed once this one starts the game.");
+            if (ImGui::Button("Remove what they left"))
+                free_space([](const std::vector<Kit>& kits) { return remove_update_leftovers(kits.front()); }, "Removed.");
         }
     }
     draw_files_folder(idle);

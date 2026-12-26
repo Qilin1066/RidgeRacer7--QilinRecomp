@@ -60,6 +60,8 @@ fs::path long_path(const fs::path& path) { return path; }  // no such limit here
 fs::path path_for_tools(const fs::path& path, std::size_t) { return path; }
 void remove_tree(const fs::path& path, std::error_code& ec) { fs::remove_all(path, ec); }  // (a link is only a link here)
 fs::path plain_path(const fs::path& path) { return path; }
+fs::path spelled_out(const fs::path& path, std::error_code& ec) { return fs::absolute(path, ec).lexically_normal(); }
+std::string generic_name(const fs::path& path) { return path.generic_string(); }
 
 std::optional<FileStamp> file_stamp(const fs::path& path) {
     struct stat st{};

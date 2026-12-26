@@ -540,6 +540,7 @@ public final class LauncherActivity extends Activity {
                     try {
                         String folder = DocumentsContract.getTreeDocumentId(uri);
                         progress("Looking through the folder…");
+                        GameName.check(context.getContentResolver(), uri, folder, signal);
                         long size = DocumentTree.size(context.getContentResolver(), uri, folder);
                         // (What an earlier copy left is part of it, or goes.)
                         File beside = disc.getParent().toFile();

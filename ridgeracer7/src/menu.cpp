@@ -187,6 +187,10 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     display.set_event_hook([this](const void* e) { return handle(e); });
     display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
     ok_ = true;
+#if defined(__ANDROID__)
+    // The phone's Back opens and closes the menu, as Esc does, and doesn't also leave the game (its race with it).
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
     hint_ = std::exchange(s_.first_start, false);  // (every start had it over the picture, for those who know it too)
     hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
@@ -918,7 +922,13 @@ void Menu::controls_page() {
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("The face buttons are where they sit on the DualShock (cross is an Xbox pad's A). LT and RT give L2 and R2 "
                         "their pressure (throttle and brake held part way in the game's configurations D and E). An input added to one control moves there from another.");
+#if defined(__ANDROID__)
+    ImGui::TextDisabled("Back (controller: Back + Start): this menu.");
+#elif defined(QILIN_IOS)
+    ImGui::TextDisabled("Controller: Back + Start (keyboard: F1 or Esc): this menu.");
+#else
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen. F12: a screenshot.");
+#endif
     ImGui::PopTextWrapPos();
 }
 

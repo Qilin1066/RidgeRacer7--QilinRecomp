@@ -57,7 +57,7 @@ final class DocumentTree {
 
     private DocumentTree() {}
 
-    private static List<Entry> children(ContentResolver resolver, Uri tree, String parent) throws IOException {
+    static List<Entry> children(ContentResolver resolver, Uri tree, String parent) throws IOException {
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
         String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE,
             Document.COLUMN_LAST_MODIFIED };

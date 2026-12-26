@@ -1041,6 +1041,8 @@ void test_words() {
         }
         // games.sh's hints and building time
         if (english.starts_with("Choose your Xbox disc image") || english.starts_with("Choose the extracted 1.3.0 build") || english.starts_with("Choose your extracted APB ROM set") ||
+            english.starts_with("Choose your disc's .cue file") || english.starts_with("Choose your disc image (") || english.starts_with("Choose your GameCube disc image") ||
+            english.starts_with("Choose your Xbox ISO or XISO") || english.starts_with("Choose the .iso, raw .bin") ||
             english.starts_with("Choose your decrypted disc image") || english.starts_with("half an hour or more, longer on")) continue;
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
@@ -1196,9 +1198,30 @@ void test_words() {
             {"game folder", "Choose the extracted 1.3.0 build (exefs and romfs), its collection folder, or the folder holding your NSP files and console keys."},
             {"game folder", "Choose your decrypted disc image (.iso, or the first part of a split one), with your RPCS3 folder beside it, or the folder holding PS3_GAME, copied from your "
                             "disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts)."},
-            {"ROM set", "Choose your extracted APB ROM set. For an alternate set, select its folder beside or inside the extracted apb folder."}};
+            {"ROM set", "Choose your extracted APB ROM set. For an alternate set, select its folder beside or inside the extracted apb folder."},
+            {"disc", "Choose your disc's .cue file (with its .bin tracks beside it), its .gdi or its .chd."},
+            {"disc", "Choose your disc image (.iso, .gcm, .ciso, .gcz, .rvz or .wia, also in a .zip or .7z), or the folder you extracted the disc into (the one holding sys and "
+                     "files). It is read by this download on this computer; nothing is uploaded."},
+            {"disc", "Choose your Xbox disc image (.iso or .xiso), the extracted default.xbe, or the folder containing default.xbe and the Packages and Video folders. Disc images "
+                     "are extracted locally on first use."},
+            {"disc", "Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder."},
+            {"disc", "Choose your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and either files or root, or "
+                     "the DATA folder inside it), or sys/main.dol inside the extracted disc. Nothing is uploaded: an .rvz or .wia image is read by this download, the others by "
+                     "Dolphin's disc tool, which it downloads once from dolphin-emu.org."},
+            {"disc", "Choose your Xbox ISO or XISO, the extracted default.xbe, or the folder containing default.xbe and the disc files. Disc images are extracted locally on first use."},
+            {"disc", "Choose the .iso, raw .bin or single-track .cue of your Tokyo Bus Guide or Tokyo Bus Guide 2 disc."}};
         for (const auto& [noun, hint] : hints) known("This download builds the game from your own " + std::string(noun) + ": Game, ABC-1. " + hint, "");
         known("Building the game from your game folder. This happens once (and after an update): half an hour or more, longer on a slower PC or one busy with other work.", "");
+        // What a build with bad luck says, and the disk's page.
+        for (const char* text : {"Can't move the game into D:\\Games\\work: access denied. Another program is holding it, most often an antivirus that is still reading it: wait a "
+                                 "moment, then try again. What was compiled is kept.",
+                                 "The new game can't be read back (locked). What was compiled is kept.", "The game was put together, but its program is gone again.",
+                                 "This download's folder can't be reached any more (E:\\Games\\kit). If it is on a drive that was taken out, connect it again, then try again: "
+                                 "what was compiled is kept.",
+                                 "This download itself: 700 MB.", "Left beside this download by updates that didn't finish: 1.4 GB. The version before is in there: it isn't "
+                                 "needed once this one starts the game.", "Remove what they left", "Not everything could be removed (files of this download are missing: repair it first).",
+                                 "Not everything could be removed (files of this download are damaged: repair it first)."})
+            known(text, "");
         // Sentences put together with a time: a download's, and each kind of duration.
         for (const double left : {20.0, 61.0, 300.0, 3600.0, 3700.0, 5400.0, 7300.0}) known("Downloading 58 MB of 177 MB, " + time_left_text(left), "");
         for (const std::int64_t seconds : {1, 54, 90, 372, 3600, 3660, 3900, 7300}) {

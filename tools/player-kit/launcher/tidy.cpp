@@ -27,8 +27,7 @@ namespace {
 // A path as files.txt writes it ('/' separators), compared without case
 // where the system's file names have none (Windows, macOS).
 std::string key(const fs::path& relative) {
-    const std::u8string text = relative.generic_u8string();
-    std::string s(text.begin(), text.end());
+    std::string s = generic_name(relative);
 #if defined(_WIN32) || defined(__APPLE__)
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 #endif
@@ -39,9 +38,9 @@ std::string key(const fs::path& relative) {
 // Cleanup paths must remain below the download and must not traverse links.
 bool cleanup_path(const fs::path& top, const fs::path& path) {
     std::error_code ec;
-    const auto base = fs::absolute(top, ec).lexically_normal();
+    const auto base = spelled_out(top, ec);
     if (ec) return false;
-    const auto candidate = fs::absolute(path, ec).lexically_normal();
+    const auto candidate = spelled_out(path, ec);
     if (ec) return false;
     const auto relative = candidate.lexically_relative(base);
     if (relative.empty() || relative == ".") return false;
@@ -271,14 +270,14 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
     std::set<std::string> retained;
     const auto absolute_key = [](const fs::path& path) {
         std::error_code ec;
-        const auto absolute = fs::absolute(path, ec);
-        return ec ? std::string{} : key(absolute.lexically_normal());
+        const auto absolute = spelled_out(path, ec);
+        return ec ? std::string{} : key(absolute);
     };
     const auto disc = absolute_key(kit.disc_file());
     const auto protected_file = [&](const fs::path& file) {
         const auto absolute = absolute_key(file);
-        return absolute.empty() || absolute == disc ||
-               listed.contains(key(file.lexically_normal().lexically_relative(kit.top.lexically_normal())));
+        std::error_code ec;
+        return absolute.empty() || absolute == disc || listed.contains(key(spelled_out(file, ec).lexically_relative(spelled_out(kit.top, ec))));
     };
     const auto remove_legacy = [&](const fs::path& file) {
         if (!protected_file(file) && !retained.contains(absolute_key(file))) remove_file(kit.top, file, out);

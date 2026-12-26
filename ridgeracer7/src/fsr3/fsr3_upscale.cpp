@@ -889,7 +889,8 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
     if (reset) {
-        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);  // (cleared above)
+        // (Each image once: nothing orders two clears of one but a barrier. The first frame's are above.)
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
         // Its first six levels are written whole each frame (the shading change pyramid), and the others by nothing: cleared
         // here, not every frame.
         clear(cmd, r[kSpdMips], 0.0f);

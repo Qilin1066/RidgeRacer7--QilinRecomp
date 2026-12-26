@@ -130,6 +130,32 @@ fs::path plain_path(const fs::path& path) {
     return path;
 }
 
+fs::path spelled_out(const fs::path& path, std::error_code& ec) {
+    const fs::path whole = plain_path(fs::absolute(path, ec));
+    // (A place with no plain name, \\?\Volume{...}\: only what comes after the prefix.)
+    if (const std::wstring& text = whole.native(); text.starts_with(L"\\\\?\\"))
+        return fs::path(L"\\\\?\\" + fs::path(text.substr(4)).lexically_normal().native());
+    return whole.lexically_normal();
+}
+
+std::string generic_name(const fs::path& path) {
+    const std::wstring& text = path.native();
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        std::uint32_t c = text[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < text.size() && text[i + 1] >= 0xDC00 && text[i + 1] < 0xE000)
+            c = 0x10000 + ((c - 0xD800) << 10) + (static_cast<std::uint32_t>(text[++i]) - 0xDC00);
+        if (c == L'\\') c = '/';
+        const auto add = [&](std::uint32_t byte) { out += static_cast<char>(static_cast<unsigned char>(byte)); };
+        if (c < 0x80) add(c);
+        else if (c < 0x800) add(0xC0 | c >> 6), add(0x80 | (c & 0x3F));
+        else if (c < 0x10000) add(0xE0 | c >> 12), add(0x80 | (c >> 6 & 0x3F)), add(0x80 | (c & 0x3F));
+        else add(0xF0 | c >> 18), add(0x80 | (c >> 12 & 0x3F)), add(0x80 | (c >> 6 & 0x3F)), add(0x80 | (c & 0x3F));
+    }
+    return out;
+}
+
 std::optional<FileStamp> file_stamp(const fs::path& path) {
     const HANDLE file = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);

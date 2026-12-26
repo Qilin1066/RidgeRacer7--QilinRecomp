@@ -71,7 +71,7 @@ uint32_t files_listed_seen = 0, file_list_seen = 0;
 std::vector<std::pair<uint32_t, uint64_t>> guarded_writes;
 uint32_t guard_address = 0;
 uint64_t guard_bytes = 0;
-std::string payload = "replay one", read_back;
+std::string payload = "replay one", read_back, load_file = "DATA.BIN";
 std::string written_name = "DATA.BIN";  // the file the game's file function writes
 uint32_t status_answer = 0;             // the status function's answer: 0 go on, 1 that's all (OK_LAST)
 uint32_t fixed_answer = 0;
@@ -163,7 +163,7 @@ void game_function(rr7::Cpu& c, uint32_t target) {
         put32(set + 0, 0);
         put32(set + 8, 1);
         put32(set + 28, 0x2e0);
-        put_text(0x2e0, "DATA.BIN");
+        put_text(0x2e0, load_file);
         put32(set + 32, 0);
         put32(set + 36, 0x100);
         put32(set + 40, 0x1000);
@@ -505,6 +505,18 @@ int main() {
             check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's", "it isn't written over before the game has read it");
             check(!rr7::take_save_note().empty(), "which is said too");
             check(load() == 0 && read_back == "the player's", "let go, it loads as it was");
+        }
+        {   // another file of the save read meanwhile is not the one the game couldn't read
+            std::ofstream(folder / "MORE.BIN", std::ios::binary) << "more";
+            Held held(folder / "DATA.BIN");
+            check(load() == 0x8002b402u, "one file of a save held");
+            held.release();
+            load_file = "MORE.BIN";
+            check(load() == 0 && read_back == "more", "its other file is read");
+            check(save() == 0x8002b402u && file(folder / "DATA.BIN") == "the player's", "the one that wasn't read is still not written over");
+            (void)rr7::take_save_note();
+            load_file = "DATA.BIN";
+            check(load() == 0 && read_back == "the player's", "until it is read too");
         }
         check(save() == 0 && file(folder / "DATA.BIN") == "a new game's", "and is written again once read");
         {

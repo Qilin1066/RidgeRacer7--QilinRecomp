@@ -204,7 +204,7 @@ std::expected<bool, std::string> copy_disc(const fs::path& from, const fs::path&
 // The folder the player means: absolute, there, and none that the launcher empties or an update replaces.
 std::expected<fs::path, std::string> usable_folder(const std::vector<Kit>& kits, const fs::path& chosen) {
     std::error_code ec;
-    fs::path folder = plain_path(fs::absolute(chosen, ec).lexically_normal());
+    fs::path folder = spelled_out(chosen, ec);
     if (ec) return std::unexpected("The folder " + show(chosen) + " can't be used: " + ec.message() + ".");
     if (!folder.has_filename() && folder.has_relative_path()) folder = folder.parent_path();  // "D:\Games\"
     if (show(folder.filename()) == kFilesFolderName) folder = folder.parent_path();           // the folder made there, chosen itself

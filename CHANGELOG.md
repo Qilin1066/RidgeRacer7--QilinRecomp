@@ -50,6 +50,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - The time beside an earlier save no longer changes by a second from one look to the next.
+- A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11. Back opens the menu and no longer also leaves the game.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
+- Android: another game's folder is refused after its first bytes, with its name. It was copied whole first.
+- A save of several files, one of which another program held while the game loaded it, is written again only once that file has been read. Another file of it read was enough, and the next save went over the one the game had not got.
 - When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
 - A game folder, or a file in it, that another program has open or that isn't yours to read is named as that. It was called damaged, or a folder without a PS3 game.
 - After later updates the game is built again only when its code has changed. This update builds it once more.
@@ -57,6 +65,11 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
 - Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
 - The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- The launcher waits longer for an antivirus that is still reading the game it has just built, and tries once more when one is in the way, where the build used to fail.
+- The launcher says so when its folder is on a drive that was taken out during a build, or when the drive with the temporary files is the full one.
+- Building leaves less on the disk: the recompiled code goes once the game is built (not on a Mac), and on Linux no second copy of it stays in your home folder.
+- "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
+- The launcher's line on which file to choose is in German, French, Spanish and Italian too.
 - Windows: the game starts a little sooner.
 - Windows: a disc image is unpacked into a very deep folder too (a cloud folder, a download several folders down). The message was that the drive may be full.
 - Windows: a file with half a character in its name (rare) no longer ends the program when it lies in the game's folder.

@@ -188,11 +188,27 @@ std::expected<std::wstring, std::string> environment_block(const Command& comman
     return block;
 }
 
+// Whether a file is only in another program's hands (a virus scanner reading a program just made or
+// unpacked, the search indexer a log): tried again for up to two seconds since `since`, after a pause.
+bool held_for_a_moment(DWORD error, std::chrono::steady_clock::time_point since) {
+    if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) return false;
+    if (std::chrono::steady_clock::now() - since >= std::chrono::seconds(2)) return false;
+    Sleep(50);
+    return true;
+}
+
 HANDLE open_output(const std::filesystem::path& path, bool append, SECURITY_ATTRIBUTES* sa) {
     if (path.empty())
         return CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    return CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, sa,
-                       OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    for (const auto since = std::chrono::steady_clock::now();;) {
+        const HANDLE file = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, sa,
+                                        OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) return file;
+        const DWORD error = GetLastError();
+        if (held_for_a_moment(error, since)) continue;
+        SetLastError(error);  // (the caller's to say)
+        return file;
+    }
 }
 
 }  // namespace
@@ -290,9 +306,16 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": its folder's path is longer than Windows allows (" +
                                    std::to_string(cwd.size()) + " characters): move the download to a folder with a shorter path, such as C:\\Games");
     }
-    if (!CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
-                        cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi)) {
+    const std::wstring whole_line = line;  // (CreateProcessW may write in the one it is given)
+    for (const auto since = std::chrono::steady_clock::now();;) {
+        if (CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, TRUE, flags, block->empty() ? nullptr : block->data(),
+                           cwd.empty() ? nullptr : cwd.c_str(), &si.StartupInfo, &pi))
+            break;
         const DWORD error = GetLastError();
+        if (held_for_a_moment(error, since)) {
+            line = whole_line;
+            continue;
+        }
         const std::string_view refused = start_refusal(error);
         return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": " + (refused.empty() ? system_message(error) : std::string(refused)));
     }

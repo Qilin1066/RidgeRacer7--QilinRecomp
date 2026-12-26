@@ -283,7 +283,14 @@ std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_l
         const std::string keys = inputs_for(s, c, false, key_label);
         return button_name(c) + " (" + (keys == "no key" ? keys : "key " + keys) + ")";
     };
-    return "F1 or Esc (controller: Back + Start): settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
+#if defined(__ANDROID__)
+    constexpr const char* kMenu = "Back (controller: Back + Start)";
+#elif defined(QILIN_IOS)
+    constexpr const char* kMenu = "Controller: Back + Start (keyboard: F1 or Esc)";
+#else
+    constexpr const char* kMenu = "F1 or Esc (controller: Back + Start)";
+#endif
+    return std::string(kMenu) + ": settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
            (game_config >= 1 && game_config <= 5 ? std::string(" (the game's controller configuration ") + letter_of(game_config) + ")"
                                                  : std::string(" (a new save's configuration A; the game's Options, Controller changes it)"));
 }

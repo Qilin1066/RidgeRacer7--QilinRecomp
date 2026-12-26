@@ -59,6 +59,7 @@
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/player_language.hpp"
 #include "qilin/host/picture_rate.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/path.hpp"
@@ -590,6 +591,17 @@ int main(int argc, char** argv) {
     info.title_id = sfo->text("TITLE_ID").value_or("");
     info.parental_level = sfo->number("PARENTAL_LEVEL").value_or(0);
     if (info.title_id.empty()) fatal("%s names no title id", qilin::utf8_path(files->sfo).c_str());
+    // No settings yet: the game in the computer's own language. English and Japanese are on every disc, the others on the European one's.
+    if (settings.first_start && !std::getenv("RR7_QUIET")) {
+        const bool european = info.title_id.starts_with("BCES");
+        const int own = qilin::host::players_language({"en", "ja", "fr", "es", "de", "it"}, [&](unsigned place) { return place < 2 || european; });
+        if (own >= 0 && settings.language != rr7::kLanguages[own].name) {
+            settings.language = rr7::kLanguages[own].name;
+            rr7::save_settings(data_folder, settings);
+            rr7::set_console_settings(rr7::console_of(settings));
+            qilin::rt::log("settings: the first start, in this computer's language (%s)", settings.language.c_str());
+        }
+    }
     // A development aid: RR7_QUIET=1 runs with no window (headless), no sound and no controller but RR7_PRESS's, so that a
     // test run disturbs nobody at the computer. Its dialogs must be answered by RR7_ANSWER.
     const bool quiet = std::getenv("RR7_QUIET") != nullptr;

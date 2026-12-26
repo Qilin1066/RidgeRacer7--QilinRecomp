@@ -1009,7 +1009,7 @@ int main(int argc, char** argv) {
         }
         if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
         menu.tick();
-#if defined(QILIN_IOS) || defined(__ANDROID__)
+#if defined(QILIN_IOS)
         qilin::host::rest_screen(menu.is_open());  // (the game and its sound wait: the screen may go off)
 #else
         qilin::host::rest_screen(menu.is_open() || away);

@@ -47,7 +47,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
 - A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
 - The log names ARM64 Linux boards instead of calling their processor unknown.
-- When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
+- When another program (a virus scanner, a cloud folder, a backup) holds several of your saves, the message names them, those very deep in folders too. Of more than three it names two and says how many more there are.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - The time beside an earlier save no longer changes by a second from one look to the next.
 - A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.

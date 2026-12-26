@@ -164,6 +164,8 @@ void gather_kept_state(const RsxState& s, const GuestView& g, uint32_t at, DrawS
             qilin::rt::log("the game asks for texture coordinates that wrap round a cylinder (%#x), of which %#x aren't drawn so: a texture may show a seam",
                            d.cylindrical_wrap, others);
     }
+    // Points' size (SET_POINT_SIZE), for draws of points (renderer_pipelines.hpp: choose_points).
+    d.point_size = state_float(0x1ee0);
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;
     // The alpha test (SET_ALPHA_FUNC: OpenGL's NEVER 0x200 to ALWAYS 0x207, bit 0 less, bit 1 equal, bit 2 greater; SET_ALPHA_REF):

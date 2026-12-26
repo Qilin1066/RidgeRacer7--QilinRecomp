@@ -111,6 +111,14 @@ uint32_t Module::spec_constant_int(uint32_t spec_id, int32_t default_value) {
     return result;
 }
 
+uint32_t Module::spec_constant_float(uint32_t spec_id, float default_value) {
+    const uint32_t result = id();
+    const uint32_t operands[] = {type_float(), result, std::bit_cast<uint32_t>(default_value)};
+    put(globals_, OpSpecConstant, operands);
+    decorate(result, kDecorationSpecId, {spec_id});
+    return result;
+}
+
 uint32_t Module::spec_constant_bool(uint32_t spec_id, bool default_value) {
     const uint32_t result = id();
     const uint32_t operands[] = {type_bool(), result};

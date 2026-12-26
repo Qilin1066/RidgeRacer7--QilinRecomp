@@ -146,6 +146,34 @@ int main() {
         }
     }
     {
+        // Points: the form with a size, the RSX's times the render resolution, within the GPU's.
+        const uint32_t word = 0;
+        qilin::rt::TranslatedShader vs{};
+        vs.outputs = 1;
+        struct Chosen {
+            bool can;
+            unsigned form;
+            float size;
+            bool operator==(const Chosen&) const = default;
+        };
+        const auto chosen = [&](float size, uint32_t scale, float largest, unsigned form = 0) {
+            rr7::Forms forms;
+            forms.vertex = form;
+            const bool can = rr7::choose_points(size, scale, largest, vs, forms);
+            return Chosen{can, forms.vertex, forms.point_size};
+        };
+        bool right = chosen(1, 1, 64) == Chosen{false, 0, 0};  // (programs translated before there was the form)
+        vs.variant_spirv[qilin::rt::kPointsForm] = &word;
+        right &= chosen(1, 1, 64) == Chosen{true, 5, 1} && chosen(1, 3, 64) == Chosen{true, 5, 3} && chosen(2.5f, 2, 64) == Chosen{true, 5, 5};
+        right &= chosen(1, 1, 1) == Chosen{true, 5, 1} && chosen(1, 4, 1) == Chosen{false, 5, 1} && chosen(1, 1, 64, 1) == Chosen{false, 1, 0};
+        vs.outputs |= 1u << 6;
+        right &= chosen(1, 1, 64) == Chosen{true, 0, 0};
+        if (!right) {
+            std::puts("FAILED: the size of points");
+            return 1;
+        }
+    }
+    {
         // The index list in 16 bits: each index's low half, the restart index the 16-bit one, at any length and place.
         std::vector<uint32_t> list;
         for (uint32_t i = 0; i < 40; ++i) list.push_back(i % 7 == 3 ? rr7::kRestart : (i * 9973u) % 65535u);

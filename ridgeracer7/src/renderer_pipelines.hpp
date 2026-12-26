@@ -16,6 +16,7 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -53,6 +54,7 @@ struct WordsHash {
 struct Forms {
     unsigned vertex = 0, fragment = 0;
     std::array<int32_t, 6> clip{};  // the clip form's: each plane's test (specialisation constants 0 to 5)
+    float point_size = 0;           // the points form's: a point's side in the image's pixels (specialisation constant 7)
 };
 
 // SET_CYLINDRICAL_WRAP: gives the draw the forms round a cylinder of both its programs (rsx_spirv.hpp: number 4) where the
@@ -65,6 +67,18 @@ inline bool choose_wrap(uint32_t wrap, const qilin::rt::TranslatedShader& vs, co
     if (forms.vertex || forms.fragment || !vs.variant_spirv[form] || !fs.variant_spirv[form]) return false;
     forms.vertex = forms.fragment = form;
     return true;
+}
+
+// SET_POINT_SIZE, for a draw of points: gives it its vertex program's form with a size (rsx_spirv.hpp: number 5), the size
+// being the RSX's times the render resolution, within what the GPU draws (1 and nothing else where it has no larger points).
+// False where the size isn't the RSX's: a program without the form, or in another form already, and a GPU that can't.
+inline bool choose_points(float size, uint32_t scale, float largest, const qilin::rt::TranslatedShader& vs, Forms& forms) {
+    if (vs.outputs & (1u << 6)) return scale == 1;  // (its own size, o[PSZ])
+    if (forms.vertex || !vs.variant_spirv[qilin::rt::kPointsForm]) return false;
+    const float wanted = (size > 0.0f ? size : 1.0f) * static_cast<float>(scale);
+    forms.vertex = qilin::rt::kPointsForm;
+    forms.point_size = std::min(std::max(wanted, 1.0f), std::max(largest, 1.0f));
+    return forms.point_size == wanted;
 }
 
 VkPrimitiveTopology vulkan_topology(Topology t);
@@ -85,7 +99,8 @@ VertexInput vertex_input(uint8_t f);
 //   4   the vertex form | the fragment form << 8 | the topology's class << 16 (0 points, 1 lines, 2 triangles) | the polygon
 //       mode << 20 | a depth-stencil attachment << 24 | blending << 25 | a logic operation << 26 | the depth clipped,
 //       not clamped << 27 | the specialised pipelines' two bits (kKeySpecial)
-//   5   the clip form's plane tests (as SET_USER_CLIP_PLANE_CONTROL: 4 bits a plane), 0 in other forms
+//   5   the clip form's plane tests (as SET_USER_CLIP_PLANE_CONTROL: 4 bits a plane), the points form's size (a float's
+//       bits), 0 in other forms
 //   6   the colour attachment's VkFormat
 //   7   Vulkan's colour write mask
 //   8-10 blending's source and destination factors and equation (the RSX's words), 0 without blending
@@ -153,7 +168,7 @@ class PipelineCache {
 public:
     // `folder`: where the pipeline cache and the keys are kept (empty: nowhere, nothing made ahead). The keys found there
     // are made on a worker thread from now.
-    void start(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, const std::filesystem::path& folder);
+    void start(const qilin::host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder);
     // The key of a draw's pipeline: its programs in their forms and every piece of its state that goes into one; what Vulkan
     // or the GPU can't do stops the game by name.
     PipelineKey key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, const Forms& forms, VkFormat format,

@@ -104,6 +104,7 @@ struct DrawState {
     uint32_t clip_planes = 0;
     // Texture coordinates that go round a cylinder (SET_CYLINDRICAL_WRAP): four bits a coordinate, a bit a component.
     uint32_t cylindrical_wrap = 0;
+    float point_size = 1.0f;  // points' sides in pixels (SET_POINT_SIZE)
     bool line_stipple = false;  // SET_LINE_STIPPLE: lines are drawn solid
     // The alpha test, for the fragment program (rsx_spirv.cpp): {reference, scale, -, -}, {less, equal, greater, -} passing.
     static constexpr std::array<float, 8> kAlphaTestOff{0, 0, 0, 0, 1, 1, 1, 0};

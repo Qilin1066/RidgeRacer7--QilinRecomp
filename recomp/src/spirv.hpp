@@ -83,6 +83,7 @@ public:
     uint32_t constant_composite(uint32_t type, std::initializer_list<uint32_t> parts);
     // A specialisation constant (a 32-bit signed integer) with its SpecId: one of its own, never shared.
     uint32_t spec_constant_int(uint32_t spec_id, int32_t default_value);
+    uint32_t spec_constant_float(uint32_t spec_id, float default_value);
     uint32_t spec_constant_bool(uint32_t spec_id, bool default_value);  // likewise a boolean (a VkBool32 to the renderer)
     // A capability beyond Shader, declared once.
     void capability(uint32_t c);

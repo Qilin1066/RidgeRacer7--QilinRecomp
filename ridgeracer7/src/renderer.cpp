@@ -2315,7 +2315,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     query.queryType = VK_QUERY_TYPE_TIMESTAMP, query.queryCount = 3;
     if (draws_timed()) for (Renderer::Batch& b : r->batches) host::check(vkCreateQueryPool(gpu.device, &query, nullptr, &b.timestamps), "vkCreateQueryPool");
     r->align = std::max<VkDeviceSize>({256, gpu.properties.limits.minUniformBufferOffsetAlignment, gpu.properties.limits.optimalBufferCopyOffsetAlignment});
-    r->cache.start(gpu, r->layout, r->depth_format, pipeline_folder);
+    r->cache.start(gpu, r->layout, r->depth_format, r->scale, pipeline_folder);
     r->packs.set_most_side(gpu.properties.limits.maxImageDimension2D);
     // Textures uploaded as the guest holds them where the GPU samples that: B8 as R8 (a film's planes: a quarter of the
     // bytes RGBA8 took), DXT1/3/5 as BC1/2/3, each where it has that one (an eighth or a quarter, and no decode): with
@@ -4890,6 +4890,15 @@ void renderer_draw(const Draw& d) {
             said.push_back(fs.address);
             qilin::rt::log("renderer: a draw with texture coordinates that wrap round a cylinder (%#x), and the programs at %08x and %08x have no form for it: a texture may show a seam",
                            d.cylindrical_wrap, vs.address, fs.address);
+        }
+    }
+    // Points: their size, at the render resolution. Where that can't be, drawn as they are, and said once for each program.
+    if (d.primitive == 1 && !choose_points(d.point_size, g_renderer->scale, gpu.max_point_size, vs, forms)) {
+        static std::vector<uint32_t> said;
+        if (std::ranges::find(said, vs.address) == said.end()) {
+            said.push_back(vs.address);
+            qilin::rt::log("renderer: a draw of points of size %g at %ux the game's resolution, and the vertex program at %08x or this GPU (points up to %g) can't give them it: they may be missing or too small",
+                           static_cast<double>(d.point_size), g_renderer->scale, vs.address, static_cast<double>(gpu.max_point_size));
         }
     }
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)

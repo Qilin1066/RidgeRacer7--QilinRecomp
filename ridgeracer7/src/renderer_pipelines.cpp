@@ -464,7 +464,7 @@ PipelineKey PipelineCache::key(const Draw& d, const qilin::rt::TranslatedShader&
     // What of its programs this draw has no use for (every side of the alpha test passing: it discards nothing).
     if (d.alpha_test[4] >= 0.5f && d.alpha_test[5] >= 0.5f && d.alpha_test[6] >= 0.5f) k[4] |= kKeyNoAlphaTest;
     if (renderer_widescreen() == 1.0f) k[4] |= kKeyNeverWide;
-    k[5] = forms.vertex == 1 ? d.clip_planes : 0;
+    k[5] = forms.vertex == 1 ? d.clip_planes : forms.vertex == qilin::rt::kPointsForm ? std::bit_cast<uint32_t>(forms.point_size) : 0;
     k[6] = static_cast<uint32_t>(format);
     k[7] = suppress_writes ? 0u : write_mask;
     if (blend) k[8] = d.blend_src, k[9] = d.blend_dst, k[10] = d.blend_equation;
@@ -487,12 +487,15 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     const unsigned vertex_form = k[4] & 0xff, fragment_form = (k[4] >> 8) & 0xff, topology = (k[4] >> 16) & 0xf;
     const auto mode = static_cast<PolygonMode>((k[4] >> 20) & 0xf);
     const bool depth_attachment = (k[4] >> 24) & 1, blend_on = (k[4] >> 25) & 1, logic_on = (k[4] >> 26) & 1, depth_clipped = (k[4] >> 27) & 1;
+    const bool sized_points = vertex_form == qilin::rt::kPointsForm;
+    const float point_size = sized_points ? std::bit_cast<float>(k[5]) : 1.0f;
     if (recorded) {
         // (A key written by an earlier run, perhaps on another device: made only if this one can.)
         if (!vs || !fs || vertex_form >= qilin::rt::kShaderForms || fragment_form >= qilin::rt::kShaderForms ||
             (vertex_form == qilin::rt::kWrapForm) != (fragment_form == qilin::rt::kWrapForm) || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
             (fragment_form && !fs->variant_spirv[fragment_form]) || (logic_on && !gpu_->logic_op) || (mode != PolygonMode::fill && !gpu_->fill_non_solid) ||
-            (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT) ||
+            (vertex_form == 1 && !gpu_->clip_distance) || fragment_form == qilin::rt::kPointsForm ||
+            (sized_points && (topology != 0 || !(point_size >= 1.0f && point_size <= std::max(gpu_->max_point_size, 1.0f)))) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT) ||
             (blend_on && k[6] == VK_FORMAT_R32_SFLOAT && !float_blend_))
             return VK_NULL_HANDLE;
         for (uint32_t a = 0; a < 16; ++a)
@@ -500,15 +503,16 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     }
     VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = module_of(*vs, vertex_form), stages[0].pName = "main";
-    // The vertex program's specialisation constants (rsx_spirv.hpp): the clip form's planes' tests, 0 to 5, and 6, whether the
-    // picture may be wider than the game's. A constant the program doesn't have is passed over.
-    std::array<uint32_t, 7> vertex_constants{};
-    for (uint32_t n = 0; n < 6; ++n) vertex_constants[n] = (k[5] >> (4 * n)) & 0xf;
+    // The vertex program's specialisation constants (rsx_spirv.hpp): the clip form's planes' tests, 0 to 5, 6, whether the
+    // picture may be wider than the game's, and 7, the points form's size. A constant the program doesn't have is passed over.
+    std::array<uint32_t, 8> vertex_constants{};
+    for (uint32_t n = 0; n < 6 && !sized_points; ++n) vertex_constants[n] = (k[5] >> (4 * n)) & 0xf;
     vertex_constants[6] = k[4] & kKeyNeverWide ? VK_FALSE : VK_TRUE;
-    std::array<VkSpecializationMapEntry, 7> vertex_entries{};
-    for (uint32_t n = 0; n < 7; ++n) vertex_entries[n] = {n, n * 4, 4};
+    vertex_constants[7] = std::bit_cast<uint32_t>(point_size);
+    std::array<VkSpecializationMapEntry, 8> vertex_entries{};
+    for (uint32_t n = 0; n < 8; ++n) vertex_entries[n] = {n, n * 4, 4};
     const uint32_t first_entry = vertex_form == 1 ? 0 : 6;
-    const VkSpecializationInfo vertex_info{7 - first_entry, &vertex_entries[first_entry], sizeof vertex_constants, vertex_constants.data()};
+    const VkSpecializationInfo vertex_info{(sized_points ? 8 : 7) - first_entry, &vertex_entries[first_entry], sizeof vertex_constants, vertex_constants.data()};
     stages[0].pSpecializationInfo = &vertex_info;
     // The fragment program's: 0, whether its alpha test is made.
     const VkBool32 alpha_tested = k[4] & kKeyNoAlphaTest ? VK_FALSE : VK_TRUE;
@@ -672,7 +676,7 @@ VkPipeline PipelineCache::pipeline(const PipelineKey& wanted) {
     return last_pipeline_ = p;
 }
 
-void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, const std::filesystem::path& folder) {
+void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkFormat depth_format, uint32_t scale, const std::filesystem::path& folder) {
     gpu_ = &gpu, layout_ = layout, depth_format_ = depth_format, folder_ = folder;
     for (size_t i = 0; i < qilin::rt::kTranslatedShaderCount; ++i) shaders_[qilin::rt::kTranslatedShaders[i].key] = &qilin::rt::kTranslatedShaders[i];
     // The attributes' formats the GPU reads from a vertex buffer: the floats every attribute can be given as must be there;
@@ -755,6 +759,17 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     for (size_t i = 0; i < known; ++i) {
         PipelineKey k = ahead_[i];
         if (k[4] & kKeyForms) continue;
+        if (((k[4] >> 16) & 0xf) == 0) {
+            // (Likewise those of points, from before the form that gives them their size: the RSX's 1, the only one the game sets.)
+            const auto it = shaders_.find(uint64_t{k[0]} | uint64_t{k[1]} << 32);
+            Forms forms;
+            if (it == shaders_.end() || (it->second->outputs & (1u << 6))) continue;
+            choose_points(1.0f, scale, gpu.max_point_size, *it->second, forms);
+            if (!forms.vertex) continue;
+            k[4] |= forms.vertex, k[5] = std::bit_cast<uint32_t>(forms.point_size);
+            if (seen.insert(k).second) ahead_.push_back(k);
+            continue;
+        }
         const auto has_form = [&](uint32_t lo, uint32_t hi) {
             const auto it = shaders_.find(uint64_t{lo} | uint64_t{hi} << 32);
             return it != shaders_.end() && it->second->variant_spirv[qilin::rt::kWrapForm];
@@ -779,7 +794,7 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     general_ = ahead_.size();
     ahead_.insert(ahead_.end(), special.begin(), special.end());
     special_asked_.insert(special.begin(), special.end());
-    qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run, %zu for texture coordinates round a cylinder), with %zu bytes of the driver's cache",
+    qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run, %zu for texture coordinates round a cylinder and points), with %zu bytes of the driver's cache",
                    ahead_.size(), seeded, known - seeded, ahead_.size() - known, data.size());
     qilin::rt::wanted_thread("making pipelines ahead", [this] {
         thread_ = std::thread([this] { worker(); });

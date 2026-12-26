@@ -821,8 +821,11 @@ int cmd_shaders(const Args& a) {
         // writes a back colour; a vertex program that writes a clip plane's distance, a clip one, and a 3D one (four
         // constants or more: a matrix to place things by), a motion one (FSR 3's motion vectors); and those whose own
         // parameters name a cylinder's coordinate (TexCoordCylinder), one round a cylinder: 14 fragment programs look a
-        // texture up by TEXCOORD1 and 77 vertex programs write it, and the game asks for the wrap with these alone.
-        static_assert(rsx::kVariants == rt::kShaderForms && rsx::variant_of(true, rt::kWrapForm).wrap && rsx::variant_of(false, rt::kWrapForm).wrap);
+        // texture up by TEXCOORD1 and 77 vertex programs write it, and the game asks for the wrap with these alone. And
+        // a vertex program that writes nothing but the position has one for points of a size: the game draws points in one
+        // place, one point with such a program (docs/runtime.md, Points).
+        static_assert(rsx::kVariants == rt::kShaderForms && rsx::variant_of(true, rt::kWrapForm).wrap && rsx::variant_of(false, rt::kWrapForm).wrap &&
+                      rsx::variant_of(true, rt::kPointsForm).points);
         const bool cylinder = t.wraps && std::ranges::any_of(p.parameters, [](const rsx::CgParameter& c) { return c.name.ends_with("TexCoordCylinder"); });
         const std::string plain = std::format("kSpirv{}", modules.size());
         std::array<std::string, rsx::kVariants> variant_words{spirv_words(plain)};
@@ -833,7 +836,8 @@ int cmd_shaders(const Args& a) {
             v.cube_textures = cubes;
             // (A number whose form isn't defined yet comes back as another's.)
             const bool wanted = rsx::variant_number(v) == n &&
-                                (v.wrap ? cylinder
+                                (v.points ? t.outputs == 1
+                                 : v.wrap ? cylinder
                                  : p.vertex ? (v.clip && t.clip_planes) || (v.motion && t.constants_end >= t.constants_first + 4)
                                           : (t.inputs & 6) && (!v.two_sided || back_colours));
             if (!wanted) continue;

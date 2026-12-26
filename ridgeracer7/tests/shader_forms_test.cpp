@@ -692,6 +692,26 @@ void test_round_a_cylinder() {
     std::printf("round a cylinder: %u triangles over 0, %u over a half, %u over neither; the smaller derivative is wrong at %u points\n", over_0, over_half, over_neither, flatter_is_wrong);
 }
 
+// Points of a size: the form writes the specialisation constant as the point size and is the plain program otherwise.
+void test_points() {
+    const CgProgram vp = vertex_writing({{0, 0xf}});
+    const auto plain = translate(vp), points = translate(vp, Variant{.points = true});
+    CHECK(plain && points);
+    if (!plain || !points) return;
+    write_out("vs_points", points->spirv);
+    CHECK(!has_built_in(plain->spirv, 1) && has_built_in(points->spirv, 1) && points->outputs == plain->outputs && points->inputs == plain->inputs);
+    shader_eval::Inputs in;
+    in.push = {0.75f, -1.25f, 0.125f, 0.5f, 0.5f, 0.25f, 0.0f, 0.0f};
+    in.at.fill({0.25f, -0.5f, 0.75f, 1.0f});
+    const auto before = shader_eval::run_spirv(plain->spirv, in), at_one = shader_eval::run_spirv(points->spirv, in);
+    in.specialisation[kPointSizeSpecialisation] = std::bit_cast<uint32_t>(3.0f);
+    const auto at_three = shader_eval::run_spirv(points->spirv, in);
+    CHECK(at_one.point_size == 1.0f && at_three.point_size == 3.0f && at_one.position == before.position && at_three.position == before.position);
+    CHECK(variant_number(Variant{.points = true}) == 5 && variant_of(true, 5).points && !variant_of(false, 5).points && !variant_of(true, 4).points);
+    // Not of a program that writes a size, a fragment program, or in another form too.
+    CHECK(!translate(vertex_writing({{0, 0xf}, {6, 0x8}}), Variant{.points = true}) && !translate(fragment_reading(1), Variant{.points = true}));
+    CHECK(!translate(vp, Variant{.clip = true, .points = true}) && !translate(vp, Variant{.motion = true, .points = true}));
+}
 }  // namespace
 
 int main() {
@@ -702,6 +722,7 @@ int main() {
     test_constants_read();
     test_motion();
     test_round_a_cylinder();
+    test_points();
     test_vertex_results();
     test_fragment_results();
     // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give

@@ -56,23 +56,28 @@ namespace qilin::rsx {
 //     writes that component's fraction a (0 up to 1) in its place, and at location 0 (k, k * a), k being 1 where a is in
 //     the upper half and 0 where it isn't; the fragment program's chooses by them, at each pixel, whether the triangle
 //     goes over 0 or not (rsx_spirv.cpp: sample_round), and samples with the chosen way's gradients.
+//   vertex programs: 5 points of a size (SET_POINT_SIZE: the size in the surface's image's pixels is specialisation constant 7),
+//     for draws of points by a program that doesn't write o[PSZ] itself: Vulkan has no such state, and a point whose
+//     program writes no size has an undefined one.
 struct Variant {
     bool flat = false;
     bool two_sided = false;
     bool clip = false;
     bool motion = false;
     bool wrap = false;
+    bool points = false;
     std::optional<uint32_t> cube_textures{};  // fragment: override Cg sampler dimensions with these sampled cube units
 };
-constexpr unsigned variant_number(const Variant& v) { return v.wrap ? 4u : v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
+constexpr unsigned variant_number(const Variant& v) { return v.points ? 5u : v.wrap ? 4u : v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
 constexpr Variant variant_of(bool vertex, unsigned number) {
     if (number == 4) return Variant{.wrap = true};
+    if (number == 5 && vertex) return Variant{.points = true};
     return vertex ? Variant{false, false, number == 1, number == 2, false} : Variant{(number & 1) != 0, (number & 2) != 0, false, false, false};
 }
-constexpr unsigned kVariants = 5;  // numbers 0 (the plain form) to 4
+constexpr unsigned kVariants = 6;  // numbers 0 (the plain form) to 5
 
 // The specialisation constants above (the clip form's planes are 0 to 5 of its vertex program).
-constexpr uint32_t kWideSpecialisation = 6, kAlphaTestSpecialisation = 0;
+constexpr uint32_t kWideSpecialisation = 6, kPointSizeSpecialisation = 7, kAlphaTestSpecialisation = 0;
 
 struct Translation {
     std::vector<uint32_t> spirv;

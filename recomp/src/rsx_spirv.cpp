@@ -395,7 +395,8 @@ public:
                 m.decorate(motion_vars_[k], kDecorationLocation, {k});
                 interface_.push_back(motion_vars_[k]);
             }
-        } else if (outputs_ & (1u << kPointSize)) {
+        } else if (variant_.points || (outputs_ & (1u << kPointSize))) {
+            if (variant_.points && (outputs_ & (1u << kPointSize))) refuse("a form for points of a size of a program that writes its own");
             point_size_ = m.variable(kStorageOutput, f32);
             m.decorate(point_size_, kDecorationBuiltIn, {kBuiltInPointSize});
             interface_.push_back(point_size_);
@@ -434,7 +435,8 @@ public:
             m.emit(OpStore, {motion_vars_[1], program(branches)});
         }
         m.emit(OpStore, {position_, clip});
-        if (point_size_) m.emit(OpStore, {point_size_, scalar(read(out_[kPointSize])[0])});
+        if (point_size_)
+            m.emit(OpStore, {point_size_, variant_.points ? m.spec_constant_float(kPointSizeSpecialisation, 1.0f) : scalar(read(out_[kPointSize])[0])});
         // The clip distances: plane n's as its test has it (kept where the distance written is 0 or more): GE the distance, LT
         // its negation (*a distance of exactly 0 is then kept: a stated difference*), off 1.
         if (clip_distance_) {
@@ -1307,10 +1309,11 @@ std::expected<Translation, std::string> translate(const CgProgram& program, cons
         if (program.vertex) {
             if (variant.flat || variant.two_sided) refuse("a flat or two-sided form of a vertex program");
             if (variant.cube_textures) refuse("a texture dimension override of a vertex program");
+            if (variant.points && (variant.clip || variant.motion || variant.wrap)) refuse("a form for points that is another one too");
             if (variant.motion && variant.clip) refuse("a motion form of a vertex program with clip distances");
             return VertexTranslator(program, variant).run();
         }
-        if (variant.clip || variant.motion) refuse("a clip or motion form of a fragment program");
+        if (variant.clip || variant.motion || variant.points) refuse("a clip, motion or points form of a fragment program");
         return FragmentTranslator(program, variant).run();
     } catch (const Failure& f) {
         return std::unexpected(std::format("the {} program at {:#x}: {}", program.vertex ? "vertex" : "fragment", program.address, f.why));

@@ -659,7 +659,7 @@ void behind() {
         check(Clock::now() >= when, "a sleep on time is never short");
     }
     rr7::Doorbell bell;
-    std::atomic<int> waits{0}, past{0};
+    std::atomic<int> waits{0}, past{0}, asked{0};
     // Followed: it goes on after the other's work, never before the time, without a yield of its own.
     constexpr int kRounds = 30;
     std::array<Clock::time_point, kRounds + 1> due;
@@ -669,7 +669,14 @@ void behind() {
         for (int n = 1; n <= kRounds; ++n) {
             waits = n;
             rr7::sleep_until_on_time(due[static_cast<size_t>(n)]);
-            std::this_thread::sleep_for(std::chrono::microseconds(n % 3 * 100));
+            // (One round in three it isn't done until it is waited for in that round: on a full computer the waiter could
+            // come after it was done in every round, and nothing was followed. Ten seconds at most, should it never wait.)
+            if (n % 3 == 0) {
+                const auto most = Clock::now() + 10s;
+                while (!(asked.load() == n && bell.waited_on()) && Clock::now() < most) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(n % 3 * 100));
+            }
             past = n;
             bell.ring();
         }
@@ -677,6 +684,8 @@ void behind() {
     int followed = 0;
     for (int n = 1; n <= kRounds; ++n) {
         const auto when = due[static_cast<size_t>(n)];
+        while (waits.load() < n) std::this_thread::sleep_for(std::chrono::microseconds(100));  // (the other may start late)
+        asked = n;
         const auto got = bell.sleep_behind([&] { return waits.load() == n && past.load() < n; }, [&] { return past.load() >= n; }, when, Clock::time_point::max());
         check(Clock::now() >= when, "never before the time");
         check(!got.followed || (got.came && past.load() >= n), "behind the other's work");
@@ -684,7 +693,7 @@ void behind() {
     }
     other.join();
     std::printf("%d of %d followed, %llu wake-ups\n", followed, kRounds, static_cast<unsigned long long>(bell.wakeups()));
-    check(followed > 0, "the other is seen to wait");
+    check(followed >= kRounds / 3, "the other is seen to wait");
     check(bell.wakeups() <= static_cast<uint64_t>(2 * followed), "asleep until the ring");
     // Not followed: a plain sleep. Followed, and the other never done: until the limit, and says so.
     auto when = Clock::now() + 3ms;

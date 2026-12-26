@@ -91,6 +91,8 @@ write_game_txt() {
         printf 'step.1={qilin} lift {input} --out {gen} --file-kb %s\n' "$FILE_KB"
         printf 'step.2={qilin} shaders {input} --out {gen}\n'
         printf 'compile_memory_mb=%s\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n' "$COMPILE_MEMORY_MB"
+        # "Save crash report" once the game stopped with an error, with its newest F9 capture (its data folder's).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         # The store's music packs copied from RPCS3 still encrypted (issue 9): the launcher says so, and its button has the
         # RPCS3 found from the game folder decrypt them into the data folder's dev_hdd0 (recomp/src/content.hpp).
         printf 'content_check={qilin} dlc --check {input} --to {data}/dev_hdd0\n'

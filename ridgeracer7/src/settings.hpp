@@ -111,7 +111,11 @@ struct Settings {
     unsigned window_width = 0, window_height = 0;  // the window's size as last left (0: 1280 by 720)
     int window_x = kWindowCentered, window_y = kWindowCentered;  // and its place on the desktop
     bool window_maximized = false;
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool pause_unfocused = true;      // the game paused while another app has the focus (split screen, a call)
+#else
     bool pause_unfocused = false;     // the game paused while another window has the focus
+#endif
     bool pause_asleep = true;         // the menu opens (pausing) after the computer slept
     qilin::host::Scaling scaling = qilin::host::Scaling::fit;
     bool smooth = true;               // bilinear; off: nearest pixel

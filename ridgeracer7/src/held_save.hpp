@@ -127,6 +127,13 @@ public:
         const std::lock_guard lock(mutex_);
         tell(unwritten_, path);
     }
+    // A save the disk didn't take, with the system's reason (a full disk, a folder made read-only): the game
+    // says at most that it can't save, not why.
+    void failed(const std::filesystem::path& path, const std::string& why) {
+        const std::lock_guard lock(mutex_);
+        tell(failed_, path);
+        why_ = why;
+    }
     // What to tell the player, once each time ("": nothing), every save it is about by its name.
     std::string take_note() {
         const std::lock_guard lock(mutex_);
@@ -149,6 +156,9 @@ public:
                         "The save from before is kept. Close that program and save again.",
             " can't be saved: another program (a virus scanner, a cloud folder or a backup, say) is using them.\n"
             "The saves from before are kept. Close that program and save again.");
+        const std::string reason = " couldn't be saved (" + why_ + ").\n"
+                                   "Make room on the drive, or see that the game's data folder can be written, and save again.";
+        say(failed_, reason.c_str(), reason.c_str());
         return note;
     }
 
@@ -181,6 +191,8 @@ private:
     std::mutex mutex_;
     std::set<std::string> unread_;
     std::vector<std::string> held_, refused_, unwritten_;  // the names to tell (take_note)
+    std::vector<std::string> failed_;  // names, as those
+    std::string why_;                   // the last one's reason
 };
 // (Never destroyed: a read may still be under way as the program ends.)
 inline UnreadSaves& unread_saves() {

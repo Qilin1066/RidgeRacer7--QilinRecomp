@@ -4,6 +4,13 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Phones and tablets: the hint at the start and the list of keys name what a phone has (Back, a controller's Back + Start) instead of F1 and F11. Back opens the menu and no longer also leaves the game.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
+- Android: another game's folder is refused after its first bytes, with its name. It was copied whole first.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - The time beside an earlier save no longer changes by a second from one look to the next.
 - When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.

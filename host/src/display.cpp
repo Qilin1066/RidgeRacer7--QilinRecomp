@@ -31,6 +31,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <utility>
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -903,7 +904,20 @@ bool use_controller_db(const char* folder) {
     return true;
 }
 
+// Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
+// small and enlarged, blurred. The game starts full screen there.
+static bool steam_game_mode() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
+    const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    return (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
+#else
+    return false;
+#endif
+}
+
 Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
+    [[maybe_unused]] const bool full_screen = options.fullscreen || steam_game_mode();
     Impl& d = *impl_;
     d.options = options;
     set_picture(options.picture);
@@ -961,8 +975,8 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
-        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, options.fullscreen);
-        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, options.maximized && !options.fullscreen);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, full_screen);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_MAXIMIZED_BOOLEAN, options.maximized && !full_screen);
 #endif
         d.window = SDL_CreateWindowWithProperties(props);
         SDL_DestroyProperties(props);
@@ -979,7 +993,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
 #else
         // Apply the same refresh policy as a runtime fullscreen toggle before creating the swapchain.
-        if (options.fullscreen) set_fullscreen(true);
+        if (full_screen) set_fullscreen(true);
         Uint32 n = 0;
         const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
         if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());

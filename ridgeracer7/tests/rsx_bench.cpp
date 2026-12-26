@@ -1136,7 +1136,7 @@ void stub_images() {
         digest_draw(vertices);
         const uint64_t given = std::exchange(g_digest, kept);
         if (model::constants) {
-            for (const std::pair<uint32_t, uint32_t> read : g_module_constants.at(g_bound.pipeline->modules[0]))
+            for (const std::pair<uint32_t, uint32_t>& read : g_module_constants.at(g_bound.pipeline->modules[0]))
                 if (std::memcmp(g_bound.arena + g_bound.constant_offsets[0] + size_t{read.first} * 16, model::constants + size_t{read.first} * 4, size_t{read.second - read.first} * 16) != 0)
                     qilin::rt::fatal("a draw is given other vertex constants than the game set");
         }

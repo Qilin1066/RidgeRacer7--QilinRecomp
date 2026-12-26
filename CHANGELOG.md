@@ -14,6 +14,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - The time beside an earlier save no longer changes by a second from one look to the next.
 - When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
+- A save of several files, one of which another program held while the game loaded it, is written again only once that file has been read. Another file of it read was enough, and the next save went over the one the game had not got.
 - When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
 - A game folder, or a file in it, that another program has open or that isn't yours to read is named as that. It was called damaged, or a folder without a PS3 game.
 - After later updates the game is built again only when its code has changed. This update builds it once more.

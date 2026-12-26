@@ -3,22 +3,25 @@
 // is no allocation of the driver's (a third of a millisecond each, and as much again to free one: where new scenery came
 // into view on Lakeshore Drive a frame made 17 and let 8 go).
 //
-// First fit over the free pieces, kept by offset; a piece given back joins its free neighbours. No Vulkan here: the
-// render test checks it on its own.
+// The free pieces are kept by offset, where a piece given back finds the neighbours it joins, and by size: a piece goes in
+// the smallest that holds it, found at once. (Gone through by offset for the first that fits, the kept vertices' blocks,
+// thousands of small pieces after a race, cost the next race's first frame 70 to 250 ms.) No Vulkan here: the render test
+// checks it on its own.
 #pragma once
 
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 
 namespace rr7 {
 
 class BlockSpace {
 public:
-    explicit BlockSpace(uint64_t size) : size_(size), free_upper_bound_(size) {
-        if (size) free_.emplace(0, size);
+    explicit BlockSpace(uint64_t size) : size_(size) {
+        if (size) add(0, size);
     }
     uint64_t size() const { return size_; }
     // Nothing taken: its memory can be let go.
@@ -30,71 +33,67 @@ public:
     }
     // The offset of `bytes` (more than 0) at a multiple of `alignment` (a power of two), or none if no free piece holds it.
     std::optional<uint64_t> take(uint64_t bytes, uint64_t alignment) {
-        if (!bytes || bytes > free_upper_bound_ || !alignment || (alignment & (alignment - 1))) return std::nullopt;
-        uint64_t largest = 0;
-        for (auto it = free_.begin(); it != free_.end(); ++it) {
-            const uint64_t from = it->first, available = it->second, end = from + available;
+        if (!bytes || !alignment || (alignment & (alignment - 1))) return std::nullopt;
+        // (The first is the one, unless its offset leaves too little past the alignment.)
+        for (auto it = by_size_.lower_bound({bytes, 0}); it != by_size_.end(); ++it) {
+            const uint64_t from = it->second, end = from + it->first;
             const uint64_t at = (from + alignment - 1) & ~(alignment - 1);
-            if (at < from || at > end || end - at < bytes) {
-                if (available > largest) largest = available;
-                continue;
-            }
+            if (at < from || at > end || end - at < bytes) continue;
             const uint64_t after = at + bytes;
+            const auto piece = free_.find(from);
             if (at > from) {
-                if (after < end) free_.emplace_hint(std::next(it), after, end - after);
-                it->second = at - from;
+                resize(piece, from, at - from);
+                if (after < end) add(after, end - after);
             } else if (after < end) {
-                const auto next = std::next(it);
-                auto tail = free_.extract(it);
-                tail.key() = after;
-                tail.mapped() = end - after;
-                free_.insert(next, std::move(tail));
+                resize(piece, after, end - after);
             } else {
-                free_.erase(it);
+                remove(piece);
             }
             return at;
         }
-        free_upper_bound_ = largest;
         return std::nullopt;
     }
     // A piece take gave, given back.
     void give(uint64_t at, uint64_t bytes) {
         if (!bytes || at > size_ || bytes > size_ - at) return;
         const uint64_t end = at + bytes;
-        auto next = free_.lower_bound(at);
+        const auto next = free_.lower_bound(at);
         if (next != free_.end() && next->first < end) return;
+        const bool joins_next = next != free_.end() && next->first == end;
         if (next != free_.begin()) {
-            auto before = std::prev(next);
+            const auto before = std::prev(next);
             const uint64_t before_end = before->first + before->second;
             if (before_end > at) return;
-            if (before_end == at) {  // (joins the free piece before it)
-                before->second += bytes;
-                if (next != free_.end() && end == next->first) {
-                    before->second += next->second;
-                    free_.erase(next);
-                }
-                if (before->second > free_upper_bound_) free_upper_bound_ = before->second;
+            if (before_end == at) {  // (joins the free piece before it, and the one after)
+                const uint64_t joined = before->second + bytes + (joins_next ? next->second : 0);
+                if (joins_next) remove(next);
+                resize(before, before->first, joined);
                 return;
             }
         }
-        if (next != free_.end() && end == next->first) {  // (and the one after)
-            const auto after = std::next(next);
-            auto joined = free_.extract(next);
-            joined.key() = at;
-            joined.mapped() += bytes;
-            if (joined.mapped() > free_upper_bound_) free_upper_bound_ = joined.mapped();
-            free_.insert(after, std::move(joined));
-            return;
-        }
-        free_.emplace(at, bytes);
-        if (bytes > free_upper_bound_) free_upper_bound_ = bytes;
+        if (joins_next) resize(next, at, bytes + next->second);
+        else add(at, bytes);
     }
 
 private:
+    using Pieces = std::map<uint64_t, uint64_t>;  // offset -> bytes
+    void add(uint64_t at, uint64_t bytes) { free_.emplace(at, bytes), by_size_.emplace(bytes, at); }
+    void remove(Pieces::iterator piece) { by_size_.erase({piece->second, piece->first}), free_.erase(piece); }
+    // A free piece's new offset (still between its neighbours') and size, in the nodes it has.
+    void resize(Pieces::iterator piece, uint64_t at, uint64_t bytes) {
+        auto sized = by_size_.extract({piece->second, piece->first});
+        sized.value() = {bytes, at};
+        by_size_.insert(std::move(sized));
+        piece->second = bytes;
+        if (piece->first == at) return;
+        const auto after = std::next(piece);
+        auto placed = free_.extract(piece);
+        placed.key() = at;
+        free_.insert(after, std::move(placed));
+    }
     uint64_t size_;
-    // A failed full scan tightens this bound. Allocation can only shrink free pieces.
-    uint64_t free_upper_bound_;
-    std::map<uint64_t, uint64_t> free_;  // offset -> bytes
+    Pieces free_;
+    std::set<std::pair<uint64_t, uint64_t>> by_size_;  // (bytes, offset) of the same pieces
 };
 
 }  // namespace rr7

@@ -651,6 +651,9 @@ public:
     bool in_place(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.mapped != nullptr; }
     static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{32} << 20;
     static constexpr size_t kMostBlocks = 8;
+    static constexpr VkDeviceSize kAlign = 16;
+    // (Whole steps of the alignment: the rest of one was a free piece no run fits in.)
+    static constexpr VkDeviceSize whole(VkDeviceSize size) { return (size + kAlign - 1) & ~(kAlign - 1); }
     struct Place {
         int32_t block;
         VkDeviceSize at;
@@ -664,11 +667,11 @@ public:
                                                    : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                         BlockSpace(kBlockBytes)});
             }
-            if (const auto at = blocks_[i].space.take(size, 16)) return Place{static_cast<int32_t>(i), *at};
+            if (const auto at = blocks_[i].space.take(whole(size), kAlign)) return Place{static_cast<int32_t>(i), *at};
         }
         return std::nullopt;
     }
-    void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, size); }
+    void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, whole(size)); }
     VkBuffer buffer(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.buffer; }
     uint8_t* at(int32_t block, VkDeviceSize offset) const { return static_cast<uint8_t*>(blocks_[static_cast<size_t>(block)].memory.mapped) + offset; }
 

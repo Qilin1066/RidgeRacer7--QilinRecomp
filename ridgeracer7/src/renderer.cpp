@@ -184,6 +184,7 @@ struct CachedTexture : Watch {
     // were last decoded from guest memory.
     std::array<const SurfaceEntry*, 6> copied{};
     std::array<uint64_t, 6> copied_version{};
+    uint64_t copied_batch = UINT64_MAX;  // the batch it was last copied in (counted with RR7_FRAME_TIMES only)
     // Texture packs: the last generation checked, whether a replacement is pending and whether the image holds one.
     uint64_t pack_generation = 0;
     bool pack_waiting = false, pack_replaced = false;
@@ -1274,8 +1275,18 @@ Stats g_stats;
 // changed since the last block was made; of those, the ones whose program reads none that changed (it was used again), and the
 // blocks made with the values an earlier one of the batch held; draws whose state, and whose textures, were all the draw
 // before's; surfaces sampled and copied.
+enum CopyReason : uint8_t { kCopyOwnTarget, kCopyBetween, kCopyScaled, kCopyPart, kCopyFaces, kCopyAsked, kCopyReasons };
+constexpr std::array<const char*, kCopyReasons> kCopyReasonNames{"the draw's own surface", "the surface an interpolated frame's starts from", "a larger render resolution or widescreen",
+                                                                 "part of a larger surface", "a cube map's six faces in images of their own", "RR7_COPY_SURFACES"};
 struct FrameCounts {
     std::atomic<uint64_t> state_same{0}, textures_same{0}, constants_written{0}, constants_same{0}, constants_earlier{0}, sampled{0}, copied{0}, unstored{0}, passes_again{0};
+    // The surfaces copied to be sampled: how many textures and bytes for which reason, and how many of them had been copied in the
+    // same batch already (drawn on since).
+    std::array<std::atomic<uint64_t>, kCopyReasons> copied_why{}, copied_bytes{};
+    std::atomic<uint64_t> copied_again{0};
+    // Rendering instances ended for a draw to the same surfaces, by what it needed done first: a surface copied, a texture
+    // uploaded, a surface made ready to be sampled.
+    std::array<std::atomic<uint64_t>, 3> split{};
 };
 FrameCounts g_frame_counts;
 
@@ -1887,13 +1898,17 @@ void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> 
 // surface's picture copied from it, and every surface drawn left ready to be copied from at each flush, as it was before
 // surfaces were sampled as they are and kept in the layout of their last use.
 bool g_copy_surfaces = false;
-// Barriers gathered to be given in one call.
+// Barriers gathered to be given in one call. (Those of one call are in no order among themselves: one of an image, or a layer,
+// that already has one here is given after it, in a call of its own.)
 class Barriers {
 public:
     explicit Barriers(VkCommandBuffer cmd) : cmd_(cmd) {}
     void add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageLayout was, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
              uint32_t layer = kEveryLayer) {
-        if (count_ == list_.size()) give();
+        const auto same = [&](const VkImageMemoryBarrier2& b) {
+            return b.image == image && (layer == kEveryLayer || b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS || b.subresourceRange.baseArrayLayer == layer);
+        };
+        if (count_ == list_.size() || std::any_of(list_.begin(), list_.begin() + static_cast<ptrdiff_t>(count_), same)) give();
         list_[count_++] = image_barrier(image, from, to, was, aspect, layer);
     }
     void add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) { add(image, from, to, from, aspect); }
@@ -1905,7 +1920,7 @@ public:
 private:
     VkCommandBuffer cmd_;
     size_t count_ = 0;
-    std::array<VkImageMemoryBarrier2, 8> list_;
+    std::array<VkImageMemoryBarrier2, 16> list_;
 };
 
 }  // namespace
@@ -1930,6 +1945,22 @@ std::string renderer_vulkan_calls(double flips) {
     const double sampled = each(g_frame_counts.sampled), copied = each(g_frame_counts.copied);
     std::snprintf(more, sizeof more, "; the state of %.1f draws and the textures of %.1f were the draw before's; vertex constants changed before %.1f draws, %.1f of them reading none that did, and %.1f blocks made again; "
                   "textures that are a surface: %.1f sampled as they are, %.1f copied; attachments not stored, as nothing wrote them: %.1f (%.2f rendering instances begun again as something did)", states, textures, written, same, earlier, sampled, copied, unstored, again);
+    out += more;
+    // (Why the copied ones were, only the reasons there were.)
+    std::string why;
+    for (size_t i = 0; i < kCopyReasons; ++i) {
+        const double n = each(g_frame_counts.copied_why[i]), bytes = each(g_frame_counts.copied_bytes[i]);
+        if (n <= 0) continue;
+        std::snprintf(more, sizeof more, "%s%s %.1f (%.2f MB)", why.empty() ? "" : ", ", kCopyReasonNames[i], n, bytes / 1048576.0);
+        why += more;
+    }
+    if (const double repeated = each(g_frame_counts.copied_again); !why.empty()) {
+        std::snprintf(more, sizeof more, "; %.1f of them copied before in the same batch", repeated);
+        out += "; copied because of: " + why + more;
+    }
+    const double copy = each(g_frame_counts.split[0]), upload = each(g_frame_counts.split[1]), ready = each(g_frame_counts.split[2]);
+    std::snprintf(more, sizeof more, "; rendering instances ended and begun again on the same surfaces: %.1f to copy a surface, %.1f to upload a texture, %.1f to make a surface ready to be sampled",
+                  copy, upload, ready);
     return out + more;
 }
 
@@ -3013,8 +3044,10 @@ void mark_surface_touched(Renderer& r, SurfaceEntry& surface) {
 // wrote its tiles out for nothing, 8 MB for a 1920x1080 depth surface). Whether anything will is known only at its end, and must be
 // told as it begins: guessed by what the last ones that began so did, and where the guess is wrong the instance is ended before the
 // write and another begun, that stores it.
+// `before`: barriers the caller has left to give (of what the draw samples), given with the surfaces' own in one call. (They may
+// wait behind what surface_from_guest records: it touches the surfaces drawn to, which the draw doesn't sample as they are.)
 void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, uint32_t writes, LoadClear* clear = nullptr,
-                    uint64_t key = 0) {
+                    uint64_t key = 0, Barriers* before = nullptr) {
     const VkCommandBuffer cmd = r.cmd;
     const bool first_touch = target && !target->touched, depth_first_touch = depth && !depth->touched;
     if ((r.pass_unstored & writes) && r.rendering == target && r.rendering_depth == depth) {
@@ -3023,7 +3056,8 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         if (parts_timed()) ++g_frame_counts.passes_again;
     }
     if (first_touch || depth_first_touch || r.rendering != target || r.rendering_depth != depth) end_rendering(r);
-    Barriers barriers(cmd);
+    Barriers own(cmd);
+    Barriers& barriers = before ? *before : own;
     if (first_touch || depth_first_touch) {
         const Clock::time_point upload_start = Clock::now();
         if (first_touch) {
@@ -3089,6 +3123,20 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
     r.rendering_depth = depth;
     r.pass_key = key, r.pass_unstored = unstored, r.pass_written = writes;
     if (unstored && parts_timed()) g_frame_counts.unstored += static_cast<uint64_t>(std::popcount(unstored));
+}
+
+// A development aid (RR7_FRAME_TIMES): a texture about to be copied from the surfaces it is (`from` the first), counted by why;
+// and each kind of it told once, the first 24.
+void note_surface_copy(const Renderer& r, CachedTexture& t, CopyReason why, const SurfaceEntry& from, uint32_t width, uint32_t height, uint32_t faces, const SurfaceEntry& target) {
+    ++g_frame_counts.copied, ++g_frame_counts.copied_why[why], g_frame_counts.copied_bytes[why] += uint64_t{width} * height * 4 * faces;
+    if (std::exchange(t.copied_batch, r.flushes) == r.flushes) ++g_frame_counts.copied_again;
+    static std::array<std::array<uint32_t, 5>, 24> told;
+    static size_t count = 0;
+    const std::array<uint32_t, 5> kind{why, from.desc.address, target.desc.address, width, height};
+    if (count == told.size() || std::find(told.begin(), told.begin() + static_cast<ptrdiff_t>(count), kind) != told.begin() + static_cast<ptrdiff_t>(count)) return;
+    told[count++] = kind;
+    qilin::rt::log("renderer: a %ux%u texture%s copied from the %ux%u surface at %08x (its image %ux%u) for a draw to the %ux%u one at %08x: %s", width, height, faces == 6 ? " (a cube map)" : "",
+                   from.desc.width, from.desc.height, from.desc.address, from.image.width, from.image.height, target.desc.width, target.desc.height, target.desc.address, kCopyReasonNames[why]);
 }
 
 // A texture's hash taken (or its watch found unbroken) in the batch being recorded. (Those in the list are all used in this
@@ -4864,6 +4912,7 @@ void renderer_draw(const Draw& d) {
         VkSampler sampler = VK_NULL_HANDLE;
         std::array<SurfaceEntry*, 6> surfaces{};
         const PackImage* replacement = nullptr;  // texture packs: drawn in the texture's place (`texels` its layout)
+        CopyReason why = kCopyAsked;             // with copy: what kept its surfaces from being sampled as they are
         bool dump = false;                       // ...or the texture, as decoded, to dump under this name
         PackName dump_name;
         bool changed = false;  // decoded because its bytes hashed differently (else new, or the packs': decode_census)
@@ -4995,7 +5044,13 @@ void renderer_draw(const Draw& d) {
                 for (uint32_t k = 0; k < held && !up.direct; ++k)
                     up.copy = up.copy || !up.cached->image.image || up.cached->copied[k] != surfaces[k] || up.cached->copied_version[k] != surfaces[k]->version;
                 if (up.copy) ++g_stats.surface_textures;
-                if (up.copy && parts_timed()) ++g_frame_counts.copied;
+                if (up.copy && parts_timed())
+                    up.why = g_copy_surfaces                                                                          ? kCopyAsked
+                             : std::ranges::find(all, &target) != all.end()                                           ? kCopyOwnTarget
+                             : target.real && std::ranges::find(all, target.real) != all.end()                        ? kCopyBetween
+                             : r.scale > 1 || std::ranges::any_of(all, [](const SurfaceEntry* s) { return s->wide; }) ? kCopyScaled
+                             : !as_they_are                                                                           ? kCopyPart
+                                                                                                                      : kCopyFaces;
             } else if (up.cached->image.image && up.cached->checked != r.flushes && up.cached->watched.load(std::memory_order_acquire)) {
                 // (Its pages read-only, and unwritten since its bytes hashed as its image holds them.)
                 up.decode = false;
@@ -5402,9 +5457,16 @@ void renderer_draw(const Draw& d) {
     // The textures' uploads, and the surface's own when it is first drawn in this batch: outside a rendering instance.
     const bool first_touch = !target.touched, depth_first_touch = depth && !depth->touched;
     const bool any_to_ready = std::ranges::any_of(uploads, to_be_readied);
+    if (parts_timed() && (any_decoded || any_to_ready) && r.rendering == &target && r.rendering_depth == depth && !first_touch && !depth_first_touch) {
+        const bool copied = std::ranges::any_of(uploads, &Upload::copy);
+        ++g_frame_counts.split[copied ? 0 : any_decoded ? 1 : 2];
+    }
     if (any_decoded || any_to_ready || first_touch || depth_first_touch || r.rendering != &target || r.rendering_depth != depth) end_rendering(r);
     // (At most 16 textures: one for each unit.)
     std::array<VkDescriptorImageInfo, 16> images;
+    // (What the draw samples made ready for it: given with the barriers of the surfaces it draws to, by open_rendering, which
+    // always follows where there are any, the rendering instance ended above. A tiler is stopped once a rendering instance.)
+    Barriers ready(cmd);
     const bool set_bound = reused && before.bound && r.bound.textures;  // (the very set the draw before was given)
     if (!set_bound) {
         for (size_t i = 0; i < uploads.size(); ++i) {
@@ -5437,13 +5499,13 @@ void renderer_draw(const Draw& d) {
             if (up.faces) {
                 // The surfaces' images into the texture's, a face (a layer) each.
                 if (!up.copy) continue;
+                if (parts_timed()) note_surface_copy(r, *up.cached, up.why, *up.surfaces[0], up.texels.width, up.texels.height, up.faces, target);
                 // (One barrier before the faces' copies and one after.)
-                Barriers around(cmd);
-                around.add(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                ready.add(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 for (uint32_t k = 0; k < up.faces; ++k)
                     if (SurfaceEntry& from = *up.surfaces[k]; from.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-                        move_surface(r, around, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                around.give();
+                        move_surface(r, ready, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                ready.give();
                 for (uint32_t k = 0; k < up.faces; ++k) {
                     SurfaceEntry& from = *up.surfaces[k];
                     if (r.scale > 1 || from.wide) {
@@ -5463,11 +5525,10 @@ void renderer_draw(const Draw& d) {
                         copy.extent = {up.texels.width, up.texels.height, 1};
                         vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                     }
-                    if (g_copy_surfaces && from.touched) move_surface(r, around, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    if (g_copy_surfaces && from.touched) move_surface(r, ready, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                     up.cached->copied[k] = &from, up.cached->copied_version[k] = from.version;
                 }
-                around.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                around.give();
+                ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 up.cached->pack_replaced = false;
                 continue;
             }
@@ -5510,22 +5571,19 @@ void renderer_draw(const Draw& d) {
             if (up.ahead) {
                 r.ahead.push_back({image.image, was, first_region, region_count});
             } else {
-                Barriers around(cmd);
-                around.add(image.image, was, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), around.give();
+                ready.add(image.image, was, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), ready.give();
                 vkCmdCopyBufferToImage(cmd, r.arena.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(region_count), levels);
-                around.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), around.give();
+                ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
             up.cached->pack_replaced = up.replacement != nullptr;
             g_stats.copied_bytes += texels.bytes;
         }
         // (After the copies: a surface may be sampled as it is by one unit and copied for another's cube map.)
         if (any_to_ready || any_decoded) {
-            Barriers sampled(cmd);
             for (Upload& up : uploads)
                 for (uint32_t face = 0; face < up.faces && up.direct; ++face)
                     if (SurfaceEntry& s = *up.surfaces[face]; s.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                        move_surface(r, sampled, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            sampled.give();
+                        move_surface(r, ready, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
     lap(DrawStep::uploads);
@@ -5577,7 +5635,7 @@ void renderer_draw(const Draw& d) {
         return ((vs.key ^ std::rotl(fs.key, 23) ^ reinterpret_cast<uintptr_t>(depth)) * 0x9e3779b97f4a7c15ull) | 1;
     };
     if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched) || (r.pass_unstored & settled.writes))
-        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key());
+        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key(), &ready);
     else r.pass_written |= settled.writes;
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.

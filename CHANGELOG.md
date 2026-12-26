@@ -6,6 +6,9 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
+- Long texts and buttons in the settings menu stay inside the window, on small screens too.
+- Phones and tablets: the settings menu leaves out what only a computer has (refresh rate modes, function keys, muting for another window).
 - The game no longer drops to 30 frames a second for half a second at a time on a busy computer. Work on the graphics side that woke a thousandth of a second late cost one frame, and the game answers a lost frame with fifteen slow ones.
 - A single late picture is now just that. The game answered each one with 15 more at half the rate; it still does so on a computer that is late again and again.
 - No more short stops the first time a course is raced: the graphics programs of 20 courses are prepared as the game starts, not four courses'.

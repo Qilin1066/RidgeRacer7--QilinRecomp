@@ -223,7 +223,7 @@ std::string inputs_for(const Settings& s, Control c, bool pads, const KeyLabel& 
     for (const Binding& b : s.controls[c]) {
         std::string& into = b.kind == Binding::kPad ? buttons : keys;
         if (b.kind == Binding::kPad && !pads) continue;
-        if (!into.empty()) into += " or ";
+        if (!into.empty()) into += " / ";
         into += binding_label(b, key_label);
     }
     if (keys.empty()) keys = "no key";
@@ -290,7 +290,7 @@ std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_l
 #else
     constexpr const char* kMenu = "F1 or Esc (controller: Back + Start)";
 #endif
-    return std::string(kMenu) + ": settings. Accelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
+    return std::string(kMenu) + ": settings.\nAccelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
            (game_config >= 1 && game_config <= 5 ? std::string(" (the game's controller configuration ") + letter_of(game_config) + ")"
                                                  : std::string(" (a new save's configuration A; the game's Options, Controller changes it)"));
 }
@@ -610,6 +610,12 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!boolean(s.variable_refresh)) return false;
             } else if (name == "gpu") {
                 s.gpu = value;
+            } else if (name == "menu_language") {
+                bool known = value == "system";
+                if (known) s.menu_language = 0;
+                for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
+                    if (value == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+                if (!known) return fail("menu_language is system, english, german, french, spanish or italian");
             } else if (name == "menu_scale") {
                 if (!number(s.menu_scale, kMenuScaleMin, kMenuScaleMax)) return false;
             } else if (name == "performance_overlay") {
@@ -617,7 +623,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             } else {
                 return fail("[display] has no '" + name +
                             "' (fullscreen monitor window_width window_height window_x window_y window_maximized pause_unfocused pause_asleep scaling smooth render_resolution aspect_ratio hud hud_placement hud_inset_x hud_inset_y draw_distance anisotropy texture_packs dump_textures interpolate smaa fsr fsr3 fsr3_frame_generation sharpness look scanlines mask vsync low_latency match_refresh "
-                            "variable_refresh gpu menu_scale "
+                            "variable_refresh gpu menu_scale menu_language "
                             "performance_overlay)");
             }
             return true;
@@ -833,6 +839,8 @@ std::string settings_text(const Settings& s) {
         "gpu = " + q(s.gpu) + "\n"
         "# The settings menu's size, percent of its usual, 75 to 200.\n"
         "menu_scale = " + std::to_string(s.menu_scale) + "\n"
+        "# The menu's own language: system, english, german, french, spanish or italian.\n"
+        "menu_language = " + std::string(s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system") + "\n"
         "# Frame rate, 1% and 0.1% lows and recent frame times in a corner (F3 switches it).\n"
         "performance_overlay = " + b(s.performance_overlay) + "\n"
         "# (MSAA is still to come.)\n"

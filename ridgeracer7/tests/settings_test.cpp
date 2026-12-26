@@ -438,7 +438,7 @@ int main() {
         {
             // Cut off by a power cut: the last start's.
             Settings mine = d;
-            mine.volume = 33, mine.menu_scale = 150, mine.sound_extra_ms = 40;
+            mine.volume = 33, mine.menu_scale = 150, mine.menu_language = 3, mine.sound_extra_ms = 40;
             check(save_settings(dir, mine) && load_settings(dir).volume == 33 && file_text("ridgeracer7.ini.last") == settings_text(mine),
                   "a good start keeps the file as it was");
             for (const std::string& left : {std::string(), std::string(300, '\0')}) {
@@ -457,7 +457,7 @@ int main() {
                       changed_picture.menu_scale == 120,
                   "the default picture leaves the window, the device and the sound alone");
             Settings t;
-            check(refused("[display]\nmenu_scale = 74\n", "line 2: ") && refused("[sound]\nextra_latency = 101\n", "line 2: ") &&
+            check(refused("[display]\nmenu_scale = 74\n", "line 2: ") && refused("[display]\nmenu_language = klingon\n", "line 2: ") && refused("[sound]\nextra_latency = 101\n", "line 2: ") &&
                       parse_settings("[display]\nmenu_scale = 200\n[sound]\nextra_latency = 100\n", t, error) && t.menu_scale == 200 && t.sound_extra_ms == 100,
                   "the menu's size and the extra latency, within their limits");
         }
@@ -635,11 +635,11 @@ int main() {
         check(start_hint(s, 9) == start_hint(s, 0), "a configuration out of range is taken as not known");
         s.controls[kCtlCross] = {Binding{Binding::kKey, 0, "Space"}, Binding{Binding::kKey, 0, "Up"}};
         s.controls[kCtlSquare].clear();
-        check(driving_help(s, 1).find("Accelerate: Cross (Space or Up).") != std::string::npos &&
+        check(driving_help(s, 1).find("Accelerate: Cross (Space / Up).") != std::string::npos &&
                   start_hint(s, 1).find("brake: Square (no key)") != std::string::npos,
               "a rebinding is followed, and a button with no key says so");
         s.enter_button = "circle";
-        check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space or Up) to go back.") != std::string::npos,
+        check(driving_help(s, 1).find("Menus: Circle (X) to confirm, Cross (Space / Up) to go back.") != std::string::npos,
               "the menus' confirming button follows the console's setting");
     }
     // Keys shown by the player's layout (the menu asks SDL): an AZERTY keyboard's key at Z's place is W. The file keeps

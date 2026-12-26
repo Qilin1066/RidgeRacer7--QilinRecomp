@@ -96,6 +96,9 @@ inline constexpr int kWindowCentered = INT_MIN;
 inline constexpr unsigned kMenuScaleMin = 75, kMenuScaleMax = 200;
 inline constexpr unsigned kSoundExtraMost = 100;
 
+// [display] menu_language's names (menu_text.hpp's languages).
+inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
+
 struct Settings {
     // The settings file wasn't there: a first start (the menu's hint is shown on one). Not kept in the file.
     bool first_start = false;
@@ -155,6 +158,7 @@ struct Settings {
     bool variable_refresh = false;    // a G-Sync/FreeSync/VRR display: no mode switch, no locking to the refresh
     std::string gpu;                  // the graphics device's name (empty: the best one); from the next start
     unsigned menu_scale = 100;        // the menu's (and the overlays') size, percent of its usual
+    unsigned menu_language = 0;       // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     // [sound]
     unsigned volume = 100;            // 0-100

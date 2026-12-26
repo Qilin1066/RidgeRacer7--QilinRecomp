@@ -388,12 +388,15 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 // blank; the game's handler, and the thread it wakes, find that done. Here both threads wake at the same instant, and
 // the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
 // vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
-// (rsx_wait_word, or the next blank's), at most kRsxAfterBlank.
+// (rsx_wait_word, or the next blank's), at most rsx_after_blank(): three eighths of a blank, 6 ms. (It was 1 ms, and a
+// frame lost costs more than itself: the game then shows its next 15 at 30 a second. On a busy computer the RSX's thread
+// woke 1.1 to 2.4 ms after one blank in a hundred, and seven of eight such stretches in 1,000 frames of a race began there.
+// What the RSX does between a blank and its next wait is a flip handed on, far below a millisecond.)
 std::atomic<uint64_t> g_rsx_blank{0};       // the last blank the RSX's thread waited for (wait_for_vertical_blank)
 std::atomic<uint64_t> g_rsx_past_blank{0};  // the last such blank after which it has reached a wait again
 Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
-constexpr std::chrono::microseconds kRsxAfterBlank{1000};
-constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yielding = kRsxAfterBlank, .park = kRsxAfterBlank};
+std::chrono::nanoseconds rsx_after_blank() { return std::chrono::nanoseconds(vblank_offset_ns(1, vblank_cycle_ns()) * 3 / 8); }
+constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yielding = std::chrono::microseconds(1000), .park = std::chrono::microseconds(1000)};
 
 // The RSX's holds (a semaphore it acquires, a jump to itself) and reports (a label or reference it writes). The game lets
 // it go from a hold by a store, or acts on a report at once, and may then write over the commands after it
@@ -430,7 +433,7 @@ void vblank_thread() {
         // (The RSX's flip at this blank, and what follows it, first: see g_rsx_blank.)
         if (g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n) {
             const auto from = std::chrono::steady_clock::now();
-            if (!g_blank_bell.wait([n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; }, from, from + kRsxAfterBlank, kAfterBlankPlan))
+            if (!g_blank_bell.wait([n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; }, from, from + rsx_after_blank(), kAfterBlankPlan))
                 g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
             g_vblank_rsx_waits.fetch_add(1, std::memory_order_relaxed);
             g_vblank_rsx_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()),

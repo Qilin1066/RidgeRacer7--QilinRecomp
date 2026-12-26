@@ -43,13 +43,13 @@ private:
 // and a download cut short counted as whole.
 enum class BodyEnd { Whole, Lost, CutShort, Stopped };
 template <class Read, class Sink>
-BodyEnd read_body(std::optional<std::uint64_t> size, Read&& read, Sink&& sink) {
+BodyEnd read_body(const std::optional<std::uint64_t>& size, Read&& read, Sink&& sink) {
     std::vector<char> buffer(1 << 16);
     std::uint64_t have = 0;
     for (;;) {
         const std::optional<std::size_t> got = read(buffer.data(), buffer.size());
         if (!got) return BodyEnd::Lost;
-        if (*got == 0) return size && have < *size ? BodyEnd::CutShort : BodyEnd::Whole;
+        if (*got == 0) return have < size.value_or(0) ? BodyEnd::CutShort : BodyEnd::Whole;
         have += *got;
         if (!sink(buffer.data(), *got)) return BodyEnd::Stopped;
     }

@@ -251,7 +251,7 @@ void test_kit() {
     }
     // An answer from a server that says how long it is: closed before that, the connection broke, and the rest is asked for.
     {
-        const auto body = [](std::optional<std::uint64_t> size, std::vector<int> pieces, bool taken = true) {
+        const auto body = [](const std::optional<std::uint64_t>& size, const std::vector<int>& pieces, bool taken = true) {
             std::size_t at = 0;
             return read_body(size, [&](char*, std::size_t) -> std::optional<std::size_t> {
                 if (at == pieces.size()) return std::size_t{0};

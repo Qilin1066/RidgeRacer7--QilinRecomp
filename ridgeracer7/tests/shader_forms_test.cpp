@@ -4,6 +4,7 @@
 // programs made at random, run on the CPU (shader_eval.hpp), must give what their microcode does. With
 // RR7_FORMS_OUT=<folder> set, each module is also written there as a .spv file, for spirv-val by hand.
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -582,6 +583,115 @@ void test_fragment_results() {
     }
 }
 
+// The form round a cylinder: what it declares, and that it takes the short way at every pixel of a triangle.
+void test_round_a_cylinder() {
+    CgProgram fp = fragment_reading(5, kFpTex, 1);  // TEX R0, f[TEX1], TEX1
+    fp.parameters.emplace_back().type = 0x42a;
+    fp.parameters.back().resource = 0x801;
+    fp.parameters.back().variability = 0x1006;
+    const CgProgram vp = vertex_writing({{0, 0xf}, {8, 0xf}});  // o[POS] and o[TC1], both v[0]
+    const auto vs = translate(vp), fs = translate(fp);
+    const auto round_vs = translate(vp, Variant{.wrap = true}), round_fs = translate(fp, Variant{.wrap = true});
+    CHECK(vs && fs && round_vs && round_fs);
+    if (!vs || !fs || !round_vs || !round_fs) return;
+    write_out("vs_round", round_vs->spirv);
+    write_out("fs_round", round_fs->spirv);
+    // (The two values more at location 0, where the vertex program has an input and the fragment program its output too:
+    // each of these is numbered apart.)
+    const auto at_0 = [](const Translation& t) {
+        unsigned n = 0;
+        for (const auto& in : instructions(t.spirv)) n += (in[0] & 0xffff) == 71 && in.size() >= 4 && in[2] == 30 && in[3] == 0;
+        return n;
+    };
+    CHECK(vs->wraps && fs->wraps && at_0(*vs) == 1 && at_0(*fs) == 1 && at_0(*round_vs) == 2 && at_0(*round_fs) == 2);
+    CHECK(round_vs->outputs == vs->outputs && round_fs->inputs == fs->inputs && round_fs->textures == fs->textures);
+    CHECK(variant_number(Variant{.wrap = true}) == 4 && variant_of(true, 4).wrap && variant_of(false, 4).wrap && !variant_of(true, 3).wrap && !variant_of(false, 3).wrap);
+    // Not where the coordinate is used for something else, a cube is looked up, or it isn't written; nor with another form.
+    const auto moved = translate(fragment_reading(5));
+    CHECK(moved && !moved->wraps && !translate(fragment_reading(5), Variant{.wrap = true}));
+    const auto cube = translate(fp, Variant{.cube_textures = 2});
+    CHECK(cube && !cube->wraps && !translate(fp, Variant{.wrap = true, .cube_textures = 2}));
+    CHECK(!translate(vertex_writing({{0, 0xf}, {7, 0xf}}), Variant{.wrap = true}));
+    CHECK(!translate(vp, Variant{.clip = true, .wrap = true}) && !translate(fp, Variant{.flat = true, .wrap = true}));
+
+    // Triangles: vertices at angles (in turns) within `span` of each other, given as the game's programs give them, in
+    // [p, p + 1) for some p; of any shape on the screen, and at any distances. At points inside, the place looked up must be
+    // the angle interpolated without a seam, but for whole turns, and so must its gradients.
+    Random random;
+    const auto unit = [&] { return (random.below(1u << 20) + 0.5) / (1u << 20); };
+    unsigned over_0 = 0, over_half = 0, over_neither = 0, flatter_is_wrong = 0;
+    bool places = true, gradients = true;
+    for (unsigned n = 0; n < 4000; ++n) {
+        const double p = n % 4 == 0 ? 0.5 : n % 4 == 1 ? 0.0 : unit() * 4 - 2;
+        const double span = n % 3 == 0 ? 0.499 : unit() * 0.49, start = n % 5 == 0 ? 1 - span / 2 : unit();
+        std::array<double, 3> turn{0, 1, unit()}, w{}, x{}, y{}, v{};
+        if (n & 1) std::swap(turn[0], turn[1]);
+        if (n & 2) std::swap(turn[1], turn[2]);
+        std::array<shader_eval::Outputs, 3> vertex;
+        for (unsigned k = 0; k < 3; ++k) {
+            turn[k] = start + span * turn[k];
+            w[k] = n % 7 == 0 ? 1.0 : std::exp2(unit() * 6 - 3), v[k] = unit();
+            x[k] = unit(), y[k] = n % 2 ? unit() : unit() * 0.02;  // (half of them long and thin)
+            shader_eval::Inputs in;
+            in.push = {1, 1, 0, 0, 1, 0, 0, 0};
+            in.at[0] = {static_cast<float>(p + (turn[k] - p - std::floor(turn[k] - p))), static_cast<float>(v[k]), 0.25f, 1};
+            vertex[k] = shader_eval::run_spirv(round_vs->spirv, in);
+        }
+        const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+        if (std::fabs(area) < 1e-4) continue;
+        // Which half each vertex is in, and what the triangle goes over.
+        const float sides = vertex[0].at.at(0)[0] + vertex[1].at.at(0)[0] + vertex[2].at.at(0)[0];
+        const bool mixed = sides > 0.5f && sides < 2.5f, zero = std::floor(start) != std::floor(start + span);
+        ++(!mixed ? over_neither : zero ? over_0 : over_half);
+        // The inputs at a point, with perspective; `angle`: the turns there, with no seam.
+        const auto at = [&](double px, double py, double& angle) {
+            std::array<double, 3> b{};
+            b[1] = ((px - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (py - y[0])) / area;
+            b[2] = ((x[1] - x[0]) * (py - y[0]) - (px - x[0]) * (y[1] - y[0])) / area;
+            b[0] = 1 - b[1] - b[2];
+            double sum = 0;
+            for (unsigned k = 0; k < 3; ++k) b[k] /= w[k], sum += b[k];
+            shader_eval::Inputs in;
+            angle = 0;
+            std::array<double, 4> coordinate{}, side{};
+            for (unsigned k = 0; k < 3; ++k) {
+                angle += b[k] / sum * turn[k];
+                for (unsigned c = 0; c < 4; ++c) coordinate[c] += b[k] / sum * vertex[k].at.at(8)[c], side[c] += b[k] / sum * vertex[k].at.at(0)[c];
+            }
+            for (unsigned c = 0; c < 4; ++c) in.at[8][c] = static_cast<float>(coordinate[c]), in.at[0][c] = static_cast<float>(side[c]);
+            in.push[12] = in.push[13] = in.push[14] = 1;
+            return in;
+        };
+        for (unsigned point = 0; point < 3; ++point) {
+            const double b1 = 0.02 + 0.9 * unit(), b2 = (0.96 - b1) * unit() + 0.01, step = 1e-3 * std::fabs(area);
+            const double px = x[0] + b1 * (x[1] - x[0]) + b2 * (x[2] - x[0]), py = y[0] + b1 * (y[1] - y[0]) + b2 * (y[2] - y[0]);
+            double here = 0, right = 0, below = 0;
+            shader_eval::Inputs in = at(px, py, here);
+            const shader_eval::Inputs beside = at(px + step, py, right), under = at(px, py + step, below);
+            in.right = &beside, in.below = &under;
+            const auto got = shader_eval::run_spirv(round_fs->spirv, in);
+            if (got.lookups.size() != 1) {
+                places = false;
+                break;
+            }
+            const auto& l = got.lookups[0];
+            const double off = l.at[0] - here;
+            places &= l.unit == 1 && l.at[0] >= 0 && l.at[0] <= 1 && std::fabs(off - std::nearbyint(off)) < 1e-5 && l.at[1] == in.at[8][1];
+            gradients &= std::fabs(l.dx[0] - (right - here)) < 2e-6 && std::fabs(l.dy[0] - (below - here)) < 2e-6 &&
+                         l.dx[1] == beside.at[8][1] - in.at[8][1] && l.dy[1] == under.at[8][1] - in.at[8][1];
+            // The simpler rule this one stands in for: of a and a - k, the one that changes less.
+            const float ax = beside.at[8][0] - in.at[8][0], ay = under.at[8][0] - in.at[8][0];
+            const float bx = ax - (beside.at[0][0] - in.at[0][0]), by = ay - (under.at[0][0] - in.at[0][0]);
+            if (mixed && (std::fabs(ax) + std::fabs(ay) < std::fabs(bx) + std::fabs(by)) == zero) ++flatter_is_wrong;
+        }
+    }
+    CHECK(places);
+    CHECK(gradients);
+    // (All three kinds were there, and triangles for which the simpler rule goes the long way round.)
+    CHECK(over_0 > 500 && over_half > 500 && over_neither > 500 && flatter_is_wrong > 50);
+    std::printf("round a cylinder: %u triangles over 0, %u over a half, %u over neither; the smaller derivative is wrong at %u points\n", over_0, over_half, over_neither, flatter_is_wrong);
+}
+
 }  // namespace
 
 int main() {
@@ -591,6 +701,7 @@ int main() {
     test_clip();
     test_constants_read();
     test_motion();
+    test_round_a_cylinder();
     test_vertex_results();
     test_fragment_results();
     // (A change to the translation changes it: write the new one here once the programs above pass. Two compilers that give

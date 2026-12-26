@@ -14,6 +14,7 @@ namespace {
 bool computes(uint16_t opcode) {
     switch (opcode) {
     case OpExtInst: case OpAccessChain: case OpVectorShuffle: case OpCompositeConstruct: case OpCompositeExtract: case OpImageSampleImplicitLod:
+    case OpImageSampleExplicitLod: case OpDPdx: case OpDPdy:
     case OpConvertFToS: case OpConvertSToF: case OpQuantizeToF16: case OpFNegate: case OpIAdd: case OpFAdd: case OpFSub: case OpFMul: case OpFDiv:
     case OpVectorTimesScalar: case OpDot: case OpAny: case OpLogicalOr: case OpLogicalAnd: case OpLogicalNot: case OpSelect: case OpIEqual:
     case OpFOrdEqual: case OpFUnordNotEqual: case OpFOrdLessThan: case OpFOrdGreaterThan: case OpFOrdLessThanEqual: case OpFOrdGreaterThanEqual:

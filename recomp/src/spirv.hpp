@@ -26,10 +26,11 @@ enum Op : uint16_t {
     OpTypeArray = 28, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42,
     OpConstant = 43, OpConstantComposite = 44, OpSpecConstantTrue = 48, OpSpecConstantFalse = 49, OpSpecConstant = 50, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62,
     OpAccessChain = 65, OpDecorate = 71, OpMemberDecorate = 72, OpVectorShuffle = 79, OpCompositeConstruct = 80,
-    OpCompositeExtract = 81, OpImageSampleImplicitLod = 87, OpConvertFToS = 110, OpConvertSToF = 111, OpQuantizeToF16 = 116,
+    OpCompositeExtract = 81, OpImageSampleImplicitLod = 87, OpImageSampleExplicitLod = 88, OpConvertFToS = 110, OpConvertSToF = 111, OpQuantizeToF16 = 116,
     OpFNegate = 127, OpIAdd = 128, OpFAdd = 129, OpFSub = 131, OpFMul = 133, OpFDiv = 136, OpVectorTimesScalar = 142, OpDot = 148,
     OpAny = 154, OpLogicalOr = 166, OpLogicalAnd = 167, OpLogicalNot = 168, OpSelect = 169, OpIEqual = 170, OpFOrdEqual = 180,
     OpFUnordNotEqual = 183, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186, OpFOrdLessThanEqual = 188, OpFOrdGreaterThanEqual = 190,
+    OpDPdx = 207, OpDPdy = 208,
     OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252,
     OpReturn = 253, OpUnreachable = 255,
 };
@@ -44,6 +45,7 @@ enum : uint32_t {
     kDecorationCentroid = 16, kDecorationLocation = 30, kDecorationBinding = 33, kDecorationDescriptorSet = 34, kDecorationOffset = 35,
     kBuiltInPosition = 0, kBuiltInPointSize = 1, kBuiltInClipDistance = 3, kBuiltInFragCoord = 15, kBuiltInFrontFacing = 17, kBuiltInFragDepth = 22,
     kDim2D = 1, kDimCube = 3,
+    kImageOperandsGrad = 4,
     kFunctionControlNone = 0, kSelectionControlNone = 0, kLoopControlNone = 0,
 };
 // GLSL.std.450's instructions.

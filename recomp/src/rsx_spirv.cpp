@@ -32,6 +32,10 @@ constexpr unsigned kVertexOutputs = 17, kNoOutput = 0x1F;  // a vertex program's
 constexpr unsigned kVertexConstants = 468;
 constexpr uint32_t kUniformVariability = 0x1006;
 
+// TEXCOORD1 among a vertex program's outputs (its location too) and a fragment program's inputs; and where the form round a
+// cylinder has its two values more: the location no output register is at.
+constexpr unsigned kTexCoord1Output = 8, kTexCoord1Input = 5, kWrapLocation = 0;
+
 // One component of a value: a component of a vector, or a scalar.
 struct Lane {
     static constexpr uint8_t kScalar = 0xff;
@@ -402,6 +406,12 @@ public:
                 m.decorate(output_vars_[o], kDecorationLocation, {o});
                 interface_.push_back(output_vars_[o]);
             }
+        if (variant_.wrap) {
+            if (!output_vars_[kTexCoord1Output]) refuse("a form round a cylinder of a program that doesn't write TEXCOORD1");
+            wrap_var_ = m.variable(kStorageOutput, floats(2));
+            m.decorate(wrap_var_, kDecorationLocation, {kWrapLocation});
+            interface_.push_back(wrap_var_);
+        }
         if (variant_.clip) {
             m.capability(kCapabilityClipDistance);
             clip_distance_ = m.variable(kStorageOutput, m.type_array(f32, 6));
@@ -437,6 +447,18 @@ public:
                 m.emit(OpStore, {m.op(OpAccessChain, ptr, {clip_distance_, m.constant_int(static_cast<int32_t>(n))}), distance});
             }
         }
+        // Round a cylinder: the coordinate's fraction, and which half of the turn it is in (sample_round).
+        if (wrap_var_) {
+            Register& r = out_[kTexCoord1Output];
+            Lanes now = read(r);
+            const uint32_t u = scalar(now[0]);
+            const uint32_t part = op(OpFSub, 1, {u, glsl(GlslFloor, 1, {u})});
+            const uint32_t upper = set_if(OpFOrdGreaterThanEqual, part, m.constant_float(0.5f), 1);
+            const std::array<Lane, 2> side{Lane{upper}, Lane{op(OpFMul, 1, {upper, part})}};
+            m.emit(OpStore, {wrap_var_, gather(side)});
+            now[0] = {part};
+            r.lane = now;
+        }
         for (unsigned o = 1; o < 17; ++o)
             if (output_vars_[o]) m.emit(OpStore, {output_vars_[o], gather(read(out_[o]))});
         m.emit(OpReturn, {});
@@ -447,6 +469,7 @@ public:
         out.inputs = inputs_;
         out.outputs = outputs_;
         out.clip_planes = clip_planes_;
+        out.wraps = (outputs_ >> kTexCoord1Output) & 1;
         if (constants_indexed_) out.constants_first = 0, out.constants_end = kVertexConstants;
         else if (constants_low_ <= constants_high_) out.constants_first = constants_low_, out.constants_end = constants_high_ + 1;
         return out;
@@ -809,7 +832,7 @@ private:
     uint32_t inputs_ = 0, outputs_ = 0, clip_planes_ = 0;
     unsigned constants_low_ = ~0u, constants_high_ = 0;
     bool constants_indexed_ = false;
-    uint32_t clip_distance_ = 0, wide_ = 0;
+    uint32_t clip_distance_ = 0, wide_ = 0, wrap_var_ = 0;
     std::array<uint32_t, 6> clip_modes_{};  // the clip form's specialisation constants, one a plane
     std::array<uint32_t, 16> attributes_{};
     std::array<uint32_t, 17> output_vars_{};
@@ -871,6 +894,8 @@ public:
         if (variant_.cube_textures) cubes_ = *variant_.cube_textures & textures_;
         if (no_perspective & perspective) refuse(std::format("inputs {:#x} are read with and without perspective", no_perspective & perspective));
         check_views();
+        const bool wraps = goes_round();
+        if (variant_.wrap && !wraps) refuse("a form round a cylinder of a program that doesn't just look a 2D texture up by TEXCOORD1");
 
         // The interface.
         static constexpr unsigned kLocation[14] = {0, 1, 2, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
@@ -893,6 +918,12 @@ public:
                     interface_.push_back(back_vars_[n]);
                 }
             }
+        if (variant_.wrap) {
+            wrap_var_ = m.variable(kStorageInput, floats(2));
+            m.decorate(wrap_var_, kDecorationLocation, {kWrapLocation});
+            if (no_perspective & (1u << kTexCoord1Input)) m.decorate(wrap_var_, kDecorationNoPerspective);
+            interface_.push_back(wrap_var_);
+        }
         if (variant_.two_sided && (inputs_ & 6)) {
             front_facing_ = m.variable(kStorageInput, b);
             m.decorate(front_facing_, kDecorationBuiltIn, {kBuiltInFrontFacing});
@@ -974,6 +1005,7 @@ public:
         out.outputs = outputs_;
         out.textures = textures_;
         out.cube_textures = cubes_;
+        out.wraps = wraps;
         return out;
     }
 
@@ -991,6 +1023,40 @@ private:
         return in.op == kFpMov && s.type == FpRegister::temp && s.half == in.out_half && s.index == in.out && !s.abs && !s.negate &&
                s.swizzle == std::array<uint8_t, 4>{0, 1, 2, 3} && !in.saturate && in.scale == 0 && !in.cond_write && in.cond == 7 && in.precision == 0;
     }
+    // The positions of source k the result's written components depend on (bit 0 for x).
+    unsigned positions(const FpInsn& in, unsigned k) const {
+        const unsigned written = in.no_dest && !in.cond_write ? 0 : in.mask;  // x = 8
+        if (!written) return 0;
+        switch (in.op) {
+        case kFpDp3: case kFpNrm: return 0x7;
+        case kFpDp4: return 0xf;
+        case kFpRcp: case kFpRsq: case kFpEx2: case kFpLg2: return 0x1;
+        case kFpTex: return (cubes_ & (1u << in.tex_unit)) ? 0x7 : 0x3;
+        case kFpDiv: case kFpDivsq:
+            if (k == 1) return 0x1;
+            break;
+        default: break;
+        }
+        unsigned all = 0;
+        for (unsigned c = 0; c < 4; ++c)
+            if (written & (8u >> c)) all |= 1u << c;
+        return all;
+    }
+    // Whether TEXCOORD1's first component is used, and only as a 2D texture's first coordinate, as it is.
+    bool goes_round() const {
+        bool found = false;
+        for (const FpInsn& in : insns_)
+            for (unsigned k = 0; k < sources(in.op); ++k) {
+                const FpSource& s = in.src[k];
+                if (s.type != FpRegister::input || in.input != kTexCoord1Input) continue;
+                for (unsigned position = 0; position < 4; ++position) {
+                    if (!(positions(in, k) & (1u << position)) || s.swizzle[position] != 0) continue;
+                    if (in.op != kFpTex || (cubes_ & (1u << in.tex_unit)) || position != 0 || s.abs || s.negate) return false;
+                    found = true;
+                }
+            }
+        return found;
+    }
     // The shared register file, as the two views see it: Rn's components x, y, z, w are its four quarters; H2n's x and y share
     // the first quarter and its z and w the second, H2n+1's the third and fourth. For each quarter, which view wrote it last;
     // a read of a quarter the other view wrote last is a value crossing between them, and refused. (A register moved to
@@ -1002,26 +1068,12 @@ private:
         for (size_t i = 0; i < insns_.size(); ++i) {
             const FpInsn& in = insns_[i];
             if (self_move(in)) continue;
-            // The positions of its sources the result's written components depend on.
-            unsigned written = in.mask;  // x = 8
-            if (in.no_dest && !in.cond_write) written = 0;
-            unsigned positions = 0;  // bit 0 for x
-            switch (in.op) {
-            case kFpDp3: case kFpNrm: positions = written ? 0x7 : 0; break;
-            case kFpDp4: positions = written ? 0xf : 0; break;
-            case kFpRcp: case kFpRsq: case kFpEx2: case kFpLg2: positions = written ? 0x1 : 0; break;
-            case kFpTex: positions = written ? ((cubes_ & (1u << in.tex_unit)) ? 0x7 : 0x3) : 0; break;
-            default:
-                for (unsigned c = 0; c < 4; ++c)
-                    if (written & (8u >> c)) positions |= 1u << c;
-                break;
-            }
             for (unsigned k = 0; k < sources(in.op); ++k) {
                 const FpSource& s = in.src[k];
                 if (s.type != FpRegister::temp) continue;
                 const unsigned reg = s.half ? s.index / 2 : s.index;
                 (s.half ? h_ : r_).try_emplace(s.index);
-                const unsigned needed = (k == 1 && (in.op == kFpDiv || in.op == kFpDivsq)) ? (positions ? 0x1u : 0u) : positions;
+                const unsigned needed = positions(in, k);
                 for (unsigned position = 0; position < 4; ++position) {
                     if (!(needed & (1u << position))) continue;
                     const uint8_t c = s.swizzle[position];
@@ -1128,6 +1180,11 @@ private:
         case kFpTex: {
             const uint32_t sampler = m.load(sampler_types_[in.tex_unit], samplers_[in.tex_unit]);
             const bool cube = cubes_ & (1u << in.tex_unit);
+            const FpSource& place = in.src[0];
+            if (variant_.wrap && place.type == FpRegister::input && in.input == kTexCoord1Input && place.swizzle[0] == 0) {
+                r = lanes_of(sample_round(sampler, source(in, 0, slot)));
+                break;
+            }
             r = lanes_of(op(OpImageSampleImplicitLod, 4, {sampler, value(source(in, 0, slot), cube ? 3 : 2)}));
             break;
         }
@@ -1158,6 +1215,39 @@ private:
         // (`write` tests the condition codes as they were: its test is made before they are written below.)
         if (!in.no_dest) write(temp(in.out_half, in.out), r, mask, test(in.cond, in.cond_swizzle, mask, cc_));
         if (in.cond_write) write(cc_, r, mask);
+    }
+
+    // A 2D texture looked up by a first coordinate that goes round a cylinder: 0 and 1 are one place, and a triangle takes
+    // the short way between its vertices, over that place or not. The vertices give the coordinate's fraction a, k (1 where a
+    // is in the upper half, 0 where it isn't) and k * a. Interpolated, a is right for a triangle that doesn't go over 0, and
+    // a - k, the upper half's vertices put below 0, for one that does: a triangle spanning less than half a turn never needs
+    // more, as it can't go over both 0 and 1/2. Which it is follows from the vertices alone: the upper ones' mean fraction
+    // less the lower ones', weighted as the pixel is, is under 1/2 where every pair's is and over 1/2 where every pair's is.
+    // That is (k * a) / k - (a - k * a) / (1 - k) < 1/2, here multiplied out. So every pixel of a triangle says the same,
+    // whatever its shape on the screen or its perspective (a choice by the smaller derivative doesn't: a long thin
+    // triangle's wrong way can be the flatter one). With all vertices in one half, k is 0 or 1 and the ways are the same.
+    // The gradients are taken before the choice, of values that are smooth over the whole triangle, and are the chosen way's.
+    // The coordinate is given as its fraction again: what lies past the texture's edge is its other side, whatever the
+    // sampler does there.
+    uint32_t sample_round(uint32_t sampler, const Operand& place) {
+        const uint32_t side = sized(m.load(floats(2), wrap_var_), 2);
+        const uint32_t a = scalar(place.lane[0]), k = scalar(Lane{side, 0}), ka = scalar(Lane{side, 1});
+        const uint32_t apart = op(OpFSub, 1, {ka, op(OpFMul, 1, {a, k})});
+        const uint32_t half_turn = op(OpFMul, 1, {op(OpFMul, 1, {k, op(OpFSub, 1, {one.id, k})}), m.constant_float(0.5f)});
+        const uint32_t straight = m.op(OpFOrdLessThan, b, {apart, half_turn});
+        const uint32_t u = op(OpFSub, 1, {a, op(OpSelect, 1, {straight, zero.id, k})});
+        const uint32_t part = op(OpFSub, 1, {u, glsl(GlslFloor, 1, {u})});
+        const std::array<Lane, 2> at{Lane{part}, place.lane[1]};
+        const std::array<Lane, 3> smooth{place.lane[0], Lane{side, 0}, place.lane[1]};
+        const uint32_t moving = gather(smooth);
+        const auto gradient = [&](uint16_t direction) {
+            const uint32_t d = op(direction, 3, {moving});
+            const uint32_t da = scalar(Lane{d, 0}), dk = scalar(Lane{d, 1});
+            const std::array<Lane, 2> both{Lane{op(OpFSub, 1, {da, op(OpSelect, 1, {straight, zero.id, dk})})}, Lane{d, 2}};
+            return gather(both);
+        };
+        const uint32_t coordinates = gather(at), dx = gradient(OpDPdx), dy = gradient(OpDPdy);
+        return op(OpImageSampleExplicitLod, 4, {sampler, coordinates, kImageOperandsGrad, dx, dy});
     }
 
     // The alpha test, on colour 0's alpha (the RSX's is fixed function; here the renderer's push constants describe it, so
@@ -1205,7 +1295,7 @@ private:
     std::array<uint32_t, 16> input_vars_{}, samplers_{}, sampler_types_{};
     std::array<uint32_t, 3> back_vars_{};  // the two-sided form's: BFC0 and BFC1
     std::array<Lanes, 16> inputs_read_{};
-    uint32_t front_facing_ = 0, colour_var_ = 0;
+    uint32_t front_facing_ = 0, colour_var_ = 0, wrap_var_ = 0;
     std::vector<uint32_t> interface_;
 };
 
@@ -1213,6 +1303,7 @@ private:
 
 std::expected<Translation, std::string> translate(const CgProgram& program, const Variant& variant) {
     try {
+        if (variant.wrap && (variant.flat || variant.two_sided || variant.clip || variant.motion)) refuse("a form round a cylinder that is another one too");
         if (program.vertex) {
             if (variant.flat || variant.two_sided) refuse("a flat or two-sided form of a vertex program");
             if (variant.cube_textures) refuse("a texture dimension override of a vertex program");

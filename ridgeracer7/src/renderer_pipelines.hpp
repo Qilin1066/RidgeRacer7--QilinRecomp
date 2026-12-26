@@ -55,6 +55,18 @@ struct Forms {
     std::array<int32_t, 6> clip{};  // the clip form's: each plane's test (specialisation constants 0 to 5)
 };
 
+// SET_CYLINDRICAL_WRAP: gives the draw the forms round a cylinder of both its programs (rsx_spirv.hpp: number 4) where the
+// state asks for the wrap drawn here (kWrapDrawn) and the fragment program reads that coordinate. False where they can't
+// be: a program without the form, or one in another form already.
+inline bool choose_wrap(uint32_t wrap, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, Forms& forms) {
+    constexpr uint32_t kTexCoord1 = 1u << 5;  // among a fragment program's inputs
+    if (!(wrap & kWrapDrawn) || !(fs.inputs & kTexCoord1)) return true;
+    constexpr unsigned form = qilin::rt::kWrapForm;
+    if (forms.vertex || forms.fragment || !vs.variant_spirv[form] || !fs.variant_spirv[form]) return false;
+    forms.vertex = forms.fragment = form;
+    return true;
+}
+
 VkPrimitiveTopology vulkan_topology(Topology t);
 
 // How a pipeline reads an attribute given to the GPU as `f` (render_formats.hpp: kVertexFloats, kVertexConstant or its own
@@ -82,6 +94,9 @@ VertexInput vertex_input(uint8_t f);
 using PipelineKey = std::array<uint32_t, 16>;
 // The words a pipeline key's layout is in: bumped whenever it changes, so that keys written by another version are not read.
 inline constexpr uint32_t kPipelineKeyVersion = 1;
+// (The forms' numbers are bytes of word 4: a form added later, as the one round a cylinder was, leaves every key as it was,
+// and a build that doesn't have it passes its keys over: make.)
+inline constexpr uint32_t kKeyForms = 0xffff, kKeyWrapForms = qilin::rt::kWrapForm | qilin::rt::kWrapForm << 8;
 // A specialised pipeline: made without what its draws have no use for (rsx_spirv.hpp's specialisation constants), the
 // alpha test where every fragment passes it, so that the GPU may test depth before the fragment program, and the wider
 // picture's arithmetic where the picture is the game's own. The same key without the bits is the general pipeline, which
@@ -199,7 +214,7 @@ private:
     std::unordered_map<uint64_t, const qilin::rt::TranslatedShader*> shaders_;  // by key
 
     std::mutex modules_mutex_;
-    std::unordered_map<const qilin::rt::TranslatedShader*, std::array<VkShaderModule, 4>> modules_;  // by program, then its form
+    std::unordered_map<const qilin::rt::TranslatedShader*, std::array<VkShaderModule, qilin::rt::kShaderForms>> modules_;  // by program, then its form
 
     // The pipelines made, by key; a null one is being made (by the worker or a draw), and is waited for.
     std::mutex mutex_;
@@ -218,7 +233,7 @@ private:
 
     // The worker: the recorded keys to make, then saves when asked.
     std::vector<PipelineKey> ahead_;
-    std::vector<bool> unrecorded_;  // by ahead_'s index: a built-in key the data folder's file doesn't hold
+    std::vector<bool> unrecorded_;  // by ahead_'s index: a built-in key, or one that follows from another, the data folder's file doesn't hold
     size_t general_ = 0;            // how many of ahead_ are general pipelines: they come first
     std::deque<PipelineKey> special_;  // the specialised ones draws have asked for, to make (under mutex_, as the next three)
     std::unordered_set<PipelineKey, WordsHash> special_asked_;  // every one asked for or recorded: each is made once

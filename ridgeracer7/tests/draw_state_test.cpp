@@ -116,6 +116,36 @@ extern const size_t kTranslatedShaderCount = 0;
 
 int main() {
     {
+        // Texture coordinates round a cylinder: both programs in that form or neither.
+        const uint32_t word = 0;
+        bool right = true;
+        qilin::rt::TranslatedShader vs{}, fs{};
+        fs.inputs = 1u << 5;
+        const auto chosen = [&](uint32_t wrap, rr7::Forms forms = {}) {
+            const bool can = rr7::choose_wrap(wrap, vs, fs, forms);
+            return std::array<unsigned, 3>{can, forms.vertex, forms.fragment};
+        };
+        const auto in_form = [](unsigned vertex, unsigned fragment) {
+            rr7::Forms f;
+            f.vertex = vertex, f.fragment = fragment;
+            return f;
+        };
+        using Chosen = std::array<unsigned, 3>;
+        right &= chosen(0x10) == Chosen({0, 0, 0});  // (programs translated before there was the form)
+        vs.variant_spirv[qilin::rt::kWrapForm] = &word;
+        right &= chosen(0x10) == Chosen({0, 0, 0});
+        fs.variant_spirv[qilin::rt::kWrapForm] = &word;
+        right &= chosen(0x10) == Chosen({1, 4, 4}) && chosen(0x30) == Chosen({1, 4, 4});
+        right &= chosen(0) == Chosen({1, 0, 0}) && chosen(0x20) == Chosen({1, 0, 0});
+        right &= chosen(0x10, in_form(1, 0)) == Chosen({0, 1, 0}) && chosen(0x10, in_form(0, 1)) == Chosen({0, 0, 1});
+        fs.inputs = 1u << 4;
+        right &= chosen(0x10) == Chosen({1, 0, 0});
+        if (!right) {
+            std::puts("FAILED: the programs' forms for texture coordinates round a cylinder");
+            return 1;
+        }
+    }
+    {
         // The index list in 16 bits: each index's low half, the restart index the 16-bit one, at any length and place.
         std::vector<uint32_t> list;
         for (uint32_t i = 0; i < 40; ++i) list.push_back(i % 7 == 3 ? rr7::kRestart : (i * 9973u) % 65535u);

@@ -489,7 +489,8 @@ VkPipeline PipelineCache::make(const PipelineKey& k, bool recorded) {
     const bool depth_attachment = (k[4] >> 24) & 1, blend_on = (k[4] >> 25) & 1, logic_on = (k[4] >> 26) & 1, depth_clipped = (k[4] >> 27) & 1;
     if (recorded) {
         // (A key written by an earlier run, perhaps on another device: made only if this one can.)
-        if (!vs || !fs || vertex_form > 3 || fragment_form > 3 || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
+        if (!vs || !fs || vertex_form >= qilin::rt::kShaderForms || fragment_form >= qilin::rt::kShaderForms ||
+            (vertex_form == qilin::rt::kWrapForm) != (fragment_form == qilin::rt::kWrapForm) || topology > 2 || (vertex_form && !vs->variant_spirv[vertex_form]) ||
             (fragment_form && !fs->variant_spirv[fragment_form]) || (logic_on && !gpu_->logic_op) || (mode != PolygonMode::fill && !gpu_->fill_non_solid) ||
             (vertex_form == 1 && !gpu_->clip_distance) || (k[6] != VK_FORMAT_R8G8B8A8_UNORM && k[6] != VK_FORMAT_R32_SFLOAT) ||
             (blend_on && k[6] == VK_FORMAT_R32_SFLOAT && !float_blend_))
@@ -746,10 +747,24 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     const size_t seeded = ahead_.size();
     // The built-in ones the folder hasn't recorded are written to it once made, with the driver's cache, so that a first
     // run that makes none for a draw still leaves the cache for the next start.
-    unrecorded_.resize(seeded);
-    for (size_t i = 0; i < seeded; ++i) unrecorded_[i] = !on_disk.contains(ahead_[i]);
     for (const PipelineKey& k : recorded)
         if (seen.insert(k).second) ahead_.push_back(k);
+    const size_t known = ahead_.size();
+    // Keys from before the forms round a cylinder have their programs in the plain ones: the pipelines of programs that have
+    // both are made in those too, so that neither the built-in keys nor a player's have to be made again to be of use.
+    for (size_t i = 0; i < known; ++i) {
+        PipelineKey k = ahead_[i];
+        if (k[4] & kKeyForms) continue;
+        const auto has_form = [&](uint32_t lo, uint32_t hi) {
+            const auto it = shaders_.find(uint64_t{lo} | uint64_t{hi} << 32);
+            return it != shaders_.end() && it->second->variant_spirv[qilin::rt::kWrapForm];
+        };
+        if (!has_form(k[0], k[1]) || !has_form(k[2], k[3])) continue;
+        k[4] |= kKeyWrapForms;
+        if (seen.insert(k).second) ahead_.push_back(k);
+    }
+    unrecorded_.resize(ahead_.size());
+    for (size_t i = 0; i < ahead_.size(); ++i) unrecorded_[i] = !on_disk.contains(ahead_[i]);
     // The specialised ones after all the general ones: any of those stands in for its own, and nothing for it.
     std::vector<PipelineKey> special;
     for (size_t i = 0; i < ahead_.size();) {
@@ -764,8 +779,8 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
     general_ = ahead_.size();
     ahead_.insert(ahead_.end(), special.begin(), special.end());
     special_asked_.insert(special.begin(), special.end());
-    qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run), with %zu bytes of the driver's cache",
-                   ahead_.size(), seeded, ahead_.size() - seeded, data.size());
+    qilin::rt::log("the renderer makes %zu pipelines ahead (%zu built in, %zu more recorded by an earlier run, %zu for texture coordinates round a cylinder), with %zu bytes of the driver's cache",
+                   ahead_.size(), seeded, known - seeded, ahead_.size() - known, data.size());
     qilin::rt::wanted_thread("making pipelines ahead", [this] {
         thread_ = std::thread([this] { worker(); });
         thread_.detach();  // (for the process's life: it ends without unwinding)

@@ -50,19 +50,26 @@ namespace qilin::rsx {
 //     (LT), 2 where it is 0 or more (GE): the pipeline's state, so one module serves every combination);
 //     2 motion (FSR 3's motion vectors: the program run twice, on this frame's constants at set 0, binding 0 and on the
 //     last frame's at binding 1, a block of 468 vec4 each; both positions, through the viewport's conversion, written at
-//     locations 0 and 1, the first also as the position; nothing else), for 3D programs (four constants or more).
+//     locations 0 and 1, the first also as the position; nothing else), for 3D programs (four constants or more);
+//   both kinds: 4 round a cylinder (SET_CYLINDRICAL_WRAP 0x10: the first component of TEXCOORD1 is interpolated by the short
+//     way round, 0 and 1 being one place). The two forms go together, never one with a plain one. The vertex program's
+//     writes that component's fraction a (0 up to 1) in its place, and at location 0 (k, k * a), k being 1 where a is in
+//     the upper half and 0 where it isn't; the fragment program's chooses by them, at each pixel, whether the triangle
+//     goes over 0 or not (rsx_spirv.cpp: sample_round), and samples with the chosen way's gradients.
 struct Variant {
     bool flat = false;
     bool two_sided = false;
     bool clip = false;
     bool motion = false;
+    bool wrap = false;
     std::optional<uint32_t> cube_textures{};  // fragment: override Cg sampler dimensions with these sampled cube units
 };
-constexpr unsigned variant_number(const Variant& v) { return v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
+constexpr unsigned variant_number(const Variant& v) { return v.wrap ? 4u : v.motion ? 2u : (v.flat || v.clip ? 1u : 0u) | (v.two_sided ? 2u : 0u); }
 constexpr Variant variant_of(bool vertex, unsigned number) {
-    return vertex ? Variant{false, false, number == 1, number == 2} : Variant{(number & 1) != 0, (number & 2) != 0, false, false};
+    if (number == 4) return Variant{.wrap = true};
+    return vertex ? Variant{false, false, number == 1, number == 2, false} : Variant{(number & 1) != 0, (number & 2) != 0, false, false, false};
 }
-constexpr unsigned kVariants = 4;  // numbers 0 (the plain form) to 3
+constexpr unsigned kVariants = 5;  // numbers 0 (the plain form) to 4
 
 // The specialisation constants above (the clip form's planes are 0 to 5 of its vertex program).
 constexpr uint32_t kWideSpecialisation = 6, kAlphaTestSpecialisation = 0;
@@ -73,6 +80,9 @@ struct Translation {
     uint32_t outputs = 0;  // vertex: output registers written; fragment: colour targets written (bit 0 to 3)
     uint32_t textures = 0, cube_textures = 0;  // fragment: units sampled, and which of them are cubes
     uint32_t clip_planes = 0;                  // vertex: the user clip planes whose distances it writes (bit n for plane n)
+    // Whether it can have the form round a cylinder: a vertex program that writes TEXCOORD1; a fragment program that uses
+    // TEXCOORD1's first component, and only as the first coordinate of a 2D texture, as it is.
+    bool wraps = false;
     std::vector<uint32_t> constant_slots;      // fragment: each inline constant's offset in the microcode, in bytes
     // vertex: the constants it reads, [first, end) (all of them if it indexes them; none: 0, 0)
     uint32_t constants_first = 0, constants_end = 0;

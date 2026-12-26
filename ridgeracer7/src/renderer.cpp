@@ -4882,6 +4882,16 @@ void renderer_draw(const Draw& d) {
             if (!vs.variant_spirv[1]) fatal("a draw with user clip planes, and the vertex program at %08x has no clip form: translate the shaders again (qilin shaders)", vs.address);
         }
     }
+    // Texture coordinates round a cylinder: both programs in that form. Where that can't be, drawn as without the state, and
+    // said once for each fragment program.
+    if (d.cylindrical_wrap && !choose_wrap(d.cylindrical_wrap, vs, fs, forms)) {
+        static std::vector<uint32_t> said;
+        if (std::ranges::find(said, fs.address) == said.end()) {
+            said.push_back(fs.address);
+            qilin::rt::log("renderer: a draw with texture coordinates that wrap round a cylinder (%#x), and the programs at %08x and %08x have no form for it: a texture may show a seam",
+                           d.cylindrical_wrap, vs.address, fs.address);
+        }
+    }
     static std::vector<uint32_t> made;  // the lists assemble() makes (kept: only the RSX's thread draws)
     const KeptList* list = d.kept_indices;  // the list the GPU is given, if it is a kept one (else null, unless this draw's is kept below)
     const auto assembly = list ? std::expected<Assembly, std::string>(list->assembly) : assemble(d.primitive, order, d.indexed, provoking, made, d.restarts);

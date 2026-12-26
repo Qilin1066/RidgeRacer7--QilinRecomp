@@ -57,6 +57,10 @@ struct KeptIndicesFound {
     bool restarts = false;              // some primitive is ended by the restart index
 };
 
+// The wraps of SET_CYLINDRICAL_WRAP that are drawn (renderer_pipelines.hpp: choose_wrap): TEXCOORD1's first component, the
+// only one the game asks for.
+inline constexpr uint32_t kWrapDrawn = 0x10;
+
 // What of a draw follows from state the game changes only now and then: two draws gathered with the same `state_version`
 // (never 0 for one the methods' state gave: rsx_state.hpp) have all of it the same, so that the renderer works out
 // nothing of it again, nor a second thread is handed it again (rsx_render_thread.hpp).
@@ -98,6 +102,8 @@ struct DrawState {
     bool two_sided = false;  // back faces take the vertex program's back colours (SET_TWO_SIDE_LIGHT_EN)
     // The user clip planes (SET_USER_CLIP_PLANE_CONTROL): plane n's test in bits 4n to 4n + 3, 0 off, 1 LT, 2 GE.
     uint32_t clip_planes = 0;
+    // Texture coordinates that go round a cylinder (SET_CYLINDRICAL_WRAP): four bits a coordinate, a bit a component.
+    uint32_t cylindrical_wrap = 0;
     bool line_stipple = false;  // SET_LINE_STIPPLE: lines are drawn solid
     // The alpha test, for the fragment program (rsx_spirv.cpp): {reference, scale, -, -}, {less, equal, greater, -} passing.
     static constexpr std::array<float, 8> kAlphaTestOff{0, 0, 0, 0, 1, 1, 1, 0};

@@ -110,10 +110,10 @@ int main() {
         }
     }
     // Their other forms for draw state (rsx_spirv.hpp's Variant), where they have them.
-    std::vector<std::array<VkShaderModule, 4>> forms(rt::kTranslatedShaderCount);
+    std::vector<std::array<VkShaderModule, rt::kShaderForms>> forms(rt::kTranslatedShaderCount);
     size_t form_count = 0;
     for (size_t i = 0; i < rt::kTranslatedShaderCount; ++i)
-        for (unsigned n = 1; n < 4; ++n) {
+        for (unsigned n = 1; n < rt::kShaderForms; ++n) {
             const rt::TranslatedShader& s = rt::kTranslatedShaders[i];
             if (!s.variant_spirv[n]) continue;
             ++form_count;
@@ -197,15 +197,16 @@ int main() {
         for (size_t j = 0; j < rt::kTranslatedShaderCount; ++j) {
             const rt::TranslatedShader& o = rt::kTranslatedShaders[j];
             if (o.vertex == s.vertex || !modules[j]) continue;
+            if (n == rt::kWrapForm && !forms[j][n]) continue;  // (the form round a cylinder goes with its like alone)
             if (s.vertex ? (fragment_needs(o.inputs) & ~s.outputs) == 0 : (fragment_needs(s.inputs, n) & ~o.outputs) == 0) return j;
         }
-        return s.vertex ? first_fragment : rt::kTranslatedShaderCount;
+        return s.vertex && n != rt::kWrapForm ? first_fragment : rt::kTranslatedShaderCount;
     };
     for (size_t i = 0; i < rt::kTranslatedShaderCount; ++i) {
         if (!modules[i]) continue;
         const rt::TranslatedShader& s = rt::kTranslatedShaders[i];
-        // The program in each of its forms, with a partner in its plain one.
-        for (unsigned n = 0; n < 4; ++n) {
+        // The program in each of its forms, with a partner in its plain one (round a cylinder, in that form too).
+        for (unsigned n = 0; n < rt::kShaderForms; ++n) {
             if (n && !forms[i][n]) continue;
             const size_t partner = partner_of(i, n);
             if (partner == rt::kTranslatedShaderCount) {
@@ -214,7 +215,7 @@ int main() {
             }
             for (const bool special : {false, true}) {
                 ++pipelines;
-                if (s.vertex ? pipeline(i, partner, n, 0, special) : pipeline(partner, i, 0, n, special)) continue;
+                if (s.vertex ? pipeline(i, partner, n, n == rt::kWrapForm ? n : 0, special) : pipeline(partner, i, n == rt::kWrapForm ? n : 0, n, special)) continue;
                 std::printf("  the driver refuses a %s pipeline with the %s program at %08x in its form %u\n", special ? "specialised" : "general", s.vertex ? "vertex" : "fragment",
                             s.address, n);
                 ++bad_pipelines;

@@ -31,6 +31,7 @@ struct Inputs {
     std::array<std::vector<Vec4>, 2> constants{};  // set 0's uniform blocks, by binding
     std::array<float, 16> push{};
     std::map<uint32_t, uint32_t> specialisation{};
+    const Inputs *right = nullptr, *below = nullptr;  // the pixels beside it, for derivatives
 };
 struct Outputs {
     std::map<uint32_t, Vec4> at{};  // by location
@@ -38,6 +39,13 @@ struct Outputs {
     std::array<float, 6> clip{};
     float point_size = 0;
     bool killed = false;
+    // Each lookup of a texture with its gradients given: the unit, the place, how it changes to the right and down.
+    struct Lookup {
+        uint32_t unit = 0;
+        std::array<float, 2> at{}, dx{}, dy{};
+    };
+    std::vector<Lookup> lookups{};
+    std::array<uint32_t, 4> watched{};
 };
 
 inline float to_half_and_back(float v) {
@@ -64,7 +72,8 @@ inline float root_of_dot(const Vec4& v) { return inverse_root(v[0] * v[0] + v[1]
 
 // ---- The module
 
-inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in) {
+// (`watch`: an instruction's result, given back in `watched` as soon as it is known: what a derivative asks the pixel beside.)
+inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in, uint32_t watch = 0) {
     using namespace qilin::spirv;
     struct Type {
         uint16_t op = 0;
@@ -210,6 +219,20 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in) {
                 each([&](uint32_t c) { return u(t[c]); });
                 break;
             }
+            case OpImageSampleExplicitLod: {
+                if (n != 8 || i[5] != kImageOperandsGrad) stop("a lookup with operands", n > 5 ? i[5] : 0);
+                out.lookups.push_back({a(3, 0), {fa(4, 0), fa(4, 1)}, {fa(6, 0), fa(6, 1)}, {fa(7, 0), fa(7, 1)}});
+                const Vec4 t = sample(a(3, 0), a(3, 1) != 0, fa(4, 0), fa(4, 1), 0);
+                each([&](uint32_t c) { return u(t[c]); });
+                break;
+            }
+            case OpDPdx: case OpDPdy: {
+                const Inputs* const beside = op == OpDPdx ? in.right : in.below;
+                if (!beside) stop("a derivative with no pixel beside it, at", static_cast<uint32_t>(at));
+                const std::array<uint32_t, 4> there = run_spirv(words, *beside, i[3]).watched;
+                each([&](uint32_t c) { return u(f(there[c]) - fa(3, c)); });
+                break;
+            }
             case OpConvertFToS: each([&](uint32_t c) { return static_cast<uint32_t>(static_cast<int32_t>(fa(3, c))); }); break;
             case OpQuantizeToF16: each([&](uint32_t c) { return u(to_half_and_back(fa(3, c))); }); break;
             case OpFNegate: each([&](uint32_t c) { return u(-fa(3, c)); }); break;
@@ -264,6 +287,10 @@ inline Outputs run_spirv(const std::vector<uint32_t>& words, const Inputs& in) {
             default: stop("the instruction", op);
             }
             values[i[2]] = r, type_of[i[2]] = i[1];
+            if (watch && i[2] == watch) {
+                out.watched = r.w;
+                return out;
+            }
         }
         at = next;
     }

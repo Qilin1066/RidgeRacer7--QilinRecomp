@@ -155,11 +155,14 @@ void gather_kept_state(const RsxState& s, const GuestView& g, uint32_t at, DrawS
     if (state(0x147c)) fatal("a draw with polygon stipple, which the renderer doesn't take yet (at offset %08x)", at);
     // Texture coordinates that go round a cylinder (SET_CYLINDRICAL_WRAP: four bits a coordinate; the game sets 0x10, the first
     // component of TEXCOORD1, for the courses' materials whose reflection is looked up by an angle): the RSX interpolates by the
-    // short way over 1 to 0. Not done here, and said once: a triangle across that seam has the whole picture squeezed into it.
-    if (const uint32_t wrap = state(0x0238); wrap) {
-        static std::atomic<bool> said{false};
-        if (!said.exchange(true, std::memory_order_relaxed))
-            qilin::rt::log("the game asks for texture coordinates that wrap round a cylinder (%#x), which aren't drawn so: a reflection may show a seam", wrap);
+    // short way over 1 to 0. That one is drawn so (renderer_pipelines.hpp: choose_wrap). Any other isn't, and each is said
+    // once: a triangle across that seam has the whole picture squeezed into it.
+    d.cylindrical_wrap = state(0x0238);
+    if (const uint32_t others = d.cylindrical_wrap & ~kWrapDrawn; others) {
+        static std::atomic<uint32_t> said{0};
+        if (others & ~said.fetch_or(others, std::memory_order_relaxed))
+            qilin::rt::log("the game asks for texture coordinates that wrap round a cylinder (%#x), of which %#x aren't drawn so: a texture may show a seam",
+                           d.cylindrical_wrap, others);
     }
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;

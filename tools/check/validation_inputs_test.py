@@ -125,8 +125,9 @@ class ValidationInputsTest(unittest.TestCase):
                     "--ndk", str(root), "--device-zig", str(root), "--abi", "x86_64", "--output", str(destination)]
             with patch.dict(main.__globals__, {"__file__": str(root / "tools/player-kit/package-android.py"),
                                                 "package_device_builder": lambda kit, *_: (kit / "device-builder").mkdir()}), \
-                    patch.object(sys, "argv", args), patch("builtins.print"):
+                    patch.object(sys, "argv", args), patch("builtins.print"), patch("subprocess.run") as headers:
                 main()
+            self.assertEqual(headers.call_args.args[0][2], "--copy")  # (check-kit-includes.py: its own test is the kit's build)
             self.assertTrue((destination / "app/src/main/AndroidManifest.xml").is_file())
             self.assertEqual((destination / "device-builder/abi.txt").read_text(encoding="utf-8"), "x86_64\n")
             for name in ("app/build", ".gradle", "build", "local.properties"):

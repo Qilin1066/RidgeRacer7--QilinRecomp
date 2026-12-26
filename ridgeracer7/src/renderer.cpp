@@ -175,12 +175,12 @@ struct Watch {
     uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
     uint64_t watch_batch = 0;               // the batch it was last watched from (changed with g_watch_mutex)
     uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
-    std::atomic<uint32_t> watch_faults{0};  // times its pages were made writable for a write, there or beside it (only ever more: KeptRun::faults)
     std::atomic<uint32_t> short_watches{0};  // those in turn that came within kWrittenSoon batches of its being watched
     std::atomic<uint64_t> last_fault{0};     // the batch of the last
     uint32_t address = 0;                   // its guest bytes [address, address + bytes) (0: not looked at yet)
     uint64_t bytes = 0;
     uint64_t checked = UINT64_MAX;          // the batch its bytes were last found as it holds them in (read, hashed or watched)
+    uint64_t looked = 0;                    // Renderer::reads then: in that batch too, they are only sure while watched or while that is the same
 };
 
 // A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
@@ -347,14 +347,10 @@ private:
     uint64_t from_ = 0, to_ = 0;
 };
 
-// Pages [from, to) (numbers) made writable again, and nothing watching them: g_watch_mutex held. (Counted for all that watched
-// one of them, not only what the write was to: the next write, to another on these pages, isn't seen.)
+// Pages [from, to) (numbers) made writable again, and nothing watching them: g_watch_mutex held.
 void release_pages(uint64_t from, uint64_t to) {
     bool any = false;
-    for (uint64_t page = from; page < to; ++page) g_watched_pages.each(page, [&](Watch& t) {
-        t.watch_faults.fetch_add(1, std::memory_order_relaxed);
-        t.watched.store(false, std::memory_order_release), any = true;
-    });
+    for (uint64_t page = from; page < to; ++page) g_watched_pages.each(page, [&](Watch& t) { t.watched.store(false, std::memory_order_release), any = true; });
     if (!any) return;
     g_unwatched.fetch_add(1, std::memory_order_acq_rel);
     PageRuns writable([](uint64_t a, uint64_t b) { guest_protect(a, b, true); });
@@ -575,7 +571,7 @@ constexpr uint32_t kSmallBatchesToShrink = 3000;       // (a minute or so of a r
 // bytes drawn before and unchanged since: converted again every frame, it kept three worker threads at a sixth of a core
 // each. So a run (an attribute's vertices from an address, in a format, so many of them) is converted into a place of its own,
 // kept, and drawn from there while its bytes stay as they are: its guest pages watched as a texture's are (read-only, a
-// write by any thread found by renderer_fault), else hashed again once a batch. It is kept and watched the first time it is
+// write by any thread found by renderer_fault), else hashed again once a batch and whenever the game may have written there since. It is kept and watched the first time it is
 // drawn, without being hashed (a scene's first three frames each hashed all its vertices, and two of them converted them),
 // unless its pages were written soon after they were last watched: then once it hashes as it did when last drawn. A run whose bytes have changed is converted into the arena as before, and its place let go once no batch
 // in flight can read it. RR7_KEEP_VERTICES=0 keeps none (a development aid).
@@ -585,7 +581,6 @@ struct KeptRun : Watch {
     bool hashed = false;  // `hash` is its bytes': not where it was kept as it was first seen (keep_run)
     int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
     VkDeviceSize at = 0, size = 0;
-    uint32_t faults = 0;  // watch_faults when `checked`: its pages made writable since, in the same batch, have it hashed again
 };
 }  // namespace
 // An index list kept the same way: the list the GPU is given for an index array (of 16 or 32 bits, a strip's or fan's made
@@ -1187,6 +1182,12 @@ struct Renderer {
         bool operator==(const ToWatch& o) const { return watch == o.watch; }
     };
     std::vector<ToWatch> to_watch;
+    // How often the game may have been told that what was read so far may be written over (renderer_vertices_read: get, which
+    // ends no batch). What isn't watched is hashed again when a batch uses it after such a time (still_as_read).
+    uint64_t reads = 0;
+    bool read_unwatched = false;     // since then something was read that nothing watches (renderer_reads_unwatched)
+    bool textures_looked = false;    // since then a texture was that wasn't watched yet: those found again without a look have one
+    uint64_t textures_unwatched = 0;  // g_unwatched when they were last let be found so
     std::vector<Watch*> watched_now;  // (kept between: watch_waiting's)
     struct Freed {
         int32_t block;
@@ -1297,6 +1298,8 @@ struct Stats {
     std::array<std::atomic<uint64_t>, kDrawSteps> step_ns{};               // a draw's other steps (parts_timed: RendererTimes::step_ns)
     std::atomic<uint64_t> watched_bytes{0};  // textures' bytes not hashed, their pages read-only and unwritten
     std::atomic<uint64_t> kept_bytes{0};     // vertices' bytes drawn from a kept run, not converted
+    std::array<std::atomic<uint64_t>, 12> read_again{};  // RendererTimes::read_again
+    std::atomic<uint64_t> read_again_bytes{0}, reads_told{0};
     std::atomic<uint64_t> surface_textures{0};            // textures copied from a surface on the GPU
     std::atomic<uint64_t> surfaces_sampled{0};            // a draw's textures that were a surface's own image, not copied
     std::atomic<uint64_t> arena_bytes{0};                 // written by the CPU into the arenas (vertices, indices, constants, texels)
@@ -1328,6 +1331,13 @@ FrameCounts g_frame_counts;
 // These counters are updated only by the thread recording draws. Other threads take snapshots.
 void add_draw_stat(std::atomic<uint64_t>& counter, uint64_t amount) {
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
+}
+// Something read before in the batch hashed again, as the game may have written over it since (RendererTimes::read_again).
+enum class ReadAgain : uint8_t { run, list, texture };
+void count_read_again(ReadAgain what, bool was_watched, bool known, bool same, uint64_t bytes) {
+    const size_t at = static_cast<size_t>(what) * 4 + (was_watched ? 2 : 0);
+    add_draw_stat(g_stats.read_again[at], 1), add_draw_stat(g_stats.read_again_bytes, bytes);
+    if (known && !same) add_draw_stat(g_stats.read_again[at + 1], 1);
 }
 
 // ---- vertices converted off the RSX's thread ----
@@ -3189,8 +3199,8 @@ void note_surface_copy(const Renderer& r, CachedTexture& t, CopyReason why, cons
 // batch, so none is let go while it is this batch's: eviction takes only those long unused.)
 void mark_checked(Renderer& r, CachedTexture& t) {
     if (r.checked_batch != r.flushes) r.checked_now.clear(), r.checked_batch = r.flushes;
-    t.checked = r.flushes;
-    r.checked_now.push_back(&t);
+    if (t.checked != r.flushes) r.checked_now.push_back(&t);
+    t.checked = r.flushes, t.looked = r.reads;
     r.checked_pages.mark(r.flushes, t.address, t.bytes);
 }
 
@@ -3261,13 +3271,17 @@ void drop_kept(Renderer& r, KeptRun& k) {
     r.kept_freed.push_back({k.block, k.at, k.size, r.flushes});
     k.block = -1;
 }
-// The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that).
-void mark_kept(Renderer& r, KeptRun& k) {
+// The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that). `waiting`: it is to
+// be watched with the batch's (watch_waiting), and else is hashed again once the game may have written there.
+void mark_kept(Renderer& r, KeptRun& k, bool waiting) {
     if (r.kept_batch != r.flushes) r.kept_now.clear(), r.kept_batch = r.flushes;
-    k.checked = r.flushes, k.faults = k.watch_faults.load(std::memory_order_relaxed);
-    r.kept_now.push_back(&k);
+    if (k.checked != r.flushes) r.kept_now.push_back(&k);
+    k.checked = r.flushes, k.looked = r.reads;
+    r.read_unwatched = r.read_unwatched || !waiting;
     r.checked_pages.mark(r.flushes, k.address, k.bytes);
 }
+// Whether what the batch read before is still so with no look at it: watched, or the game not told since that it may write there.
+bool still_as_read(const Renderer& r, const Watch& w, bool watched) { return w.checked == r.flushes && (watched || w.looked == r.reads); }
 // The game may write over what the RSX has read once it is told so: by get, a label or the reference, each of which comes
 // after the draws' vertices are read (renderer_vertices_read) or the batch is submitted. So what is read in a batch is watched
 // from before the first of those, all of it together: its pages, much of them side by side, in a few calls into the system, where a
@@ -3302,7 +3316,8 @@ void stop_watching(Renderer& r, KeptRun& k, Watching& how) {
 // Whether a run's guest bytes hash as they did when it was last looked at. Watched if this finds it unchanged once more: with
 // the batch's or, where none has begun, its pages made read-only before it is hashed (a write between the two faults rather than
 // going unseen; the watch dropped if the bytes have changed). Its place is let go if they have changed.
-bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, Watching& how) {
+bool run_unchanged(Renderer& r, KeptRun& k, ReadAgain what, uint32_t address, uint64_t bytes, Watching& how) {
+    const bool was_watched = k.registered;
     unwatch(k);
     const bool seen = k.hashed && k.bytes == bytes && k.address == address;
     if (write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && worth_watching(k, r.flushes)) {
@@ -3314,6 +3329,12 @@ bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, Wa
     const uint64_t hash = hash_bytes(guest_memory() + address, static_cast<size_t>(bytes));
     add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
     const bool same = seen && k.hash == hash;
+    // (One watched as the batch first drew from it wasn't looked at then: it is among the batch's, before this draw's own.)
+    const auto drawn_before = [&] {
+        if (what == ReadAgain::run) return std::ranges::count(r.runs_now, &k, &Renderer::RunSeen::run) > 1;
+        return std::ranges::count(r.lists_now, &k, &Renderer::ListSeen::record) > 1;
+    };
+    if (r.recording && (k.checked == r.flushes || (was_watched && drawn_before()))) count_read_again(what, was_watched, seen, same, bytes);
     k.unchanged = same ? k.unchanged + 1 : 0;
     k.hash = hash, k.hashed = true, k.address = address, k.bytes = bytes;
     if (same) return true;
@@ -3370,9 +3391,9 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     begin_anew(r, k);
     now.used = k.used = r.flushes;
     const bool watched = k.watched.load(std::memory_order_acquire);
-    // (Looked at in this batch counts only with its pages not made writable since: the game may write there again once get is past the draws
-    // before, which ends no batch.)
-    if (k.block >= 0 && (watched || (k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed)))) {
+    // (Looked at in this batch counts for one not watched only until the game is told it may write there again: get past the
+    // draws before, which ends no batch.)
+    if (k.block >= 0 && (watched || still_as_read(r, k, false))) {
         // (Not among those renderer_guest_written goes through, if watched: a write there by the RSX itself faults as any.)
         now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
         if (watched) now.unwatched = unwatched;
@@ -3384,10 +3405,10 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     if (!k.bytes && watch_at_sight(r, k, address, bytes)) {
         k.address = address, k.bytes = bytes;
         how = Watching::waiting, r.to_watch.push_back({k.address, &k});
-    } else if (!run_unchanged(r, k, address, bytes, how)) {
+    } else if (!run_unchanged(r, k, ReadAgain::run, address, bytes, how)) {
         return nullptr;
     }
-    mark_kept(r, k);
+    mark_kept(r, k, how == Watching::waiting);
     if (k.block >= 0) {
         add_draw_stat(g_stats.kept_bytes, bytes);
         now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
@@ -3405,7 +3426,7 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     const bool in_place = r.vertex_keep.in_place(k.block);
     if (in_place) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
     else add_draw_stat(g_stats.arena_bytes, size), arena_wrote(kArenaVertices, size);
-    if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes));
+    if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes)), r.read_unwatched = true;
     else VertexJobs::run(into);
     if (!in_place) {
         arena_used = true;
@@ -3448,7 +3469,7 @@ const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, 
     if (const uint64_t bytes = uint64_t{d.index_array.count} * d.index_array.size; !k.bytes && watch_at_sight(r, k, d.index_array.address, bytes)) {
         k.address = d.index_array.address, k.bytes = bytes;
         how = Watching::waiting, r.to_watch.push_back({k.address, &k});
-    } else if (!run_unchanged(r, k, d.index_array.address, bytes, how)) {
+    } else if (!run_unchanged(r, k, ReadAgain::list, d.index_array.address, bytes, how)) {
         if (++k.changes >= kMostListChanges) k.changes = 0, k.retry = r.flushes + kListRetryBatches;
         return nullptr;
     }
@@ -3459,7 +3480,7 @@ const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, 
         stop_watching(r, k, how);
         return nullptr;
     }
-    mark_kept(r, k);
+    mark_kept(r, k, how == Watching::waiting);
     k.block = place->block, k.at = place->at, k.size = size;
     k.lowest = d.first, k.vertices = d.count, k.restarts = d.restarts, k.assembly = assembly, k.count = static_cast<uint32_t>(list.size());
     const auto write = [&](uint8_t* out) {
@@ -3564,10 +3585,15 @@ void begin_batch(Renderer& r, bool update_packs = true) {
 // The batch: everything drawn since the last flush is submitted, and its surfaces written back to guest memory (when
 // touched: then nothing waits for it here).
 void renderer_vertices_converted() { vertex_jobs().finish(); }
-bool renderer_reads_unwatched() { return g_renderer && !g_renderer->to_watch.empty(); }
+bool renderer_reads_unwatched() { return g_renderer && (g_renderer->read_unwatched || !g_renderer->to_watch.empty()); }
 void renderer_vertices_read() {
     vertex_jobs().finish();
-    if (g_renderer) watch_waiting(*g_renderer);
+    if (!g_renderer) return;
+    Renderer& r = *g_renderer;
+    watch_waiting(r);
+    ++r.reads, r.read_unwatched = false;
+    if (std::exchange(r.textures_looked, false)) ++r.textures_written;
+    add_draw_stat(g_stats.reads_told, 1);
 }
 
 bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
@@ -3588,18 +3614,18 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     begin_anew(r, k);
     k.used = r.flushes, k.changed = false;
     if (k.block < 0) return false;
-    // Good while its pages are watched, or where this batch has hashed it and its pages weren't made writable since. (Before a batch has
+    // Good while its pages are watched, or where this batch has hashed it with the game told nothing since. (Before a batch has
     // begun, nothing says the game is done writing for it: a list not watched is hashed for each draw until one has.)
     const bool watched = k.watched.load(std::memory_order_acquire);
-    if (!watched && !(r.recording && k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed))) {
+    if (!watched && !(r.recording && still_as_read(r, k, false))) {
         Watching how = Watching::no;
-        if (!run_unchanged(r, k, array.address, uint64_t{array.count} * array.size, how)) {
+        if (!run_unchanged(r, k, ReadAgain::list, array.address, uint64_t{array.count} * array.size, how)) {
             k.changed = true;
             if (++k.changes >= kMostListChanges) k.changes = 0, k.retry = r.flushes + kListRetryBatches;
             return false;
         }
         k.changes = 0;
-        if (r.recording) mark_kept(r, k);
+        if (r.recording) mark_kept(r, k, how == Watching::waiting);
     }
     const KeptList* const list = give_list(r, k);
     if (watched) {
@@ -4018,6 +4044,8 @@ RendererTimes renderer_times() {
     t.program_ns = g_stats.program_ns, t.vertex_ns = g_stats.vertex_ns, t.constant_ns = g_stats.constant_ns;
     t.watched_bytes = g_stats.watched_bytes, t.watch_faults = g_watch_faults;
     t.kept_vertex_bytes = g_stats.kept_bytes;
+    for (size_t i = 0; i < t.read_again.size(); ++i) t.read_again[i] = g_stats.read_again[i];
+    t.read_again_bytes = g_stats.read_again_bytes, t.reads_told = g_stats.reads_told;
     t.arena_bytes = g_stats.arena_bytes;
     for (size_t i = 0; i < t.arena_kinds.size(); ++i) t.arena_kinds[i] = g_stats.arena_kinds[i];
     t.images = g_stats.images, t.image_ns = g_stats.image_ns;
@@ -5049,6 +5077,8 @@ void renderer_draw(const Draw& d) {
         before.version = d.textures_version;
         return true;
     };
+    // (A write found on watched pages may have been to one of the textures found again without a look: they have one.)
+    if (const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire); unwatched != r.textures_unwatched) r.textures_unwatched = unwatched, ++r.textures_written;
     lap(DrawStep::surfaces);
     if (!r.recording) r.packs.update();  // (as begin_batch would: before any replacement is taken)
     const Clock::time_point texture_start = weight ? Clock::now() : Clock::time_point{};
@@ -5109,9 +5139,10 @@ void renderer_draw(const Draw& d) {
             up.key = texture_key;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
             up.cached = &cached;
-            // Its bytes are hashed once a batch. Within one the game can't change a texture the batch has drawn with: it can't
-            // know the RSX is done with it without a label, a wait or a flip, each of which ends the batch. (The texture
-            // cache's invalidation doesn't change that, and the game sends one before nearly every draw.)
+            // Its bytes are hashed once a batch, if they aren't watched, and again if the batch uses them after the game was told
+            // that it may write over what was read: a label, a wait and a flip end the batch, but get doesn't
+            // (renderer_vertices_read). (The texture cache's invalidation says nothing: the game sends one before nearly every draw.)
+            const bool texture_watched = up.cached->watched.load(std::memory_order_acquire), as_read = still_as_read(r, *up.cached, texture_watched);
             if (held) {
                 // (Its texels are the surfaces' from now: read from guest memory again only when next they are no surfaces'.)
                 unwatch(*up.cached);
@@ -5146,12 +5177,12 @@ void renderer_draw(const Draw& d) {
                              : r.scale > 1 || std::ranges::any_of(all, [](const SurfaceEntry* s) { return s->wide; }) ? kCopyScaled
                              : !as_they_are                                                                           ? kCopyPart
                                                                                                                       : kCopyFaces;
-            } else if (up.cached->image.image && up.cached->checked != r.flushes && up.cached->watched.load(std::memory_order_acquire)) {
+            } else if (up.cached->image.image && up.cached->checked != r.flushes && texture_watched) {
                 // (Its pages read-only, and unwritten since its bytes hashed as its image holds them.)
                 up.decode = false;
                 mark_checked(r, *up.cached);
                 add_draw_stat(g_stats.watched_bytes, bytes);
-            } else if (const uint64_t film = up.cached->image.image && up.cached->checked != r.flushes &&
+            } else if (const uint64_t film = up.cached->image.image && !as_read &&
                                                  worth_watching(*up.cached, r.flushes)
                                              ? film_picture_over(t.address, bytes, up.cached->film_seen)
                                              : 0) {
@@ -5164,8 +5195,10 @@ void renderer_draw(const Draw& d) {
                 up.cached->copied = {};
                 up.cached->unchanged = 0, up.cached->hash = 0;
                 mark_checked(r, *up.cached);
+                if (!up.cached->watched.load(std::memory_order_acquire)) r.read_unwatched = r.textures_looked = true;
                 ++g_stats.film_planes, g_stats.film_plane_bytes += bytes;
-            } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
+            } else if (!up.cached->image.image || !as_read) {
+                const bool was_watched = up.cached->registered, again = r.recording && up.cached->checked == r.flushes;
                 unwatch(*up.cached);  // (if it was: written since)
                 up.cached->film_seen = g_film_number.load(std::memory_order_acquire);  // (pictures before are in the bytes hashed)
                 // (New: watched with the batch's too, and hashed by the worker that decodes it, for when something is written there.)
@@ -5179,10 +5212,13 @@ void renderer_draw(const Draw& d) {
                 const uint64_t hash = up.unhashed ? 0 : hash_bytes(guest_memory() + t.address, bytes);
                 if (!up.unhashed) add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
                 up.decode = up.unhashed || !up.cached->image.image || up.cached->hash != hash;
+                if (again) count_read_again(ReadAgain::texture, was_watched, up.cached->hash != 0, !up.decode, bytes);
                 up.changed = up.cached->image.image && up.decode;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
                 if (up.unhashed || (may_watch && !up.decode)) r.to_watch.push_back({up.cached->address, up.cached});
+                else r.read_unwatched = true;
+                r.textures_looked = true;
                 up.cached->hash = hash;
                 mark_checked(r, *up.cached);
             } else {
@@ -5435,7 +5471,7 @@ void renderer_draw(const Draw& d) {
         }
         run += room;
         if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on())
-            vertex_jobs().add(job, static_cast<size_t>(source_span));
+            vertex_jobs().add(job, static_cast<size_t>(source_span)), r.read_unwatched = true;
         else VertexJobs::run(job);
         add_draw_stat(g_stats.arena_bytes, VkDeviceSize{in.stride} * d.count), arena_wrote(kArenaVertices, VkDeviceSize{in.stride} * d.count);
         if (d.logged && d.count)
@@ -5644,7 +5680,7 @@ void renderer_draw(const Draw& d) {
             else if (pack_pixels) std::memcpy(arena_at(r, at), pack_pixels, up.texels.bytes);
             else if (up.from_shadow) VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, up.cached->shadow.data(), arena_at(r, at), &up.part, nullptr});
             else if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on())
-                vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at), up.film || up.unhashed ? &up.cached->hash : nullptr);
+                vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at), up.film || up.unhashed ? &up.cached->hash : nullptr), r.read_unwatched = true;
             else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels, up.film || up.unhashed ? &up.cached->hash : nullptr});
             if (up.dump) r.pending_dumps.push_back({at + up.texels.level_offset[0], up.texels.width, up.texels.height, up.dump_name});
             // (In part: the rest of the image kept, so from the layout its last upload left it in.)

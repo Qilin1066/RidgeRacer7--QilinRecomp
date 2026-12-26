@@ -101,6 +101,10 @@ struct SurfaceEntry {
     // guest bytes as written back tells (surface_hash).
     bool resident = false;
     uint64_t written_hash = 0;
+    // Or, where it was read in as one colour (one_colour_surface), that word: nothing hashed, as few such are looked at again
+    // before a write-back.
+    bool one_colour = false;
+    uint32_t colour_word = 0;
     bool touched = false;  // drawn in the batch being recorded
     bool written = false;  // and written by a draw in it (a depth surface only tested isn't): only then copied back
     // Its image holds what guest memory should (as the last flush left it: a batch being recorded hasn't run), and its
@@ -233,8 +237,12 @@ struct Watch {
     std::atomic<bool> watched{false};
     bool registered = false;                // its pages are in g_watched_pages (the RSX's thread, with g_watch_mutex)
     uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
+    uint64_t watch_batch = 0;               // the batch it was last watched from (changed with g_watch_mutex)
     uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
     std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
+    uint32_t address = 0;                   // its guest bytes [address, address + bytes) (0: not looked at yet)
+    uint64_t bytes = 0;
+    uint64_t checked = UINT64_MAX;          // the batch its bytes were last found as it holds them in (read, hashed or watched)
 };
 
 // A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
@@ -244,9 +252,6 @@ struct CachedTexture : Watch {
     TexturePool::Slot slot;  // where its image's memory is (image.memory is null when in a block)
     uint64_t hash = 0;
     uint64_t used = UINT64_MAX;  // the batch it was last used in (none yet)
-    uint64_t checked = UINT64_MAX;  // the batch its hash was last taken in
-    uint32_t address = 0;           // the validated guest range for this cache key
-    uint64_t bytes = 0;
     // The surfaces its image was last copied from on the GPU (a face each), and their versions then; none if its texels
     // were last decoded from guest memory.
     std::array<const SurfaceEntry*, 6> copied{};
@@ -279,9 +284,95 @@ inline constexpr uint32_t kMostQuickDumps = 8;
 // watched (the game rewrites it, or something else shares its pages) is not watched again. Pages of a surface still to be
 // written back are never watched (they are unreadable; and the GPU's picture will be written there): a surface becoming
 // pending unwatches its pages first, as does host code about to write guest memory (renderer_guest_access).
+//
+// And what is seen for the first time is watched from there on, not hashed: a scene's first frame hashed all it drew with,
+// 16 MB of vertices, and the two after it hashed the same again, converted them again into the places they were kept in and
+// made their pages read-only a run at a time, so that three frames were late, not one. Only where the pages haven't been
+// written lately while watched (lately_written): what the game writes anew each frame is found by its first fault, and is
+// hashed as before from then on.
 constexpr uint32_t kUnchangedToWatch = 2, kMostWatchFaults = 4;
+// A write so few batches after its page was watched tells of memory the game keeps writing; that is believed for so many.
+constexpr uint64_t kWrittenSoon = 64, kWrittenLately = 4096;
 std::mutex g_watch_mutex;  // (taken after g_pending_mutex, never before)
-std::map<uint64_t, std::vector<Watch*>> g_watched_pages;  // read-only pages, by number, and the textures watching each
+// The read-only pages, by number, and what watches each: a list a page, its nodes in one array. (A map of vectors before: two
+// allocations a page, four thousand pages in a scene's first frames.) With g_watch_mutex, but for lately_written.
+class WatchedPages {
+public:
+    bool any() const { return pages_ != 0; }
+    bool watched(uint64_t page) const { return heads_ && heads_[page] != 0; }
+    template <typename F>
+    void each(uint64_t page, F&& f) const {
+        for (uint32_t n = heads_ ? heads_[page] : 0; n; n = nodes_[n].next) f(*nodes_[n].watch);
+    }
+    // Whether nothing watched the page before.
+    bool add(uint64_t page, Watch& w) {
+        if (!heads_) make();
+        uint32_t n = free_;
+        if (n) free_ = nodes_[n].next;
+        else n = static_cast<uint32_t>(nodes_.size()), nodes_.emplace_back();
+        nodes_[n] = {&w, heads_[page]};
+        const bool first = heads_[page] == 0;
+        heads_[page] = n, pages_ += first;
+        return first;
+    }
+    // Whether nothing watches the page now, and `w` did.
+    bool remove(uint64_t page, const Watch& w) {
+        if (!heads_) return false;
+        bool found = false;
+        for (uint32_t* at = &heads_[page]; *at;) {
+            Node& node = nodes_[*at];
+            if (node.watch != &w) {
+                at = &node.next;
+                continue;
+            }
+            const uint32_t n = *at;
+            *at = node.next, node.next = free_, free_ = n, found = true;
+        }
+        if (!found || heads_[page]) return false;
+        --pages_;
+        return true;
+    }
+    void clear(uint64_t page) {
+        if (!watched(page)) return;
+        uint32_t last = heads_[page];
+        while (nodes_[last].next) last = nodes_[last].next;
+        nodes_[last].next = free_, free_ = heads_[page], heads_[page] = 0;
+        --pages_;
+    }
+    // The page written soon after it was watched, in batch `now`; and whether one of [from, to) was in the last kWrittenLately.
+    void note_written(uint64_t page, uint64_t now) {
+        if (heads_) written_[page].store(static_cast<uint32_t>(now) | 1, std::memory_order_relaxed), any_written_.store(true, std::memory_order_release);
+    }
+    // (The RSX's thread, which makes the arrays: without the lock.)
+    bool lately_written(uint64_t from, uint64_t to, uint64_t now) const {
+        if (!any_written_.load(std::memory_order_acquire)) return false;
+        for (uint64_t page = from; page < to; ++page)
+            if (const uint32_t at = written_[page].load(std::memory_order_relaxed); at && static_cast<uint32_t>(now) + 1 - at <= kWrittenLately) return true;
+        return false;
+    }
+
+private:
+    struct Node {
+        Watch* watch = nullptr;
+        uint32_t next = 0;
+    };
+    // (Four bytes for each page of the 4 GiB, twice, which the system gives as they are first touched.)
+    void make() {
+        const size_t pages = static_cast<size_t>((uint64_t{1} << 32) / guest_page_size());
+        heads_ = static_cast<uint32_t*>(std::calloc(pages, sizeof *heads_));
+        written_ = static_cast<std::atomic<uint32_t>*>(std::calloc(pages, sizeof *written_));
+        if (!heads_ || !written_) fatal("no memory for the list of watched pages");
+    }
+    static_assert(sizeof(std::atomic<uint32_t>) == 4 && std::atomic<uint32_t>::is_always_lock_free);
+    uint32_t* heads_ = nullptr;  // by page: its first node's number, 0 none
+    std::atomic<uint32_t>* written_ = nullptr;
+    std::atomic<bool> any_written_{false};
+    std::vector<Node> nodes_ = std::vector<Node>(1);  // (number 0 is none)
+    uint32_t free_ = 0;
+    size_t pages_ = 0;
+};
+WatchedPages& g_watched_pages = *new WatchedPages;  // (never destroyed: a fault can come as the process ends)
+std::atomic<uint64_t> g_batch{0};  // Renderer::flushes, for a fault on another thread
 std::atomic<uint64_t> g_watch_faults{0};
 // How often anything watched has ceased to be: counted after its `watched` is cleared and before its pages can be written. What
 // was found watched at one count is so still while the count is the same, with no look at it (RunSeen).
@@ -291,102 +382,115 @@ bool write_watch() {
     return on;
 }
 
-// Pages [from, to) (numbers) made writable again, and removed: g_watch_mutex held.
-void release_pages(std::map<uint64_t, std::vector<Watch*>>::iterator first, std::map<uint64_t, std::vector<Watch*>>::iterator last) {
-    const uint64_t page = guest_page_size();
-    if (first != last) {
-        for (auto it = first; it != last; ++it)
-            for (Watch* t : it->second) t->watched.store(false, std::memory_order_release);
-        g_unwatched.fetch_add(1, std::memory_order_acq_rel);
+// Calls protect(from, to) with each run of pages one after another among those it is told of, in order.
+template <typename F>
+class PageRuns {
+public:
+    explicit PageRuns(F protect) : protect_(std::move(protect)) {}
+    void add(uint64_t page) {
+        if (page != to_) give(), from_ = page;
+        to_ = page + 1;
     }
-    while (first != last) {
-        // (Runs of consecutive pages at once.)
-        uint64_t run_from = first->first, run_to = run_from + 1;
-        first = g_watched_pages.erase(first);
-        while (first != last && first->first == run_to) first = g_watched_pages.erase(first), ++run_to;
-        guest_protect(run_from * page, run_to * page, true);
+    void give() {
+        if (from_ != to_) protect_(from_ * guest_page_size(), to_ * guest_page_size());
+        from_ = to_ = 0;
     }
+
+private:
+    F protect_;
+    uint64_t from_ = 0, to_ = 0;
+};
+
+// Pages [from, to) (numbers) made writable again, and nothing watching them: g_watch_mutex held.
+void release_pages(uint64_t from, uint64_t to) {
+    bool any = false;
+    for (uint64_t page = from; page < to; ++page) g_watched_pages.each(page, [&](Watch& t) { t.watched.store(false, std::memory_order_release), any = true; });
+    if (!any) return;
+    g_unwatched.fetch_add(1, std::memory_order_acq_rel);
+    PageRuns writable([](uint64_t a, uint64_t b) { guest_protect(a, b, true); });
+    for (uint64_t page = from; page < to; ++page)
+        if (g_watched_pages.watched(page)) g_watched_pages.clear(page), writable.add(page);
+    writable.give();
 }
 
 // Everything watching a page of guest bytes [from, to) is changed, and those pages writable. Any thread.
 void unwatch_bytes(uint64_t from, uint64_t to) {
     const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_watch_mutex);
-    if (g_watched_pages.empty()) return;
-    release_pages(g_watched_pages.lower_bound(from / page), g_watched_pages.lower_bound((to + page - 1) / page));
+    if (g_watched_pages.any()) release_pages(from / page, std::min((to + page - 1) / page, (uint64_t{1} << 32) / page));
 }
 
 // A texture or run no longer watched: off its pages (each writable again once nothing watches it). The RSX's thread.
 void unwatch(Watch& t) {
     if (!t.registered) return;
-    const uint64_t page = guest_page_size();
     const std::lock_guard lock(g_watch_mutex);
     if (t.watched.exchange(false, std::memory_order_acq_rel)) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
     t.registered = false;
     // (Runs of consecutive pages made writable at once: a call into the system a page, a 1 MB texture let go was 256.)
-    uint64_t run_from = 0, run_to = 0;
-    for (auto it = g_watched_pages.lower_bound(t.watch_from); it != g_watched_pages.end() && it->first < t.watch_to;) {
-        std::erase(it->second, &t);
-        if (!it->second.empty()) {
-            ++it;
-            continue;
-        }
-        if (it->first != run_to) {
-            if (run_from != run_to) guest_protect(run_from * page, run_to * page, true);
-            run_from = it->first;
-        }
-        run_to = it->first + 1;
-        it = g_watched_pages.erase(it);
-    }
-    if (run_from != run_to) guest_protect(run_from * page, run_to * page, true);
+    PageRuns writable([](uint64_t a, uint64_t b) { guest_protect(a, b, true); });
+    for (uint64_t page = t.watch_from; page < t.watch_to; ++page)
+        if (g_watched_pages.remove(page, t)) writable.add(page);
+    writable.give();
 }
 
 // The surfaces drawn and not yet written back (SurfaceEntry::pending), and their lock (more below, by the write-backs).
 std::vector<SurfaceEntry*> g_pending;
 std::mutex g_pending_mutex;
 
-// Watches a texture or run whose guest bytes [address, address + bytes) it holds as they are now. The RSX's thread.
-void watch_pages(Watch& t, uint32_t address, uint64_t bytes) {
-    const uint64_t page = guest_page_size();
-    const uint64_t from = address / page, to = (address + bytes + page - 1) / page;
+// Watches textures or runs whose guest bytes [address, address + bytes) they hold as they are now, in the order of their
+// addresses. The RSX's thread.
+void watch_pages(std::span<Watch* const> watches) {
+    const uint64_t page = guest_page_size(), now = g_batch.load(std::memory_order_relaxed);
     const std::lock_guard pending_lock(g_pending_mutex);
-    for (const SurfaceEntry* s : g_pending)
-        if (s->page_from < to * page && from * page < s->page_to) return;  // (a surface still to be written back there)
     const std::lock_guard lock(g_watch_mutex);
-    // (Pages no texture watched yet are made read-only a run at a time. One walk along the map beside the pages, each new one
-    // put in where the walk is: two searches of the whole map a page before.)
-    auto at = g_watched_pages.lower_bound(from);
-    uint64_t run_from = from;
-    for (uint64_t p = from; p < to; ++p) {
-        if (at != g_watched_pages.end() && at->first == p) {
-            if (run_from < p) guest_protect_writes(run_from * page, p * page);
-            run_from = p + 1;
-            at->second.push_back(&t);
-            ++at;
-        } else {
-            g_watched_pages.emplace_hint(at, p, std::vector<Watch*>{&t});
+    // (Pages nothing watched yet are made read-only a run at a time, across all that is given. Those between two that something
+    // watches are read-only already: one call goes on over them.)
+    uint64_t run_from = 0, run_to = 0;
+    const auto protect = [&] {
+        if (run_from != run_to) guest_protect_writes(run_from * page, run_to * page);
+    };
+    for (Watch* const t : watches) {
+        const uint64_t from = t->address / page, to = (t->address + t->bytes + page - 1) / page;
+        if (std::ranges::any_of(g_pending, [&](const SurfaceEntry* s) { return s->page_from < to * page && from * page < s->page_to; }))
+            continue;  // (a surface still to be written back there)
+        for (uint64_t p = from; p < to; ++p) {
+            if (!g_watched_pages.add(p, *t)) {
+                if (p == run_to && run_from != run_to) ++run_to;
+                continue;
+            }
+            if (p != run_to) protect(), run_from = p;
+            run_to = p + 1;
         }
+        t->registered = true, t->watch_from = from, t->watch_to = to, t->watch_batch = now;
     }
-    if (run_from < to) guest_protect_writes(run_from * page, to * page);
-    t.registered = true, t.watch_from = from, t.watch_to = to;
-    t.watched.store(true, std::memory_order_release);
+    protect();
+    for (Watch* const t : watches)
+        if (t->registered) t->watched.store(true, std::memory_order_release);
+}
+void watch_pages(Watch& t, uint32_t address, uint64_t bytes) {
+    t.address = address, t.bytes = bytes;
+    Watch* const one = &t;
+    watch_pages(std::span<Watch* const>(&one, 1));
 }
 
 // A write fault at this page (number): everything watching it changed, the page writable. Any thread.
 bool watch_fault(uint64_t page_number) {
     const std::lock_guard lock(g_watch_mutex);
-    const auto it = g_watched_pages.find(page_number);
-    if (it == g_watched_pages.end()) return false;
+    if (!g_watched_pages.watched(page_number)) return false;
     // Every page of each texture watching this one made writable with it, not this page alone: the texture has changed
     // either way (hashed again at its next use), and the game writes a texture's memory from one end to the other, so a
     // page at a time faulted once a page (1,355 faults in the 33 ms of the course's load, the copies of its data over
     // the menus' textures). (Their ranges each hold this page: together one run.)
     uint64_t from = page_number, to = page_number + 1;
-    for (Watch* t : it->second) {
-        t->watch_faults.fetch_add(1, std::memory_order_relaxed);
-        from = std::min(from, t->watch_from), to = std::max(to, t->watch_to);
-    }
-    release_pages(g_watched_pages.lower_bound(from), g_watched_pages.lower_bound(to));
+    const uint64_t now = g_batch.load(std::memory_order_relaxed);
+    bool soon = false;
+    g_watched_pages.each(page_number, [&](Watch& t) {
+        t.watch_faults.fetch_add(1, std::memory_order_relaxed);
+        from = std::min(from, t.watch_from), to = std::max(to, t.watch_to);
+        soon = soon || now - t.watch_batch <= kWrittenSoon;
+    });
+    if (soon) g_watched_pages.note_written(page_number, now);
+    release_pages(from, to);
     g_watch_faults.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -509,22 +613,22 @@ host::Buffer arena_buffer(const host::Gpu& gpu, VkDeviceSize size) {
     return b;
 }
 constexpr VkDeviceSize kArenaBytes = 64u << 20;        // vertices, indices, constants and texels of a batch
+constexpr VkDeviceSize kArenaTouched = 24u << 20;      // of it, what is touched as it is made (give_arena): a scene's first frame's 16 MB and more
 constexpr uint32_t kSmallBatchesToShrink = 3000;       // (a minute or so of a race's batches)
 
 // ---- vertices kept between draws ----
 // A race frame's draws read about 38 MB of vertices, and nearly all of it (99%, surveyed on Lakeshore Drive) is a run of
 // bytes drawn before and unchanged since: converted again every frame, it kept three worker threads at a sixth of a core
-// each. So a run (an attribute's vertices from an address, in a format, so many of them) whose bytes hash as they did when
-// it was last drawn is converted once more into a place of its own, kept, and drawn from there while it stays so: its
-// guest pages watched as a texture's are (read-only, a write by any thread found by renderer_fault), else hashed again
-// once a batch. A run whose bytes have changed is converted into the arena as before, and its place let go once no batch
+// each. So a run (an attribute's vertices from an address, in a format, so many of them) is converted into a place of its own,
+// kept, and drawn from there while its bytes stay as they are: its guest pages watched as a texture's are (read-only, a
+// write by any thread found by renderer_fault), else hashed again once a batch. It is kept and watched the first time it is
+// drawn, without being hashed (a scene's first three frames each hashed all its vertices, and two of them converted them),
+// unless its pages were written soon after they were last watched: then once it hashes as it did when last drawn. A run whose bytes have changed is converted into the arena as before, and its place let go once no batch
 // in flight can read it. RR7_KEEP_VERTICES=0 keeps none (a development aid).
 struct KeptRun : Watch {
     uint64_t hash = 0;
     uint64_t used = UINT64_MAX;     // the batch it was last drawn in (none yet)
-    uint64_t checked = UINT64_MAX;  // the batch its bytes were last found unchanged in (hashed, or watched)
-    uint32_t address = 0;           // its guest bytes [address, address + bytes)
-    uint64_t bytes = 0;
+    bool hashed = false;  // `hash` is its bytes': not where it was kept as it was first seen (keep_run)
     int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
     VkDeviceSize at = 0, size = 0;
 };
@@ -1112,6 +1216,14 @@ struct Renderer {
     std::vector<KeptRun*> kept_now;
     uint64_t kept_batch = UINT64_MAX;
     CheckedPages checked_pages;  // the pages of checked_now's and kept_now's bytes
+    // What the batch has read and is to be watched from here on, its pages not read-only yet (watch_waiting).
+    struct ToWatch {
+        uint32_t address;
+        Watch* watch;
+        bool operator==(const ToWatch& o) const { return watch == o.watch; }
+    };
+    std::vector<ToWatch> to_watch;
+    std::vector<Watch*> watched_now;  // (kept between: watch_waiting's)
     struct Freed {
         int32_t block;
         VkDeviceSize at, size;
@@ -1272,6 +1384,11 @@ uint64_t vertex_job_bytes() {
     static const auto bytes = worker_option("RR7_VERTEX_JOB_BYTES", uint64_t{4096});
     return bytes;
 }
+struct OneColourScan;
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // (padded by its alignas: meant)
+#endif
 class VertexJobs {
 public:
     struct Job {
@@ -1282,6 +1399,7 @@ public:
         const TextureLayout* texture = nullptr;  // a texture's texels instead (held by add_texture until finish)
         uint64_t* hash = nullptr;  // ...and its guest bytes' hash put here after (a film's plane: not hashed before)
         size_t copied = 0;  // or so many bytes copied as they are (a texture pack's picture)
+        OneColourScan* scan = nullptr;  // or rows [stride, count) of a surface looked through (one_colour_surface)
     };
     // Workers made at the first use, by the host's cores (none with two or fewer: then every run is converted at once).
     bool on() {
@@ -1303,80 +1421,71 @@ public:
         });
         return workers_ != 0;
     }
-    // `reads` bytes from `job.from` on are read by it (finish_if_reads).
+    // `reads` bytes from `job.from` on are read by it (finish_if_reads). The RSX's thread alone gives jobs.
+    // (Handed over in a ring without a lock: a scene's first frame gives three thousand, and three workers taking as many small
+    // ones under the lock the giver needed made it wait for them more than the conversions took off it.)
     void add(const Job& job, size_t reads) {
-        bool wake;
-        {
-            const std::lock_guard lock(mutex_);
-            queue_.push_back(job);
-            ++queued_;
-            note_reads(job.from, reads);
-            wake = sleeping_ != 0;
+        const uint64_t n = put_.load(std::memory_order_relaxed);
+        Slot& slot = ring_[n % kRing];
+        while (slot.full.load(std::memory_order_acquire))  // (as many jobs outstanding as the ring holds)
+            if (!run_one()) cpu_relax();
+        slot.job = job;
+        slot.full.store(true, std::memory_order_relaxed);
+        if (reads) {
+            const auto from = reinterpret_cast<uintptr_t>(job.from), to = from + reads;
+            if (from < reads_from_.load(std::memory_order_relaxed)) reads_from_.store(from, std::memory_order_relaxed);
+            if (to > reads_to_.load(std::memory_order_relaxed)) reads_to_.store(to, std::memory_order_relaxed);
         }
-        // (Only a worker asleep is woken: one still spinning takes it. A wake is a call into the system, which a job a draw
-        // made cost more than the jobs saved.)
-        if (wake) ready_.notify_one();
+        put_.store(n + 1);
+        // (Only a worker asleep is woken, once: one still spinning takes the job. A wake is a call into the system, which a job
+        // a draw made cost more than the jobs saved. This looks at `idle_` after `put_` is moved, a worker going to sleep the
+        // other way round, all in the one order of sequentially consistent accesses: one of the two sees the other's.)
+        if (take_idle()) {
+            {
+                const std::lock_guard lock(mutex_);
+                ++wakes_;
+            }
+            ready_.notify_one();
+        }
     }
     void add_texture(const TextureLayout& layout, const uint8_t* memory, uint8_t* out, uint64_t* hash = nullptr) {
-        bool wake;
-        {
-            const std::lock_guard lock(mutex_);
-            const TextureLayout& held = layouts_.emplace_back(layout);  // (a deque's elements stay where they are)
-            queue_.push_back(Job{0, 0, 0, 0, memory, out, &held, hash});
-            ++queued_;
-            note_reads(memory + layout.address, layout.guest_bytes);
-            wake = sleeping_ != 0;
-        }
-        if (wake) ready_.notify_one();
+        const TextureLayout& held = layouts_.emplace_back(layout);  // (a deque's elements stay where they are)
+        const uint8_t* const from = memory + layout.address;
+        const auto start = reinterpret_cast<uintptr_t>(from);
+        if (start < reads_from_.load(std::memory_order_relaxed)) reads_from_.store(start, std::memory_order_relaxed);
+        if (start + layout.guest_bytes > reads_to_.load(std::memory_order_relaxed)) reads_to_.store(start + layout.guest_bytes, std::memory_order_relaxed);
+        add(Job{0, 0, 0, 0, memory, out, &held, hash}, 0);
     }
     // Bytes copied as they are, from memory that isn't the guest's and stays until finish.
-    void add_copy(const uint8_t* from, uint8_t* out, size_t bytes) {
-        bool wake;
-        {
-            const std::lock_guard lock(mutex_);
-            queue_.push_back(Job{0, 0, 0, 0, from, out, nullptr, nullptr, bytes});
-            ++queued_;
-            outstanding_.store(true, std::memory_order_release);
-            wake = sleeping_ != 0;
-        }
-        if (wake) ready_.notify_one();
+    void add_copy(const uint8_t* from, uint8_t* out, size_t bytes) { add(Job{0, 0, 0, 0, from, out, nullptr, nullptr, bytes}, 0); }
+    // Rows [y0, y1) of a surface looked through (until finish, which the caller is to wait for).
+    void add_scan(OneColourScan& scan, uint32_t y0, uint32_t y1) {
+        Job job{0, 0, y0, y1, nullptr, nullptr};
+        job.scan = &scan;
+        add(job, 0);
     }
-    // finish, if a run given (not yet finished) reads any of [from, from + bytes): guest memory about to be written.
+    static void scan_rows(OneColourScan& scan, uint32_t from, uint32_t to);
+    // finish, if a run given (not yet finished) reads any of [from, from + bytes): guest memory about to be written. Any thread.
     void finish_if_reads(const uint8_t* from, size_t bytes) {
-        // (Nothing given since the last finish: said without the lock, once for each of the game's inline transfers, one a
-        // draw or more. A job given before the caller's write is seen: given by this thread, or before what told the
-        // writer's it may write.)
-        if (!outstanding_.load(std::memory_order_acquire)) return;
-        {
-            const std::lock_guard lock(mutex_);
-            if (!reads_to_ || from >= reads_to_ || from + bytes <= reads_from_) return;
-        }
-        finish();
+        // (Nothing given since the last finish: said by two reads, once for each of the game's inline transfers, one a draw or
+        // more. A job given before the caller's write is seen: given by this thread, or before what told the writer's it may
+        // write; and what it reads with it, set before `put_`.)
+        if (finished()) return;
+        const auto start = reinterpret_cast<uintptr_t>(from);
+        if (start >= reads_to_.load(std::memory_order_relaxed) || start + bytes <= reads_from_.load(std::memory_order_relaxed)) return;
+        drain();
     }
-    // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for.
+    // Every run given is converted: those not yet taken by a worker on this thread, then those being converted waited for. The
+    // RSX's thread, or one that it waits for.
     void finish() {
-        if (!outstanding_.load(std::memory_order_acquire)) return;
-        std::unique_lock lock(mutex_);
-        while (!queue_.empty()) {
-            const Job job = queue_.back();
-            queue_.pop_back();
-            --queued_;
-            ++busy_;
-            lock.unlock();
-            run(job);
-            lock.lock();
-            finished_job();
-        }
-        ++waiting_;
-        done_.wait(lock, [this] { return busy_ == 0 && queue_.empty(); });
-        --waiting_;
-        // Concurrent drains and guest writes must still see work that a caller is converting itself.
-        reads_from_ = reads_to_ = nullptr;
-        layouts_.clear();
-        outstanding_.store(false, std::memory_order_release);
+        drain();
+        if (!layouts_.empty()) layouts_.clear();
+        reads_from_.store(UINTPTR_MAX, std::memory_order_relaxed), reads_to_.store(0, std::memory_order_relaxed);
     }
     static void run(const Job& j) {
-        if (j.copied) {
+        if (j.scan) {
+            scan_rows(*j.scan, j.stride, j.count);
+        } else if (j.copied) {
             std::memcpy(j.out, j.from, j.copied);
         } else if (j.texture) {
             const auto start = std::chrono::steady_clock::now();
@@ -1389,53 +1498,91 @@ public:
     }
 
 private:
+    static constexpr size_t kRing = 4096;
+    static constexpr int kSpinUs = 200, kFinishSpinUs = 20;
+    struct Slot {
+        Job job{};
+        std::atomic<bool> full{false};  // given, and not yet copied out by whoever took it
+    };
     void work() {
-        std::unique_lock lock(mutex_);
         for (;;) {
-            if (queue_.empty()) {
-                // A while spinning first (the RSX's thread gives a job a draw or so while it draws: asleep, each would be
-                // a wake), then asleep until woken.
-                lock.unlock();
-                const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(kSpinUs);
-                for (unsigned i = 1; queued_.load(std::memory_order_relaxed) == 0; ++i) {
-                    cpu_relax();
-                    if (i % 64 == 0 && std::chrono::steady_clock::now() >= spin_until) break;
-                }
-                lock.lock();
-                ++sleeping_;
-                ready_.wait(lock, [this] { return !queue_.empty(); });
-                --sleeping_;
+            if (run_one()) continue;
+            // A while spinning first (the RSX's thread gives a job a draw or so while it draws: asleep, each would be a wake),
+            // then asleep until woken.
+            const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(kSpinUs);
+            for (unsigned i = 1; !waiting_jobs(); ++i) {
+                cpu_relax();
+                if (i % 64 == 0 && std::chrono::steady_clock::now() >= spin_until) break;
             }
-            const Job job = queue_.front();
-            queue_.pop_front();
-            --queued_;
-            ++busy_;
-            lock.unlock();
-            run(job);
-            lock.lock();
-            finished_job();
+            if (waiting_jobs()) continue;
+            idle_.fetch_add(1);
+            if (waiting_jobs() && take_idle()) continue;  // (else asleep, or a wake is on its way to it)
+            std::unique_lock lock(mutex_);
+            ready_.wait(lock, [this] { return wakes_ != 0; });
+            --wakes_;
         }
     }
-    void finished_job() {
-        if (--busy_ == 0 && queue_.empty() && waiting_) done_.notify_all();
+    // One of the workers said to be asleep taken off their number: by who wakes it, or by itself as it finds a job after all.
+    bool take_idle() {
+        int n = idle_.load();
+        while (n > 0)
+            if (idle_.compare_exchange_weak(n, n - 1)) return true;
+        return false;
     }
-    void note_reads(const uint8_t* from, size_t bytes) {
-        outstanding_.store(true, std::memory_order_release);
-        if (!reads_to_) reads_from_ = from, reads_to_ = from + bytes;
-        else reads_from_ = std::min(reads_from_, from), reads_to_ = std::max(reads_to_, from + bytes);
+    bool waiting_jobs() const { return take_.load() != put_.load(); }
+    bool finished() const {
+        const uint64_t done = done_.load(std::memory_order_acquire);  // (before `put_`: it never passes it)
+        return done == put_.load(std::memory_order_acquire);
     }
-    static constexpr int kSpinUs = 200;
+    // The oldest job not yet taken, done here; false if there is none.
+    bool run_one() {
+        uint64_t n = take_.load(std::memory_order_relaxed);
+        do {
+            if (n >= put_.load(std::memory_order_acquire)) return false;
+        } while (!take_.compare_exchange_weak(n, n + 1, std::memory_order_seq_cst, std::memory_order_relaxed));
+        Slot& slot = ring_[n % kRing];
+        const Job job = slot.job;
+        slot.full.store(false, std::memory_order_release);
+        run(job);
+        done_.fetch_add(1);
+        if (waiting_.load() != 0 && finished()) {
+            { const std::lock_guard lock(mutex_); }  // (the waiter between its look and its sleep, or asleep)
+            done_cv_.notify_all();
+        }
+        return true;
+    }
+    void drain() {
+        if (finished()) return;
+        while (run_one()) {}
+        const auto spin_until = std::chrono::steady_clock::now() + std::chrono::microseconds(kFinishSpinUs);
+        for (unsigned i = 1; !finished(); ++i) {
+            cpu_relax();
+            if (i % 64 == 0 && std::chrono::steady_clock::now() >= spin_until) break;
+        }
+        if (finished()) return;
+        std::unique_lock lock(mutex_);
+        waiting_.fetch_add(1);
+        done_cv_.wait(lock, [this] { return done_.load() == put_.load(); });
+        waiting_.fetch_sub(1);
+    }
     std::once_flag started_;
     unsigned workers_ = 0;
-    std::mutex mutex_;
-    std::condition_variable ready_, done_;
-    std::deque<Job> queue_;
+    std::vector<Slot> ring_ = std::vector<Slot>(kRing);
     std::deque<TextureLayout> layouts_;  // the textures' jobs', until finish
-    unsigned busy_ = 0, sleeping_ = 0, waiting_ = 0;
-    std::atomic<unsigned> queued_{0};  // queue_'s size, read by a spinning worker without the lock
-    std::atomic<bool> outstanding_{false};  // a job given since the last finish (changed with the lock held)
-    const uint8_t *reads_from_ = nullptr, *reads_to_ = nullptr;  // what the runs given since finish read, all within (none: null)
+    // Jobs given, taken and done, all so far. (Each on a line of its own, and what the workers sleep by on another.)
+    alignas(64) std::atomic<uint64_t> put_{0};
+    // What the runs given since finish read, all within (none: from past to).
+    std::atomic<uintptr_t> reads_from_{UINTPTR_MAX}, reads_to_{0};
+    alignas(64) std::atomic<uint64_t> take_{0};
+    alignas(64) std::atomic<uint64_t> done_{0};
+    alignas(64) std::atomic<int> idle_{0}, waiting_{0};  // workers asleep or about to be, and not yet to be woken; threads in drain
+    std::mutex mutex_;
+    std::condition_variable ready_, done_cv_;
+    unsigned wakes_ = 0;  // (with the lock)
 };
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 // (Never destroyed: its threads wait on it as the process ends.)
 VertexJobs& vertex_jobs() {
     static VertexJobs& jobs = *new VertexJobs;
@@ -2026,6 +2173,9 @@ void give_arena(Renderer& r, Renderer::Batch& b, VkDeviceSize bytes) {
     if (b.arena.buffer) b.arena.destroy(gpu);
     b.arena = arena_buffer(gpu, bytes);
     b.small_batches = 0;
+    // (Its first part touched now, a byte a page: the system gives such memory as it is first written, and a scene's first three
+    // frames, each the first to fill an arena of its own, took 4,000 page faults a frame for it.)
+    for (VkDeviceSize at = 0; at < std::min(bytes, kArenaTouched); at += 4096) static_cast<volatile uint8_t*>(b.arena.mapped)[at] = 0;
     // (FSR 3's motion set too: a driver can give the new buffer the old one's handle, and the set then kept the freed one.)
     r.fsr3.motion_set_arena[static_cast<size_t>(&b - r.batches.data())] = VK_NULL_HANDLE;
     const VkDescriptorBufferInfo infos[2] = {{b.arena.buffer, 0, kVertexConstants * 16}, {b.arena.buffer, 0, r.fragment_range}};
@@ -2180,6 +2330,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     }
     if (const char* copy = std::getenv("RR7_COPY_SURFACES"); copy && *copy && *copy != '0') g_copy_surfaces = true;
     if (g_copy_surfaces) qilin::rt::log("renderer: surfaces sampled are copied, and made ready to copy at each flush (RR7_COPY_SURFACES)");
+    r->kept_runs.reserve(kMostKnownRuns / 2), r->kept_lists.reserve(kMostKnownRuns / 8);  // (not grown, and gone through whole, in a scene's first frame)
     g_renderer = r;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
     if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
@@ -2258,27 +2409,45 @@ uint64_t surface_bytes(const Surface& s) { return uint64_t{s.pitch} * s.height; 
 // hashed a row at a time, so that a write-back can hash each row while it is still in the cache.
 uint64_t add_row(uint64_t h, const uint8_t* row, uint32_t width) { return (h ^ hash_bytes(row, size_t{width} * 4)) * 0xff51afd7ed558ccdull; }
 constexpr uint64_t kSurfaceHashStart = 0x9e3779b97f4a7c15ull;
-// Whether a colour surface's guest memory holds one pixel value throughout, and if so its surface_hash and the value as
-// a clear of the image gives it: A8R8G8B8 as its four 8-bit fractions (n / 255 comes back as n), F_X32 only at 0.
-bool one_colour_surface(const Surface& d, uint64_t& hash, VkClearColorValue& value) {
+// Whether a colour surface's guest memory holds one pixel value throughout, and if so that word and the value as a clear of the
+// image gives it: A8R8G8B8 as its four 8-bit fractions (n / 255 comes back as n), F_X32 only at 0.
+// (A large one is looked through by the workers too, a piece each: a scene's first frame looked through 8 MB on this thread.)
+struct OneColourScan {
+    const uint8_t* from;
+    uint32_t pitch, width, word;
+    std::atomic<bool> differs{false};
+    void rows(uint32_t y0, uint32_t y1) {
+        for (uint32_t y = y0; y < y1 && !differs.load(std::memory_order_relaxed); ++y) {
+            const uint8_t* const row = from + size_t{y} * pitch;
+            uint32_t differ = 0;
+            for (uint32_t x = 0; x < width; ++x) {
+                uint32_t w;
+                std::memcpy(&w, row + size_t{x} * 4, 4);
+                differ |= w ^ word;
+            }
+            if (differ) differs.store(true, std::memory_order_relaxed);
+        }
+    }
+};
+void VertexJobs::scan_rows(OneColourScan& scan, uint32_t from, uint32_t to) { scan.rows(from, to); }
+bool all_of_word(const Surface& d, uint32_t word) {
+    constexpr uint32_t kRowsAtOnce = 64;
+    OneColourScan scan{guest_memory() + d.address, d.pitch, d.width, word};
+    scan.rows(0, std::min(d.height, 1u));
+    if (scan.differs) return false;
+    if (uint64_t{d.width} * d.height < 512 * 512 || !vertex_jobs().on()) {
+        scan.rows(1, d.height);
+    } else {
+        for (uint32_t y = 1; y < d.height; y += kRowsAtOnce) vertex_jobs().add_scan(scan, y, std::min(d.height, y + kRowsAtOnce));
+        vertex_jobs().finish();
+    }
+    return !scan.differs;
+}
+bool one_colour_surface(const Surface& d, uint32_t& word, VkClearColorValue& value) {
     if (d.format != 8 && d.format != 13) return false;
     const uint8_t* const base = guest_memory() + d.address;
-    uint32_t word;
     std::memcpy(&word, base, 4);
-    if (d.format == 13 && word != 0) return false;
-    uint64_t h = kSurfaceHashStart;
-    for (uint32_t y = 0; y < d.height; ++y) {
-        const uint8_t* const row = base + size_t{y} * d.pitch;
-        uint32_t differ = 0;
-        for (uint32_t x = 0; x < d.width; ++x) {
-            uint32_t w;
-            std::memcpy(&w, row + size_t{x} * 4, 4);
-            differ |= w ^ word;
-        }
-        if (differ) return false;
-        h = add_row(h, row, d.width);
-    }
-    hash = h;
+    if ((d.format == 13 && word != 0) || !all_of_word(d, word)) return false;
     uint8_t pixel[4];
     pixels_to_host(d.format, base, pixel, 1);
     for (size_t i = 0; i < 4; ++i) value.float32[i] = d.format == 8 ? static_cast<float>(pixel[i]) / 255.0f : 0.0f;
@@ -2486,7 +2655,7 @@ void write_back_pages(uint64_t from, uint64_t to) {
     }
     // (Pending until its bytes are there: the RSX's thread, which looks without the lock, takes the picture from the image
     // while they are being written.)
-    for (SurfaceEntry* s : due) s->written_hash = surface_to_guest(*s), s->pending.store(false, std::memory_order_release);
+    for (SurfaceEntry* s : due) s->written_hash = surface_to_guest(*s), s->one_colour = false, s->pending.store(false, std::memory_order_release);
     const uint64_t took = since(start);
     g_stats.on_demand += due.size();
     g_stats.on_demand_ns += took;
@@ -2536,7 +2705,7 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard, Barr
         return;
     }
     // (Still to be written back, it can't have changed in guest memory: nothing can write there unseen.)
-    if (s.pending.load(std::memory_order_acquire) || (s.resident && surface_hash(s.desc) == s.written_hash)) {
+    if (s.pending.load(std::memory_order_acquire) || (s.resident && (s.one_colour ? all_of_word(s.desc, s.colour_word) : surface_hash(s.desc) == s.written_hash))) {
         move_surface(r, ready_to_draw, s, ready);
         return;
     }
@@ -2544,9 +2713,10 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard, Barr
     ++s.version;
     const Clock::time_point read_start = Clock::now();
     // Guest memory of one colour throughout (memory the game cleared, or a new surface's that nothing wrote yet): the
-    // image cleared to it on the GPU, with no staging buffer, conversion or copy. (Hashed as an upload hashes it.)
+    // image cleared to it on the GPU, with no staging buffer, conversion or copy. 
     VkClearColorValue one_colour{};
-    if (!s.depth && one_colour_surface(s.desc, s.written_hash, one_colour)) {
+    s.one_colour = !s.depth && one_colour_surface(s.desc, s.colour_word, one_colour);
+    if (s.one_colour) {
         const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, s.layer, 1};
         move_surface(r, now, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, false), now.give();
         vkCmdClearColorImage(cmd, s.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &one_colour, 1, &whole);
@@ -2783,7 +2953,7 @@ void grow_surface(Renderer& r, SurfaceEntry& e, uint32_t width, uint32_t height)
     e.staging.destroy(gpu);
     e.staging = {};
     e.desc.width = std::max(e.desc.width, width), e.desc.height = std::max(e.desc.height, height);
-    e.resident = false, e.written_hash = 0, e.staging_batch = UINT64_MAX;
+    e.resident = false, e.written_hash = 0, e.one_colour = false, e.staging_batch = UINT64_MAX;
     e.layout = e.submitted = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;  // (a new image's: SurfaceEntry::layout)
     ++e.version;
     e.clean();
@@ -3071,22 +3241,56 @@ void mark_kept(Renderer& r, KeptRun& k) {
     r.kept_now.push_back(&k);
     r.checked_pages.mark(r.flushes, k.address, k.bytes);
 }
-// Whether a run's guest bytes hash as they did when it was last looked at. Its pages are made read-only first if this finds it
-// unchanged once more (as a texture's: a write between the two faults rather than going unseen; the watch dropped if the
-// bytes have changed); its place is let go if they have changed.
-bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, bool& watching) {
+// The game may write over what the RSX has read once it is told so: by get, a label or the reference, each of which comes
+// after the draws' vertices are read (renderer_vertices_read) or the batch is submitted. So what is read in a batch is watched
+// from before the first of those, all of it together: its pages, much of them side by side, in a few calls into the system, where a
+// call or more for each run took longer than converting it. (What the RSX itself writes there before that undoes `checked`:
+// renderer_guest_written.)
+void watch_waiting(Renderer& r) {
+    if (r.to_watch.empty()) return;
+    const auto before = [](const Renderer::ToWatch& a, const Renderer::ToWatch& b) { return a.address != b.address ? a.address < b.address : std::less<>()(a.watch, b.watch); };
+    if (!std::ranges::is_sorted(r.to_watch, before)) std::ranges::sort(r.to_watch, before);
+    r.watched_now.clear();
+    const Watch* last = nullptr;
+    for (const Renderer::ToWatch& t : r.to_watch) {
+        if (t.watch != last && t.watch->checked == r.flushes && !t.watch->registered && t.watch->bytes) r.watched_now.push_back(t.watch);
+        last = t.watch;
+    }
+    r.to_watch.clear();
+    if (!r.watched_now.empty()) watch_pages(r.watched_now);
+}
+// Whether what is read from these guest bytes for the first time, or anew, is to be watched from now on without being hashed.
+bool watch_at_sight(const Renderer& r, const Watch& w, uint32_t address, uint64_t bytes) {
+    if (!write_watch() || w.watch_faults.load(std::memory_order_relaxed) >= kMostWatchFaults) return false;
+    const uint64_t page = guest_page_size();
+    return !g_watched_pages.lately_written(address / page, (address + bytes + page - 1) / page, r.flushes);
+}
+// How a run is watched from here on: not at all, from now (its pages read-only already), or with the batch's (watch_waiting).
+enum class Watching : uint8_t { no, now, waiting };
+void stop_watching(Renderer& r, KeptRun& k, Watching& how) {
+    if (how == Watching::now) unwatch(k);
+    else if (how == Watching::waiting && !r.to_watch.empty() && r.to_watch.back().watch == &k) r.to_watch.pop_back();  // (given just now)
+    how = Watching::no;
+}
+// Whether a run's guest bytes hash as they did when it was last looked at. Watched if this finds it unchanged once more: with
+// the batch's or, where none has begun, its pages made read-only before it is hashed (a write between the two faults rather than
+// going unseen; the watch dropped if the bytes have changed). Its place is let go if they have changed.
+bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, Watching& how) {
     unwatch(k);
-    const bool seen = k.bytes == bytes && k.address == address;
-    watching = write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && k.watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
-    if (watching) watch_pages(k, address, bytes);
+    const bool seen = k.hashed && k.bytes == bytes && k.address == address;
+    if (write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && k.watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults) {
+        how = r.recording ? Watching::waiting : Watching::now;
+        if (r.recording) r.to_watch.push_back({address, &k});
+        else watch_pages(k, address, bytes);
+    }
     const Clock::time_point hash_start = timed_now();
     const uint64_t hash = hash_bytes(guest_memory() + address, static_cast<size_t>(bytes));
     add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
     const bool same = seen && k.hash == hash;
     k.unchanged = same ? k.unchanged + 1 : 0;
-    k.hash = hash, k.address = address, k.bytes = bytes;
+    k.hash = hash, k.hashed = true, k.address = address, k.bytes = bytes;
     if (same) return true;
-    if (watching) unwatch(k), watching = false;
+    stop_watching(r, k, how);
     drop_kept(r, k);
     return false;
 }
@@ -3136,19 +3340,25 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
         add_draw_stat(g_stats.kept_bytes, bytes);
         return &now.place;
     }
-    bool may_watch = false;
-    if (!run_unchanged(r, k, address, bytes, may_watch)) return nullptr;
+    // (Never looked at: kept and watched from now on, unread but for its conversion, unless the game keeps writing there.)
+    Watching how = Watching::no;
+    if (!k.bytes && watch_at_sight(r, k, address, bytes)) {
+        k.address = address, k.bytes = bytes;
+        how = Watching::waiting, r.to_watch.push_back({k.address, &k});
+    } else if (!run_unchanged(r, k, address, bytes, how)) {
+        return nullptr;
+    }
     mark_kept(r, k);
     if (k.block >= 0) {
         add_draw_stat(g_stats.kept_bytes, bytes);
         now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
         return &now.place;
     }
-    // Unchanged since it was last drawn: kept from now on.
+    // New, or unchanged since it was last drawn: kept from now on.
     const auto place = r.vertex_keep.take(*r.gpu, size);
     if (!place) {
         r.kept_full = true;
-        if (may_watch) unwatch(k);
+        stop_watching(r, k, how);
         return nullptr;
     }
     k.block = place->block, k.at = place->at, k.size = size;
@@ -3186,16 +3396,19 @@ const KeptList* give_list(Renderer& r, const KeptIndices& k) {
     r.list_given = {k.lowest, k.vertices, k.restarts, k.assembly, k.count, k.block, k.at};
     return &r.list_given;
 }
-// The list just made for a draw's index array (`list`, of `type`'s size), kept from now on if the array's bytes are what they
-// were at the draw before with it: written into its place, or into the arena to be copied there. Null: not kept.
+// The list just made for a draw's index array (`list`, of `type`'s size), kept from now on if the array is new or its bytes are
+// what they were at the draw before with it: written into its place, or into the arena to be copied there. Null: not kept.
 // (`list` was read from guest memory before the hash taken here, and after the one it equals: it is of the bytes hashed.)
 const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, std::span<const uint32_t> list, VkIndexType type) {
     KeptIndices& k = list_record(r, d.index_array);
     k.used = r.flushes;
     if (std::exchange(k.changed, false) || k.block >= 0 || r.flushes < k.retry) return nullptr;
     const uint32_t bytes_each = type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
-    bool watching = false;
-    if (!run_unchanged(r, k, d.index_array.address, uint64_t{d.index_array.count} * d.index_array.size, watching)) {
+    Watching how = Watching::no;
+    if (const uint64_t bytes = uint64_t{d.index_array.count} * d.index_array.size; !k.bytes && watch_at_sight(r, k, d.index_array.address, bytes)) {
+        k.address = d.index_array.address, k.bytes = bytes;
+        how = Watching::waiting, r.to_watch.push_back({k.address, &k});
+    } else if (!run_unchanged(r, k, d.index_array.address, bytes, how)) {
         if (++k.changes >= kMostListChanges) k.changes = 0, k.retry = r.flushes + kListRetryBatches;
         return nullptr;
     }
@@ -3203,7 +3416,7 @@ const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, 
     const auto place = r.vertex_keep.take(*r.gpu, size);
     if (!place) {
         r.kept_full = true;
-        if (watching) unwatch(k);
+        stop_watching(r, k, how);
         return nullptr;
     }
     mark_kept(r, k);
@@ -3286,7 +3499,12 @@ void begin_batch(Renderer& r, bool update_packs = true) {
 
 // The batch: everything drawn since the last flush is submitted, and its surfaces written back to guest memory (when
 // touched: then nothing waits for it here).
-void renderer_vertices_read() { vertex_jobs().finish(); }
+void renderer_vertices_converted() { vertex_jobs().finish(); }
+bool renderer_reads_unwatched() { return g_renderer && !g_renderer->to_watch.empty(); }
+void renderer_vertices_read() {
+    vertex_jobs().finish();
+    if (g_renderer) watch_waiting(*g_renderer);
+}
 
 bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
@@ -3309,8 +3527,8 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     // begun, nothing says the game is done writing for it: a list not watched is hashed for each draw until one has.)
     const bool watched = k.watched.load(std::memory_order_acquire);
     if (!watched && !(r.recording && k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed))) {
-        bool watching = false;
-        if (!run_unchanged(r, k, array.address, uint64_t{array.count} * array.size, watching)) {
+        Watching how = Watching::no;
+        if (!run_unchanged(r, k, array.address, uint64_t{array.count} * array.size, how)) {
             k.changed = true;
             if (++k.changes >= kMostListChanges) k.changes = 0, k.retry = r.flushes + kListRetryBatches;
             return false;
@@ -3331,6 +3549,7 @@ void renderer_flush(const char* why) {
     if (!g_renderer || !g_renderer->recording) return;
     vertex_jobs().finish();  // (the batch's vertices in the arena before it is submitted)
     const Clock::time_point flush_start = Clock::now();
+    watch_waiting(*g_renderer);
     {
         const std::lock_guard lock(g_flush_reasons_mutex);
         if (const auto it = g_flush_reasons.find(std::string_view(why)); it != g_flush_reasons.end()) ++it->second;
@@ -3418,7 +3637,7 @@ void renderer_flush(const char* why) {
                 const VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, s->staging.memory, 0, VK_WHOLE_SIZE};
                 host::check(vkInvalidateMappedMemoryRanges(gpu.device, 1, &range), "vkInvalidateMappedMemoryRanges");
             }
-            s->written_hash = surface_to_guest(*s);
+            s->written_hash = surface_to_guest(*s), s->one_colour = false;
         } else if (!s->pending && s->dirty()) {
             s->pending = true;
             // (The pages under the dirty rectangle: what a write-back writes.)
@@ -3540,6 +3759,7 @@ void renderer_flush(const char* why) {
     else if (r.cache.made_since_save() && Clock::now() - r.pipelines_grew > std::chrono::seconds(3)) r.cache.save(false);
     r.recording = false;
     ++r.flushes;
+    g_batch.store(r.flushes, std::memory_order_relaxed);
     group_cube(r);
     ++g_stats.flushes;
     g_stats.flush_ns += since(flush_start);
@@ -4720,6 +4940,7 @@ void renderer_draw(const Draw& d) {
         bool from_shadow = false;
         uint32_t first_row = 0;
         bool film = false;  // a film's plane, decoded unhashed: hashed as it is decoded, on a worker (Job::hash)
+        bool unhashed = false;  // likewise a new texture, watched from here on
         // The next two are the last draw's to need them otherwise (0.8 KB each, cleared for every texture of every draw before).
         TextureLayout texels;  // when decoded: its layout (decoded into the arena below); copied from surfaces: its sides and faces
         TextureLayout part;    // with from_shadow
@@ -4777,7 +4998,7 @@ void renderer_draw(const Draw& d) {
                 seen.cube == ((fs.cube_textures >> u) & 1) && seen.anisotropy == anisotropy && std::memcmp(&seen.state, &t, sizeof t) == 0) {
                 Upload& up = upload_room[upload_count++];
                 up.unit = u, up.cached = seen.cached, up.sampler = seen.sampler, up.faces = 0, up.replacement = nullptr;
-                up.decode = up.ahead = up.copy = up.direct = up.dump = up.changed = up.packs = up.from_shadow = up.film = false, up.first_row = 0;
+                up.decode = up.ahead = up.copy = up.direct = up.dump = up.changed = up.packs = up.from_shadow = up.film = up.unhashed = false, up.first_row = 0;
                 continue;
             }
             const std::array<uint32_t, 6> texture_key{t.address, t.format, t.rect, t.control3, t.remap, (fs.cube_textures >> u) & 1};
@@ -4805,7 +5026,7 @@ void renderer_draw(const Draw& d) {
             }
             Upload& up = upload_room[upload_count++];
             up.replacement = nullptr, up.dump = up.direct = false;
-            up.changed = up.packs = up.from_shadow = up.film = false, up.first_row = 0;
+            up.changed = up.packs = up.from_shadow = up.film = up.unhashed = false, up.first_row = 0;
             up.unit = u;
             up.key = texture_key;
             up.faces = held, up.surfaces = surfaces, up.copy = false;
@@ -4863,19 +5084,19 @@ void renderer_draw(const Draw& d) {
             } else if (!up.cached->image.image || up.cached->checked != r.flushes) {
                 unwatch(*up.cached);  // (if it was: written since)
                 up.cached->film_seen = g_film_number.load(std::memory_order_acquire);  // (pictures before are in the bytes hashed)
-                // Watched if this hash finds it unchanged once more: its pages made read-only before it is hashed, so that a
-                // write between the two faults rather than going unseen (and the watch dropped if the hash has changed).
+                // (New: watched with the batch's too, and hashed by the worker that decodes it, for when something is written there.)
+                up.unhashed = !up.cached->image.image && !up.cached->hash && !r.packs.active() && watch_at_sight(r, *up.cached, t.address, bytes);
+                // Watched if this hash finds it unchanged once more (watch_waiting).
                 const bool may_watch = write_watch() && up.cached->image.image && up.cached->unchanged + 1 >= kUnchangedToWatch &&
                                        up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
-                if (may_watch) watch_pages(*up.cached, t.address, bytes);
                 const Clock::time_point hash_start = timed_now();
-                const uint64_t hash = hash_bytes(guest_memory() + t.address, bytes);
-                add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
+                const uint64_t hash = up.unhashed ? 0 : hash_bytes(guest_memory() + t.address, bytes);
+                if (!up.unhashed) add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
                 up.decode = !up.cached->image.image || up.cached->hash != hash;
                 up.changed = up.cached->image.image && up.decode;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;
-                if (may_watch && up.decode) unwatch(*up.cached);
+                if (up.unhashed || (may_watch && !up.decode)) r.to_watch.push_back({up.cached->address, up.cached});
                 up.cached->hash = hash;
                 mark_checked(r, *up.cached);
             } else {
@@ -5331,8 +5552,8 @@ void renderer_draw(const Draw& d) {
             else if (pack_pixels) std::memcpy(arena_at(r, at), pack_pixels, up.texels.bytes);
             else if (up.from_shadow) VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, up.cached->shadow.data(), arena_at(r, at), &up.part, nullptr});
             else if (!d.logged && up.texels.bytes >= vertex_job_bytes() && vertex_jobs().on())
-                vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at), up.film ? &up.cached->hash : nullptr);
-            else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels, up.film ? &up.cached->hash : nullptr});
+                vertex_jobs().add_texture(up.texels, guest_memory(), arena_at(r, at), up.film || up.unhashed ? &up.cached->hash : nullptr);
+            else VertexJobs::run(VertexJobs::Job{0, 0, 0, 0, guest_memory(), arena_at(r, at), &up.texels, up.film || up.unhashed ? &up.cached->hash : nullptr});
             if (up.dump) r.pending_dumps.push_back({at + up.texels.level_offset[0], up.texels.width, up.texels.height, up.dump_name});
             // (In part: the rest of the image kept, so from the layout its last upload left it in.)
             const bool in_part = up.from_shadow && texels.height != up.texels.height;

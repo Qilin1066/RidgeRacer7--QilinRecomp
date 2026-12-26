@@ -175,7 +175,7 @@ struct Watch {
     uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
     uint64_t watch_batch = 0;               // the batch it was last watched from (changed with g_watch_mutex)
     uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
-    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched (only ever more: KeptRun::faults)
+    std::atomic<uint32_t> watch_faults{0};  // times its pages were made writable for a write, there or beside it (only ever more: KeptRun::faults)
     std::atomic<uint32_t> short_watches{0};  // those in turn that came within kWrittenSoon batches of its being watched
     std::atomic<uint64_t> last_fault{0};     // the batch of the last
     uint32_t address = 0;                   // its guest bytes [address, address + bytes) (0: not looked at yet)
@@ -347,10 +347,14 @@ private:
     uint64_t from_ = 0, to_ = 0;
 };
 
-// Pages [from, to) (numbers) made writable again, and nothing watching them: g_watch_mutex held.
+// Pages [from, to) (numbers) made writable again, and nothing watching them: g_watch_mutex held. (Counted for all that watched
+// one of them, not only what the write was to: the next write, to another on these pages, isn't seen.)
 void release_pages(uint64_t from, uint64_t to) {
     bool any = false;
-    for (uint64_t page = from; page < to; ++page) g_watched_pages.each(page, [&](Watch& t) { t.watched.store(false, std::memory_order_release), any = true; });
+    for (uint64_t page = from; page < to; ++page) g_watched_pages.each(page, [&](Watch& t) {
+        t.watch_faults.fetch_add(1, std::memory_order_relaxed);
+        t.watched.store(false, std::memory_order_release), any = true;
+    });
     if (!any) return;
     g_unwatched.fetch_add(1, std::memory_order_acq_rel);
     PageRuns writable([](uint64_t a, uint64_t b) { guest_protect(a, b, true); });
@@ -432,7 +436,6 @@ bool watch_fault(uint64_t page_number) {
     const uint64_t now = g_batch.load(std::memory_order_relaxed);
     bool soon = false;
     g_watched_pages.each(page_number, [&](Watch& t) {
-        t.watch_faults.fetch_add(1, std::memory_order_relaxed);
         const bool at_once = now - t.watch_batch <= kWrittenSoon;
         if (at_once) t.short_watches.fetch_add(1, std::memory_order_relaxed);
         else t.short_watches.store(0, std::memory_order_relaxed);
@@ -582,7 +585,7 @@ struct KeptRun : Watch {
     bool hashed = false;  // `hash` is its bytes': not where it was kept as it was first seen (keep_run)
     int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
     VkDeviceSize at = 0, size = 0;
-    uint32_t faults = 0;  // watch_faults when `checked`: a write since, in the same batch, has it hashed again
+    uint32_t faults = 0;  // watch_faults when `checked`: its pages made writable since, in the same batch, have it hashed again
 };
 }  // namespace
 // An index list kept the same way: the list the GPU is given for an index array (of 16 or 32 bits, a strip's or fan's made
@@ -3367,7 +3370,7 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     begin_anew(r, k);
     now.used = k.used = r.flushes;
     const bool watched = k.watched.load(std::memory_order_acquire);
-    // (Looked at in this batch counts only with no write found since: the game may write there again once get is past the draws
+    // (Looked at in this batch counts only with its pages not made writable since: the game may write there again once get is past the draws
     // before, which ends no batch.)
     if (k.block >= 0 && (watched || (k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed)))) {
         // (Not among those renderer_guest_written goes through, if watched: a write there by the RSX itself faults as any.)
@@ -3585,7 +3588,7 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     begin_anew(r, k);
     k.used = r.flushes, k.changed = false;
     if (k.block < 0) return false;
-    // Good while its pages are watched, or where this batch has hashed it with no write found since. (Before a batch has
+    // Good while its pages are watched, or where this batch has hashed it and its pages weren't made writable since. (Before a batch has
     // begun, nothing says the game is done writing for it: a list not watched is hashed for each draw until one has.)
     const bool watched = k.watched.load(std::memory_order_acquire);
     if (!watched && !(r.recording && k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed))) {

@@ -79,6 +79,7 @@ qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
 bool g_discrete = false, g_groups = false;
 bool g_cold = false;  // (--cold: guest pages are protected in earnest, and the GPU's memory is touched as it is made)
+uint32_t g_page_bytes = 4096;  // (the guest's pages: with --cold the host's own, or those asked for, --page-size)
 bool g_verify_sampler_reuse = false;
 bool g_verify_cube_shader = false;
 unsigned g_cube_draws = 0;
@@ -1306,12 +1307,7 @@ extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 namespace rr7 {
 uint8_t* guest_memory() { return g_space->base(); }
 bool faults_handled() { return g_lazy; }
-uint32_t guest_page_size() {
-#if !defined(_WIN32)
-    if (g_cold) return static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
-#endif
-    return 4096;
-}
+uint32_t guest_page_size() { return g_page_bytes; }
 // (--cold: what each page is, 0 as any, 1 read-only, 2 unreadable, and the host's own protection so: a write the renderer
 // wasn't told of, or a page left as it was, stops the bench.)
 std::vector<uint8_t> g_page_states;
@@ -1865,6 +1861,7 @@ constexpr uint32_t kColdScenes = 5, kColdBase = 32u << 20, kColdScene = 40u << 2
 constexpr uint32_t kColdDraws = 1000, kColdVertices = 640, kColdIndices = 768, kColdTextures = 100;
 constexpr uint32_t kColdIndicesAt = 22u << 20, kColdTexturesAt = 24u << 20, kColdSurfaceAt = 28u << 20;  // in a scene's memory
 uint32_t g_cold_shift = 0;  // (--session: bytes the scenes' textures are moved up, so that they are others)
+uint32_t g_cold_vertex_shift = 0;  // (--cold: bytes a scene's vertices are read from further up)
 uint32_t cold_scene(uint32_t scene) { return kColdBase + scene * kColdScene; }
 
 // (The scene's `draws` draws from `first`, all of them `times` over.)
@@ -1892,7 +1889,7 @@ uint32_t cold_commands(uint32_t scene, uint32_t draws, uint32_t first = 0, uint3
             s.method(0x1840 + 4 * u, {1u << 20});
         }
         s.method(0x1fd8, {1});
-        const uint32_t base = at + d * kColdVertices * kVertexStride;
+        const uint32_t base = at + d * kColdVertices * kVertexStride + g_cold_vertex_shift;
         s.method(0x1680, {base}), s.method(0x168c, {base + 12}), s.method(0x16a0, {base + 16}), s.method(0x1714, {0});
         s.method(0x181c, {at + kColdIndicesAt + d * 2048, 0x10}), s.method(0x1808, {5});
         for (uint32_t i = 0; i < kColdIndices; i += 256) s.method(0x1824, {255u << 24 | i});
@@ -2000,25 +1997,30 @@ bool verify_cold(rr7::RsxState& s) {
     if (g_digest != kExpected) return std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected)), false;
     // Vertices drawn for the first time, then written over by the game once get is past them (which ends no batch), and drawn
     // again in the same batch.
-    constexpr uint32_t kAgain = 40, kUnseen = 200;
-    const uint32_t bytes = cold_commands(0, kAgain, kUnseen, 2);
-    uint32_t drawn = 0;
-    acts.before_draw = [&] {
-        if (drawn++ != kAgain) return;
-        rr7::renderer_vertices_read();
-        for (uint32_t d = kUnseen; d < kUnseen + kAgain; ++d) {
-            const uint32_t at = rr7::kRsxLocal + cold_scene(0) + d * kColdVertices * kVertexStride;
-            allowed(at), write(at, 0);
-        }
+    constexpr uint32_t kAgain = 40;
+    const auto again = [&](uint32_t unseen, uint32_t shift, uint64_t expected) {
+        g_cold_vertex_shift = shift;
+        const uint32_t bytes = cold_commands(0, kAgain, unseen, 2);
+        uint32_t drawn = 0;
+        acts.before_draw = [&] {
+            if (drawn++ != kAgain) return;
+            rr7::renderer_vertices_read();
+            for (uint32_t d = unseen; d < unseen + kAgain; ++d) {
+                const uint32_t at = rr7::kRsxLocal + cold_scene(0) + d * kColdVertices * kVertexStride + shift;
+                allowed(at), write(at, 0);
+            }
+        };
+        g_digest = 0xcbf29ce484222325ull;
+        run_frame(s, acts, bytes);
+        acts.before_draw = nullptr, g_cold_vertex_shift = 0;
+        std::printf("written over in a batch, %u bytes up: %u draws, digest %016llx\n", shift, drawn, static_cast<unsigned long long>(g_digest));
+        if (g_digest != expected) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(expected));
+        return g_digest == expected;
     };
-    g_digest = 0xcbf29ce484222325ull;
-    run_frame(s, acts, bytes);
-    acts.before_draw = nullptr;
-    std::printf("written over in a batch: %u draws, digest %016llx\n", drawn, static_cast<unsigned long long>(g_digest));
-    // (What RR7_KEEP_VERTICES=0 gives.)
-    constexpr uint64_t kExpectedAgain = 0x913a2d98e6b96dcf;
-    if (g_digest != kExpectedAgain) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpectedAgain));
-    return g_digest == kExpectedAgain;
+    // (Each draw's vertices on pages of 4 KB of their own; then each draw's last page the next one's first. With larger pages
+    // draws share them both times. The digests are what RR7_KEEP_VERTICES=0 gives.)
+    const bool apart = again(200, 0, 0x913a2d98e6b96dcf), shared = again(300, 2048, 0x1376dad2721b1fc3);
+    return apart && shared;
 }
 // A long session (--session): the same course raced ten times, its data loaded over the last race's each time, then five
 // courses in turn, three times, each time with other textures (1,500 in all, and 20,000 runs of vertices and lists). What is drawn must be what guest memory holds, and the last race must be read from guest memory as
@@ -2566,7 +2568,7 @@ int main(int argc, char** argv) {
     std::filesystem::path pack_toggle;
     bool race = false;
     bool timing_only = false, session = false;
-    uint32_t repeats = 3;
+    uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -2589,6 +2591,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
         else if (a == "--session") g_lazy = g_cold = session = true;
+        else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -2598,7 +2601,16 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time|--session]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
+    }
+#if !defined(_WIN32)
+    if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+#endif
+    if (asked_page_bytes) {
+        // (--cold protects whole pages of the host's: smaller ones than its own can't be.)
+        if (!std::has_single_bit(asked_page_bytes) || asked_page_bytes < g_page_bytes || asked_page_bytes > 65536)
+            return std::fprintf(stderr, "--page-size requires a power of two from %u to 65536\n", g_page_bytes), 2;
+        g_page_bytes = asked_page_bytes;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;

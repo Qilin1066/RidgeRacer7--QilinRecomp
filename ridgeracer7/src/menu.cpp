@@ -27,6 +27,7 @@
 #include "machine.hpp"
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
+#include "pad_words.hpp"
 #include "pause.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/file_worker.hpp"
@@ -804,6 +805,7 @@ void Menu::tick() {
     }
     only_times_ = only_times, times_drawn_at_ = frames_shown_;
     follow_scale();
+    qilin::text::name_buttons();
     ImGui_ImplVulkan_NewFrame();
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;

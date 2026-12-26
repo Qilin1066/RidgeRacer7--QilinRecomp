@@ -14,6 +14,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A frame no longer waits up to 5 ms longer than it has to when the graphics side finishes just after the game looks.
 - The renderer does less for each thing it draws: pieces of a car or the track that share textures share their set-up, a picture the game draws and then uses as a texture is used where it is instead of being copied, and a picture the game reads back is copied only where it was drawn.
 - Things drawn one after another with the same settings are prepared once, and models, lists of triangles and textures that have not changed are found again with less work.
+- The first moments of a new scene, such as the start of a race, take much less work to draw.
 - Reflections are drawn and used in one place on the graphics card instead of being copied together first.
 - Computers with four or more processor threads prepare each frame's graphics on two of them instead of one, which gives a higher frame rate where that work was the limit, as in a race with many cars.
 - The graphics card is told more exactly what has to wait for what, so it can prepare the next pieces while it still draws the last ones. Phones' graphics chips are built to work this way.

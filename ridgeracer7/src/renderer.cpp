@@ -1887,13 +1887,17 @@ void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> 
 // surface's picture copied from it, and every surface drawn left ready to be copied from at each flush, as it was before
 // surfaces were sampled as they are and kept in the layout of their last use.
 bool g_copy_surfaces = false;
-// Barriers gathered to be given in one call.
+// Barriers gathered to be given in one call. (Those of one call are in no order among themselves: one of an image, or a layer,
+// that already has one here is given after it, in a call of its own.)
 class Barriers {
 public:
     explicit Barriers(VkCommandBuffer cmd) : cmd_(cmd) {}
     void add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageLayout was, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT,
              uint32_t layer = kEveryLayer) {
-        if (count_ == list_.size()) give();
+        const auto same = [&](const VkImageMemoryBarrier2& b) {
+            return b.image == image && (layer == kEveryLayer || b.subresourceRange.layerCount == VK_REMAINING_ARRAY_LAYERS || b.subresourceRange.baseArrayLayer == layer);
+        };
+        if (count_ == list_.size() || std::any_of(list_.begin(), list_.begin() + static_cast<ptrdiff_t>(count_), same)) give();
         list_[count_++] = image_barrier(image, from, to, was, aspect, layer);
     }
     void add(VkImage image, VkImageLayout from, VkImageLayout to, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT) { add(image, from, to, from, aspect); }
@@ -1905,7 +1909,7 @@ public:
 private:
     VkCommandBuffer cmd_;
     size_t count_ = 0;
-    std::array<VkImageMemoryBarrier2, 8> list_;
+    std::array<VkImageMemoryBarrier2, 16> list_;
 };
 
 }  // namespace
@@ -3013,8 +3017,10 @@ void mark_surface_touched(Renderer& r, SurfaceEntry& surface) {
 // wrote its tiles out for nothing, 8 MB for a 1920x1080 depth surface). Whether anything will is known only at its end, and must be
 // told as it begins: guessed by what the last ones that began so did, and where the guess is wrong the instance is ended before the
 // write and another begun, that stores it.
+// `before`: barriers the caller has left to give (of what the draw samples), given with the surfaces' own in one call. (They may
+// wait behind what surface_from_guest records: it touches the surfaces drawn to, which the draw doesn't sample as they are.)
 void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool discard_target, bool discard_depth, uint32_t writes, LoadClear* clear = nullptr,
-                    uint64_t key = 0) {
+                    uint64_t key = 0, Barriers* before = nullptr) {
     const VkCommandBuffer cmd = r.cmd;
     const bool first_touch = target && !target->touched, depth_first_touch = depth && !depth->touched;
     if ((r.pass_unstored & writes) && r.rendering == target && r.rendering_depth == depth) {
@@ -3023,7 +3029,8 @@ void open_rendering(Renderer& r, SurfaceEntry* target, SurfaceEntry* depth, bool
         if (parts_timed()) ++g_frame_counts.passes_again;
     }
     if (first_touch || depth_first_touch || r.rendering != target || r.rendering_depth != depth) end_rendering(r);
-    Barriers barriers(cmd);
+    Barriers own(cmd);
+    Barriers& barriers = before ? *before : own;
     if (first_touch || depth_first_touch) {
         const Clock::time_point upload_start = Clock::now();
         if (first_touch) {
@@ -5405,6 +5412,9 @@ void renderer_draw(const Draw& d) {
     if (any_decoded || any_to_ready || first_touch || depth_first_touch || r.rendering != &target || r.rendering_depth != depth) end_rendering(r);
     // (At most 16 textures: one for each unit.)
     std::array<VkDescriptorImageInfo, 16> images;
+    // (What the draw samples made ready for it: given with the barriers of the surfaces it draws to, by open_rendering, which
+    // always follows where there are any, the rendering instance ended above. A tiler is stopped once a rendering instance.)
+    Barriers ready(cmd);
     const bool set_bound = reused && before.bound && r.bound.textures;  // (the very set the draw before was given)
     if (!set_bound) {
         for (size_t i = 0; i < uploads.size(); ++i) {
@@ -5438,12 +5448,11 @@ void renderer_draw(const Draw& d) {
                 // The surfaces' images into the texture's, a face (a layer) each.
                 if (!up.copy) continue;
                 // (One barrier before the faces' copies and one after.)
-                Barriers around(cmd);
-                around.add(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                ready.add(image.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 for (uint32_t k = 0; k < up.faces; ++k)
                     if (SurfaceEntry& from = *up.surfaces[k]; from.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
-                        move_surface(r, around, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                around.give();
+                        move_surface(r, ready, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                ready.give();
                 for (uint32_t k = 0; k < up.faces; ++k) {
                     SurfaceEntry& from = *up.surfaces[k];
                     if (r.scale > 1 || from.wide) {
@@ -5463,11 +5472,10 @@ void renderer_draw(const Draw& d) {
                         copy.extent = {up.texels.width, up.texels.height, 1};
                         vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                     }
-                    if (g_copy_surfaces && from.touched) move_surface(r, around, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    if (g_copy_surfaces && from.touched) move_surface(r, ready, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                     up.cached->copied[k] = &from, up.cached->copied_version[k] = from.version;
                 }
-                around.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                around.give();
+                ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 up.cached->pack_replaced = false;
                 continue;
             }
@@ -5510,22 +5518,19 @@ void renderer_draw(const Draw& d) {
             if (up.ahead) {
                 r.ahead.push_back({image.image, was, first_region, region_count});
             } else {
-                Barriers around(cmd);
-                around.add(image.image, was, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), around.give();
+                ready.add(image.image, was, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), ready.give();
                 vkCmdCopyBufferToImage(cmd, r.arena.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(region_count), levels);
-                around.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), around.give();
+                ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             }
             up.cached->pack_replaced = up.replacement != nullptr;
             g_stats.copied_bytes += texels.bytes;
         }
         // (After the copies: a surface may be sampled as it is by one unit and copied for another's cube map.)
         if (any_to_ready || any_decoded) {
-            Barriers sampled(cmd);
             for (Upload& up : uploads)
                 for (uint32_t face = 0; face < up.faces && up.direct; ++face)
                     if (SurfaceEntry& s = *up.surfaces[face]; s.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-                        move_surface(r, sampled, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            sampled.give();
+                        move_surface(r, ready, s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
     }
     lap(DrawStep::uploads);
@@ -5577,7 +5582,7 @@ void renderer_draw(const Draw& d) {
         return ((vs.key ^ std::rotl(fs.key, 23) ^ reinterpret_cast<uintptr_t>(depth)) * 0x9e3779b97f4a7c15ull) | 1;
     };
     if (r.rendering != &target || r.rendering_depth != depth || !target.touched || (depth && !depth->touched) || (r.pass_unstored & settled.writes))
-        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key());
+        open_rendering(r, &target, depth, false, false, settled.writes, nullptr, pass_key(), &ready);
     else r.pass_written |= settled.writes;
     // FSR 3's frame generation: the picture without the 2D, taken from the display surface before the first 2D draw on it
     // from the game's textures (the HUD) after the scene's end.

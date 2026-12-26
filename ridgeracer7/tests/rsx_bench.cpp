@@ -918,6 +918,14 @@ std::unordered_map<VkImageView, View> views;
 std::unordered_map<VkCommandBuffer, std::vector<std::function<void()>>> commands;
 uint64_t seen = 0;  // what the draws were given and sampled, and the pictures shown
 uint64_t copies = 0, barriers = 0, sampled = 0, cubes_drawn = 0;  // (the last: cube maps sampled whose image is drawn to)
+// Barrier calls and rendering instances recorded, and the instances begun after two calls or more with nothing copied, cleared
+// or drawn between them: those could have been one.
+uint64_t barrier_calls = 0, passes = 0, two_calls = 0;
+struct LastBarrier {
+    size_t end = SIZE_MAX;       // where in `commands` the command buffer's last barrier call ended
+    bool after_another = false;  // ...which came straight after one before
+};
+std::unordered_map<VkCommandBuffer, LastBarrier> last_barrier;
 const float* constants = nullptr;  // the vertex constants a draw is to be given now (null: not checked)
 View target, depth;  // of the rendering instance being done
 VkRect2D area{};
@@ -999,7 +1007,7 @@ void stub_images() {
             for (const SetTexture& t : textures)
                 if (t.view == v) qilin::rt::fatal("a view is destroyed that a texture set still holds");
     };
-    vkBeginCommandBuffer = [](VkCommandBuffer cmd, const VkCommandBufferBeginInfo*) { return model::commands[cmd].clear(), VK_SUCCESS; };
+    vkBeginCommandBuffer = [](VkCommandBuffer cmd, const VkCommandBufferBeginInfo*) { return model::commands[cmd].clear(), model::last_barrier.erase(cmd), VK_SUCCESS; };
     vkQueueSubmit = [](VkQueue, uint32_t count, const VkSubmitInfo* submits, VkFence) {
         rr7::renderer_vertices_converted();
         for (uint32_t n = 0; n < count; ++n)
@@ -1008,7 +1016,19 @@ void stub_images() {
         return VK_SUCCESS;
     };
     vkCmdPipelineBarrier2 = [](VkCommandBuffer cmd, const VkDependencyInfo* d) {
+        // (Barriers of one call are in no order among themselves: none may be of layers another is of.)
+        for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i)
+            for (uint32_t k = 0; k < i; ++k) {
+                const VkImageMemoryBarrier2 &a = d->pImageMemoryBarriers[i], &b = d->pImageMemoryBarriers[k];
+                const auto end = [](const VkImageSubresourceRange& r) { return r.layerCount == VK_REMAINING_ARRAY_LAYERS ? uint64_t{UINT32_MAX} : uint64_t{r.baseArrayLayer} + r.layerCount; };
+                if (a.image == b.image && a.subresourceRange.baseArrayLayer < end(b.subresourceRange) && b.subresourceRange.baseArrayLayer < end(a.subresourceRange))
+                    qilin::rt::fatal("one call has two barriers of the same image");
+            }
+        ++model::barrier_calls;
+        model::LastBarrier& last = model::last_barrier[cmd];
+        last.after_another = last.end == model::commands[cmd].size();
         for (uint32_t i = 0; i < d->imageMemoryBarrierCount; ++i) model::keep(cmd, [b = d->pImageMemoryBarriers[i]] { model::barrier(b); });
+        last.end = model::commands[cmd].size();
     };
     vkCmdClearColorImage = [](VkCommandBuffer cmd, VkImage image, VkImageLayout layout, const VkClearColorValue* value, uint32_t, const VkImageSubresourceRange* range) {
         model::keep(cmd, [=, v = *value, layer = range->baseArrayLayer] {
@@ -1068,7 +1088,8 @@ void stub_images() {
         });
     };
     vkCmdBeginRendering = [](VkCommandBuffer cmd, const VkRenderingInfo* info) {
-        note_stores(info);
+        note_stores(info), ++model::passes;
+        if (const model::LastBarrier& last = model::last_barrier[cmd]; last.after_another && last.end == model::commands[cmd].size()) ++model::two_calls;
         const VkRenderingAttachmentInfo colour = info->colorAttachmentCount ? info->pColorAttachments[0] : VkRenderingAttachmentInfo{};
         const VkRenderingAttachmentInfo depth = info->pDepthAttachment ? *info->pDepthAttachment : VkRenderingAttachmentInfo{};
         const VkRenderingAttachmentInfo stencil = info->pStencilAttachment ? *info->pStencilAttachment : VkRenderingAttachmentInfo{};
@@ -2202,10 +2223,12 @@ bool verify_surfaces(rr7::RsxState& state) {
     struct Result {
         uint64_t seen, memory, copies, barriers, sampled, cubes;
         unsigned shown, between;
+        uint64_t barrier_calls, passes, two_calls;
     };
     const auto run = [&](uint32_t number, bool copy) {
         rr7::renderer_set_copy_surfaces(copy);
         model::seen = 1, model::copies = model::barriers = model::sampled = model::cubes_drawn = 0, shown = between = 0;
+        model::barrier_calls = model::passes = model::two_calls = 0;
         const Source a{kA, kSide}, b{kB, kSide}, corner{kA, kSide / 2}, cube{kFaces, kSide, true}, face{kFaces + 2 * kBytes, kSide};
         const uint32_t grown = kGrown + number * 0x8000;
         for (uint32_t frame = 0; frame < 6; ++frame) {
@@ -2254,7 +2277,8 @@ bool verify_surfaces(rr7::RsxState& state) {
         rr7::renderer_flush("the end");
         rr7::renderer_guest_access(rr7::kRsxLocal + kArea, kEnd - kArea);
         const uint8_t* const memory = rr7::guest_memory() + rr7::kRsxLocal;
-        return Result{model::seen, model::mix_bytes(model::mix_bytes(1, memory + kArea, kGrown - kArea), memory + grown, kBytes), model::copies, model::barriers, model::sampled, model::cubes_drawn, shown, between};
+        return Result{model::seen, model::mix_bytes(model::mix_bytes(1, memory + kArea, kGrown - kArea), memory + grown, kBytes), model::copies, model::barriers, model::sampled, model::cubes_drawn, shown, between,
+                      model::barrier_calls, model::passes, model::two_calls};
     };
     // Constants written before most draws, now the same and now not, in and out of what the next draw's program reads: each draw
     // given the game's, and a block used again where it holds them.
@@ -2279,10 +2303,13 @@ bool verify_surfaces(rr7::RsxState& state) {
         std::printf("surfaces %s: %llu textures sampled, digest %016llx, guest memory %016llx; %llu image copies, %llu image barriers, %llu cube maps sampled as they are; %u pictures shown, %u of them between\n",
                     one == &copied ? "copied" : "sampled", static_cast<unsigned long long>(r.sampled), static_cast<unsigned long long>(r.seen), static_cast<unsigned long long>(r.memory),
                     static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.barriers), static_cast<unsigned long long>(r.cubes), r.shown, r.between);
+        std::printf("  %llu barrier calls for %llu rendering instances, %llu of which follow two calls or more in a row\n", static_cast<unsigned long long>(r.barrier_calls),
+                    static_cast<unsigned long long>(r.passes), static_cast<unsigned long long>(r.two_calls));
     }
     for (const Result* r : {&copied, &again})
         if (r->seen != as_they_are.seen || r->memory != as_they_are.memory || r->sampled != as_they_are.sampled || r->shown != as_they_are.shown)
             return std::fprintf(stderr, "surfaces sampled as they are and copied don't draw the same\n"), false;
+    if (std::getenv("RR7_FRAME_TIMES")) std::printf("Vulkan calls of all that: %s\n", rr7::renderer_vulkan_calls(1).c_str());
     // Rendering instances that leave an attachment unwritten: not stored once enough have; and where one that began so is written
     // after all, stored all the same (note_stores and check_stored stop a write to one that isn't).
     const auto passes = [&](uint32_t rounds, bool write_late) {
@@ -2307,6 +2334,7 @@ bool verify_surfaces(rr7::RsxState& state) {
     std::printf("rendering instances with an attachment not stored: %llu of 40 that leave one unwritten, %llu of 40 that write it after all, %llu of 40 after those\n",
                 static_cast<unsigned long long>(unwritten), static_cast<unsigned long long>(late), static_cast<unsigned long long>(after));
     if (unwritten != 24 || late != 2 || after != 0) return std::fprintf(stderr, "unwritten attachments are not left unstored as they should be\n"), false;
+    if (as_they_are.two_calls || again.two_calls) return std::fprintf(stderr, "a rendering instance's barriers are given in more than one call\n"), false;
     if (!as_they_are.between) return std::fprintf(stderr, "no interpolated frame was drawn\n"), false;
     if (!as_they_are.cubes || copied.cubes) return std::fprintf(stderr, "cube maps drawn were%s sampled without a copy\n", copied.cubes ? "" : " never"), false;
     if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;

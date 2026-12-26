@@ -79,7 +79,9 @@ public:
     // Whether the load folder has a replacement for this name; the replacement, once it has been read (else null, and
     // it is asked for, once).
     bool has(const PackName& name) const { return index_.contains(name); }
-    bool ready(const PackName& name) const { return ready_.contains(name); }
+    // (Also of one let go for room before it was ever drawn, until it is asked for again: a texture waiting for it is then
+    // looked at again, which asks. It waited for good.)
+    bool ready(const PackName& name) const { return ready_.contains(name) || (!missed_.empty() && missed_.contains(name)); }
     const PackImage* replacement(const PackName& name, bool mipmapped);
     // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
     bool want_dump(const PackName& name) const { return !dump_.empty() && !dumped_.contains(name); }
@@ -134,11 +136,15 @@ private:
     struct Ready {
         PackName name;
         std::unique_ptr<PackImage> image;
+        bool drawn = false;  // replacement() has given it
     };
     std::list<Ready> ready_order_;  // least recently used first
     std::unordered_map<PackName, std::list<Ready>::iterator, PackNameHash> ready_;
     size_t held_bytes_ = 0, budget_ = pack_budget();
     void keep_within_budget();
+    // Images let go, for a worker to free: 22 MB given back to the system took the frame 0.9 ms.
+    void free_later(std::vector<std::unique_ptr<PackImage>> images);
+    Names missed_;  // replacements read and let go for room before they were drawn (ready)
     std::atomic<uint32_t> most_side_{0};
     Names requested_, dumped_, dropped_;  // (dropped_: under asked_m_, as dump() is)
     std::atomic<size_t> dropped_count_{0};
@@ -170,6 +176,7 @@ private:
         std::unique_ptr<PackImage> image;  // (null: the file couldn't be used)
     };
     std::vector<Loaded> done_;
+    std::vector<std::unique_ptr<PackImage>> spent_;  // (free_later's)
     std::optional<ScanRequest> scan_request_;
     std::optional<ScanResult> scan_result_;
     std::atomic<bool> has_results_{false};  // results themselves are still moved under m_

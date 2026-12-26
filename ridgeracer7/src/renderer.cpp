@@ -151,9 +151,17 @@ struct SurfaceEntry {
 };
 
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
-inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 8;
+// (Chosen kEvictedPerLook at a time, kLookFlushes flushes apart, as choosing goes through every texture and set kept.)
+inline constexpr size_t kMostTextures = 1024, kEvictedPerFlush = 4, kEvictedPerLook = 32;
+inline constexpr uint64_t kLookFlushes = 8;
+static_assert(kEvictedPerLook <= kEvictedPerFlush * kLookFlushes);  // (one look's are destroyed by the next)
 // The runs of vertices known (kept or not) past which those long unused are forgotten, at most kForgottenPerFlush at a flush.
 inline constexpr size_t kMostKnownRuns = 16384, kForgottenPerFlush = 256;
+// Of the maps of runs, the buckets looked at in a flush: always, for those whose bytes were written over and that no draw has
+// had for long (the course before's), and past that many runs or without room for another, for all long unused.
+inline constexpr size_t kBucketsPerFlush = 32, kBucketsWhenFull = 512;
+// Batches after which a texture, a set or a run no draw has had is long unused (and in no batch in flight).
+inline constexpr uint64_t kLongUnused = 300;
 // Flushes until a cache is gone through again for what is long unused, where the last look found all there was.
 inline constexpr uint64_t kScanFlushes = 32;
 // Times a cube map's six surfaces are made the layers of one image, at most (group_cube).
@@ -167,7 +175,9 @@ struct Watch {
     uint64_t watch_from = 0, watch_to = 0;  // those pages, by number (address / page size)
     uint64_t watch_batch = 0;               // the batch it was last watched from (changed with g_watch_mutex)
     uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
-    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
+    std::atomic<uint32_t> watch_faults{0};  // writes that found it watched (only ever more: KeptRun::faults)
+    std::atomic<uint32_t> short_watches{0};  // those in turn that came within kWrittenSoon batches of its being watched
+    std::atomic<uint64_t> last_fault{0};     // the batch of the last
     uint32_t address = 0;                   // its guest bytes [address, address + bytes) (0: not looked at yet)
     uint64_t bytes = 0;
     uint64_t checked = UINT64_MAX;          // the batch its bytes were last found as it holds them in (read, hashed or watched)
@@ -209,8 +219,11 @@ inline constexpr uint32_t kMostQuickDumps = 8;
 // 12 GB/s; at 6 GB/s when the cube map's faces were written back and read again). Most of it never changes. So a texture
 // whose bytes hashed the same at kUnchangedToWatch uses in a row has its guest pages made read-only (guest_protect_writes),
 // and isn't hashed while they stay so. A write there, by any thread, faults: renderer_fault marks every texture on the page
-// changed (hashed again at its next use) and makes the page writable. A texture written kMostWatchFaults times while
-// watched (the game rewrites it, or something else shares its pages) is not watched again. Pages of a surface still to be
+// changed (hashed again at its next use) and makes the page writable. A texture written kMostWatchFaults times in
+// turn within kWrittenSoon batches of being watched (the game rewrites it, or something else shares its pages) is not watched
+// for kWrittenLately batches. (A watch that held longer has saved far more than its fault cost, and begins the count again;
+// nor is it ever for good: each loading, of a race or a menu, writes over the last one's data, and after four of them all that
+// was drawn from there was hashed at every frame for the rest of the session.) Pages of a surface still to be
 // written back are never watched (they are unreadable; and the GPU's picture will be written there): a surface becoming
 // pending unwatches its pages first, as does host code about to write guest memory (renderer_guest_access).
 //
@@ -222,6 +235,10 @@ inline constexpr uint32_t kMostQuickDumps = 8;
 constexpr uint32_t kUnchangedToWatch = 2, kMostWatchFaults = 4;
 // A write so few batches after its page was watched tells of memory the game keeps writing; that is believed for so many.
 constexpr uint64_t kWrittenSoon = 64, kWrittenLately = 4096;
+// Whether a texture or run may be watched (again) in batch `now`.
+bool worth_watching(const Watch& w, uint64_t now) {
+    return w.short_watches.load(std::memory_order_relaxed) < kMostWatchFaults || now - w.last_fault.load(std::memory_order_relaxed) > kWrittenLately;
+}
 std::mutex g_watch_mutex;  // (taken after g_pending_mutex, never before)
 // The read-only pages, by number, and what watches each: a list a page, its nodes in one array. (A map of vectors before: two
 // allocations a page, four thousand pages in a scene's first frames.) With g_watch_mutex, but for lately_written.
@@ -350,10 +367,11 @@ void unwatch_bytes(uint64_t from, uint64_t to) {
 }
 
 // A texture or run no longer watched: off its pages (each writable again once nothing watches it). The RSX's thread.
-void unwatch(Watch& t) {
+// (`seen`: a RunSeen may name it. One long unused is in none, and what they name is still watched.)
+void unwatch(Watch& t, bool seen = true) {
     if (!t.registered) return;
     const std::lock_guard lock(g_watch_mutex);
-    if (t.watched.exchange(false, std::memory_order_acq_rel)) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
+    if (t.watched.exchange(false, std::memory_order_acq_rel) && seen) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
     t.registered = false;
     // (Runs of consecutive pages made writable at once: a call into the system a page, a 1 MB texture let go was 256.)
     PageRuns writable([](uint64_t a, uint64_t b) { guest_protect(a, b, true); });
@@ -415,8 +433,12 @@ bool watch_fault(uint64_t page_number) {
     bool soon = false;
     g_watched_pages.each(page_number, [&](Watch& t) {
         t.watch_faults.fetch_add(1, std::memory_order_relaxed);
+        const bool at_once = now - t.watch_batch <= kWrittenSoon;
+        if (at_once) t.short_watches.fetch_add(1, std::memory_order_relaxed);
+        else t.short_watches.store(0, std::memory_order_relaxed);
+        t.last_fault.store(now, std::memory_order_relaxed);
         from = std::min(from, t.watch_from), to = std::max(to, t.watch_to);
-        soon = soon || now - t.watch_batch <= kWrittenSoon;
+        soon = soon || at_once;
     });
     if (soon) g_watched_pages.note_written(page_number, now);
     release_pages(from, to);
@@ -1082,6 +1104,12 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<RetiredTexture> retired_textures;
+    // Textures' images let go as long unused (in no batch in flight, nor any set), destroyed a few at a flush.
+    struct EvictedImage {
+        host::Image image;
+        TexturePool::Slot slot;
+    };
+    std::vector<EvictedImage> evicted_images;
     // Textures decoded in the batch being recorded to dump (texture_packs.hpp), at their places in its arena.
     struct PendingDump {
         VkDeviceSize at;
@@ -1163,7 +1191,8 @@ struct Renderer {
         uint64_t batch;
     };
     std::vector<Freed> kept_freed;
-    uint64_t next_evict = 0, next_set_scan = 0, next_run_scan = 0;  // the flush each cache may be gone through again at
+    uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
+    size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
     bool kept_full = false;  // a run found no room in the batch being recorded
     std::vector<SurfaceEntry*> touched;     // the surfaces it draws to
     std::vector<SurfaceEntry*> relaid;      // the surfaces whose layout it changes (SurfaceEntry::layout)
@@ -1813,8 +1842,19 @@ VkFormat texel_format(const TextureLayout& t) {
     return VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+// The images of textures let go, at most `most` of them, destroyed and their places free again.
+void destroy_evicted(Renderer& r, size_t most) {
+    for (; most && !r.evicted_images.empty(); --most) {
+        Renderer::EvictedImage& e = r.evicted_images.back();
+        e.image.destroy(*r.gpu);  // (its memory, if a block's, isn't the image's to free)
+        r.texture_pool.release(e.slot);
+        r.evicted_images.pop_back();
+    }
+}
+
 // The pools' blocks nothing is in, let go where memory is short (the RSX's thread only).
 void let_go_of_spares(Renderer& r) {
+    destroy_evicted(r, SIZE_MAX);
     r.texture_pool.let_go(*r.gpu);
     r.surface_pool.let_go(*r.gpu);
 }
@@ -2293,7 +2333,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     }
     if (const char* copy = std::getenv("RR7_COPY_SURFACES"); copy && *copy && *copy != '0') g_copy_surfaces = true;
     if (g_copy_surfaces) qilin::rt::log("renderer: surfaces sampled are copied, and made ready to copy at each flush (RR7_COPY_SURFACES)");
-    r->kept_runs.reserve(kMostKnownRuns / 2), r->kept_lists.reserve(kMostKnownRuns / 8);  // (not grown, and gone through whole, in a scene's first frame)
+    r->kept_runs.reserve(kMostKnownRuns + kMostKnownRuns / 8), r->kept_lists.reserve(kMostKnownRuns / 4);  // (not grown, and gone through whole, in a scene's first frame)
     g_renderer = r;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
     if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
@@ -3245,7 +3285,7 @@ void watch_waiting(Renderer& r) {
 }
 // Whether what is read from these guest bytes for the first time, or anew, is to be watched from now on without being hashed.
 bool watch_at_sight(const Renderer& r, const Watch& w, uint32_t address, uint64_t bytes) {
-    if (!write_watch() || w.watch_faults.load(std::memory_order_relaxed) >= kMostWatchFaults) return false;
+    if (!write_watch() || !worth_watching(w, r.flushes)) return false;
     const uint64_t page = guest_page_size();
     return !g_watched_pages.lately_written(address / page, (address + bytes + page - 1) / page, r.flushes);
 }
@@ -3262,7 +3302,7 @@ void stop_watching(Renderer& r, KeptRun& k, Watching& how) {
 bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, Watching& how) {
     unwatch(k);
     const bool seen = k.hashed && k.bytes == bytes && k.address == address;
-    if (write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && k.watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults) {
+    if (write_watch() && seen && k.unchanged + 1 >= kUnchangedToWatch && worth_watching(k, r.flushes)) {
         how = r.recording ? Watching::waiting : Watching::now;
         if (r.recording) r.to_watch.push_back({address, &k});
         else watch_pages(k, address, bytes);
@@ -3277,6 +3317,15 @@ bool run_unchanged(Renderer& r, KeptRun& k, uint32_t address, uint64_t bytes, Wa
     stop_watching(r, k, how);
     drop_kept(r, k);
     return false;
+}
+// A run or list known from before, its bytes written over since and in no draw for long (the last race's, where this one's data
+// was loaded): as if never seen, so that it is watched and kept at sight. (Hashed, found changed, converted into the arena, and
+// all that again a frame later before it was kept, every race on a course after the first began with three such frames.)
+void begin_anew(Renderer& r, KeptRun& k) {
+    if (!k.bytes || k.watched.load(std::memory_order_acquire) || r.flushes - k.used <= kLongUnused) return;
+    unwatch(k, false);
+    drop_kept(r, k);
+    k.bytes = 0, k.hashed = false, k.unchanged = 0;
 }
 // A frame's runs come in the order of the frame before, thousands of them each in a place of its own: the one drawn a few
 // runs on is asked for from memory ahead, or every one was waited for.
@@ -3315,6 +3364,7 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     if (const size_t ahead = r.runs_cursor + kRunsAhead; ahead < r.runs_before.size() && r.runs_before[ahead].unwatched != unwatched) ask_ahead(r.runs_before[ahead].run);
     Renderer::RunSeen& now = r.runs_now.emplace_back(Renderer::RunSeen{.key = key, .run = found});
     KeptRun& k = *found;
+    begin_anew(r, k);
     now.used = k.used = r.flushes;
     const bool watched = k.watched.load(std::memory_order_acquire);
     // (Looked at in this batch counts only with no write found since: the game may write there again once get is past the draws
@@ -3387,6 +3437,7 @@ const KeptList* give_list(Renderer& r, const KeptIndices& k) {
 // (`list` was read from guest memory before the hash taken here, and after the one it equals: it is of the bytes hashed.)
 const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, std::span<const uint32_t> list, VkIndexType type) {
     KeptIndices& k = list_record(r, d.index_array);
+    begin_anew(r, k);
     k.used = r.flushes;
     if (std::exchange(k.changed, false) || k.block >= 0 || r.flushes < k.retry) return nullptr;
     const uint32_t bytes_each = type == VK_INDEX_TYPE_UINT16 ? 2 : 4;
@@ -3421,6 +3472,31 @@ const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, 
         g_stats.copied_bytes += size;
     }
     return give_list(r, k);
+}
+
+// The runs or lists long unused in the next few buckets of their map, forgotten: those nothing watches any more (their bytes
+// were written over: what was kept of them can't be drawn again), and when `full` the others too. (runs_before and lists_before
+// name none of them: a run's `used` is at most kUsedNotedBatches behind its last draw. When the runs were many, the whole map
+// was gone through for them, at every flush while there were more to forget, and both those lists were given up each time.)
+template <typename Map>
+void forget_runs(Renderer& r, Map& kept, size_t& hand, bool full) {
+    static_assert(kLongUnused > 2 * kUsedNotedBatches);
+    if (kept.empty()) return;
+    static std::vector<typename Map::key_type> gone;  // (kept between flushes: the RSX's thread)
+    gone.clear();
+    const size_t buckets = kept.bucket_count();
+    for (size_t n = std::min(buckets, full ? kBucketsWhenFull : kBucketsPerFlush); n && gone.size() < kForgottenPerFlush; --n) {
+        if (hand >= buckets) hand = 0;  // (or the map has grown: the hand goes on somewhere else in it)
+        for (auto it = kept.begin(hand); it != kept.end(hand); ++it)
+            if (r.flushes - it->second.used > kLongUnused && (full || !it->second.watched.load(std::memory_order_acquire))) gone.push_back(it->first);
+        ++hand;
+    }
+    for (const auto& key : gone) {
+        const auto it = kept.find(key);
+        unwatch(it->second, false);
+        drop_kept(r, it->second);
+        kept.erase(it);
+    }
 }
 
 // Waits for a batch in flight: its fence, and its GPU times (renderer_report).
@@ -3506,6 +3582,7 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
             return true;
         }
     KeptIndices& k = list_record(r, array);
+    begin_anew(r, k);
     k.used = r.flushes, k.changed = false;
     if (k.block < 0) return false;
     // Good while its pages are watched, or where this batch has hashed it with no write found since. (Before a batch has
@@ -3663,33 +3740,41 @@ void renderer_flush(const char* why) {
     // the longest unused first, a few a flush. (All of them at once, when new scenery took the cache past its size, was
     // a 232 ms flush: hundreds of images' memory freed and their pages' watches undone, a system call a page.)
     // (Where a look finds fewer to let go than it could, the next is kScanFlushes flushes later: past its size with nothing
-    // unused, the cache was gone through whole, a thousand entries and more, at every flush.)
+    // unused, the cache was gone through whole, a thousand entries and more, at every flush. And a look chooses for the
+    // flushes until the next: a second race's thousand new textures had every flush of its first seconds go through all
+    // textures and all sets for eight.)
+    if (!r.evicted_images.empty()) {
+        const Clock::time_point evict_start = Clock::now();
+        destroy_evicted(r, kEvictedPerFlush);
+        g_stats.evict_ns += since(evict_start);
+    }
     if (r.textures.size() > kMostTextures && r.flushes >= r.next_evict) {
         const Clock::time_point evict_start = Clock::now();
         using Entry = std::pair<uint64_t, decltype(r.textures)::iterator>;  // (batches unused, the texture)
         static std::vector<Entry> unused;  // (kept between flushes: the RSX's thread)
         unused.clear();
         for (auto it = r.textures.begin(); it != r.textures.end(); ++it)
-            if (r.flushes - it->second.used > 300) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
-        const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerFlush});
+            if (r.flushes - it->second.used > kLongUnused) unused.emplace_back(r.flushes - it->second.used, it);  // (unsigned: never used counts as long unused)
+        const size_t n = std::min({unused.size(), r.textures.size() - kMostTextures, kEvictedPerLook});
         std::ranges::partial_sort(unused, unused.begin() + static_cast<std::ptrdiff_t>(n), std::ranges::greater{}, &Entry::first);
         static std::vector<VkImageView> gone;
         gone.clear();
         for (size_t i = 0; i < n; ++i) {
-            unwatch(unused[i].second->second);
-            gone.push_back(unused[i].second->second.image.view);
-            unused[i].second->second.image.destroy(gpu);  // (its memory, if a block's, isn't the image's to free)
-            r.texture_pool.release(unused[i].second->second.slot);
+            CachedTexture& t = unused[i].second->second;
+            unwatch(t, false);
+            if (t.image.view) gone.push_back(t.image.view);
+            r.evicted_images.push_back({std::move(t.image), t.slot});
             r.textures.erase(unused[i].second);  // (the others' iterators stay good)
         }
-        if (n < kEvictedPerFlush) r.next_evict = r.flushes + kScanFlushes;
+        r.next_evict = r.flushes + (n < kEvictedPerLook ? kScanFlushes : kLookFlushes);
         r.last_textures = {};
         // (The kept texture sets that held them go too: unbound as long, so in no batch in flight.)
-        if (n)
+        std::ranges::sort(gone);
+        if (!gone.empty())
             std::erase_if(r.lasting_sets, [&](const auto& entry) {
                 const TextureSetKey& k = entry.first;
                 for (uint32_t i = 0; i < k.count; ++i)
-                    if (std::ranges::find(gone, k.views[i]) != gone.end()) {
+                    if (std::ranges::binary_search(gone, k.views[i])) {
                         vkFreeDescriptorSets(gpu.device, r.lasting_pool, 1, &entry.second.set);
                         return true;
                     }
@@ -3701,7 +3786,7 @@ void renderer_flush(const char* why) {
     if (r.lasting_sets.size() > kLastingSets - kLastingSets / 8 && r.flushes >= r.next_set_scan) {
         size_t n = 0;
         std::erase_if(r.lasting_sets, [&](const auto& entry) {
-            if (n >= 256 || r.flushes - entry.second.used <= 300) return false;
+            if (n >= 256 || r.flushes - entry.second.used <= kLongUnused) return false;
             vkFreeDescriptorSets(gpu.device, r.lasting_pool, 1, &entry.second.set);
             ++n;
             return true;
@@ -3721,24 +3806,9 @@ void renderer_flush(const char* why) {
     r.runs_now.clear(), r.runs_cursor = 0;
     std::swap(r.lists_before, r.lists_now);
     r.lists_now.clear(), r.lists_cursor = 0, r.list_found = nullptr;
-    if ((r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns) && r.flushes >= r.next_run_scan) {
-        r.runs_before.clear(), r.lists_before.clear();  // (they may name some forgotten here)
-        size_t n = 0;
-        const auto forget = [&](auto& kept) {
-            for (auto it = kept.begin(); it != kept.end() && n < kForgottenPerFlush;) {
-                if (r.flushes - it->second.used <= 300) {
-                    ++it;
-                    continue;
-                }
-                unwatch(it->second);
-                drop_kept(r, it->second);
-                it = kept.erase(it), ++n;
-            }
-        };
-        forget(r.kept_runs), forget(r.kept_lists);
-        r.kept_full = false;
-        if (n < kForgottenPerFlush) r.next_run_scan = r.flushes + kScanFlushes;
-    }
+    const bool full = r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
+    forget_runs(r, r.kept_runs, r.runs_hand, full), forget_runs(r, r.kept_lists, r.lists_hand, full);
+    r.kept_full = false;
     // The pipelines to disk once the game has made none for three seconds (on the cache's worker thread).
     if (const uint64_t made = r.cache.counts().drawing; made != r.pipelines_seen) r.pipelines_seen = made, r.pipelines_grew = Clock::now();
     else if (r.cache.made_since_save() && Clock::now() - r.pipelines_grew > std::chrono::seconds(3)) r.cache.save(false);
@@ -5060,7 +5130,7 @@ void renderer_draw(const Draw& d) {
                 mark_checked(r, *up.cached);
                 add_draw_stat(g_stats.watched_bytes, bytes);
             } else if (const uint64_t film = up.cached->image.image && up.cached->checked != r.flushes &&
-                                                 up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults
+                                                 worth_watching(*up.cached, r.flushes)
                                              ? film_picture_over(t.address, bytes, up.cached->film_seen)
                                              : 0) {
                 // A film's plane the decoder has written since: changed, without hashing it. Watched at once (before it is
@@ -5077,14 +5147,16 @@ void renderer_draw(const Draw& d) {
                 unwatch(*up.cached);  // (if it was: written since)
                 up.cached->film_seen = g_film_number.load(std::memory_order_acquire);  // (pictures before are in the bytes hashed)
                 // (New: watched with the batch's too, and hashed by the worker that decodes it, for when something is written there.)
-                up.unhashed = !up.cached->image.image && !up.cached->hash && !r.packs.active() && watch_at_sight(r, *up.cached, t.address, bytes);
+                // (Likewise one in no draw for long and written over since: another race's, loaded where the last one's was.)
+                const bool anew = up.cached->image.image ? r.flushes - up.cached->used > kLongUnused && !up.cached->pack_replaced && up.cached->shadow.empty() : !up.cached->hash;
+                up.unhashed = anew && !r.packs.active() && watch_at_sight(r, *up.cached, t.address, bytes);
                 // Watched if this hash finds it unchanged once more (watch_waiting).
                 const bool may_watch = write_watch() && up.cached->image.image && up.cached->unchanged + 1 >= kUnchangedToWatch &&
-                                       up.cached->watch_faults.load(std::memory_order_relaxed) < kMostWatchFaults;
+                                       worth_watching(*up.cached, r.flushes);
                 const Clock::time_point hash_start = timed_now();
                 const uint64_t hash = up.unhashed ? 0 : hash_bytes(guest_memory() + t.address, bytes);
                 if (!up.unhashed) add_draw_stat(g_stats.hash_ns, timed_since(hash_start)), add_draw_stat(g_stats.hash_bytes, bytes);
-                up.decode = !up.cached->image.image || up.cached->hash != hash;
+                up.decode = up.unhashed || !up.cached->image.image || up.cached->hash != hash;
                 up.changed = up.cached->image.image && up.decode;
                 if (up.decode) up.cached->copied = {};
                 up.cached->unchanged = up.decode ? 0 : up.cached->unchanged + 1;

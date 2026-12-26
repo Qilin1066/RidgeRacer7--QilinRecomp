@@ -1864,6 +1864,7 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
 constexpr uint32_t kColdScenes = 5, kColdBase = 32u << 20, kColdScene = 40u << 20, kColdDepth = kColdBase + kColdScenes * kColdScene, kColdBytes = kColdDepth + (12u << 20);
 constexpr uint32_t kColdDraws = 1000, kColdVertices = 640, kColdIndices = 768, kColdTextures = 100;
 constexpr uint32_t kColdIndicesAt = 22u << 20, kColdTexturesAt = 24u << 20, kColdSurfaceAt = 28u << 20;  // in a scene's memory
+uint32_t g_cold_shift = 0;  // (--session: bytes the scenes' textures are moved up, so that they are others)
 uint32_t cold_scene(uint32_t scene) { return kColdBase + scene * kColdScene; }
 
 // (The scene's `draws` draws from `first`, all of them `times` over.)
@@ -1886,7 +1887,7 @@ uint32_t cold_commands(uint32_t scene, uint32_t draws, uint32_t first = 0, uint3
         for (uint32_t i = 0; i < 16; ++i) matrix[i] = f(static_cast<float>(d) + static_cast<float>(i) * 0.25f);
         s.method(0x1efc, {0}), s.run(0x1f00, matrix);
         for (uint32_t u = 0; u < 2; ++u) {
-            s.method(0x1a00 + 32 * u, {at + kColdTexturesAt + (d / 5 * 3 + u * 41) % kColdTextures * 32768, 1u | 2u << 4 | 0x86u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+            s.method(0x1a00 + 32 * u, {at + kColdTexturesAt + (d / 5 * 3 + u * 41) % kColdTextures * 32768 + g_cold_shift, 1u | 2u << 4 | 0x86u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
                                        256u << 16 | 256u, 0});
             s.method(0x1840 + 4 * u, {1u << 20});
         }
@@ -1901,16 +1902,16 @@ uint32_t cold_commands(uint32_t scene, uint32_t draws, uint32_t first = 0, uint3
     for (size_t i = 0; i < s.words.size(); ++i) put_be32(rr7::guest_memory() + kIo + 4 * i, s.words[i]);
     return static_cast<uint32_t>(s.words.size() * 4);
 }
-void cold_fill(uint32_t scene) {
+void cold_fill(uint32_t scene, uint32_t contents) {
     uint8_t* const m = rr7::guest_memory() + rr7::kRsxLocal + cold_scene(scene);
     for (uint32_t v = 0; v < kColdDraws * kColdVertices; ++v)
-        for (uint32_t w = 0; w < kVertexStride / 4; ++w) put_be32(m + size_t{v} * kVertexStride + 4 * w, w == 3 ? v * 2654435761u : f(static_cast<float>(v % 8192 + w + scene)));
+        for (uint32_t w = 0; w < kVertexStride / 4; ++w) put_be32(m + size_t{v} * kVertexStride + 4 * w, w == 3 ? v * 2654435761u : f(static_cast<float>(v % 8192 + w + contents)));
     for (uint32_t d = 0; d < kColdDraws; ++d)
         for (uint32_t i = 0; i < kColdIndices; ++i) {
             const uint32_t index = (i * 37 + d) % kColdVertices;
             m[kColdIndicesAt + d * 2048 + 2 * i] = static_cast<uint8_t>(index >> 8), m[kColdIndicesAt + d * 2048 + 2 * i + 1] = static_cast<uint8_t>(index);
         }
-    for (uint32_t i = 0; i < kColdTextures * 32768; ++i) m[kColdTexturesAt + i] = static_cast<uint8_t>((i + scene) * 2654435761u >> 24);
+    for (uint32_t i = 0; i < kColdTextures * 32768; ++i) m[kColdTexturesAt + i] = static_cast<uint8_t>((i + contents) * 2654435761u >> 24);
     std::memset(m + kColdSurfaceAt, 0, 8192 * 1080);
 }
 // The processor time of this thread and of the whole process, in microseconds (Windows: in cycles, as its times go by 15.6 ms).
@@ -1938,7 +1939,7 @@ std::array<double, 2> processor_time() {
 #endif
 }
 bool verify_cold(rr7::RsxState& s) {
-    for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene);
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene, scene);
     Acts acts;
     acts.s = &s;
     // What is written over: by the game between two frames, on pages found protected only through the fault its write would
@@ -2004,6 +2005,88 @@ bool verify_cold(rr7::RsxState& s) {
     constexpr uint64_t kExpectedAgain = 0x913a2d98e6b96dcf;
     if (g_digest != kExpectedAgain) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpectedAgain));
     return g_digest == kExpectedAgain;
+}
+// A long session (--session): the same course raced ten times, its data loaded over the last race's each time, then five
+// courses in turn, three times, each time with other textures (1,500 in all, and 20,000 runs of vertices and lists). What is drawn must be what guest memory holds, and the last race must be read from guest memory as
+// little as the first (after four loadings nothing was watched any more, and every frame hashed all it drew).
+bool verify_session(rr7::RsxState& s) {
+    Acts acts;
+    acts.s = &s;
+    const auto load = [&](uint32_t scene, uint32_t contents) {  // (its writes to protected pages faulting, as the game's do)
+        const uint64_t page = rr7::guest_page_size(), from = rr7::kRsxLocal + cold_scene(scene);
+        for (uint64_t at = from; at < from + kColdScene; at += page)
+            if (rr7::page_state(at / page)) rr7::renderer_fault(static_cast<uint32_t>(at));
+        cold_fill(scene, contents);
+    };
+    const auto pass_time = [&](uint32_t frames) {  // (a small picture, of memory nothing else uses)
+        const bool digesting = std::exchange(g_digesting, false);
+        const uint32_t bytes = cold_commands(kColdScenes - 1, 1, kColdDraws - 1);
+        for (uint32_t i = 0; i < frames; ++i) run_frame(s, acts, bytes);
+        g_digesting = digesting;
+    };
+    constexpr uint32_t kDrawn = 150, kRaces = 10, kFrames = 6;
+    load(kColdScenes - 1, 0);
+    std::array<std::array<uint64_t, kFrames>, kRaces> hashed{};
+    for (uint32_t race = 0; race < kRaces; ++race) {
+        load(0, race / 2);  // (every other time what is there already)
+        const uint32_t bytes = cold_commands(0, kDrawn);
+        for (uint32_t frame = 0; frame < kFrames; ++frame) {
+            const uint64_t before = rr7::renderer_times().hash_bytes;
+            run_frame(s, acts, bytes);
+            hashed[race][frame] = rr7::renderer_times().hash_bytes - before;
+        }
+        pass_time(race % 3 == 2 ? 1100 : 100);  // (a race, or a page of the menus)
+    }
+    for (uint32_t race = 0; race < kRaces; ++race) {
+        std::printf("  race %2u: KB hashed at its frames", race + 1);
+        for (const uint64_t n : hashed[race]) std::printf(" %6llu", static_cast<unsigned long long>(n >> 10));
+        std::printf("\n");
+    }
+    double worst = 0;
+    for (uint32_t turn = 0; turn < 3; ++turn)
+        for (uint32_t scene = 0; scene < kColdScenes; ++scene) {
+            load(scene, 10 + turn), g_cold_shift = turn * 4096;
+            const uint32_t bytes = cold_commands(scene, kColdDraws);
+            for (uint32_t frame = 0; frame < 3; ++frame) run_frame(s, acts, bytes);
+            const bool digesting = std::exchange(g_digesting, false);
+            for (uint32_t frame = 0; frame < 12; ++frame) {
+                const Clock::time_point start = Clock::now();
+                run_frame(s, acts, bytes);
+                worst = std::max(worst, std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+            }
+            g_digesting = digesting;
+            pass_time(350);
+        }
+    std::printf("a long session: digest %016llx; the longest of its courses' later frames %.2f ms\n", static_cast<unsigned long long>(g_digest), worst);
+    // (What RR7_KEEP_VERTICES=0 with RR7_HASH_TEXTURES=1 gives.)
+    constexpr uint64_t kExpected = 0x550deffee3420cec;
+    if (g_digest != kExpected) return std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected)), false;
+    const uint64_t evicted = rr7::renderer_times().evicted;
+    std::printf("%llu textures let go\n", static_cast<unsigned long long>(evicted));
+    if (evicted == 0) return std::printf("wrong: no texture was let go\n"), false;
+    if (std::getenv("RR7_HASH_TEXTURES") || std::getenv("RR7_KEEP_VERTICES")) return true;
+    for (const auto& race : hashed)
+        if (race.back() > hashed.front().back() + (64u << 10)) return std::printf("wrong: a race still hashes %llu KB a frame\n", static_cast<unsigned long long>(race.back() >> 10)), false;
+    // A draw's vertices written every so many frames: every few, they are soon left unwatched (no fault a frame for good);
+    // seldom, they are watched between.
+    for (const uint32_t every : {1u, 5u, 100u}) {
+        const uint32_t scene = every == 1 ? 1 : every == 5 ? 2 : 3, at = rr7::kRsxLocal + cold_scene(scene) + 4096;
+        const uint32_t bytes = cold_commands(scene, 1);
+        const uint64_t faults = rr7::renderer_times().watch_faults, read = rr7::renderer_times().hash_bytes;
+        g_digesting = false;
+        for (uint32_t frame = 0; frame < 1000; ++frame) {
+            if (frame % every == 0) {
+                if (rr7::page_state(at / rr7::guest_page_size())) rr7::renderer_fault(at);
+                put_be32(rr7::guest_memory() + at, f(static_cast<float>(frame)));
+            }
+            run_frame(s, acts, bytes);
+        }
+        const uint64_t faulted = rr7::renderer_times().watch_faults - faults, kb = (rr7::renderer_times().hash_bytes - read) >> 10;
+        std::printf("vertices written every %u frames of 1000: %llu faults, %llu KB hashed\n", every, static_cast<unsigned long long>(faulted), static_cast<unsigned long long>(kb));
+        if (faulted > 12) return std::printf("wrong: too many faults\n"), false;
+        if (every == 100 && kb > 3000) return std::printf("wrong: hashed although seldom written\n"), false;
+    }
+    return true;
 }
 void cold_time(rr7::RsxState& s) {
     g_digesting = false;
@@ -2468,7 +2551,7 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false;
-    bool timing_only = false;
+    bool timing_only = false, session = false;
     uint32_t repeats = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2491,6 +2574,7 @@ int main(int argc, char** argv) {
         else if (a == "--race") g_lazy = race = true;
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
+        else if (a == "--session") g_lazy = g_cold = session = true;
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -2500,7 +2584,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time|--session]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -2547,8 +2631,9 @@ int main(int argc, char** argv) {
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {
+        if (session) return verify_session(s) ? 0 : 1;
         if (!timing_only) return verify_cold(s) ? 0 : 1;
-        for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene);
+        for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene, scene);
         cold_time(s);
         return 0;
     }

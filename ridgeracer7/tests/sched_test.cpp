@@ -426,6 +426,7 @@ void lend_wakes() {
 // A waiting thread is woken when a change of priority lets it borrow sooner than it was waiting to: the holder made worse
 // than it, it borrows at once, not when its 50 ms are up.
 void lend_hurry() {
+    rr7::run_above_background();  // (as lend_wakes: other programs held this thread off past the 50 ms, three tries in a row)
     rr7::configure_scheduler(1, false, true);
     become_guest(100);
     std::vector<std::thread> threads;
@@ -435,8 +436,8 @@ void lend_hurry() {
     const auto since = [origin] { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count(); };
     // Woken for the change, the thread borrows before its 50 ms are up (left to them, never: checked on every try). That
     // needs the priority changed well inside them and the thread run soon after; on a busy machine the host may not run a
-    // thread in time, and such a try (seen from the times, not guessed) is made again, up to three times.
-    constexpr uint32_t kTries = 3;
+    // thread in time, and such a try (seen from the times, not guessed) is made again, up to eight times.
+    constexpr uint32_t kTries = 8;
     bool tried = false;
     for (uint32_t attempt = 0; attempt < kTries && !tried; ++attempt) {
         asked_at = -1, took_at = -1;
@@ -473,7 +474,7 @@ void lend_hurry() {
         tried = took_at.load() - asked_at.load() < 50000 && took_at.load() - changed < slack(20000);
         rr7::set_sched_priority(rr7::kFirstThreadId, 100);
     }
-    check(tried, "a thread let borrow by a change of priority is woken for it, soon (three tries)");
+    check(tried, "a thread let borrow by a change of priority is woken for it, soon (eight tries)");
     rr7::give_up_core();
 }
 

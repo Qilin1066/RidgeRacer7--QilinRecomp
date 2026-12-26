@@ -22,7 +22,12 @@ final class Say {
     private static Say say;
     private final String language;
     private final Map<String, String> phrases = new HashMap<>();
-    private record Shape(Pattern pattern, String text, int fixed) {}
+    private static final class Shape {
+        final Pattern pattern;
+        final String text;
+        final int fixed;
+        Shape(Pattern pattern, String text, int fixed) { this.pattern = pattern; this.text = text; this.fixed = fixed; }
+    }
     private final List<Shape> shapes = new ArrayList<>();
 
     /** `english`, or a text built from it: whole if there is a phrase for it, else line by line, else by sentences. What

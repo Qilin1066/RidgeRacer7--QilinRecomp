@@ -918,7 +918,7 @@ int main(int argc, char** argv) {
     // now, the loop below takes them. (The sign-out's window after the game's own: SDL has set the DPI awareness by then.)
     qilin::host::take_quit_requests(!quiet);
     if (!quiet) qilin::host::watch_session_end();
-#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+#if !defined(QILIN_IOS)
     bool away = false;                          // (pause_unfocused holds the game)
 #endif
     unsigned pads_there = display.pad_count();  // (pause_on_disconnect)
@@ -927,6 +927,8 @@ int main(int argc, char** argv) {
         rr7::clock_beat();
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (an app put away is the system's own pause)
         if (slept.exchange(false) && !quiet && settings.pause_asleep) menu.pause_for("Paused: the computer slept. Close this menu (Esc) to go on.");
+#endif
+#if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
         if (const bool gone = !quiet && settings.pause_unfocused && !display.focused(); gone != away) {
             away = gone;
             qilin::rt::log(away ? "the window lost the focus: the game is paused (pause_unfocused)" : "the window has the focus: the game goes on");

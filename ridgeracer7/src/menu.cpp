@@ -920,7 +920,7 @@ void Menu::display_page() {
                            "with your settings.)");
         return;
     }
-#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)  // iPadOS and Android: the whole screen, always
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -948,6 +948,8 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Pause when another window has the focus", &s_.pause_unfocused);
     ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep);
+#elif defined(__ANDROID__)  // (iPadOS holds an app out of the front by itself)
+    ImGui::Checkbox("Pause when another app is in front", &s_.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
 
     ImGui::SeparatorText("Picture");

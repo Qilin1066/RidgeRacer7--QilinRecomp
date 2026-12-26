@@ -47,6 +47,7 @@
 #include <unistd.h>
 #endif
 
+#include "file_time.hpp"
 #include "kernel.hpp"
 #include "machine.hpp"
 #include "title.hpp"
@@ -418,14 +419,13 @@ Handle* handle(uint64_t fd, bool directory) {
 }
 
 // CellFsStat: mode, uid, gid (words), then access, modification and change times and the size and block size (8 bytes each), packed.
-// A file's last change in seconds since 1970, as the console's stat gives its times: the host's file clock (not the
-// calendar's on every host) taken across through the two clocks' readings now. 0 if it can't be read.
+// A file's last change in seconds since 1970, as the console's stat gives its times: the same at every look
+// (file_time.hpp). 0 if it can't be read.
 int64_t unix_seconds(const stdfs::path& path) {
     std::error_code error;
     const stdfs::file_time_type when = stdfs::last_write_time(path, error);
     if (error) return 0;
-    const auto calendar = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(when - stdfs::file_time_type::clock::now());
-    const int64_t seconds = std::chrono::duration_cast<std::chrono::seconds>(calendar.time_since_epoch()).count();
+    const int64_t seconds = std::chrono::floor<std::chrono::seconds>(qilin::unix_time(when)).count();
     return seconds > 0 ? seconds : 0;
 }
 

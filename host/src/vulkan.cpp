@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -265,6 +266,15 @@ void Gpu::leave_out_overlays() {
 }
 
 bool Gpu::overlays_left_out() { return g_overlays_left_out; }
+
+// An instance done with. It stays until the next one is: NVIDIA's driver is unloaded with the last instance,
+// also while a thread of its own is still busy with a device just ended, and the game crashed there.
+static void let_go_of_instance(VkInstance instance) {
+    static std::mutex lock;
+    static VkInstance kept = VK_NULL_HANDLE;
+    const std::lock_guard l(lock);
+    if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
+}
 
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
@@ -608,7 +618,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         g_not_starting.emplace_back(g.name, result_name(made));
         if (surface) vkDestroySurfaceKHR(g.instance, surface, nullptr);
         if (surface_out) *surface_out = VK_NULL_HANDLE;
-        vkDestroyInstance(g.instance, nullptr);
+        let_go_of_instance(g.instance);
         return create(instance_extensions, want_swapchain, make_surface, surface_arg, surface_out);
     }
     volkLoadDevice(g.device);
@@ -618,7 +628,7 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
 
 void Gpu::destroy() {
     if (device) vkDestroyDevice(device, nullptr);
-    if (instance) vkDestroyInstance(instance, nullptr);
+    if (instance) let_go_of_instance(instance);
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;
 }

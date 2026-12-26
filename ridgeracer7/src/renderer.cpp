@@ -583,6 +583,12 @@ struct KeptRun : Watch {
     int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
     VkDeviceSize at = 0, size = 0;
     uint32_t faults = 0;  // watch_faults when `checked`: a write since, in the same batch, has it hashed again
+    // Its place, where it lies beside the other arrays of a draw (VertexSlabs; -1: by itself), how often it was moved to be
+    // beside them, and whether the draw at hand is to give it one (place_runs).
+    int32_t cell = -1;
+    uint8_t stream = 0, moves = 0;
+    bool pending = false;
+    uint64_t moved_at = 0;  // the batch it was last moved in
 };
 }  // namespace
 // An index list kept the same way: the list the GPU is given for an index array (of 16 or 32 bits, a strip's or fan's made
@@ -615,11 +621,20 @@ constexpr uint32_t kFewestKeptIndices = 64;
 constexpr uint32_t kMostListChanges = 4;     // changed so many times in a row, an index list is left alone
 constexpr uint64_t kListRetryBatches = 256;  // ...for this many batches
 // Where a draw finds a kept run's vertices, and the guest bytes they are of.
+constexpr uint32_t kNoCell = UINT32_MAX;
 struct KeptPlace {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize at = 0;
-    uint64_t bytes = 0;
+    VkDeviceSize base = 0;         // where its array begins, and its first vertex there (kNoCell: it lies by itself)
+    uint32_t first = kNoCell;
+    bool movable = false;
 };
+// A run already in a place is given another beside those it is drawn with at most so many times (two programs that read it with
+// different other arrays would have it to and fro) until so many batches have gone by, and for draws with nothing new only so many
+// bytes a batch.
+constexpr uint8_t kMostMoves = 2;
+constexpr uint64_t kMovesForgotten = 256;
+constexpr VkDeviceSize kMovedPerBatch = 256u << 10;
 // A run or list known by its RunSeen has its own `used` written once in this many batches (it is forgotten after 300).
 constexpr uint64_t kUsedNotedBatches = 64;
 struct IndexArrayHash {
@@ -696,6 +711,18 @@ public:
     void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, whole(size)); }
     VkBuffer buffer(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.buffer; }
     uint8_t* at(int32_t block, VkDeviceSize offset) const { return static_cast<uint8_t*>(blocks_[static_cast<size_t>(block)].memory.mapped) + offset; }
+    // The cells of draws' vertices, their slabs in these blocks too.
+    int32_t take_cell(const host::Gpu& gpu, const VertexStreams& streams, uint32_t vertices) {
+        return slabs.take(streams, vertices, [&](uint64_t bytes) -> std::optional<VertexSlabs::Region> {
+            const auto place = take(gpu, bytes);
+            if (!place) return std::nullopt;
+            return VertexSlabs::Region{place->block, place->at};
+        });
+    }
+    void give_cell(int32_t cell, uint32_t stream) {
+        slabs.let_go(cell, stream, [&](const VertexSlabs::Region& region, uint64_t bytes) { give(region.block, region.at, bytes); });
+    }
+    VertexSlabs slabs;
 
 private:
     struct Block {
@@ -812,7 +839,7 @@ struct Fsr3State {
         bool indexed;
         VkBuffer index_buffer;
         VkIndexType index_type;
-        uint32_t count, first_index;
+        uint32_t count, first_index, first_vertex;
         VkViewport viewport;
         VkRect2D scissor;
         std::array<float, 8> push;
@@ -1189,8 +1216,15 @@ struct Renderer {
         int32_t block;
         VkDeviceSize at, size;
         uint64_t batch;
+        int32_t cell;  // (KeptRun::cell and stream)
+        uint8_t stream;
     };
     std::vector<Freed> kept_freed;
+    uint64_t moved_batch = UINT64_MAX;  // the batch kMovedPerBatch counts in, and what it has moved
+    VkDeviceSize moved_bytes = 0;
+    // The value of an attribute without an array (0, 0, 0, 1), put in a batch's arena once.
+    uint64_t constant_vertex_batch = UINT64_MAX;
+    VkDeviceSize constant_vertex_at = 0;
     uint64_t next_evict = 0, next_set_scan = 0;  // the flush each cache may be gone through again at
     size_t runs_hand = 0, lists_hand = 0;        // the bucket of kept_runs and of kept_lists looked at next (forget_runs)
     bool kept_full = false;  // a run found no room in the batch being recorded
@@ -1319,6 +1353,10 @@ struct FrameCounts {
     // Rendering instances ended for a draw to the same surfaces, by what it needed done first: a surface copied, a texture
     // uploaded, a surface made ready to be sampled.
     std::array<std::atomic<uint64_t>, 3> split{};
+    // Binds of sets: the constants' alone, the textures' alone, both in one call. Of vertex buffers: another slab's, or a draw's
+    // whose vertices don't all lie in one cell (place_runs).
+    std::array<std::atomic<uint64_t>, 3> sets{};
+    std::array<std::atomic<uint64_t>, 2> vertex_binds{};
 };
 FrameCounts g_frame_counts;
 
@@ -2004,6 +2042,11 @@ std::string renderer_vulkan_calls(double flips) {
     const double copy = each(g_frame_counts.split[0]), upload = each(g_frame_counts.split[1]), ready = each(g_frame_counts.split[2]);
     std::snprintf(more, sizeof more, "; rendering instances ended and begun again on the same surfaces: %.1f to copy a surface, %.1f to upload a texture, %.1f to make a surface ready to be sampled",
                   copy, upload, ready);
+    out += more;
+    const double constants_alone = each(g_frame_counts.sets[0]), textures_alone = each(g_frame_counts.sets[1]), both = each(g_frame_counts.sets[2]);
+    const double slab = each(g_frame_counts.vertex_binds[0]), by_themselves = each(g_frame_counts.vertex_binds[1]);
+    std::snprintf(more, sizeof more, "; sets bound for constants alone %.1f, textures alone %.1f, both at once %.1f; vertex buffers bound for another slab's arrays %.1f, for vertices not lying together %.1f",
+                  constants_alone, textures_alone, both, slab, by_themselves);
     return out + more;
 }
 
@@ -3255,8 +3298,8 @@ bool record_uploads(Renderer& r) {
 // A kept run's place let go: freed once the batch being recorded (which may have drawn from it) is no longer in flight.
 void drop_kept(Renderer& r, KeptRun& k) {
     if (k.block < 0) return;
-    r.kept_freed.push_back({k.block, k.at, k.size, r.flushes});
-    k.block = -1;
+    r.kept_freed.push_back({k.block, k.at, k.size, r.flushes, k.cell, k.stream});
+    k.block = k.cell = -1;
 }
 // The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that).
 void mark_kept(Renderer& r, KeptRun& k) {
@@ -3325,7 +3368,7 @@ void begin_anew(Renderer& r, KeptRun& k) {
     if (!k.bytes || k.watched.load(std::memory_order_acquire) || r.flushes - k.used <= kLongUnused) return;
     unwatch(k, false);
     drop_kept(r, k);
-    k.bytes = 0, k.hashed = false, k.unchanged = 0;
+    k.bytes = 0, k.hashed = false, k.unchanged = 0, k.moves = 0;
 }
 // A frame's runs come in the order of the frame before, thousands of them each in a place of its own: the one drawn a few
 // runs on is asked for from memory ahead, or every one was waited for.
@@ -3342,11 +3385,19 @@ void ask_ahead(const void* p) {
     __builtin_prefetch(at), __builtin_prefetch(at + 64);
 #endif
 }
-// The kept run a draw's attribute is drawn from (converted now into its place, if it is kept from this draw on), or none:
-// converted into the arena as before. `bytes` from `from` (guest `address`) are what the attribute's run reads, and
-// `size` what it converts to. `arena_used`: it is copied into its place from the arena, at `arena_offset`.
-const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t address, uint64_t bytes, VkDeviceSize size, VkDeviceSize arena_offset, bool& arena_used) {
-    const RunKey key{address, job.format_word, job.count, job.f};
+bool movable(const Renderer& r, const KeptRun& k) { return k.moves < kMostMoves || r.flushes - k.moved_at > kMovesForgotten; }
+KeptPlace place_of(const Renderer& r, const KeptRun& k) {
+    KeptPlace p{r.vertex_keep.buffer(k.block), k.at};
+    p.movable = movable(r, k);
+    if (k.cell >= 0) p.base = r.vertex_keep.slabs.base(k.cell, k.stream), p.first = r.vertex_keep.slabs.first(k.cell);
+    return p;
+}
+// Whether a draw's attribute is drawn from a kept run: not (converted into the arena as before), from its place, or from one it
+// is to be given with the draw's others (place_runs). The key's address is the first of the `bytes` that the attribute's run
+// reads. The run is the last of r.runs_now. `how` it is watched, where it is to be given a place.
+enum class Kept : uint8_t { no, placed, pending };
+Kept keep_run(Renderer& r, const RunKey& key, uint64_t bytes, Watching& how) {
+    const uint32_t address = key.address;
     // (Read before the run's own `watched`: one that ceases to be watched after is counted after.)
     const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     KeptRun* found = nullptr;
@@ -3355,7 +3406,8 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
             r.runs_cursor = i + 1;
             if (seen.unwatched == unwatched && r.flushes - seen.used < kUsedNotedBatches) {
                 add_draw_stat(g_stats.kept_bytes, bytes);
-                return &r.runs_now.emplace_back(seen).place;
+                r.runs_now.emplace_back(seen);
+                return Kept::placed;
             }
             found = seen.run;
             break;
@@ -3364,6 +3416,7 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     if (const size_t ahead = r.runs_cursor + kRunsAhead; ahead < r.runs_before.size() && r.runs_before[ahead].unwatched != unwatched) ask_ahead(r.runs_before[ahead].run);
     Renderer::RunSeen& now = r.runs_now.emplace_back(Renderer::RunSeen{.key = key, .run = found});
     KeptRun& k = *found;
+    if (k.pending) return Kept::pending;  // (read by another attribute of this draw too)
     begin_anew(r, k);
     now.used = k.used = r.flushes;
     const bool watched = k.watched.load(std::memory_order_acquire);
@@ -3371,46 +3424,138 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     // before, which ends no batch.)
     if (k.block >= 0 && (watched || (k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed)))) {
         // (Not among those renderer_guest_written goes through, if watched: a write there by the RSX itself faults as any.)
-        now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
+        now.place = place_of(r, k);
         if (watched) now.unwatched = unwatched;
         add_draw_stat(g_stats.kept_bytes, bytes);
-        return &now.place;
+        return Kept::placed;
     }
     // (Never looked at: kept and watched from now on, unread but for its conversion, unless the game keeps writing there.)
-    Watching how = Watching::no;
     if (!k.bytes && watch_at_sight(r, k, address, bytes)) {
         k.address = address, k.bytes = bytes;
         how = Watching::waiting, r.to_watch.push_back({k.address, &k});
     } else if (!run_unchanged(r, k, address, bytes, how)) {
-        return nullptr;
+        return Kept::no;
     }
     mark_kept(r, k);
     if (k.block >= 0) {
         add_draw_stat(g_stats.kept_bytes, bytes);
-        now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
-        return &now.place;
+        now.place = place_of(r, k);
+        return Kept::placed;
     }
     // New, or unchanged since it was last drawn: kept from now on.
-    const auto place = r.vertex_keep.take(*r.gpu, size);
-    if (!place) {
-        r.kept_full = true;
-        stop_watching(r, k, how);
-        return nullptr;
+    k.pending = true;
+    return Kept::pending;
+}
+// An attribute of the draw at hand that keep_run was asked about.
+struct DrawRun {
+    uint32_t slot;
+    uint32_t stride;  // bytes a vertex, converted
+    size_t seen;      // its place in r.runs_now
+    uint64_t bytes;
+    Kept kept;
+    Watching how;
+};
+// A run converted, now or by a worker.
+void convert_run(const VertexJobs::Job& job, uint64_t bytes) {
+    if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(job, static_cast<size_t>(bytes));
+    else VertexJobs::run(job);
+}
+// The draw's pending runs given their places: all its arrays in one cell (VertexSlabs), those that already lie elsewhere moved
+// there if they haven't been too often, so that the draw is given the buffers of the one before and a first vertex. (Bound by
+// address, every draw of a race bound all its arrays anew.) `run`: the arena's next free place from `vertex_at` on, where what
+// can't be written in place is converted to be copied, and a run there is no room for stays.
+// (A run moved is converted from guest memory again: keep_run has just found it unchanged, as good as for its first time. Its
+// old place is let go as any, once no batch in flight reads it; g_unwatched has the places noted for it looked at again.)
+void place_runs(Renderer& r, std::span<DrawRun> runs, VkDeviceSize vertex_at, VkDeviceSize& run) {
+    bool pending = false, scattered = false, all = true, may_move = true;
+    const uint32_t first = r.runs_now[runs[0].seen].place.first, count = r.runs_now[runs[0].seen].key.count;
+    const auto room_of = [count](const DrawRun& d) { return (VkDeviceSize{d.stride} * count + 15) / 16 * 16; };
+    VkDeviceSize rooms = 0;
+    for (const DrawRun& d : runs) {
+        const KeptPlace& p = r.runs_now[d.seen].place;
+        if (d.kept == Kept::pending) pending = true;
+        else if (d.kept == Kept::no) all = false;
+        else scattered = scattered || p.first == kNoCell || p.first != first, may_move = may_move && p.movable;
+        rooms += room_of(d);
     }
-    k.block = place->block, k.at = place->at, k.size = size;
-    VertexJobs::Job into = job;
-    const bool in_place = r.vertex_keep.in_place(k.block);
-    if (in_place) into.out = r.vertex_keep.at(k.block, k.at);  // (else into the arena, `job.out`, and copied)
-    else add_draw_stat(g_stats.arena_bytes, size), arena_wrote(kArenaVertices, size);
-    if (bytes >= vertex_job_bytes() && vertex_jobs().on()) vertex_jobs().add(into, static_cast<size_t>(bytes));
-    else VertexJobs::run(into);
-    if (!in_place) {
-        arena_used = true;
-        r.kept_copies.push_back({k.block, {arena_offset, k.at, size}});
-        g_stats.copied_bytes += size;
+    if (!pending) {
+        if (!scattered || !all || !may_move || r.replaying) return;
+        if (r.moved_batch != r.flushes) r.moved_batch = r.flushes, r.moved_bytes = 0;
+        if (r.moved_bytes + rooms > kMovedPerBatch) return;
+        r.moved_bytes += rooms;
     }
-    now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
-    return &now.place;
+    // The draw's arrays, each run once.
+    VertexStreams streams;
+    std::array<uint8_t, 16> stream{};
+    std::array<bool, 16> again{};
+    for (size_t i = 0; i < runs.size(); ++i) {
+        const KeptRun* const k = r.runs_now[runs[i].seen].run;
+        for (size_t j = 0; j < i && !again[i]; ++j)
+            if (r.runs_now[runs[j].seen].run == k) again[i] = true, stream[i] = stream[j];
+        if (!again[i]) stream[i] = streams.count, streams.stride[streams.count++] = static_cast<uint8_t>(runs[i].stride);
+    }
+    VertexSlabs& slabs = r.vertex_keep.slabs;
+    // A cell that some of them lie in already and that has the others' arrays free, else a new one.
+    int32_t cell = -1;
+    for (size_t i = 0; i < runs.size() && cell < 0; ++i) {
+        const int32_t c = r.runs_now[runs[i].seen].run->cell;
+        if (runs[i].kept != Kept::placed || c < 0 || slabs.streams(c) != streams) continue;
+        bool fits = true;
+        for (size_t j = 0; j < runs.size() && fits; ++j) {
+            const KeptRun& k = *r.runs_now[runs[j].seen].run;
+            fits = runs[j].kept == Kept::no || (k.cell == c ? k.stream == stream[j] : !slabs.used(c, stream[j]));
+        }
+        if (fits) cell = c;
+    }
+    if (cell < 0) cell = r.vertex_keep.take_cell(*r.gpu, streams, count);
+    if (cell < 0 && !pending) return;
+    bool moved = false;
+    for (size_t i = 0; i < runs.size(); ++i) {
+        DrawRun& d = runs[i];
+        const RunKey key = r.runs_now[d.seen].key;
+        KeptRun& k = *r.runs_now[d.seen].run;
+        const VkDeviceSize room = room_of(d);
+        if (d.kept == Kept::no || (again[i] && k.block >= 0)) continue;
+        if (d.kept == Kept::placed) {
+            if (cell < 0 || k.cell == cell || !movable(r, k)) continue;
+            drop_kept(r, k);
+            k.moves = k.moves < kMostMoves ? static_cast<uint8_t>(k.moves + 1) : uint8_t{1};
+            k.moved_at = r.flushes, moved = true;
+        }
+        if (cell >= 0) {
+            slabs.use(cell, stream[i]);
+            k.cell = cell, k.stream = stream[i], k.block = slabs.block(cell);
+            k.at = slabs.base(cell, stream[i]) + VkDeviceSize{slabs.first(cell)} * d.stride, k.size = room;
+        } else if (const auto place = r.vertex_keep.take(*r.gpu, room)) {
+            k.block = place->block, k.at = place->at, k.size = room;
+        } else {
+            r.kept_full = true;
+            stop_watching(r, k, d.how);
+        }
+        VertexJobs::Job into{key.f, key.format, (key.format >> 8) & 0xff, count, guest_memory() + key.address, nullptr};
+        const bool in_place = k.block >= 0 && r.vertex_keep.in_place(k.block);
+        if (in_place) {
+            into.out = r.vertex_keep.at(k.block, k.at);
+        } else {
+            // (Into the arena, to be drawn from there or copied.)
+            const VkDeviceSize at = vertex_at + run;
+            into.out = arena_at(r, at), run += room;
+            add_draw_stat(g_stats.arena_bytes, room), arena_wrote(kArenaVertices, room);
+            if (k.block >= 0) r.kept_copies.push_back({k.block, {at, k.at, room}}), g_stats.copied_bytes += room;
+            else d.kept = Kept::no, r.runs_now[d.seen].place = {r.arena.buffer, at};
+        }
+        convert_run(into, d.bytes);
+    }
+    if (moved) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
+    for (DrawRun& d : runs) {
+        Renderer::RunSeen& seen = r.runs_now[d.seen];
+        if (d.kept == Kept::no) {
+            seen.run->pending = false;
+            continue;
+        }
+        seen.place = place_of(r, *seen.run), seen.run->pending = false;
+        d.kept = Kept::placed;
+    }
 }
 
 // The record of an index array's list, looked up (or begun) for the draw being gathered or drawn.
@@ -3798,7 +3943,8 @@ void renderer_flush(const char* why) {
     // long unused (in none of the last 300 batches) go, a few at a flush.
     std::erase_if(r.kept_freed, [&](const Renderer::Freed& f) {
         if (r.flushes < f.batch + kBatchesInFlight + 1) return false;
-        r.vertex_keep.give(f.block, f.at, f.size);
+        if (f.cell >= 0) r.vertex_keep.give_cell(f.cell, f.stream);
+        else r.vertex_keep.give(f.block, f.at, f.size);
         return true;
     });
     // (This batch's lookups, in order, for the next to try first.)
@@ -4549,7 +4695,10 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
         const bool same_viewport = last && std::memcmp(&last->viewport, &m.viewport, sizeof m.viewport) == 0;
         if (!last || last->push != m.push) vkCmdPushConstants(cmd, f.motion_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof m.push, m.push.data());
         if (!same_viewport) vkCmdPushConstants(cmd, f.motion_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 32, sizeof half, half);
-        if (m.bindings) vkCmdBindVertexBuffers(cmd, m.first_binding, m.bindings, m.buffers.data(), m.offsets.data());
+        const bool same_buffers = last && last->first_binding == m.first_binding && last->bindings == m.bindings &&
+                                  std::equal(m.buffers.begin(), m.buffers.begin() + m.bindings, last->buffers.begin()) &&
+                                  std::equal(m.offsets.begin(), m.offsets.begin() + m.bindings, last->offsets.begin());
+        if (m.bindings && !same_buffers) vkCmdBindVertexBuffers(cmd, m.first_binding, m.bindings, m.buffers.data(), m.offsets.data());
         const DynamicState* const had = last ? &last->dynamic : nullptr;
         if (!same_viewport) vkCmdSetViewport(cmd, 0, 1, &m.viewport);
         if (!last || std::memcmp(&last->scissor, &m.scissor, sizeof m.scissor) != 0) vkCmdSetScissor(cmd, 0, 1, &m.scissor);
@@ -4564,9 +4713,9 @@ void fsr3_draw_moved(Renderer& r, VkImageView depth_view) {
         if (m.indexed) {
             if (m.index_buffer != index_buffer || m.index_type != index_type)
                 vkCmdBindIndexBuffer(cmd, m.index_buffer, 0, m.index_type), index_buffer = m.index_buffer, index_type = m.index_type;
-            vkCmdDrawIndexed(cmd, m.count, 1, m.first_index, 0, 0);
+            vkCmdDrawIndexed(cmd, m.count, 1, m.first_index, static_cast<int32_t>(m.first_vertex), 0);
         } else {
-            vkCmdDraw(cmd, m.count, 1, 0, 0);
+            vkCmdDraw(cmd, m.count, 1, m.first_vertex, 0);
         }
         ++f.moved_draws;
     }
@@ -5378,6 +5527,11 @@ void renderer_draw(const Draw& d) {
     // the same, which filled the arena and flushed the batch for it.)
     const VkDeviceSize vertex_at = arena_take(r, std::max<VkDeviceSize>(16, vertex_bytes), 0);  // (counted as written below, by attribute)
     VkDeviceSize run = 0;  // (the next attribute's run, from vertex_at)
+    static std::array<DrawRun, 16> runs;  // (kept between draws, the first `asked` written)
+    size_t asked = 0;
+    std::array<VkDeviceSize, 16> bases;  // where each slot's array begins, if the draw's all lie in one cell
+    uint32_t together = kNoCell;         // and the cell's first vertex
+    bool loose = false;                  // (an attribute's vertices in the arena, in another cell or in a place by itself)
     for (uint32_t slot = 0; slot < attributes; ++slot) {
         const auto& [a, in, room] = reads[slot];
         const uint32_t format_word = d.attribute_format[a], stride = (format_word >> 8) & 0xff;
@@ -5389,9 +5543,14 @@ void renderer_draw(const Draw& d) {
             // (SET_VERTEX_DATA*: none of them is sent by the game, and one would stop it as a method not provided), so
             // the value it starts with: 0, 0, 0, 1 (*a stated choice, to be checked against the console*). One value,
             // read for every vertex (a binding read per instance, and one instance drawn).
-            constexpr float kStart[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            std::memcpy(out, kStart, sizeof kStart);
-            run += room;
+            // (Once a batch: written for each draw, it had each bind it anew.)
+            if (r.constant_vertex_batch != r.flushes) {
+                constexpr float kStart[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                std::memcpy(out, kStart, sizeof kStart);
+                r.constant_vertex_batch = r.flushes, r.constant_vertex_at = vertex_at + run;
+                run += room;
+            }
+            offsets[slot] = bases[slot] = r.constant_vertex_at;
             continue;
         }
         if (f == kVertexFloats && d.count && !decodable_attribute(format_word)) fatal("a vertex attribute of type %u, which the renderer doesn't take yet", format_word & 0xf);
@@ -5402,15 +5561,18 @@ void renderer_draw(const Draw& d) {
             fatal("vertex attribute %u: %u vertices from %u at %08x, %u bytes apart, past the end of memory", a, d.count, d.first, d.attribute_address[a], stride);
         const uint32_t address = static_cast<uint32_t>(first_address);
         const uint8_t* from = guest_memory() + address;
-        const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
         if (!in.per_instance && d.count && !d.logged && keep_vertices()) {
-            bool arena_used = false;  // (converted there, to be copied from)
-            if (const KeptPlace* k = keep_run(r, job, address, source_span, room, offsets[slot], arena_used)) {
-                slot_buffers[slot] = k->buffer, offsets[slot] = k->at;
-                if (arena_used) run += room;
-                continue;
-            }
+            Watching how = Watching::no;
+            const Kept kept = keep_run(r, {address, format_word, d.count, f}, source_span, how);
+            const KeptPlace& p = r.runs_now.back().place;  // (none yet, if pending)
+            if (asked == 0) together = p.first;
+            loose = loose || p.first != together || together == kNoCell;
+            runs[asked++] = {slot, in.stride, r.runs_now.size() - 1, source_span, kept, how};
+            if (kept == Kept::placed) slot_buffers[slot] = p.buffer, offsets[slot] = p.at, bases[slot] = p.base;
+            if (kept != Kept::no) continue;  // (placed below)
         }
+        loose = true;
+        const VertexJobs::Job job{f, format_word, stride, d.count, from, out};
         run += room;
         if (!d.logged && VkDeviceSize{in.stride} * d.count >= vertex_job_bytes() && vertex_jobs().on())
             vertex_jobs().add(job, static_cast<size_t>(source_span));
@@ -5419,6 +5581,26 @@ void renderer_draw(const Draw& d) {
         if (d.logged && d.count)
             qilin::rt::log("(draw)   attribute %u format %08x, given as %02x: first vertex's bytes %02x %02x %02x %02x, as given %02x %02x %02x %02x", a, format_word, f, from[0],
                            from[1], from[2], from[3], out[0], out[1], out[2], out[3]);
+    }
+    // The kept runs' places. All of the draw's arrays in one cell: the buffers bound where its slab's arrays begin, the draw's
+    // first vertex the cell's, so that the next draw from that slab binds none. Else each where it lies.
+    uint32_t vertex_first = 0;
+    if (loose && asked) {
+        const std::span<DrawRun> here(runs.data(), asked);
+        place_runs(r, here, vertex_at, run);
+        together = r.runs_now[runs[0].seen].place.first, loose = together == kNoCell;
+        size_t arrays = 0;  // (those not constant)
+        for (uint32_t slot = 0; slot < attributes; ++slot) arrays += vertex_formats[reads[slot].attribute] != kVertexConstant;
+        loose = loose || arrays != asked;
+        for (const DrawRun& one : here) {
+            const KeptPlace& p = r.runs_now[one.seen].place;
+            loose = loose || one.kept == Kept::no || p.first != together;
+            if (p.buffer) slot_buffers[one.slot] = p.buffer, offsets[one.slot] = p.at, bases[one.slot] = p.base;
+        }
+    }
+    if (asked && !loose) {
+        vertex_first = together;
+        std::copy_n(bases.begin(), attributes, offsets.begin());
     }
     r.arena_used = vertex_at + run;
     // (Of 16 bits where every index fits, the last value left for the restart: half the bytes written here and read by the
@@ -5889,14 +6071,20 @@ void renderer_draw(const Draw& d) {
         bound.have_push = true, bound.vertex_push = vertex_push, bound.fragment_push = d.alpha_test;
         bound.window_of = state_alone ? d.state_version : 0;
     }
-    if (constant_offsets != bound.constant_offsets) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, 1, &r.constants_set, 2, constant_offsets.data());
+    // (Both sets in one call where both change, as they do for most of a race's draws.)
+    const bool new_constants = constant_offsets != bound.constant_offsets;
+    if (new_constants) {
+        const std::array<VkDescriptorSet, 2> both{r.constants_set, set1};
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 0, set1 ? 2 : 1, both.data(), 2, constant_offsets.data());
         bound.constant_offsets = constant_offsets;
+        if (parts_timed()) ++g_frame_counts.sets[set1 ? 2 : 0];
+    } else if (set1 && parts_timed()) {
+        ++g_frame_counts.sets[1];
     }
     // (What the set holds noted only as it is bound: noted before, a draw left out because the driver refused its pipeline
     // had the next with its textures drawn with the set bound before it.)
     if (set1) {
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 1, 1, &set1, 0, nullptr);
+        if (!new_constants) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, r.layout, 1, 1, &set1, 0, nullptr);
         bound.textures = set1, bound.textures_held = wanted, before.bound = true;
     }
     // The attributes read, each at its own binding number (the pipeline's bindings are the attributes' numbers), in one call
@@ -5922,6 +6110,7 @@ void renderer_draw(const Draw& d) {
         first_binding = first, bindings = last - first + 1;
         if (from <= to) {
             vkCmdBindVertexBuffers(cmd, from, to - from + 1, buffers.data() + (from - first), at.data() + (from - first));
+            if (parts_timed()) ++g_frame_counts.vertex_binds[loose ? 1 : 0];
             for (uint32_t a = from; a <= to; ++a) bound.vertex_buffers[a] = buffers[a - first], bound.vertex_offsets[a] = at[a - first];
         }
     }
@@ -5930,15 +6119,15 @@ void renderer_draw(const Draw& d) {
             // (The arena or the kept lists' block bound whole, each draw's indices from their place in it: a call a draw fewer.)
             if (bound.index_buffer != index_buffer || bound.index_type != index_type)
                 vkCmdBindIndexBuffer(cmd, index_buffer, 0, index_type), bound.index_buffer = index_buffer, bound.index_type = index_type;
-            vkCmdDrawIndexed(cmd, index_count, 1, static_cast<uint32_t>(index_at / index_bytes), 0, 0);
+            vkCmdDrawIndexed(cmd, index_count, 1, static_cast<uint32_t>(index_at / index_bytes), static_cast<int32_t>(vertex_first), 0);
         }
     } else {
-        vkCmdDraw(cmd, d.count, 1, 0, 0);
+        vkCmdDraw(cmd, d.count, 1, vertex_first, 0);
     }
     if (scene && three_d)
         fsr3_keep(r, d, vs, fs,
                   Fsr3State::Moved{&vs, vertex_formats, bound.dynamic, first_binding, bindings, buffers, at, indexed && index_count, index_buffer, index_type,
-                                   indexed ? index_count : d.count, static_cast<uint32_t>(index_at / index_bytes), bound.viewport, bound.scissor,
+                                   indexed ? index_count : d.count, static_cast<uint32_t>(index_at / index_bytes), vertex_first, bound.viewport, bound.scissor,
                                    bound.vertex_push, {constant_offsets[0], 0u}});
     target.written = true, ++target.version;
     target.add_drawn(window.x0, window.y0, window.x1, window.y1);

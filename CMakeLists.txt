@@ -817,6 +817,9 @@ add_test(NAME ridgeracer7_rsx_cold COMMAND ridgeracer7_rsx_bench --cold)
 add_test(NAME ridgeracer7_rsx_cold_discrete COMMAND ridgeracer7_rsx_bench --cold --discrete)
 # Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
 add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
+# Meshes drawn with some of their arrays and with all, arrays rewritten one at a time: right, and few draws bind vertex buffers.
+add_test(NAME ridgeracer7_rsx_meshes COMMAND ridgeracer7_rsx_bench --meshes)
+add_test(NAME ridgeracer7_rsx_meshes_discrete COMMAND ridgeracer7_rsx_bench --meshes --discrete)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
 add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)

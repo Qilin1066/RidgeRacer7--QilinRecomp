@@ -609,6 +609,60 @@ void test_block_space_many() {
     CHECK(b.empty() && b.free_bytes() == kSize);
 }
 
+void test_vertex_slabs() {
+    // Cells taken and let go array by array: none overlaps another or its slab's end, a cell's arrays all begin at its first
+    // vertex, and with the last let go all the room has been given back.
+    constexpr uint64_t kSize = uint64_t{64} << 20, kStep = 16;
+    rr7::BlockSpace block(kSize);
+    std::vector<uint8_t> used(kSize / kStep, 0);
+    rr7::VertexSlabs slabs;
+    const auto give = [&](const rr7::VertexSlabs::Region& region, uint64_t bytes) { block.give(region.at, bytes); };
+    struct Held {
+        int32_t cell;
+        uint32_t stream;
+        uint64_t at, bytes;
+    };
+    std::vector<Held> held;
+    uint32_t seed = 54321;
+    const auto random = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u) / 65536u % n; };
+    bool right = true;
+    uint32_t cells = 0;
+    for (int step = 0; step < 20000 && right; ++step) {
+        if (held.empty() || random(100) < 40) {
+            rr7::VertexStreams streams;
+            streams.count = static_cast<uint8_t>(1 + random(3));
+            for (size_t i = 0; i < streams.count; ++i) streams.stride[i] = static_cast<uint8_t>(4 + 4 * random(4));
+            const uint32_t vertices = 1 + random(random(8) ? 300 : 9000);
+            const int32_t cell = slabs.take(streams, vertices, [&](uint64_t bytes) -> std::optional<rr7::VertexSlabs::Region> {
+                const auto at = block.take(bytes, 16);
+                if (!at) return std::nullopt;
+                return rr7::VertexSlabs::Region{0, *at};
+            });
+            if (cell < 0) continue;
+            ++cells;
+            for (uint32_t i = 0; right && i < streams.count; ++i) {
+                right = !slabs.used(cell, i) && slabs.streams(cell) == streams;
+                slabs.use(cell, i);
+                const uint64_t at = slabs.base(cell, i) + uint64_t{slabs.first(cell)} * streams.stride[i], bytes = (uint64_t{vertices} * streams.stride[i] + kStep - 1) / kStep * kStep;
+                right = right && at % kStep == 0 && at + bytes <= kSize;
+                for (uint64_t k = at / kStep; right && k < (at + bytes) / kStep; ++k) right = !used[k], used[k] = 1;
+                held.push_back({cell, i, at, bytes});
+            }
+        } else {
+            const size_t i = random(static_cast<uint32_t>(held.size()));
+            slabs.let_go(held[i].cell, held[i].stream, give);
+            std::fill_n(used.begin() + static_cast<ptrdiff_t>(held[i].at / kStep), held[i].bytes / kStep, uint8_t{0});
+            held[i] = held.back(), held.pop_back();
+        }
+    }
+    CHECK(right && cells > 1000);
+    for (const Held& h : held) slabs.let_go(h.cell, h.stream, give);
+    CHECK(block.empty());
+    rr7::VertexStreams one;
+    one.count = 1, one.stride[0] = 16;
+    CHECK(slabs.take(one, 1u << 20, [](uint64_t) { return std::optional<rr7::VertexSlabs::Region>(rr7::VertexSlabs::Region{0, 0}); }) == -1);  // (past the largest slab)
+}
+
 void test_surfaces_as_textures() {
     // A colour surface's pixels as its image holds them are a linear A8R8G8B8 texture's of the same bytes with the remap as
     // stored: the renderer copies one to the other on the GPU (texture_is_plain_argb), so the two orders must agree.
@@ -1258,6 +1312,7 @@ int main() {
     test_swizzled();
     test_block_space();
     test_block_space_many();
+    test_vertex_slabs();
     test_texture_layout();
     test_surfaces_as_textures();
     test_format_word();

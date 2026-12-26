@@ -9,12 +9,17 @@
 // checks it on its own.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <optional>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace rr7 {
 
@@ -94,6 +99,116 @@ private:
     uint64_t size_;
     Pieces free_;
     std::set<std::pair<uint64_t, uint64_t>> by_size_;  // (bytes, offset) of the same pieces
+};
+
+// The arrays a draw's vertices are in, one after another: the bytes a vertex of each (multiples of 4, at most 16).
+struct VertexStreams {
+    uint8_t count = 0;
+    std::array<uint8_t, 16> stride{};
+    auto operator<=>(const VertexStreams&) const = default;
+    uint32_t bytes() const {  // a vertex's, in all of them
+        uint32_t n = 0;
+        for (size_t i = 0; i < count; ++i) n += stride[i];
+        return n;
+    }
+};
+
+// Room for draws' vertices such that the vertex buffers bound for one serve the next. Meshes with the same arrays share a
+// slab: in it each array has a stretch of its own, and a mesh the same vertex numbers (its cell) in every one of them. So
+// where the arrays begin is the slab's, and only the first vertex's number is the mesh's, which a draw call takes by itself.
+// An array of a cell is taken and let go by itself (a mesh's texture coordinates may be rewritten and its positions not).
+// The slabs' own room comes from the caller (`room`: bytes -> Region or none; `give`: a Region and its bytes given back).
+class VertexSlabs {
+public:
+    struct Region {
+        int32_t block = -1;
+        uint64_t at = 0;
+    };
+    // (Four vertices of 4 bytes or more: every array of every cell begins on 16 bytes, and no two share 16.)
+    static constexpr uint32_t kUnit = 4;
+    // A slab is as large as the others of its arrays together, within these: few of them, and at most about half of them unused.
+    static constexpr uint64_t kLeastSlab = uint64_t{256} << 10, kMostSlab = uint64_t{8} << 20;
+
+    // A cell for so many vertices in each of these arrays, none of them taken yet (use one, or it is never let go); -1 if there
+    // is no room.
+    template <typename Room>
+    int32_t take(const VertexStreams& streams, uint32_t vertices, Room&& room) {
+        const uint64_t unit_bytes = uint64_t{streams.bytes()} * kUnit, units = (uint64_t{vertices} + kUnit - 1) / kUnit;
+        if (!unit_bytes || !units || units * unit_bytes > kMostSlab) return -1;
+        std::vector<int32_t>& known = by_streams_[streams];
+        uint64_t bytes = 0;
+        for (size_t i = known.size(); i-- > 0;) {
+            Slab& s = slabs_[static_cast<size_t>(known[i])];
+            if (const auto at = s.space.take(units, 1)) return cell(known[i], *at, units);
+            bytes += s.space.size() * unit_bytes;
+        }
+        for (uint64_t want = std::clamp(bytes, kLeastSlab, kMostSlab);; want /= 2) {
+            const uint64_t slab_units = std::max(units, want / unit_bytes);
+            if (const std::optional<Region> region = room(slab_units * unit_bytes)) {
+                const int32_t number = slot(slabs_, free_slabs_);
+                Slab& s = slabs_[static_cast<size_t>(number)];
+                s.streams = streams, s.region = *region, s.space = BlockSpace(slab_units);
+                uint64_t at = region->at;
+                for (size_t i = 0; i < streams.count; ++i) s.base[i] = at, at += slab_units * kUnit * streams.stride[i];
+                known.push_back(number);
+                return cell(number, *s.space.take(units, 1), units);
+            }
+            if (slab_units == units) return -1;
+        }
+    }
+    void use(int32_t c, uint32_t stream) { at(c).used |= 1u << stream; }
+    bool used(int32_t c, uint32_t stream) const { return (at(c).used >> stream & 1) != 0; }
+    const VertexStreams& streams(int32_t c) const { return slab(c).streams; }
+    int32_t block(int32_t c) const { return slab(c).region.block; }
+    uint64_t base(int32_t c, uint32_t stream) const { return slab(c).base[stream]; }  // where the array begins in the block
+    uint32_t first(int32_t c) const { return at(c).first; }                             // the cell's first vertex in it
+    // An array of a cell let go; the cell with the last of them, and the slab with its last cell.
+    template <typename Give>
+    void let_go(int32_t c, uint32_t stream, Give&& give) {
+        Cell& cell = at(c);
+        cell.used &= ~(1u << stream);
+        if (cell.used) return;
+        const int32_t number = cell.slab;
+        Slab& s = slabs_[static_cast<size_t>(number)];
+        s.space.give(cell.first / kUnit, cell.units);
+        free_cells_.push_back(c);
+        if (!s.space.empty()) return;
+        std::erase(by_streams_[s.streams], number);
+        give(s.region, s.space.size() * kUnit * s.streams.bytes());
+        free_slabs_.push_back(number);
+    }
+
+private:
+    struct Slab {
+        VertexStreams streams;
+        Region region;
+        std::array<uint64_t, 16> base{};
+        BlockSpace space{0};  // in units
+    };
+    struct Cell {
+        int32_t slab = -1;
+        uint32_t first = 0, units = 0;
+        uint32_t used = 0;  // the arrays taken, a bit each
+    };
+    template <typename T>
+    static int32_t slot(std::vector<T>& all, std::vector<int32_t>& unused) {
+        if (unused.empty()) return all.emplace_back(), static_cast<int32_t>(all.size() - 1);
+        const int32_t n = unused.back();
+        unused.pop_back();
+        return n;
+    }
+    int32_t cell(int32_t slab, uint64_t at_unit, uint64_t units) {
+        const int32_t c = slot(cells_, free_cells_);
+        cells_[static_cast<size_t>(c)] = {slab, static_cast<uint32_t>(at_unit * kUnit), static_cast<uint32_t>(units), 0};
+        return c;
+    }
+    Cell& at(int32_t c) { return cells_[static_cast<size_t>(c)]; }
+    const Cell& at(int32_t c) const { return cells_[static_cast<size_t>(c)]; }
+    const Slab& slab(int32_t c) const { return slabs_[static_cast<size_t>(at(c).slab)]; }
+    std::vector<Slab> slabs_;
+    std::vector<Cell> cells_;
+    std::vector<int32_t> free_slabs_, free_cells_;
+    std::map<VertexStreams, std::vector<int32_t>> by_streams_;
 };
 
 }  // namespace rr7

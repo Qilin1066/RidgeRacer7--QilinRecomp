@@ -128,9 +128,13 @@ void digest_value(const T& v) {
 // ---- Vulkan, stubbed ----
 
 // Handles counted by type, so that one kind made more or less often (descriptor sets) leaves the others' numbers alone.
+// (From the first number again on another device: a digest has them in it.)
+uint32_t g_devices = 0;
 template <class H>
 H fake_handle() {
     static uintptr_t next = 0x10000;
+    static uint32_t device = 0;
+    if (std::exchange(device, g_devices) != g_devices) next = 0x10000;
     next += 16;
     return reinterpret_cast<H>(next);
 }
@@ -428,6 +432,15 @@ void digest_draw(uint32_t vertices) {
     }
 }
 
+// The memory allocated, for a device let go of with what is on it (--lost: host::Gpu::destroy does so).
+std::mutex g_memory_mutex;
+std::unordered_set<void*> g_memories;
+void end_device() {
+    const std::lock_guard lock(g_memory_mutex);
+    for (void* const m : g_memories) std::free(m);
+    g_memories.clear(), ++g_devices;
+}
+
 void stub_vulkan() {
     vkCreateBuffer = [](VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*, VkBuffer* out) {
         *out = fake_handle<VkBuffer>();
@@ -449,9 +462,17 @@ void stub_vulkan() {
         void* const memory = std::calloc(1, info->allocationSize);
         if (g_cold && memory && !(g_discrete && info->memoryTypeIndex == 1)) std::memset(memory, 1, info->allocationSize);
         *out = reinterpret_cast<VkDeviceMemory>(memory);
+        const std::lock_guard lock(g_memory_mutex);
+        g_memories.insert(memory);
         return VK_SUCCESS;
     };
-    vkFreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks*) { std::free(reinterpret_cast<void*>(m)); };
+    vkFreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks*) {
+        {
+            const std::lock_guard lock(g_memory_mutex);
+            g_memories.erase(reinterpret_cast<void*>(m));
+        }
+        std::free(reinterpret_cast<void*>(m));
+    };
     vkMapMemory = [](VkDevice, VkDeviceMemory m, VkDeviceSize offset, VkDeviceSize, VkMemoryMapFlags, void** out) {
         *out = reinterpret_cast<uint8_t*>(m) + offset;
         return VK_SUCCESS;
@@ -680,6 +701,7 @@ void stub_vulkan() {
     NOP(vkEndCommandBuffer);
     NOP(vkQueueSubmit);
     NOP(vkQueueWaitIdle);
+    NOP(vkDeviceWaitIdle);
     NOP(vkWaitForFences);
     NOP(vkResetFences);
     NOP(vkFlushMappedMemoryRanges);
@@ -1853,6 +1875,55 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
     return true;
 }
 
+// The graphics device lost while a race is drawn (--race --lost), wherever in a frame it falls, in one thread and in two: the
+// frames go on to their end while another thread, as the window's does, has the renderer let go of and made again; and what
+// the one made last gives the GPU is what a new one gives it.
+bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uint32_t repeats) {
+    namespace host = qilin::host;
+    const auto make_again = [&] { rr7::renderer_let_go(), end_device(), rr7::renderer_start(gpu, queue, {}); };
+    race_frames(s, 2, 8, false, false);
+    const auto start = std::make_unique<rr7::RsxState>(s);
+    // (A digest as of a renderer just made: nothing kept by it yet.)
+    const auto fresh = [&](bool split) {
+        make_again();
+        s = *start, g_upload_digest = {};
+        race_frames(s, 2, 8, split, false);
+        s = *start;
+        return race_frames(s, 8, 14, split, false);
+    };
+    const uint64_t one = fresh(false);
+    host::recover_lost_devices(true);
+    std::atomic<bool> over{false};
+    std::atomic<uint32_t> losses{0};
+    std::thread window([&] {
+        while (!over) {
+            if (host::device_lost()) make_again(), ++losses, host::device_made_again();
+            else std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    for (uint32_t i = 0; i < repeats; ++i)
+        for (const bool split : {true, false}) {
+            // (Submissions come several to a frame: the next one after so long, which falls elsewhere each time.)
+            std::thread driver([&, i] {
+                for (uint32_t n = 0; n < 3; ++n) std::this_thread::sleep_for(std::chrono::microseconds(700 * (i + 1) + 1900 * n)), host::lose_device();
+            });
+            s = *start;
+            race_frames(s, 8, 14, split, i % 2 != 0);
+            driver.join();
+            s = *start;
+            race_frames(s, 2, 8, split, false);  // (one asked for as the last frame ended comes here)
+        }
+    over = true;
+    window.join();
+    host::recover_lost_devices(false);
+    const uint64_t again = fresh(true);
+    if (!losses || again != one)
+        return std::fprintf(stderr, "a race after %u lost devices: digest %016llx, not %016llx\n", losses.load(), static_cast<unsigned long long>(again),
+                            static_cast<unsigned long long>(one)), false;
+    std::printf("the device lost %u times in a race's frames: they went on, and the same after: digest %016llx\n", losses.load(), static_cast<unsigned long long>(one));
+    return true;
+}
+
 // ---- Scenes never seen (--cold) ----
 //
 // Shaped like the first frame of a race: a thousand draws of 20 MB of vertices in 640s, three attributes each, an index list
@@ -2611,7 +2682,7 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false;
-    bool timing_only = false, session = false;
+    bool timing_only = false, session = false, lost = false;
     uint32_t repeats = 3, asked_page_bytes = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2634,6 +2705,7 @@ int main(int argc, char** argv) {
         else if (a == "--race") g_lazy = race = true;
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
+        else if (a == "--lost") lost = true;
         else if (a == "--session") g_lazy = g_cold = session = true;
         else if (a == "--page-size" && i + 1 < argc) asked_page_bytes = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--surfaces") g_lazy = surfaces = true;
@@ -2645,7 +2717,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N] [--lost]] [--cold|--cold-time|--session] [--page-size BYTES]\n"), 2;
     }
 #if !defined(_WIN32)
     if (g_cold) g_page_bytes = static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
@@ -2699,6 +2771,7 @@ int main(int argc, char** argv) {
     if (!verify_kept_state(s)) return 1;
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
+    if (race && lost) return verify_race(s, 0, 1) && verify_lost(s, gpu, queue, repeats) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
     if (g_cold) {
         if (session) return verify_session(s) ? 0 : 1;

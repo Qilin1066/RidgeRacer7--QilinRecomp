@@ -813,6 +813,8 @@ set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES TIMEOUT 30)
 # A race's frames with a game's thread writing over each as its label allows: the same work given to the GPU by the RSX in
 # one thread and in two (rsx_render_thread.hpp), again and again.
 add_test(NAME ridgeracer7_rsx_race COMMAND ridgeracer7_rsx_bench --race --frames 2 --repeat 10)
+# The graphics device lost in the middle of it, over and over: the renderer let go of and made again, and the frames going on.
+add_test(NAME ridgeracer7_rsx_lost COMMAND ridgeracer7_rsx_bench --race --lost --repeat 10)
 set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
 # Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
 add_test(NAME ridgeracer7_rsx_cold COMMAND ridgeracer7_rsx_bench --cold)

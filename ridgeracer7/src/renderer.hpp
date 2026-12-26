@@ -238,6 +238,12 @@ void renderer_set_display_size(uint32_t width, uint32_t height);
 void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump);
 void renderer_reload_texture_packs();
 bool renderer_started();
+// The graphics device lost (host::device_lost). From the window's thread: waits until nobody draws, then lets go of the
+// renderer whole, leaving guest memory touchable as it stands; renderer_start then makes another, on the device made again.
+// What draws waits meanwhile, inside its next call, until host::device_made_again.
+void renderer_let_go();
+// For a wait inside the present sink (the game held at a flip): nothing of the renderer's is used while it lasts.
+void renderer_while_away(const std::function<void()>& wait);
 // Draws it, into a batch: surfaces stay on the GPU until the batch is flushed. Then what was drawn is written back to guest
 // memory: when something first touches it (its pages are unreadable until then: renderer_fault), or at once where faults
 // aren't handled or RR7_EAGER_WRITEBACK is set. The RSX's thread flushes at every point where the game may look (rsx.cpp); the renderer itself when a

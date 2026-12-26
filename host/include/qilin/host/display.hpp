@@ -45,6 +45,13 @@ public:
     Display(const Display&) = delete;
     Display& operator=(const Display&) = delete;
 
+    // The graphics device lost (vulkan.hpp): graphics_gone lets go of all that is on it, the window staying as it is (its
+    // title says what it waits for, and poll goes on answering it); graphics_back makes it all again, on the device there is
+    // now, or says why there is none yet. Nothing is presented between the two. gpu() stays the same object. The overlay is
+    // the caller's to take off before and put back after.
+    void graphics_gone();
+    bool graphics_back(std::string& why);
+
     // Handle the window's events. False once the player has closed it.
     bool poll();
     // iPadOS and iOS: the app isn't in front (the system's "will enter the background" until "did enter the

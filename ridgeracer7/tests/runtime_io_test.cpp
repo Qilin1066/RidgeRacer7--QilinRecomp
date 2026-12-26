@@ -320,9 +320,9 @@ void file_semantics() {
         check(call("cellFsOpen", {0x1000, 0, kResult, 0, 0}) == rr7::kOk, "open a file of the disc's");
         fd = rr7::load32(kResult);
         uint64_t at = 0;
-        const auto read = [&](uint64_t bytes) {
-            const uint64_t expected = at >= whole.size() ? 0 : std::min<uint64_t>(bytes, whole.size() - at);
-            check(call("cellFsRead", {fd, 0x10000, bytes, kResult}) == rr7::kOk && rr7::load64(kResult) == expected &&
+        const auto read = [&](uint64_t asked) {
+            const uint64_t expected = at >= whole.size() ? 0 : std::min<uint64_t>(asked, whole.size() - at);
+            check(call("cellFsRead", {fd, 0x10000, asked, kResult}) == rr7::kOk && rr7::load64(kResult) == expected &&
                       (!expected || std::memcmp(memory.data() + 0x10000, whole.data() + at, expected) == 0),
                   "a read of the disc's file gives its bytes at the descriptor's place");
             at += expected;

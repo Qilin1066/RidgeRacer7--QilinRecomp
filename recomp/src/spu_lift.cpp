@@ -519,6 +519,9 @@ private:
                 break;
             case Op::rotqby: case Op::rotqbyi:
                 if (has(a) != Has::quadword || (in.op == Op::rotqby && has(b) != Has::steady)) return std::nullopt;
+                // (The host's fill reads it at the load: worked out after that, it would be the round before's.)
+                for (uint32_t from = fill.load; in.op == Op::rotqby && from < at[j]; from += 4)
+                    if (spu_uses(cfg_->at(from)).written.test(b)) return std::nullopt;
                 fill.turn = in, result = Has::count;
                 break;
             case Op::clgth:

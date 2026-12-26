@@ -195,7 +195,7 @@ public:
             case Kind::draw: draw(slots_[item.args[0]]); break;
             case Kind::clear: {
                 Clear c;
-                std::memcpy(&c, payload_.data() + item.args[0], sizeof c);
+                std::memcpy(static_cast<void*>(&c), payload_.data() + item.args[0], sizeof c);  // (trivially copied: push_clear; GCC asks for the cast)
                 renderer_clear(c);
                 break;
             }

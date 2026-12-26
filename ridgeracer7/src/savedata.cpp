@@ -649,6 +649,7 @@ void load_or_save(Cpu& c, bool saving, const std::string& name, uint32_t buffer,
         }
         if (!written) {
             qilin::rt::log("save data %s: couldn't be written whole (%s): the game is told so", name.c_str(), why.c_str());
+            qilin::saves::unread_saves().failed(name, why);
             c.r[3] = kErrorAccess;
             return;
         }

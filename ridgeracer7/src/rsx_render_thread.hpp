@@ -58,10 +58,9 @@ namespace rr7 {
 
 class RsxRenderThread {
 public:
-    // Draws handed on and not yet done, at most. The commands' thread, ahead by that many, sleeps until a quarter are done: the
-    // others are what the render thread has while this one wakes. (Woken at half, on a full computer, it often came milliseconds
-    // too late in a scene's first frame, the render thread idle meanwhile.) (With 1,536 draws, more than a race's frame has, the
-    // bench's median frame took 5% longer: more memory gone round.)
+    // Draws handed on and not yet done, at most. The commands' thread, ahead by that many, sleeps until half are done: the
+    // other half, a millisecond of a race, is what the render thread has while this one wakes. (With 1,536, more than a
+    // race's frame has, the bench's median frame took 5% longer: more memory gone round.)
     static constexpr uint32_t kDraws = 512;
     static constexpr uint32_t kItems = 2048;        // items likewise
     static constexpr uint32_t kPayload = 1u << 17;  // words that go with them (constants, inline transfers)
@@ -76,7 +75,6 @@ public:
     // Nanoseconds waited, so far: the commands' thread for the render thread; the render thread for items, and for the
     // commands' thread to read on past a report.
     std::atomic<uint64_t> behind_ns{0}, idle_ns{0}, report_ns{0};
-    std::atomic<uint64_t> read_ns{0};  // and what the render thread read for its draws before the renderer had them (read_draw)
 
     // ---- The commands' thread ----
 
@@ -138,7 +136,7 @@ public:
     }
     // How many items have been handed on: the last one's number.
     uint64_t pushed() const { return pushed_; }
-    // Waits until item `seq` is done. (Asleep, until a quarter of what is waiting is: not woken for each.)
+    // Waits until item `seq` is done. (Asleep, until half of what is waiting is: not woken for each.)
     void wait_done(uint64_t seq) {
         if (known_done_ >= seq) return;
         known_done_ = done_.load(std::memory_order_acquire);
@@ -156,13 +154,13 @@ public:
                 cpu_relax();
             }
         } while (std::chrono::steady_clock::now() - from < kSpin);
-        const uint64_t enough = std::max(seq, known_done_ + (pushed_ - known_done_) / 4);
+        const uint64_t half = std::max(seq, known_done_ + (pushed_ - known_done_) / 2);
         {
             std::unique_lock lock(mutex_);
             // (Asked for before done_ is looked at, both in the one order of sequentially consistent accesses; the render
             // thread moves done_, then looks at what is asked: one of the two sees the other's.)
-            wanted_.store(enough);
-            done_cv_.wait(lock, [&] { return done_.load() >= enough; });
+            wanted_.store(half);
+            done_cv_.wait(lock, [&] { return done_.load() >= half; });
             wanted_.store(UINT64_MAX);
         }
         known_done_ = done_.load(std::memory_order_acquire);
@@ -262,8 +260,8 @@ private:
     // the system); kick() wakes it for fewer.
     static constexpr uint64_t kWakeFor = 8;
 
-    static void add(std::atomic<uint64_t>& ns, std::chrono::steady_clock::time_point from, uint64_t times = 1) {
-        ns.fetch_add(times * static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
+    static void add(std::atomic<uint64_t>& ns, std::chrono::steady_clock::time_point from) {
+        ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()), std::memory_order_relaxed);
     }
     void wake() {
         { const std::lock_guard lock(mutex_); }
@@ -375,11 +373,7 @@ private:
             for (uint32_t units = slot.units; units; units &= units - 1) d.textures[static_cast<size_t>(std::countr_zero(units))] = slot.textures[n++];
         }
         d.index_array = {}, d.kept_indices = nullptr;
-        const bool timed = timing && ++drawn_count_ % kTimedDraws == 0;
-        const auto from = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const bool drawn = read_draw(view_, d);
-        if (timed) add(read_ns, from, kTimedDraws);
-        if (drawn) renderer_draw(d);
+        if (read_draw(view_, d)) renderer_draw(d);
     }
     void write_inline(const Args& args) {
         const auto [from, bytes, pitch, width, first, count, at, unused] = args;
@@ -406,8 +400,6 @@ private:
     // The render thread's.
     GuestView view_;
     Draw drawn_;  // the draw as it was handed on, whole
-    static constexpr uint32_t kTimedDraws = 8;  // (one draw in so many is timed as it is read, for all: read_ns)
-    uint32_t drawn_count_ = 0;
     std::array<float, kConstantWords> constants_{};
     // Handed over.
     std::vector<Slot> slots_ = std::vector<Slot>(kDraws);

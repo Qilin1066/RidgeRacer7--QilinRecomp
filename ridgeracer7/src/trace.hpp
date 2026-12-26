@@ -50,11 +50,6 @@ enum : uint32_t {
     kPartStepNs = 13,  // 13 on: a draw's steps (renderer.hpp's DrawStep), in their order
     kPartImageNs = 41,  // new textures' images made (renderer.hpp's RendererTimes::image_ns)
     kPartEvictNs = 42,  // textures let go at flushes (RendererTimes::evict_ns)
-    kPartFinishNs = 43, kPartWatchNs,  // at flushes: the converting threads' jobs finished (not in kPartFlushNs); what was read watched (in it)
-    // With two threads, the render thread's: waiting for commands, waiting at labels, reading draws' indices and programs; and
-    // the commands' thread's waits for it (in kPartGatherNs where for room for a draw).
-    kPartIdleNs = 45, kPartReportNs, kPartReadNs, kPartBehindNs,
-    kPartClearNs = 49, kPartBlockNs,  // the renderer's clears; blocks of the GPU's memory allocated in draws and clears
     kPartCpuNs = 40,   // the RSX's thread's own processor time (Windows counts it in 15.6 ms ticks: meaningful only over many flips)
 };
 

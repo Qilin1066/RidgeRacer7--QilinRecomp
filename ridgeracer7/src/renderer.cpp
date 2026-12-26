@@ -155,57 +155,6 @@ struct SurfaceEntry {
 // Textures' images in a few large blocks of the GPU's memory (render_pool.hpp says why): an image is bound at a place
 // in a block of a memory type it takes, a new block made when none has room; one larger than a quarter of a block has
 // memory of its own, as before. The RSX's thread only (images are made in draws and let go at flushes).
-// A block of the GPU's memory allocated ahead on a thread of its own: 64 MB took 3 to 4 ms (GTX 1080 Ti), and the scene that
-// needs one more is the one that has most else to do. One a pool, asked for once its last block is half full, and only where
-// the GPU has memory of its own and plenty.
-std::atomic<uint64_t> g_blocks{0}, g_block_ns{0};
-class SpareMemory {
-public:
-    void want(const host::Gpu& gpu, VkDeviceSize bytes, uint32_t type) {
-        if (gpu.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU || gpu.memory.memoryHeaps[gpu.memory.memoryTypes[type].heapIndex].size < (VkDeviceSize{3} << 30)) return;
-        if (refused_ || state_.load(std::memory_order_acquire) != State::none) return;
-        bytes_ = bytes, type_ = type;
-        state_.store(State::asked, std::memory_order_relaxed);
-        const bool started = qilin::rt::wanted_thread("allocating graphics memory", [this, device = gpu.device] {
-            std::thread([this, device] {
-                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                mai.allocationSize = bytes_, mai.memoryTypeIndex = type_;
-                const bool made = vkAllocateMemory(device, &mai, nullptr, &memory_) == VK_SUCCESS;
-                state_.store(made ? State::ready : State::failed, std::memory_order_release);
-            }).detach();
-        });
-        if (!started) state_.store(State::none, std::memory_order_relaxed), refused_ = true;
-    }
-    // The spare, if it is there and of this size and type; else (still on its way, or none asked for) null.
-    VkDeviceMemory take(VkDeviceSize bytes, uint32_t type) {
-        if (state_.load(std::memory_order_acquire) != State::ready || bytes_ != bytes || type_ != type) return VK_NULL_HANDLE;
-        state_.store(State::none, std::memory_order_relaxed);
-        return std::exchange(memory_, VK_NULL_HANDLE);
-    }
-    // Memory is short: the spare back to the system, and no more asked for.
-    void let_go(const host::Gpu& gpu) {
-        refused_ = true;
-        if (state_.load(std::memory_order_acquire) == State::ready) vkFreeMemory(gpu.device, std::exchange(memory_, VK_NULL_HANDLE), nullptr), state_.store(State::none, std::memory_order_relaxed);
-    }
-
-private:
-    enum class State : uint8_t { none, asked, ready, failed };
-    std::atomic<State> state_{State::none};
-    VkDeviceSize bytes_ = 0;
-    uint32_t type_ = 0;
-    VkDeviceMemory memory_ = VK_NULL_HANDLE;  // (the thread's until `ready`)
-    bool refused_ = false;
-};
-// A block, allocated now, its time counted (RendererTimes::block_ns).
-VkResult allocate_block(const host::Gpu& gpu, VkDeviceSize bytes, uint32_t type, VkDeviceMemory& memory) {
-    const auto start = std::chrono::steady_clock::now();
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = bytes, mai.memoryTypeIndex = type;
-    const VkResult result = vkAllocateMemory(gpu.device, &mai, nullptr, &memory);
-    ++g_blocks, g_block_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    return result;
-}
-
 class TexturePool {
 public:
     static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{64} << 20;
@@ -223,8 +172,10 @@ public:
             for (size_t i = 0; i <= blocks_.size(); ++i) {
                 if (i == blocks_.size() || !blocks_[i].memory) {  // (one more, or a block let go made again)
                     const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                    VkDeviceMemory memory = spare_.take(kBlockBytes, type);
-                    if (!memory && allocate_block(gpu, kBlockBytes, type, memory) != VK_SUCCESS) break;  // (no room for a block: its own, below)
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    mai.allocationSize = kBlockBytes, mai.memoryTypeIndex = type;
+                    VkDeviceMemory memory = VK_NULL_HANDLE;
+                    if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) break;  // (no room for a block: its own, below)
                     if (i == blocks_.size()) blocks_.push_back(Block{memory, type, BlockSpace(kBlockBytes)});
                     else blocks_[i] = Block{memory, type, BlockSpace(kBlockBytes)};
                 }
@@ -232,8 +183,6 @@ public:
                 if (!((req.memoryTypeBits >> b.type) & 1)) continue;
                 if (const auto at = b.space.take(req.size, req.alignment)) {
                     host::check(vkBindImageMemory(gpu.device, image, b.memory, *at), "vkBindImageMemory");
-                    b.used += req.size;
-                    if (i + 1 == blocks_.size() && b.used > kBlockBytes / 2) spare_.want(gpu, kBlockBytes, b.type);
                     return {static_cast<int32_t>(i), *at, req.size};
                 }
             }
@@ -255,12 +204,11 @@ public:
     }
     // The place a slot held, free again (its image destroyed first, and no batch in flight using it).
     void release(const Slot& s) {
-        if (s.block >= 0) blocks_[static_cast<size_t>(s.block)].space.give(s.at, s.bytes), blocks_[static_cast<size_t>(s.block)].used -= s.bytes;
+        if (s.block >= 0) blocks_[static_cast<size_t>(s.block)].space.give(s.at, s.bytes);
     }
     // The blocks nothing is in, back to the system (their numbers stay: slots name blocks by them). No work on the GPU can
     // be using one: a place is given back only once none does.
     void let_go(const host::Gpu& gpu) {
-        spare_.let_go(gpu);
         for (Block& b : blocks_)
             if (b.memory && b.space.empty()) vkFreeMemory(gpu.device, b.memory, nullptr), b.memory = VK_NULL_HANDLE;
     }
@@ -270,9 +218,7 @@ private:
         VkDeviceMemory memory;
         uint32_t type;
         BlockSpace space;
-        VkDeviceSize used = 0;
     };
-    SpareMemory spare_;
     std::vector<Block> blocks_;  // (kept: the game's textures come and go within them; let go only where memory is short)
 };
 
@@ -295,14 +241,12 @@ struct Watch {
     uint32_t unchanged = 0;                 // uses in a row its bytes hashed as before
     std::atomic<uint32_t> watch_faults{0};  // writes that found it watched
     uint32_t address = 0;                   // its guest bytes [address, address + bytes) (0: not looked at yet)
-    uint32_t handed = UINT32_MAX;           // the batch (its low bits) it was given to a worker to watch in (hand_watches; the RSX's thread)
     uint64_t bytes = 0;
     uint64_t checked = UINT64_MAX;          // the batch its bytes were last found as it holds them in (read, hashed or watched)
 };
 
 // A texture kept on the GPU between draws, by its fields; its texels are decoded again only when the guest bytes it
 // covers hash differently.
-static_assert(sizeof(Watch) == 64);  // (one line of the cache: a race's frame looks at thousands)
 struct CachedTexture : Watch {
     host::Image image;
     TexturePool::Slot slot;  // where its image's memory is (image.memory is null when in a block)
@@ -476,10 +420,8 @@ void unwatch_bytes(uint64_t from, uint64_t to) {
     if (g_watched_pages.any()) release_pages(from / page, std::min((to + page - 1) / page, (uint64_t{1} << 32) / page));
 }
 
-void finish_jobs();
 // A texture or run no longer watched: off its pages (each writable again once nothing watches it). The RSX's thread.
 void unwatch(Watch& t) {
-    if (t.handed == static_cast<uint32_t>(g_batch.load(std::memory_order_relaxed))) finish_jobs();  // (a worker may be at it)
     if (!t.registered) return;
     const std::lock_guard lock(g_watch_mutex);
     if (t.watched.exchange(false, std::memory_order_acq_rel)) g_unwatched.fetch_add(1, std::memory_order_acq_rel);
@@ -496,7 +438,7 @@ std::vector<SurfaceEntry*> g_pending;
 std::mutex g_pending_mutex;
 
 // Watches textures or runs whose guest bytes [address, address + bytes) they hold as they are now, in the order of their
-// addresses. The RSX's thread, or a worker it gave them to.
+// addresses. The RSX's thread.
 void watch_pages(std::span<Watch* const> watches) {
     const uint64_t page = guest_page_size(), now = g_batch.load(std::memory_order_relaxed);
     const std::lock_guard pending_lock(g_pending_mutex);
@@ -530,26 +472,6 @@ void watch_pages(Watch& t, uint32_t address, uint64_t bytes) {
     Watch* const one = &t;
     watch_pages(std::span<Watch* const>(&one, 1));
 }
-
-// Watches to begin (Renderer::to_watch), each with its address.
-struct ToWatch {
-    uint32_t address;
-    Watch* watch;
-};
-struct WatchList {
-    std::vector<ToWatch> given;
-    std::vector<Watch*> watched;  // (kept between: watch's)
-    // Their pages read-only, in the order of their addresses, each once.
-    void watch() {
-        const auto before = [](const ToWatch& a, const ToWatch& b) { return a.address != b.address ? a.address < b.address : std::less<>()(a.watch, b.watch); };
-        if (!std::ranges::is_sorted(given, before)) std::ranges::sort(given, before);
-        watched.clear();
-        for (const ToWatch& t : given)
-            if (watched.empty() || watched.back() != t.watch) watched.push_back(t.watch);
-        given.clear();
-        if (!watched.empty()) watch_pages(watched);
-    }
-};
 
 // A write fault at this page (number): everything watching it changed, the page writable. Any thread.
 bool watch_fault(uint64_t page_number) {
@@ -773,7 +695,7 @@ struct RunKeyHash {
     }
 };
 // A buffer in the GPU's own memory, for vertices copied into it (the CPU never writes it).
-host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, SpareMemory& spare) {
+host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
     host::Buffer b;
     b.size = size;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -781,9 +703,9 @@ host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsag
     host::check(vkCreateBuffer(gpu.device, &bci, nullptr, &b.buffer), "vkCreateBuffer");
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
-    const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    b.memory = spare.take(req.size, type);
-    if (!b.memory) host::check(allocate_block(gpu, req.size, type, b.memory), "vkAllocateMemory");
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
     host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     return b;
 }
@@ -810,19 +732,14 @@ public:
             if (i == blocks_.size()) {
                 if (blocks_.size() >= kMostBlocks) return std::nullopt;
                 blocks_.push_back(Block{g_arenas_shared ? arena_buffer(gpu, kBlockBytes)
-                                                   : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, spare_),
+                                                   : device_buffer(gpu, kBlockBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
                                         BlockSpace(kBlockBytes)});
             }
-            if (const auto at = blocks_[i].space.take(size, 16)) {
-                Block& b = blocks_[i];
-                b.used += size;
-                if (i + 1 == blocks_.size() && b.used > kBlockBytes / 2 && blocks_.size() < kMostBlocks && !b.memory.mapped) ask_ahead(gpu, b);
-                return Place{static_cast<int32_t>(i), *at};
-            }
+            if (const auto at = blocks_[i].space.take(size, 16)) return Place{static_cast<int32_t>(i), *at};
         }
         return std::nullopt;
     }
-    void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, size), blocks_[static_cast<size_t>(block)].used -= size; }
+    void give(int32_t block, VkDeviceSize at, VkDeviceSize size) { blocks_[static_cast<size_t>(block)].space.give(at, size); }
     VkBuffer buffer(int32_t block) const { return blocks_[static_cast<size_t>(block)].memory.buffer; }
     uint8_t* at(int32_t block, VkDeviceSize offset) const { return static_cast<uint8_t*>(blocks_[static_cast<size_t>(block)].memory.mapped) + offset; }
 
@@ -830,17 +747,7 @@ private:
     struct Block {
         host::Buffer memory;
         BlockSpace space;
-        VkDeviceSize used = 0;
     };
-    // The next block's memory, asked for once for each block.
-    void ask_ahead(const host::Gpu& gpu, const Block& b) {
-        if (std::exchange(asked_for_, blocks_.size()) == blocks_.size()) return;
-        VkMemoryRequirements req;
-        vkGetBufferMemoryRequirements(gpu.device, b.memory.buffer, &req);
-        spare_.want(gpu, req.size, gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
-    }
-    SpareMemory spare_;
-    size_t asked_for_ = 0;
     std::vector<Block> blocks_;  // (never freed: the runs come and go within them)
 };
 
@@ -1310,10 +1217,13 @@ struct Renderer {
     uint64_t kept_batch = UINT64_MAX;
     CheckedPages checked_pages;  // the pages of checked_now's and kept_now's bytes
     // What the batch has read and is to be watched from here on, its pages not read-only yet (watch_waiting).
+    struct ToWatch {
+        uint32_t address;
+        Watch* watch;
+        bool operator==(const ToWatch& o) const { return watch == o.watch; }
+    };
     std::vector<ToWatch> to_watch;
-    WatchList watches_left;               // (kept between: watch_waiting's)
-    std::deque<WatchList> watches_given;  // the workers', the first `lists_given` of them, until their jobs are finished
-    size_t lists_given = 0;
+    std::vector<Watch*> watched_now;  // (kept between: watch_waiting's)
     struct Freed {
         int32_t block;
         VkDeviceSize at, size;
@@ -1417,7 +1327,6 @@ struct Stats {
     std::atomic<uint64_t> surface_images{0}, surface_image_ns{0}, surface_staging_ns{0}, surface_grows{0}, surface_grow_ns{0};  // RendererTimes
     std::atomic<uint64_t> surface_stagings{0}, surface_reads{0}, surface_read_ns{0}, fresh_reads{0}, fresh_read_ns{0}, surface_discards{0}, one_colour_reads{0};
     std::atomic<uint64_t> overlap_flushes{0}, overlap_flush_ns{0};
-    std::atomic<uint64_t> finish_ns{0}, watch_ns{0}, clear_ns{0};
     std::atomic<uint64_t> kept_lists{0};  // draws whose index list was kept from an earlier one
     std::atomic<uint64_t> program_ns{0}, vertex_ns{0}, constant_ns{0};  // a draw's programs found, vertices and indices, constants (parts_timed)
     std::array<std::atomic<uint64_t>, kDrawSteps> step_ns{};               // a draw's other steps (parts_timed: RendererTimes::step_ns)
@@ -1491,7 +1400,6 @@ public:
         uint64_t* hash = nullptr;  // ...and its guest bytes' hash put here after (a film's plane: not hashed before)
         size_t copied = 0;  // or so many bytes copied as they are (a texture pack's picture)
         OneColourScan* scan = nullptr;  // or rows [stride, count) of a surface looked through (one_colour_surface)
-        WatchList* watches = nullptr;   // or these watched (hand_watches)
     };
     // Workers made at the first use, by the host's cores (none with two or fewer: then every run is converted at once).
     bool on() {
@@ -1556,13 +1464,6 @@ public:
         job.scan = &scan;
         add(job, 0);
     }
-    // Watches begun by a worker, theirs until finish. (What they are of counts as being read: before the RSX itself writes
-    // there they are done, and its write is seen as any.)
-    void add_watches(WatchList& list, const uint8_t* from, size_t bytes) {
-        Job job{0, 0, 0, 0, from, nullptr};
-        job.watches = &list;
-        add(job, bytes);
-    }
     static void scan_rows(OneColourScan& scan, uint32_t from, uint32_t to);
     // finish, if a run given (not yet finished) reads any of [from, from + bytes): guest memory about to be written. Any thread.
     void finish_if_reads(const uint8_t* from, size_t bytes) {
@@ -1584,8 +1485,6 @@ public:
     static void run(const Job& j) {
         if (j.scan) {
             scan_rows(*j.scan, j.stride, j.count);
-        } else if (j.watches) {
-            j.watches->watch();
         } else if (j.copied) {
             std::memcpy(j.out, j.from, j.copied);
         } else if (j.texture) {
@@ -1689,7 +1588,6 @@ VertexJobs& vertex_jobs() {
     static VertexJobs& jobs = *new VertexJobs;
     return jobs;
 }
-void finish_jobs() { vertex_jobs().finish(); }
 bool keep_vertices() {
     static const bool on = [] {
         const char* const v = std::getenv("RR7_KEEP_VERTICES");
@@ -3348,32 +3246,18 @@ void mark_kept(Renderer& r, KeptRun& k) {
 // from before the first of those, all of it together: its pages, much of them side by side, in a few calls into the system, where a
 // call or more for each run took longer than converting it. (What the RSX itself writes there before that undoes `checked`:
 // renderer_guest_written.)
-void take_watches(Renderer& r, WatchList& into) {
-    for (const ToWatch& t : r.to_watch)
-        if (t.watch->checked == r.flushes && t.watch->handed != static_cast<uint32_t>(r.flushes) && !t.watch->registered && t.watch->bytes) into.given.push_back(t);
-    r.to_watch.clear();
-}
-// So many at a time are given to a worker while the batch is still being recorded: a scene's first frame had thousands left to
-// its flush, more than a millisecond's. (Watched earlier than they need be, which is as good: the game isn't yet told it may
-// write. What is given is done before anything the wait was for: renderer_vertices_read and renderer_flush finish the jobs first.)
-constexpr size_t kWatchesGiven = 256;
-void hand_watches(Renderer& r) {
-    if (!vertex_jobs().on()) return;
-    if (r.lists_given == r.watches_given.size()) r.watches_given.emplace_back();
-    WatchList& list = r.watches_given[r.lists_given];
-    take_watches(r, list);
-    if (list.given.empty()) return;
-    ++r.lists_given;
-    uint64_t from = UINT64_MAX, to = 0;
-    for (const ToWatch& t : list.given) t.watch->handed = static_cast<uint32_t>(r.flushes), from = std::min<uint64_t>(from, t.address), to = std::max(to, t.address + t.watch->bytes);
-    vertex_jobs().add_watches(list, guest_memory() + from, static_cast<size_t>(to - from));
-}
-// (After the workers' jobs are finished.)
 void watch_waiting(Renderer& r) {
-    r.lists_given = 0;
     if (r.to_watch.empty()) return;
-    take_watches(r, r.watches_left);
-    r.watches_left.watch();
+    const auto before = [](const Renderer::ToWatch& a, const Renderer::ToWatch& b) { return a.address != b.address ? a.address < b.address : std::less<>()(a.watch, b.watch); };
+    if (!std::ranges::is_sorted(r.to_watch, before)) std::ranges::sort(r.to_watch, before);
+    r.watched_now.clear();
+    const Watch* last = nullptr;
+    for (const Renderer::ToWatch& t : r.to_watch) {
+        if (t.watch != last && t.watch->checked == r.flushes && !t.watch->registered && t.watch->bytes) r.watched_now.push_back(t.watch);
+        last = t.watch;
+    }
+    r.to_watch.clear();
+    if (!r.watched_now.empty()) watch_pages(r.watched_now);
 }
 // Whether what is read from these guest bytes for the first time, or anew, is to be watched from now on without being hashed.
 bool watch_at_sight(const Renderer& r, const Watch& w, uint32_t address, uint64_t bytes) {
@@ -3616,7 +3500,7 @@ void begin_batch(Renderer& r, bool update_packs = true) {
 // The batch: everything drawn since the last flush is submitted, and its surfaces written back to guest memory (when
 // touched: then nothing waits for it here).
 void renderer_vertices_converted() { vertex_jobs().finish(); }
-bool renderer_reads_unwatched() { return g_renderer && (!g_renderer->to_watch.empty() || g_renderer->lists_given); }
+bool renderer_reads_unwatched() { return g_renderer && !g_renderer->to_watch.empty(); }
 void renderer_vertices_read() {
     vertex_jobs().finish();
     if (g_renderer) watch_waiting(*g_renderer);
@@ -3663,12 +3547,9 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
 
 void renderer_flush(const char* why) {
     if (!g_renderer || !g_renderer->recording) return;
-    const Clock::time_point finish_start = Clock::now();
     vertex_jobs().finish();  // (the batch's vertices in the arena before it is submitted)
     const Clock::time_point flush_start = Clock::now();
-    g_stats.finish_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(flush_start - finish_start).count());
     watch_waiting(*g_renderer);
-    g_stats.watch_ns += since(flush_start);
     {
         const std::lock_guard lock(g_flush_reasons_mutex);
         if (const auto it = g_flush_reasons.find(std::string_view(why)); it != g_flush_reasons.end()) ++it->second;
@@ -4072,7 +3953,6 @@ RendererTimes renderer_times() {
     t.draws = g_stats.draws, t.draw_ns = g_stats.draw_ns, t.texture_ns = g_stats.texture_ns;
     t.hash_ns = g_stats.hash_ns, t.hash_bytes = g_stats.hash_bytes, t.decode_ns = g_stats.decode_ns, t.decode_bytes = g_stats.texture_bytes;
     t.surface_textures = g_stats.surface_textures, t.upload_ns = g_stats.upload_ns;
-    t.finish_ns = g_stats.finish_ns, t.watch_ns = g_stats.watch_ns, t.clear_ns = g_stats.clear_ns, t.blocks = g_blocks, t.block_ns = g_block_ns;
     t.flushes = g_stats.flushes, t.flush_ns = g_stats.flush_ns, t.gpu_wait_ns = g_stats.wait_ns;
     t.writebacks_rsx = g_stats.on_demand_rsx, t.writeback_rsx_ns = g_stats.on_demand_rsx_ns;
     t.writebacks_other = g_stats.on_demand - t.writebacks_rsx, t.writeback_other_ns = g_stats.on_demand_ns - t.writeback_rsx_ns;
@@ -6001,17 +5881,12 @@ void renderer_draw(const Draw& d) {
     }
     lap(DrawStep::commands);
     add_draw_stat(g_stats.draws, 1);
-    if (r.to_watch.size() >= kWatchesGiven) hand_watches(r);
     add_draw_stat(g_stats.draw_ns, timed_since(draw_start));
 }
 
 void renderer_clear(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
-    struct Timed {
-        Clock::time_point start = Clock::now();
-        ~Timed() { g_stats.clear_ns += since(start); }
-    } timed;
     Renderer& r = *g_renderer;
     if (!r.replaying && g_interpolate.load(std::memory_order_relaxed)) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;

@@ -862,7 +862,7 @@ void stub_order() {
     static const auto copy_buffer = vkCmdCopyBuffer;
     vkCmdCopyBuffer = [](VkCommandBuffer cmd, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* copies) {
         if (g_digesting) g_ordered[cmd].push_back([=, regions = std::vector<VkBufferCopy>(copies, copies + count)] { copy_buffer(cmd, from, to, count, regions.data()); });
-        else if (!g_cold) copy_buffer(cmd, from, to, count, copies);  // (--cold-time: the GPU's work, not the drawing thread's)
+        else copy_buffer(cmd, from, to, count, copies);
     };
     vkCmdCopyBufferToImage = [](VkCommandBuffer cmd, VkBuffer from, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
         // (--cold's textures are DXT1 of one level, whole: eight bytes for four texels by four.)
@@ -1473,7 +1473,6 @@ struct Acts {
     rr7::Draw d;
     std::function<void(uint32_t)> before_index_list;  // (check_index_lists: called with the draw's number)
     std::function<void()> before_draw;                // (verify_cold)
-    rr7::RsxRenderThread* render = nullptr;           // (cold_time: the draws given to a thread of their own)
     void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
         ++draws;
         if (before_draw) before_draw();
@@ -1484,10 +1483,6 @@ struct Acts {
             g_lists->push_back({plain.indices});
         }
         if (depth == Depth::parse) return;
-        if (render) {
-            rr7::gather_state(*s, {rr7::guest_memory(), io_address, rr7::renderer_kept_indices}, first, count, indexed, at, render->next_draw());
-            return render->push_draw();
-        }
         if (!rr7::gather_draw(*s, {rr7::guest_memory(), io_address, depth == Depth::draw ? rr7::renderer_kept_indices : nullptr}, first, count, indexed, at, d)) return;
         if (depth == Depth::draw) rr7::renderer_draw(d);
     }
@@ -1498,8 +1493,7 @@ struct Acts {
         case 0x1714:
         case 0x1fd8: return;
         case rr7::kMethodFlip:
-            if (render) render->push_call([](rr7::RsxRenderThread&, const rr7::RsxRenderThread::Args&, uint64_t) { rr7::renderer_flush("a flip"); });
-            else if (depth == Depth::draw) rr7::renderer_flush("a flip");
+            if (depth == Depth::draw) rr7::renderer_flush("a flip");
             return;
         case 0x1d94: {
             if (depth != Depth::draw) return;
@@ -1510,7 +1504,6 @@ struct Acts {
             c.color_surface = {rr7::kRsxLocal + st[0x0210], st[0x020c], st[0x0208] & 0x1f, c.x1, c.y1};
             c.depth = (argument & 1) != 0, c.stencil = (argument & 2) != 0, c.depth_value = st[0x1d8c];
             c.depth_surface = {rr7::kRsxLocal + st[0x0214], st[0x022c], 2, c.x1, c.y1};
-            if (render) return render->push_clear(c);
             rr7::renderer_clear(c);
             return;
         }
@@ -1969,25 +1962,10 @@ bool verify_cold(rr7::RsxState& s) {
     if (g_digest != kExpected) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected));
     return g_digest == kExpected;
 }
-std::array<double, 2> g_drawing_time{};  // the drawing thread's processor_time
-void cold_time(rr7::RsxState& s, bool split) {
+void cold_time(rr7::RsxState& s) {
     g_digesting = false;
     Acts acts;
     acts.s = &s;
-    const auto render = split ? std::make_unique<rr7::RsxRenderThread>() : nullptr;
-    std::thread drawing;
-    if (split) {
-        render->timing = true;
-        s.note_constants(0, static_cast<uint32_t>(s.constants.size()));
-        acts.render = render.get();
-        drawing = std::thread([&] { render->run(rr7::guest_memory()); });
-    }
-    const auto drawing_time = [&] {
-        if (!split) return processor_time();
-        render->push_call([](rr7::RsxRenderThread&, const rr7::RsxRenderThread::Args&, uint64_t) { g_drawing_time = processor_time(); });
-        render->drain();
-        return g_drawing_time;
-    };
     constexpr uint32_t kFrames = 6;
     std::array<std::array<std::vector<double>, 3>, kFrames> times;
     std::array<uint64_t, kFrames> written{};
@@ -1999,34 +1977,29 @@ void cold_time(rr7::RsxState& s, bool split) {
         for (uint32_t frame = 0; frame < kFrames; ++frame) {
             const uint64_t before = rr7::renderer_counters().arena_bytes;
             const rr7::RendererTimes parts_before = rr7::renderer_times();
-            const std::array<double, 2> from = drawing_time();
-            const std::array<uint64_t, 3> waits = split ? std::array<uint64_t, 3>{render->idle_ns, render->read_ns, render->behind_ns} : std::array<uint64_t, 3>{};
+            const std::array<double, 2> from = processor_time();
             const Clock::time_point start = Clock::now();
             run_frame(s, acts, bytes);
-            if (split) render->drain();
             const double wall = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()) / 1e3;
-            const std::array<double, 2> to = drawing_time();
+            const std::array<double, 2> to = processor_time();
             times[frame][0].push_back(wall), times[frame][1].push_back(to[0] - from[0]), times[frame][2].push_back(to[1] - from[1]);
             written[frame] += rr7::renderer_counters().arena_bytes - before;
-            if (std::getenv("RR7_TRACE") ) {  // (its draws timed step by step, which takes time too)
+            if (std::getenv("RR7_TRACE") && scene == kColdScenes - 1) {  // (its draws timed step by step, which takes time too)
                 const rr7::RendererTimes now = rr7::renderer_times();
                 const auto ms = [](uint64_t a, uint64_t b) { return static_cast<double>(b - a) / 1e6; };
                 std::printf("    frame %u: draws %.2f ms (vertices and indices %.2f, textures %.2f, constants %.2f, programs %.2f; hashing %.2f), flush %.2f; steps", frame + 1,
                             ms(parts_before.draw_ns, now.draw_ns), ms(parts_before.vertex_ns, now.vertex_ns), ms(parts_before.texture_ns, now.texture_ns), ms(parts_before.constant_ns, now.constant_ns),
                             ms(parts_before.program_ns, now.program_ns), ms(parts_before.hash_ns, now.hash_ns), ms(parts_before.flush_ns, now.flush_ns));
                 for (size_t i = 0; i < rr7::kDrawSteps; ++i) std::printf(" %.2f", ms(parts_before.step_ns[i], now.step_ns[i]));
-                std::printf("; jobs finished %.2f, watched %.2f, clears %.2f", ms(parts_before.finish_ns, now.finish_ns), ms(parts_before.watch_ns, now.watch_ns), ms(parts_before.clear_ns, now.clear_ns));
-                if (split) std::printf("; waiting for commands %.2f, reading draws %.2f, the commands' thread waiting %.2f; %.2f by the clock", ms(waits[0], render->idle_ns), ms(waits[1], render->read_ns), ms(waits[2], render->behind_ns), wall / 1e3);
                 std::printf("\n");
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
-    if (split) render->stop(), drawing.join();
     for (uint32_t frame = 0; frame < kFrames; ++frame) {
         for (std::vector<double>& t : times[frame]) std::ranges::sort(t);
         const auto of = [&](size_t what) { return times[frame][what][kColdScenes / 2] / 1e3; };
-        std::printf("  a new scene's frame %u: %6.2f ms, the drawing thread's processor time %6.2f, all threads' %6.2f; %5.1f MB written to the arenas\n", frame + 1, of(0), of(1), of(2),
+        std::printf("  a new scene's frame %u: %6.2f ms, this thread's processor time %6.2f, all threads' %6.2f; %5.1f MB written to the arenas\n", frame + 1, of(0), of(1), of(2),
                     static_cast<double>(written[frame]) / kColdScenes / 1048576.0);
     }
 }
@@ -2445,7 +2418,7 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false;
-    bool timing_only = false, split = false;
+    bool timing_only = false;
     uint32_t repeats = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2468,7 +2441,6 @@ int main(int argc, char** argv) {
         else if (a == "--race") g_lazy = race = true;
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
-        else if (a == "--split") split = true;
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -2478,7 +2450,7 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time [--split]]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
@@ -2527,7 +2499,7 @@ int main(int argc, char** argv) {
     if (g_cold) {
         if (!timing_only) return verify_cold(s) ? 0 : 1;
         for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene);
-        cold_time(s, split);
+        cold_time(s);
         return 0;
     }
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;

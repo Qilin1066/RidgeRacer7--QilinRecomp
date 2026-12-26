@@ -333,9 +333,6 @@ struct RendererTimes {
     // at a batch's first use, and the time, of which those read into a new image; first uses that replace every pixel
     // (nothing read); reads of guest memory of one colour, made a clear of the image.
     uint64_t surface_stagings = 0, surface_reads = 0, surface_read_ns = 0, fresh_reads = 0, fresh_read_ns = 0, surface_discards = 0, one_colour_reads = 0;
-    uint64_t clear_ns = 0;  // clears (their surfaces found, made and read in with them)
-    uint64_t blocks = 0, block_ns = 0;  // blocks of the GPU's memory a draw or clear had to wait for, and the time
-    uint64_t finish_ns = 0, watch_ns = 0;  // at flushes: the workers' jobs finished (not in flush_ns), what was read watched (in it)
     std::array<uint64_t, kDrawSteps> step_ns{};  // a draw's steps (DrawStep), parts of draw_ns
 };
 RendererTimes renderer_times();

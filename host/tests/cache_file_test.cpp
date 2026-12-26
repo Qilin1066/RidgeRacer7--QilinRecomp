@@ -88,10 +88,13 @@ int main() {
 #else
         const std::string own = std::to_string(getpid());
 #endif
+        // (Looked for at the first write in a folder, then once an hour: a folder of their own.)
+        const auto older = root / "older";
+        fs::create_directories(older, ec);
         const auto leave = [&](const std::string& name, int hours) {
-            std::ofstream(root / name) << "left";
-            fs::last_write_time(root / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
-            return root / name;
+            std::ofstream(older / name) << "left";
+            fs::last_write_time(older / name, fs::file_time_type::clock::now() - std::chrono::hours(hours));
+            return older / name;
         };
         const auto gone = leave("pipelines.bin.tmp.400000004.0", 25), gone_keys = leave("pipelines.keys.tmp.400000004.12", 25);
         const std::filesystem::path stay[] = {
@@ -99,8 +102,10 @@ int main() {
             leave("pipelines.keys", 999), leave("pipelines.bin.tmp.400000004", 25),
             leave("pipelines.bin.tmp.a.0", 25), leave("pipelines.bin.tmp.400000004.0.bin", 25), leave("save.gci.tmp.400000004.0", 25),
             leave("pipelines.bin.tmp.4000000040.0", 25)};
-        check(cache::write(path, "beside") && !fs::exists(gone) && !fs::exists(gone_keys), "an older version's temporaries are removed");
+        check(cache::write(older / "beside", "beside") && !fs::exists(gone) && !fs::exists(gone_keys), "an older version's temporaries are removed");
         for (const auto& file : stay) check(fs::exists(file) && fs::remove(file), "a young one, a running program's and other files stay");
+        fs::remove(older / "beside", ec);
+        fs::remove(older, ec);
     }
     for (const auto& entry : fs::directory_iterator(root))
         check(entry.path().filename().native().find(fs::path(".tmp.").native()) == fs::path::string_type::npos, "no temporary files remain");

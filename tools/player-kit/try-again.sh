@@ -12,10 +12,12 @@ for try in 1 2 3; do
     "$@" 2>&1 | tee "$said"
     code=${PIPESTATUS[0]}
     [ "$code" -ne 0 ] || exit 0
-    grep -qiE 'HTTP response code|status code (from server: )?(429|5[0-9][0-9])|error: (429|5[0-9][0-9])|timed out|timeout was reached|could ?n.t (resolve|connect)|unable to access|failed to connect|connection (reset|refused)|early EOF|temporary failure|UnknownHostException|SocketException|SocketTimeoutException|SSLHandshakeException' "$said" || exit "$code"
+    grep -qiE 'HTTP response code|status code[^0-9]{0,40}(429|5[0-9][0-9])|error: (429|5[0-9][0-9])|too many requests|service unavailable|timed? ?out|timeout was reached|could ?n.t (resolve|connect)|could not (resolve|connect|get|head) |can.t download|unable to access|failed to (connect|clone)|connection (was )?(reset|refused|closed)|unexpected disconnect|early EOF|temporary failure|IO exception while downloading|UnknownHostException|SocketException|SocketTimeoutException|SSLHandshakeException' "$said" || break
     [ "$try" -lt 3 ] || break
     echo "try-again: a download failed; again in $pause seconds ($try of 3)" >&2
     sleep "$pause"
     pause=$((pause * 3))
 done
+# (Where the output is thrown away, as sdkmanager's is, the reason is still shown.)
+[ ! /dev/stdout -ef /dev/null ] || tail -n 20 "$said" >&2
 exit "$code"

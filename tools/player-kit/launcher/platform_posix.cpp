@@ -127,6 +127,8 @@ std::expected<void, std::string> rename_over(const fs::path& from, const fs::pat
     return std::unexpected(std::string(std::strerror(errno)));
 }
 
+std::expected<void, std::string> rename_over_running(const fs::path& from, const fs::path& to) { return rename_over(from, to); }
+
 std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned rename_noreplace = 1;

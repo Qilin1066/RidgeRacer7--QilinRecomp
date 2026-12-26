@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""The headers put in the players' downloads (tools/player-kit/check-kit-includes.py --fill): the ones
+"""The headers put in the players' downloads (tools/player-kit/check-kit-includes.py --copy): the ones
 lifted code reads and no others, their comments gone and their code whole."""
 import importlib.util
 import pathlib
+import subprocess
 import sys
 import tempfile
 
@@ -37,7 +38,8 @@ def main():
             wrong += 1
     with tempfile.TemporaryDirectory() as folder:
         include = pathlib.Path(folder) / "include"
-        kit.fill(ROOT / "runtime/include", include)
+        if subprocess.run([sys.executable, "-B", str(SCRIPT), "--copy", str(include)]).returncode:
+            wrong += 1
         names = {p.relative_to(include).as_posix() for p in include.rglob("*") if p.is_file()}
         for name in ("qilin/rt/cpu.hpp", "qilin/rt/spu.hpp", "qilin/rt/lifted.hpp", "qilin/rt/shaders.hpp"):
             if name not in names:
@@ -48,9 +50,6 @@ def main():
             if name in names:
                 print(f"{name} is in the kit, and no lifted code reads it", file=sys.stderr)
                 wrong += 1
-        if kit.missing(include):
-            print(f"the kit lacks {kit.missing(include)}", file=sys.stderr)
-            wrong += 1
         for name in names:
             text = (include / name).read_text(encoding="utf-8")
             if kit.without_comments(text) != text:

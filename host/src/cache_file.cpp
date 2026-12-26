@@ -24,6 +24,7 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -69,6 +70,56 @@ bool is_temporary(const std::filesystem::path& path) {
     return digits() && at < name.size() && name[at++] == '.' && digits() && at == name.size();
 }
 
+// Whether the process of that number runs still (or another has its number now).
+bool process_running(unsigned long id) {
+#ifdef _WIN32
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id);
+    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    DWORD code = 0;
+    const bool runs = !GetExitCodeProcess(process, &code) || code == STILL_ACTIVE;
+    CloseHandle(process);
+    return runs;
+#else
+    return kill(static_cast<pid_t>(id), 0) == 0 || errno == EPERM;
+#endif
+}
+
+// The process that wrote a cache's temporary as the versions before 14 December 2026 named it,
+// "pipelines<...>.tmp.<process>.<number>", or 0: another file. (Compared as the system has the name:
+// u8string() throws at half a UTF-16 pair, which Windows allows in one.)
+unsigned long old_temporary(const std::filesystem::path& path) {
+    const std::filesystem::path file = path.filename(), begins("pipelines"), mark(".tmp.");
+    const auto& name = file.native();
+    const size_t at = name.find(mark.native());
+    if (!name.starts_with(begins.native()) || at == name.npos) return 0;
+    size_t k = at + mark.native().size();
+    unsigned long process = 0;
+    const size_t first = k;
+    for (; k < name.size() && name[k] >= '0' && name[k] <= '9'; ++k) {
+        if (k - first == 9) return 0;  // (no process's number)
+        process = process * 10 + static_cast<unsigned long>(name[k] - '0');
+    }
+    if (k == name.size() || name[k] != '.' || ++k == name.size()) return 0;
+    for (; k < name.size(); ++k)
+        if (name[k] < '0' || name[k] > '9') return 0;
+    return process;
+}
+
+// Those of programs that ended while they wrote one: nothing has taken them away since the name changed
+// (249 MB of them were found in one data folder). Once a day old, and that program not running.
+void remove_old_temporaries(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    for (fs::directory_iterator it(folder.empty() ? fs::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const unsigned long process = old_temporary(it->path());
+        std::error_code each;
+        if (!process || !fs::is_regular_file(it->symlink_status(each)) || each) continue;
+        const auto written = fs::last_write_time(it->path(), each);
+        if (!each && now - written > std::chrono::hours(24) && !process_running(process)) fs::remove(it->path(), each);
+    }
+}
+
 // The temporaries of programs that ended while writing (a crash, a closed console): nothing else
 // would ever remove them, and a cache's is some 80 MB. Only those older than an hour: a younger
 // one may be another running game's.
@@ -86,6 +137,7 @@ bool look_again(const std::filesystem::path& folder) {
 }
 void remove_abandoned(const std::filesystem::path& folder) {
     if (!look_again(folder)) return;
+    remove_old_temporaries(folder);
     std::error_code ec;
     const auto now = std::filesystem::file_time_type::clock::now();
     for (std::filesystem::directory_iterator it(folder.empty() ? std::filesystem::path(".") : folder, ec), end; !ec && it != end; it.increment(ec)) {

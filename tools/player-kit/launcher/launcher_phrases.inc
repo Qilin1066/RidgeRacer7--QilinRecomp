@@ -1,9 +1,10 @@
 // The launcher window's words (launcher_text.hpp): the English as the code
 // puts it together, then German, French, Spanish and Italian. {0}, {1}: what
 // stands there (a name, a number, or another of these phrases). {N}: the
-// download's input_noun, translated here for "disc" only; {T}: "disc image or
-// folder". A message no phrase fits is shown in English, whole or a sentence.
-// In game.txt's words (its hint and build time) only this game's are known.
+// download's input_noun, {C}: the same with a capital, translated here for
+// "disc"; {T}: "disc image or folder". Each sentence with one of the three is in
+// launcher_nouns.inc for the other words there are. A message no phrase fits is shown in English, whole or a sentence.
+// In game.txt's words (its hint and build time) only some games' are known.
 // The window.
 {"Quit", {"Beenden", "Quitter", "Salir", "Esci"}},
 {"More", {"Mehr", "Plus", "Más", "Altro"}},
@@ -77,8 +78,25 @@
   "Choisissez votre image de disque Xbox (.iso ou .xiso), le fichier default.xbe extrait, ou le dossier contenant default.xbe et les dossiers bundles, demand et xwavebank. Les images disque sont extraites sur cet ordinateur la première fois.",
   "Elige tu imagen de disco de Xbox (.iso o .xiso), el default.xbe extraído o la carpeta que contiene default.xbe y las carpetas bundles, demand y xwavebank. Las imágenes de disco se extraen en este ordenador la primera vez.",
   "Scegli la tua immagine del disco Xbox (.iso o .xiso), il default.xbe estratto o la cartella che contiene default.xbe e le cartelle bundles, demand e xwavebank. Le immagini del disco vengono estratte su questo computer la prima volta."}},
+{"Choose the extracted 1.3.0 build (exefs and romfs), its collection folder, or the folder holding your NSP files and console keys.",
+ {"Den Ordner mit dem entpackten Spiel 1.3.0 (exefs und romfs), den Ordner darüber oder den mit den NSP-Dateien und den Schlüsseln der Konsole auswählen.",
+  "Choisissez le jeu 1.3.0 extrait (exefs et romfs), le dossier qui le contient, ou celui de vos fichiers NSP et des clés de votre console.",
+  "Elige el juego 1.3.0 extraído (exefs y romfs), la carpeta que lo contiene o la de tus archivos NSP y las claves de tu consola.",
+  "Scegli il gioco 1.3.0 estratto (exefs e romfs), la cartella che lo contiene o quella con i tuoi file NSP e le chiavi della console."}},
+{"Choose your extracted APB ROM set. For an alternate set, select its folder beside or inside the extracted apb folder.",
+ {"Das entpackte ROM-Set von APB auswählen. Für ein anderes Set dessen Ordner neben oder in dem entpackten Ordner apb auswählen.",
+  "Choisissez votre set de ROM d'APB extrait. Pour une autre version, choisissez son dossier à côté ou à l'intérieur du dossier apb extrait.",
+  "Elige tu set de ROM de APB extraído. Para otra versión, elige su carpeta junto a la carpeta apb extraída o dentro de ella.",
+  "Scegli il tuo set di ROM di APB estratto. Per un'altra versione, scegli la sua cartella accanto alla cartella apb estratta o al suo interno."}},
+{"Choose your decrypted disc image (.iso, or the first part of a split one), with your RPCS3 folder beside it, or the folder holding PS3_GAME, copied from your disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts).",
+ {"Das entschlüsselte Disc-Image (.iso oder den ersten Teil eines geteilten) mit dem RPCS3-Ordner daneben auswählen, oder den von der Disc kopierten Ordner mit PS3_GAME, darin in PS3_GAME/USRDIR neben EBOOT.BIN die EBOOT.elf, die RPCS3 entschlüsselt (Utilities > Decrypt PS3 Binaries; sie wird von selbst erstellt, wenn RPCS3 mit den PS3-Schriften gefunden wird).",
+  "Choisissez votre image disque déchiffrée (.iso, ou la première partie d'une image découpée), avec votre dossier RPCS3 à côté, ou le dossier contenant PS3_GAME, copié de votre disque, avec dans PS3_GAME/USRDIR, à côté d'EBOOT.BIN, l'EBOOT.elf que RPCS3 déchiffre (Utilities > Decrypt PS3 Binaries ; il est créé pour vous si RPCS3 est trouvé avec les polices PS3).",
+  "Elige tu imagen de disco descifrada (.iso, o la primera parte de una dividida), con tu carpeta de RPCS3 al lado, o la carpeta que contiene PS3_GAME, copiada de tu disco, con el EBOOT.elf que descifra RPCS3 (Utilities > Decrypt PS3 Binaries) en PS3_GAME/USRDIR junto a EBOOT.BIN (se crea solo si se encuentra RPCS3 con las fuentes de PS3).",
+  "Scegli la tua immagine del disco decifrata (.iso, o la prima parte di una divisa), con la tua cartella di RPCS3 accanto, o la cartella che contiene PS3_GAME, copiata dal tuo disco, con l'EBOOT.elf che RPCS3 decifra (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR accanto a EBOOT.BIN (viene creato da solo se si trova RPCS3 con i font della PS3)."}},
+{"half an hour or more, longer on a slower PC or one busy with other work", {"eine halbe Stunde oder mehr, länger auf einem langsameren oder beschäftigten PC", "une demi-heure ou plus, davantage sur un PC plus lent ou occupé", "media hora o más, y más aún en un PC lento u ocupado", "mezz'ora o più, di più su un PC lento o impegnato"}},
 {"{0} (.{1})", {"{0} (.{1})", "{0} (.{1})", "{0} (.{1})", "{0} (.{1})"}},
-{"Disc", {"Disc", "Disque", "Disco", "Disco"}},
+{"{C}", {"Disc", "Disque", "Disco", "Disco"}},
+{"{C}: {0}", {"Disc: {0}", "Disque : {0}", "Disco: {0}", "Disco: {0}"}},
 {"{0} or .{1}", {"{0} oder .{1}", "{0} ou .{1}", "{0} o .{1}", "{0} o .{1}"}},
 {"Checking {0}...", {"{0} wird geprüft...", "Vérification de {0}...", "Comprobando {0}...", "Verifica di {0}..."}},
 {"Extracting {0}: a minute or two, longer on a slow drive...", {"{0} wird entpackt: ein, zwei Minuten, auf einem langsamen Laufwerk länger...", "Extraction de {0} : une minute ou deux, plus sur un disque lent...", "Extrayendo {0}: uno o dos minutos, más en una unidad lenta...", "Estrazione di {0}: un minuto o due, di più su un'unità lenta..."}},
@@ -137,6 +155,8 @@
 {"less than a minute left", {"weniger als eine Minute", "moins d'une minute", "menos de un minuto", "meno di un minuto"}},
 {"about {0} left", {"noch etwa {0}", "encore environ {0}", "quedan unos {0}", "ancora circa {0}"}},
 {"1 minute", {"1 Minute", "1 minute", "1 minuto", "1 minuto"}},
+{"1 second", {"1 Sekunde", "1 seconde", "1 segundo", "1 secondo"}},
+{"{0} seconds", {"{0} Sekunden", "{0} secondes", "{0} segundos", "{0} secondi"}},
 {"{0} minutes", {"{0} Minuten", "{0} minutes", "{0} minutos", "{0} minuti"}},
 {"1 hour", {"1 Stunde", "1 heure", "1 hora", "1 ora"}},
 {"{0} hours", {"{0} Stunden", "{0} heures", "{0} horas", "{0} ore"}},
@@ -227,6 +247,7 @@
   "La versión {0} (la anterior) reemplaza a esta y el juego se crea de nuevo. Tus partidas y ajustes se conservan, pero una versión más antigua puede no leer los nuevos: haz antes una copia (en Más).",
   "La versione {0} (la precedente) sostituisce questa e il gioco viene ricostruito. Salvataggi e impostazioni restano, ma una versione più vecchia potrebbe non leggere quelli nuovi: fanne prima una copia (in Altro)."}},
 {"Downloading {0}", {"{0} heruntergeladen", "{0} téléchargés", "Descargados {0}", "Scaricati {0}"}},
+{"Downloading {0} of {1}, {2}", {"{0} von {1} heruntergeladen, {2}", "{0} téléchargés sur {1}, {2}", "Descargados {0} de {1}, {2}", "Scaricati {0} di {1}, {2}"}},
 {"Downloading {0} of {1}", {"{0} von {1} heruntergeladen", "{0} téléchargés sur {1}", "Descargados {0} de {1}", "Scaricati {0} di {1}"}},
 {"Verifying download...", {"Der Download wird geprüft...", "Vérification du téléchargement...", "Comprobando la descarga...", "Verifica del download..."}},
 {"Unpacking and installing...", {"Entpacken und installieren...", "Extraction et installation...", "Extrayendo e instalando...", "Estrazione e installazione..."}},

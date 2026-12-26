@@ -1,6 +1,7 @@
 // A save's files changed whole (save_files.hpp): writes at offsets read back as a seek and a write leave a file, nothing
 // reaches the disk before the commit, the commit keeps the save as it was in its history (five copies, the newest first)
 // and leaves no temporaries, and a temporary a crash left is not taken for one of the save's files. No game.
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 
 #include "save_files.hpp"
 #ifdef _WIN32
@@ -215,6 +217,14 @@ int main() {
         auto copies = rr7::save_copies(histories);
         check(copies.size() == 2 && copies[0].number == 1 && copies[0].save == "RACE" && copies[0].label.starts_with("RACE, replaced 20"),
               "two older copies, the newest first");
+        // A copy's time is the same at every look, for a file of any fraction of a second.
+        bool steady = true;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1100); std::chrono::steady_clock::now() < until;) {
+            const auto again = rr7::save_copies(histories);
+            steady = steady && again.size() == copies.size() && !again.empty() && again[0].label == copies[0].label && again.back().label == copies.back().label;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        check(steady, "the copies' times don't change from one look to the next");
         std::string why;
         check(copies.size() == 2 && rr7::ask_save_restore(histories, copies[1], &why) && rr7::save_restores_asked(histories).size() == 1, "asked");
         put("four", true);  // (the game goes on and saves: the copies move down)

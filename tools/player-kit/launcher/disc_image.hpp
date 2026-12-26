@@ -105,6 +105,10 @@ std::string image_unreadable(const std::filesystem::path& image, std::string_vie
 // The kit's extractor failed on `image` with `said` (the end of its errors): what to do, where that tells
 // it: the image can't be read, or what comes out of it can't be written to `place`, which needs `bytes` free. Else "".
 std::string extraction_advice(const std::filesystem::path& image, std::string_view said, const std::filesystem::path& place, std::uint64_t bytes);
+// Whether what the kit's own reader said is about what is in the image: only then is it called damaged.
+bool image_at_fault(const std::filesystem::path& image, std::string_view said);
+// Whether what Dolphin's tool said is the computer's fault (no permission, no room), not the image's.
+bool system_at_fault(std::string_view said);
 
 // What a disc's preparation stopped by the player says.
 inline constexpr std::string_view kPreparationStopped = "Stopped: nothing was kept. Choose it again to start over.";

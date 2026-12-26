@@ -44,6 +44,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -486,11 +487,42 @@ inline std::string portable_disc_track_name(std::string_view name) {
     return portable;
 }
 
-// A sheet made on a case-insensitive filesystem may spell a track differently from the file.
-// The exact path first; only for a missing component a unique ASCII case match.
-inline std::expected<std::filesystem::path, std::string> resolve_disc_track(const std::filesystem::path& path) {
+// The launcher gives a folder too deep for Windows' 260 characters as \\?\C:\... (or
+// \\?\UNC\server\share\...). A path found from it has lost that form when the library's canonical
+// took it off, and couldn't be opened: put back. Every other path, and other systems', is as it was.
+inline std::filesystem::path keep_long_form(const std::filesystem::path& given, std::filesystem::path found) {
+#if defined(_WIN32)
+    constexpr std::wstring_view kLong = L"\\\\?\\", kNetwork = L"\\\\";
+    if (given.native().starts_with(kLong) && !found.native().starts_with(kLong)) {
+        const std::wstring& name = found.native();
+        return name.starts_with(kNetwork) ? std::filesystem::path(L"\\\\?\\UNC\\" + name.substr(kNetwork.size()))
+                                          : std::filesystem::path(std::wstring(kLong) + name);
+    }
+#else
+    static_cast<void>(given);
+#endif
+    return found;
+}
+
+namespace detail {
+
+// Where the walk through a path's folders begins: its root, or for \\?\UNC\server\share\... the share.
+// (Neither "UNC" nor the server is a folder: asking whether they exist is an "Incorrect function.")
+inline std::pair<std::filesystem::path, std::filesystem::path> walk_from(const std::filesystem::path& absolute) {
+#if defined(_WIN32)
+    constexpr std::wstring_view kNetwork = L"\\\\?\\UNC\\";
+    const std::wstring& name = absolute.native();
+    if (name.starts_with(kNetwork)) {
+        const auto server = name.find(L'\\', kNetwork.size());
+        const auto share = server == std::wstring::npos ? server : name.find(L'\\', server + 1);
+        if (share != std::wstring::npos) return {name.substr(0, share + 1), name.substr(share + 1)};
+    }
+#endif
+    return {absolute.root_path(), absolute.relative_path()};
+}
+
+inline std::expected<std::filesystem::path, std::string> find_disc_track(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
-    using detail::path_text;
     std::error_code ec;
     const auto error = [&] { return std::unexpected("cannot open " + path_text(path) + ": " + ec.message()); };
     auto resolved = fs::canonical(path, ec);
@@ -512,8 +544,9 @@ inline std::expected<std::filesystem::path, std::string> resolve_disc_track(cons
     };
     const auto absolute = fs::absolute(path, ec);
     if (ec) return error();
-    resolved = absolute.root_path();
-    for (const auto& component : absolute.relative_path()) {
+    fs::path folders;
+    std::tie(resolved, folders) = walk_from(absolute);
+    for (const auto& component : folders) {
         const auto exact = resolved / component;
         if (fs::exists(exact, ec)) {
             resolved = exact;
@@ -534,6 +567,17 @@ inline std::expected<std::filesystem::path, std::string> resolve_disc_track(cons
     auto canonical = fs::canonical(resolved, ec);
     if (ec) return fs::is_regular_file(resolved, ec) ? std::expected<fs::path, std::string>(resolved) : error();
     return canonical;
+}
+
+}  // namespace detail
+
+// A sheet made on a case-insensitive filesystem may spell a track differently from the file.
+// The exact path first; only for a missing component a unique ASCII case match. The path found
+// is in the form `path` was given in.
+inline std::expected<std::filesystem::path, std::string> resolve_disc_track(const std::filesystem::path& path) {
+    auto found = detail::find_disc_track(path);
+    if (found) *found = keep_long_form(path, std::move(*found));
+    return found;
 }
 
 inline constexpr std::string_view kNotUtf8 =

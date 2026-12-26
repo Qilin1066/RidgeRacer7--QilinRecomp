@@ -1,4 +1,5 @@
 #include "save_files.hpp"
+#include "file_time.hpp"
 #include "held_save.hpp"
 
 #include <algorithm>
@@ -284,9 +285,7 @@ std::vector<stdfs::path> histories_in(const stdfs::path& histories) {
     return found;
 }
 std::string when(stdfs::file_time_type time) {
-    // (Through the difference from now: C++20's clock_cast isn't in every library this is built with.)
-    const auto ago = std::chrono::duration_cast<std::chrono::seconds>(stdfs::file_time_type::clock::now() - time);
-    const std::time_t at = std::time(nullptr) - static_cast<std::time_t>(ago.count());
+    const auto at = static_cast<std::time_t>(std::chrono::floor<std::chrono::seconds>(qilin::unix_time(time)).count());
     std::tm local{};
 #if defined(_WIN32)
     if (localtime_s(&local, &at) != 0) return "at an unknown time";

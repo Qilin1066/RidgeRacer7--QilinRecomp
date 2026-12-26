@@ -36,7 +36,7 @@ pkg="$stage/$PACKAGE"
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 # (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the game again.)
-python3 "$here/check-kit-includes.py" --fill "$root/runtime/include" "$pkg/kit/include"
+python3 "$here/check-kit-includes.py" --copy "$pkg/kit/include"
 
 "$here/trim-toolchain.sh" "$LLVM_MINGW_WINDOWS" "$pkg/kit/toolchain"
 cp "$build/qilin_launcher.exe" "$pkg/Play $TITLE.exe"

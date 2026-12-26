@@ -15,12 +15,15 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstring>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -229,6 +232,38 @@ DWORD move_file(const fs::path& from, const fs::path& to, DWORD flags) {
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
     const DWORD error = move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!error) return {};
+    return std::unexpected(system_message(error));
+}
+
+std::expected<void, std::string> rename_over_running(const fs::path& from, const fs::path& to) {
+    // FileRenameInfoEx (Windows 10 1607): the name changes hands in one step, while the file that had it runs on.
+    constexpr auto rename_info_ex = static_cast<FILE_INFO_BY_HANDLE_CLASS>(22);
+    constexpr DWORD replace_if_exists = 0x1, posix_semantics = 0x2, ignore_readonly = 0x40;
+    const std::wstring name = long_path(to).native();
+    // (Not FILE_RENAME_INFO's own size alone: it has room for one letter of the name.)
+    std::vector<std::max_align_t> room((sizeof(FILE_RENAME_INFO) + (name.size() + 1) * sizeof(wchar_t)) / sizeof(std::max_align_t) + 1);
+    const DWORD size = static_cast<DWORD>(room.size() * sizeof(std::max_align_t));
+    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(room.data());
+    const DWORD flags = replace_if_exists | posix_semantics | ignore_readonly;
+    std::memcpy(room.data(), &flags, sizeof flags);  // (the union's Flags, which older headers don't name)
+    info->FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    std::memcpy(info->FileName, name.c_str(), info->FileNameLength);
+    DWORD error = 0;
+    for (const DWORD wait_ms : {50ul, 100ul, 200ul, 400ul, 0ul}) {
+        const HANDLE file = CreateFileW(long_path(from).c_str(), DELETE | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            const bool renamed = SetFileInformationByHandle(file, rename_info_ex, info, size);
+            error = renamed ? 0 : GetLastError();
+            CloseHandle(file);
+            if (renamed) return {};
+        } else {
+            error = GetLastError();
+        }
+        // (A virus scanner or the search indexer has one of the two open. Anything else stays as it is.)
+        if ((error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION && error != ERROR_ACCESS_DENIED) || !wait_ms) break;
+        Sleep(wait_ms);
+    }
     return std::unexpected(system_message(error));
 }
 
@@ -489,12 +524,25 @@ std::expected<void, Failure> http_get(const std::string& url, const std::vector<
     if (status != 200 && !(begin && status == 206)) return refused("the server answered " + std::to_string(status));
     if (begin && !begin(status == 206)) return refused("stopped");
 
-    std::vector<char> buffer(1 << 16);
-    for (;;) {
+    // How long the answer is (of a range: that range), where the server says so. As text: a number would end at 4 GB.
+    std::optional<std::uint64_t> length;
+    wchar_t text[32] = {};
+    DWORD text_size = sizeof text;
+    if (WinHttpQueryHeaders(request.h, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, text, &text_size, WINHTTP_NO_HEADER_INDEX)) {
+        wchar_t* end = nullptr;
+        const unsigned long long value = std::wcstoull(text, &end, 10);
+        if (end != text && *end == L'\0') length = value;
+    }
+    const auto end = read_body(length, [&](char* to, std::size_t room) -> std::optional<std::size_t> {
         DWORD got = 0;
-        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got)) return broken();
-        if (got == 0) break;
-        if (!sink(buffer.data(), got)) return refused("stopped");
+        if (!WinHttpReadData(request.h, to, static_cast<DWORD>(room), &got)) return std::nullopt;
+        return got;
+    }, sink);
+    switch (end) {
+        case BodyEnd::Lost: return broken();
+        case BodyEnd::CutShort: return std::unexpected(Failure{network_error(ERROR_WINHTTP_CONNECTION_ERROR), true});
+        case BodyEnd::Stopped: return refused("stopped");
+        case BodyEnd::Whole: break;
     }
     return {};
 }

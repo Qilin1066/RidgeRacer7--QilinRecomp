@@ -47,21 +47,33 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
 - A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
 - The log names ARM64 Linux boards instead of calling their processor unknown.
-- When another program (a virus scanner, a cloud folder, a backup) holds two of your saves at once, the message names both, where it named only the last. A held save very deep in folders is recognised as well, and not taken for one that isn't there.
-- Sound: on a device of a low rate (a Bluetooth headset while its microphone is in use, some old or simple devices), music and voices no longer have a harsh ringing over them. Tones such a device can't play came back as false ones; they are now taken out first. Every other device gets exactly the sound it did.
-- The download has the full licence texts of the Vulkan headers beside the page that names them.
-- Windows: a disc image is unpacked into a folder very deep in others too (a company's or a school's cloud folder, a download unpacked several folders down). It said that the drive may be full.
+- When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
+- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
+- The time beside an earlier save no longer changes by a second from one look to the next.
 - When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
-- A game folder or a file in it that another program has open, or that isn't yours to read, is named as that. It was called damaged, or a folder without a PS3 game.
-- Android: a phone that went off just after a build could be left with "Ready to play" and a game that never started. The game is now on the storage before the app calls it ready, and one that isn't whole is built again.
+- A game folder, or a file in it, that another program has open or that isn't yours to read is named as that. It was called damaged, or a folder without a PS3 game.
+- After later updates the game is built again only when its code has changed. This update builds it once more.
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
+- The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
+- The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- Windows: the game starts a little sooner.
+- Windows: a disc image is unpacked into a very deep folder too (a cloud folder, a download several folders down). The message was that the drive may be full.
+- Windows: a file with half a character in its name (rare) no longer ends the program when it lies in the game's folder.
+- Linux: building the game takes less time and much less room.
+- Android: a phone that goes off just after copying or building no longer leaves half a game that counts as ready. A game that isn't whole is built again, and the old copy goes only once the new one is safely stored.
 - Android: "Remove or rebuild the game". Remove frees the space of the disc's copy and the build; Rebuild makes the game again from the copy that is there, for a game that doesn't start. Your saves stay either way.
-- Android: a removal the app was closed in the middle of can be finished: "Remove or rebuild the game" stays there until everything is gone.
-- Android: when the phone runs short of memory and ends the recompiler, the shader translator or the linker, the build starts that step again, up to twice, instead of stopping.
+- Android: when memory is short and Android ends a part of the build, that part is started again, up to twice, instead of the whole build stopping.
 - Android: a copy of the disc that was cut off or stopped goes on from the files it already has when you choose the same folder again.
-- Android: a new copy of the game is on the storage before the old one is removed, so a phone that goes off right after copying keeps a whole game.
-- Android: when the app was ended in the middle of a copy or a build, it says so the next time it opens.
+- Android: a copy or a build that was cut off is told of when you next open the app.
 - Android: Rebuild counts the space the old build gives back, so it is no longer refused on a phone where the game fits.
-- Android: a cut-off copy that goes on copies a file again when its app doesn't say when it was last changed.
+- Android: Play pressed right after leaving the game, or twice, works. The new game could be closed together with the last one.
+- Android: plain messages, with what to do, when the game has to be built first, when an SD card or USB drive is taken out during a copy, and when the phone doesn't give the app its storage. In that case the app asked for the game again; it now says that your game is still there.
+- Android: a saves file that was cut off while it was copied is always refused, and your saves stay as they are. One cut exactly between two files was taken for whole, and the saves after the cut were gone from the game.
+- Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
+- The download has the full licence texts of the Vulkan headers.
+- The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- Android: the phone's screen is asked for the rate of the game's pictures, 60, or 120 with one put between each two. A 90 Hz screen can then show 60 evenly, and one at 120 Hz needn't refresh twice for each.
 
 ## [0.18.1] - 2026-12-25
 

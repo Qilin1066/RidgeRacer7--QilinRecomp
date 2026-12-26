@@ -816,7 +816,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
         if (const std::string advice = extraction_advice(info->path, said, *discs, space_needed(info->size, true)); !advice.empty())
             return std::unexpected(advice);
         return std::unexpected("Couldn't read " + name + " (" + describe_exit(*code) + ")." + (said.empty() ? "" : " " + said) +
-                               " If Dolphin can't start it either, the image is damaged: make it again from your disc.");
+                               (image_at_fault(info->path, said) ? " If Dolphin can't start it either, the image is damaged: make it again from your disc." : ""));
     }
     if (const auto whole = check_unpacked(staging); !whole)
         return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
@@ -843,14 +843,34 @@ std::string image_unreadable(const fs::path& image, std::string_view why) {
 std::string extraction_advice(const fs::path& image, std::string_view said, const fs::path& place, std::uint64_t bytes) {
     std::error_code ec;
     if (!fs::exists(long_path(image), ec)) return image_unreadable(image, "it isn't there any more");
-    // (The words of the kit's extractor, xiso.cpp: "cannot read <file>", "cannot write <file> (is the disk full?)".)
-    if (said.find("cannot read ") != std::string_view::npos) return image_unreadable(image, said);
+    // (The words of the kit's extractor, an Xbox game's: "cannot read <file>", "cannot write <file> (is the disk full?)";
+    // a Wii game's: "can't read 512 bytes at 0x40 of the image", "can't write <file> (is the drive full?)".)
+    if (said.find("cannot read ") != std::string_view::npos || (said.find("can't read ") != std::string_view::npos && said.find(" of the image") != std::string_view::npos))
+        return image_unreadable(image, said);
     // ("cannot finish writing <file> (is the disk full?)": the last of a file. The place itself gone: whatever it said.)
-    if (std::ranges::none_of(std::array<std::string_view, 3>{"cannot write ", "(is the disk full?)", "not enough free space"},
+    if (std::ranges::none_of(std::array<std::string_view, 5>{"cannot write ", "can't write ", "(is the disk full?)", "(is the drive full?)", "not enough free space"},
                              [&](std::string_view words) { return said.find(words) != std::string_view::npos; }) &&
         fs::exists(long_path(place), ec))
         return {};
     return not_all_written(image, place, bytes);
+}
+
+bool image_at_fault(const fs::path& image, std::string_view said) {
+    // (Not the image's own name, which may have any word in it.)
+    std::string words(said);
+    const std::string name = show(image.filename());
+    for (std::size_t at = 0; !name.empty() && (at = words.find(name, at)) != std::string::npos;) words.erase(at, name.size());
+    return std::ranges::any_of(std::array<std::string_view, 19>{"damaged", "cut short", "malformed", "invalid", "ends early", "ends inside", "ends without", "starts without",
+                                                                "shorter than", "longer than", "is too short", "outside", "beyond its end", "implausibl", "doesn't match",
+                                                                "don't make its", "decompresses to", "twice", "overlap"},
+                               [&](std::string_view fault) { return words.find(fault) != std::string::npos; });
+}
+
+bool system_at_fault(std::string_view said) {
+    const std::string words = lower(std::string(said));
+    return std::ranges::any_of(std::array<std::string_view, 12>{"denied", "not permitted", "no space", "not enough space", "disk full", "disk is full", "no such file",
+                                                                "cannot find", "read-only", "being used by another", "input/output error", "out of memory"},
+                               [&](std::string_view fault) { return words.find(fault) != std::string::npos; });
 }
 
 std::vector<std::string> disc_damage(const fs::path& disc) {
@@ -1088,8 +1108,9 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
         if (!code) return std::unexpected("Can't start Dolphin's DolphinTool (" + show(dolphin->exe) + "): " + code.error() + ".");
         if (*code != 0)
             return std::unexpected("Dolphin couldn't unpack " + name + "." + said() +
-                                   " If Dolphin itself can't start it either, the image is damaged: in Dolphin, right-click the game, "
-                                   "Properties, Verify tab, Verify Integrity, and dump the disc again if it fails.");
+                                   (system_at_fault(said()) ? std::string()
+                                                            : " If Dolphin itself can't start it either, the image is damaged: in Dolphin, right-click the game, "
+                                                              "Properties, Verify tab, Verify Integrity, and dump the disc again if it fails."));
         if (!is_folder(data)) return std::unexpected(name + " has no game partition for Dolphin to unpack: is it a Wii disc?" + said());
         const auto whole = check_unpacked(data);
         if (whole) break;

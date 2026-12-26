@@ -66,7 +66,7 @@ wrap zig-ranlib ranlib
 cmake --build "$build" --target qilin qilin_launcher ridgeracer7_kit ridgeracer7_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
 # (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the game again.)
-python3 "$here/check-kit-includes.py" --fill "$root/runtime/include" "$pkg/kit/include"
+python3 "$here/check-kit-includes.py" --copy "$pkg/kit/include"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/recomplauncher.json"

@@ -30,10 +30,10 @@
 #include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
 #endif
 
+#include "image_pool.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "render_formats.hpp"
-#include "render_pool.hpp"
 #include "render_state.hpp"
 #include "renderer_pipelines.hpp"
 #include "rsx_state.hpp"
@@ -148,78 +148,6 @@ struct SurfaceEntry {
         drawn_x0 = drawn_y0 = UINT32_MAX, drawn_x1 = drawn_y1 = 0;
     }
     void clean() { dirty_x0 = dirty_y0 = UINT32_MAX, dirty_x1 = dirty_y1 = 0; }
-};
-
-// A buffer the CPU reads back from: in host-cached memory where there is some (uncached memory is read a word at a time
-// across the bus: a 1920 by 1080 surface took most of a second), else as host_visible makes it.
-// Textures' images in a few large blocks of the GPU's memory (render_pool.hpp says why): an image is bound at a place
-// in a block of a memory type it takes, a new block made when none has room; one larger than a quarter of a block has
-// memory of its own, as before. The RSX's thread only (images are made in draws and let go at flushes).
-class TexturePool {
-public:
-    static constexpr VkDeviceSize kBlockBytes = VkDeviceSize{64} << 20;
-    struct Slot {
-        int32_t block = -1;  // -1: the image's own memory (host::Image::memory), or none yet
-        VkDeviceSize at = 0, bytes = 0;
-    };
-    // Memory for the image: bound in a block (returned), or of its own (in `own`, the slot's block -1). Where there is none
-    // left, `give_back` is asked for the blocks nothing is in, and it is tried again for some three seconds: another
-    // program's hold on the memory passes, and the game stopped for it at once.
-    Slot bind(const host::Gpu& gpu, VkImage image, VkDeviceMemory& own, const std::function<void()>& give_back) {
-        VkMemoryRequirements req;
-        vkGetImageMemoryRequirements(gpu.device, image, &req);
-        if (req.size <= kBlockBytes / 4) {
-            for (size_t i = 0; i <= blocks_.size(); ++i) {
-                if (i == blocks_.size() || !blocks_[i].memory) {  // (one more, or a block let go made again)
-                    const uint32_t type = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                    mai.allocationSize = kBlockBytes, mai.memoryTypeIndex = type;
-                    VkDeviceMemory memory = VK_NULL_HANDLE;
-                    if (vkAllocateMemory(gpu.device, &mai, nullptr, &memory) != VK_SUCCESS) break;  // (no room for a block: its own, below)
-                    if (i == blocks_.size()) blocks_.push_back(Block{memory, type, BlockSpace(kBlockBytes)});
-                    else blocks_[i] = Block{memory, type, BlockSpace(kBlockBytes)};
-                }
-                Block& b = blocks_[i];
-                if (!((req.memoryTypeBits >> b.type) & 1)) continue;
-                if (const auto at = b.space.take(req.size, req.alignment)) {
-                    host::check(vkBindImageMemory(gpu.device, image, b.memory, *at), "vkBindImageMemory");
-                    return {static_cast<int32_t>(i), *at, req.size};
-                }
-            }
-        }
-        // (Where the GPU's own memory is full, the computer's: slower, but the game goes on.)
-        VkResult r = host::image_memory(gpu, req, own);
-        for (int tried = 0; tried < 60 && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
-            if (tried == 0) {
-                qilin::rt::log("the graphics memory is full: %llu MB more is asked for again for some three seconds", static_cast<unsigned long long>(req.size >> 20));
-                give_back();
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-            r = host::image_memory(gpu, req, own);
-        }
-        host::check(r, "vkAllocateMemory");
-        host::check(vkBindImageMemory(gpu.device, image, own, 0), "vkBindImageMemory");
-        return {};
-    }
-    // The place a slot held, free again (its image destroyed first, and no batch in flight using it).
-    void release(const Slot& s) {
-        if (s.block >= 0) blocks_[static_cast<size_t>(s.block)].space.give(s.at, s.bytes);
-    }
-    // The blocks nothing is in, back to the system (their numbers stay: slots name blocks by them). No work on the GPU can
-    // be using one: a place is given back only once none does.
-    void let_go(const host::Gpu& gpu) {
-        for (Block& b : blocks_)
-            if (b.memory && b.space.empty()) vkFreeMemory(gpu.device, b.memory, nullptr), b.memory = VK_NULL_HANDLE;
-    }
-
-private:
-    struct Block {
-        VkDeviceMemory memory;
-        uint32_t type;
-        BlockSpace space;
-    };
-    std::vector<Block> blocks_;  // (kept: the game's textures come and go within them; let go only where memory is short)
 };
 
 // The textures kept past which those long unused are let go, at most kEvictedPerFlush at a flush.
@@ -1158,8 +1086,9 @@ struct Renderer {
     };
     std::vector<PendingDump> pending_dumps;
     TexturePool texture_pool;  // their images' memory
-    // Surfaces' images' memory, in blocks as the textures' are (surface_image): each image of its own memory took 0.9 to
-    // 2.2 ms to make (a 1x1 as long as a 1920x1080), and a course's first frame made nine; by the image, where each is.
+    // Surfaces' images' memory (surface_image): their own if they are drawn into (image_pool.hpp's bind_own says why; each
+    // took 0.9 to 2.2 ms to make, and a course's first frame made nine). Those only copied to and from are in blocks, as
+    // the textures' are; by the image, where each is.
     TexturePool surface_pool;
     std::unordered_map<VkImage, TexturePool::Slot> surface_slots;
     // The cube maps whose faces are layers of one image; the six surfaces to be made so at the flush (group_cube); and how
@@ -2799,8 +2728,9 @@ void surface_to_staging(VkCommandBuffer cmd, SurfaceEntry& s, uint32_t y0, uint3
     g_stats.copied_bytes += s.staging_bytes / s.desc.height * (y1 - y0);
 }
 
-// A surface's image, as host::Image::create makes one but its memory in the surfaces' pool (Renderer::surface_pool), or
-// its own if larger than a block's quarter (a surface at 4x the game's resolution). `cube`: six layers, its view the cube.
+// A surface's image, as host::Image::create makes one but its memory from the surfaces' pool (Renderer::surface_pool):
+// its own if it is drawn into, else in a block (or its own, larger than a block's quarter). `cube`: six layers, its view
+// the cube.
 host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, bool cube = false) {
     const host::Gpu& gpu = *r.gpu;
     host::Image im;
@@ -2811,7 +2741,10 @@ host::Image surface_image(Renderer& r, uint32_t width, uint32_t height, VkFormat
     ici.mipLevels = 1, ici.arrayLayers = cube ? 6u : 1u, ici.samples = VK_SAMPLE_COUNT_1_BIT, ici.tiling = VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage, ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     host::check(vkCreateImage(gpu.device, &ici, nullptr, &im.image), "vkCreateImage");
-    r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        r.surface_pool.bind_own(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
+    else
+        r.surface_slots[im.image] = r.surface_pool.bind(gpu, im.image, im.memory, [&r] { let_go_of_spares(r); });
     VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vci.image = im.image, vci.viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, vci.format = format;
     vci.subresourceRange = {host::is_depth(format) ? VkImageAspectFlags{VK_IMAGE_ASPECT_DEPTH_BIT} : VkImageAspectFlags{VK_IMAGE_ASPECT_COLOR_BIT}, 0, 1, 0, cube ? 6u : 1u};

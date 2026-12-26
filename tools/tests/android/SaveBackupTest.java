@@ -54,7 +54,8 @@ final class SaveBackupTest {
         check(Files.readString(data).equals("pc") && !Files.exists(saves.resolve("1")), "a PC's data folder, the saves alone");
         byte[] whole = backup.toByteArray();
         check(refused(home, zip("notes.txt", "x")) && refused(home, zip("savedata/../../x", "x"))
-            && refused(home, java.util.Arrays.copyOf(whole, 40)) && refused(home, new byte[0]), "what isn't a backup is refused");
+            && refused(home, java.util.Arrays.copyOf(whole, 40)) && refused(home, new byte[0])
+            && refused(home, java.util.Arrays.copyOf(whole, new String(whole, java.nio.charset.StandardCharsets.ISO_8859_1).indexOf("PK\1\2"))), "what isn't a backup is refused");
         check(Files.readString(data).equals("pc") && !Files.exists(home.toPath().resolve("savedata.restoring")), "and the saves stay");
         Files.move(saves, home.toPath().resolve("savedata.stopped"));
         SaveBackup.recover(home);

@@ -117,7 +117,8 @@ class ValidationInputsTest(unittest.TestCase):
                 fixture.touch()
             # The real script that fills the kit's headers, with what it reads: the recompiler's source and the runtime's headers.
             repo = Path(__file__).resolve().parents[2]
-            shutil.copy(repo / "tools/player-kit/check-kit-includes.py", root / "tools/player-kit")
+            for name in ("check-kit-includes.py", "kit-headers.txt", "link_check.cpp"):
+                shutil.copy(repo / "tools/player-kit" / name, root / "tools/player-kit")
             shutil.copytree(repo / "recomp/src", root / "recomp/src")
             shutil.copytree(repo / "runtime/include", root / "runtime/include")
             (root / "LICENSE").touch()

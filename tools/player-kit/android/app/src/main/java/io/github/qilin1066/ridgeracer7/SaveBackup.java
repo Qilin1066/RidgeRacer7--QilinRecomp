@@ -14,7 +14,6 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipException;
-import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 // The game's saves to and from a zip the player keeps: the runtime's data folder is inside the app, where no file manager
@@ -71,7 +70,7 @@ final class SaveBackup {
             int found = 0;
             long total = 0;
             byte[] buffer = new byte[1 << 16];
-            try (ZipInputStream zip = new ZipInputStream(new BufferedInputStream(in))) {
+            try (WholeZip zip = new WholeZip(new BufferedInputStream(in))) {
                 for (ZipEntry entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
                     String name = underSaves(entry.getName());
                     if (name.isEmpty() || entry.isDirectory() || name.endsWith("/")) continue;
@@ -87,6 +86,7 @@ final class SaveBackup {
                     }
                     ++found;
                 }
+                zip.check();
             } catch (ZipException | EOFException | IllegalArgumentException e) {  // (the last: a name in no encoding it knows)
                 throw new IOException("This zip is damaged, or wasn't copied whole. Copy it to this device again, then choose it. ("
                     + e.getMessage() + ")", e);

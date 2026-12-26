@@ -66,10 +66,10 @@ jobs:
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk-ios" "$RUNNER_TEMP/tools/moltenvk-all" && cd "$RUNNER_TEMP/tools"
           base="https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-ios.tar "$base/MoltenVK-ios.tar"
           echo "$MOLTENVK_IOS_SHA256  MoltenVK-ios.tar" | shasum -a 256 -c
           tar xf MoltenVK-ios.tar -C moltenvk-ios MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-all.tar "$base/MoltenVK-all.tar"
           echo "$MOLTENVK_ALL_SHA256  MoltenVK-all.tar" | shasum -a 256 -c
           tar xf MoltenVK-all.tar -C moltenvk-all MoltenVK/MoltenVK/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
           rm MoltenVK-ios.tar MoltenVK-all.tar
@@ -103,12 +103,11 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/tools/moltenvk" "$RUNNER_TEMP/tools/notices" && cd "$RUNNER_TEMP/tools"
-          curl -sSfL --retry 3 --retry-all-errors -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o MoltenVK-macos.tar "https://github.com/KhronosGroup/MoltenVK/releases/download/$MOLTENVK_VERSION/MoltenVK-macos.tar"
           echo "$MOLTENVK_SHA256  MoltenVK-macos.tar" | shasum -a 256 -c
           tar xf MoltenVK-macos.tar -C moltenvk MoltenVK/LICENSE MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
           get() {  # <name> <url> <sha256>
-            curl -sSfL --retry 3 --retry-all-errors -o "notices/$1-LICENSE" "$2"
-            echo "$3  notices/$1-LICENSE" | shasum -a 256 -c
+            bash "$GITHUB_WORKSPACE/tools/player-kit/fetch-pinned.sh" "$2" "notices/$1-LICENSE" "$3"
           }
           raw=https://raw.githubusercontent.com
           get SPIRV-Cross "$raw/KhronosGroup/SPIRV-Cross/$SPIRV_CROSS_REV/LICENSE" "$SPIRV_CROSS_LICENSE_SHA256"

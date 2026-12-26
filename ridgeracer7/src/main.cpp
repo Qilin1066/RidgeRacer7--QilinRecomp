@@ -55,9 +55,11 @@
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/pad.hpp"
 #include "qilin/host/quit_request.hpp"
+#include "qilin/host/screen_rest.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
+#include "qilin/host/picture_rate.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/lifted.hpp"
@@ -993,6 +995,11 @@ int main(int argc, char** argv) {
         }
         if (const std::string note = rr7::take_save_note(); !note.empty()) menu.notify(note);
         menu.tick();
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+        qilin::host::rest_screen(menu.is_open());  // (the game and its sound wait: the screen may go off)
+#else
+        qilin::host::rest_screen(menu.is_open() || away);
+#endif
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
             finish_saves();
@@ -1018,6 +1025,8 @@ int main(int argc, char** argv) {
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
         rr7::renderer_set_interpolation(settings.interpolate);
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
+        // (The game shows 60 pictures a second, twice that with one put between each two.)
+        qilin::host::ask_picture_rate(settings.interpolate || (settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f) ? 120 : 60);
         {
             float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
             rr7::hud_insets(settings, across, down);

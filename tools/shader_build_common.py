@@ -23,6 +23,24 @@ _PROLOGUE = re.compile(r"(?:[ \t]*(?://[^\r\n]*)?\r?\n)*"
                        r"[ \t]*#pragma once[ \t]*\r?\n[ \t]*#include <cstdint>[ \t]*\r?\n")
 
 
+# C++'s reserved words that GLSL lets a shader use as names. Metal's language is C++, and MoltenVK passes a
+# name on as it is: Metal then refuses the whole shader (`register`, in six games' Mac releases).
+_CPP_WORDS = frozenset("""alignas alignof and and_eq asm auto bitand bitor catch char char8_t char16_t char32_t class
+    compl concept consteval constexpr constinit const_cast co_await co_return co_yield decltype delete dynamic_cast
+    enum explicit export extern friend goto inline long mutable namespace new noexcept not not_eq nullptr operator or
+    or_eq private protected public register reinterpret_cast requires short signed sizeof static static_assert
+    static_cast template this thread_local throw try typedef typeid typename union unsigned using virtual volatile
+    wchar_t xor xor_eq""".split())
+
+
+def refuse_cpp_name(instruction, label):
+    """Refuse an OpName or OpMemberName whose name is a reserved word in C++."""
+    text = b"".join(struct.pack("<I", w) for w in instruction[2 if instruction[0] & 0xFFFF == 5 else 3:])
+    name = text.split(b"\0", 1)[0].decode("utf-8", "replace").split("(", 1)[0]
+    if name in _CPP_WORDS:
+        raise ValueError(f"{label}: `{name}` is a reserved word in C++, so Apple's Metal refuses the shader: rename it")
+
+
 def checked_words(words, label):
     if len(words) <= 5 or words[0] != 0x07230203 or words[3] == 0 or words[4] != 0:
         raise ValueError(f"{label}: invalid SPIR-V header")
@@ -31,6 +49,8 @@ def checked_words(words, label):
         count = words[offset] >> 16
         if count == 0 or count > len(words) - offset:
             raise ValueError(f"{label}: incomplete SPIR-V instruction at word {offset}")
+        if words[offset] & 0xFFFF in (5, 6):  # OpName, OpMemberName
+            refuse_cpp_name(words[offset:offset + count], label)
         offset += count
     return words
 
@@ -120,18 +140,31 @@ def _passes(error):
         not isinstance(error, (ssl.SSLCertVerificationError, http.client.InvalidURL))
 
 
+def second_address(url):
+    """Another server's address of the same commit's file, for one of raw.githubusercontent.com's, or None.
+    (Not this project's own repositories: the other server keeps what it was once asked for.)"""
+    file = re.fullmatch(r"https://raw\.githubusercontent\.com/(?!Qilin1066/)([^/]+/[^/]+)/([^/]+)/(.+)", url)
+    return f"https://cdn.jsdelivr.net/gh/{file[1]}@{file[2]}/{file[3]}" if file else None
+
+
 def download(url, agent=None, pauses=(3, 10, 30)):
-    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass."""
-    request = urllib.request.Request(url, headers={"User-Agent": agent} if agent else {})
-    for pause in (*pauses, None):
-        try:
-            with urllib.request.urlopen(request, timeout=60) as r:
-                return r.read()
-        except (OSError, http.client.HTTPException) as error:
-            if pause is None or not _passes(error):
-                raise
-            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
-            time.sleep(pause)
+    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass, from the
+    third try on at the second address first. (The callers check the file's hash.)"""
+    second = second_address(url)
+    for number, pause in enumerate((*pauses, None), 1):
+        for address in ((second, url) if second and number > 2 else (url,)):
+            request = urllib.request.Request(address, headers={"User-Agent": agent} if agent else {})
+            try:
+                with urllib.request.urlopen(request, timeout=60) as r:
+                    return r.read()
+            except (OSError, http.client.HTTPException) as error:
+                if address == second:
+                    print(f"{address}: {error}", file=sys.stderr)
+                    continue
+                if pause is None or not _passes(error):
+                    raise
+                print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+                time.sleep(pause)
 
 
 def third_party(root, src, tmp):

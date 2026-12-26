@@ -50,7 +50,7 @@ jobs:
           java-version: '17'
       - name: Compile and test the app's Java
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          bash tools/player-kit/try-again.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
           tag="$(sed -nE 's/.*libsdl-org\/SDL GIT_TAG (release-[0-9.]+) .*/\1/p' CMakeLists.txt)"
           work="$RUNNER_TEMP/java" && mkdir -p "$work"
           tools/player-kit/try-again.sh git clone -q --depth 1 --branch "$tag" https://github.com/libsdl-org/SDL "$work/sdl"
@@ -73,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q ninja-build
           ndk="$(sed -nE 's/^ *NDK_VERSION: ([0-9.]+)$/\1/p' .github/workflows/android-apk.yml)"
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
+          bash tools/player-kit/try-again.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" > /dev/null
           tools/player-kit/try-again.sh cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$ndk/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \

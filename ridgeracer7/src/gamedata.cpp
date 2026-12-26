@@ -108,8 +108,7 @@ bool publish_game_data(const std::filesystem::path& stage, const std::filesystem
 bool holds_content(const std::filesystem::path& folder) {
     std::error_code error;
     for (std::filesystem::directory_iterator it(folder / "USRDIR", error), end; !error && it != end; it.increment(error)) {
-        const auto name8 = it->path().filename().u8string();
-        const std::string name(name8.begin(), name8.end());
+        const std::string name = qilin::utf8_path(it->path().filename());
         const std::string_view stem = name.size() > qilin::kDecryptedSuffix.size() && name.ends_with(qilin::kDecryptedSuffix)
                                           ? std::string_view(name).substr(0, name.size() - qilin::kDecryptedSuffix.size())
                                           : std::string_view(name);

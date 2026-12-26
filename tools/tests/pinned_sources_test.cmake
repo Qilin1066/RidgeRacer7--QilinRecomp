@@ -1,11 +1,11 @@
 # cmake/pinned_sources.cmake against files of this computer (file://, no network): a source is fetched and left alone when
-# it is there, a dead address is tried four times and then stops the configure, and a wrong SHA-256 always does.
+# it is there; a dead address and a wrong SHA-256 are each tried four times and then stop the configure.
 #   cmake -DWORK=<folder> -P pinned_sources_test.cmake
 cmake_minimum_required(VERSION 3.25)
 if(DEFINED MANIFEST)  # one fetch, in a cmake of its own: a failure ends it
     macro(set_property)
     endmacro()  # (a directory's property: a script has none)
-    set(QILIN_DOWNLOAD_PAUSE 0)
+    set(QILIN_FETCH_PAUSES 0 0 0)
     include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/pinned_sources.cmake")
     qilin_fetch_pinned_sources("${MANIFEST}" "${WORK}/out")
     return()
@@ -24,7 +24,7 @@ function(fetch line expected tries)
     file(WRITE "${WORK}/manifest.txt" "${line}\n")
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DWORK=${WORK}" "-DMANIFEST=${WORK}/manifest.txt" -P "${CMAKE_CURRENT_LIST_FILE}"
                     RESULT_VARIABLE code OUTPUT_VARIABLE said ERROR_VARIABLE said)
-    string(REGEX MATCHALL "again in 0 seconds" again "${said}")
+    string(REGEX MATCHALL "again in 0 s" again "${said}")
     list(LENGTH again count)
     if((expected STREQUAL "ok" AND NOT code EQUAL 0) OR (expected STREQUAL "stop" AND code EQUAL 0) OR NOT count EQUAL tries)
         message(FATAL_ERROR "wanted ${expected} after ${tries} more tries, got ${code} after ${count}: ${said}")
@@ -37,7 +37,7 @@ if(NOT got STREQUAL hash)
 endif()
 fetch("${hash} one.txt ${address}/gone.txt" ok 0)  # there already: not fetched again
 fetch("${hash} two.txt ${address}/gone.txt" stop 3)
-fetch("${wrong} three.txt ${address}/source.txt" stop 0)
+fetch("${wrong} three.txt ${address}/source.txt" stop 3)  # (a page of the server's instead of the file, say)
 file(GLOB_RECURSE left "${WORK}/out/*")
 list(LENGTH left count)
 if(NOT count EQUAL 1)

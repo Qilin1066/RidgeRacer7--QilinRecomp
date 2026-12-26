@@ -160,10 +160,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         kit = Path(temporary) / "project"
         shutil.copytree(source, kit, ignore=ignore_local_gradle_files)
-        # (Only the headers the lifted code reads, without their comments: each decides whether an update compiles the
-        # game again on the phone.)
-        subprocess.run([sys.executable, str(Path(__file__).resolve().with_name("check-kit-includes.py")), "--fill",
-                        str(root / "runtime/include"), str(kit / "include")], check=True)
+        # (The headers the lifted code reads, and no others, without their comments: each is part of the phone's kept files' keys.)
+        subprocess.run([sys.executable, str(root / "tools/player-kit/check-kit-includes.py"), "--copy", str(kit / "include")], check=True)
         project = args.sdl / "android-project"
         shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
         shutil.copytree(project / "gradle", kit / "gradle")

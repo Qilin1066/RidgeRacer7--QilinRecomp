@@ -1,0 +1,11 @@
+# The headers the lifted code reads, and no others: what a kit's include folder is made from (check-kit-includes.py).
+runtime/include/qilin/rt/cpu.hpp
+runtime/include/qilin/rt/fp.hpp
+runtime/include/qilin/rt/lifted.hpp
+runtime/include/qilin/rt/native_calls.hpp
+runtime/include/qilin/rt/native_unpack.hpp
+runtime/include/qilin/rt/shaders.hpp
+runtime/include/qilin/rt/spu.hpp
+runtime/include/qilin/rt/spu_fp.hpp
+runtime/include/qilin/rt/spu_loops.hpp
+runtime/include/qilin/rt/vmx.hpp

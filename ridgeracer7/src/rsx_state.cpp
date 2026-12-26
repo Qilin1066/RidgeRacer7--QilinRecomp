@@ -1,6 +1,7 @@
 #include "rsx_state.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -152,6 +153,14 @@ void gather_kept_state(const RsxState& s, const GuestView& g, uint32_t at, DrawS
         fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", plane, test, at);
     }
     if (state(0x147c)) fatal("a draw with polygon stipple, which the renderer doesn't take yet (at offset %08x)", at);
+    // Texture coordinates that go round a cylinder (SET_CYLINDRICAL_WRAP: four bits a coordinate; the game sets 0x10, the first
+    // component of TEXCOORD1, for the courses' materials whose reflection is looked up by an angle): the RSX interpolates by the
+    // short way over 1 to 0. Not done here, and said once: a triangle across that seam has the whole picture squeezed into it.
+    if (const uint32_t wrap = state(0x0238); wrap) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+            qilin::rt::log("the game asks for texture coordinates that wrap round a cylinder (%#x), which aren't drawn so: a reflection may show a seam", wrap);
+    }
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;
     // The alpha test (SET_ALPHA_FUNC: OpenGL's NEVER 0x200 to ALWAYS 0x207, bit 0 less, bit 1 equal, bit 2 greater; SET_ALPHA_REF):

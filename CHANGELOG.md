@@ -34,6 +34,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- A rare crash while a race was loading ("a read at guest address 00000008"). Two of the game's threads could use its list of textures at the same moment; a busy computer made that likelier than it was on the console.
 - A texture that changed at the same moment as another one was being drawn could stay the old one.
 - After a draw the graphics driver refused, the next one could get the wrong textures.
 - Three of the game's shaders, which move meshes by their bones, skipped that work.

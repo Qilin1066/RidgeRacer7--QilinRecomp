@@ -62,12 +62,15 @@ std::expected<std::filesystem::path, std::string> install_update(const Kit& kit,
 // Removes what updates left behind: retired launchers, earlier launchers'
 // kit.old, LICENSES.old and staged launchers, and download folders of this
 // download that no update is using and that hold no KEPT.txt (update.cpp).
+// One of an update cut short with the new kit in place: finishes that update
+// first, and leaves the folder if the kit isn't whole.
 // Called at start-up, once the folder is claimed; retries while the old
 // launcher is still closing.
 void clean_after_update(const Kit& kit);
 // The computer went off while an update was swapping the kit: the folder has
 // no kit/, and the one it had is in the update's folder beside it. Puts it
-// back; false where that isn't how it is.
+// back, or waits while another launcher is doing its update. True: there is a
+// kit/ again.
 bool restore_cut_off_update(const std::filesystem::path& launcher);
 
 // Starts the installed launcher from its new installation folder, with `game` (a game's own

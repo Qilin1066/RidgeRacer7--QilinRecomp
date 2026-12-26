@@ -87,6 +87,8 @@ Kit make_version(const fs::path& top, const std::string& version, const std::str
     put(kit.kit / "VERSION", version + "\n");
     put(kit.kit / "files.txt", "kit/game.txt\nkit/files.txt\n");
     put(kit.kit / "lib" / "runtime.a", version + " runtime");
+    put(kit.kit / "lib" / "middle.a", version + std::string(9000 - version.size(), 'm'));
+    put(kit.kit / "lib" / "large.a", version + std::string(std::size_t{1} << 20, 'x'));
     return kit;
 }
 
@@ -187,6 +189,13 @@ public:
     void check_tidy(std::source_location at = std::source_location::current()) const {
         for (const auto& entry : fs::directory_iterator(place()))
             check(show(entry.path().filename()).find(".qilin-update-") == std::string::npos, "the update's own folder stayed", at);
+    }
+
+    // The update's own folder, of one that was ended.
+    fs::path left_behind() const {
+        for (const auto& entry : fs::directory_iterator(place()))
+            if (show(entry.path().filename()).find(".qilin-update-") != std::string::npos) return entry.path();
+        return {};
     }
 
 private:
@@ -322,7 +331,7 @@ int update_swap_test(const fs::path& root) {
         // (Up to the launcher's own steps all three are alike.)
         for (int end_after = way.title == "Test" && way.hard_links ? 1 : 4;; ++end_after) {
             const Kit kit = swap.installed();
-            const auto old_kit = contents(kit.kit);
+            const auto before = contents(kit.top);
             bool ended = false;
             try {
                 (void)swap.update(kit, way.title, {}, nullptr, false, end_after, way.hard_links);
@@ -351,50 +360,58 @@ int update_swap_test(const fs::path& root) {
                 fs::remove_all(swap.place());
                 fs::copy(state, swap.place(), fs::copy_options::recursive);
                 const std::string started = at + show(launcher.filename()) + " started: ";
-                const bool own_name_gone = !fs::exists(kit.top / play(way.title));
-                const auto launcher_text = contents(kit.top)[show(launcher.filename())];
                 if (!fs::exists(kit.kit)) check(restore_cut_off_update(launcher), started + "the kit isn't put back");
                 Kit now = kit;
                 now.launcher = launcher;
                 clean_after_update(now);
-                const auto leftover = [&] {
-                    int launchers = 0;
-                    for (const auto& entry : fs::directory_iterator(kit.top)) {
-                        const std::string name = show(entry.path().filename());
-                        if (name.ends_with(".old") || name.ends_with(".qilin-new")) return true;
-                        if (name.starts_with("Play ") && entry.path() != launcher) ++launchers;
-                    }
-                    for (const auto& entry : fs::directory_iterator(swap.place()))
-                        if (entry.path() != kit.top) return true;  // the update's own folder, over 1 GB of a real one
-                    // (Started by a stand-in's name, the launcher's own is there again too; the next start leaves one.)
-                    const bool stand_in = show(launcher.filename()).find(".qilin-next") != std::string::npos;
-                    return stand_in ? launchers != 1 : launchers > (way.title == "Test" ? 0 : 1);
+                // The old version whole, or the new one whole: kit, launcher and documents. (A stand-in stays while it runs.)
+                const bool stand_in = show(launcher.filename()).find(".qilin-next") != std::string::npos;
+                const auto in_top = [](const std::string& name) { return show(fs::path("TestGame") / from_utf8(name)); };
+                const auto is = [&](const std::map<std::string, std::string>& wanted) {
+                    auto found_now = contents(swap.place());
+                    std::map<std::string, std::string> all;
+                    for (const auto& [name, text] : wanted) all[in_top(name)] = text;
+                    if (stand_in) found_now.erase(in_top(show(launcher.filename())));
+                    return found_now == all;
                 };
-                for (int i = 0; i < 80 && leftover(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                check(!leftover(), started + "the folder isn't put in order");
-                const auto kit_now = contents(kit.kit);
-                check(kit_now == old_kit || kit_now == contents(swap.next(way.title) / "kit"), started + "the kit is neither version, whole");
-                if (own_name_gone && show(launcher.filename()).find(".qilin-next") != std::string::npos)
-                    check(contents(kit.top)[play(way.title)] == launcher_text, started + "the launcher's own name isn't back");
+                const auto next_version = contents(swap.next(way.title));
+                const auto in_order = [&] { return is(before) || is(next_version); };
+                bool ordered = false;
+                for (int i = 0; i < 80 && !ordered; ++i) {
+                    try {
+                        ordered = in_order();
+                    } catch (const fs::filesystem_error&) {  // (a folder that goes while it is looked at)
+                    }
+                    if (!ordered) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (!ordered) {
+                    std::string names;
+                    for (const auto& [name, text] : contents(swap.place())) names += "\n    " + name + ": " + text.substr(0, 24);
+                    check(false, started + "neither version whole, and nothing else:" + names);
+                }
             }
             fs::remove_all(state);
         }
         check(steps >= 5, which + ": only " + std::to_string(steps) + " steps");
     }
     // An update's folder that holds something the player may need stays.
-    for (const std::string_view way : {"a file of the kit is missing", "kept for another reason", "in use"}) {
+    for (const std::string_view way : {"a file of the kit is missing", "kept for another reason", "in use",
+                                       "a file is empty", "a file is all zeros", "a file ends in zeros", "a large file is short", "no note of the new version"}) {
         const Kit kit = swap.installed();
         try {
             (void)swap.update(kit, "Test", {}, nullptr, false, 3);
         } catch (const Ended&) {
         }
-        fs::path staging;
-        for (const auto& entry : fs::directory_iterator(swap.place()))
-            if (entry.path() != kit.top) staging = entry.path();
+        const fs::path staging = swap.left_behind();
         check(fs::exists(staging / "previous-kit" / "game.txt") && fs::exists(staging / "KEPT.txt"), "the test's cut-off update left no folder");
         std::optional<FileLock> held;
         if (way == "a file of the kit is missing") put(kit.kit / "files.txt", "kit/game.txt\nkit/files.txt\nkit/lib/gone.a\n");
         else if (way == "in use") held = FileLock::try_hold(staging / "in-use.lock");
+        else if (way == "a file is empty") put(kit.kit / "lib" / "runtime.a", "");
+        else if (way == "a file is all zeros") put(kit.kit / "lib" / "runtime.a", std::string(fs::file_size(kit.kit / "lib" / "runtime.a"), '\0'));
+        else if (way == "a file ends in zeros") put(kit.kit / "lib" / "middle.a", std::string(5000, 'm') + std::string(4000, '\0'));
+        else if (way == "a large file is short") fs::resize_file(kit.kit / "lib" / "large.a", 1 << 20);
+        else if (way == "no note of the new version") fs::remove(staging / "new-version.txt");
         else put(staging / "KEPT.txt", "The previous licence files couldn't be put back: they are in previous-licenses.\n");
         // (The clean-up has been through the folder once this is gone.)
         const fs::path last = kit.top / (play("Test") + ".old");
@@ -402,6 +419,60 @@ int update_swap_test(const fs::path& root) {
         clean_after_update(kit);
         for (int i = 0; i < 80 && there(last); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         check(!there(last) && fs::exists(staging / "previous-kit" / "game.txt"), "the previous kit was removed: " + std::string(way));
+    }
+    {
+        // Another launcher is between the two moves of its update: its folder is left alone, and the kit it
+        // puts there is waited for.
+        const Kit kit = swap.installed();
+        try {
+            (void)swap.update(kit, "Test", {}, nullptr, false, 2);
+        } catch (const Ended&) {
+        }
+        const fs::path staging = swap.left_behind();
+        auto held = FileLock::try_hold(staging / "in-use.lock");
+        check(held.has_value() && !fs::exists(kit.kit), "the test's update isn't between its two moves");
+        auto restored = std::async(std::launch::async, [&] { return restore_cut_off_update(kit.launcher); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(4500));
+        check(!fs::exists(kit.kit) && fs::exists(staging / "previous-kit" / "game.txt"), "the old kit was put back under an update that goes on");
+        std::error_code ec;
+        fs::rename(staging / "unpacked" / "TestGame--QilinRecomp" / "kit", kit.kit, ec);
+        check(!ec, "the update that goes on can't put its kit in place");
+        check(restored.get(), "a kit that is there again isn't read");
+        held.reset();
+        check(contents(kit.kit) == contents(swap.next("Test") / "kit"), "the kit isn't the one the update put there");
+    }
+    {
+        // A folder of the player's own, only named like an update's.
+        const Kit kit = swap.installed();
+        const fs::path own = swap.place() / "TestGame.qilin-update-copy" / "previous-kit";
+        fs::create_directories(own.parent_path());
+        fs::rename(kit.kit, own);
+        check(!restore_cut_off_update(kit.launcher) && fs::exists(own / "game.txt"), "a folder that isn't an update's was taken for one");
+    }
+    // Started again and again by the name an update cut short gave it, with its own there beside it.
+    for (const Way& way : {Way{"Test", true}, Way{"Test", false}, Way{"Test Two", true}}) {
+        const std::string which = "started as .qilin-next, to " + way.title + (way.hard_links ? ": " : ", no hard links: ");
+        Kit kit = swap.installed();
+        const fs::path own = kit.launcher;
+        kit.launcher = kit.top / ("Play Test.qilin-next" + std::string(executable_suffix()));
+        fs::copy_file(own, kit.launcher);
+        const Outcome done = swap.update(kit, way.title, {}, nullptr, false, 0, way.hard_links);
+        check(done.result.has_value(), which + "an update failed: " + done.why());
+        if (!done.result) continue;
+        Kit updated = kit;
+        updated.launcher = *done.result;
+        clean_after_update(updated);
+        const auto wanted = contents(swap.next(way.title));
+        for (int i = 0; i < 80 && contents(kit.top) != wanted; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(contents(kit.top) == wanted, which + "the folder isn't the new version, whole");
+        swap.check_tidy();
+        // And one that fails leaves both names as they were.
+        kit = swap.installed();
+        kit.launcher = kit.top / ("Play Test.qilin-next" + std::string(executable_suffix()));
+        fs::copy_file(own, kit.launcher);
+        const auto before = contents(kit.top);
+        unchanged(kit, before, swap.update(kit, way.title, [](const fs::path& staging) { put(staging / "previous-kit" / "taken.txt", ""); }, nullptr, false, 0,
+                                           way.hard_links), "Can't move the kit folder aside");
     }
     {
         // A launcher that runs is replaced in one step, and its other name goes once it has ended.

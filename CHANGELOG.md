@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Windows: the start is a little shorter. The graphics driver is loaded while the window is made, not after it (0.13 s on the computer this was measured on).
 - The time beside an earlier save no longer changes by a second from one look to the next.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.

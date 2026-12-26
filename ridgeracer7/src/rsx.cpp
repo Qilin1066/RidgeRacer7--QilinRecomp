@@ -622,6 +622,7 @@ void late_after_hold() {
     if (late > 0) std::this_thread::sleep_for(std::chrono::microseconds(late));
 }
 
+void show_get();
 // A word the game may act on as soon as it is written (a label, the reference): after everything before it is drawn
 // and flushed (renderer.hpp), and (gcm.hpp's Hold) only once the RSX has read on past it.
 enum class Report : uint32_t { reference, release, back_end, texture_read };
@@ -630,6 +631,7 @@ void report(Report what, uint32_t address, uint32_t value) {
     const bool label = what != Report::reference;
     if (!g_render.on) {
         renderer_flush(kReports[static_cast<size_t>(what)]);
+        show_get();
         rsx_reported();  // (before the word: the game may act on it at once)
         store32(address, value);
         if (label) trace::note(trace::Kind::Label, address, value);
@@ -664,11 +666,21 @@ void publish_get(bool moved = false) {
         },
         {rsx_setup().control + 4, r.get});
 }
+// In one thread get is written after every command, but not past draws whose vertices the game could still write over unseen
+// (renderer_reads_unwatched: a scene's first frames): then it is held back until the next jump, or until this, before the RSX
+// waits, says anything or stops, as get is in two threads.
+bool g_get_held_back = false;
+void show_get() {
+    if (!g_get_held_back) return;
+    g_get_held_back = false;
+    renderer_vertices_read();
+    store32(rsx_setup().control + 4, r.get);
+}
 // Before the RSX waits: get where it is, and the blank it last waited for marked past once the render thread has done what
 // came before (gcm.hpp's rsx_past_blank); then the commands' thread has read on past it all. The render thread needn't have
 // finished: it goes on while this one waits, as a console's back end does.
 void before_wait() {
-    if (!g_render.on) return;
+    if (!g_render.on) return show_get();
     publish_get();
     static uint64_t marked = 0;
     if (const uint64_t n = rsx_waited_blank(); n && n != marked) {
@@ -683,7 +695,7 @@ void before_wait() {
 // on only once the hold is begun (gcm.hpp: rsx_hold_word), as is that the commands' thread has read on: neither may be said
 // before, and a wait for room in the ring says the latter.
 void flush_before_hold() {
-    if (!g_render.on) renderer_flush("a hold");
+    if (!g_render.on) renderer_flush("a hold"), show_get();
 }
 void hold_begun() {
     if (!g_render.on) return;
@@ -869,7 +881,7 @@ void serve() {
                 ++idle;
                 before_wait();  // (get as the game sees it: publish_get)
             } else {
-                if (idle == 0) renderer_vertices_read();
+                if (idle == 0) renderer_vertices_read(), show_get();
                 if (idle++ == 0) rsx_get_moved();  // (the command buffer's callback may wait for the RSX to have stopped)
             }
             timed(g_times.wait_put_ns, trace::kRsxPut, [&] {
@@ -959,6 +971,8 @@ void serve() {
             continue;
         }
         if (transferred) renderer_vertices_read();  // (before get leaves a piece of the buffer: the game may reuse it)
+        g_get_held_back = renderer_reads_unwatched();
+        if (g_get_held_back) continue;
         const uint32_t get_big = std::byteswap(next);
         std::memcpy(get_word, &get_big, 4);
         if (transferred) rsx_get_moved();  // (the command buffer's callback may wait for get to leave a piece)

@@ -20,6 +20,9 @@
 //     --surfaces   checks surfaces sampled, copied, flipped and written back, on a model of the images (stub_images)
 //     --race       a frame shaped like a race's, its commands written by a game's thread as they are run, with the RSX in
 //                  one thread and in two (--repeat N times each): the same digest; then timed in both
+//     --cold       scenes never seen before, a thousand draws each: what their first, second and third frames cost, with the
+//                  guest's pages really protected; and before that such scenes with the game and the RSX writing over
+//                  vertices, indices and textures: every draw must be given what guest memory holds
 //
 // It prints microseconds per frame for each part, and the digest. In ctest it runs two frames, as a test that the whole
 // path runs.
@@ -57,6 +60,16 @@
 #include "renderer.hpp"
 #include "rsx_render_thread.hpp"
 #include "rsx_state.hpp"
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#undef DrawState  // (a name of the renderer's)
+#else
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -65,6 +78,7 @@ namespace {
 qilin::rt::AddressSpace* g_space = nullptr;
 bool g_lazy = false, g_float_textures = false;
 bool g_discrete = false, g_groups = false;
+bool g_cold = false;  // (--cold: guest pages are protected in earnest, and the GPU's memory is touched as it is made)
 bool g_verify_sampler_reuse = false;
 bool g_verify_cube_shader = false;
 unsigned g_cube_draws = 0;
@@ -329,12 +343,13 @@ std::array<float, 4> read_attribute(VkFormat format, const uint8_t* p) {
 }
 
 std::span<const uint32_t> race_constants(const uint32_t* spirv);  // the constants one of --race's vertex programs reads, by its code; none for the others
+uint64_t image_contents(VkImageView view);  // --cold: what was last uploaded to the image it is of
 bool model_images();  // whether --surfaces's model of the images is on
 // What a draw sees: its state, shaders, blending, textures, window, push constants, vertices (each attribute's values, as
 // the GPU reads them through the pipeline's formats) and constants.
 void digest_draw(uint32_t vertices) {
     if (!g_digesting) return;
-    rr7::renderer_vertices_read();  // (the vertices converted off the RSX's thread: in the arena by the time the GPU reads it)
+    rr7::renderer_vertices_converted();  // (the vertices converted off the RSX's thread: in the arena by the time the GPU reads it)
     const PipelineRecord& p = *g_bound.pipeline;
     if (g_verify_cube_shader) {
         const auto& textures = g_sets.at(g_bound.textures);
@@ -385,14 +400,14 @@ void digest_draw(uint32_t vertices) {
     const auto may_change = [](const VkStencilOpState& f) {
         return f.writeMask && (f.failOp != VK_STENCIL_OP_KEEP || f.depthFailOp != VK_STENCIL_OP_KEEP || f.passOp != VK_STENCIL_OP_KEEP);
     };
-    check_stored(p.blend.colorWriteMask != 0, (s.depth_test && s.depth_write) || (s.stencil && (may_change(s.stencil_front) || may_change(s.stencil_back))));
+    if (!g_cold) check_stored(p.blend.colorWriteMask != 0, (s.depth_test && s.depth_write) || (s.stencil && (may_change(s.stencil_front) || may_change(s.stencil_back))));
     digest_state(s);
     for (const VkShaderModule m : p.modules) digest_value(g_modules.at(m));
     digest(p.specialisation.data(), p.specialisation.size());
     digest_value(p.blend), digest_value(p.logic), digest_value(p.logic_op), digest_value(p.colour), digest_value(p.depth), digest_value(p.stencil);
     digest_value(g_bound.scissor), digest_value(g_bound.viewport), digest(g_bound.push.data(), g_bound.push.size());
     if (g_bound.textures && !model_images())  // (the model says what they hold)
-        for (const SetTexture& t : g_sets.at(g_bound.textures)) digest_value(t.binding), digest_value(t.view), digest_value(t.sampler);
+        for (const SetTexture& t : g_sets.at(g_bound.textures)) digest_value(t.binding), digest_value(g_cold ? image_contents(t.view) : reinterpret_cast<uint64_t>(t.view)), digest_value(t.sampler);
     for (const VkVertexInputAttributeDescription& a : p.attributes) {
         const auto binding = std::ranges::find_if(p.bindings, [&](const VkVertexInputBindingDescription& b) { return b.binding == a.binding; });
         if (binding == p.bindings.end()) qilin::rt::fatal("a pipeline's attribute %u reads binding %u, which it doesn't describe", a.location, a.binding);
@@ -430,7 +445,9 @@ void stub_vulkan() {
         req->size = 256, req->alignment = 256, req->memoryTypeBits = g_discrete ? 2 : 1;
     };
     vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*, VkDeviceMemory* out) {
-        *out = reinterpret_cast<VkDeviceMemory>(std::calloc(1, info->allocationSize));
+        void* const memory = std::calloc(1, info->allocationSize);
+        if (g_cold && memory && !(g_discrete && info->memoryTypeIndex == 1)) std::memset(memory, 1, info->allocationSize);
+        *out = reinterpret_cast<VkDeviceMemory>(memory);
         return VK_SUCCESS;
     };
     vkFreeMemory = [](VkDevice, VkDeviceMemory m, const VkAllocationCallbacks*) { std::free(reinterpret_cast<void*>(m)); };
@@ -677,7 +694,7 @@ void stub_vulkan() {
     };
     // (Copied as it is recorded: the renderer records these when the batch is flushed, its vertices converted by then.)
     vkCmdCopyBuffer = [](VkCommandBuffer, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* copies) {
-        rr7::renderer_vertices_read();
+        rr7::renderer_vertices_converted();
         ++g_calls.buffer_copies;
         for (uint32_t i = 0; i < count; ++i)
             std::memcpy(g_buffers.at(to)->memory + copies[i].dstOffset, g_buffers.at(from)->memory + copies[i].srcOffset, copies[i].size);
@@ -758,7 +775,7 @@ void stub_vulkan() {
             g_lists->back().given = g_bound.indices + size_t{first_index} * (narrow ? 2 : 4), g_lists->back().count = indices, g_lists->back().narrow = narrow;
         }
         if (!g_digesting) return;
-        rr7::renderer_vertices_read();
+        rr7::renderer_vertices_converted();
         digest_value(indices);
         // (Digested as 32-bit indices whichever size they are given in, a primitive's restart as one.)
         uint32_t highest = 0;
@@ -777,7 +794,7 @@ void stub_vulkan() {
         digest_draw(highest + 1);
     };
     vkCmdCopyBufferToImage = [](VkCommandBuffer, VkBuffer b, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
-        rr7::renderer_vertices_read();  // (texels decoded off the RSX's thread: in the arena by the time the GPU copies them)
+        rr7::renderer_vertices_converted();  // (texels decoded off the RSX's thread: in the arena by the time the GPU copies them)
         const FakeBuffer* from = g_buffers.at(b);
         if (g_float_textures && g_image_formats.at(image) == VK_FORMAT_R32_SFLOAT) {
             ++g_float_uploads;
@@ -798,6 +815,64 @@ void stub_vulkan() {
             g_upload_digest += hash * 0xff51afd7ed558ccdull;
             if (g_texture_pack_uploads) g_texture_pack_uploads->push_back({copy.imageExtent.width, copy.imageExtent.height, hash});
         }
+    };
+}
+
+// ---- The GPU's work in its order, for --cold and --discrete ----
+//
+// Draws and copies kept with their command buffer and done when it is submitted, as a GPU would: a draw is digested with the
+// vertices, indices and texels that are there then, wherever the renderer put them and in whichever order it recorded them.
+std::unordered_map<VkCommandBuffer, std::vector<std::function<void()>>> g_ordered;
+std::unordered_map<VkImageView, VkImage> g_view_images;
+std::unordered_map<VkImage, uint64_t> g_contents;
+uint64_t image_contents(VkImageView view) { return g_contents[g_view_images.at(view)]; }
+void stub_order() {
+    static const auto make_view = vkCreateImageView;
+    vkCreateImageView = [](VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks* allocator, VkImageView* out) {
+        const VkResult made = make_view(device, info, allocator, out);
+        g_view_images[*out] = info->image;
+        return made;
+    };
+    vkBeginCommandBuffer = [](VkCommandBuffer cmd, const VkCommandBufferBeginInfo*) { return g_ordered[cmd].clear(), VK_SUCCESS; };
+    vkQueueSubmit = [](VkQueue, uint32_t count, const VkSubmitInfo* submits, VkFence) {
+        for (uint32_t i = 0; i < count; ++i)
+            for (uint32_t k = 0; k < submits[i].commandBufferCount; ++k) {
+                for (const auto& work : g_ordered[submits[i].pCommandBuffers[k]]) work();
+                g_ordered[submits[i].pCommandBuffers[k]].clear();
+            }
+        return VK_SUCCESS;
+    };
+    static const auto draw = vkCmdDraw;
+    static const auto draw_indexed = vkCmdDrawIndexed;
+    static const auto as_bound = [](VkCommandBuffer cmd, auto&& work) {
+        g_ordered[cmd].push_back([bound = g_bound, work] {
+            const Bound now = std::exchange(g_bound, bound);
+            work();
+            g_bound = now;
+        });
+    };
+    vkCmdDraw = [](VkCommandBuffer cmd, uint32_t vertices, uint32_t instances, uint32_t first, uint32_t first_instance) {
+        if (g_digesting) as_bound(cmd, [=] { draw(cmd, vertices, instances, first, first_instance); });
+        else draw(cmd, vertices, instances, first, first_instance);
+    };
+    vkCmdDrawIndexed = [](VkCommandBuffer cmd, uint32_t indices, uint32_t instances, uint32_t first, int32_t offset, uint32_t first_instance) {
+        if (g_digesting) as_bound(cmd, [=] { draw_indexed(cmd, indices, instances, first, offset, first_instance); });
+        else draw_indexed(cmd, indices, instances, first, offset, first_instance);
+    };
+    static const auto copy_buffer = vkCmdCopyBuffer;
+    vkCmdCopyBuffer = [](VkCommandBuffer cmd, VkBuffer from, VkBuffer to, uint32_t count, const VkBufferCopy* copies) {
+        if (g_digesting) g_ordered[cmd].push_back([=, regions = std::vector<VkBufferCopy>(copies, copies + count)] { copy_buffer(cmd, from, to, count, regions.data()); });
+        else copy_buffer(cmd, from, to, count, copies);
+    };
+    vkCmdCopyBufferToImage = [](VkCommandBuffer cmd, VkBuffer from, VkImage image, VkImageLayout, uint32_t count, const VkBufferImageCopy* copies) {
+        // (--cold's textures are DXT1 of one level, whole: eight bytes for four texels by four.)
+        if (g_digesting && count == 1)
+            g_ordered[cmd].push_back([from, image, copy = *copies] {
+                uint64_t hash = 0xcbf29ce484222325ull;
+                const uint8_t* const texels = g_buffers.at(from)->memory + copy.bufferOffset;
+                for (size_t i = 0; i < size_t{copy.imageExtent.width} * copy.imageExtent.height / 2; ++i) hash = (hash ^ texels[i]) * 0x100000001b3ull;
+                g_contents[image] = hash;
+            });
     };
 }
 
@@ -926,7 +1001,7 @@ void stub_images() {
     };
     vkBeginCommandBuffer = [](VkCommandBuffer cmd, const VkCommandBufferBeginInfo*) { return model::commands[cmd].clear(), VK_SUCCESS; };
     vkQueueSubmit = [](VkQueue, uint32_t count, const VkSubmitInfo* submits, VkFence) {
-        rr7::renderer_vertices_read();
+        rr7::renderer_vertices_converted();
         for (uint32_t n = 0; n < count; ++n)
             for (uint32_t k = 0; k < submits[n].commandBufferCount; ++k)
                 for (const auto& work : model::commands[submits[n].pCommandBuffers[k]]) work();
@@ -1034,7 +1109,7 @@ void stub_images() {
     };
     // A draw: what it is given (digest_draw) and what its textures hold when the GPU comes to it.
     static const auto drawn = [](VkCommandBuffer cmd, uint32_t vertices) {
-        rr7::renderer_vertices_read();
+        rr7::renderer_vertices_converted();
         ++g_vk_draws;
         const uint64_t kept = std::exchange(g_digest, 0xcbf29ce484222325ull);
         digest_draw(vertices);
@@ -1210,9 +1285,31 @@ extern const size_t kTranslatedShaderCount = std::size(kTranslatedShaders);
 namespace rr7 {
 uint8_t* guest_memory() { return g_space->base(); }
 bool faults_handled() { return g_lazy; }
-uint32_t guest_page_size() { return 4096; }
-void guest_protect(uint64_t, uint64_t, bool) {}
-void guest_protect_writes(uint64_t, uint64_t) {}
+uint32_t guest_page_size() {
+#if !defined(_WIN32)
+    if (g_cold) return static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+#endif
+    return 4096;
+}
+// (--cold: what each page is, 0 as any, 1 read-only, 2 unreadable, and the host's own protection so: a write the renderer
+// wasn't told of, or a page left as it was, stops the bench.)
+std::vector<uint8_t> g_page_states;
+uint8_t page_state(uint64_t page) { return g_page_states.empty() ? uint8_t{0} : g_page_states[page]; }
+void protect_pages(uint64_t from, uint64_t to, uint8_t state) {
+    if (!g_cold) return;
+    if (g_page_states.empty()) g_page_states.resize((uint64_t{1} << 32) / guest_page_size());
+    std::fill(g_page_states.begin() + static_cast<std::ptrdiff_t>(from / guest_page_size()), g_page_states.begin() + static_cast<std::ptrdiff_t>(to / guest_page_size()), state);
+    void* const at = guest_memory() + from;
+#if defined(_WIN32)
+    DWORD old = 0;
+    const bool done = VirtualProtect(at, static_cast<SIZE_T>(to - from), state == 0 ? PAGE_READWRITE : state == 1 ? PAGE_READONLY : PAGE_NOACCESS, &old) != 0;
+#else
+    const bool done = mprotect(at, static_cast<size_t>(to - from), state == 0 ? PROT_READ | PROT_WRITE : state == 1 ? PROT_READ : PROT_NONE) == 0;
+#endif
+    if (!done) qilin::rt::fatal("guest pages %llx to %llx can't be protected", static_cast<unsigned long long>(from), static_cast<unsigned long long>(to));
+}
+void guest_protect(uint64_t from, uint64_t to, bool access) { protect_pages(from, to, access ? 0 : 2); }
+void guest_protect_writes(uint64_t from, uint64_t to) { protect_pages(from, to, 1); }
 uint32_t current_thread() { return 0; }
 }  // namespace rr7
 
@@ -1375,8 +1472,10 @@ struct Acts {
     uint64_t draws = 0;
     rr7::Draw d;
     std::function<void(uint32_t)> before_index_list;  // (check_index_lists: called with the draw's number)
+    std::function<void()> before_draw;                // (verify_cold)
     void draw(uint32_t first, uint32_t count, bool indexed, uint32_t at) {
         ++draws;
+        if (before_draw) before_draw();
         if (g_lists && indexed) {
             before_index_list(static_cast<uint32_t>(draws));
             static rr7::Draw plain;
@@ -1737,6 +1836,174 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
     return true;
 }
 
+// ---- Scenes never seen (--cold) ----
+//
+// Shaped like the first frame of a race: a thousand draws of 20 MB of vertices in 640s, three attributes each, an index list
+// a draw, a hundred textures, a surface in main memory's shape (1920x1080, 8,192 bytes a row) drawn to with nothing cleared.
+constexpr uint32_t kColdScenes = 5, kColdBase = 32u << 20, kColdScene = 40u << 20, kColdDepth = kColdBase + kColdScenes * kColdScene, kColdBytes = kColdDepth + (12u << 20);
+constexpr uint32_t kColdDraws = 1000, kColdVertices = 640, kColdIndices = 768, kColdTextures = 100;
+constexpr uint32_t kColdIndicesAt = 22u << 20, kColdTexturesAt = 24u << 20, kColdSurfaceAt = 28u << 20;  // in a scene's memory
+uint32_t cold_scene(uint32_t scene) { return kColdBase + scene * kColdScene; }
+
+uint32_t cold_commands(uint32_t scene, uint32_t draws) {
+    const uint32_t at = cold_scene(scene);
+    Stream s;
+    s.method(0x0194, {0xFEED0000u, 0xFEED0000u});
+    s.method(0x0200, {1920u << 16, 1080u << 16, 8u | 2u << 5 | 1u << 8, 8192, at + kColdSurfaceAt, kColdDepth});
+    s.method(0x0220, {1}), s.method(0x022c, {7680}), s.method(0x0a00, {1920u << 16, 1080u << 16});
+    s.method(0x0a20, {f(960.0f), f(540.0f), f(0.5f), f(0.0f), f(960.0f), f(-540.0f), f(0.5f), f(0.0f)});
+    s.method(0x1d88, {1080u | 1u << 12}), s.method(0x08c0, {1920u << 16, 1080u << 16}), s.method(0x0324, {0x01010101u}), s.method(0x1454, {1});
+    s.method(0x1d8c, {0xffffff00u, 0u}), s.method(0x1d98, {0x0fff0000u, 0x0fff0000u}), s.method(0x1d94, {0x3});
+    s.method(0x1740, {2u | 3u << 4 | kVertexStride << 8}), s.method(0x174c, {4u | 4u << 4 | kVertexStride << 8}), s.method(0x1760, {2u | 2u << 4 | kVertexStride << 8});
+    s.method(0x0a6c, {0x203u, 1, 1}), s.method(0x0310, {0, 0x03030302u, 0x03030303u}), s.method(0x1830, {0x405u, 0x901u}), s.method(0x183c, {0});
+    for (uint32_t d = 0; d < draws; ++d) {
+        if (d % 100 == 0) s.method(0x1ea0, {(d / 100 % kVertexPrograms) * 32});
+        s.method(0x08e4, {(kFragment + d / 5 * 128) | 1u});
+        std::vector<uint32_t> matrix(16);
+        for (uint32_t i = 0; i < 16; ++i) matrix[i] = f(static_cast<float>(d) + static_cast<float>(i) * 0.25f);
+        s.method(0x1efc, {0}), s.run(0x1f00, matrix);
+        for (uint32_t u = 0; u < 2; ++u) {
+            s.method(0x1a00 + 32 * u, {at + kColdTexturesAt + (d / 5 * 3 + u * 41) % kColdTextures * 32768, 1u | 2u << 4 | 0x86u << 8 | 1u << 16, 0x00010101u, 0x80000000u, 0xaae4u, 0x02020000u,
+                                       256u << 16 | 256u, 0});
+            s.method(0x1840 + 4 * u, {1u << 20});
+        }
+        s.method(0x1fd8, {1});
+        const uint32_t base = at + d * kColdVertices * kVertexStride;
+        s.method(0x1680, {base}), s.method(0x168c, {base + 12}), s.method(0x16a0, {base + 16}), s.method(0x1714, {0});
+        s.method(0x181c, {at + kColdIndicesAt + d * 2048, 0x10}), s.method(0x1808, {5});
+        for (uint32_t i = 0; i < kColdIndices; i += 256) s.method(0x1824, {255u << 24 | i});
+        s.method(0x1808, {0});
+    }
+    s.method(rr7::kMethodFlip, {0});
+    for (size_t i = 0; i < s.words.size(); ++i) put_be32(rr7::guest_memory() + kIo + 4 * i, s.words[i]);
+    return static_cast<uint32_t>(s.words.size() * 4);
+}
+void cold_fill(uint32_t scene) {
+    uint8_t* const m = rr7::guest_memory() + rr7::kRsxLocal + cold_scene(scene);
+    for (uint32_t v = 0; v < kColdDraws * kColdVertices; ++v)
+        for (uint32_t w = 0; w < kVertexStride / 4; ++w) put_be32(m + size_t{v} * kVertexStride + 4 * w, w == 3 ? v * 2654435761u : f(static_cast<float>(v % 8192 + w + scene)));
+    for (uint32_t d = 0; d < kColdDraws; ++d)
+        for (uint32_t i = 0; i < kColdIndices; ++i) {
+            const uint32_t index = (i * 37 + d) % kColdVertices;
+            m[kColdIndicesAt + d * 2048 + 2 * i] = static_cast<uint8_t>(index >> 8), m[kColdIndicesAt + d * 2048 + 2 * i + 1] = static_cast<uint8_t>(index);
+        }
+    for (uint32_t i = 0; i < kColdTextures * 32768; ++i) m[kColdTexturesAt + i] = static_cast<uint8_t>((i + scene) * 2654435761u >> 24);
+    std::memset(m + kColdSurfaceAt, 0, 8192 * 1080);
+}
+// The processor time of this thread and of the whole process, in microseconds (Windows: in cycles, as its times go by 15.6 ms).
+std::array<double, 2> processor_time() {
+#if defined(_WIN32)
+    static const double per_us = [] {
+        ULONG64 a = 0, b = 0;
+        QueryThreadCycleTime(GetCurrentThread(), &a);
+        const Clock::time_point from = Clock::now();
+        const unsigned long long first = __rdtsc();
+        while (Clock::now() - from < std::chrono::milliseconds(20)) {}
+        QueryThreadCycleTime(GetCurrentThread(), &b);
+        return static_cast<double>(__rdtsc() - first) / (static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - from).count()) / 1e3);
+    }();
+    ULONG64 thread = 0, process = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &thread), QueryProcessCycleTime(GetCurrentProcess(), &process);
+    return {static_cast<double>(thread) / per_us, static_cast<double>(process) / per_us};
+#else
+    const auto us = [](clockid_t clock) {
+        timespec t{};
+        clock_gettime(clock, &t);
+        return static_cast<double>(t.tv_sec) * 1e6 + static_cast<double>(t.tv_nsec) / 1e3;
+    };
+    return {us(CLOCK_THREAD_CPUTIME_ID), us(CLOCK_PROCESS_CPUTIME_ID)};
+#endif
+}
+bool verify_cold(rr7::RsxState& s) {
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene);
+    Acts acts;
+    acts.s = &s;
+    // What is written over: by the game between two frames, on pages found protected only through the fault its write would
+    // have; by the RSX between two draws of one.
+    uint32_t random = 1;
+    const auto next = [&](uint32_t below) { return random ^= random << 13, random ^= random >> 17, random ^= random << 5, random % below; };
+    const auto somewhere = [&](uint32_t scene, uint32_t draws) {
+        const uint32_t what = next(4), d = next(draws);
+        return rr7::kRsxLocal + cold_scene(scene) + (what == 0 ? kColdIndicesAt + d * 2048 + 2 * next(kColdIndices - 8) + 1 & ~1u : what == 1 ? kColdTexturesAt + next(kColdTextures) * 32768 + 4 * next(8000)
+                                                                                                                       : d * kColdVertices * kVertexStride + 4 * next(kColdVertices * 8 - 4));
+    };
+    const auto write = [&](uint32_t at, uint32_t scene) {
+        const bool index = at - rr7::kRsxLocal - cold_scene(scene) - kColdIndicesAt < (2u << 20);
+        for (uint32_t i = 0; i < 4; ++i) put_be32(rr7::guest_memory() + (at & ~3u) + 4 * i, index ? next(kColdVertices) << 16 | next(kColdVertices) : f(static_cast<float>(next(5000))));
+    };
+    const auto allowed = [&](uint32_t at) {
+        for (const uint32_t page : {(at & ~3u) / rr7::guest_page_size(), ((at & ~3u) + 15) / rr7::guest_page_size()})
+            if (rr7::page_state(page)) rr7::renderer_fault(page * rr7::guest_page_size());
+    };
+    constexpr uint32_t kDrawn = 150;
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) {
+        const uint32_t bytes = cold_commands(scene, kDrawn);
+        uint64_t rewritten = rr7::kRsxLocal + cold_scene(scene) + 3 * kColdVertices * kVertexStride;  // (a draw's vertices, written every frame)
+        for (uint32_t frame = 0; frame < 12; ++frame) {
+            uint64_t drawn = 0;
+            acts.before_draw = [&] {
+                if (++drawn % 40 || frame % 3 == 2) return;
+                const uint32_t at = somewhere(scene, kDrawn);
+                rr7::renderer_guest_written(at & ~3u, 16, "an inline transfer");
+                allowed(at), write(at, scene);
+            };
+            if (frame % 4 == 1) rr7::renderer_vertices_read();
+            run_frame(s, acts, bytes);
+            for (uint32_t i = 0; i < (frame % 4 == 3 ? 0u : 12u); ++i) {
+                const uint32_t at = i == 0 ? static_cast<uint32_t>(rewritten) : somewhere(scene, kDrawn);
+                allowed(at), write(at, scene);
+            }
+        }
+    }
+    acts.before_draw = nullptr;
+    std::printf("scenes written over: %llu draws, digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
+    // (What the renderer that hashed everything a draw reads gave.)
+    constexpr uint64_t kExpected = 0xe7961454ce1c19bb;
+    if (g_digest != kExpected) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected));
+    return g_digest == kExpected;
+}
+void cold_time(rr7::RsxState& s) {
+    g_digesting = false;
+    Acts acts;
+    acts.s = &s;
+    constexpr uint32_t kFrames = 6;
+    std::array<std::array<std::vector<double>, 3>, kFrames> times;
+    std::array<uint64_t, kFrames> written{};
+    std::vector<uint8_t> other(64u << 20);
+    for (uint32_t scene = 0; scene < kColdScenes; ++scene) {
+        const uint32_t bytes = cold_commands(scene, kColdDraws);
+        for (size_t i = 0; i < other.size(); i += 64) ++other[i];  // (the scene is not in the processor's caches)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));  // (nor the workers awake)
+        for (uint32_t frame = 0; frame < kFrames; ++frame) {
+            const uint64_t before = rr7::renderer_counters().arena_bytes;
+            const rr7::RendererTimes parts_before = rr7::renderer_times();
+            const std::array<double, 2> from = processor_time();
+            const Clock::time_point start = Clock::now();
+            run_frame(s, acts, bytes);
+            const double wall = static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()) / 1e3;
+            const std::array<double, 2> to = processor_time();
+            times[frame][0].push_back(wall), times[frame][1].push_back(to[0] - from[0]), times[frame][2].push_back(to[1] - from[1]);
+            written[frame] += rr7::renderer_counters().arena_bytes - before;
+            if (std::getenv("RR7_TRACE") && scene == kColdScenes - 1) {  // (its draws timed step by step, which takes time too)
+                const rr7::RendererTimes now = rr7::renderer_times();
+                const auto ms = [](uint64_t a, uint64_t b) { return static_cast<double>(b - a) / 1e6; };
+                std::printf("    frame %u: draws %.2f ms (vertices and indices %.2f, textures %.2f, constants %.2f, programs %.2f; hashing %.2f), flush %.2f; steps", frame + 1,
+                            ms(parts_before.draw_ns, now.draw_ns), ms(parts_before.vertex_ns, now.vertex_ns), ms(parts_before.texture_ns, now.texture_ns), ms(parts_before.constant_ns, now.constant_ns),
+                            ms(parts_before.program_ns, now.program_ns), ms(parts_before.hash_ns, now.hash_ns), ms(parts_before.flush_ns, now.flush_ns));
+                for (size_t i = 0; i < rr7::kDrawSteps; ++i) std::printf(" %.2f", ms(parts_before.step_ns[i], now.step_ns[i]));
+                std::printf("\n");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    for (uint32_t frame = 0; frame < kFrames; ++frame) {
+        for (std::vector<double>& t : times[frame]) std::ranges::sort(t);
+        const auto of = [&](size_t what) { return times[frame][what][kColdScenes / 2] / 1e3; };
+        std::printf("  a new scene's frame %u: %6.2f ms, this thread's processor time %6.2f, all threads' %6.2f; %5.1f MB written to the arenas\n", frame + 1, of(0), of(1), of(2),
+                    static_cast<double>(written[frame]) / kColdScenes / 1048576.0);
+    }
+}
+
 // Index lists kept between draws (renderer_kept_indices): frames whose index arrays the game leaves alone, changes once, at
 // every frame or at every other, or the RSX writes between two draws of a batch. Every draw must be given what a plain
 // reading of guest memory gives, and most of the lists come from an earlier draw.
@@ -1787,7 +2054,9 @@ bool check_index_lists(rr7::RsxState& s, uint32_t bytes) {
     std::printf("index lists: %zu checked, %llu of them kept from an earlier draw\n", checked, static_cast<unsigned long long>(from_before));
     const char* const keep = std::getenv("RR7_KEEP_VERTICES");
     if (keep && std::strcmp(keep, "0") == 0) return from_before == 0;
-    return from_before > checked / 2 && from_before < checked * 3 / 4;
+    // (Of a dozen frames each list the game leaves alone misses two at most: one kept as it was first seen, unhashed, is read
+    // again when something beside it on its page is first written, and once more to be kept.)
+    return from_before > checked * 2 / 5 && from_before < checked * 3 / 4;
 }
 
 bool verify_texture_pack_toggle(rr7::RsxState& state, uint32_t bytes, const std::filesystem::path& prefix) {
@@ -2149,6 +2418,7 @@ int main(int argc, char** argv) {
     std::string pipelines;
     std::filesystem::path pack_toggle;
     bool race = false;
+    bool timing_only = false;
     uint32_t repeats = 3;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2170,6 +2440,7 @@ int main(int argc, char** argv) {
         else if (a == "--native-write") native_write = true;
         else if (a == "--race") g_lazy = race = true;
         else if (a == "--repeat" && i + 1 < argc) repeats = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--cold" || a == "--cold-time") g_lazy = g_cold = true, timing_only = a != "--cold";
         else if (a == "--surfaces") g_lazy = surfaces = true;
         else if (a == "--flip-readback") g_lazy = flip_readback = true;
         else if (a == "--depth-bounds") g_depth_bounds = DepthBoundsCase::supported;
@@ -2179,11 +2450,11 @@ int main(int argc, char** argv) {
         else if ((a == "--float-textures" || a == "--float-texture")) g_float_textures = true;
         else return std::fprintf(stderr, "usage: ridgeracer7_rsx_bench [--frames N] [--lazy] [--touch] [--native-write] [--flip-readback] [--float-textures] "
                                  "[--depth-bounds|--depth-bounds-fallback] [--optional-features|--optional-features-fallback] "
-                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]]\n"), 2;
+                                 "[--pipelines FOLDER [--expect-ahead]] [--texture-pack-toggle FIXTURE_PREFIX] [--sampler-reuse] [--cube-shader] [--discrete] [--groups] [--surfaces] [--race [--repeat N]] [--cold|--cold-time]\n"), 2;
     }
     static qilin::rt::AddressSpace space;
     g_space = &space;
-    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, race ? 48u << 20 : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
+    if (!space.base() || !space.commit(kIo, kIoSize) || !space.commit(rr7::kRsxLocal, g_cold ? kColdBytes : race ? 48u << 20 : 32u << 20)) return std::fprintf(stderr, "no guest memory\n"), 1;
     fill_guest();
     const uint32_t draws = g_verify_cube_shader ? 3 : g_verify_sampler_reuse ? 4 : pack_toggle.empty() ? kDraws : 1;
     const std::vector<uint32_t> words = frame_commands(draws);
@@ -2192,6 +2463,7 @@ int main(int argc, char** argv) {
 
     stub_vulkan();
     if (surfaces) stub_images();
+    else if (g_cold || g_discrete) stub_order();  // (kept runs' vertices are copied on the GPU before the batch's draws)
     static qilin::host::Gpu gpu;
     gpu.device = reinterpret_cast<VkDevice>(uintptr_t{0x100}), gpu.physical = reinterpret_cast<VkPhysicalDevice>(uintptr_t{0x200});
     gpu.name = "a stub (ridgeracer7_rsx_bench)";
@@ -2203,6 +2475,7 @@ int main(int argc, char** argv) {
     gpu.logic_op = g_optional_features != OptionalFeatures::unavailable;
     gpu.max_anisotropy = g_optional_features == OptionalFeatures::supported ? 4.0f : 1.0f;
     gpu.properties.limits.maxSamplerLodBias = 2.0f;
+    gpu.texture_bc1 = g_cold;
     static std::mutex queue;
     rr7::renderer_start(gpu, queue, pipelines);
     rr7::renderer_pipelines_wait();
@@ -2223,6 +2496,12 @@ int main(int argc, char** argv) {
     if (!verify_reused_draw(s)) return std::fprintf(stderr, "gathered draw retained state from the previous draw\n"), 1;
     if (surfaces) return verify_surfaces(s) ? 0 : 1;
     if (race) return verify_race(s, frames, repeats) ? 0 : 1;
+    if (g_cold) {
+        if (!timing_only) return verify_cold(s) ? 0 : 1;
+        for (uint32_t scene = 0; scene < kColdScenes; ++scene) cold_fill(scene);
+        cold_time(s);
+        return 0;
+    }
     if (!pack_toggle.empty()) return verify_texture_pack_toggle(s, bytes, pack_toggle) ? 0 : 1;
     if (g_verify_cube_shader) {
         Acts drawing;

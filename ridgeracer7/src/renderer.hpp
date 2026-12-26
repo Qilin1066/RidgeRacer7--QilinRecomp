@@ -254,6 +254,11 @@ void renderer_flush(const char* why);
 // renderer.cpp): before the RSX's get moves past a jump, call or return, or it runs out of commands (flushes see to it
 // themselves).
 void renderer_vertices_read();
+// Whether something read since then would be missed if the game wrote over it now (its pages aren't read-only yet): get isn't to
+// be shown to have moved before renderer_vertices_read. The RSX's drawing thread.
+bool renderer_reads_unwatched();
+// The first half of that alone, the vertices converted (the bench's stubs, which look at them in the middle of a batch).
+void renderer_vertices_converted();
 // The RSX is about to write these guest bytes itself (an inline transfer): the batch is flushed first only if a surface
 // drawn in it overlaps them (so the bytes land after what was drawn); otherwise textures the batch has read from them
 // are read again at their next use.

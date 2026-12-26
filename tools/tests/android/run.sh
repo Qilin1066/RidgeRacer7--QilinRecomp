@@ -15,6 +15,10 @@ printf 'package %s;\nfinal class BuildConfig { static final boolean DEBUG = Bool
 {
     printf 'package %s;\nfinal class R { static final class string {' $package
     sed -nE "s/^ *resValue 'string', '([a-z_]+)'.*/ static final int \1 = 0;/p" "$app/build.gradle"
+    printf ' }\n static final class raw {'
+    for file in "$app"/src/main/res/raw/*.txt; do
+        [ ! -e "$file" ] || printf ' static final int %s = 0;' "$(basename "$file" .txt)"
+    done
     printf ' } }\n'
 } > "$work/stubs/R.java"
 find "$work/stubs" "$sdl/android-project/app/src/main/java/org" "$app/src/main/java" "$root/tools/tests/android" -name '*.java' \

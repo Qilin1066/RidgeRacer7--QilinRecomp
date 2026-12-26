@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <limits>
+#include <stdexcept>
 #include <system_error>
 
 namespace qilin::host {
@@ -22,7 +23,7 @@ std::optional<std::string> utf8(const std::filesystem::path& path) {
     try {
         const auto name = path.u8string();
         return std::string(name.begin(), name.end());
-    } catch (const std::system_error&) {
+    } catch (const std::runtime_error&) {  // (libc++ throws no more than this for text it can't convert)
         return std::nullopt;
     }
 }

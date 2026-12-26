@@ -35,6 +35,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -291,7 +292,7 @@ Resolved resolve(const std::string& path) {
         }
         try {
             out.host /= stdfs::path(std::u8string(component.begin(), component.end()));  // UTF-8 on the console
-        } catch (const std::system_error&) {
+        } catch (const std::runtime_error&) {  // (libc++ throws no more than this for text it can't convert)
             out.error = kEinval;
             return out;
         }
@@ -752,7 +753,7 @@ void cellFsOpendir(Cpu& c) {
         std::u8string name8;
         try {
             name8 = it->path().filename().u8string();
-        } catch (const std::system_error&) {
+        } catch (const std::runtime_error&) {
             continue;  // A host filename without a UTF-8 spelling cannot be returned to the guest.
         }
         found.push_back(*it);

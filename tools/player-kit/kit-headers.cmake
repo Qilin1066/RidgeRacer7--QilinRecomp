@@ -1,0 +1,23 @@
+# The headers a kit gives the player's compiler, installed as the lifted code includes them: kit-headers.txt's
+# (check-kit-includes.py has what the list is for, and that it is whole).
+function(qilin_install_kit_headers component)
+    set(list "${CMAKE_SOURCE_DIR}/tools/player-kit/kit-headers.txt")
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)  # (No header the player's compiler asks for is left out: before a kit is made.)
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/player-kit/check-kit-includes.py"
+                        RESULT_VARIABLE result)
+        if(NOT result EQUAL 0)
+            message(FATAL_ERROR "tools/player-kit/kit-headers.txt isn't what the lifted code reads")
+        endif()
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${list}")
+    file(STRINGS "${list}" headers REGEX "^[^#]")
+    foreach(header IN LISTS headers)
+        if(header MATCHES "/include/(.+)/[^/]+$")
+            set(folder "/${CMAKE_MATCH_1}")
+        else()
+            set(folder "")
+        endif()
+        install(FILES "${CMAKE_SOURCE_DIR}/${header}" DESTINATION "kit/include${folder}" COMPONENT ${component})
+    endforeach()
+endfunction()

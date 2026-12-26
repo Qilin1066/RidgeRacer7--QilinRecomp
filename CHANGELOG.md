@@ -32,6 +32,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and the saves after the cut were gone from the game (they stayed in the copy the app keeps of the saves before).
 - Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies in the game's folder.
 - Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
+- After an update the game is compiled again only when the update changed something its code is made of. The downloads also held headers that code never reads, and a change in one of those had all of it compiled anew. After this update it is built once more.
 
 ## [0.18.1] - 2026-12-25
 

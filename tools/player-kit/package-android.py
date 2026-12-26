@@ -4,6 +4,8 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -112,7 +114,8 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         kit = Path(temporary) / "project"
         shutil.copytree(source, kit, ignore=ignore_local_gradle_files)
-        shutil.copytree(root / "runtime/include", kit / "include")
+        # (The headers the lifted code reads, and no others: each is part of the phone's kept files' keys.)
+        subprocess.run([sys.executable, str(root / "tools/player-kit/check-kit-includes.py"), "--copy", str(kit / "include")], check=True)
         project = args.sdl / "android-project"
         shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
         shutil.copytree(project / "gradle", kit / "gradle")

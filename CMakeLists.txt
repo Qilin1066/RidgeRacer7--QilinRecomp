@@ -573,6 +573,8 @@ if(Python3_Interpreter_FOUND)
     # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
     add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
     set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
+    # The headers a kit gives the player's compiler: every one the lifted code reads, and no other.
+    add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -1004,8 +1006,8 @@ if(QILIN_PLAYER_KIT)
         install(FILES "${kit_runtime}" "${kit_archive}" DESTINATION kit/lib COMPONENT ridgeracer7)
         install(FILES "${CMAKE_BINARY_DIR}/kit/build-flags.txt" DESTINATION kit COMPONENT ridgeracer7)
     endif()
-    # What the lifted code includes.
-    install(DIRECTORY runtime/include/qilin DESTINATION kit/include COMPONENT ridgeracer7)
+    include(${CMAKE_SOURCE_DIR}/tools/player-kit/kit-headers.cmake)
+    qilin_install_kit_headers(ridgeracer7)
 endif()
 
 # ---- The differential test of the lifter ----

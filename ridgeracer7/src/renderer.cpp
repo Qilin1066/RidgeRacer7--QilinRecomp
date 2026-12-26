@@ -2713,7 +2713,7 @@ void surface_from_guest(VkCommandBuffer cmd, SurfaceEntry& s, bool discard, Barr
     ++s.version;
     const Clock::time_point read_start = Clock::now();
     // Guest memory of one colour throughout (memory the game cleared, or a new surface's that nothing wrote yet): the
-    // image cleared to it on the GPU, with no staging buffer, conversion or copy. 
+    // image cleared to it on the GPU, with no staging buffer, conversion or copy.
     VkClearColorValue one_colour{};
     s.one_colour = !s.depth && one_colour_surface(s.desc, s.colour_word, one_colour);
     if (s.one_colour) {

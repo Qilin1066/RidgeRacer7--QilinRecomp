@@ -858,8 +858,8 @@ bool fsr3_upscale_record(VkCommandBuffer cmd, const Fsr3UpscaleInput& in) {
     const uint32_t shading_y = (uint32_t(float(in.render_h) * 0.5f) + kRegion - 1) / kRegion;
 
     if (reset) {
-        clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
-        clear(cmd, r[kSpdMips], 0.0f);
+        // (Each image once: nothing orders two clears of one but a barrier. The first frame's are above, kSpdMips's below.)
+        if (!first) clear(cmd, r[odd ? kAccumulation2 : kAccumulation1], 0.0f);
         clear(cmd, r[kFrameInfo], -1.0f, 1.0f);
     }
     clear(cmd, r[kReconstructedDepth], 1.0f);  // the farthest depth, as float bits

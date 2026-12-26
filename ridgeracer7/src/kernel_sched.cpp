@@ -786,23 +786,39 @@ void raise_frame_thread([[maybe_unused]] const char* name) {
 #endif
 }
 
-void sleep_until_precisely(std::chrono::steady_clock::time_point when) {
+void sleep_until_nearly(std::chrono::steady_clock::time_point when) {
     using Clock = std::chrono::steady_clock;
-    if (when <= Clock::now()) return;
     // The timer for what lies above its floor (it then wakes at about `when - floor` or, for a part shorter than the
-    // floor, after the floor: never past `when`); the rest by a short spin, then yields. Each timed wait's lateness keeps
-    // the floor up to date.
+    // floor, after the floor: never past `when`). Each timed wait's lateness keeps the floor up to date.
     for (;;) {
-        const auto floor = timer_floor();
         const auto now = Clock::now();
-        if (when - now <= floor) break;
+        if (when <= now) return;
+        const auto floor = timer_floor();
+        if (when - now <= floor) return;
         timer_sleep_until(when - floor);
         note_timer_wake(now, when - floor, Clock::now());
     }
+}
+
+void sleep_until_precisely(std::chrono::steady_clock::time_point when) {
+    using Clock = std::chrono::steady_clock;
+    sleep_until_nearly(when);
+    // The rest by a short spin, then yields.
     const auto spin_until = Clock::now() + std::chrono::microseconds(5);
     for (auto t = Clock::now(); t < when; t = Clock::now()) {
         if (t < spin_until) cpu_relax();
         else yield_and_rest(when, [] { return false; });
+    }
+}
+
+void sleep_until_on_time(std::chrono::steady_clock::time_point when) {
+    using Clock = std::chrono::steady_clock;
+    // (More than this is left only where the timer is coarse or its floor was measured on a busy host: yields until then.)
+    constexpr auto kUnyielding = std::chrono::microseconds(600);
+    sleep_until_nearly(when);
+    for (auto t = Clock::now(); t < when; t = Clock::now()) {
+        if (when - t > kUnyielding) yield_and_rest(when - kUnyielding, [] { return false; });
+        else for (int i = 0; i < 4; ++i) cpu_relax();
     }
 }
 

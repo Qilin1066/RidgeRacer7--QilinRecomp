@@ -320,6 +320,15 @@ private:
 // a few microseconds' spin and the host core yielded in a loop to the end (so a 30 us sleep is 30 us, not the timer's half
 // millisecond; the yields give the core to any other thread that wants it). Long sleeps cost a wake-up or two.
 void sleep_until_precisely(std::chrono::steady_clock::time_point when);
+// The first part of that: the host's timer alone, until less than timer_floor() is left (never past `when`, but for a
+// timer later than its floor).
+void sleep_until_nearly(std::chrono::steady_clock::time_point when);
+// As sleep_until_precisely, for the few threads that keep the game's clock (the vertical blank's and the RSX's, a raised
+// thread each: raise_frame_thread): the last stretch, 0.6 ms at most, is waited out without yielding. A yield
+// on Windows hands the core to any thread that is ready, however low, for as long as that one's turn lasts: with every
+// core taken one such wait in twenty ended 1.1 to 4.3 ms late or more, and 0.2 ms without yields. (On a computer with a core
+// to spare a yield comes back at once, and the two cost the same.)
+void sleep_until_on_time(std::chrono::steady_clock::time_point when);
 // How many times precise sleeps and doorbells have yielded the host core (tests: what the short waits cost).
 uint64_t host_yields();
 // Yields the host core once (counted).
@@ -383,8 +392,10 @@ private:
 // until `yielding` from the start (looking each time: what it waits for is seen within microseconds, and the core goes
 // to any thread that wants it), then parks `park` at a time; a ring ends a park at once. (The yields and timeouts are for
 // what changes without ringing, the game's own stores: a doorbell every change rings yields not at all and parks long.)
+// With `brief`, the waiter parks that long at a time instead of yielding, until `yielding`: for a change that is nearly
+// always rung for soon after it is made. (A yield may give the core away for milliseconds, and a ring can't end it.)
 struct WaitPlan {
-    std::chrono::microseconds spin{20}, yielding{2000}, park{1000};
+    std::chrono::microseconds spin{20}, yielding{2000}, park{1000}, brief{0};
 };
 
 // What one thread waits for, which others change and ring for. Ringing costs a fence and a load when nobody waits.
@@ -400,7 +411,8 @@ public:
             if (now >= until) return false;
             cpu_relax();
         }
-        for (auto now = Clock::now(); now - since < plan.yielding; now = Clock::now()) {
+        const bool yields = plan.brief == plan.brief.zero();
+        for (auto now = Clock::now(); yields && now - since < plan.yielding; now = Clock::now()) {
             if (ready()) return true;
             if (now >= until) return false;
             yield_and_rest(until, ready);
@@ -410,11 +422,30 @@ public:
         while (!came) {
             const auto now = Clock::now();
             if (now >= until) break;
-            park(until - now < plan.park ? until : now + plan.park);
+            const auto most = !yields && now - since < plan.yielding ? plan.brief : plan.park;
+            park(until - now < most ? until : now + most);
             came = ready();
         }
         waiting_.store(false, std::memory_order_release);
         return came;
+    }
+    // Sleeps until `when`, on time, for a thread whose work then waits for another's, which rings here as it is done.
+    // If that one waits for the same time (`followed`, asked just before it), this one stays asleep until its ring: the two
+    // no longer both yield their way to `when`, and this one no longer yields through the other's work. Until ready(), or
+    // `until`; `when` is never cut short. What it returns: whether it followed, and whether ready() came.
+    struct Behind {
+        bool followed = false, came = false;
+    };
+    template <class Followed, class Ready>
+    Behind sleep_behind(Followed&& followed, Ready&& ready, Clock::time_point when, Clock::time_point until) {
+        sleep_until_nearly(when);
+        Behind result{.followed = followed(), .came = false};
+        if (result.followed) {
+            constexpr WaitPlan kAsleep{.spin = std::chrono::microseconds(0), .yielding = std::chrono::microseconds(0), .park = std::chrono::hours(1)};
+            result.came = wait(ready, Clock::now(), until, kAsleep);
+        }
+        sleep_until_on_time(when);  // (followed: past already)
+        return result;
     }
     // What the waiter waits for may have come: it looks again.
     void ring() {

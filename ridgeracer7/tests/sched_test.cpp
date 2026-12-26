@@ -649,6 +649,70 @@ void waking() {
     }
 }
 
+// The vertical blank's thread asleep behind the RSX's (gcm.cpp), and the plan of a hold's wait. Orders and counts only,
+// which hold however busy the machine is.
+void behind() {
+    using Clock = std::chrono::steady_clock;
+    for (int i = 0; i < 20; ++i) {
+        const auto when = Clock::now() + std::chrono::microseconds(1500 + 130 * i);
+        rr7::sleep_until_on_time(when);
+        check(Clock::now() >= when, "a sleep on time is never short");
+    }
+    rr7::Doorbell bell;
+    std::atomic<int> waits{0}, past{0};
+    // Followed: it goes on after the other's work, never before the time, without a yield of its own.
+    constexpr int kRounds = 30;
+    std::array<Clock::time_point, kRounds + 1> due;
+    const auto start = Clock::now() + 10ms;
+    for (int n = 1; n <= kRounds; ++n) due[static_cast<size_t>(n)] = start + n * 5ms;
+    std::thread other([&] {
+        for (int n = 1; n <= kRounds; ++n) {
+            waits = n;
+            rr7::sleep_until_on_time(due[static_cast<size_t>(n)]);
+            std::this_thread::sleep_for(std::chrono::microseconds(n % 3 * 100));
+            past = n;
+            bell.ring();
+        }
+    });
+    int followed = 0;
+    for (int n = 1; n <= kRounds; ++n) {
+        const auto when = due[static_cast<size_t>(n)];
+        const auto got = bell.sleep_behind([&] { return waits.load() == n && past.load() < n; }, [&] { return past.load() >= n; }, when, Clock::time_point::max());
+        check(Clock::now() >= when, "never before the time");
+        check(!got.followed || (got.came && past.load() >= n), "behind the other's work");
+        followed += got.followed;
+    }
+    other.join();
+    std::printf("%d of %d followed, %llu wake-ups\n", followed, kRounds, static_cast<unsigned long long>(bell.wakeups()));
+    check(followed > 0, "the other is seen to wait");
+    check(bell.wakeups() <= static_cast<uint64_t>(2 * followed), "asleep until the ring");
+    // Not followed: a plain sleep. Followed, and the other never done: until the limit, and says so.
+    auto when = Clock::now() + 3ms;
+    auto got = bell.sleep_behind([] { return false; }, [] { return true; }, when, when + 5ms);
+    check(!got.followed && !got.came && Clock::now() >= when, "nobody to follow");
+    when = Clock::now() + 3ms;
+    got = bell.sleep_behind([] { return true; }, [] { return false; }, when, when + 5ms);
+    check(got.followed && !got.came && Clock::now() >= when + 5ms, "the other not done in time");
+    // Done before the time (as no RSX is): the time is waited for all the same.
+    when = Clock::now() + 20ms;
+    got = bell.sleep_behind([] { return true; }, [] { return true; }, when, when + 5ms);
+    check(got.came && Clock::now() >= when, "the time is never cut short");
+
+    // Brief parks: no yields; a store nobody rings for is still seen, and the parks are no more than fit.
+    std::atomic<int> word{0};
+    std::thread writer([&] {
+        std::this_thread::sleep_for(8ms);
+        word = 1;
+    });
+    const uint64_t yields = rr7::host_yields(), wakeups = bell.wakeups();
+    const auto from = Clock::now();
+    check(bell.wait([&] { return word.load() == 1; }, from, Clock::time_point::max(), {.brief = std::chrono::microseconds(250)}), "an unrung store is seen");
+    const auto took = micros(Clock::now() - from);
+    writer.join();
+    check(rr7::host_yields() == yields, "no yields");
+    check(bell.wakeups() - wakeups <= 8 + static_cast<uint64_t>(took) / 1000 + 1, "2 ms of brief parks, then long ones");
+}
+
 // The timer's floor from made-up measures (no clock: what a busy host does to them is given, not waited for). A start-up
 // measured on a busy machine (all nine sleeps 82 to 178 ms late) is held to the ceiling and gives way to the waits that
 // follow within a window of them; a few late waits among good ones move it not at all; a timer that really is later
@@ -1595,6 +1659,7 @@ int main(int argc, char** argv) {
     else if (name == "lend-wakes") lend_wakes();
     else if (name == "lend-hurry") lend_hurry();
     else if (name == "waking") waking();
+    else if (name == "behind") behind();
     else if (name == "timer-floor") timer_floor_estimate();
     else if (name == "bench") bench();
     else if (name == "bench-sync") bench_sync();

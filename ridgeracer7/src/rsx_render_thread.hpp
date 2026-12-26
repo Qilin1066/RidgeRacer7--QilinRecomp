@@ -220,7 +220,7 @@ public:
         const auto from = std::chrono::steady_clock::now();
         bool past = false;
         for (unsigned i = 0; !(past = read_on_.load(std::memory_order_acquire) >= seq) && held_at_.load(std::memory_order_acquire) < seq; ++i) {
-            if (i < 200) cpu_relax();
+            if (i < 2000) cpu_relax();  // (tens of microseconds: a yield may give the core away for milliseconds)
             else std::this_thread::yield();
         }
         if (timing) add(report_ns, from);

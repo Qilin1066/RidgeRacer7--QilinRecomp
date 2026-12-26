@@ -49,7 +49,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - A rare crash while a race was loading ("a read at guest address 00000008"). Two of the game's threads could use its list of textures at the same moment; a busy computer made that likelier than it was on the console.
 - Two of the game's threads could also load pictures into the same place, or miscount them, while a race was loading: a wrong picture, or memory that was never given back.
 - A texture that changed at the same moment as another one was being drawn could stay the old one.
-- A model the game changed while a frame was still being drawn could be drawn once more in its old shape. Macs with Apple's processors, and phones with large memory pages, were the likeliest to show it.
 - After a draw the graphics driver refused, the next one could get the wrong textures.
 - Three of the game's shaders, which move meshes by their bones, skipped that work.
 - In Windows builds made with Microsoft's compiler, some of the game's 3D calculations could lose part of a sum.

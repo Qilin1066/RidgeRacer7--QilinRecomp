@@ -132,6 +132,7 @@ add_library(qilin_recomp STATIC
     recomp/src/disc_image.cpp
     recomp/src/identify.cpp
     recomp/src/lift.cpp
+    recomp/src/lift_files.cpp
     recomp/src/ppu.cpp
     recomp/src/shaders.cpp
     recomp/src/spu.cpp
@@ -162,7 +163,7 @@ target_link_libraries(qilin_rt PRIVATE qilin_warnings)
 
 # ---- The qilin tool ----
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_game qilin_recomp qilin_warnings)
+target_link_libraries(qilin PRIVATE qilin_game qilin_recomp qilin_warnings Threads::Threads)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -229,6 +230,24 @@ target_include_directories(ridgeracer7_heap_index_test PRIVATE runtime/include r
 target_link_libraries(ridgeracer7_heap_index_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_heap_index_test COMMAND ridgeracer7_heap_index_test)
 set_tests_properties(ridgeracer7_heap_index_test PROPERTIES TIMEOUT 60)
+# The game's table of textures by id under two threads (resource_table_test.cpp).
+add_executable(ridgeracer7_resource_table_test ridgeracer7/tests/resource_table_test.cpp ridgeracer7/src/resource_table.cpp)
+target_include_directories(ridgeracer7_resource_table_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_resource_table_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_resource_table_test COMMAND ridgeracer7_resource_table_test)
+set_tests_properties(ridgeracer7_resource_table_test PROPERTIES TIMEOUT 30)
+# Its lists of textures, likewise (texture_lists_test.cpp).
+add_executable(ridgeracer7_texture_lists_test ridgeracer7/tests/texture_lists_test.cpp ridgeracer7/src/texture_lists.cpp)
+target_include_directories(ridgeracer7_texture_lists_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_texture_lists_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_texture_lists_test COMMAND ridgeracer7_texture_lists_test)
+set_tests_properties(ridgeracer7_texture_lists_test PROPERTIES TIMEOUT 30)
+# Its countdown of half-rate frames after a late one (late_frame_test.cpp).
+add_executable(ridgeracer7_late_frame_test ridgeracer7/tests/late_frame_test.cpp)
+target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
+set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
@@ -254,7 +273,7 @@ add_executable(ridgeracer7_runtime_io_test ridgeracer7/tests/runtime_io_test.cpp
     ridgeracer7/src/fs.cpp ridgeracer7/src/np.cpp ridgeracer7/src/threads.cpp ridgeracer7/src/guest_thread.cpp ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/tty.cpp)
 target_include_directories(ridgeracer7_runtime_io_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_runtime_io_test PRIVATE qilin_game qilin_warnings Threads::Threads)  # (qilin_game: title.hpp's content helpers, for fs.cpp)
-foreach(case open read-close read-other files content disc-retries threads stack tty)
+foreach(case open read-close read-other files content disc-retries read-ahead threads stack tty)
     add_test(NAME ridgeracer7_runtime_io_${case} COMMAND ridgeracer7_runtime_io_test ${case})
     set_tests_properties(ridgeracer7_runtime_io_${case} PROPERTIES TIMEOUT 60)
 endforeach()
@@ -280,7 +299,7 @@ add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
     ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
 target_include_directories(ridgeracer7_sched_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Threads)
-foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking timer-floor free mutex-fifo mutex-priority semaphore-fifo
+foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking behind timer-floor free mutex-fifo mutex-priority semaphore-fifo
         semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold wait-spans video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
     set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 60)
@@ -325,6 +344,22 @@ add_executable(qilin_native_copy_fault_test recomp/tests/native_copy_fault_test.
 target_link_libraries(qilin_native_copy_fault_test PRIVATE qilin_rt qilin_warnings)
 add_test(NAME qilin_native_copy_fault_test COMMAND qilin_native_copy_fault_test)
 set_tests_properties(qilin_native_copy_fault_test PROPERTIES SKIP_RETURN_CODE 77)
+# The archive's unpacker as host code (runtime/include/qilin/rt/native_unpack.hpp) against a plain byte-at-a-time decoder.
+add_executable(qilin_native_unpack_test recomp/tests/native_unpack_test.cpp)
+target_link_libraries(qilin_native_unpack_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_native_unpack_test COMMAND qilin_native_unpack_test)
+# The files lifted code is laid out in, and the lift's threads (recomp/src/lift_files.hpp, parallel.hpp).
+add_executable(qilin_lift_files_test recomp/tests/lift_files_test.cpp)
+target_link_libraries(qilin_lift_files_test PRIVATE qilin_recomp qilin_warnings Threads::Threads)
+qilin_tool(qilin_lift_files_test)
+add_test(NAME qilin_lift_files_test COMMAND qilin_lift_files_test)
+# How lifted functions are called (cpu.hpp's QILIN_GUEST_FN), with the options the lifted code has.
+add_executable(qilin_guest_abi_test recomp/tests/guest_abi_test.cpp)
+target_link_libraries(qilin_guest_abi_test PRIVATE qilin_rt qilin_warnings)
+if(NOT MSVC)
+    target_compile_options(qilin_guest_abi_test PRIVATE ${QILIN_LIFTED_OPTIONS})
+endif()
+add_test(NAME qilin_guest_abi_test COMMAND qilin_guest_abi_test)
 # qilin identify, the players' launcher's check of their game folder (recomp/src/identify.hpp), on synthetic folders.
 add_executable(qilin_identify_test recomp/tests/identify_test.cpp)
 target_include_directories(qilin_identify_test PRIVATE recomp/tests)
@@ -587,6 +622,8 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/check-kit-includes.py)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # The headers the downloads carry for the lifted code (tools/player-kit/check-kit-includes.py --copy), without their comments.
+    add_test(NAME ridgeracer7_kit_headers_test COMMAND Python3::Interpreter -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/kit_headers_test.py)
 endif()
 
 # FreeType (the FreeType Licence), for the system's font library, which is built on it on the console
@@ -660,6 +697,9 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/settings.cpp
     ridgeracer7/src/film.cpp
     ridgeracer7/src/atrac.cpp
+    ridgeracer7/src/resource_table.cpp
+    ridgeracer7/src/texture_lists.cpp
+    ridgeracer7/src/late_frame.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
     ridgeracer7/src/texture_packs.cpp
@@ -728,7 +768,7 @@ endif()
 # gathering and the renderer, every Vulkan call a stub that digests what the GPU would be given. No GPU, no game.
 add_executable(ridgeracer7_rsx_bench ridgeracer7/tests/rsx_bench.cpp ridgeracer7/src/rsx_state.cpp ridgeracer7/src/renderer.cpp
     ridgeracer7/src/renderer_pipelines.cpp ridgeracer7/src/fsr3/fsr3_fg.cpp ridgeracer7/src/fsr3/fsr3_inputs.cpp ridgeracer7/src/fsr3/fsr3_upscale.cpp ridgeracer7/src/render_formats.cpp ridgeracer7/src/render_state.cpp ridgeracer7/src/textures.cpp
-    ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp)
+    ridgeracer7/src/host_profile.cpp ridgeracer7/src/texture_packs.cpp ridgeracer7/src/kernel_sched.cpp)
 target_include_directories(ridgeracer7_rsx_bench PRIVATE recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_rsx_bench PRIVATE qilin_host qilin_rt qilin_warnings)
 if(WIN32)
@@ -761,6 +801,22 @@ endif()
 add_test(NAME ridgeracer7_texture_native_test COMMAND ridgeracer7_texture_native_test)
 set_tests_properties(ridgeracer7_texture_native_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
+# (A GPU whose memory the CPU can't reach, its kept vertices copied; draws in groups sharing textures and constants.)
+add_test(NAME ridgeracer7_rsx_bench_discrete COMMAND ridgeracer7_rsx_bench --frames 2 --discrete --lazy)
+add_test(NAME ridgeracer7_rsx_bench_groups COMMAND ridgeracer7_rsx_bench --frames 2 --groups --lazy)
+# Surfaces sampled, copied, flipped and written back: what each draw samples and the barriers between the uses, by a model
+# of the images' contents and layouts; the same pictures with the surfaces sampled as they are and copied.
+add_test(NAME ridgeracer7_rsx_surfaces COMMAND ridgeracer7_rsx_bench --surfaces)
+set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES TIMEOUT 30)
+# A race's frames with a game's thread writing over each as its label allows: the same work given to the GPU by the RSX in
+# one thread and in two (rsx_render_thread.hpp), again and again.
+add_test(NAME ridgeracer7_rsx_race COMMAND ridgeracer7_rsx_bench --race --frames 2 --repeat 10)
+set_tests_properties(ridgeracer7_rsx_race PROPERTIES TIMEOUT 60)
+# Scenes seen for the first time, written over by the game between frames and by the RSX between draws.
+add_test(NAME ridgeracer7_rsx_cold COMMAND ridgeracer7_rsx_bench --cold)
+add_test(NAME ridgeracer7_rsx_cold_discrete COMMAND ridgeracer7_rsx_bench --cold --discrete)
+# Races one after another, each loaded over the last: right, and no more read from guest memory in the tenth than in the first.
+add_test(NAME ridgeracer7_rsx_session COMMAND ridgeracer7_rsx_bench --session)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
 add_test(NAME ridgeracer7_depth_bounds_fallback COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds-fallback)
@@ -808,7 +864,7 @@ if(Python3_Interpreter_FOUND)
 endif()
 # The settings file and the controller from its bindings, and the pause's holding and letting go: no game, no window.
 add_executable(ridgeracer7_settings_test ridgeracer7/tests/settings_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp
-               host/src/cache_file.cpp)
+               ridgeracer7/src/kernel_sched.cpp host/src/cache_file.cpp)
 target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)
@@ -892,7 +948,7 @@ endif()
 #   kit/lib/libridgeracer7_libs.a  what it links: the machine and the settings menu, the host layer, the runtime, the
 #                                  game's files' readers, volk, Dear ImGui, SDL3, FreeType and FFmpeg's libavcodec
 #   kit/lib/icon.o                 (Windows) the game's icon
-#   kit/include/                   the runtime's headers, which the lifted code includes
+#   kit/include/                   the runtime's headers the lifted code includes (kit-headers.txt; check-kit-includes.py --copy)
 #   kit/qilin                      the recompiler (identify, lift, shaders)
 #   kit/build-flags.txt            how the launcher (tools/player-kit/launcher, build.cpp) compiles and links the code
 #                                  `qilin lift` and `qilin shaders` make from the player's own EBOOT.elf
@@ -901,7 +957,9 @@ endif()
 # (package-macos.sh, tools/player-kit/macos.cmake).
 # What the lifted code is compiled with, in build-flags.txt: as the game's own build compiles it (cmake/toolchain.cmake:
 # -O2, no contraction, SSSE3 on x86-64), with no warnings. The launcher adds -Igen and this computer's processor.
-set(kit_lifted_options -ffp-contract=off)
+# No debug information: zig, the Linux download's compiler, adds it of its own accord, and the player's build took a
+# quarter to a third longer for it, twice the memory and objects seven times the size (docs/toolchain.md).
+set(kit_lifted_options -ffp-contract=off -g0)
 if(QILIN_FP_EXACT)
     list(APPEND kit_lifted_options -DQILIN_FP_EXACT=1)
 endif()
@@ -976,6 +1034,11 @@ if(QILIN_PLAYER_KIT)
             # time and made its object 7 to 14 times as large (measured on lifted code, zig 0.17.1).
             string(PREPEND lifted_text "-g0 ")
             set(kit_icon "")
+            # (zig keeps a frame pointer in every function on x86-64, where Clang and GCC on their own keep none at -O2: a
+            # register less for the lifted code, and three instructions more in each of its 14,000 functions.)
+            if(QILIN_X86_64)
+                string(APPEND lifted_text " -fomit-frame-pointer")
+            endif()
             # For the player's processor: x86-64's -march, ARM's -mcpu.
             if(QILIN_ARM64)
                 set(kit_native "native = -mcpu=native\n")
@@ -1073,6 +1136,10 @@ else()
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/spu_difftest_cases.cpp PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 add_test(NAME qilin_spu_difftest COMMAND qilin_spu_difftest)
+# The host versions of SPU loops (qilin/rt/spu_loops.hpp) against the same loops written plainly.
+add_executable(qilin_spu_loops_test recomp/tests/spu_loops_test.cpp)
+target_link_libraries(qilin_spu_loops_test PRIVATE qilin_rt qilin_warnings)
+add_test(NAME qilin_spu_loops COMMAND qilin_spu_loops_test)
 
 
 # Checked cache persistence is part of the host archive shipped in player kits.

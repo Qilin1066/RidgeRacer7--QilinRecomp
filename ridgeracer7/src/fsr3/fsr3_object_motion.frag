@@ -5,8 +5,9 @@
 // which passes both clip positions. The
 // motion is last frame's place less this one's, in render pixels.
 // Compiled to SPIR-V by tools/gen/fsr3_motion_spirv.sh.
+// (Past the vertex program's own 32 bytes, as the pipeline's layout has it: at 0 it read the first two of those.)
 layout(push_constant) uniform Object {
-    vec2 half_size;  // half the scene's viewport, render pixels
+    layout(offset = 32) vec2 half_size;  // half the scene's viewport, render pixels
 } pc;
 layout(location = 0) in vec4 now;
 layout(location = 1) in vec4 before;

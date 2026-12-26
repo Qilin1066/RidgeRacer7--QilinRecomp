@@ -1,5 +1,7 @@
 #include "self.hpp"
 
+#include <fstream>
+
 #include "bytes.hpp"
 #include "qilin/path.hpp"
 #include "sha256.hpp"
@@ -9,6 +11,29 @@ namespace qilin {
 namespace {
 
 bool within(uint64_t at, uint64_t size, uint64_t total) { return at <= total && size <= total - at; }
+
+// The file with only its two ends read and zeros between them, if its headers are all there: the SELF's own and the ELF's
+// at its beginning, the section headers at its end. Any other, whole.
+std::expected<std::vector<uint8_t>, std::string> read_headers(const std::filesystem::path& path) {
+    constexpr size_t kEnd = 64 * 1024;
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) return std::unexpected("cannot open " + utf8_path(path));
+    const std::streamoff size = f.tellg();
+    if (size < static_cast<std::streamoff>(4 * kEnd)) return read_file(path);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    const size_t tail = bytes.size() - kEnd;
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(kEnd));
+    f.seekg(static_cast<std::streamoff>(tail));
+    f.read(reinterpret_cast<char*>(bytes.data() + tail), static_cast<std::streamsize>(kEnd));
+    if (!f) return std::unexpected("cannot read " + utf8_path(path));
+    // (Where the program information, the ELF header, its program headers, its section headers and the segments' table are.)
+    const uint64_t header = read_be64(bytes.data() + 0x10), sections = read_be64(bytes.data() + 0x40);
+    bool there = Self::is_self(bytes) && header <= kEnd && (sections < header || sections >= tail);
+    for (const size_t field : {0x28, 0x30, 0x38, 0x48}) there = there && read_be64(bytes.data() + field) < header;
+    if (!there) return read_file(path);
+    return bytes;
+}
 
 }  // namespace
 
@@ -49,21 +74,21 @@ std::expected<std::vector<SdkLibrary>, std::string> parse_sdk_stamps(std::string
     return libraries;
 }
 
-std::expected<Self, std::string> Self::load(const std::filesystem::path& path) {
-    auto bytes = read_file(path);
+std::expected<Self, std::string> Self::load(const std::filesystem::path& path, bool hash) {
+    auto bytes = hash ? read_file(path) : read_headers(path);
     if (!bytes) return std::unexpected(bytes.error());
-    auto self = parse(*bytes);
+    auto self = parse(*bytes, hash);
     if (!self) return std::unexpected(utf8_path(path) + ": " + self.error());
     return self;
 }
 
-std::expected<Self, std::string> Self::parse(std::span<const uint8_t> file) {
+std::expected<Self, std::string> Self::parse(std::span<const uint8_t> file, bool hash) {
     if (!is_self(file)) return std::unexpected(std::string("not a SELF (no SCE header)"));
     if (file.size() < 0x70) return std::unexpected(std::string("too short for a SELF header"));
     const uint8_t* d = file.data();
     Self s;
     s.file_size = file.size();
-    s.sha256 = sha256_hex(file);
+    if (hash) s.sha256 = sha256_hex(file);
     s.version = read_be32(d + 4);
     s.key_revision = read_be16(d + 8);
     s.header_type = read_be16(d + 10);
@@ -100,7 +125,7 @@ std::expected<Self, std::string> Self::parse(std::span<const uint8_t> file) {
 
     // The SDK's library stamps, where the header points at them: a section of
     // the ELF outside every segment, so not encrypted.
-    if (sdk_version != 0) {
+    if (sdk_version != 0 && hash) {
         if (!within(sdk_version, 0x10, file.size())) return std::unexpected(std::string("the SDK version header is outside the file"));
         const uint32_t present = read_be32(d + sdk_version + 4), size = read_be32(d + sdk_version + 8);
         if (present == 1 && size == 0x30) {

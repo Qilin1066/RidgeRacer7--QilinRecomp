@@ -4,6 +4,7 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -69,7 +70,45 @@ public:
         return objects_.erase(id) != 0;
     }
 
+    // The same object, for the calls the game makes all the time: each thread remembers the objects it used last, so most
+    // look-ups are an index and a compare, with no lock, no walk of the table and no count of references kept (each a write
+    // to memory every thread shares). An id never names another object, so what is remembered is never wrong; but it may be
+    // an object since destroyed, which only its own mark, read under its own lock, says (as it does for find, whose object
+    // may be destroyed just after). The object stays in memory until this thread looks up another whose id is a multiple
+    // of kRemembered away in the same table: use it only until then, and never across a call back into the game's code.
+    T* look(uint32_t id) {
+        Remembered* mine = t_remembered;
+        if (mine) {
+            const auto& entry = (*mine)[id % kRemembered];
+            if (entry.table == this && entry.id == id) return entry.object.get();
+        }
+        auto object = find(id);
+        if (!object) return nullptr;
+        if (!mine) mine = remember();
+        auto& entry = (*mine)[id % kRemembered];
+        entry = {this, id, std::move(object)};
+        return entry.object.get();
+    }
+
 private:
+    static constexpr uint32_t kRemembered = 64;
+    struct Entry {
+        const ObjectTable* table = nullptr;
+        uint32_t id = 0;
+        std::shared_ptr<T> object;
+    };
+    using Remembered = std::array<Entry, kRemembered>;
+    // (A plain pointer, so that reading it needs no check that it has been made; its owner frees it as the thread ends.)
+    static inline thread_local Remembered* t_remembered = nullptr;
+    static Remembered* remember() {
+        struct Owner {
+            std::unique_ptr<Remembered> entries = std::make_unique<Remembered>();
+            ~Owner() { t_remembered = nullptr; }
+        };
+        thread_local Owner owner;
+        return t_remembered = owner.entries.get();
+    }
+
     std::mutex mutex_;
     std::map<uint32_t, std::shared_ptr<T>> objects_;
     uint32_t next_;

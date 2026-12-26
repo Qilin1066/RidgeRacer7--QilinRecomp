@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import http.client
 import runpy
+import shutil
 import ssl
 import sys
 from tempfile import TemporaryDirectory
@@ -114,7 +115,12 @@ class ValidationInputsTest(unittest.TestCase):
                 fixture = project / name
                 fixture.parent.mkdir(parents=True, exist_ok=True)
                 fixture.touch()
-            (root / "runtime/include").mkdir(parents=True)
+            # The real script that fills the kit's headers, with what it reads: the recompiler's source and the runtime's headers.
+            repo = Path(__file__).resolve().parents[2]
+            for name in ("check-kit-includes.py", "kit-headers.txt", "link_check.cpp"):
+                shutil.copy(repo / "tools/player-kit" / name, root / "tools/player-kit")
+            shutil.copytree(repo / "recomp/src", root / "recomp/src")
+            shutil.copytree(repo / "runtime/include", root / "runtime/include")
             (root / "LICENSE").touch()
             (root / "licenses").mkdir()
             sdl = root / "sdl/android-project"
@@ -125,11 +131,11 @@ class ValidationInputsTest(unittest.TestCase):
                     "--ndk", str(root), "--device-zig", str(root), "--abi", "x86_64", "--output", str(destination)]
             with patch.dict(main.__globals__, {"__file__": str(root / "tools/player-kit/package-android.py"),
                                                 "package_device_builder": lambda kit, *_: (kit / "device-builder").mkdir()}), \
-                    patch.object(sys, "argv", args), patch("builtins.print"), patch("subprocess.run") as headers:
+                    patch.object(sys, "argv", args), patch("builtins.print"):
                 main()
-            self.assertEqual(headers.call_args.args[0][2], "--copy")  # (check-kit-includes.py: its own test is the kit's build)
             self.assertTrue((destination / "app/src/main/AndroidManifest.xml").is_file())
             self.assertEqual((destination / "device-builder/abi.txt").read_text(encoding="utf-8"), "x86_64\n")
+            self.assertTrue((destination / "include/qilin/rt/cpu.hpp").is_file())
             for name in ("app/build", ".gradle", "build", "local.properties"):
                 self.assertFalse((destination / name).exists(), name)
 

@@ -668,7 +668,7 @@ void film_pcm() {
     for (const int channels : {1, 2, 6}) {
         const size_t frame = static_cast<size_t>(channels) * 4;
         std::vector<uint8_t> output(2 + input.size() * frame, 0xab);
-        rr7::pack_film_pcm(planes.data(), channels, input.size(), output.data() + 1);
+        rr7::audio::pack_pcm(planes.data(), channels, input.size(), output.data() + 1);
         check(output.front() == 0xab && output.back() == 0xab, "PCM packing preserves bytes outside the buffer");
         for (size_t i = 0; i < input.size(); ++i)
             for (int k = 0; k < channels; ++k)
@@ -916,6 +916,28 @@ int main(int argc, char** argv) {
             for (unsigned x = 0; x < 4; ++x)
                 check(std::memcmp(argb.data() + 4 * (4 * row + x), pixels[row].data(), 4) == 0,
                       "two luma rows share chroma and the final odd row reads its own chroma");
+    }
+    // Every width up to 40 and random planes, against the conversion's definition.
+    for (uint32_t width = 1; width <= 40; ++width) {
+        const uint32_t height = 1 + width % 4, matrix = width & 1;
+        const auto samples = fixture_picture(width, height);
+        uint32_t seed = 0x1234567 + width;
+        for (unsigned plane = 0; plane < 3; ++plane)
+            for (int i = 0; i < samples->linesize[plane] * static_cast<int>(plane ? (height + 1) / 2 : height); ++i)
+                samples->data[plane][i] = static_cast<uint8_t>((seed = seed * 1664525 + 1013904223) >> 24);
+        std::vector<uint8_t> argb(size_t{width} * height * 4 + 1, 0x5a);
+        rr7::to_argb(*samples, height, matrix, 74, argb.data());
+        const auto clamped = [](int64_t v) { return static_cast<uint8_t>(std::clamp<int64_t>(v >> 16, 0, 255)); };
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x) {
+                const int64_t luma = (int64_t{rr7::picture_row(*samples, 0, y)[x]} - 16) * 76309 + 32768;
+                const int64_t u = int64_t{rr7::picture_row(*samples, 1, y / 2)[x / 2]} - 128, v = int64_t{rr7::picture_row(*samples, 2, y / 2)[x / 2]} - 128;
+                const std::array<uint8_t, 4> expected{74, clamped(luma + (matrix ? 117489 : 104597) * v),
+                                                      clamped(luma - (matrix ? 13975 : 25675) * u - (matrix ? 34925 : 53279) * v),
+                                                      clamped(luma + (matrix ? 138438 : 132201) * u)};
+                check(std::memcmp(argb.data() + 4 * (size_t{y} * width + x), expected.data(), 4) == 0, "each pixel is the conversion's definition");
+            }
+        check(argb.back() == 0x5a, "nothing past the picture is written");
     }
     no_access = true;  // surfaces awaiting write-back are unreadable, not just read-only
     picture(3); picture(0);

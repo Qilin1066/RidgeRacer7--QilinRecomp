@@ -141,7 +141,8 @@ std::string disasm(const VpInsn& in) {
         if (result && temp != 0x3F) d += std::format(" R{}", temp);  // (both: an output and a temp)
         return d + mask_text(mask);
     };
-    const std::string cond = in.cond_test ? std::format(" ({}{}{})", in.cond_reg1 ? "CC1." : "", kCond[in.cond], swizzle_text(in.cond_swizzle)) : "";
+    const std::string tested = std::format(" ({}{}{})", in.cond_reg1 ? "CC1." : "", kCond[in.cond], swizzle_text(in.cond_swizzle));
+    const std::string cond = in.cond_test ? tested : "";
     const std::string flags = std::string(in.saturate ? "_SAT" : "") + (in.cond_update ? (in.cond_reg1 ? "C1" : "C") : "");
     if (in.vec_op != kVecNop) {
         const char* name = vp_vector_name(in.vec_op);
@@ -154,7 +155,7 @@ std::string disasm(const VpInsn& in) {
         if (!out.empty()) out += "  +  ";
         const char* name = vp_scalar_name(in.sca_op);
         if (in.sca_op == kScaBra || in.sca_op == kScaCal) {
-            out += std::format("{} {}{}", name, in.branch_target, cond);
+            out += std::format("{} {}{}", name, in.branch_target, in.sca_op == kScaBra && in.cond != 7 ? tested : cond);  // (a branch's own: rsx_program.hpp)
         } else if (in.sca_op == kScaRet) {
             out += std::string(name) + cond;
         } else {

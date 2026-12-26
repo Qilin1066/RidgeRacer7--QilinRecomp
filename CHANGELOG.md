@@ -4,6 +4,52 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Changed
+
+- The game no longer drops to 30 frames a second for half a second at a time on a busy computer. Work on the graphics side that woke a thousandth of a second late cost one frame, and the game answers a lost frame with fifteen slow ones.
+- A single late picture is now just that. The game answered each one with 15 more at half the rate; it still does so on a computer that is late again and again.
+- No more short stops the first time a course is raced: the graphics programs of 20 courses are prepared as the game starts, not four courses'.
+- On a computer busy with other programs, the threads that keep the game's sixty pictures a second wake on time far more often: they no longer hand their processor core to other programs just before they need it.
+- Loading: the game's data is read from the disc copy ahead of time, going by the game's own list of what it loads next, and the menus' data already while the game starts. What is read is unpacked by code made for your computer, byte for byte the same as the console's.
+- Starting: the game's program is loaded while the disc's files are checked, and the log says how long each part of the start took.
+- Saving, listing replays and looking for downloadable content no longer hold up the game's other threads while the disk is at work.
+- A frame no longer waits up to 5 ms longer than it has to when the graphics side finishes just after the game looks.
+- The renderer does less for each thing it draws: pieces of a car or the track that share textures share their set-up, a picture the game draws and then uses as a texture is used where it is instead of being copied, and a picture the game reads back is copied only where it was drawn.
+- Things drawn one after another with the same settings are prepared once, and models, lists of triangles and textures that have not changed are found again with less work.
+- The first moments of a new scene, such as the start of a race, take much less work to draw.
+- Reflections are drawn and used in one place on the graphics card instead of being copied together first.
+- Computers with four or more processor threads prepare each frame's graphics on two of them instead of one, which gives a higher frame rate where that work was the limit, as in a race with many cars.
+- The graphics card is told more exactly what has to wait for what, so it can prepare the next pieces while it still draws the last ones. Phones' graphics chips are built to work this way.
+- The game's shaders are less than half the size they were. Scenes that need no alpha test, and the widescreen adjustment at 16:9, are drawn with shaders that leave them out.
+- The game's own code does less: functions no longer save and reload registers nobody uses, and calls go straight to their target. The sound and effects programs likewise.
+- The reverb, resampling, volume ramps, mixing and engine sounds take less processor time, with exactly the same sound.
+- The light trails behind the cars and the other effects take less processor time, with exactly the same picture. A frame's small background jobs that start one another no longer wake a new thread each time.
+- Loading in the Japanese version uses the same faster memory bookkeeping as the USA version.
+- The window no longer shows the same picture again and again between the game's frames, which spares the graphics card on fast displays and with vertical sync off.
+- FSR 3 and its frame generation prepare their work once instead of in every frame. SMAA and FSR 1 give their memory back a few seconds after they are turned off.
+- Texture packs are read by several processor cores, behind the game's own work, and large pictures are copied in the background. Computers with less than 16 GB of memory keep fewer replacements in memory at a time.
+- Compressed textures stay compressed on graphics chips that support only some of their formats.
+- Letters already drawn are kept, instead of being drawn from the font each time.
+- ARM computers and phones: textures, vertices, sound and films use the processor's vector instructions, as on other computers.
+- Windows 11: the game asks not to be slowed down while its window is covered or another window has the focus.
+- Linux, Android, macOS and iOS: the threads that make the picture ask the system for a higher priority.
+- Building the game for the first time uses all of your processor's cores from the first step on, and more files are compiled at once where little memory is free. After an update, far fewer files need compiling again when little has changed in them.
+- Android and Windows: the downloads leave out compiler files the game never uses.
+
+### Fixed
+
+- A rare crash while a race was loading ("a read at guest address 00000008"). Two of the game's threads could use its list of textures at the same moment; a busy computer made that likelier than it was on the console.
+- Two of the game's threads could also load pictures into the same place, or miscount them, while a race was loading: a wrong picture, or memory that was never given back.
+- A texture that changed at the same moment as another one was being drawn could stay the old one.
+- After a draw the graphics driver refused, the next one could get the wrong textures.
+- Three of the game's shaders, which move meshes by their bones, skipped that work.
+- In Windows builds made with Microsoft's compiler, some of the game's 3D calculations could lose part of a sum.
+- A film's pictures or its sound could, rarely, be corrupted when two threads used the decoder at once.
+- A damaged or too large picture in a texture pack is skipped once, instead of being looked for all session.
+- The log names ARM64 Linux boards instead of calling their processor unknown.
+- When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
+- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
+- The time beside an earlier save no longer changes by a second from one look to the next.
 - A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
 - The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
 - Android: a new installation pauses the game while another app is in front: in split screen, under the notifications, on a call's screen. It goes on when you are back. "Pause when another app is in front" in the menu turns this on or off.
@@ -11,9 +57,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
 - When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
 - Android: another game's folder is refused after its first bytes, with its name. It was copied whole first.
-- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
-- The time beside an earlier save no longer changes by a second from one look to the next.
-- When another program (a virus scanner, a cloud folder, a backup) holds your saves, the message names every one of them, those very deep in folders too.
 - A save of several files, one of which another program held while the game loaded it, is written again only once that file has been read. Another file of it read was enough, and the next save went over the one the game had not got.
 - When a file can't be written while the disc image is unpacked, the message gives the system's own reason.
 - A game folder, or a file in it, that another program has open or that isn't yours to read is named as that. It was called damaged, or a folder without a PS3 game.

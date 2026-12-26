@@ -110,6 +110,7 @@ struct Start {
 
 void run_thread(Start start) {
     set_current_thread(start.id);
+    profile_guest_thread(start.id);
     bind_sched_thread(start.sched);
     take_core();
     Cpu cpu;
@@ -128,6 +129,7 @@ void run_thread(Start start) {
     } catch (const ThreadExit& exit) {
         value = exit.value;
     }
+    profile_guest_thread_ends();
     set_current_cpu(nullptr);  // (its registers go with this function)
     end_sched_thread();        // (its token goes back before a joiner can see it finished)
     {

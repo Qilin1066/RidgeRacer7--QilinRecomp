@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <expected>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rr7 {
@@ -62,7 +63,38 @@ inline constexpr uint32_t kTextureX32Float = 28;
 enum class TexelForm : uint8_t { rgba8, float32, r8, bc1, bc2, bc3, argb8 };
 // The native forms the GPU takes, for texture_layout_validated: B8 as R8, DXT as BC (textureCompressionBC), linear
 // A8R8G8B8 copied (rows put together) rather than each texel's bytes turned round.
-inline constexpr uint32_t kNativeR8 = 1, kNativeBc = 2, kNativeArgb = 4;
+// A GPU may take some of the block formats and not all of textureCompressionBC (a Raspberry Pi's takes BC1 to BC3): each
+// has its own bit.
+inline constexpr uint32_t kNativeR8 = 1, kNativeBc1 = 2, kNativeArgb = 4, kNativeBc2 = 8, kNativeBc3 = 16;
+inline constexpr uint32_t kNativeBc = kNativeBc1 | kNativeBc2 | kNativeBc3;
+
+// Where each level begins, by face then level, in bytes from the layout's start: one face's levels held, the other faces
+// the same a face's bytes on. (A layout is made, cleared and copied for every texture of every draw: with each of the 96
+// places kept as a size_t it was 850 bytes.) Set with one face, then `faces_apart` gives the rest their distance.
+class LevelOffsets {
+public:
+    class Place {
+    public:
+        operator size_t() const { return std::as_const(offsets_)[index_]; }
+        Place& operator=(size_t offset) { return offsets_.first_[index_] = static_cast<uint32_t>(offset), *this; }
+
+    private:
+        friend class LevelOffsets;
+        Place(LevelOffsets& offsets, size_t index) : offsets_(offsets), index_(index) {}
+        LevelOffsets& offsets_;
+        size_t index_;
+    };
+    size_t operator[](size_t index) const {
+        return index < levels_ ? first_[index] : size_t{face_bytes_} * (index / levels_) + first_[index % levels_];
+    }
+    Place operator[](size_t index) { return Place(*this, index); }
+    void faces_apart(size_t face_bytes, uint32_t levels) { face_bytes_ = static_cast<uint32_t>(face_bytes), levels_ = levels; }
+
+private:
+    std::array<uint32_t, kMostTextureLevels> first_{};
+    uint32_t face_bytes_ = 0, levels_ = kMostTextureLevels;
+};
+
 struct TextureLayout {
     uint32_t width = 0, height = 0, levels = 0;
     uint32_t faces = 1;  // 6 for a cube map: level_offset is then by face, then level
@@ -70,18 +102,18 @@ struct TextureLayout {
     TexelForm form = TexelForm::rgba8;
     bool native() const { return form != TexelForm::rgba8 && form != TexelForm::float32; }
     size_t bytes = 0;    // in `form`, every level one after the other
-    std::array<size_t, 6 * kMostTextureLevels> level_offset{};
+    LevelOffsets level_offset;
     size_t guest_bytes = 0;  // how much of guest memory the texture covers
     // What decode_texels reads: the texels' address, format, pitch, and each channel out (R, G, B, A) as an index into
     // {A, R, G, B, 0, 255}.
     uint32_t address = 0, format = 0, pitch = 0;
-    bool linear = false, as_stored = false;
+    bool linear = false;
     bool float32 = false;
     std::array<uint8_t, 4> pick{};
 };
 std::expected<TextureLayout, std::string> texture_layout(const TextureUnit& t);
 // Reuse a successful texture_extent result for the same descriptor. Still validates the channel remap. `native`: the
-// native forms (kNativeR8, kNativeBc) the texels may be laid out in instead of RGBA8.
+// native forms (kNativeR8, kNativeBc1...) the texels may be laid out in instead of RGBA8.
 std::expected<TextureLayout, std::string> texture_layout_validated(const TextureUnit& t, size_t guest_bytes, uint32_t native = 0);
 // For a native form: the image view's output R, G, B, A, each the image's channel (0 R, 1 G, 2 B, 3 A), 4 for zero or 5 for
 // one, so that sampling it gives what the RGBA8 decode's texels would.

@@ -2,7 +2,7 @@
 """The headers a kit gives the player's compiler: every one the lifted code reads, and no other.
 
   check-kit-includes.py                                               kit-headers.txt itself
-  check-kit-includes.py --copy <kit/include> [<a folder of lifted code> ...]   its headers copied there, and checked
+  check-kit-includes.py --copy <kit/include> [<a folder of lifted code> ...]   its headers copied there, and checked (without their comments: one reworded builds nothing again)
   check-kit-includes.py <kit/include> [<a folder of lifted code> ...]   a kit's include folder
 
 kit-headers.txt (beside this) is the list every kit is made from. Each header is part of a compiled
@@ -14,7 +14,6 @@ headers include themselves. The exit code is 1 when a header is missing, or list
 """
 import pathlib
 import re
-import shutil
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -85,6 +84,34 @@ def look(find, folders=()):
     return wanted, lacking
 
 
+# A piece of C++ in which a comment can't start, or a comment. (A number first: 1'000'000 has no character literals.)
+PIECE = re.compile(
+    r"""(?P<comment>//(?:[^\\\n]|\\\n|\\.)*|/\*.*?\*/)"""
+    r"""|(?P<raw>\b(?:u8|[uUL])?R"(?P<mark>[^()\\\s]*)\(.*?\)(?P=mark)")"""
+    r"""|(?P<number>\b\.?\d(?:'?\w|[eEpP][+-]|\.)*)"""
+    r"""|(?P<text>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')""",
+    re.S,
+)
+
+
+def without_comments(source):
+    """The same code with each comment one space (as the compiler reads it), the lines left empty by that gone."""
+    code = PIECE.sub(lambda m: " " if m.group("comment") is not None else m.group(0), source.replace("\r\n", "\n"))
+    lines, raw = [], None
+    for line in code.split("\n"):
+        # (Lines inside a raw string are its text.)
+        if raw is None:
+            line = line.rstrip()
+            if not line:
+                continue
+            if m := re.search(r'\bR"([^()\\\s]*)\((?!.*\)\1")', line):
+                raw = ")" + m.group(1) + '"'
+        elif raw in line:
+            raw, line = None, line.rstrip()
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def main():
     arguments = sys.argv[1:]
     copy = arguments[:1] == ["--copy"]
@@ -99,7 +126,7 @@ def main():
         if copy:
             for name, file in headers.items():
                 (include / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(file, include / name)
+                (include / name).write_text(without_comments(file.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
         wanted, lacking = look(lambda name: include / name if (include / name).is_file() else None, arguments[1:])
         where = "the kit's include folder"
     else:

@@ -173,7 +173,7 @@ int test_command_line(const fs::path& qilin_exe) {
     // lift's output folder (--out), the program found in the game folder.
     const fs::path gen = root / u8"gen 保存 é";
     CHECK(run_program(qilin_exe, {"lift", game, "--out", gen}, root / "lift.txt") == 0);
-    CHECK(fs::exists(gen / "functions.hpp") && fs::exists(gen / "table.cpp"));
+    CHECK(fs::exists(gen / "stubs.cpp") && fs::exists(gen / "table.cpp"));
     if (failures) std::println(stderr, "  qilin lift said: {}", file_text(root / "lift.txt"));
 
     std::error_code ec;

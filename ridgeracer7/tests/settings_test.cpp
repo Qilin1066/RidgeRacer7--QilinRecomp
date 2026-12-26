@@ -23,6 +23,10 @@
 using namespace rr7;
 namespace host = qilin::host;
 
+namespace rr7 {
+uint32_t current_thread() { return 0; }  // (the kernel's, for kernel_sched.cpp)
+}  // namespace rr7
+
 namespace {
 
 int failures = 0;
@@ -494,6 +498,19 @@ int main() {
     // ---- The pause ----
     {
         check(!pause_requested() && !hold_while_paused(HoldPoint::flip), "no pause: a hold point goes straight on");
+        const auto took = [](std::chrono::milliseconds most) {
+            const auto from = std::chrono::steady_clock::now();
+            wait_for_flip(most);
+            return std::chrono::steady_clock::now() - from;
+        };
+        check(took(std::chrono::seconds(5)) < std::chrono::seconds(4), "the window's wait: at once for a flip that came before it");
+        check(took(std::chrono::milliseconds(3)) >= std::chrono::milliseconds(3), "and the whole time when none comes");
+        std::thread one_flip([] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            hold_while_paused(HoldPoint::flip);
+        });
+        check(took(std::chrono::seconds(5)) < std::chrono::seconds(4), "and no longer than until one comes");
+        one_flip.join();
         request_pause(true);
         std::atomic<bool> through{false}, waited{false};
         std::thread flip([&] {

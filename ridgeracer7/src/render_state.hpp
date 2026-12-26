@@ -52,6 +52,9 @@ struct IndexRange {
 IndexRange read_indices(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
 // ...the loop alone (what the vector code is tested against).
 IndexRange read_indices_plain(uint32_t* out, const uint8_t* from, uint32_t count, bool sixteen, bool restart, uint32_t restart_index);
+// The list as 16-bit indices in the host's order at `out`, each index's low half: for a list whose indices are all under
+// 65,535 (kRestart then the 16-bit restart index).
+void narrow_indices(uint8_t* out, std::span<const uint32_t> indices);
 // When the original 32-bit range includes UINT32_MAX, it shares the temporary marker used by read_indices.
 // Recover those entries from the original words as the indices are rebased into the GPU's local range.
 void rebase_indices_with_max(std::span<uint32_t> indices, const uint8_t* from, uint32_t lowest, uint32_t restart_index);

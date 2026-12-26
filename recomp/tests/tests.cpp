@@ -1,4 +1,6 @@
 // Unit tests: no game files needed. Run by ctest.
+#include <algorithm>
+#include <array>
 #include <bitset>
 #include <cstdio>
 #include <cstring>
@@ -6,6 +8,7 @@
 #include <fstream>
 #include <print>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +33,7 @@
 #include "spu_cfg.hpp"
 #include "shaders.hpp"
 #include "spu_image.hpp"
+#include "spu_lift.hpp"
 #include "syscall_names.hpp"
 #include "title.hpp"
 
@@ -74,7 +78,7 @@ void test_lift_dataflow() {
     const std::string after = lifted({0x2f830000, bl(0x10004), 0x419e0008, 0x38800001, 0x4e800020});
     CHECK(has(after, "(cr7 & 2u)") && !has(after, "k7a"));
     const std::string pc_link = lifted({0x7c0802a6, 0x48000005, 0x42000005, 0x7c6802a6, 0x7c0803a6, 0x4e800020});
-    CHECK(has(pc_link, "lr = 0x000000000001000Cull") && has(pc_link, "ctr -= 1ull"));
+    CHECK(has(pc_link, "lr = 0x1000Cull") && has(pc_link, "ctr -= 1ull"));
     // Fields set by different kinds of compare on two paths (signed, unsigned) can't be read either way.
     const std::string mixed = lifted({0x2f830000, 0x419e000c, 0x2b830005, 0x60000000, 0x419d0008, 0x38c00003, 0x4e800020});
     CHECK(has(mixed, "(cr7 & 4u)"));
@@ -118,6 +122,12 @@ void test_native_copy() {
     CHECK(l.ok);
     CHECK(l.code.find("static void fn_00010000_lifted(Cpu& c) {") != std::string::npos);
     CHECK(l.code.find("void fn_00010000(Cpu& c) {\n    if (!native_copy(c)) fn_00010000_lifted(c);\n}") != std::string::npos);
+    in.native_copy = false;
+    in.native = {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"};
+    const std::string other = lift(in).code;
+    CHECK(other.find("#include \"qilin/rt/native_unpack.hpp\"") != std::string::npos && other.find("if (!native_unpack(c)) fn_00010000_lifted(c);") != std::string::npos);
+    in.native = {};
+    in.native_copy = true;
     in.keep_pc = true;
     CHECK(lift(in).code.find("void fn_00010000(Cpu& c) {\n    c.pc = 0x00010000u;\n") != std::string::npos);
     in.keep_pc = false;
@@ -171,6 +181,49 @@ void test_native_copy() {
 // register the lifted body would leave changed is found, one that writes it first, or calls something that always
 // writes it, is not; one whose next call might be passed it unset, or whose return passes it as a result, has it in
 // `live` but not `read`.
+// The SDK's memset as the host's: every byte of the range and none beside it; what it leaves to the lifted body.
+void test_native_set() {
+    std::vector<uint8_t> memory(0x400, 0x11);
+    rt::Cpu c;
+    c.mem = memory.data();
+    for (const uint32_t to : {64u, 65u, 71u, 200u})
+        for (const uint32_t n : {0u, 1u, 7u, 8u, 9u, 63u, 130u, 511u}) {
+            std::ranges::fill(memory, uint8_t{0x11});
+            c.r[3] = 0xABCD00000000ull | to, c.r[4] = 0xFFFFFF5Aull, c.r[5] = 0x700000000ull | n;
+            CHECK(rt::native_set(c) && c.r[3] == (0xABCD00000000ull | to));
+            bool right = true;
+            for (size_t i = 0; i < memory.size(); ++i) right &= memory[i] == (i >= to && i < to + n ? 0x5A : 0x11);
+            CHECK(right);
+        }
+    const std::vector<uint8_t> before = memory;
+    c.r[3] = 0x20, c.r[5] = 100;
+    CHECK(!rt::native_set(c));
+    c.r[3] = 0xFFFFFFF0u, c.r[5] = 16;  // (it would end at 4 GiB exactly: the guest's end is 0)
+    CHECK(!rt::native_set(c) && memory == before);
+}
+
+void test_native_move() {
+    std::vector<uint8_t> memory(0x400);
+    rt::Cpu c;
+    c.mem = memory.data();
+    for (const uint32_t to : {64u, 65u, 200u, 207u})
+        for (const uint32_t from : {60u, 64u, 72u, 190u, 201u, 500u})
+            for (const uint32_t n : {0u, 1u, 8u, 33u, 130u, 400u}) {
+                for (size_t i = 0; i < memory.size(); ++i) memory[i] = static_cast<uint8_t>(i * 7 + (i >> 8));
+                const std::vector<uint8_t> before = memory;
+                c.r[3] = 0xABCD00000000ull | to, c.r[4] = 0x100000000ull | from, c.r[5] = n;
+                CHECK(rt::native_move(c) && c.r[3] == (0xABCD00000000ull | to));
+                bool right = true;
+                for (size_t i = 0; i < memory.size(); ++i) right &= memory[i] == (i >= to && i < to + n ? before[i - to + from] : before[i]);
+                CHECK(right);
+            }
+    const std::vector<uint8_t> before = memory;
+    c.r[3] = 0xFFFFFFF0u, c.r[4] = 0x40, c.r[5] = 16;  // (its end's low word is 0)
+    CHECK(!rt::native_move(c));
+    c.r[3] = 0x40, c.r[4] = 0x80, c.r[5] = 0x100000008ull;
+    CHECK(!rt::native_move(c) && memory == before);
+}
+
 void test_read_after_return() {
     const auto input = [](uint32_t at, std::vector<uint32_t> words) {
         LiftInput in;
@@ -209,6 +262,11 @@ void test_read_after_return() {
     CHECK(site(0x10300) && site(0x10300)->read.count() == 1 && site(0x10300)->read[6]);
     CHECK(site(0x10400) && site(0x10400)->read.none() && site(0x10400)->live[4] && site(0x10400)->where.find("slot 4 passed to 00020300") != std::string::npos);
     CHECK(site(0x10500) && site(0x10500)->read.none() && site(0x10500)->live[4]);  // (a tail call's return passes r3 and r4 on)
+    // Several at once: the same answers, in order; a function nobody calls has none.
+    const std::vector<ReadAfter> both = read_after_return(program, {{0x20200, watched}, {0x20000, watched}, {0x20900, watched}});
+    CHECK(both.size() == 3 && both[0].sites.size() == 1 && both[1].sites.size() == 6 && both[2].sites.empty());
+    for (size_t i = 0; i < both[1].sites.size(); ++i)
+        CHECK(both[1].sites[i].at == after.sites[i].at && both[1].sites[i].read == after.sites[i].read && both[1].sites[i].live == after.sites[i].live);
 }
 
 // ---------------------------------------------------------------- SHA-256
@@ -227,6 +285,17 @@ void test_sha256() {
     // Padding edges: the length fits in the last block, just doesn't, and exact blocks.
     CHECK(sha256_hex(pattern(55)) == "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b");
     CHECK(sha256_hex(pattern(56)) == "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27");
+    // The processor's own instructions (where it has them) against the plain rounds, over every place a block can end, and
+    // the same bytes given in pieces.
+    const std::vector<uint8_t> bytes = pattern(1000);
+    for (size_t n = 0; n <= bytes.size(); ++n) {
+        const std::span<const uint8_t> part = std::span(bytes).first(n);
+        const auto whole = sha256(part);
+        CHECK(whole == sha256_plain(part));
+        Sha256 pieces;
+        for (size_t at = 0, step = 1; at < n; at += step, step = step * 5 % 97 + 1) pieces.update(part.subspan(at, std::min(step, n - at)));
+        CHECK(pieces.finish() == whole);
+    }
 }
 
 // ---------------------------------------------------------------- the PPU decoder
@@ -588,6 +657,35 @@ void test_self() {
     CHECK(has(error(make_self(elf_file, "crt0:")), "malformed"));
     CHECK(has(error(make_self(elf_file, ":p1")), "malformed"));
     for (size_t n = 0; n < file.size(); ++n) CHECK(!Self::parse(std::span(file).first(n)));
+    {
+        // Only its headers wanted: a large file's two ends are enough, and one with its section headers elsewhere is read whole.
+        namespace fs = std::filesystem;
+        const fs::path path = fs::temp_directory_path() / "qilin-rr7-self-test.bin";
+        const auto be64 = [&](size_t at) {
+            uint64_t value = 0;
+            for (size_t i = 0; i < 8; ++i) value = value << 8 | file[at + i];
+            return value;
+        };
+        const size_t sections = static_cast<size_t>(be64(0x40)), added = size_t{1} << 20;
+        for (const size_t place : {file.size() + added, file.size() + added / 2}) {
+            Bytes large = file;
+            large.resize(file.size() + added + 4 * 64);
+            std::copy_n(file.begin() + static_cast<std::ptrdiff_t>(sections), 4 * 64, large.begin() + static_cast<std::ptrdiff_t>(place));
+            put_be64(large, 0x40, place);
+            put_be64(large, 0x18, be64(0x18) + added + 4 * 64);
+            {
+                std::ofstream out(path, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(large.data()), static_cast<std::streamsize>(large.size()));
+            }
+            const auto whole = Self::load(path), headers = Self::load(path, false);
+            CHECK(whole && headers && headers->sha256.empty() && headers->libraries.empty() && whole->libraries.size() == 3);
+            if (!whole || !headers) continue;
+            CHECK(headers->file_size == large.size() && differs_from(*headers, whole->elf).empty() && headers->segments.size() == kSegments);
+            CHECK(headers->elf.sections.size() == 4 && headers->elf.sections[1].address == kText && headers->elf.sections[3].size == whole->elf.sections[3].size);
+        }
+        std::error_code ec;
+        fs::remove(path, ec);
+    }
 
     auto stamps = parse_sdk_stamps("libm:p102002libstdc++:p102002libm:p102002libsysutil_np_matching_int_stub_03:p102002");
     CHECK(stamps && stamps->size() == 3 && (*stamps)[0].objects == 2 && (*stamps)[1].name == "libstdc++" &&
@@ -1233,6 +1331,40 @@ void test_spu_cfg() {
     CHECK(broken && broken->functions().at(0x3004).bad.size() == 1);
 }
 
+// A loop that fills memory, whose count is brought to its place by an address: made ahead by the host only where that
+// address is worked out before the count is read (spu_lift.cpp, fill_loop).
+void test_spu_fill_loop() {
+    const auto rr = [](uint32_t op, uint32_t t, uint32_t a, uint32_t b) { return op << 21 | b << 14 | a << 7 | t; };
+    const auto ri10 = [](uint32_t op, uint32_t t, uint32_t a, uint32_t i) { return op << 24 | (i & 0x3ff) << 14 | a << 7 | t; };
+    const uint32_t address = ri10(0x1c, 4, 8, 14), low = rr(0x0c1, 2, 5, 7), offset = rr(0x07b, 2, 2, 4), next = ri10(0x1d, 5, 5, 1),
+                   store = rr(0x144, 6, 2, 3), load = ri10(0x34, 2, 8, 0), turn = rr(0x1dc, 2, 2, 4), compare = rr(0x2c8, 2, 2, 5);
+    const auto lifted = [&](const std::array<uint32_t, 8>& loop) {
+        Bytes file = make_spu_elf();
+        // The code where the section headers were, and those after it.
+        constexpr uint32_t at = 0x1a0, bytes = 48, sections = at + bytes;
+        file.insert(file.begin() + at, bytes, 0);
+        put_be32(file, 24, 0x3000);  // the entry point
+        put_be32(file, 32, sections);
+        put_be32(file, 52 + 4, at), put_be32(file, 52 + 16, bytes), put_be32(file, 52 + 20, bytes);
+        put_be32(file, sections + 40 + 16, at), put_be32(file, sections + 40 + 20, bytes);
+        put_be32(file, at, 0x21u << 25 | 0xffffu << 7 | 7);  // 0x3000: ila $7,0xffff
+        for (size_t i = 0; i < loop.size(); ++i) put_be32(file, at + 4 + 4 * i, loop[i]);
+        put_be32(file, at + 36, 0x046u << 23 | 0xfff8u << 7 | 2);  // 0x3024: brhnz $2,0x3004
+        put_be32(file, at + 40, 0x35000000);                       // bi $0
+        put_be32(file, at + 44, 0x00200000);                       // lnop
+        const auto image = parse_spu_image(file, 0x10052b00);
+        if (!image) return image.error();
+        const auto cfg = SpuCfg::build(*image, file);
+        if (!cfg) return cfg.error();
+        const SpuLifted f = spu_lift(*cfg, cfg->functions().at(0x3000));
+        return f.ok ? f.code : f.why;
+    };
+    const std::string before = lifted({low, address, offset, next, store, load, turn, compare});
+    CHECK(has(before, "spu::fill_ahead("));
+    const std::string after = lifted({low, offset, next, store, load, address, turn, compare});
+    CHECK(has(after, "spu::rotqby(") && !has(after, "spu::fill_ahead("));
+}
+
 // ---------------------------------------------------------------- sound banks and films
 
 // A bank of two sounds: one of PCM, one of ATRAC3plus.
@@ -1816,11 +1948,17 @@ void test_lift_effects() {
     CHECK(effects.size() == 4);
     CHECK(effects.at(0x10200).reads == slots({3}) && effects.at(0x10200).writes == slots({5}));
     CHECK(effects.at(0x10100).reads == slots({3}) && effects.at(0x10100).writes == slots({5, kLr}));  // (bl sets LR)
-    CHECK(effects.at(0x10300).reads.all() && effects.at(0x10300).writes.all());                        // a system call: everything
+    // A system call may write everything, always writes nothing known, and reads the arguments, its number, and what a
+    // function called through a register may (here r3, which the arguments have already).
+    CHECK(effects.at(0x10300).writes.all() && effects.at(0x10300).always.none() && effects.at(0x10300).reads[3] && effects.at(0x10300).reads[10] &&
+          effects.at(0x10300).reads[11] && effects.at(0x10300).reads[1] && !effects.at(0x10300).reads[20]);
+    CHECK(effects.unknown_reads[11] && !effects.unknown_reads[0] && effects.at(0x10100).always == slots({5, kLr}));
+    // What is read after a return: the runtime's part (abi_after_return) for all; the leaf's r5 by nobody.
+    CHECK(effects.at(0x10200).after[3] && effects.at(0x10200).after[31] && !effects.at(0x10200).after[5] && !effects.at(0x10200).after[0]);
     CHECK(effects.at(0x10400).reads == slots({3}) && effects.at(0x10400).writes == slots({5, kLr}));
-    // A call to a function not among them: everything.
+    // A call to a function not among them: everything (but LR, which the call itself sets first).
     const EffectsTable alone = register_effects({input(0x10100, {0x48000101, 0x4e800020})});
-    CHECK(alone.at(0x10100).reads.all() && alone.at(0x10100).writes.all());
+    CHECK((alone.at(0x10100).reads | slots({kLr})).all() && !alone.at(0x10100).reads[kLr] && alone.at(0x10100).writes.all());
     // The caller: addi r3,r3,1; addi r4,r4,1; bl leaf; addi r6,r5,0; blr. Before the call only r3 is written back (r4
     // and LR wait for the return), after it only r5 is read again.
     LiftInput caller = input(0x10000, {0x38630001, 0x38840001, 0x480001f9, 0x38c50000, 0x4e800020});
@@ -1829,10 +1967,111 @@ void test_lift_effects() {
     CHECK(narrowed.ok && narrowed.narrowed == 1);
     CHECK(has(narrowed.code, "c.r[3] = r3;  fn_00010200(c); r5 = c.r[5]; ") && has(narrowed.code, "c.r[4] = r4;") && has(narrowed.code, "c.lr = lr;"));
     CHECK(!has(narrowed.code, "r4 = c.r[4];") || has(narrowed.code, "uint64_t r4 = c.r[4];"));
+    // At the return r5 and r6 are nobody's (the caller isn't among the program: everything is written back, r6 too).
+    CHECK(has(narrowed.code, "c.r[6] = r6;"));
+    // In the program: a register read after the call by one caller is written back at the leaf's return, one that is
+    // written first (or never read) isn't.
+    std::vector<LiftInput> whole = {
+        input(0x10200, {0x38a30001, 0x38c30002, 0x38e30003, 0x4e800020}),              // leaf: r5, r6 and r7 from r3; blr
+        input(0x10000, {0x48000201, 0x38650000, 0x38c00000, 0x7c673214, 0x4e800020}),  // bl leaf; mr r3,r5; li r6,0; add r3,r7,r6; blr
+    };
+    whole[0].called_from_outside = false;
+    const EffectsTable seen = register_effects(whole);
+    whole[0].effects = whole[1].effects = &seen;
+    const Lifted leaf = lift(whole[0]);
+    CHECK(leaf.ok && has(leaf.code, "c.r[5] = r5;") && !has(leaf.code, "c.r[6] = r6;") && has(leaf.code, "c.r[7] = r7;"));
+    // A register the callee may write or may leave (written on one path) is in the Cpu before the call if it is read
+    // after it; one it always writes isn't.
+    std::vector<LiftInput> perhaps = {
+        input(0x10200, {0x2f830000, 0x419e0008, 0x38a00001, 0x38c00001, 0x4e800020}),  // cmpwi cr7,r3,0; beq +8; li r5,1; li r6,1; blr
+        input(0x10000, {0x38a00007, 0x38c00007, 0x480001f9, 0x7c653214, 0x4e800020}),  // li r5,7; li r6,7; bl leaf; add r3,r5,r6; blr
+    };
+    const EffectsTable table = register_effects(perhaps);
+    perhaps[1].effects = &table;
+    const Lifted before = lift(perhaps[1]);
+    CHECK(before.ok && has(before.code, "c.r[5] = r5;") && !has(before.code, "c.r[6] = r6;"));
     // Without the effects (or with --registers), the call syncs everything.
     caller.effects = nullptr;
     const Lifted full = lift(caller);
     CHECK(full.ok && full.narrowed == 0 && has(full.code, "fn_00010200(c); r3 = c.r[3]; r4 = c.r[4]; r5 = c.r[5]; r6 = c.r[6]; lr = c.lr;"));
+}
+
+// The lifted text of memory accesses, rotates, loops and calls through a register.
+void test_lift_text() {
+    const auto lifted = [](std::vector<uint32_t> words) {
+        LiftInput in;
+        in.start = 0x10000;
+        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(0x10000 + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
+        in.is_function = [](uint32_t a) { return a == 0x10100; };
+        const Lifted l = lift(in);
+        CHECK(l.ok);
+        return l.code;
+    };
+    const auto has = [](const std::string& text, std::string_view what) { return text.find(what) != std::string::npos; };
+    constexpr uint32_t kBlr = 0x4e800020;
+    // A displacement apart from its base; an update form moves the base afterwards; (0) is an address of its own.
+    const std::string memory = lifted({0x80640010, 0xf821ff71, 0x94a6fffc, 0xc0240008, 0x80600010, 0x7c64282e, kBlr});
+    CHECK(has(memory, "r3 = read32(m, r4, 16);") && has(memory, "write64(m, r1, -144, r1); r1 = r1 - 144ull;"));
+    CHECK(has(memory, "write32(m, r6, -4, r5); r6 = r6 - 4ull;") && has(memory, "read32(m, r4, 8)") && has(memory, "read32(m, static_cast<uint32_t>(0x10ull))"));
+    // An address written from the register it was made of, where that is known (known_addresses).
+    const auto addi = [](uint32_t d, uint32_t a, int32_t k) { return 0x38000000u | (d << 21) | (a << 16) | (static_cast<uint32_t>(k) & 0xffffu); };
+    const auto x_form = [](uint32_t xo, uint32_t d, uint32_t a, uint32_t b) { return 0x7c000000u | (d << 21) | (a << 16) | (b << 11) | (xo << 1); };
+    const auto lwz = [](uint32_t d, uint32_t a, uint32_t k) { return 0x80000000u | (d << 21) | (a << 16) | k; };
+    const auto clrldi32 = [](uint32_t a, uint32_t s) { return 0x78000020u | (s << 21) | (a << 16); };
+    constexpr uint32_t kAdd = 266, kLwzx = 23, kLvx = 103, kStvx = 231;
+    CHECK(has(lifted({addi(9, 1, 272), clrldi32(10, 9), lwz(3, 10, 4), kBlr}), "r3 = read32(m, r1, 276);"));
+    CHECK(has(lifted({addi(0, 0, 880), x_form(kStvx, 21, 1, 0), kBlr}), "vmx::stvx(m, r1, 880, v21);"));      // li r0,880; stvx v21,r1,r0
+    CHECK(has(lifted({addi(9, 1, 40), x_form(kLvx, 0, 0, 9), kBlr}), "vmx::lvx_reg(m, static_cast<uint32_t>(r9))"));  // 40 is no multiple of 16
+    // r0 as rA is zero in an indexed access, and r0 itself in an add.
+    CHECK(has(lifted({x_form(kLwzx, 3, 0, 6), kBlr}), "r3 = read32(m, r6, 0);"));
+    const std::string sum = lifted({addi(5, 6, 8), x_form(kAdd, 0, 0, 6), clrldi32(5, 0), lwz(3, 5, 14), kBlr});  // add r0,r0,r6
+    CHECK(!has(sum, "read32(m, r6, 14)") && (has(sum, "read32(m, r0, 14)") || has(sum, "read32(m, r5, 14)")));
+    // Not where the register it was made of has changed since, nor where two ways that differ meet.
+    CHECK(has(lifted({addi(9, 4, 8), addi(4, 4, 4), lwz(3, 9, 0), kBlr}), "r3 = read32(m, r9, 0);"));
+    CHECK(has(lifted({addi(9, 4, 8), 0x2f830000, 0x419e0008, addi(9, 4, 16), lwz(3, 9, 0), kBlr}), "r3 = read32(m, r9, 0);"));  // cmpwi cr7,r3,0; beq cr7,+8
+    // A call may change any register.
+    CHECK(!has(lifted({addi(31, 4, 8), 0x480000fd, lwz(3, 31, 0), kBlr}), "read32(m, r4, 8)"));
+    // A product with a zeroed addend; not once the register is written again.
+    constexpr uint32_t kClear = 0x10000000u | (10u << 21) | (10u << 16) | (10u << 11) | 1220u;                         // vxor v10,v10,v10
+    constexpr uint32_t kProduct = 0x10000000u | (3u << 21) | (1u << 16) | (10u << 11) | (2u << 6) | 46u;               // vmaddfp v3,v1,v2,v10
+    CHECK(has(lifted({kClear, kProduct, kBlr}), "v3 = vmx::vmaddfp_zero(v1, v2);"));
+    CHECK(has(lifted({kClear, kBlr}), "v10 = vmx::zero();") && has(lifted({0x1140038c, kBlr}), "v10 = vmx::zero();"));  // vspltisw v10,0
+    CHECK(has(lifted({kClear, x_form(kLvx, 10, 0, 4), kProduct, kBlr}), "v3 = vmx::vmaddfp(v1, v2, v10);"));
+    // Rotates: a shift where nothing that came round is kept (slwi, srwi, clrlwi; sldi, srdi, clrldi), else a rotate.
+    const std::string words = lifted({0x5464103a, 0x5465f0be, 0x546604fe, 0x5467801e, 0x5468f03e, kBlr});
+    CHECK(has(words, "r4 = (r3 << 2) & 0xFFFFFFFCull;") && has(words, "r6 = r3 & 0x1FFFull;"));
+    CHECK(has(words, "r5 = (r3 >> 2) & 0x3FFFFFFFull;") || has(words, "static_cast<uint32_t>(r3) >> 2"));
+    const std::string doubles = lifted({0x786407c6, 0x78650022, 0x78660020, 0x78670000, kBlr});
+    CHECK(has(doubles, "r4 = r3 << 32;") && has(doubles, "r6 = r3 & 0xFFFFFFFFull;") && has(doubles, "r5 = r3 >> 32;"));
+    // A loop that only CTR ends is no wait for another thread: no fence. One that memory may end has it; so has one
+    // with a call in it.
+    constexpr uint32_t kMtctr = 0x7c6903a6, kLoad = 0x80a40000;
+    const std::string_view fence = "loop_fence();";
+    CHECK(!has(lifted({kMtctr, kLoad, 0x4200fffc, kBlr}), fence));                         // lwz; bdnz
+    CHECK(has(lifted({kLoad, 0x2f850000, 0x419efff8, kBlr}), fence));                      // lwz; cmpwi cr7,r5,0; beq cr7
+    CHECK(has(lifted({kMtctr, 0x480000fd, 0x4200fffc, kBlr}), fence));                     // bl; bdnz
+    CHECK(has(lifted({kMtctr, kLoad, kMtctr, 0x4200fff8, kBlr}), fence));                  // CTR set again each time
+    CHECK(has(lifted({0x4e800421, kBlr}), "call_through(c, static_cast<uint32_t>(ctr) & ~3u);"));  // bctrl
+}
+
+// Small functions copied in place of their calls (LiftInput::copies): on the caller's locals, a return going on after
+// the call, a tail call's copy returning for the caller.
+void test_lift_copies() {
+    const auto has = [](const std::string& text, std::string_view what) { return text.find(what) != std::string::npos; };
+    LiftInput in;
+    in.start = 0x10000;
+    in.is_function = [](uint32_t a) { return a == 0x10100; };
+    const auto add = [&](uint32_t at, std::vector<uint32_t> words) {
+        for (size_t i = 0; i < words.size(); ++i) in.insns.emplace_back(at + 4 * static_cast<uint32_t>(i), ppu::decode(words[i]));
+    };
+    add(0x10000, {0x38600001, 0x480000fd, 0x38840001, 0x480000f4});     // li r3,1; bl leaf; addi r4,r4,1; b leaf
+    add(kCopies, {0x2f830000, 0x4d9e0020, 0x38a30001, 0x4e800020});     // leaf: cmpwi cr7,r3,0; beqlr cr7; addi r5,r3,1; blr
+    add(kCopies + 0x14, {0x2f830000, 0x4d9e0020, 0x38a30001, 0x4e800020});
+    in.copies = {{0x10004, kCopies, 0x10100, 0x10, 0x10008}, {0x1000c, kCopies + 0x14, 0x10100, 0x10, 0}};
+    const Lifted l = lift(in);
+    CHECK(l.ok && !has(l.code, "fn_00010100"));
+    CHECK(has(l.code, "lr = 0x10008ull; goto L_80000000;") && has(l.code, "{ goto L_00010008; }") && has(l.code, "    goto L_80000014;\n"));
+    CHECK(has(l.code, "L_80000014:") && has(l.code, "return; }") && has(l.code, "c.r[5] = r5;"));
 }
 
 void test_lift_exceptions() {
@@ -1874,9 +2113,13 @@ void test_lift_exceptions() {
 
 int main(int argc, char** argv) {
     test_lift_effects();
+    test_lift_text();
+    test_lift_copies();
     test_lift_exceptions();
     test_lift_dataflow();
     test_native_copy();
+    test_native_set();
+    test_native_move();
     test_read_after_return();
     test_sha256();
     test_ppu();
@@ -1886,6 +2129,7 @@ int main(int argc, char** argv) {
     test_sfo();
     test_media();
     test_spu_cfg();
+    test_spu_fill_loop();
     test_shaders();
     test_archive();
     test_rsx_program();

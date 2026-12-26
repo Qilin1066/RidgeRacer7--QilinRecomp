@@ -32,13 +32,21 @@ bool Inputs::init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     for (VkFormat f : {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM}) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(gpu, f, &fp);
-        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         if ((fp.optimalTilingFeatures & need) != need) return *why = "no storage images of format " + std::to_string(int(f)), false;
     }
+    cache_ = cache, slots_ = slots;
+    return true;
+}
+
+// The camera's motion pass, made the first time there is a camera's reprojection to run it for.
+bool Inputs::make_pass() {
+    const VkDevice device = device_;
+    const uint32_t slots = slots_;
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    if (vkCreateSampler(device, &si, nullptr, &sampler_) != VK_SUCCESS) return *why = "vkCreateSampler", false;
+    if (vkCreateSampler(device, &si, nullptr, &sampler_) != VK_SUCCESS) return false;
     VkDescriptorSetLayoutBinding b[2]{};
     b[0].binding = 0, b[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, b[0].descriptorCount = 1;
     b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, b[0].pImmutableSamplers = &sampler_;
@@ -46,31 +54,31 @@ bool Inputs::init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = 2, sl.pBindings = b;
-    if (vkCreateDescriptorSetLayout(device, &sl, nullptr, &set_layout_) != VK_SUCCESS) return *why = "vkCreateDescriptorSetLayout", false;
+    if (vkCreateDescriptorSetLayout(device, &sl, nullptr, &set_layout_) != VK_SUCCESS) return false;
     const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pl.setLayoutCount = 1, pl.pSetLayouts = &set_layout_, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(device, &pl, nullptr, &layout_) != VK_SUCCESS) return *why = "vkCreatePipelineLayout", false;
+    if (vkCreatePipelineLayout(device, &pl, nullptr, &layout_) != VK_SUCCESS) return false;
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     mi.codeSize = sizeof kFsr3Motion, mi.pCode = kFsr3Motion;
     VkShaderModule module = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &mi, nullptr, &module) != VK_SUCCESS) return *why = "vkCreateShaderModule", false;
+    if (vkCreateShaderModule(device, &mi, nullptr, &module) != VK_SUCCESS) return false;
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT, ci.stage.module = module, ci.stage.pName = "main";
     ci.layout = layout_;
-    const VkResult made = vkCreateComputePipelines(device, cache, 1, &ci, nullptr, &pipeline_);
+    const VkResult made = vkCreateComputePipelines(device, cache_, 1, &ci, nullptr, &pipeline_);
     vkDestroyShaderModule(device, module, nullptr);
-    if (made != VK_SUCCESS) return *why = "vkCreateComputePipelines", false;
+    if (made != VK_SUCCESS) return false;
     const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, slots}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, slots}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.maxSets = slots, dp.poolSizeCount = 2, dp.pPoolSizes = sizes;
-    if (vkCreateDescriptorPool(device, &dp, nullptr, &pool_) != VK_SUCCESS) return *why = "vkCreateDescriptorPool", false;
+    if (vkCreateDescriptorPool(device, &dp, nullptr, &pool_) != VK_SUCCESS) return false;
     sets_.resize(slots);
     const std::vector<VkDescriptorSetLayout> layouts(slots, set_layout_);
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     ai.descriptorPool = pool_, ai.descriptorSetCount = slots, ai.pSetLayouts = layouts.data();
-    if (vkAllocateDescriptorSets(device, &ai, sets_.data()) != VK_SUCCESS) return *why = "vkAllocateDescriptorSets", false;
+    if (vkAllocateDescriptorSets(device, &ai, sets_.data()) != VK_SUCCESS) return false;
     return true;
 }
 
@@ -123,7 +131,7 @@ bool Inputs::needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, 
 
 bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
     drop(motion_), drop(output_);
-    if (!make(motion_, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, render_w,
+    if (!make(motion_, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, render_w,
               render_h) ||
         !make(output_, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_w,
               out_h)) {
@@ -134,8 +142,8 @@ bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render
     VkImageMemoryBarrier2 b[2]{};
     for (int i = 0; i < 2; ++i) {
         b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        b[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        b[i].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        b[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        b[i].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b[i].image = i ? output_.image : motion_.image;
@@ -149,6 +157,29 @@ bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render
 
 void Inputs::motion(VkCommandBuffer cmd, uint32_t slot, VkImageView depth, VkImageLayout depth_layout, const float* rows, float jitter_x,
                     float jitter_y) {
+    // Last frame's uses of the motion (the upscaler's reads, frame generation's, and the moved draws' writes) before this
+    // write; this write before the moved draws and the upscaler.
+    constexpr VkPipelineStageFlags2 users = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const auto barrier = [&](VkPipelineStageFlags2 from, VkAccessFlags2 src, VkPipelineStageFlags2 to, VkAccessFlags2 dst) {
+        VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        m.srcStageMask = from, m.dstStageMask = to;
+        m.srcAccessMask = src, m.dstAccessMask = dst;
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.memoryBarrierCount = 1, dep.pMemoryBarriers = &m;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    };
+    constexpr VkAccessFlags2 reads = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    if (rows && !pipeline_ && !pass_failed_) pass_failed_ = !make_pass();  // (one try)
+    if (!rows || pass_failed_) {
+        // No camera to reproject from (this game's case): no motion, a plain clear. (A pass over every pixel wrote the zeros.)
+        barrier(users, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, motion_.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+        barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, users, reads);
+        return;
+    }
+    barrier(users, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
     const VkDescriptorImageInfo images[2] = {{VK_NULL_HANDLE, depth, depth_layout}, {VK_NULL_HANDLE, motion_.view, VK_IMAGE_LAYOUT_GENERAL}};
     VkWriteDescriptorSet w[2]{};
     for (uint32_t i = 0; i < 2; ++i) {
@@ -159,26 +190,15 @@ void Inputs::motion(VkCommandBuffer cmd, uint32_t slot, VkImageView depth, VkIma
     }
     vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
     Push p{};
-    if (rows) std::memcpy(p.rows, rows, sizeof p.rows);
+    std::memcpy(p.rows, rows, sizeof p.rows);
     p.jitter[0] = jitter_x, p.jitter[1] = jitter_y;
     p.size[0] = motion_.width, p.size[1] = motion_.height;
-    p.valid = rows != nullptr;
-    // Last frame's reads of the motion (the upscaler's) before this write;
-    // this write before the upscaler's reads.
-    auto barrier = [&](VkAccessFlags2 src, VkAccessFlags2 dst) {
-        VkMemoryBarrier2 m{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        m.srcStageMask = m.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        m.srcAccessMask = src, m.dstAccessMask = dst;
-        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        dep.memoryBarrierCount = 1, dep.pMemoryBarriers = &m;
-        vkCmdPipelineBarrier2(cmd, &dep);
-    };
-    barrier(VK_ACCESS_2_SHADER_READ_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    p.valid = 1;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout_, 0, 1, &sets_[slot], 0, nullptr);
     vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
     vkCmdDispatch(cmd, (motion_.width + 7) / 8, (motion_.height + 7) / 8, 1);
-    barrier(VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+    barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, users, reads);
 }
 
 const uint32_t* object_motion_shader(size_t* bytes) {

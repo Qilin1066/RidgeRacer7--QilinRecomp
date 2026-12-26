@@ -26,6 +26,7 @@
 #include <utility>
 #include <cstring>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +44,7 @@
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
+#include "read_ahead.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
 #include "qilin/host/audio.hpp"
@@ -197,6 +199,19 @@ std::string writable(const std::filesystem::path& folder) {
     }
     return std::strerror(EEXIST);
 }
+
+// How long the start took, part by part, said in the log with the game's first picture.
+struct StartTimes {
+    using Time = std::chrono::steady_clock::time_point;
+    Time begun = std::chrono::steady_clock::now(), program, settings, window, game;
+    void say() const {
+        const auto ms = [](Time from, Time to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+        const Time now = std::chrono::steady_clock::now();
+        qilin::rt::log("the start: %.0f ms to the first picture (%.0f the program and the disc's files, %.0f the settings and saves, %.0f the window and the "
+                       "graphics device, %.0f the renderer, %.0f the game's own)",
+                       ms(begun, now), ms(begun, program), ms(program, settings), ms(settings, window), ms(window, game), ms(game, now));
+    }
+} g_start;
 
 // The file a start leaves in the data folder until the game's first picture (main, below).
 std::filesystem::path starting_file(const std::filesystem::path& folder) { return folder / "ridgeracer7.starting"; }
@@ -402,8 +417,14 @@ int main(int argc, char** argv) {
     qilin::rt::set_before_fatal([] { (void)qilin::host::settle_writes(std::chrono::seconds(3)); });
     const auto files = qilin::find_game(qilin::native_path(game_arg));
     if (!files) fatal("%s", files.error().c_str());
-    const auto elf = qilin::load_game_elf(*files);
+    // The program (read, hashed and its tables read) on a thread of its own, while this one looks over the disc's files and the
+    // fonts: the two waits for the disk side by side, each error said in the order it always was.
+    auto loading = std::async([&files] { return qilin::load_game_elf(*files); });
+    const std::string disc_problems = files->usrdir.empty() ? std::string() : qilin::check_disc_files(files->usrdir);
+    const std::filesystem::path flash_found = flash_arg ? std::filesystem::path() : qilin::find_flash(*files);
+    const auto elf = loading.get();
     if (!elf) fatal("%s", elf.error().c_str());
+    g_start.program = std::chrono::steady_clock::now();
     if (elf->sha256() != qilin::rt::kLiftedFrom) {
         // Named when known (the USA and the Japanese discs are different programs: one built from either plays only it).
         const auto named = [](std::string_view sha256) {
@@ -417,8 +438,7 @@ int main(int argc, char** argv) {
               qilin::rt::kLiftedFrom);
     }
     // The disc's data files: without one the game asks for it forever behind a black window (GitHub issue 2).
-    if (!files->usrdir.empty())
-        if (const std::string problems = qilin::check_disc_files(files->usrdir); !problems.empty()) fatal("%s", problems.c_str());
+    if (!disc_problems.empty()) fatal("%s", disc_problems.c_str());
     // The disc's description of the game: the system hands parts of it to the game.
     rr7::GameInfo info;
     info.usrdir = files->usrdir;
@@ -430,7 +450,7 @@ int main(int argc, char** argv) {
             fatal("%s doesn't hold the PS3's fonts (data/font/SCE-PS3-NR-R-JPN.TTF and SCE-PS3-NR-R-EXT.TTF). %s", flash_arg, qilin::how_to_get_fonts().c_str());
     } else {
         // Beside the game, then RPCS3's own folder, then the data folder (title.hpp's flash_candidates).
-        info.flash = qilin::find_flash(*files);
+        info.flash = flash_found;
 #if !defined(QILIN_IOS)  // (the iPad waits for them: wait_for_fonts)
         // (Said now, how to get them: the game stopped at its first text, pointing to docs/runtime.md, which a download hasn't.)
         if (info.flash.empty()) fatal("%s", qilin::how_to_get_fonts().c_str());
@@ -621,7 +641,25 @@ int main(int argc, char** argv) {
     host::Gpu::prefer(settings.gpu);
     if (!quiet && host::use_controller_db((qilin::utf8_path(data_folder) + "/").c_str()))
         qilin::rt::log("controllers: gamecontrollerdb.txt in the data folder is read");
+    g_start.settings = std::chrono::steady_clock::now();
+    // While the window and the graphics device come up, the disc's drive has nothing to do: what the start and the menus load
+    // is read into the system's file cache from here on, and later whatever the game is about to load (read_ahead.hpp).
+    // (Not sooner: the many small files looked at above would wait behind it.)
+    if (!files->usrdir.empty()) {
+        std::vector<rr7::PackOrder::Memory> parts;
+        std::vector<std::pair<uint32_t, uint32_t>> writable_parts;
+        for (const qilin::ElfSegment& s : elf->segments()) {
+            if (s.type != qilin::kPtLoad) continue;
+            if (const auto bytes = elf->bytes_at(s.address, s.file_size); !bytes.empty()) parts.push_back({static_cast<uint32_t>(s.address), bytes});
+            if ((s.flags & qilin::kPfWrite) && s.memory_size) writable_parts.emplace_back(static_cast<uint32_t>(s.address), static_cast<uint32_t>(s.memory_size));
+        }
+        if (std::FILE* const archive = qilin::open_file(files->usrdir / "RR7.DAT", "rb")) {
+            rr7::prepare_read_ahead(parts, std::move(writable_parts), archive, SDL_GetSystemRAM() <= 3072);
+            std::fclose(archive);
+        }
+    }
     host::Display display(o);
+    g_start.window = std::chrono::steady_clock::now();
     qilin::rt::log("graphics device: %s", display.device_name().c_str());
     {
         // What the GPU's driver is, and what layers Vulkan loads with the game, for a report of a start that goes wrong.
@@ -749,8 +787,12 @@ int main(int argc, char** argv) {
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
-                std::error_code ec;  // (this start got as far as a picture)
-                std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+                g_start.say();
+                // (This start got as far as a picture. Not removed here: this is the RSX's thread, with the window's lock held.)
+                qilin::host::file_worker().post([] {
+                    std::error_code ec;
+                    std::filesystem::remove(starting_file(qilin::host::user_folder()), ec);
+                });
             }
             if (save_frames.contains(n)) {
                 std::vector<uint8_t> pixels;
@@ -764,6 +806,7 @@ int main(int argc, char** argv) {
         rr7::hold_while_paused(rr7::HoldPoint::flip);
     });
     static rr7::GameInfo game_info = std::move(info);
+    g_start.game = std::chrono::steady_clock::now();
     static const qilin::Elf* program = &*elf;
     // The game's first thread, on a stack of kGuestStackBytes (this thread, the window's, runs none of its code).
     rr7::GuestThread([] {

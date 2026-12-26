@@ -1,7 +1,12 @@
 #include "rsx_state.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <unordered_map>
 
 #include "gcm.hpp"
 #include "render_state.hpp"
@@ -29,10 +34,38 @@ uint32_t surface_location(uint32_t object) {
     fatal("a surface in context object %08x, which this runtime doesn't know", object);
 }
 
-bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d) {
+namespace {
+
+// A vertex program's bytes, big-endian, from its words: one vector for the same program however often the game uploads it,
+// kept for good (one not among those translated with the game stops it at its draw, so there are only so many), so that a draw and
+// what the renderer knows of its program go by the pointer. Any thread.
+const std::vector<uint8_t>* program_bytes(std::span<const uint32_t> words) {
+    struct Program {
+        std::vector<uint32_t> words;
+        std::vector<uint8_t> bytes;
+    };
+    static std::mutex mutex;
+    static std::unordered_multimap<uint64_t, std::unique_ptr<const Program>> programs;
+    uint64_t h = words.size();
+    for (const uint32_t w : words) h = (h ^ w) * 0xff51afd7ed558ccdull, h ^= h >> 32;
+    const std::lock_guard lock(mutex);
+    const auto [first, last] = programs.equal_range(h);
+    for (auto it = first; it != last; ++it)
+        if (std::ranges::equal(it->second->words, words)) return &it->second->bytes;
+    auto program = std::make_unique<Program>();
+    program->words.assign(words.begin(), words.end());
+    program->bytes.resize(words.size() * 4);
+    for (size_t i = 0; i < words.size(); ++i) {
+        const uint32_t big = std::byteswap(words[i]);
+        std::memcpy(program->bytes.data() + 4 * i, &big, 4);
+    }
+    return &programs.emplace(h, std::move(program))->second->bytes;
+}
+
+// What of a draw is kept between draws while no method changes it (DrawState).
+void gather_kept_state(const RsxState& s, const GuestView& g, uint32_t at, DrawState& d) {
     const auto state = [&](uint32_t method) { return s[method]; };
     const auto state_float = [&](uint32_t method) { return s.as_float(method); };
-    d.logged = false;
     // The colour surface: only surface A, linear, not antialiased, in this first renderer.
     const uint32_t format = state(0x0208);
     if (((format >> 8) & 0xf) != 1) fatal("a draw to a surface of type %u (not linear), which the renderer doesn't take yet (at offset %08x)", (format >> 8) & 0xf, at);
@@ -120,6 +153,19 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         fatal("a draw with user clip plane %u's test %u, which the renderer doesn't know (at offset %08x)", plane, test, at);
     }
     if (state(0x147c)) fatal("a draw with polygon stipple, which the renderer doesn't take yet (at offset %08x)", at);
+    // Texture coordinates that go round a cylinder (SET_CYLINDRICAL_WRAP: four bits a coordinate; the game sets 0x10, the first
+    // component of TEXCOORD1, for the courses' materials whose reflection is looked up by an angle): the RSX interpolates by the
+    // short way over 1 to 0. That one is drawn so (renderer_pipelines.hpp: choose_wrap). Any other isn't, and each is said
+    // once: a triangle across that seam has the whole picture squeezed into it.
+    d.cylindrical_wrap = state(0x0238);
+    if (const uint32_t others = d.cylindrical_wrap & ~kWrapDrawn; others) {
+        static std::atomic<uint32_t> said{0};
+        if (others & ~said.fetch_or(others, std::memory_order_relaxed))
+            qilin::rt::log("the game asks for texture coordinates that wrap round a cylinder (%#x), of which %#x aren't drawn so: a texture may show a seam",
+                           d.cylindrical_wrap, others);
+    }
+    // Points' size (SET_POINT_SIZE), for draws of points (renderer_pipelines.hpp: choose_points).
+    d.point_size = state_float(0x1ee0);
     // Line stipple (SET_LINE_STIPPLE): refused by the renderer where lines are drawn (Vulkan 1.3 has none either).
     d.line_stipple = state(0x1db4) != 0;
     // The alpha test (SET_ALPHA_FUNC: OpenGL's NEVER 0x200 to ALWAYS 0x207, bit 0 less, bit 1 equal, bit 2 greater; SET_ALPHA_REF):
@@ -133,100 +179,6 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
         d.alpha_test = Draw::kAlphaTestOff;
     }
     if (state(0x173c)) fatal("a draw with a base vertex index, which the renderer doesn't take yet (at offset %08x)", at);
-    d.primitive = s.primitive, d.first = first, d.count = count;
-    d.indexed = d.restarts = false;
-    if (indexed) {
-        // The indices (SET_INDEX_ARRAY_ADDRESS, and INDEX_ARRAY_DMA: location in bit 0, type in bits 4 to 7, 0 32-bit and 1
-        // 16-bit), big-endian, from `first`: the vertices fetched are the range they use, and the indices rebased to it.
-        const uint32_t dma = state(0x1820), type = (dma >> 4) & 0xf;
-        if (type > 1 || (dma & ~0xf1u)) fatal("an index array of format %08x, which the renderer doesn't take yet (at offset %08x)", dma, at);
-        // Primitive restart (SET_RESTART_INDEX_ENABLE, RESTART_INDEX): the index that ends a primitive and starts the next,
-        // marked in the list as kRestart for the renderer.
-        const bool restart = state(0x1dac) != 0;
-        const uint32_t restart_index = state(0x1db0);
-        const uint32_t size = type ? 2 : 4;
-        const uint32_t array = guest_address(g, dma & 1, state(0x181c), "an index array");
-        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
-        if (uint64_t{array} + (uint64_t{first} + count) * size > (uint64_t{1} << 32))
-            fatal("an index array of %u indices from %u at %08x, past the end of memory (at offset %08x)", count, first, array, at);
-        const uint32_t base = array + first * size;
-        d.indices.resize(count);
-        uint32_t* out = d.indices.data();
-        // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
-        // vector code of. As loops with branches, a race's indices were a third of the draws' gathering.)
-        const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart, restart_index);
-        if (range.lowest > range.highest) return false;  // (nothing but restarts)
-        const uint32_t lowest = range.lowest, highest = range.highest;
-        // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
-        if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
-            fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, at);
-        d.restarts = range.restarts;
-        if (lowest != 0) {
-            if (!d.restarts)
-                for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
-            else if (highest == kRestart)
-                rebase_indices_with_max(d.indices, g.memory + base, lowest, restart_index);
-            else
-                for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
-        }
-        d.first = lowest, d.count = highest - lowest + 1;
-        d.indexed = true;
-    } else {
-        d.indices.clear();
-    }
-    const uint32_t vertex_base = state(0x1738);
-    std::memcpy(d.attribute_format.data(), &s.state[0x1740 / 4],
-                d.attribute_format.size() * sizeof(uint32_t));
-    for (uint32_t a = 0; a < d.attribute_format.size(); ++a) {
-        if ((d.attribute_format[a] >> 4) & 0xf) {
-            const uint32_t offset = state(0x1680 + 4 * a);
-            d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + vertex_base, "a vertex array");
-        } else {
-            d.attribute_address[a] = 0;
-        }
-    }
-    d.vertex_constants = s.constants.data(), d.constants_version = s.constants_version;
-    // The vertex program: from its start to the instruction marked last, as big-endian bytes (made again only when the
-    // start or the programs' memory has changed since the last draw).
-    {
-        const uint32_t start = state(0x1ea0);
-        if (start >= 512) fatal("a vertex program started at slot %u, past the 512", start);
-        if (start != s.made_start || s.program_version != s.made_version) {
-            uint32_t last = start;
-            while (last < 512 && !(s.program[4 * last + 3] & 1)) ++last;
-            if (last == 512) fatal("the vertex program from slot %u has no last instruction", start);
-            auto program = std::make_shared<std::vector<uint8_t>>(size_t{last - start + 1} * 16);
-            for (size_t w = 0; w < program->size() / 4; ++w) {
-                const uint32_t big = std::byteswap(s.program[4 * start + w]);
-                std::memcpy(program->data() + 4 * w, &big, 4);
-            }
-            s.made_program = std::move(program);
-            s.made_start = start, s.made_version = s.program_version;
-            s.made_end_word = 4 * (last + 1);
-        }
-        if (d.vertex_program != s.made_program) d.vertex_program = s.made_program;
-    }
-    // The fragment program: from its address to the instruction marked as the end, with its inline constants.
-    {
-        const uint32_t program = state(0x08e4);
-        const uint32_t location = program & 3;
-        if (location != 1 && location != 2) fatal("a fragment program in location %u (at offset %08x)", location, at);
-        const uint32_t address = guest_address(g, location == 1 ? 0 : 1, program & ~3u, "a fragment program");
-        // (Its length found first, then copied at once.)
-        uint32_t offset = 0;
-        for (;;) {
-            // (Each instruction, and the constants after it, inside the 4 GiB: one running off the end was read past it.)
-            if (uint64_t{address} + offset + 16 > (uint64_t{1} << 32))
-                fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
-            const uint8_t* p = g.memory + address + offset;
-            offset += fragment_has_inline_constant(p) ? 32 : 16;
-            if (p[1] & 1) break;
-            if (offset > 0x10000) fatal("the fragment program at %08x has no end in 64 KiB", address);
-        }
-        if (uint64_t{address} + offset > (uint64_t{1} << 32))
-            fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
-        d.fragment_program.assign(g.memory + address, g.memory + address + offset);
-    }
     // The viewport and the window.
     for (unsigned i = 0; i < 4; ++i) d.viewport_offset[i] = state_float(0x0a20 + 4 * i), d.viewport_scale[i] = state_float(0x0a30 + 4 * i);
     d.clip_min = state_float(0x0394), d.clip_max = state_float(0x0398);
@@ -247,25 +199,182 @@ bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count
     d.blend_color = state(0x031c), d.blend_color2 = state(0x037c);
     d.blend_enable_mrt = state(0x036c), d.color_mask_mrt = state(0x0370);
     d.cull = state(0x183c) != 0;
+    d.cull_face = state(0x1830), d.front_face = state(0x1834);
+}
+
+// The texture units of `units`, a bit each (DrawTextures).
+void gather_textures(const RsxState& s, const GuestView& g, uint32_t units, DrawTextures& d) {
     // The enabled texture units and where their texels are (location 1: RSX memory, 2: main memory).
-    for (uint32_t u = 0; u < 16; ++u) {
+    for (; units; units &= units - 1) {
+        const auto u = static_cast<uint32_t>(std::countr_zero(units));
         TextureUnit& t = d.textures[u];
         const uint32_t base = 0x1a00 + 32 * u;
-        const uint32_t control = state(base + 0xc);
+        const uint32_t control = s[base + 0xc];
         if (!(control >> 31)) {
-            t = {};
+            // (Cleared already in most draws: not written again, so that a draw handed to another thread moves less.)
+            if (t.control0 | t.address | t.format) t = {};
             continue;
         }
         // The eight consecutive hardware registers have the same order in TextureUnit.
         static_assert(offsetof(TextureUnit, border) - offsetof(TextureUnit, offset) == 7 * sizeof(uint32_t));
         std::memcpy(reinterpret_cast<std::byte*>(&t) + offsetof(TextureUnit, offset), &s.state[base / 4], 8 * sizeof(uint32_t));
-        t.control3 = state(0x1840 + 4 * u);
+        t.control3 = s[0x1840 + 4 * u];
         // (Units the program doesn't sample may be enabled with no texture at all: the renderer checks those it reads.)
         const uint32_t location = t.format & 3;
         t.address = (location == 1 || location == 2) ? guest_address(g, location == 1 ? 0 : 1, t.offset, "a texture") : 0;
     }
-    d.cull_face = state(0x1830), d.front_face = state(0x1834);
+}
+
+}  // namespace
+
+void gather_state(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d) {
+    const auto state = [&](uint32_t method) { return s[method]; };
+    d.logged = false;
+    // What follows from state left as it was at the draw before is left so (most of the draws of a race's frame change none
+    // of it): only what the methods have changed since is gathered.
+    if (const uint32_t changed = std::exchange(s.changed, 0)) {
+        if (changed & kChangesState) s.state_version = next_draw_version();
+        if (changed & kChangesFormats) s.formats_version = next_draw_version();
+        if (changed & kChangesTextures) s.textures_before = std::exchange(s.textures_version, next_draw_version()), s.textures_since = changed & kChangesTextures;
+    }
+    if (d.state_version != s.state_version) d.state_version = s.state_version, gather_kept_state(s, g, at, d);
+    d.textures_changed = 0;
+    if (d.textures_version != s.textures_version) {
+        d.textures_changed = d.textures_version == s.textures_before ? s.textures_since : kChangesTextures;
+        d.textures_version = s.textures_version;
+        gather_textures(s, g, d.textures_changed, d);
+    }
+    if (d.formats_version != s.formats_version) {
+        d.formats_version = s.formats_version;
+        std::memcpy(d.attribute_format.data(), &s.state[0x1740 / 4], d.attribute_format.size() * sizeof(uint32_t));
+    }
+    d.primitive = s.primitive, d.first = first, d.count = count, d.at = at;
+    d.indexed = d.restarts = false;
+    d.index_array = {}, d.index_source = {}, d.kept_indices = nullptr;
+    if (indexed) {
+        // The index array (SET_INDEX_ARRAY_ADDRESS, and INDEX_ARRAY_DMA: location in bit 0, type in bits 4 to 7, 0 32-bit and 1
+        // 16-bit), from `first`: read in read_draw.
+        const uint32_t dma = state(0x1820), type = (dma >> 4) & 0xf;
+        if (type > 1 || (dma & ~0xf1u)) fatal("an index array of format %08x, which the renderer doesn't take yet (at offset %08x)", dma, at);
+        // Primitive restart (SET_RESTART_INDEX_ENABLE, RESTART_INDEX): the index that ends a primitive and starts the next,
+        // marked in the list as kRestart for the renderer.
+        const bool restart = state(0x1dac) != 0;
+        const uint32_t size = type ? 2 : 4;
+        const uint32_t array = guest_address(g, dma & 1, state(0x181c), "an index array");
+        // (Inside the 4 GiB of guest memory: past its end, the host read outside it and crashed with nothing said.)
+        if (uint64_t{array} + (uint64_t{first} + count) * size > (uint64_t{1} << 32))
+            fatal("an index array of %u indices from %u at %08x, past the end of memory (at offset %08x)", count, first, array, at);
+        d.indexed = true;
+        d.index_source = {array + first * size, count, size, s.primitive, restart, restart ? state(0x1db0) : 0};
+    }
+    const uint32_t vertex_base = state(0x1738);
+    for (uint32_t a = 0; a < d.attribute_format.size(); ++a) {
+        if ((d.attribute_format[a] >> 4) & 0xf) {
+            const uint32_t offset = state(0x1680 + 4 * a);
+            d.attribute_address[a] = guest_address(g, offset >> 31, (offset & 0x7fffffffu) + vertex_base, "a vertex array");
+        } else {
+            d.attribute_address[a] = 0;
+        }
+    }
+    d.vertex_constants = s.constants.data(), d.constants_version = s.constants_version;
+    d.constants_before = std::exchange(s.constants_gathered, s.constants_version);
+    d.constants_runs = std::exchange(s.constants_written_runs, 0);
+    for (uint32_t i = 0; i < d.constants_runs; ++i) d.constants_changed[i] = s.constants_written[i];
+    // The vertex program: from its start to the instruction marked last, as big-endian bytes (made again only when the
+    // start or the programs' memory has changed since the last draw).
+    {
+        const uint32_t start = state(0x1ea0);
+        if (start >= 512) fatal("a vertex program started at slot %u, past the 512", start);
+        if (start != s.made_start || s.program_version != s.made_version) {
+            static_assert(std::tuple_size_v<decltype(s.made_before)> == size_t{1} << 5);
+            RsxState::MadeProgram& made = s.made_before[start * 0x9e3779b1u >> 27];
+            if (!made.program || made.start != start) {
+                uint32_t last = start;
+                while (last < 512 && !(s.program[4 * last + 3] & 1)) ++last;
+                if (last == 512) fatal("the vertex program from slot %u has no last instruction", start);
+                made = {start, 4 * (last + 1), program_bytes({s.program.data() + size_t{4} * start, size_t{4} * (last + 1 - start)})};
+            }
+            s.made_program = made.program;
+            s.made_start = start, s.made_version = s.program_version;
+            s.made_end_word = made.end_word;
+        }
+        d.vertex_program = s.made_program;
+    }
+    // The fragment program's place (read in read_draw).
+    {
+        const uint32_t program = state(0x08e4);
+        const uint32_t location = program & 3;
+        if (location != 1 && location != 2) fatal("a fragment program in location %u (at offset %08x)", location, at);
+        d.fragment_address = guest_address(g, location == 1 ? 0 : 1, program & ~3u, "a fragment program");
+    }
+}
+
+uint32_t fragment_program_length(const uint8_t* memory, uint32_t address, uint32_t at) {
+    for (uint32_t offset = 0;;) {
+        // (Each instruction, and the constants after it, inside the 4 GiB: one running off the end was read past it.)
+        if (uint64_t{address} + offset + 16 > (uint64_t{1} << 32))
+            fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
+        const uint8_t* p = memory + address + offset;
+        offset += fragment_has_inline_constant(p) ? 32 : 16;
+        if (p[1] & 1) {
+            if (uint64_t{address} + offset > (uint64_t{1} << 32))
+                fatal("the fragment program at %08x runs past the end of memory (at offset %08x)", address, at);
+            return offset;
+        }
+        if (offset > 0x10000) fatal("the fragment program at %08x has no end in 64 KiB", address);
+    }
+}
+
+bool read_draw(const GuestView& g, Draw& d) {
+    if (d.indexed) {
+        // The indices, big-endian: the vertices fetched are the range they use, and the indices rebased to it.
+        const auto& [base, count, size, primitive, restart, restart_index] = d.index_source;
+        // (A list the renderer has kept, its bytes unchanged: not read again. Flat shading makes another list of them.)
+        KeptIndicesFound kept;
+        if (g.kept_indices && !d.flat) {
+            d.index_array = d.index_source;
+            g.kept_indices(d.index_array, kept);
+        }
+        if (kept.list) {
+            d.indices.clear();
+            d.kept_indices = kept.list, d.restarts = kept.restarts;
+            d.first = kept.lowest, d.count = kept.vertices;
+        } else {
+            d.indices.resize(count);
+            uint32_t* out = d.indices.data();
+            // (Read, restarts marked and the range found in one pass of vector code, then rebased in a loop the compiler makes
+            // vector code of. As loops with branches, a race's indices were a third of the draws' gathering.)
+            const IndexRange range = read_indices(out, g.memory + base, count, size == 2, restart != 0, restart_index);
+            if (range.lowest > range.highest) return false;  // (nothing but restarts)
+            const uint32_t lowest = range.lowest, highest = range.highest;
+            // (An index of FFFFFFFF from 0 made a count of 0 that the draw still reached past.)
+            if (uint64_t{highest} - lowest + 1 > (uint64_t{1} << 24))
+                fatal("a draw whose indices span %u to %u, more vertices than the RSX draws (at offset %08x)", lowest, highest, d.at);
+            d.restarts = range.restarts;
+            if (lowest != 0) {
+                if (!d.restarts)
+                    for (uint32_t i = 0; i < count; ++i) out[i] -= lowest;
+                else if (highest == kRestart)
+                    rebase_indices_with_max(d.indices, g.memory + base, lowest, restart_index);
+                else
+                    for (uint32_t i = 0; i < count; ++i) out[i] = out[i] == kRestart ? kRestart : out[i] - lowest;
+            }
+            d.first = lowest, d.count = highest - lowest + 1;
+        }
+    } else {
+        d.indices.clear();
+    }
+    if (g.fragment_in_place) d.fragment_program.clear();
+    else {
+        const uint8_t* const program = g.memory + d.fragment_address;
+        d.fragment_program.assign(program, program + fragment_program_length(g.memory, d.fragment_address, d.at));
+    }
     return true;
+}
+
+bool gather_draw(RsxState& s, const GuestView& g, uint32_t first, uint32_t count, bool indexed, uint32_t at, Draw& d) {
+    gather_state(s, g, first, count, indexed, at, d);
+    return read_draw(g, d);
 }
 
 }  // namespace rr7

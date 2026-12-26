@@ -44,6 +44,10 @@ struct SpuImage {
     const SpuSection* section(std::string_view section_name) const;
 };
 
+// Whether a section holds constants: loaded, neither code nor writable, and in a segment that isn't writable. The lifter
+// takes a load from one as the value in the file (SpuCfg::constant), and the runtime refuses a transfer over one.
+bool spu_constant_section(const SpuImage& image, const SpuSection& section);
+
 // One image from the bytes of an ELF file (`file` may run past its end).
 std::expected<SpuImage, std::string> parse_spu_image(std::span<const uint8_t> file, uint32_t address);
 

@@ -4,7 +4,7 @@
 // hooks), check what a thread is started with: its program's segments in a local store that is otherwise all zeroes
 // (also when the store was used before, and dirtied, by an earlier thread), its arguments, the SPURS kernel's data; and
 // what it can do: memory transfers (single and by list), the atomic line pair, the mailboxes, ending. `spu_test tasks`
-// starts tasks one after another and many at once; `spu_test group` runs a thread group twice; `spu_test bench` reports
+// starts tasks one after another, many at once and from tasks; `spu_test group` runs a thread group twice; `spu_test bench` reports
 // what a task's start and end cost.
 #include <algorithm>
 #include <atomic>
@@ -23,6 +23,20 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <csignal>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #include "events.hpp"
 #include "kernel.hpp"
@@ -103,11 +117,15 @@ std::vector<uint8_t> make_program(std::string_view name) {
 }
 
 // Where things are in the stand-in guest memory.
-constexpr uint32_t kTaskProgram = 0x40000, kGroupProgram = 0x80000;
+constexpr uint32_t kTaskProgram = 0x40000, kGroupProgram = 0x80000, kChainProgram = 0x90000, kSparseProgram = 0xA0000;
 constexpr uint32_t kSource = 0x8000, kTarget = 0x9000, kLine = 0xA000, kListTarget = 0xB000, kSpurs = 0xC000, kTaskset = 0xC100;
 
 uint32_t rdch(Spu& s, uint32_t channel) { return s.hooks->read_channel(s, channel, 0x3000); }
-void wrch(Spu& s, uint32_t channel, uint32_t value) { s.hooks->write_channel(s, channel, value, 0x3000); }
+// (As lifted code does it: a transfer's parts are fields.)
+void wrch(Spu& s, uint32_t channel, uint32_t value) {
+    if (qilin::rt::spu::transfer_part(channel)) s.transfer[channel - 16] = value;
+    else s.hooks->write_channel(s, channel, value, 0x3000);
+}
 void dma(Spu& s, uint32_t ls, uint32_t ea, uint32_t size, uint32_t command) {
     wrch(s, 16, ls), wrch(s, 17, 0), wrch(s, 18, ea), wrch(s, 19, size), wrch(s, 20, 1), wrch(s, 21, command);
 }
@@ -177,6 +195,38 @@ void task_program(Spu& s, uint32_t target, uint32_t) {
     check(false, "a task goes on after the kernel's call to end it");
 }
 
+// A task that writes one place, by $3's first word, and a transfer's worth of another: its memory is all zeroes but for its
+// program, whatever those before it wrote (LocalStore, in spu.cpp, has blocks that are read-only until written).
+void sparse_program(Spu& s, uint32_t, uint32_t) {
+    check(fresh(s), "a task's local store holds its program and zeroes, whichever parts the last wrote");
+    const uint32_t at = s.r[3].w[0];
+    s.ls[ls_index(at)] = 0x77;
+    dma(s, at ^ 0x20000, kSource, 128, 0x40);
+    check(s.ls[ls_index(at)] == 0x77 && same(s.ls, at ^ 0x20000, memory.data() + kSource, 128), "a write to a part of a local store no task had written");
+    s.r[3] = {{0, 0, 0, 0}};
+    s.hooks->native_call(s, 0x2e00, 0x3100);
+}
+
+// Tasks that start tasks, as the effects' do: $3 holds how many more there are to start, one by the other, and what this
+// one does once it has started its own. Each notes the host thread it ran on, by the number left.
+enum class Then : uint32_t { end, transfer, count };  // (all but the first until the one it started is under way)
+constexpr uint32_t kLongestChain = 16;
+std::array<std::atomic<std::thread::id>, kLongestChain + 1> chain_hosts{};
+void chain_program(Spu& s, uint32_t, uint32_t) {
+    const uint32_t left = s.r[3].w[0];
+    const Then then{s.r[3].w[1]};
+    chain_hosts[left] = std::this_thread::get_id();
+    if (left) {
+        rr7::start_spu_task({.image = kChainProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = left - 1, .r3 = {left - 1, s.r[3].w[1], 0, 0}});
+        const auto started = [&] { return chain_hosts[left - 1].load() != std::thread::id{}; };
+        while (then == Then::transfer && !started()) dma(s, 0x9000, kLine, 128, 0xD0);
+        while (then == Then::count && !started()) s.hooks->channel_count(s, 29, 0x3100);
+        if (then == Then::end) check(!started(), "a task's successor waits for it to end");
+    }
+    s.r[3] = {{0, 0, 0, 0}};
+    s.hooks->native_call(s, 0x2e00, 0x3100);
+}
+
 // The group's thread: takes a word from its mailbox and ends with it plus one, after dirtying its memory: the first time
 // as the thread's exit, the second as the group's.
 struct MailboxTest {
@@ -208,7 +258,9 @@ void group_program(Spu& s, uint32_t, uint32_t) {
 
 const qilin::rt::LiftedSpuProgram programs[] = {
     {kTaskProgram, 0, kCodeAt, task_program},
+    {kChainProgram, 0, kCodeAt, chain_program},
     {kGroupProgram, 0, kCodeAt, group_program},
+    {kSparseProgram, 0, kCodeAt, sparse_program},
 };
 
 // SPURS's side: tasks' ends counted.
@@ -229,6 +281,18 @@ rr7::SpuTaskSetup setup(uint32_t id) {
 }
 
 void tasks() {
+    // First of all, each a block further on, and across two at the end.
+    for (uint32_t i = 0; i < 12; ++i) {
+        const uint32_t at = i < 10 ? 0x8000 + i * 0x4000 : 0x13fc0;
+        rr7::start_spu_task({.image = kSparseProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = i, .r3 = {at, 0, 0, 0}});
+        wait_exits(i + 1);
+    }
+    for (uint32_t i = 0; i < 12; ++i) rr7::start_spu_task({.image = kSparseProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = i, .r3 = {0x8000 + i * 0x4000, 0, 0, 0}});
+    wait_exits(24);
+    {
+        const std::lock_guard lock(exits_mutex);
+        exits = 0;
+    }
     rr7::forbid_spu_transfers(kSource + 0x40, 0x10, "fixture state");
     auto invalid = setup(0);
     invalid.image = 0x30000;
@@ -250,6 +314,15 @@ void tasks() {
     for (uint32_t i = 0; i < 24; ++i) rr7::start_spu_task(setup(i));
     wait_exits(64);
     check(be32(memory.data() + kLine) == 64, "every task's atomic increment counted once");
+    // Each started by the one before: on its host thread, if that one ends; on another, if it could be waiting for it.
+    uint32_t ended = 64;
+    for (const Then then : {Then::end, Then::transfer, Then::count}) {
+        for (auto& host : chain_hosts) host = std::thread::id{};
+        rr7::start_spu_task({.image = kChainProgram, .spurs = kSpurs, .taskset = kTaskset, .workload = 2, .id = 0, .r3 = {kLongestChain, static_cast<uint32_t>(then), 0, 0}});
+        wait_exits(ended += kLongestChain + 1);
+        for (uint32_t i = 0; i < kLongestChain; ++i)
+            check((chain_hosts[i].load() == chain_hosts[i + 1].load()) == (then == Then::end), "a task's successor has its host thread if it ends, another if it waits");
+    }
 }
 
 void syscall(uint32_t number, Cpu& c) {
@@ -468,6 +541,35 @@ void log(const char*, ...) {}
 }
 }  // namespace qilin::rt
 
+namespace rr7 {
+bool faults_handled() { return true; }
+uint32_t guest_page_size() {
+#if defined(_WIN32)
+    return 0x1000;
+#else
+    return static_cast<uint32_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+}  // namespace rr7
+
+// As fault.cpp's handlers do: a write to a read-only part of a local store is made again once the part is opened.
+static void handle_faults() {
+#if defined(_WIN32)
+    AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS* info) -> LONG {
+        const EXCEPTION_RECORD& record = *info->ExceptionRecord;
+        const bool write = record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[0] == 1;
+        return write && rr7::spu_store_fault(static_cast<uintptr_t>(record.ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    });
+#else
+    struct sigaction action {};
+    action.sa_sigaction = [](int signal, siginfo_t* info, void*) {
+        if (!rr7::spu_store_fault(reinterpret_cast<uintptr_t>(info->si_addr))) std::signal(signal, SIG_DFL);
+    };
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGSEGV, &action, nullptr), sigaction(SIGBUS, &action, nullptr);
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) {
         std::fputs("spu_test tasks | group | bench\n", stderr);
@@ -476,6 +578,9 @@ int main(int argc, char** argv) {
     const auto place = [](uint32_t at, const std::vector<uint8_t>& program) { std::memcpy(memory.data() + at, program.data(), program.size()); };
     place(kTaskProgram, make_program("Task_r.elf"));
     place(kGroupProgram, make_program("Group_r.elf"));
+    place(kChainProgram, make_program("Chain_r.elf"));
+    place(kSparseProgram, make_program("Sparse_r.elf"));
+    handle_faults();
     for (uint32_t i = 0; i < 0x100; ++i) memory[kSource + i] = static_cast<uint8_t>(i * 7 + 3);
     const std::string mode = argv[1];
     if (mode == "tasks") tasks();

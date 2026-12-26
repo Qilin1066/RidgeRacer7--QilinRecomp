@@ -7,6 +7,8 @@
 // does around branches and calls (its registers in locals, and their
 // preferred words' own). (The switch is tested by the game's own programs
 // running.)
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -71,6 +73,10 @@ uint32_t rr(uint32_t opcode, unsigned rt, unsigned ra, unsigned rb) { return (op
 
 // How many float runs' programs (make_float_run).
 constexpr int kFloatRuns = 200;
+// How many programs that fill memory (make_fill), and those that nearly do.
+constexpr int kFills = 40;
+// How many that are a memset or a memcpy by quadwords (make_block), and those that nearly are.
+constexpr int kBlocks = 60;
 
 // Registers the programs keep for themselves: the link register, the stack pointer, the loop's counter.
 constexpr unsigned kCounter = 127;
@@ -106,6 +112,31 @@ Made make_program(std::mt19937& rng) {
         for (unsigned i = 0; i < n; ++i) w.push_back(random_insn(rng));
     };
     const auto any = [&] { return 2 + static_cast<unsigned>(rng() % 125); };  // (not a kept register)
+    // Double-precision instructions among a few registers, so that each other's results feed them and are overwritten, with
+    // other instructions between: the lifter puts them into groups (DoubleGroup).
+    const auto doubles = [&](unsigned n) {
+        const auto few = [&] { return 10u + static_cast<unsigned>(rng() % 6); };
+        static constexpr spu::Op kOps[] = {spu::Op::dfa, spu::Op::dfs, spu::Op::dfm, spu::Op::dfm, spu::Op::fesd, spu::Op::frds};
+        for (unsigned i = 0; i < n; ++i) {
+            const spu::Spec& s = spu::spec(kOps[rng() % 6]);
+            const bool two = s.form == spu::Form::rr;
+            w.push_back((static_cast<uint32_t>(s.opcode) << (32 - s.bits)) | (two ? few() << 14 : 0u) | (few() << 7) | few());
+            if (rng() % 3 == 0) w.push_back(random_insn(rng));
+            if (rng() % 6 == 0) w.push_back(rr(0x0c0, few(), few(), few()));  // a
+        }
+    };
+    // An element put into a quadword by a mask of its place (cbd and its like, then shufb), and a shuffle by a constant.
+    const auto shuffles = [&] {
+        const unsigned mask = any(), copy = any(), control = any();
+        w.push_back(rr(0x1f4 + rng() % 4, mask, any(), rng() % 128));                    // cbd, chd, cwd, cdd
+        if (rng() % 2) w.push_back(random_insn(rng));
+        w.push_back(ri10(0x04, copy, mask, 0));                                             // ori copy, mask, 0
+        w.push_back((0xbu << 28) | (any() << 21) | (any() << 14) | (any() << 7) | copy);  // shufb
+        w.push_back(ri16(0x082, control, rng() & (rng() % 3 ? 0x1f1fu : 0xffffu)));       // ilhu
+        w.push_back(ri16(0x0c1, control, rng() & (rng() % 3 ? 0x1f1fu : 0xffffu)));       // iohl
+        if (rng() % 2) w.push_back(ri10(0x1c, control, control, rng() % 5));                // ai
+        w.push_back((0xbu << 28) | (any() << 21) | (any() << 14) | (any() << 7) | control);
+    };
     static constexpr uint32_t kConditional[] = {0x040, 0x042, 0x044, 0x046};  // brz brnz brhz brhnz
     static constexpr uint32_t kReturns[] = {0x128, 0x129, 0x12a, 0x12b};      // biz binz bihz bihnz
     w.push_back(ri16(0x081, kCounter, 1 + rng() % 3));  // il $127, 1..3
@@ -130,15 +161,21 @@ Made make_program(std::mt19937& rng) {
     const uint32_t skip = pc();
     w[skip_at] = branch_rt(kConditional[rng() % 4], tested, 0x3000u + 4 * static_cast<uint32_t>(skip_at), skip);
     w.push_back(ri16(0x0c1, constant, rng()));  // iohl, after the label
+    doubles(3 + rng() % 8);
+    shuffles();
     const size_t call_at = w.size();
     w.push_back(0);  // brsl $0 to the second function, filled in below
     block(2 + rng() % 6);
     w.push_back(ri10(0x1c, kCounter, kCounter, 0x3ff));                               // ai $127,$127,-1
     w.push_back(branch_rt(0x042, kCounter, pc(), loop));                               // brnz $127, loop
+    // (Most registers then set, so that what the call left in them is read by nothing: the lifter shares less around it.)
+    for (unsigned r = 2; r < kCounter; ++r)
+        if (rng() % 3) w.push_back(ri16(0x081, r, rng()));                               // il
     w.push_back(indirect(0x1a8, 0, 0));                                                // bi $0
     const uint32_t second = pc();
     w[call_at] = branch_rt(0x066, 0, 0x3000u + 4 * static_cast<uint32_t>(call_at), second);
     block(1 + rng() % 3);
+    doubles(2 + rng() % 5);
     // The way SPU code reads its own address: a branch and link to the next instruction (which starts a function of its
     // own to the control-flow pass), run on into once, not called.
     w.push_back(branch_rt(0x066, 126, pc(), pc() + 4));  // brsl $126, .+4
@@ -191,6 +228,84 @@ Made make_float_run(std::mt19937& rng, bool fused) {
     for (unsigned i = 0, n = 4 + static_cast<unsigned>(rng() % 7); i < n; ++i) w.push_back(rng() % 2 ? float_op() : other());
     burst();
     w.push_back(indirect(0x1a8, 0, 0));  // bi $0
+    return {w};
+}
+
+// A program that fills memory with one quadword, as the effects' do, which the lifter gives a host's fill (spu_lift.cpp,
+// fill_loop): in any registers, the count at an address of its own or an immediate from one, now and then in the memory
+// filled. `other`: a loop that is not quite one, which must stay as it is.
+Made make_fill(std::mt19937& rng, bool other) {
+    std::vector<uint32_t> w;
+    const auto pc = [&] { return 0x3000u + 4 * static_cast<uint32_t>(w.size()); };
+    std::array<unsigned, 9> r{};
+    for (size_t i = 0; i < r.size(); ++i)
+        do r[i] = 2 + static_cast<unsigned>(rng() % 125);
+        while (std::find(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(i), r[i]) != r.begin() + static_cast<std::ptrdiff_t>(i));
+    const auto [to, i, value, base, turn, offset, count, low, mask] = r;
+    const uint32_t first = rng() % 4, wrong = other ? rng() % 3 : 3, at = 0x4000 + 2 * (rng() % 8), immediate = rng() % 4;
+    const uint32_t from = rng() % 4 ? 0x5000 + (rng() % 0x100) * 16 : 0x4000 + 16 * immediate - 16 * (rng() % 40), limit = rng() % 8 ? rng() % 400 : rng() % 4;
+    w.push_back(ri16(0x081, value, rng() % 2 ? 0xffff : rng() % 500));  // il (its halfwords end the loop if they become the count)
+    w.push_back(ri16(0x081, base, at));
+    w.push_back(ri16(0x083, count, limit));                               // ilh: the count in every halfword
+    w.push_back(ri10(0x24, count, base, immediate));                      // stqd count, k(base)
+    w.push_back(ri16(0x083, i, first)), w.push_back(ri16(0x081, to, from)), w.push_back((0x21u << 25) | (0xffffu << 7) | mask);  // ilh, il, ila
+    const bool within = rng() % 2;
+    if (!within) w.push_back(ri10(0x1c, turn, base, 14));                 // ai turn, base, 14
+    const uint32_t loop = pc();
+    if (within) w.push_back(ri10(0x1c, turn, base, 14));
+    w.push_back(rr(0x0c1, low, i, mask));                                 // and low, i, mask
+    const bool early = rng() % 2;
+    if (early) w.push_back(ri10(0x1d, i, i, wrong == 0 ? 2 : 1));         // ahi i, i, 1
+    w.push_back(rr(0x07b, offset, low, wrong == 1 ? 5 : 4));              // shli offset, low, 4
+    if (rng() % 2) w.push_back(0x40200000u);                              // nop
+    w.push_back(rng() % 2 ? rr(0x144, value, offset, to) : rr(0x144, value, to, offset));  // stqx
+    if (!early) w.push_back(ri10(0x1d, i, i, wrong == 0 ? 2 : 1));
+    w.push_back(ri10(0x34, count, base, immediate));                      // lqd count, k(base)
+    w.push_back(rr(0x1dc, count, count, turn));                           // rotqby
+    if (wrong == 2) w.push_back(ri10(0x1d, count, count, 0x3ff));         // ahi count, count, -1
+    w.push_back(rr(0x2c8, count, count, i));                              // clgth
+    w.push_back(branch_rt(0x046, count, pc(), loop));                     // brhnz
+    w.push_back(indirect(0x1a8, 0, 0));                                   // bi $0
+    return {w};
+}
+
+// A program that fills or copies memory by quadwords with a counter that goes down, as the programs' compiler makes of memset
+// and memcpy (spu_lift.cpp, block_loop): aligned or by a shuffle of two neighbours, one place now and then over the other.
+// `other`: a loop that is not quite one, which must stay as it is.
+Made make_block(std::mt19937& rng, bool other) {
+    std::vector<uint32_t> w;
+    std::array<unsigned, 8> r{};
+    for (size_t i = 0; i < r.size(); ++i)
+        do r[i] = 2 + static_cast<unsigned>(rng() % 125);
+        while (std::find(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(i), r[i]) != r.begin() + static_cast<std::ptrdiff_t>(i));
+    const auto [to, from, value, second, control, n, more, unused] = r;
+    const unsigned kind = rng() % 3;  // a fill, a copy, a copy of what lies askew
+    const uint32_t wrong = other ? rng() % 4 : 4;
+    const bool to_zero = rng() % 2 != 0, by_one = to_zero && rng() % 3 == 0;
+    const uint32_t rounds = 1 + rng() % (rng() % 4 ? 12 : 200), step = by_one ? 1 : 16, first = 0x4000 + rng() % 0x1000;
+    w.push_back(ri16(0x081, to, first));                                                            // il
+    w.push_back(ri16(0x081, from, rng() % 4 ? 0x6000 + rng() % 0x1000 : first + 16 * (rng() % 24) - 160));
+    w.push_back(ri16(0x081, n, rounds * step + (to_zero ? 0 : rng() % 16)));
+    if (kind == 2 && rng() % 4) w.push_back(ri16(0x082, control, 0x0405)), w.push_back(ri16(0x0c1, control, 0x0607));  // ilhu, iohl
+    const uint32_t loop = 0x3000u + 4 * static_cast<uint32_t>(w.size());
+    const uint32_t less = (0u - step) & 0x3ffu;
+    const bool early = rng() % 2, ahead = rng() % 2;
+    if (early) w.push_back(ri10(0x1c, n, n, less));                                                 // ai n, n, -16
+    if (kind) w.push_back(ri10(0x34, value, from, 0));                                              // lqd
+    if (kind && ahead) w.push_back(ri10(0x1c, from, from, 16));
+    if (kind == 2) w.push_back(ri10(0x34, second, from, ahead ? 0 : 1));
+    if (kind == 2) w.push_back((0xbu << 28) | (value << 21) | (second << 14) | (value << 7) | control);  // shufb
+    if (kind && !ahead) w.push_back(ri10(0x1c, from, from, 16));
+    if (wrong == 0) w.push_back(ri10(0x1c, value, value, 1));                                       // the value changed on the way
+    if (rng() % 2) w.push_back(0x40200000u);                                                        // nop
+    const uint32_t on = wrong == 1 ? 32 : 16;
+    if (rng() % 2) w.push_back(ri10(0x24, value, to, 0)), w.push_back(ri10(0x1c, to, to, on));      // stqd, ai
+    else w.push_back(ri10(0x1c, to, to, on)), w.push_back(ri10(0x24, value, to, 0x3ff));
+    if (wrong == 2) w.push_back(ri10(0x1c, unused, unused, 1));                                     // a register more that goes on
+    if (!early) w.push_back(ri10(0x1c, n, n, less));
+    if (!to_zero || wrong == 3) w.push_back(ri10(0x5c, more, n, wrong == 3 ? 16 + step : step - 1));   // clgti: an end elsewhere
+    w.push_back(branch_rt(0x042, !to_zero || wrong == 3 ? more : n, 0x3000u + 4 * static_cast<uint32_t>(w.size()), loop));  // brnz
+    w.push_back(indirect(0x1a8, 0, 0));                                                             // bi $0
     return {w};
 }
 
@@ -306,6 +421,29 @@ int main(int argc, char** argv) {
     }
     std::string programs, program_table;
     if (!lift_programs(rng, 200, programs, program_table)) return 1;
+    // Loops that fill memory, and as many again that don't quite.
+    size_t fills = 0;
+    for (int k = 0; k < 2 * kFills; ++k) {
+        const size_t had = programs.size();
+        if (!lift_program(make_fill(rng, k >= kFills), std::format("fill_{}", k), 1, programs, program_table)) return 1;
+        const bool found = programs.find("fill_ahead(", had) != std::string::npos;
+        if (found != (k < kFills)) {
+            std::println(stderr, "spu_difftest_gen: fill_{} {} the host's fill", k, found ? "has" : "hasn't");
+            return 1;
+        }
+        fills += found;
+    }
+    size_t blocks = 0;
+    for (int k = 0; k < 2 * kBlocks; ++k) {
+        const size_t had = programs.size();
+        if (!lift_program(make_block(rng, k >= kBlocks), std::format("block_{}", k), 1, programs, program_table)) return 1;
+        const bool found = programs.find("rounds_down(", had) != std::string::npos;
+        if (found != (k < kBlocks)) {
+            std::println(stderr, "spu_difftest_gen: block_{} {} the host's fill or copy", k, found ? "has" : "hasn't");
+            return 1;
+        }
+        blocks += found;
+    }
     // The float runs: half with fused forms. (Their lifted code has checked runs, which the generator checks it made.)
     std::string runs, run_table, run_fused;
     size_t checked_runs = 0;
@@ -325,7 +463,7 @@ int main(int argc, char** argv) {
          "#include \"qilin/rt/spu_fp.hpp\"\n#include \"ref.hpp\"\n\nusing namespace qilin::rt;\n\n"
       << functions << "\nnamespace spu_difftest {\nconst Case kCases[] = {\n"
       << table << "};\nconst size_t kCaseCount = " << count << ";\n}  // namespace spu_difftest\n\n"
-      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = 200;\n}  // namespace spu_difftest\n"
+      << programs << "\nnamespace spu_difftest {\nconst Program kPrograms[] = {\n" << program_table << "};\nconst size_t kProgramCount = " << 200 + 2 * kFills + 2 * kBlocks << ";\n}  // namespace spu_difftest\n"
       << runs << "\nnamespace spu_difftest {\nconst Program kFloatRuns[] = {\n" << run_table << "};\nconst bool kFloatRunFused[] = {" << run_fused
       << "};\nconst size_t kFloatRunCount = " << kFloatRuns << ";\n}  // namespace spu_difftest\n";
     f.close();
@@ -333,6 +471,6 @@ int main(int argc, char** argv) {
         std::println(stderr, "spu_difftest_gen: cannot write {}", argv[1]);
         return 1;
     }
-    std::println("spu_difftest_gen: {} cases; {} instructions covered; 200 programs; {} float runs' programs ({} checked runs)", count, covered, kFloatRuns, checked_runs);
+    std::println("spu_difftest_gen: {} cases; {} instructions covered; {} programs ({} of them fill or copy memory); {} float runs' programs ({} checked runs)", count, covered, 200 + 2 * kFills + 2 * kBlocks, fills + blocks, kFloatRuns, checked_runs);
     return 0;
 }

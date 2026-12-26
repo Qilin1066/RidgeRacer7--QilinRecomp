@@ -217,6 +217,13 @@ void test_images(const fs::path& root) {
     write(root / "joliet.iso", make_image(disc(), true));
     good(root / "joliet.iso");
 
+    // A file longer than the parts it is read and written in (disc_image.cpp: at once, on two threads), in three extents.
+    const Bytes large = pattern((21u << 20) + 77);
+    write(root / "large.iso", make_image(disc({file("LARGE.DAT", large, 4500)})));
+    good(root / "large.iso");
+    CHECK(contents(out / "PS3_GAME" / "USRDIR" / "LARGE.DAT") == large);
+    fs::remove(root / "large.iso");
+
     // In parts, cut anywhere: .0 on (past .9), .001 on, .66600 on; any part given finds the first.
     for (const auto& [first, width, size] : {std::tuple{0u, 1, image.size() / 11 + 5}, std::tuple{1u, 3, image.size() / 3 + 1},
                                              std::tuple{66600u, 5, image.size() / 2 + 9}}) {

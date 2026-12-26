@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -143,6 +144,12 @@ void log_guest_threads();
 // And the host's threads that call profile_host_thread (host_profile.cpp: by their host call stacks, Windows on x64),
 // between the flips RR7_PROFILE=<first>-<last> names when it does (profile_flip says which flip it is).
 void profile_host_thread(const char* name);
+// The calling thread, one of the game's: sampled so too with RR7_PROFILE_GUEST.
+void profile_guest_thread(uint32_t id);
+void profile_guest_thread_ends();  // (before the calling thread, sampled so, ends)
+// The calling thread, which must never end, runs named work now and then (SPURS tasks): sampled while `work` names some,
+// its samples counted for that name with those of every other thread that ran it. `work` and its names live for ever.
+void profile_work_thread(const std::atomic<const char*>& work);
 void profile_flip(uint64_t flip);
 // RR7_PROFILE_HITCH=<ms> (kernel.cpp): each flip told (the RSX's thread, after profile_flip), and when it comes more than
 // <ms> after the one before, the guest threads' samples in the gap summed and logged.
@@ -242,6 +249,9 @@ struct SpuTaskSetup {
     uint32_t spurs = 0, taskset = 0, workload = 0, id = 0;
     std::array<uint32_t, 4> r3{}, r4{};     // as the task is given them
 };
+// A fault on a host address: whether it was a write to a part of an SPU's local store kept read-only until then (LocalStore),
+// which can be written now, so that the access can be made again. For report_faults's handlers.
+bool spu_store_fault(uintptr_t address);
 bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out = 0);
 // What SPURS (spurs.cpp) does for a task, called on the task's own host thread: the queue behind its instance's port, as
 // it is when the task sends (0: none); the task has ended (stop 0x102, or the kernel's call 0); the kernel's call 2,

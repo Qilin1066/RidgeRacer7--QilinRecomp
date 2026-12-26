@@ -32,25 +32,40 @@
 //
 // What a start costs is kept small, since a SPURS frame starts many tasks:
 // each ELF file is parsed once (and checked against its headers at every
-// use), local stores are kept zeroed between threads, and a task's host
-// thread is kept for the next task when it ends.
+// use), local stores are kept zeroed between threads, a task's host thread
+// is kept for the next task when it ends, and a task that starts another
+// as it ends hands it its own (TaskHosts).
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <csetjmp>
 #include <cstring>
 #include <deque>
 #include <expected>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 #include "events.hpp"
 #include "guest_thread.hpp"
@@ -70,7 +85,15 @@ namespace {
 // SPURS tasks' times (spu_report): starting them; running them is counted by program (Program).
 using Clock = std::chrono::steady_clock;
 uint64_t since_ns(Clock::time_point t) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
-std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0};
+std::atomic<uint64_t> g_tasks_started{0}, g_task_setup_ns{0}, g_task_load_ns{0};
+// How long the host thread a task was handed to had been waiting, in microseconds below each of these (and the rest): what
+// a thread that watched for its next task a little, before sleeping, would save the starter (TaskHosts).
+constexpr std::array<uint32_t, 4> kIdleBelow{5, 20, 50, 200};
+std::array<std::atomic<uint64_t>, kIdleBelow.size() + 1> g_task_idle{};
+std::atomic<uint64_t> g_task_hosts{0};  // the host threads made for tasks
+// The tasks no thread was woken for: run after the task that started them, and taken by a thread whose task had ended.
+std::atomic<uint64_t> g_task_followed{0}, g_task_taken{0};
+std::atomic<uint64_t> g_blocks_found{0};  // the blocks of local stores opened by a write to them (LocalStore)
 
 using qilin::rt::fatal;
 using qilin::rt::kSpuLocalStore;
@@ -98,10 +121,24 @@ struct Program {
     const qilin::rt::LiftedSpuProgram* lifted = nullptr;  // null: not among the lifted (a thread of it stops the game)
     std::array<uint8_t, 52> header{};                     // the ELF header as parsed: where the two tables are
     std::vector<uint8_t> segments, sections;              // the program and section headers as parsed
+    std::vector<std::pair<uint32_t, uint32_t>> constants;  // its constant sections, from and to: the lifted code has them in it
     std::atomic<uint64_t> runs{0}, ns{0};                 // as SPURS tasks, for spu_report
+    std::atomic<uint32_t> blocks{0};                      // of its local store, those a task of it has written (LocalStore)
     std::atomic<uint64_t> redone{0};                      // float lanes the host's unit couldn't stand in for (spu_fp.hpp's exact_lanes)
     std::atomic<uint32_t> trace_name{0};                  // its name's number in RR7_TRACE's table (0: not yet asked)
+    std::atomic<const char*> profile_name{nullptr};       // its name for RR7_PROFILE, which outlives it (null: not yet asked)
 };
+
+// The program's name as RR7_PROFILE's sampler has it: kept for ever, since a sample may name a program just gone.
+const char* profile_name(Program& p) {
+    if (const char* const name = p.profile_name.load(std::memory_order_acquire)) return name;
+    static std::mutex& mutex = *new std::mutex;
+    static std::set<std::string>& names = *new std::set<std::string>;
+    const std::lock_guard lock(mutex);
+    const char* const name = names.insert(p.image.name.empty() ? std::string("(no name)") : p.image.name).first->c_str();
+    p.profile_name.store(name, std::memory_order_release);
+    return name;
+}
 
 // The program's name's number in RR7_TRACE's table.
 uint32_t trace_name(Program& p) {
@@ -142,6 +179,8 @@ std::expected<std::shared_ptr<Program>, std::string> program_at(uint32_t address
     for (const qilin::rt::LiftedSpuProgram& lifted : spu_programs())
         if (lifted.address == address) program->lifted = &lifted;
     std::memcpy(program->header.data(), file, program->header.size());
+    for (const qilin::SpuSection& section : program->image.sections)
+        if (section.size && qilin::spu_constant_section(program->image, section)) program->constants.emplace_back(section.address, section.address + section.size);
     const Table segments = program_headers(file), sections = section_headers(file);  // (within the file: parsing checked)
     program->segments.assign(file + segments.offset, file + segments.offset + segments.bytes);
     program->sections.assign(file + sections.offset, file + sections.offset + sections.bytes);
@@ -153,57 +192,142 @@ std::expected<std::shared_ptr<Program>, std::string> program_at(uint32_t address
 // An SPU's 256 KiB of memory, all zeroes when had. Kept for the next thread when one is done with it, and zeroed then by
 // the thread giving it back: a SPURS task is given a fresh local store each time it starts and gives it back on its own
 // host thread as it ends, so its starter only copies the program in.
+//
+// Zeroing all of it took more time than most of the effects' programs, which use the first 32 KiB and the top of it. So
+// it is held in blocks, those no program has written read-only: they are zeroes still, and needn't be zeroed. A write to
+// one faults, once (spu_store_fault, from the runtime's own handler), and opens it for good. Each program's blocks are
+// remembered with it (Program::blocks), and it is given a store that has them open: no more faults, and little to zero.
+constexpr uint32_t kBlockBytes = 0x4000, kBlocks = kSpuLocalStore / kBlockBytes;  // (a multiple of the host's page: 16 KiB on Apple's)
+constexpr uint32_t kAllBlocks = (1u << kBlocks) - 1, kUsedBlocks = 1u | 2u | 1u << (kBlocks - 1);  // the program and its stack
+struct Store {
+    uint8_t* bytes = nullptr;
+    std::atomic<uint32_t> open{kAllBlocks};  // the blocks that can be written, by bits
+    std::atomic<uint32_t> found{0};          // those opened by a fault since it was had
+};
+constexpr size_t kMostStores = 256, kSpareStores = 32;  // (past the second, one is only made when none is free)
+std::array<Store, kMostStores> g_stores;
+std::atomic<size_t> g_store_count{0};  // (never destroyed: a host thread may give one back as the process ends)
+std::mutex g_stores_mutex;             // which are had
+std::vector<Store*>& free_stores() {
+    static std::vector<Store*>& free = *new std::vector<Store*>;
+    return free;
+}
+
+bool set_writable(uint8_t* at, size_t bytes, bool writable) {
+#if defined(_WIN32)
+    DWORD old = 0;
+    return VirtualProtect(at, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &old) != 0;
+#else
+    return mprotect(at, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0;
+#endif
+}
+// Calls f(from, bytes) for each run of blocks in `blocks`.
+template <class F>
+void each_run(uint32_t blocks, F f) {
+    for (uint32_t i = 0; i < kBlocks;) {
+        const uint32_t from = i;
+        while (i < kBlocks && (blocks >> i & 1u)) ++i;
+        if (i > from) f(size_t{from} * kBlockBytes, size_t{i - from} * kBlockBytes);
+        else ++i;
+    }
+}
+void open_blocks(Store& store, uint32_t blocks) {
+    each_run(blocks & ~store.open.load(std::memory_order_relaxed), [&](size_t from, size_t bytes) {
+        if (!set_writable(store.bytes + from, bytes, true)) fatal("the host refused to make an SPU's memory writable");
+    });
+    store.open.fetch_or(blocks, std::memory_order_relaxed);
+}
+
 class LocalStore {
 public:
     LocalStore() = default;
     LocalStore(const LocalStore&) = delete;
     LocalStore& operator=(const LocalStore&) = delete;
-    ~LocalStore() { give_back(std::move(bytes_)); }
-
-    uint8_t* data() const { return bytes_.get(); }
-    bool empty() const { return !bytes_; }
-    // All zeroes again: the one held, zeroed (so it stays where it was, as a thread group started again has it), or one had.
-    void renew() {
-        if (bytes_) std::memset(bytes_.get(), 0, kSpuLocalStore);
-        else bytes_ = take();
+    ~LocalStore() {
+        if (!store_) return;
+        zero();
+        const std::lock_guard lock(g_stores_mutex);
+        free_stores().push_back(store_);
     }
+
+    uint8_t* data() const { return store_ ? store_->bytes : nullptr; }
+    bool empty() const { return !store_; }
+    // All zeroes again: the one held, zeroed (so it stays where it was, as a thread group started again has it), or one
+    // had, with `blocks` open.
+    void renew(uint32_t blocks) {
+        if (store_) zero(), store_->found.store(0, std::memory_order_relaxed);
+        else store_ = take(blocks | kUsedBlocks);
+    }
+    // The blocks written that weren't open, since it was had.
+    uint32_t found() const { return store_->found.load(std::memory_order_relaxed); }
 
 private:
-    static constexpr size_t kKept = 16;  // the most kept (4 MiB): more than the game runs at once
-    struct Kept {
-        std::mutex mutex;
-        std::vector<std::unique_ptr<uint8_t[]>> stores;
-    };
-    // (Never destroyed: a host thread may give one back as the process ends.)
-    static Kept& kept() {
-        static Kept& k = *new Kept;
-        return k;
+    void zero() {
+        each_run(store_->open.load(std::memory_order_relaxed), [&](size_t from, size_t bytes) { std::memset(store_->bytes + from, 0, bytes); });
     }
-    static std::unique_ptr<uint8_t[]> take() {
-        {
-            Kept& k = kept();
-            const std::lock_guard lock(k.mutex);
-            if (!k.stores.empty()) {
-                auto store = std::move(k.stores.back());
-                k.stores.pop_back();
-                return store;
-            }
+    static Store* take(uint32_t blocks) {
+        // (Without the handler, in a test, or with pages larger than a block, all are open.)
+        if (!faults_handled() || guest_page_size() > kBlockBytes) blocks = kAllBlocks;
+        const std::lock_guard lock(g_stores_mutex);
+        std::vector<Store*>& free = free_stores();
+        // Of those free, the one with the fewest open among them these. If it has many more, or there is none, a new one;
+        // when there are as many as there may be, the nearest has the rest opened.
+        const auto extra = [&](const Store* s) { return std::popcount(s->open.load(std::memory_order_relaxed) | blocks) - std::popcount(blocks); };
+        const auto fits = [&](const Store* s) { return (blocks & ~s->open.load(std::memory_order_relaxed)) == 0; };
+        const auto best = std::ranges::min_element(free, {}, [&](const Store* s) { return extra(s) + (fits(s) ? 0 : 100); });
+        const size_t count = g_store_count.load(std::memory_order_relaxed);
+        if (best == free.end() || ((extra(*best) > 2 || !fits(*best)) && count < kSpareStores)) {
+            if (count == kMostStores) fatal("more than %zu SPU programs at once", kMostStores);
+            Store& made = g_stores[count];
+            made.bytes = reserve();
+            each_run(kAllBlocks & ~blocks, [&](size_t from, size_t bytes) {
+                if (!set_writable(made.bytes + from, bytes, false)) fatal("the host refused to make an SPU's memory read-only");
+            });
+            made.open.store(blocks, std::memory_order_relaxed);
+            g_store_count.store(count + 1, std::memory_order_release);
+            return &made;
         }
-        return std::make_unique<uint8_t[]>(kSpuLocalStore);  // (zeroed)
+        Store* const store = *best;
+        free.erase(best);
+        open_blocks(*store, blocks);
+        store->found.store(0, std::memory_order_relaxed);
+        return store;
     }
-    static void give_back(std::unique_ptr<uint8_t[]> store) {
-        if (!store) return;
-        std::memset(store.get(), 0, kSpuLocalStore);
-        Kept& k = kept();
-        const std::lock_guard lock(k.mutex);
-        if (k.stores.size() < kKept) k.stores.push_back(std::move(store));
+    // (Zeroes, from the system.)
+    static uint8_t* reserve() {
+#if defined(_WIN32)
+        void* const p = VirtualAlloc(nullptr, kSpuLocalStore, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) fatal("no memory for an SPU's local store (error %lu)", GetLastError());
+#else
+        void* const p = mmap(nullptr, kSpuLocalStore, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) fatal("no memory for an SPU's local store");
+#endif
+        return static_cast<uint8_t*>(p);
     }
 
-    std::unique_ptr<uint8_t[]> bytes_;
+    Store* store_ = nullptr;
 };
 
 constexpr uint64_t kSpuUserEvent = 0xFFFFFFFF53505501ull;  // where a thread's own events say they come from
 constexpr uint32_t kJoinGroupExit = 1, kJoinAllThreadsExit = 2;
+
+// A program ends inside a hook, under its lifted functions' frames. Those hold nothing to be destroyed (registers, and
+// what an operation keeps for itself), so leaving them is a jump back to run_program, not an exception: an exception
+// walks every frame's unwinding data twice, some microseconds for every SPURS task of a frame. The hooks that end one
+// must hold nothing to be destroyed either by the time they do.
+#if defined(_WIN32)
+#define RR7_SET_ENDING(buffer) setjmp(buffer)
+#define RR7_JUMP_ENDING(buffer) longjmp(buffer, 1)
+#else
+// (Without the signal mask, which some systems' setjmp saves by a system call.)
+#define RR7_SET_ENDING(buffer) _setjmp(buffer)
+#define RR7_JUMP_ENDING(buffer) _longjmp(buffer, 1)
+#endif
+struct Ending {
+    std::jmp_buf back;
+    bool group = false;  // the program ends its thread's group, not only its thread
+    uint32_t status = 0;
+};
 
 struct Group;
 
@@ -226,16 +350,27 @@ struct Thread {
     std::map<uint32_t, uint32_t> ports;   // SPU port -> event queue (to send to)
     std::map<uint32_t, uint32_t> queues;  // SPU queue number -> event queue (to receive from)
 
-    // The memory-transfer command being built, and the atomic line last read.
-    uint32_t lsa = 0, eah = 0, eal = 0, size = 0, tag = 0, tag_mask = 0, atomic_status = 0;
+    // The atomic line last read. (The memory-transfer command being built is in the Spu, where lifted code writes it.)
+    uint32_t lsa() const { return spu.transfer[0]; }
+    uint32_t eah() const { return spu.transfer[1]; }
+    uint32_t eal() const { return spu.transfer[2]; }
+    uint32_t size() const { return spu.transfer[3]; }
+    uint32_t atomic_status = 0;
     bool atomic_pending = false;  // an atomic command's status not read yet (channel 27's count)
     bool reserved = false;
     uint32_t reserved_at = 0;
     std::array<uint8_t, 128> reserved_data{};
 
+    Ending ending;  // where its program ends, and how it did
+
     // A SPURS task (no group): how it was started.
     bool task = false;
     SpuTaskSetup setup;
+    // A task this one started, to run on this one's host thread when it ends: the effects' programs each start the next as
+    // the last thing they do, and waking another thread for it cost more than the rest of this one. Not kept back for
+    // long, nor from a task that may be waiting for it (let_go).
+    std::shared_ptr<Thread> successor;
+    uint32_t successor_transfers = 0;  // the memory transfers since it was started
 
     // A group's thread's time between its waits for the game (spu_report): for the sound core, what each sound period
     // costs it. Written by its own host thread only.
@@ -255,6 +390,16 @@ struct Thread {
         return word;
     }
 };
+
+// A task's successor goes to another host thread after all: wherever the task could be waiting for what it does. Its own
+// memory changes only by its own hand, so that takes a hook: a wait, a mailbox's count, or transfers over and over.
+void release_successor(Thread& t);
+void let_go(Thread& t) {
+    if (t.successor) release_successor(t);
+}
+// (Ending takes the programs seen a few transfers.)
+constexpr uint32_t kSuccessorTransfers = 8;
+thread_local Thread* g_running_task = nullptr;  // the task this host thread runs
 
 // The float lanes the thread's host float unit couldn't stand in for (spu_fp.hpp's count, kept by the host thread), added
 // to its program's: as a task ends, and as a group's thread waits.
@@ -319,12 +464,10 @@ std::mutex g_forbidden_mutex;  // (those adding)
 std::array<Forbidden, kMostForbidden> g_forbidden{};
 std::atomic<size_t> g_forbidden_count{0};
 
-struct ThreadExit {
-    uint32_t status;
-};
-struct GroupExit {
-    uint32_t status;
-};
+[[noreturn]] void end_program(Thread& t, bool group, uint32_t status) {
+    t.ending.group = group, t.ending.status = status;
+    RR7_JUMP_ENDING(t.ending.back);
+}
 
 Thread& self(Spu& s) { return *static_cast<Thread*>(s.owner); }
 
@@ -343,11 +486,15 @@ uint32_t local(Thread& t, uint32_t address, uint32_t size, uint32_t pc) {
     return address;
 }
 void to_local(Thread& t, uint32_t address, const uint8_t* from, uint32_t size, uint32_t pc) {
+    // (The lifted code was made with the program's constants in it: spu_lift.cpp.)
+    for (const auto& [low, high] : t.program->constants)
+        if (size && address < high && low < uint64_t{address} + size)
+            fatal("SPU thread %s: a transfer of %u bytes to %05x of its memory, over its program's constants at %05x (at %05x)", t.name.c_str(), size, address, low, pc);
     qilin::rt::spu::ls_write(t.ls.data(), local(t, address, size, pc), from, size);
 }
 void from_local(Thread& t, uint32_t address, uint8_t* to, uint32_t size, uint32_t pc) { qilin::rt::spu::ls_read(t.ls.data(), local(t, address, size, pc), to, size); }
 uint8_t* shared(Thread& t, uint32_t address, uint32_t size, uint32_t pc) {
-    if (t.eah != 0) fatal("SPU thread %s: a transfer to an address above 4 GiB (at %05x)", t.name.c_str(), pc);
+    if (t.eah() != 0) fatal("SPU thread %s: a transfer to an address above 4 GiB (at %05x)", t.name.c_str(), pc);
     const uint64_t end = uint64_t{address} + size;
     if (end > (uint64_t{1} << 32))
         fatal("SPU thread %s: a transfer of %u bytes at %08x, which runs off the end of memory (at %05x)", t.name.c_str(), size, address, pc);
@@ -379,27 +526,28 @@ void transfer_command(Thread& t, uint32_t command, uint32_t pc) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     transfer_command_in_order(t, op, pc);
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (t.successor && ++t.successor_transfers > kSuccessorTransfers) let_go(t);
 }
 
 void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     switch (command & ~3u) {
     case 0x40:  // get: the game's memory to the SPU's
-        to_local(t, t.lsa, shared(t, t.eal, t.size, pc), t.size, pc);
+        to_local(t, t.lsa(), shared(t, t.eal(), t.size(), pc), t.size(), pc);
         return;
     case 0x20: {  // put: the SPU's to the game's
         // Under the atomic commands' lock: a put landing between another SPU's putllc compare and its copy was
         // overwritten, and that putllc still succeeded, where the console's put loses the reservation.
         const std::shared_lock lock(g_put_gate);
-        from_local(t, t.lsa, shared(t, t.eal, t.size, pc), t.size, pc);
+        from_local(t, t.lsa(), shared(t, t.eal(), t.size(), pc), t.size(), pc);
         return;
     }
     case 0x44: case 0x24: {  // get and put by a list: pairs of (size, address), in the SPU's memory at `eal`, `size` bytes of them
         const bool get = (command & ~3u) == 0x44;
         std::shared_lock lock(g_put_gate, std::defer_lock);
         if (!get) lock.lock();
-        uint32_t at = t.lsa;
-        const uint32_t list = local(t, t.eal & 0x3fff8u, t.size, pc);
-        for (uint32_t i = 0; i + 8 <= t.size; i += 8) {
+        uint32_t at = t.lsa();
+        const uint32_t list = local(t, t.eal() & 0x3fff8u, t.size(), pc);
+        for (uint32_t i = 0; i + 8 <= t.size(); i += 8) {
             const uint32_t first = qilin::rt::spu::ls_word(t.ls.data(), list + i), address = qilin::rt::spu::ls_word(t.ls.data(), list + i + 4);
             const uint32_t bytes = first & 0x7fffu;
             if (first & 0x80000000u) fatal("SPU thread %s: a transfer list that asks to stall and notify, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), pc);
@@ -413,9 +561,9 @@ void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     }
     case 0xD0: {  // get a line and reserve it
         const std::lock_guard lock(g_atomic);
-        t.reserved_at = t.eal & ~127u;
+        t.reserved_at = t.eal() & ~127u;
         std::memcpy(t.reserved_data.data(), shared(t, t.reserved_at, 128, pc), 128);
-        to_local(t, t.lsa & 0x3ff80u, t.reserved_data.data(), 128, pc);
+        to_local(t, t.lsa() & 0x3ff80u, t.reserved_data.data(), 128, pc);
         t.reserved = true;
         t.atomic_status = 4;
         t.atomic_pending = true;
@@ -423,12 +571,12 @@ void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     }
     case 0xB4: {  // put the line back, if nobody changed it
         std::unique_lock lock(g_atomic);
-        const uint32_t line = t.eal & ~127u;
+        const uint32_t line = t.eal() & ~127u;
         uint8_t* const there = shared(t, line, 128, pc);
         {
             const std::unique_lock no_puts(g_put_gate);
             const bool kept = t.reserved && t.reserved_at == line && std::memcmp(there, t.reserved_data.data(), 128) == 0;
-            if (kept) from_local(t, t.lsa & 0x3ff80u, there, 128, pc);
+            if (kept) from_local(t, t.lsa() & 0x3ff80u, there, 128, pc);
             t.atomic_status = kept ? 0 : 1;
         }
         if (t.atomic_status == 0) g_atomic_changed.notify_all();
@@ -443,12 +591,12 @@ void transfer_command_in_order(Thread& t, uint32_t command, uint32_t pc) {
     case 0xB0: case 0xB8: {  // put the line whatever happened (the second form reports nothing)
         {
             const std::lock_guard lock(g_atomic);
-            from_local(t, t.lsa & 0x3ff80u, shared(t, t.eal & ~127u, 128, pc), 128, pc);
+            from_local(t, t.lsa() & 0x3ff80u, shared(t, t.eal() & ~127u, 128, pc), 128, pc);
             if ((command & ~3u) == 0xB0) t.atomic_status = 2, t.atomic_pending = true;
             t.reserved = false;
             g_atomic_changed.notify_all();
         }
-        if (const auto watch = g_atomic_watch.load()) watch(t.eal & ~127u);
+        if (const auto watch = g_atomic_watch.load()) watch(t.eal() & ~127u);
         return;
     }
     default: fatal("SPU thread %s: memory-transfer command %#x, which this runtime doesn't provide yet (at %05x)", t.name.c_str(), command, pc);
@@ -490,11 +638,12 @@ void interrupt_word(Thread& t, uint32_t value, uint32_t pc) {
 uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
     Thread& t = self(s);
     switch (channel) {
-    case 24: return t.tag_mask;  // which of the tags asked about are complete: all, always
+    case 24: return s.transfer[6];  // which of the tags asked about are complete: all, always
     case 27: t.atomic_pending = false; return t.atomic_status;  // (read once: the count goes back to 0)
     case 29: {  // the mailbox in: waits for a word
         std::unique_lock lock(t.mutex);
         if (!t.inbox_count) {
+            let_go(t);
             waiting(t);
             wait_marked(t.arrived, lock, [&] { return t.inbox_count != 0; });
             woken(t);
@@ -508,13 +657,7 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
 void write_channel(Spu& s, uint32_t channel, uint32_t value, uint32_t pc) {
     Thread& t = self(s);
     switch (channel) {
-    case 16: t.lsa = value; return;
-    case 17: t.eah = value; return;
-    case 18: t.eal = value; return;
-    case 19: t.size = value; return;
-    case 20: t.tag = value; return;
     case 21: transfer_command(t, value, pc); return;
-    case 22: t.tag_mask = value; return;
     case 23: return;  // when to report the tags' status: they are complete already
     case 28: {
         const std::lock_guard lock(t.mutex);
@@ -531,6 +674,7 @@ uint32_t channel_count(Spu& s, uint32_t channel, uint32_t pc) {
     switch (channel) {
     case 29: {
         const std::lock_guard lock(t.mutex);
+        if (!t.inbox_count) let_go(t);
         return static_cast<uint32_t>(t.inbox_count);
     }
     case 27: return t.atomic_pending ? 1 : 0;  // an atomic command's status, until it is read
@@ -547,8 +691,8 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
         word = t.out_mailbox;
     }
     switch (code) {
-    case 0x101: throw GroupExit{word};
-    case 0x102: throw ThreadExit{word};
+    case 0x101: end_program(t, true, word);
+    case 0x102: end_program(t, false, word);
     case 0x110: {  // sys_spu_thread_receive_event: the queue's number is in the mailbox out; the answer comes in the mailbox in
         uint32_t queue = 0;
         {
@@ -561,6 +705,7 @@ void stop(Spu& s, uint32_t code, uint32_t pc) {
             if (const auto it = t.queues.find(word); it != t.queues.end()) queue = it->second;
         }
         Event event;
+        let_go(t);
         waiting(t);
         const uint64_t result = queue ? receive_event(queue, event) : kEinval;
         woken(t);
@@ -586,8 +731,9 @@ void native_call(Spu& s, uint32_t target, uint32_t pc) {
     if (!t.task || target != kKernelEntry) halt(s, pc, "a branch through a register to an address that is not a function");
     const uint32_t call = s.r[3].w[0];
     switch (call) {
-    case 0: throw ThreadExit{0};
+    case 0: end_program(t, false, 0);
     case 2:
+        let_go(t);
         spurs_task_wait_signal(t.setup);
         s.r[3] = SpuReg{};
         return;
@@ -619,9 +765,36 @@ void finish(Thread& t, uint32_t cause, uint32_t status) {
     }
 }
 
-void run_thread(std::shared_ptr<Thread> thread) {
-    Thread& t = *thread;
+void prepare(Thread& t);
+
+// Runs the thread's program until it ends (end_program). By itself, with no locals: nothing here is changed between the
+// two returns of setjmp.
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4611)  // (setjmp and C++ objects: there are none in the frames it leaves; Ending)
+#endif
+void run_program(Thread& t) {
+    if (RR7_SET_ENDING(t.ending.back) != 0) return;
+#if defined(_WIN32)
+    // (Without a frame to unwind to, the system's longjmp only puts the registers back.)
+    reinterpret_cast<_JUMP_BUFFER*>(&t.ending.back)->Frame = 0;
+#endif
+    t.program->lifted->call(t.spu, t.program->image.entry, t.program->image.entry);
+    fatal("SPU thread %s: its program returned from its entry point", t.name.c_str());
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
+
+void run_thread(Thread& t) {
     set_current_thread(t.id);
+    if (t.task) {
+        // A task's program is loaded here, on the thread that runs it, as an SPU loads its own after the game has gone on:
+        // the game's thread that started it needn't copy it, and the copy is in this processor's caches.
+        const Clock::time_point loading = Clock::now();
+        prepare(t);
+        g_task_load_ns.fetch_add(since_ns(loading), std::memory_order_relaxed);
+    }
     // The sound core runs every sound period (5.33 ms), on the sound's critical path: above the other threads.
     if (t.program->image.name == "bnusCoreSpu.elf") {
         qilin::host::set_audio_thread_priority(qilin::host::AudioThread::worker);
@@ -631,72 +804,138 @@ void run_thread(std::shared_ptr<Thread> thread) {
     qilin::rt::spu::g_lanes_redone = 0;  // (counted again for this program: gather_redone)
     const Clock::time_point started = Clock::now();
     t.busy_since = started;
-    // (A task's time, from its start to its end, however it ends.)
-    struct Timed {
-        const Thread& t;
-        Clock::time_point started;
-        ~Timed() {
-            if (!t.task) return;
-            if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
-            gather_redone(t);
-            t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
-            t.program->runs.fetch_add(1, std::memory_order_relaxed);
-        }
-    } timed{t, started};
     if (t.task && trace::on()) trace::note(trace::Kind::TaskStart, trace_name(*t.program), t.setup.id);
-    try {
-        const uint32_t entry = t.program->image.entry;
-        t.program->lifted->call(t.spu, entry, entry);
-        fatal("SPU thread %s: its program returned from its entry point", t.name.c_str());
-    } catch (const ThreadExit& exit) {
-        finish(t, 0, exit.status);
-    } catch (const GroupExit& exit) {
-        // (The group's other threads go on until they exit themselves: a console ends them at once. The game's groups seen so far have one thread.)
-        if (t.task) fatal("SPURS task %s ends with the SPU thread group's exit (stop 0x101)", t.name.c_str());
-        if (t.group->size > 1) fatal("SPU thread %s ends its group of %u threads, which this runtime doesn't provide yet", t.name.c_str(), t.group->size);
-        finish(t, kJoinGroupExit, exit.status);
+    g_running_task = t.task ? &t : nullptr;
+    run_program(t);
+    g_running_task = nullptr;
+    if (t.task) {
+        if (const uint32_t found = t.ls.found()) {
+            t.program->blocks.fetch_or(found, std::memory_order_relaxed);
+            g_blocks_found.fetch_add(static_cast<uint64_t>(std::popcount(found)), std::memory_order_relaxed);
+        }
+        if (trace::on()) trace::note(trace::Kind::TaskEnd, trace_name(*t.program));
+        gather_redone(t);
+        t.program->ns.fetch_add(since_ns(started), std::memory_order_relaxed);
+        t.program->runs.fetch_add(1, std::memory_order_relaxed);
     }
+    const uint32_t status = t.ending.status;
+    if (!t.ending.group) {
+        finish(t, 0, status);
+        return;
+    }
+    // (The group's other threads go on until they exit themselves: a console ends them at once. The game's groups seen so far have one thread.)
+    if (t.task) fatal("SPURS task %s ends with the SPU thread group's exit (stop 0x101)", t.name.c_str());
+    if (t.group->size > 1) fatal("SPU thread %s ends its group of %u threads, which this runtime doesn't provide yet", t.name.c_str(), t.group->size);
+    finish(t, kJoinGroupExit, status);
 }
 
-// The host threads SPURS tasks run on. A task is handed to one waiting for work, or to a new one if none is (so every task
-// still starts at once, as when each had a thread of its own); a thread whose task has ended waits for the next. Making a
-// host thread costs more than many a task's whole run.
+// The host threads SPURS tasks run on. A task goes to one waiting for work, or to a new one if none is, so every task
+// starts at once, as when each had a thread of its own. A thread whose task has ended takes the next that no thread has
+// yet, or waits for one. Making a host thread costs more than many a task's whole run. Of those waiting, the one that
+// waited least is woken: its processor's caches still hold what a task uses, and the processor has slept least.
+// Only one thread is being woken at a time: before it runs a task it wakes another for the next, if there is one. So a
+// burst of tasks started on a busy computer doesn't cost its starter a wake each, and a thread about to have no work
+// takes one of them without any.
 class TaskHosts {
 public:
     void run(std::shared_ptr<Thread> task) {
+        Wake wake;
         {
             const std::lock_guard lock(mutex_);
-            if (idle_ > 0) {
-                handed_.push_back(std::move(task));
-                --idle_;  // (that thread's: so no more tasks are handed over than there are threads waiting)
-                work_.notify_one();
-                return;
-            }
+            tasks_.push_back(std::move(task));
+            wake = next_to_wake();
         }
-        GuestThread([this, first = std::move(task)]() mutable { host(std::move(first)); }).detach();
+        rouse(wake);
     }
 
 private:
-    void host(std::shared_ptr<Thread> task) {
-        for (;;) {
-            run_thread(std::move(task));
+    struct Host {
+        std::condition_variable work;
+        bool woken = false;  // (with the mutex)
+        Clock::time_point idle_since{};  // (written before it is among those waiting)
+        std::atomic<const char*> program{nullptr};  // the one it runs, for RR7_PROFILE
+    };
+    // What there is to do once the mutex is let go: nothing, a thread to wake, or one to make.
+    struct Wake {
+        Host* host = nullptr;
+        bool make = false;
+    };
+    // With the mutex: if a task has no thread and none is on its way (waking_), one that is to have it.
+    Wake next_to_wake() {
+        if (tasks_.empty() || waking_) return {};
+        waking_ = true;
+        if (idle_.empty()) return {.make = true};
+        Host* const h = idle_.back();
+        idle_.pop_back();
+        h->woken = true;
+        return {.host = h};
+    }
+    void rouse(const Wake& wake) {
+        if (wake.host) {
+            const uint64_t idle_us = since_ns(wake.host->idle_since) / 1000;
+            g_task_idle[static_cast<size_t>(std::ranges::upper_bound(kIdleBelow, idle_us) - kIdleBelow.begin())].fetch_add(1, std::memory_order_relaxed);
+            // (Without the lock, which it takes as it wakes. It is there still: its thread never ends.)
+            wake.host->work.notify_one();
+        } else if (wake.make) {
+            g_task_hosts.fetch_add(1, std::memory_order_relaxed);
+            GuestThread([this] { host(); }).detach();
+        }
+    }
+    // The next task, waited for if there is none; `woken`: this thread was woken (or made) for one.
+    std::shared_ptr<Thread> next(Host& self, bool woken) {
+        std::shared_ptr<Thread> task;
+        Wake wake;
+        {
             std::unique_lock lock(mutex_);
-            ++idle_;
-            work_.wait(lock, [&] { return !handed_.empty(); });
-            task = std::move(handed_.front());
-            handed_.pop_front();
+            for (;;) {
+                if (woken) waking_ = false;
+                else if (!tasks_.empty()) g_task_taken.fetch_add(1, std::memory_order_relaxed);
+                if (!tasks_.empty()) break;
+                // (A task there was may have gone to a thread that had just ended its own.)
+                self.idle_since = Clock::now();
+                idle_.push_back(&self);
+                self.work.wait(lock, [&] { return self.woken; });
+                self.woken = false;
+                woken = true;
+            }
+            task = std::move(tasks_.front());
+            tasks_.pop_front();
+            wake = next_to_wake();
+        }
+        rouse(wake);
+        return task;
+    }
+    void host() {
+        Host& self = *new Host;  // (its thread never ends)
+        const bool profiled = profile_asked();
+        if (profiled) profile_work_thread(self.program);
+        for (bool woken = true;; woken = false) {
+            std::shared_ptr<Thread> task = next(self, woken);
+            while (task) {
+                if (profiled) self.program.store(profile_name(*task->program), std::memory_order_relaxed);
+                Thread& t = *task;
+                run_thread(t);
+                std::shared_ptr<Thread> after = std::move(t.successor);
+                if (after) g_task_followed.fetch_add(1, std::memory_order_relaxed);
+                task = std::move(after);  // (the ended one's memory is given back, and the next has it)
+            }
+            if (profiled) self.program.store(nullptr, std::memory_order_relaxed);
         }
     }
 
     std::mutex mutex_;
-    std::condition_variable work_;
-    std::deque<std::shared_ptr<Thread>> handed_;  // tasks handed over, not yet taken up
-    size_t idle_ = 0;                             // threads waiting, less the tasks handed over
+    std::deque<std::shared_ptr<Thread>> tasks_;  // started, and no thread's yet
+    std::vector<Host*> idle_;                    // the threads waiting, the last to wait last
+    bool waking_ = false;                        // a thread is on its way for a task: true whenever there is one in tasks_
 };
 // (Never destroyed: its threads wait on it as the process ends.)
 TaskHosts& task_hosts() {
     static TaskHosts& hosts = *new TaskHosts;
     return hosts;
+}
+void release_successor(Thread& t) {
+    t.successor_transfers = 0;
+    task_hosts().run(std::move(t.successor));
 }
 
 // The program's memory as the system leaves it for a new thread: its segments, zeroes elsewhere, the arguments in $3 to $6.
@@ -704,7 +943,7 @@ void prepare(Thread& t) {
     // (The SPU helpers' shuffles need SSSE3 when built to assume it: spu.hpp.)
     static const bool host_fits = qilin::rt::spu::host_has_ssse3() || !QILIN_SPU_SSSE3;
     if (!host_fits) fatal("this computer's processor lacks SSSE3, which the SPU programs' translation is built to use");
-    t.ls.renew();
+    t.ls.renew(t.task ? t.program->blocks.load(std::memory_order_relaxed) : kAllBlocks);
     uint8_t* const ls = t.ls.data();
     const uint8_t* const file = guest_memory() + t.program->address;
     for (const qilin::SpuSegment& segment : t.program->image.segments) {
@@ -745,7 +984,8 @@ void prepare(Thread& t) {
     }
     t.out_mailbox = 0;
     t.reserved = false;
-    t.lsa = t.eah = t.eal = t.size = t.tag = t.tag_mask = t.atomic_status = 0;
+    std::ranges::fill(t.spu.transfer, 0u);
+    t.atomic_status = 0;
     t.atomic_pending = false;
 }
 
@@ -936,7 +1176,7 @@ void sys_spu_thread_group_start(Cpu& c) {
     const std::lock_guard lock(g_mutex);
     for (const auto& thread : group->threads) {
         prepare(*thread);
-        thread->host = GuestThread([thread] { run_thread(thread); });
+        thread->host = GuestThread([thread] { run_thread(*thread); });
     }
     c.r[3] = kOk;
 }
@@ -1126,7 +1366,8 @@ constexpr NativeImport kImports[] = {
 std::span<const NativeSystemCall> spu_system_calls() { return kCalls; }
 std::span<const NativeImport> spu_imports() { return kImports; }
 
-// A SPURS task: a thread of no group, started at once, on a host thread of its own (spurs.cpp: what SPURS makes of it).
+// A SPURS task: a thread of no group, on a host thread kept for tasks (TaskHosts): at once, or after the task that started
+// it, if one did. (spurs.cpp: what SPURS makes of it.)
 bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
     const Clock::time_point setup_start = Clock::now();
     auto program = program_at(setup.image);
@@ -1150,19 +1391,28 @@ bool start_spu_task(const SpuTaskSetup& setup, uint32_t id_out) {
         thread->id = g_next_thread++;
         g_threads.emplace(thread->id, thread);
     }
-    prepare(*thread);
     if (id_out) store32(id_out, setup.id);
     // (The task's record is dropped when it ends: finish.)
-    task_hosts().run(std::move(thread));
+    if (Thread* const starter = g_running_task) {
+        let_go(*starter);  // (an earlier one)
+        starter->successor = std::move(thread);
+    } else {
+        task_hosts().run(std::move(thread));
+    }
     ++g_tasks_started;
     g_task_setup_ns += since_ns(setup_start);
     return true;
 }
 
 void spu_report() {
-    qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them)", static_cast<unsigned long long>(g_tasks_started.load()),
-                   static_cast<double>(g_task_setup_ns.load()) / 1e6);
+    qilin::rt::log("spu: %llu SPURS tasks started (%.0f ms starting them, %.0f ms loading them on their own threads)", static_cast<unsigned long long>(g_tasks_started.load()),
+                   static_cast<double>(g_task_setup_ns.load()) / 1e6, static_cast<double>(g_task_load_ns.load()) / 1e6);
     using ull = unsigned long long;
+    const auto idle = [](size_t i) { return ull{g_task_idle[i].load(std::memory_order_relaxed)}; };
+    qilin::rt::log("spu: %llu host threads for them; starts on one that had waited under %u us: %llu, under %u: %llu, under %u: %llu, under %u: %llu, longer: %llu; %llu followed the task that started them, %llu were taken by a thread done with its own",
+                   ull{g_task_hosts.load(std::memory_order_relaxed)}, kIdleBelow[0], idle(0), kIdleBelow[1], idle(1), kIdleBelow[2], idle(2), kIdleBelow[3], idle(3), idle(4),
+                   ull{g_task_followed.load(std::memory_order_relaxed)}, ull{g_task_taken.load(std::memory_order_relaxed)});
+    qilin::rt::log("spu: %zu local stores, %llu of their blocks opened by a write", g_store_count.load(std::memory_order_relaxed), ull{g_blocks_found.load(std::memory_order_relaxed)});
     struct Times {
         std::string name;
         uint64_t runs, ns, redone;
@@ -1180,7 +1430,7 @@ void spu_report() {
         }
     }
     std::ranges::sort(top, std::ranges::greater{}, &Times::ns);
-    for (size_t i = 0; i < top.size() && i < 12; ++i)
+    for (size_t i = 0; i < top.size(); ++i)
         qilin::rt::log("spu: task %s: %llu runs, %.0f ms in all, %.3f ms each; %llu float lanes done again the exact way", top[i].name.c_str(), ull{top[i].runs},
                        static_cast<double>(top[i].ns) / 1e6, static_cast<double>(top[i].ns) / 1e6 / static_cast<double>(top[i].runs), ull{top[i].redone});
     for (const Times& t : redone) qilin::rt::log("spu: program %s: %llu float lanes done again the exact way", t.name.c_str(), ull{t.redone});
@@ -1194,6 +1444,20 @@ void spu_report() {
                            ull{waits}, busy, busy / static_cast<double>(waits), static_cast<double>(thread->worst_busy_ns.load(std::memory_order_relaxed)) / 1e6);
         }
     }
+}
+
+bool spu_store_fault(uintptr_t address) {
+    const size_t count = g_store_count.load(std::memory_order_acquire);
+    for (Store& store : std::span(g_stores.data(), count)) {
+        const uintptr_t at = address - reinterpret_cast<uintptr_t>(store.bytes);
+        if (at >= kSpuLocalStore) continue;
+        const uint32_t block = 1u << (at / kBlockBytes);
+        if (store.open.load(std::memory_order_relaxed) & block) return false;
+        if (!set_writable(store.bytes + at / kBlockBytes * kBlockBytes, kBlockBytes, true)) return false;
+        store.open.fetch_or(block, std::memory_order_relaxed), store.found.fetch_or(block, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
 }
 
 std::mutex& spu_atomic_mutex() { return g_atomic; }

@@ -66,6 +66,10 @@ struct VpInsn {
     unsigned vec_mask = 0, sca_mask = 0;
     bool saturate = false, index_input = false, index_const = false, last = false;
     bool cond_test = false, cond_update = false, cond_reg1 = false, addr_reg1 = false;
+    // The condition tested. `cond_test` has it tested for the writes of both units; a branch is taken where it holds whether
+    // that is set or not: the game's three programs with loops (skinned meshes: up to four matrices a vertex) leave the bit
+    // clear, with "no loop at all", "the next weight is 0" and "less than four" in this field, while every instruction that
+    // isn't conditional has 7 there. (Taken as always, their first branch skipped the loop: nothing was skinned.)
     unsigned cond = 7;  // 0 false, 1 <, 2 ==, 3 <=, 4 >, 5 !=, 6 >=, 7 true
     std::array<uint8_t, 4> cond_swizzle{0, 1, 2, 3};
     unsigned addr_swizzle = 0;

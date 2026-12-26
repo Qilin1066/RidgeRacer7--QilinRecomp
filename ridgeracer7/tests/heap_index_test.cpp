@@ -360,6 +360,21 @@ int main() {
                         static_cast<unsigned long long>(checked.stats.checked), static_cast<unsigned long long>(checked.stats.differed));
         }
     }
+    {
+        // RR7_HEAP_WALKS: ten blocks, every other one given back (0, 1, 2, 3 and 4 free blocks below each), then one
+        // that fits none of the five holes and is cut from the space after them.
+        rr7::heap_index_configure(true, false, true);
+        Guest g;
+        heap_init(g, kHeap, kBase, kSize);
+        std::vector<uint64_t> blocks;
+        for (int i = 0; i < 10; ++i) blocks.push_back(heap_alloc(g, kHeap, 128).r3);
+        for (size_t i = 0; i < blocks.size(); i += 2) heap_free(g, kHeap, blocks[i]);
+        const rr7::HeapWalks frees = rr7::heap_walks(false);
+        check(frees.calls == 5 && frees.blocks == 10 && frees.longest == 4, "the frees' walks counted");
+        heap_alloc(g, kHeap, 256);
+        const rr7::HeapWalks allocations = rr7::heap_walks(true);
+        check(allocations.blocks == 5 && allocations.longest == 5, "the allocations' walks counted");
+    }
     std::printf("heap_index_test: passed\n");
     return 0;
 }

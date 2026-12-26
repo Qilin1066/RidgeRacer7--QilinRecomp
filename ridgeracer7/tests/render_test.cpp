@@ -574,6 +574,41 @@ void test_block_space() {
     CHECK(!b.take(0, 16) && !b.take(16, 3));    // (nothing, or an alignment no power of two)
 }
 
+// The same against a map of its bytes: whatever is taken and given back, no two pieces overlap, a place is refused only when
+// no free piece holds it, and all of it is one piece again at the end.
+void test_block_space_many() {
+    constexpr uint64_t kSize = 4096;
+    rr7::BlockSpace b(kSize);
+    std::vector<uint8_t> used(kSize, 0);
+    std::vector<std::pair<uint64_t, uint64_t>> held;
+    uint32_t seed = 12345;
+    const auto random = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u) / 65536u % n; };
+    bool right = true;
+    for (int step = 0; step < 20000 && right; ++step) {
+        if (held.empty() || random(100) < 55) {
+            const uint64_t bytes = 1 + random(random(8) ? 60 : 700), alignment = uint64_t{1} << random(8);
+            const auto at = b.take(bytes, alignment);
+            if (at) {
+                right = *at % alignment == 0 && *at + bytes <= kSize;
+                for (uint64_t i = *at; right && i < *at + bytes; ++i) right = !used[i], used[i] = 1;
+                held.emplace_back(*at, bytes);
+            } else {
+                for (uint64_t from = 0; right && from + bytes <= kSize; from += alignment)
+                    right = std::find(used.begin() + static_cast<ptrdiff_t>(from), used.begin() + static_cast<ptrdiff_t>(from + bytes), 1) != used.begin() + static_cast<ptrdiff_t>(from + bytes);
+            }
+        } else {
+            const size_t i = random(static_cast<uint32_t>(held.size()));
+            b.give(held[i].first, held[i].second);
+            std::fill_n(used.begin() + static_cast<ptrdiff_t>(held[i].first), held[i].second, uint8_t{0});
+            held[i] = held.back(), held.pop_back();
+        }
+        if (step % 64 == 0) right = right && b.free_bytes() == static_cast<uint64_t>(std::count(used.begin(), used.end(), 0));
+    }
+    CHECK(right);
+    for (const auto& [at, bytes] : held) b.give(at, bytes);
+    CHECK(b.empty() && b.free_bytes() == kSize);
+}
+
 void test_surfaces_as_textures() {
     // A colour surface's pixels as its image holds them are a linear A8R8G8B8 texture's of the same bytes with the remap as
     // stored: the renderer copies one to the other on the GPU (texture_is_plain_argb), so the two orders must agree.
@@ -1222,6 +1257,7 @@ int main() {
     test_dxt();
     test_swizzled();
     test_block_space();
+    test_block_space_many();
     test_texture_layout();
     test_surfaces_as_textures();
     test_format_word();

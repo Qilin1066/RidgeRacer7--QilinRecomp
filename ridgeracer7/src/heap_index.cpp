@@ -2,6 +2,7 @@
 #include "heap_index.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -34,6 +35,15 @@ constexpr uint32_t kWaitAfterRefusal = 256;
 std::mutex g_mutex;
 std::unordered_map<uint32_t, Index> g_heaps;  // by the used list's sentinel
 HeapIndexStats g_stats;
+// Where the last search ended: the lifted code changes the list right after it asks, at the same place, so the change
+// needn't search again. (Under g_mutex; forgotten at any change of any index.)
+struct Found {
+    const Index* index = nullptr;
+    uint32_t address = 0;
+    bool before = false;  // `place` is the first node past the address (an allocation's), not the one at it (a free's)
+    std::map<uint32_t, uint32_t>::iterator place;
+};
+Found g_found;
 std::atomic<bool> g_enabled{!env_is("RR7_HEAP_INDEX", "0")};  // (read before the lock: set only by the tests)
 bool g_check = env_is("RR7_HEAP_CHECK", "1");
 unsigned g_told = 0;  // differences and refusals logged (the first few)
@@ -44,6 +54,7 @@ uint32_t word(const uint8_t* m, uint32_t at) {
 }
 
 void drop(Index& x) {
+    g_found.index = nullptr;
     if (x.valid) ++g_stats.dropped;
     x.used.clear();
     x.valid = false;
@@ -52,6 +63,7 @@ void drop(Index& x) {
 
 // The index from the list itself: every node linked back to the one before, the addresses strictly rising.
 void build(const uint8_t* m, uint32_t sentinel, Index& x) {
+    g_found.index = nullptr;
     x.used.clear();
     x.valid = false;
     uint32_t previous = sentinel, node = word(m, sentinel + kNext), last = 0;
@@ -136,6 +148,31 @@ void checked() {
                        static_cast<unsigned long long>(g_stats.differed));
 }
 
+std::atomic<bool> g_count_walks{env_is("RR7_HEAP_WALKS", "1")};
+HeapWalks g_walks[2];  // the frees', the allocations' (under g_mutex)
+
+// The free list's blocks below `address`: those the game's walk goes through before the place, or before the block an
+// allocation has just taken (a block split there leaves its rest above it). Timed before the game's own walk, so with
+// the list as cold as the game would find it. (The game holds the heap's lock.)
+void count_walk(const uint8_t* m, uint32_t heap, uint32_t address, bool allocation) {
+    const std::lock_guard lock(g_mutex);
+    const auto from = std::chrono::steady_clock::now();
+    uint64_t blocks = 0;
+    for (uint32_t node = word(m, heap + kNext); node != heap && blocks < kMostNodes && word(m, node + kAddress) < address; node = word(m, node + kNext)) ++blocks;
+    const auto took = std::chrono::steady_clock::now() - from;
+    HeapWalks& w = g_walks[allocation];
+    ++w.calls;
+    w.blocks += blocks;
+    if (blocks > w.longest) w.longest = blocks;
+    w.ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count());
+    if (g_walks[0].calls + g_walks[1].calls < 8192) return;
+    qilin::rt::log("heap walks: %llu frees went through %llu free blocks (at most %llu) in %.2f ms, %llu allocations through %llu (at most %llu) in %.2f ms; the last in the heap at %08X",
+                   static_cast<unsigned long long>(g_walks[0].calls), static_cast<unsigned long long>(g_walks[0].blocks), static_cast<unsigned long long>(g_walks[0].longest),
+                   static_cast<double>(g_walks[0].ns) / 1e6, static_cast<unsigned long long>(g_walks[1].calls), static_cast<unsigned long long>(g_walks[1].blocks),
+                   static_cast<unsigned long long>(g_walks[1].longest), static_cast<double>(g_walks[1].ns) / 1e6, heap);
+    g_walks[0] = g_walks[1] = {};
+}
+
 }  // namespace
 
 void heap_reset(uint8_t*, uint64_t heap) {
@@ -149,6 +186,7 @@ void heap_reset(uint8_t*, uint64_t heap) {
 // The allocation's walk: it inserts `node` before the first node whose address is greater than its own, and starts at
 // `first`. The node just before that place (the last with an address no greater) gives the same place in one step.
 uint64_t heap_used_from(uint8_t* m, uint64_t heap, uint64_t node, uint64_t first) {
+    if (g_count_walks.load(std::memory_order_relaxed)) count_walk(m, static_cast<uint32_t>(heap), word(m, static_cast<uint32_t>(node) + kAddress), true);
     if (!g_enabled.load(std::memory_order_relaxed)) return first;
     const uint32_t sentinel = static_cast<uint32_t>(heap) + kUsed;
     const uint32_t address = word(m, static_cast<uint32_t>(node) + kAddress);
@@ -157,6 +195,7 @@ uint64_t heap_used_from(uint8_t* m, uint64_t heap, uint64_t node, uint64_t first
         Index* const x = ready(m, sentinel);
         if (!x) break;
         const auto place = x->used.upper_bound(address);
+        g_found = {x, address, true, place};
         if (place == x->used.begin()) {
             ++g_stats.started;  // (it goes first: the walk's first compare finds that)
             return first;
@@ -192,7 +231,10 @@ void heap_used_insert(uint8_t* m, uint64_t heap, uint64_t node, uint64_t before)
     if (found == g_heaps.end() || !found->second.valid) return;
     Index& x = found->second;
     const uint32_t at = static_cast<uint32_t>(node), address = word(m, at + kAddress);
-    const auto place = x.used.lower_bound(address);
+    // (The first at or past the address: the search's own, but where a node has this very address.)
+    auto place = g_found.index == &x && g_found.address == address && g_found.before ? g_found.place : x.used.lower_bound(address);
+    if (place != x.used.begin() && std::prev(place)->first == address) --place;
+    g_found.index = nullptr;
     const uint32_t expected = place == x.used.end() ? sentinel : place->second;
     const uint32_t previous = place == x.used.begin() ? sentinel : std::prev(place)->second;
     // (An address already in the list, as a block of no bytes leaves, has no strict order: the list is walked.)
@@ -206,6 +248,7 @@ void heap_used_insert(uint8_t* m, uint64_t heap, uint64_t node, uint64_t before)
 
 // The free's walk: the first node whose address is `address`, from `first`.
 uint64_t heap_used_find(uint8_t* m, uint64_t heap, uint64_t address, uint64_t first) {
+    if (g_count_walks.load(std::memory_order_relaxed)) count_walk(m, static_cast<uint32_t>(heap), static_cast<uint32_t>(address), false);
     if (!g_enabled.load(std::memory_order_relaxed)) return first;
     const uint32_t sentinel = static_cast<uint32_t>(heap) + kUsed, wanted = static_cast<uint32_t>(address);
     const std::lock_guard lock(g_mutex);
@@ -213,6 +256,7 @@ uint64_t heap_used_find(uint8_t* m, uint64_t heap, uint64_t address, uint64_t fi
         Index* const x = ready(m, sentinel);
         if (!x) break;
         const auto it = x->used.find(wanted);
+        g_found = {x, wanted, false, it};
         if (it == x->used.end()) break;  // (not in the list: the walk goes to its end, and heap_used_lost follows)
         if (!linked(m, sentinel, *x, it)) {
             drop(*x);
@@ -243,7 +287,9 @@ void heap_used_remove(uint8_t* m, uint64_t heap, uint64_t node) {
     if (found == g_heaps.end() || !found->second.valid) return;
     Index& x = found->second;
     const uint32_t at = static_cast<uint32_t>(node);
-    const auto it = x.used.find(word(m, at + kAddress));
+    const uint32_t address = word(m, at + kAddress);
+    const auto it = g_found.index == &x && g_found.address == address && !g_found.before ? g_found.place : x.used.find(address);
+    g_found.index = nullptr;
     if (it == x.used.end() || it->second != at || !linked(m, sentinel, x, it)) {
         drop(x);
         return;
@@ -263,10 +309,18 @@ HeapIndexStats heap_index_stats() {
     return g_stats;
 }
 
-void heap_index_configure(bool enabled, bool check) {
+HeapWalks heap_walks(bool allocations) {
+    const std::lock_guard lock(g_mutex);
+    return g_walks[allocations];
+}
+
+void heap_index_configure(bool enabled, bool check, bool walks) {
     const std::lock_guard lock(g_mutex);
     g_enabled.store(enabled, std::memory_order_relaxed);
     g_check = check;
+    g_count_walks.store(walks, std::memory_order_relaxed);
+    g_walks[0] = g_walks[1] = {};
+    g_found.index = nullptr;
     g_heaps.clear();
     g_stats = {};
     g_told = 0;

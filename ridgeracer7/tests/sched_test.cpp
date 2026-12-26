@@ -426,6 +426,7 @@ void lend_wakes() {
 // A waiting thread is woken when a change of priority lets it borrow sooner than it was waiting to: the holder made worse
 // than it, it borrows at once, not when its 50 ms are up.
 void lend_hurry() {
+    rr7::run_above_background();  // (as lend_wakes: other programs held this thread off past the 50 ms, three tries in a row)
     rr7::configure_scheduler(1, false, true);
     become_guest(100);
     std::vector<std::thread> threads;
@@ -435,8 +436,8 @@ void lend_hurry() {
     const auto since = [origin] { return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - origin).count(); };
     // Woken for the change, the thread borrows before its 50 ms are up (left to them, never: checked on every try). That
     // needs the priority changed well inside them and the thread run soon after; on a busy machine the host may not run a
-    // thread in time, and such a try (seen from the times, not guessed) is made again, up to three times.
-    constexpr uint32_t kTries = 3;
+    // thread in time, and such a try (seen from the times, not guessed) is made again, up to eight times.
+    constexpr uint32_t kTries = 8;
     bool tried = false;
     for (uint32_t attempt = 0; attempt < kTries && !tried; ++attempt) {
         asked_at = -1, took_at = -1;
@@ -473,7 +474,7 @@ void lend_hurry() {
         tried = took_at.load() - asked_at.load() < 50000 && took_at.load() - changed < slack(20000);
         rr7::set_sched_priority(rr7::kFirstThreadId, 100);
     }
-    check(tried, "a thread let borrow by a change of priority is woken for it, soon (three tries)");
+    check(tried, "a thread let borrow by a change of priority is woken for it, soon (eight tries)");
     rr7::give_up_core();
 }
 
@@ -649,6 +650,79 @@ void waking() {
     }
 }
 
+// The vertical blank's thread asleep behind the RSX's (gcm.cpp), and the plan of a hold's wait. Orders and counts only,
+// which hold however busy the machine is.
+void behind() {
+    using Clock = std::chrono::steady_clock;
+    for (int i = 0; i < 20; ++i) {
+        const auto when = Clock::now() + std::chrono::microseconds(1500 + 130 * i);
+        rr7::sleep_until_on_time(when);
+        check(Clock::now() >= when, "a sleep on time is never short");
+    }
+    rr7::Doorbell bell;
+    std::atomic<int> waits{0}, past{0}, asked{0};
+    // Followed: it goes on after the other's work, never before the time, without a yield of its own.
+    constexpr int kRounds = 30;
+    std::array<Clock::time_point, kRounds + 1> due;
+    const auto start = Clock::now() + 10ms;
+    for (int n = 1; n <= kRounds; ++n) due[static_cast<size_t>(n)] = start + n * 5ms;
+    std::thread other([&] {
+        for (int n = 1; n <= kRounds; ++n) {
+            waits = n;
+            rr7::sleep_until_on_time(due[static_cast<size_t>(n)]);
+            // (One round in three it isn't done until it is waited for in that round: on a full computer the waiter could
+            // come after it was done in every round, and nothing was followed. Ten seconds at most, should it never wait.)
+            if (n % 3 == 0) {
+                const auto most = Clock::now() + 10s;
+                while (!(asked.load() == n && bell.waited_on()) && Clock::now() < most) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(n % 3 * 100));
+            }
+            past = n;
+            bell.ring();
+        }
+    });
+    int followed = 0;
+    for (int n = 1; n <= kRounds; ++n) {
+        const auto when = due[static_cast<size_t>(n)];
+        while (waits.load() < n) std::this_thread::sleep_for(std::chrono::microseconds(100));  // (the other may start late)
+        asked = n;
+        const auto got = bell.sleep_behind([&] { return waits.load() == n && past.load() < n; }, [&] { return past.load() >= n; }, when, Clock::time_point::max());
+        check(Clock::now() >= when, "never before the time");
+        check(!got.followed || (got.came && past.load() >= n), "behind the other's work");
+        followed += got.followed;
+    }
+    other.join();
+    std::printf("%d of %d followed, %llu wake-ups\n", followed, kRounds, static_cast<unsigned long long>(bell.wakeups()));
+    check(followed >= kRounds / 3, "the other is seen to wait");
+    check(bell.wakeups() <= static_cast<uint64_t>(2 * followed), "asleep until the ring");
+    // Not followed: a plain sleep. Followed, and the other never done: until the limit, and says so.
+    auto when = Clock::now() + 3ms;
+    auto got = bell.sleep_behind([] { return false; }, [] { return true; }, when, when + 5ms);
+    check(!got.followed && !got.came && Clock::now() >= when, "nobody to follow");
+    when = Clock::now() + 3ms;
+    got = bell.sleep_behind([] { return true; }, [] { return false; }, when, when + 5ms);
+    check(got.followed && !got.came && Clock::now() >= when + 5ms, "the other not done in time");
+    // Done before the time (as no RSX is): the time is waited for all the same.
+    when = Clock::now() + 20ms;
+    got = bell.sleep_behind([] { return true; }, [] { return true; }, when, when + 5ms);
+    check(got.came && Clock::now() >= when, "the time is never cut short");
+
+    // Brief parks: no yields; a store nobody rings for is still seen, and the parks are no more than fit.
+    std::atomic<int> word{0};
+    std::thread writer([&] {
+        std::this_thread::sleep_for(8ms);
+        word = 1;
+    });
+    const uint64_t yields = rr7::host_yields(), wakeups = bell.wakeups();
+    const auto from = Clock::now();
+    check(bell.wait([&] { return word.load() == 1; }, from, Clock::time_point::max(), {.brief = std::chrono::microseconds(250)}), "an unrung store is seen");
+    const auto took = micros(Clock::now() - from);
+    writer.join();
+    check(rr7::host_yields() == yields, "no yields");
+    check(bell.wakeups() - wakeups <= 8 + static_cast<uint64_t>(took) / 1000 + 1, "2 ms of brief parks, then long ones");
+}
+
 // The timer's floor from made-up measures (no clock: what a busy host does to them is given, not waited for). A start-up
 // measured on a busy machine (all nine sleeps 82 to 178 ms late) is held to the ceiling and gives way to the waits that
 // follow within a window of them; a few late waits among good ones move it not at all; a timer that really is later
@@ -772,6 +846,83 @@ void mutex_order(uint32_t protocol) {
     threads.push_back(guest(30, 30, [mutex] { check(sc(102, {mutex, 20000}) == rr7::kEtimedout, "a lock that times out"); }));
     join(threads);
     check(sc(104, {mutex}) == rr7::kOk, "still the owner after another's timeout");
+}
+
+// What the synchronisation calls cost (not in ctest: `ridgeracer7_sched_test bench-sync`), as the game's code makes them: a
+// call with nobody else at the object, one of several objects in turn, and a thread woken by another's post and back.
+void bench_sync() {
+    using Clock = std::chrono::steady_clock;
+    sync_set_up();
+    constexpr int kRounds = 1000000;
+    const auto each = [](const char* what, int rounds, const std::function<void(int)>& body) {
+        // (In short pieces, the quickest told, and the middle one: a busy machine disturbs most of them, not all.)
+        constexpr int kPieces = 200;
+        std::vector<double> pieces;
+        for (int piece = 0; piece < kPieces; ++piece) {
+            const auto from = Clock::now();
+            body(rounds / kPieces);
+            pieces.push_back(std::chrono::duration<double, std::nano>(Clock::now() - from).count() / (rounds / kPieces));
+        }
+        std::ranges::sort(pieces);
+        std::printf("%s: %.1f ns (median %.1f)\n", what, pieces.front(), pieces[kPieces / 2]);
+    };
+    rr7::store32(kAttribute, rr7::kSyncPriority);
+    rr7::store32(kAttribute + 4, 0x20);
+    std::array<uint32_t, 40> mutexes{};
+    for (uint32_t& m : mutexes) {
+        check(sc(100, {kOut, kAttribute}) == rr7::kOk, "sys_mutex_create");
+        m = rr7::load32(kOut);
+    }
+    const Handler lock = system_call(102), unlock = system_call(104), post = system_call(94), wait = system_call(92);
+    Cpu c;
+    each("a mutex locked and let go, one of forty in turn", kRounds, [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            const uint32_t m = mutexes[static_cast<size_t>(i) % mutexes.size()];
+            c.r[3] = m, c.r[4] = 0;
+            lock(c);
+            c.r[3] = m;
+            unlock(c);
+        }
+    });
+    rr7::store32(kLwAttribute, rr7::kSyncPriority);
+    rr7::store32(kLwAttribute + 4, 0x10);
+    check(lw("sys_lwmutex_create", {kLwMutex, kLwAttribute}) == rr7::kOk, "sys_lwmutex_create");
+    const Handler lw_lock = import("sys_lwmutex_lock"), lw_unlock = import("sys_lwmutex_unlock");
+    each("a lightweight mutex locked and let go", kRounds, [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            c.r[3] = kLwMutex, c.r[4] = 0;
+            lw_lock(c);
+            c.r[3] = kLwMutex;
+            lw_unlock(c);
+        }
+    });
+    check(sc(90, {kOut, kAttribute, 0, 10}) == rr7::kOk, "sys_semaphore_create");
+    const uint32_t there = rr7::load32(kOut);
+    check(sc(90, {kOut, kAttribute, 0, 10}) == rr7::kOk, "sys_semaphore_create");
+    const uint32_t back = rr7::load32(kOut);
+    each("a semaphore posted and waited for, nobody else there", kRounds, [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            c.r[3] = there, c.r[4] = 1;
+            post(c);
+            c.r[3] = there, c.r[4] = 0;
+            wait(c);
+        }
+    });
+    constexpr int kTurns = 20000;
+    std::vector<std::thread> threads;
+    threads.push_back(guest(2, 400, [&] {
+        for (int i = 0; i < kTurns; ++i) {
+            sc(92, {there, 0});
+            sc(94, {back, 1});
+        }
+    }));
+    each("another thread woken by a post, and its post waited for", kTurns, [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            sc(94, {there, 1});
+            sc(92, {back, 0});
+        }
+    });
+    join(threads);
 }
 
 void semaphore_order(uint32_t protocol) {
@@ -1041,6 +1192,102 @@ void events_attributes() {
 
 // ---------------------------------------------------------------- no deadlock
 
+// A mutex's quick ways (owner_word.hpp: taken and let go without its lock while nobody waits) mixed with everything that
+// goes under the lock: eight threads at one mutex and one lightweight mutex, all running at once, by locks that wait, time
+// out within microseconds or only try, recursion, and a condition variable's waits, timeouts and signals. Two owners at
+// once, a waiter never woken (a hang) or a mark left behind (the mutex not free at the end) fail.
+void owner_races() {
+    rr7::configure_scheduler(64, false, false);
+    become_guest(500);
+    rr7::store32(kAttribute, rr7::kSyncPriority);
+    rr7::store32(kAttribute + 4, 0x10);
+    check(sc(100, {kOut, kAttribute}) == rr7::kOk, "sys_mutex_create");
+    const uint32_t mutex = rr7::load32(kOut);
+    check(sc(105, {kOut, mutex, kAttribute + 0x40}) == rr7::kOk, "sys_cond_create");
+    const uint32_t cond = rr7::load32(kOut);
+    rr7::store32(kLwAttribute, rr7::kSyncFifo);
+    rr7::store32(kLwAttribute + 4, 0x10);
+    check(lw("sys_lwmutex_create", {kLwMutex, kLwAttribute}) == rr7::kOk, "sys_lwmutex_create");
+    std::atomic<uint32_t> owner{0}, lw_owner{0};
+    std::atomic<uint64_t> timed_out{0}, waited{0};
+    std::vector<std::thread> threads;
+    for (uint32_t i = 0; i < 8; ++i)
+        threads.push_back(guest(600 + i, static_cast<int32_t>(i % 3), [&, i] {
+            const auto owned = [&](std::atomic<uint32_t>& who, int spins) {
+                check(who.exchange(600 + i) == 0, "a mutex had two owners at once");
+                for (int n = 0; n < spins; ++n) rr7::cpu_relax();
+                check(who.exchange(0) == 600 + i, "a mutex had two owners at once");
+            };
+            for (uint32_t n = 0; n < 6000; ++n) {
+                const uint32_t kind = (n * 7 + i) % 11;
+                const uint64_t got = kind == 0 ? sc(103, {mutex}) : sc(102, {mutex, kind < 4 ? 20u * kind : 0u});
+                if (got == rr7::kOk) {
+                    owned(owner, static_cast<int>(kind) * 4);
+                    if (kind == 5) {
+                        check(sc(102, {mutex, 0}) == rr7::kOk && sc(104, {mutex}) == rr7::kOk, "locked again by its owner");
+                        owned(owner, 1);
+                    } else if (kind == 6) {
+                        const uint64_t signalled = sc(107, {cond, 50});
+                        check(signalled == rr7::kOk || signalled == rr7::kEtimedout, "a condition variable's wait");
+                        waited += signalled == rr7::kOk;
+                        owned(owner, 1);
+                    } else if (kind >= 9) {
+                        check(sc(kind == 9 ? 108 : 109, {cond}) == rr7::kOk, "a signal with the mutex held");
+                    }
+                    check(sc(104, {mutex}) == rr7::kOk, "let go by its owner");
+                } else {
+                    check(got == (kind == 0 ? rr7::kEbusy : rr7::kEtimedout), "a lock not had was busy or timed out");
+                    timed_out += kind != 0;
+                    check(sc(104, {mutex}) == rr7::kEperm, "not let go by another");
+                }
+                if (kind == 8) check(sc(108, {cond}) == rr7::kOk, "a signal without the mutex");
+                const uint64_t lw_got = lw("sys_lwmutex_lock", {kLwMutex, kind == 1 ? 15u : 0u});
+                if (lw_got == rr7::kOk) {
+                    check(rr7::load32(kLwMutex) == 600 + i && rr7::load32(kLwMutex + 12) == 1, "the structure names its owner");
+                    owned(lw_owner, static_cast<int>(kind));
+                    check(lw("sys_lwmutex_unlock", {kLwMutex}) == rr7::kOk, "let go by its owner");
+                } else {
+                    check(lw_got == rr7::kEtimedout, "a lightweight mutex's lock timed out");
+                }
+            }
+        }));
+    join(threads);
+    std::printf("mutexes: %llu locks timed out, %llu waits signalled\n", static_cast<unsigned long long>(timed_out.load()), static_cast<unsigned long long>(waited.load()));
+    check(rr7::load32(kLwMutex) == 0xFFFFFFFFu && rr7::load32(kLwMutex + 4) == 0 && rr7::load32(kLwMutex + 12) == 0, "the structure says nobody has it");
+    check(lw("sys_lwmutex_destroy", {kLwMutex}) == rr7::kOk && lw("sys_lwmutex_lock", {kLwMutex, 0}) == rr7::kEsrch, "destroyed, and gone for a thread that used it");
+    check(sc(103, {mutex}) == rr7::kOk && sc(101, {mutex}) == rr7::kEbusy && sc(104, {mutex}) == rr7::kOk, "free at the end; not destroyed while held");
+    check(sc(101, {mutex}) == rr7::kEperm && sc(106, {cond}) == rr7::kOk && sc(101, {mutex}) == rr7::kOk, "destroyed once no condition variable is on it");
+    check(sc(102, {mutex, 0}) == rr7::kEsrch && sc(103, {mutex}) == rr7::kEsrch && sc(104, {mutex}) == rr7::kEsrch, "gone for a thread that used it");
+    rr7::end_sched_thread();
+}
+
+// A parker's wake is never lost, whether it comes before the park, during it or as its time runs out, and one that was
+// taken leaves none behind: two threads hand a number to and fro, parking with and without a time.
+void parker_races() {
+    rr7::Parker parkers[2];
+    std::atomic<int> turn{0};
+    constexpr int kTurns = 8000;
+    const auto play = [&](int me) {
+        for (int n = me; n < kTurns; n += 2) {
+            while (turn.load(std::memory_order_acquire) != n) {
+                const auto until = n % 3 ? std::chrono::steady_clock::time_point::max() : std::chrono::steady_clock::now() + std::chrono::microseconds(n % 40);
+                parkers[me].park_until(until);
+            }
+            turn.store(n + 1, std::memory_order_release);
+            parkers[1 - me].unpark();
+        }
+    };
+    std::thread other(play, 1);
+    play(0);
+    other.join();
+    rr7::Parker quiet;
+    check(!quiet.park_until(std::chrono::steady_clock::now() + 200us), "a park nobody wakes runs out");
+    quiet.unpark();
+    quiet.unpark();
+    check(quiet.park_until(std::chrono::steady_clock::time_point::max()), "a wake given before the park ends it");
+    check(!quiet.park_until(std::chrono::steady_clock::now() + 200us), "and only one");
+}
+
 // Twelve threads of four priorities on two tokens, with no lending (a token kept by a blocked thread would hang this):
 // semaphores, a mutex, an event queue, sleeps and yields, every call followed by its switch point.
 void stress() {
@@ -1115,6 +1362,8 @@ void stress() {
     join(threads);
     check(passes.load() == kThreads * 100, "the relay went round");
     check(rr7::free_core_tokens() == 2 && rr7::threads_waiting_for_core() == 0 && rr7::lent_tokens() == 0, "both tokens back, none lent");
+    owner_races();
+    parker_races();
 }
 
 // ---------------------------------------------------------------- the RSX's holds
@@ -1165,6 +1414,25 @@ void hold() {
     check(!h.catch_up(word, [] {}), "a hold not let go keeps nobody waiting");
     h.gone_on();
     check(!h.catch_up(word, [] {}), "no hold outstanding, no wait");
+    // The game's 5 ms poll of the label (sys_timer_usleep's kLabelPoll): ended by the report, once the RSX has gone on.
+    words[0].store(0);
+    std::atomic<bool> gone{false};
+    using Clock = std::chrono::steady_clock;
+    const auto from = Clock::now();
+    std::thread reporter([&] {
+        std::this_thread::sleep_for(2ms);
+        h.report();
+        words[0].store(1);
+        gone.store(true);
+        h.gone_on();
+    });
+    rr7::ReportPoll::sleep([&] { return words[0].load() != 0; }, from + 2s);
+    check(gone.load() && Clock::now() - from < 1s, "the poll ended by the report");
+    reporter.join();
+    words[0].store(0);
+    const auto again = Clock::now();
+    rr7::ReportPoll::sleep([&] { return words[0].load() != 0; }, again + 3ms);
+    check(Clock::now() - again >= 3ms, "with no report the poll sleeps its time");
 }
 
 // RR7_PROFILE_HITCH's records of waits (WaitSpan): each wait that blocked is told once, as it ends, with who ended it and
@@ -1198,8 +1466,7 @@ void wait_spans() {
         });
         std::unique_lock lock(m);
         queued = true;
-        check(self.wait(lock, 0), "the wait was woken");
-        lock.unlock();
+        check(self.wait(lock, 0) && !lock.owns_lock(), "the wait was woken, and goes on without the lock");
         waker.join();
         const auto spans = take_spans();
         check(spans.size() == 1, "one wait, one record");
@@ -1402,8 +1669,10 @@ int main(int argc, char** argv) {
     else if (name == "lend-wakes") lend_wakes();
     else if (name == "lend-hurry") lend_hurry();
     else if (name == "waking") waking();
+    else if (name == "behind") behind();
     else if (name == "timer-floor") timer_floor_estimate();
     else if (name == "bench") bench();
+    else if (name == "bench-sync") bench_sync();
     else if (name == "free") free_threads();
     else if (name == "mutex-fifo") mutex_order(rr7::kSyncFifo);
     else if (name == "mutex-priority") mutex_order(rr7::kSyncPriority);

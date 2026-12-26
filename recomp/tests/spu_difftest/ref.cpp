@@ -346,9 +346,11 @@ bool step(State& s, const Insn& in, uint32_t pc) {
     // ---- channels and stops: what the hooks would be asked ----
     case Op::rdch: case Op::rchcnt:
         std::memset(out, 0, 16);
-        set(out, 4, 0, in.op == Op::rdch ? channel_value(in.ra()) : channel_count(in.ra()));
+        set(out, 4, 0, in.op != Op::rdch ? channel_count(in.ra()) : in.ra() == 24 ? s.transfer[6] : channel_value(in.ra()));
         return done();
     case Op::wrch:
+        if (in.ra() == 23) return true;
+        if (in.ra() >= 16 && in.ra() <= 22 && in.ra() != 21) return s.transfer[in.ra() - 16] = static_cast<uint32_t>(preferred(T)), true;
         s.wrote_channel = true;
         s.channel = in.ra();
         s.channel_data = preferred(T);

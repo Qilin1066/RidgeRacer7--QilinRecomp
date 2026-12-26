@@ -30,6 +30,7 @@ for i, step in enumerate(("setup", "surfaces", "room in the batch", "textures' u
     PARTS[13 + i] = f"draw step: {step}"
 RSX_WHAT = {1: "commands (put)", 2: "a label (semaphore acquire)", 3: "a jump", 4: "the last flip shown", 5: "the flip", 6: "clears"}
 RSX = 0xFFFF0001
+COMMANDS = 0xFFFF0002  # the commands' thread, where the RSX runs in two (rsx.cpp); RSX is then the render thread
 IMPORT = 0x80000000
 HEADER = struct.Struct("<8sIIQQ")
 NAME = struct.Struct("<III")
@@ -132,7 +133,9 @@ def main():
     events, count, calls, names, lost = read(args.trace)
     print(f"{count} events ({lost} lost to a full buffer)")
     flips, flip_numbers = [], []
+    two = False
     for e in events():
+        two = two or e[1] == COMMANDS
         if e[4] == 9 and e[1] == RSX:
             flips.append(e[0])
             flip_numbers.append((e[2] << 32) | e[3])
@@ -159,7 +162,9 @@ def main():
 
     def thread_label(t):
         if t == RSX:
-            return "RSX"
+            return "RSX render thread" if two else "RSX"
+        if t == COMMANDS:
+            return "RSX commands' thread"
         p = priority.get(t)
         return f"{t:08x}" + (f"(p{p})" if p is not None else "")
 
@@ -234,11 +239,11 @@ def main():
         elif k == "TokenGive":
             release_token(thread, tm)
         elif k == "RsxWait":
-            rsx_open[key] = tm
+            rsx_open[(thread, key)] = tm
         elif k == "RsxDone":
-            since = rsx_open.pop(key, None)
+            since = rsx_open.pop((thread, key), None)
             if since is not None:
-                fr.add(f"RSX {RSX_WHAT.get(key, key)}", since, tm)
+                fr.add(f"{thread_label(thread)} {RSX_WHAT.get(key, key)}", since, tm)
         elif k == "TaskStart":
             task_open[thread] = (key, tm)
         elif k == "TaskEnd":
@@ -267,8 +272,8 @@ def main():
             count_call(thread, stack[0], end)
     for thread, since in waiting.items():
         finish_wait(thread, since, end)
-    for key, since in rsx_open.items():
-        fr.add(f"RSX {RSX_WHAT.get(key, key)}", since, end)
+    for (thread, key), since in rsx_open.items():
+        fr.add(f"{thread_label(thread)} {RSX_WHAT.get(key, key)}", since, end)
     for key, since in task_open.values():
         fr.add(f"task {names.get(key, key)}", since, end)
         fr.count(f"task {names.get(key, key)} runs", since)
@@ -276,10 +281,14 @@ def main():
         fr.add(f"SPU thread {thread:08x} busy", since, end)
 
     intervals = [(flips[i + 1] - flips[i]) / 1e6 for i in range(len(flips) - 1)]
-    # The RSX's thread busy: the interval less its waits (for commands, a label, a jump, a flip to be shown).
-    waits = [f"RSX {RSX_WHAT[k]}" for k in (1, 2, 3, 4)]
+    # The RSX's thread busy: the interval less its waits (for commands, a label, a jump, a flip to be shown). In two threads
+    # that is the commands' thread, and its waits for the render thread, which the trace doesn't have, are in it; the render
+    # thread's work is "RSX frame: the RSX's thread's processor time".
+    reader = thread_label(COMMANDS if two else RSX)
+    waits = [f"{reader} {RSX_WHAT[k]}" for k in (1, 2, 3, 4)]
+    busy = f"{reader} busy" + (" or waiting for the render thread" if two else "")
     for i, sums in enumerate(fr.sums):
-        sums["RSX busy"] = max(flips[i + 1] - flips[i] - sum(sums[w] for w in waits), 0)
+        sums[busy] = max(flips[i + 1] - flips[i] - sum(sums[w] for w in waits), 0)
     # Count the flips in (begin, begin + 1s]. A full window reaches its
     # minimum when a flip leaves it, so each flip is a candidate beginning.
     worst = None

@@ -18,15 +18,14 @@
 // Runtime code: no std::format here (macOS 10.15, see CMakeLists.txt).
 #pragma once
 
-#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <span>
 
 #include "qilin/rt/fp.hpp"
 #if defined(_MSC_VER) && !defined(__clang__)
+#include <atomic>
 #include <intrin.h>  // the high half of a 64-bit multiply
 #endif
 
@@ -42,6 +41,22 @@
 namespace qilin::rt {
 
 static_assert(std::endian::native == std::endian::little, "hosts are little-endian; the guest is big-endian");
+
+// ---- fences ----
+// What std::atomic_signal_fence and std::atomic_thread_fence are, for GCC and Clang without <atomic>, which every lifted
+// file would read. loop_fence: a compiler barrier, at a loop's head; the others are the guest's sync (full), lwsync and
+// eieio (acquire and release) and isync (acquire).
+#if defined(_MSC_VER) && !defined(__clang__)
+QILIN_INLINE void loop_fence() { std::atomic_signal_fence(std::memory_order_seq_cst); }
+QILIN_INLINE void fence_full() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+QILIN_INLINE void fence_ordered() { std::atomic_thread_fence(std::memory_order_acq_rel); }
+QILIN_INLINE void fence_acquire() { std::atomic_thread_fence(std::memory_order_acquire); }
+#else
+QILIN_INLINE void loop_fence() { __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+QILIN_INLINE void fence_full() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+QILIN_INLINE void fence_ordered() { __atomic_thread_fence(__ATOMIC_ACQ_REL); }
+QILIN_INLINE void fence_acquire() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+#endif
 
 struct Cpu;
 using GuestFn = void (*)(Cpu&);
@@ -84,6 +99,29 @@ struct Cpu {
     }
 };
 
+// ---- calls through a register ----
+// The lifted functions by address (dispatch.hpp's FunctionIndex, which publishes itself here), so that lifted code
+// goes straight to the one a register holds; anything else (an import, one of the runtime's functions, a mistake) is
+// for the runtime's hook. Where nothing is published, everything is.
+struct LiftedFunction {
+    uint32_t address;
+    GuestFn fn;
+};
+struct CallTable {
+    static constexpr uint16_t kNone = 0xFFFF;
+    uint32_t first = 0, count = 0;     // the first function's address, and the words from there to the last's
+    const uint16_t* slots = nullptr;   // for each word, the number of the function that starts there, or kNone
+    const LiftedFunction* functions = nullptr;
+};
+inline CallTable g_calls;
+// (`target` a multiple of four, as the processor takes it.)
+QILIN_INLINE void call_through(Cpu& c, uint32_t target) {
+    const uint32_t slot = (target - g_calls.first) / 4;  // (an address below the first wraps past the end)
+    if (slot < g_calls.count)
+        if (const uint16_t i = g_calls.slots[slot]; i != CallTable::kNone) return g_calls.functions[i].fn(c);
+    c.hooks->call(c, target);
+}
+
 // ---- C++ exceptions: the guest's unwinder entering a landing pad ----
 // The game's own unwinder (lifted with the rest) ends, once it has found a landing pad, in __builtin_eh_return's
 // epilogue: the registers of the pad's frame restored, the stack pointer moved up to that frame by a register, and a
@@ -100,7 +138,11 @@ struct GuestUnwind {
 };
 [[noreturn]] void eh_return(const Cpu& c);
 // The only try lifted code runs in (unwind.cpp): lifted functions have none of their own.
-void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), std::span<const uint32_t> pads);
+void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), const uint32_t* pads, size_t pad_count);
+template <size_t N>
+void run_with_landing_pads(Cpu& c, void (*start)(Cpu&), void (*at_pad)(Cpu&, uint32_t pad), const uint32_t (&pads)[N]) {
+    run_with_landing_pads(c, start, at_pad, pads, N);
+}
 
 // mtfsf: the FPSCR's fields picked by the mask (bit 7 field 0, FPSCR bits 0-3) from the low word of frB's bits. FEX and VX
 // (bits 1 and 2) are summaries, not written: VX is the OR of the invalid-operation bits, FEX of the exceptions enabled.
@@ -152,6 +194,22 @@ QILIN_INLINE void write64(uint8_t* m, uint32_t a, uint64_t v) {
     const uint64_t s = std::byteswap(v);
     std::memcpy(m + a, &s, 8);
 }
+// The same at a register's address and a displacement (-32768 to 32767), as most of the guest's accesses are: the
+// register's low 32 bits, then the displacement, added in the host's 64 bits, not wrapped to 32 again. So the host
+// addresses base + displacement in the instruction itself, and its compiler can tell two fields of one object (or two
+// slots of the stack) apart. The guest's address would be another only where the sum leaves the 32 bits, at either end
+// of its memory: neither the first nor the last 64 KiB is ever mapped, nor are the 64 KiB either side of the whole
+// (AddressSpace), so such an access faults either way.
+QILIN_INLINE const uint8_t* place(const uint8_t* m, uint64_t base, int32_t disp) { return m + static_cast<uint32_t>(base) + disp; }
+QILIN_INLINE uint8_t* place(uint8_t* m, uint64_t base, int32_t disp) { return m + static_cast<uint32_t>(base) + disp; }
+QILIN_INLINE uint64_t read8(const uint8_t* m, uint64_t base, int32_t disp) { return *place(m, base, disp); }
+QILIN_INLINE uint64_t read16(const uint8_t* m, uint64_t base, int32_t disp) { return read16(place(m, base, disp), 0u); }
+QILIN_INLINE uint64_t read32(const uint8_t* m, uint64_t base, int32_t disp) { return read32(place(m, base, disp), 0u); }
+QILIN_INLINE uint64_t read64(const uint8_t* m, uint64_t base, int32_t disp) { return read64(place(m, base, disp), 0u); }
+QILIN_INLINE void write8(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { *place(m, base, disp) = static_cast<uint8_t>(v); }
+QILIN_INLINE void write16(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write16(place(m, base, disp), 0u, v); }
+QILIN_INLINE void write32(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write32(place(m, base, disp), 0u, v); }
+QILIN_INLINE void write64(uint8_t* m, uint64_t base, int32_t disp, uint64_t v) { write64(place(m, base, disp), 0u, v); }
 // The same through a Cpu, for the runtime's own code.
 QILIN_INLINE uint64_t read8(const Cpu& c, uint32_t a) { return read8(c.mem, a); }
 QILIN_INLINE uint64_t read16(const Cpu& c, uint32_t a) { return read16(c.mem, a); }
@@ -232,6 +290,8 @@ QILIN_INLINE uint64_t rot32(uint64_t x, unsigned n) {
     const uint32_t rotated = std::rotl(static_cast<uint32_t>(x), static_cast<int>(n & 31));
     return uint64_t{rotated} << 32 | rotated;
 }
+// The low word rotated left (n 1 to 31), the high word zero: rot32 under a mask of the low word alone.
+QILIN_INLINE uint64_t rotw(uint64_t x, unsigned n) { return std::rotl(static_cast<uint32_t>(x), static_cast<int>(n)); }
 // Shifts by a register take one more bit of the amount than the width needs: an amount past the width gives 0 (or all sign).
 QILIN_INLINE uint64_t slw(uint64_t x, uint64_t amount) {
     const unsigned n = amount & 63;

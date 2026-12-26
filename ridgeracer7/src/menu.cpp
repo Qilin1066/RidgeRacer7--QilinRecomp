@@ -12,6 +12,7 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <iterator>
 #include <bit>
@@ -160,8 +161,8 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         qilin::rt::log("the settings menu can't start (its Vulkan side)");
         return;
     }
-    // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock): the
-    // backend's own submissions (its font texture's uploads) are made under it too.
+    // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock) where the
+    // backend has submissions of its own to make (its font texture's uploads: overlay_use).
     display.set_overlay([this](VkCommandBuffer cb) {
         if (!drawn_) return;
         const VkFormat format = display_.swap_format();
@@ -177,6 +178,12 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
         }
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     });
+    // A picture that is in the window already isn't presented again: the main loop waits for the game's next one. (With
+    // pictures between the game's, which are due by the clock, only a millisecond at a time.)
+    display.set_idle_wait([this](std::chrono::nanoseconds most) {
+        constexpr std::chrono::nanoseconds by_the_clock = std::chrono::milliseconds(1);
+        wait_for_flip(s_.interpolate || s_.fsr3_frame_generation ? std::min(most, by_the_clock) : most);
+    });
     display.set_event_hook([this](const void* e) { return handle(e); });
     display.set_pad_filter([this](uint32_t id, uint32_t buttons) { return game_pad_buttons(id, buttons); });
     ok_ = true;
@@ -191,6 +198,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
 
 Menu::~Menu() {
     display_.set_overlay(nullptr);
+    display_.set_idle_wait(nullptr);
     display_.set_event_hook(nullptr);
     display_.set_pad_filter(nullptr);
     if (vulkan_backend_) {
@@ -420,6 +428,16 @@ void Menu::bind(const Binding& b) {
     wait_release_ = true;
 }
 
+// What the display is told of the overlay (Display::set_overlay_use), once this pass has drawn it or left it out.
+void Menu::overlay_use() {
+    using Use = host::Display::Overlay;
+    if (!drawn_) return display_.set_overlay_use(Use::none, false);
+    bool uploads = false;
+    if (const ImDrawData* data = ImGui::GetDrawData(); data && data->Textures)
+        for (const ImTextureData* texture : *data->Textures) uploads = uploads || texture->Status != ImTextureStatus_OK;
+    display_.set_overlay_use(only_times_ ? Use::with_pictures : Use::always, uploads);
+}
+
 void Menu::tick() {
     if (!ok_) return;
     {
@@ -476,8 +494,13 @@ void Menu::tick() {
     const bool banner = !banner_.empty() && SDL_GetTicks() < banner_until_;
     if (!open_ && !hint_ && !banner && !s_.performance_overlay) {
         drawn_ = false;
+        overlay_use();
         return;
     }
+    // F3's frame times by themselves change only as pictures are shown: drawn once for each, not at every pass.
+    const bool only_times = !open_ && !hint_ && !banner;
+    if (only_times && only_times_ && drawn_ && times_drawn_at_ == frames_shown_) return overlay_use();
+    only_times_ = only_times, times_drawn_at_ = frames_shown_;
     follow_scale();
     ImGui_ImplVulkan_NewFrame();
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
@@ -494,6 +517,7 @@ void Menu::tick() {
     if (s_.performance_overlay) draw_frame_times();
     ImGui::Render();
     drawn_ = true;
+    overlay_use();
     if (!open_) return;
     display_.set_picture(picture_of(s_));  // shown at once, under the menu
     if (quit_) {

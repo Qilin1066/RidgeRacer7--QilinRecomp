@@ -38,10 +38,24 @@ qilin::host::AudioOut::PacedStats paced_stats_after(qilin::host::AudioOut& out, 
     }
     return sum;
 }
+
+// Every sample there is, at the volumes the menu has: as the plain arithmetic gives it, and nothing past the end written.
+void volume() {
+    std::vector<int16_t> all(65536 + 3), got(all.size() + 1, 77);  // (3 more: not a whole number of vectors)
+    for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<int16_t>(static_cast<int>(i & 0xffff) - 32768);
+    bool same = true;
+    for (unsigned percent = 0; percent <= 100; ++percent) {
+        const float gain = static_cast<float>(percent) / 100.0f;
+        qilin::host::scale_samples(all.data(), got.data(), all.size(), gain);
+        for (size_t i = 0; i < all.size(); ++i) same &= got[i] == static_cast<int16_t>(std::lrint(all[i] * gain));
+    }
+    check(same && got.back() == 77, "every sample at every volume");
+}
 }  // namespace
 
 int main() {
     using qilin::host::AudioOut;
+    volume();
     constexpr size_t kBlock = 256, kPrime = 1024;
     const std::vector<int16_t> block(kBlock * 2, 1000);
     // No sound system at all (a driver SDL doesn't have): silent, said once, and nothing stops.

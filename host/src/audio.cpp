@@ -13,6 +13,12 @@
 
 #include "qilin/host/display_names.hpp"
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -26,8 +32,9 @@ struct AudioOut::Pulls {
     std::atomic<bool> expecting{false};  // sound is being put: the queue running dry is an underrun
     std::atomic<uint32_t> last_frames{0};
     std::atomic<uint32_t> alive{0};  // every request, never taken back to 0: a card that stops asking has stopped
-    std::mutex mutex;
-    PacedStats stats;
+    // (Counted without a lock: the card's thread never waits for the mixer's.)
+    std::atomic<uint32_t> pulls{0}, underruns{0};
+    std::atomic<uint64_t> short_frames{0};
 };
 
 // A stream being opened. The system can take half a second and more over it (a Bluetooth headset, a driver waking up), so
@@ -113,11 +120,10 @@ void SDLCALL on_pull(void* userdata, SDL_AudioStream* stream, int, int total) {
         const int queued = SDL_GetAudioStreamQueued(stream);
         if (queued >= 0 && total > queued) short_bytes = total - queued;
     }
-    const std::lock_guard lock(p.mutex);
-    ++p.stats.pulls;
+    p.pulls.fetch_add(1, std::memory_order_relaxed);
     if (short_bytes > kMarginFrames * kFrameBytes) {
-        ++p.stats.underruns;
-        p.stats.short_frames += static_cast<uint64_t>(short_bytes / kFrameBytes);
+        p.short_frames.fetch_add(static_cast<uint64_t>(short_bytes / kFrameBytes), std::memory_order_relaxed);
+        p.underruns.fetch_add(1, std::memory_order_release);  // (its frames counted before it: take_paced_stats)
     }
 }
 // SDL_EVENT_AUDIO_DEVICE_REMOVED: SDL keeps a removed device's streams going (a "zombie" that takes the sound and drops
@@ -129,6 +135,31 @@ bool SDLCALL removal_watch(void* self, SDL_Event* event) {
     return true;
 }
 }  // namespace
+
+// Samples at a steady gain of 0 to 1, rounded to nearest (ties to even, as lrint).
+void scale_samples(const int16_t* from, int16_t* to, size_t samples, float gain) {
+    if (gain == 0.0f) {
+        std::fill_n(to, samples, int16_t{0});
+        return;
+    }
+    size_t i = 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    const __m128 g = _mm_set1_ps(gain);
+    for (; samples - i >= 8; i += 8) {
+        const __m128i s = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + i));
+        const __m128i low = _mm_srai_epi32(_mm_unpacklo_epi16(s, s), 16), high = _mm_srai_epi32(_mm_unpackhi_epi16(s, s), 16);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to + i), _mm_packs_epi32(_mm_cvtps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(low), g)),
+                                                                             _mm_cvtps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(high), g))));
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    for (; samples - i >= 8; i += 8) {
+        const int16x8_t s = vld1q_s16(from + i);
+        const float32x4_t low = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s))), high = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s)));
+        vst1q_s16(to + i, vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(low, gain))), vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(high, gain)))));
+    }
+#endif
+    for (; i < samples; ++i) to[i] = static_cast<int16_t>(std::lrint(std::clamp(from[i] * gain, -32768.0f, 32767.0f)));
+}
 
 void AudioOut::device_removed(uint32_t which) {
     if (!which) return;
@@ -335,10 +366,12 @@ const int16_t* AudioOut::gained(const int16_t* lr, size_t frames) {
     gained_.resize(frames * 2);
     const size_t ramp = std::max<size_t>(1, rate_ / 100);
     const float from = gain_applied_, to = gain_;
-    for (size_t i = 0; i < frames; ++i) {
-        const float g = i < ramp && from != to ? from + (to - from) * static_cast<float>(i + 1) / static_cast<float>(ramp) : (i < ramp ? from : to);
+    const size_t ramped = from != to ? std::min(ramp, frames) : 0;
+    for (size_t i = 0; i < ramped; ++i) {
+        const float g = from + (to - from) * static_cast<float>(i + 1) / static_cast<float>(ramp);
         for (size_t k = 0; k < 2; ++k) gained_[2 * i + k] = static_cast<int16_t>(std::lrint(std::clamp(lr[2 * i + k] * g, -32768.0f, 32767.0f)));
     }
+    scale_samples(lr + 2 * ramped, gained_.data() + 2 * ramped, 2 * (frames - ramped), to);
     gain_applied_ = frames >= ramp ? to : from + (to - from) * static_cast<float>(frames) / static_cast<float>(ramp);
     return gained_.data();
 }
@@ -510,8 +543,11 @@ void AudioOut::fade_out() {
 }
 
 AudioOut::PacedStats AudioOut::take_paced_stats() {
-    const std::lock_guard lock(pulls_->mutex);
-    return std::exchange(pulls_->stats, {});
+    PacedStats stats;
+    stats.pulls = pulls_->pulls.exchange(0, std::memory_order_relaxed);
+    stats.underruns = pulls_->underruns.exchange(0, std::memory_order_acquire);
+    stats.short_frames = pulls_->short_frames.exchange(0, std::memory_order_relaxed);
+    return stats;
 }
 
 bool set_audio_thread_priority(AudioThread role) {

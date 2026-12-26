@@ -217,6 +217,7 @@ struct Display::Impl {
         float aspect = 16.0f / 9.0f;
         uint32_t lines = 0;
         VkImageLayout layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        bool operator==(const Src&) const = default;
     };
     Options options;
     Picture picture;
@@ -360,7 +361,8 @@ struct Display::Impl {
         entry.wheel = SDL_GetJoystickTypeForID(id) == SDL_JOYSTICK_TYPE_WHEEL;
         const char* name = SDL_GetGamepadName(pad);
         say("controllers: \"%s\" connected (press a button to check it)", name ? name : "a controller");
-        entry.gyro = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
+        // (Only for a program that asks: it is a stream of hundreds of events a second, each of them read, and the pad's battery.)
+        entry.gyro = options.gyro && SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, true);
         if (entry.gyro) say("controllers: it has a gyroscope (for aiming by motion)");
         pads.push_back(entry);
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
@@ -416,6 +418,28 @@ struct Display::Impl {
     bool in_live_step = false;
     SDL_EventFilter live_watch = nullptr;  // set_live_resize's event watch, once added
     std::function<void(VkCommandBuffer)> overlay;
+    Overlay overlay_use = Overlay::always;  // (set_overlay_use)
+    bool overlay_queue = true;
+    detail::OverlayUse overlay_now() const {
+        if (!overlay || overlay_use == Overlay::none) return detail::OverlayUse::none;
+        return overlay_use == Overlay::always ? detail::OverlayUse::always : detail::OverlayUse::with_pictures;
+    }
+    // Presenting again only what isn't in the window yet (detail::Repeats).
+    detail::Repeats repeats;
+    Picture shown_picture;    // the settings of the last present
+    float shown_inset = 0;
+    std::chrono::steady_clock::duration refresh = std::chrono::microseconds(16667);  // the display's, at the last swapchain
+    std::chrono::steady_clock::duration idle{};  // what the next poll waits
+    std::function<void(std::chrono::nanoseconds)> idle_wait;
+    // `main` (and the second picture as it was) is in the window as it would be presented: the next poll waits instead. Not
+    // while the system holds the message pump (a window being resized), where nothing would wait, and where a present is
+    // what finds the window's new size.
+    bool in_window_already(const Src& main) {
+        if (!window || background || in_live_step || need_rebuild || !swapchain) return false;
+        const bool same = main == last && picture == shown_picture && inset_fraction == shown_inset;
+        idle = repeats.wait(std::chrono::steady_clock::now(), same, overlay_now(), vsync_built, refresh);
+        return idle > idle.zero();
+    }
 
     // The picture's drawing.
     VkShaderModule vert = VK_NULL_HANDLE, plain = VK_NULL_HANDLE, crt = VK_NULL_HANDLE;
@@ -516,11 +540,20 @@ struct Display::Impl {
         }
     }
 
-    // The two looks' pipelines, for the format drawn into.
+    // The looks' pipelines, for the format drawn into: the plain one at once, the CRT's when it is first drawn with (it was
+    // made at every start, for a look that is off unless chosen).
     void make_pipelines(VkFormat format) {
         if (format == pipeline_format) return;
         destroy_pipelines();
         pipeline_format = format;
+        make_pipeline(Look::plain);
+    }
+    VkPipeline pipeline_of(Look look) {
+        if (!pipelines[look == Look::crt ? 1 : 0]) make_pipeline(look);
+        return pipelines[look == Look::crt ? 1 : 0];
+    }
+    void make_pipeline(Look look) {
+        const VkFormat format = pipeline_format;
         VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -561,11 +594,8 @@ struct Display::Impl {
         pci.pColorBlendState = &cb;
         pci.pDynamicState = &ds;
         pci.layout = layout;
-        const VkShaderModule frags[2] = {plain, crt};
-        for (int i = 0; i < 2; ++i) {
-            stages[1].module = frags[i];
-            check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[i]), "vkCreateGraphicsPipelines");
-        }
+        stages[1].module = look == Look::crt ? crt : plain;
+        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[look == Look::crt ? 1 : 0]), "vkCreateGraphicsPipelines");
     }
 
     void destroy_views() {
@@ -784,6 +814,8 @@ struct Display::Impl {
         VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         for (auto& s : rendered) check(vkCreateSemaphore(gpu.device, &si, nullptr, &s), "vkCreateSemaphore");
         make_pipelines(swap_format);
+        if (const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); m && m->refresh_rate >= 1.0f)
+            refresh = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / double(m->refresh_rate)));
         need_rebuild = false;
         acquire_stuck = false;
         images_refused.worked();
@@ -809,15 +841,35 @@ struct Display::Impl {
         return {{int32_t((size.width - scaled_extent.width) / 2), int32_t((size.height - scaled_extent.height) / 2)}, scaled_extent};
     }
 
+    // An image's change of layout between the stages that use it before and after. (host::transition waits for everything
+    // the queue was given before and holds back everything after: a present took its turn alone between the game's own
+    // passes, those of the next frame too.)
+    void change(VkImage image, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags2 before, VkAccessFlags2 written, VkPipelineStageFlags2 after,
+                VkAccessFlags2 used) {
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = before, b.srcAccessMask = written;
+        b.dstStageMask = after, b.dstAccessMask = used;
+        b.oldLayout = from, b.newLayout = to;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dep.imageMemoryBarrierCount = 1, dep.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &dep);
+    }
+
     // A source ready to sample: the uploaded frame copied in, or the caller's image waited for.
     void prepare(const Src& src, const Buffer& stage, const Image& im) {
         if (src.image == VK_NULL_HANDLE) {
-            transition(cmd, im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            constexpr VkPipelineStageFlags2 readers = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;  // (FSR's)
+            change(im.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, readers, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT);
             VkBufferImageCopy region{};
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             region.imageExtent = {im.width, im.height, 1};
             vkCmdCopyBufferToImage(cmd, stage.buffer, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            transition(cmd, im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            change(im.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_WRITE_BIT, readers, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         } else if (src.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             transition(cmd, src.image, src.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
@@ -830,7 +882,11 @@ struct Display::Impl {
         prepare(main, staging, frame);
         if (second) prepare(*second, staging2, frame2);
         post.record(cmd);  // (the main picture's SMAA and FSR, as prepared in show())
-        transition(cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        // (After the acquired image's semaphore, waited for at this stage; headless, after the last picture's copy out.)
+        change(dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | (window ? VkPipelineStageFlags2{0} : VK_PIPELINE_STAGE_2_COPY_BIT),
+               window ? VkAccessFlags2{0} : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
         VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         color.imageView = dst_view;
         color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -851,7 +907,7 @@ struct Display::Impl {
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[picture.look == Look::crt ? 1 : 0]);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(picture.look));
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         const uint32_t lines = main.lines;
         const double raster_width = std::round(static_cast<double>(lines) * main.aspect);
@@ -866,7 +922,7 @@ struct Display::Impl {
             if (ivp.width > 0 && ivp.height > 0) {
                 inset = {ivp.x, ivp.y, ivp.width, ivp.height};
                 vkCmdSetViewport(cmd, 0, 1, &ivp);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelines[0]);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(Look::plain));
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set2, 0, nullptr);
                 const Push q{{ivp.width, ivp.height}, 0, 0};
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
@@ -879,7 +935,10 @@ struct Display::Impl {
             overlay(cmd);
         }
         vkCmdEndRendering(cmd);
-        transition(cmd, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout);
+        // (To the present, which waits for the semaphore; headless, to the copy out.)
+        change(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, final_layout, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, window ? VkPipelineStageFlags2{VK_PIPELINE_STAGE_2_NONE} : VK_PIPELINE_STAGE_2_COPY_BIT,
+               window ? VkAccessFlags2{0} : VK_ACCESS_2_TRANSFER_READ_BIT);
         // The caller's images back as it gave them.
         if (main.image != VK_NULL_HANDLE && main.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             transition(cmd, main.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, main.layout);
@@ -1071,6 +1130,12 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    // Nothing was there to present (in_window_already): no display to wait for either.
+    if (const auto idle = std::exchange(d.idle, {}); idle > idle.zero()) {
+        const auto most = std::chrono::duration_cast<std::chrono::nanoseconds>(idle);
+        if (d.idle_wait) d.idle_wait(most);
+        else SDL_DelayNS(static_cast<Uint64>(most.count()));
+    }
     d.menu_pad_buttons = 0;
     for (Impl::Pad& pad : d.pads) pad.menu_tapped = pad.tapped = 0;
     d.menu_mouse_buttons = 0;
@@ -1108,6 +1173,10 @@ bool Display::poll() {
             e.type == SDL_EVENT_WINDOW_RESTORED ||
             (e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED && (!d.window || e.display.displayID == SDL_GetDisplayForWindow(d.window))))
             d.need_rebuild = true, d.suboptimal_rebuilds = 0;
+        // (The window uncovered, shown or given back: whatever it shows, it is drawn again.)
+        if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_SHOWN || e.type == SDL_EVENT_WINDOW_RESTORED ||
+            e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
+            d.repeats.lost();
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
             if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);
@@ -1396,6 +1465,8 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         second = inset_fraction > 0 ? &last_second : nullptr;
     }
     shown_any = true;
+    d.repeats.lost();  // until this one is presented
+    d.idle = {};
     VkImage dst;
     VkImageView dst_view;
     VkExtent2D dst_size;
@@ -1496,8 +1567,10 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         d.repeat_bindings = bindings;
     }
 
-    // (From here to the present, the queue is in use: the overlay's own submissions too, a font's upload.)
-    auto q = d.lock_queue();
+    // The queue's lock is for the submission and the present: the renderer's own waited while this picture was recorded. (Held
+    // from here on where the overlay submits work of its own as it draws, a font's upload.)
+    std::unique_lock<std::mutex> q;
+    if (d.overlay && d.overlay_queue && d.overlay_now() != detail::OverlayUse::none) q = d.lock_queue();
     bool surface_lost = false;
     check(vkResetFences(d.gpu.device, 1, &d.done), "vkResetFences");
     check(vkResetCommandBuffer(d.cmd, 0), "vkResetCommandBuffer");
@@ -1525,6 +1598,7 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         si.signalSemaphoreInfoCount = 1;
         si.pSignalSemaphoreInfos = &signal;
     }
+    if (!q.owns_lock()) q = d.lock_queue();
     queue_submit(d.gpu, si, d.done);
     bool presented = true;
     if (d.window) {
@@ -1545,6 +1619,8 @@ bool Display::Impl::show(Src main, const Src* second, bool preserve_views) {
         presented = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
         if (presented) {
             d.waitable_id = id, d.surfaces_lost = 0;
+            d.repeats.presented(std::chrono::steady_clock::now(), d.overlay_now());
+            d.shown_picture = d.picture, d.shown_inset = d.inset_fraction;
             if (const std::string said = d.show_watch.shown(std::chrono::steady_clock::now()); !said.empty()) note("window: %s", said.c_str());
         } else {
             d.not_shown(r == VK_ERROR_SURFACE_LOST_KHR ? "the window's surface is lost" : "the window's images are out of date as they are shown");
@@ -1573,6 +1649,7 @@ void Display::present_image(VkImage image, VkImageView view, uint32_t width, uin
                             VkImageLayout source_layout, bool new_picture) {
     Impl& d = *impl_;
     if (!image || !view || !d.valid_frame_size(width, height)) return;
+    if (!new_picture && !d.last_had_second && d.in_window_already({image, view, width, height, aspect, lines, source_layout})) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     if (d.show({image, view, width, height, aspect, lines, source_layout}, nullptr) && new_picture) d.count_new();
 }
@@ -1624,6 +1701,7 @@ void Display::set_queue_lock(std::mutex* lock) { impl_->queue_lock = lock; }
 
 void Display::present_again() {
     Impl& d = *impl_;
+    if (d.shown_any && d.in_window_already(d.last)) return;
     wait_fence(d.gpu.device, d.done, "the window's last picture");
     if (!d.shown_any) {  // nothing yet: black
         static const uint8_t black[4] = {0, 0, 0, 255};
@@ -1907,5 +1985,7 @@ void Display::set_live_resize(std::function<void()> step) {
     if (SDL_AddEventWatch(watch, &d)) d.live_watch = watch;
 }
 void Display::set_overlay(std::function<void(VkCommandBuffer)> overlay) { impl_->overlay = std::move(overlay); }
+void Display::set_overlay_use(Overlay use, bool uses_queue) { impl_->overlay_use = use, impl_->overlay_queue = uses_queue; }
+void Display::set_idle_wait(std::function<void(std::chrono::nanoseconds)> wait) { impl_->idle_wait = std::move(wait); }
 
 }  // namespace qilin::host

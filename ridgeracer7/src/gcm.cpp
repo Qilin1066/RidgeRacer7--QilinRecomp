@@ -112,6 +112,7 @@ void command_buffer_callback(Cpu& c) {
         return;
     }
     store32(current, 0x20000000u | begin);  // a jump
+    std::atomic_thread_fence(std::memory_order_release);  // (on ARM put could be seen before the commands it hands over)
     store32(control, begin);                // put
     rsx_poke();                             // (the RSX may be waiting for put to move)
     // The RSX leaves the piece by a jump (the one just written, or one written when the piece was last filled), which
@@ -128,6 +129,7 @@ void command_buffer_callback(Cpu& c) {
             g_get_bell.wait(left, since, std::chrono::steady_clock::time_point::max(), kRungEveryTime);
         }
     }
+    std::atomic_thread_fence(std::memory_order_acquire);  // (the piece is written over only after get was seen to leave it)
     store32(context, io + begin);
     store32(context + 4, io + end);
     store32(context + 8, io + begin);
@@ -388,12 +390,18 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 // blank; the game's handler, and the thread it wakes, find that done. Here both threads wake at the same instant, and
 // the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
 // vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
-// (rsx_wait_word, or the next blank's), at most kRsxAfterBlank.
+// (rsx_wait_word, or the next blank's), at most rsx_after_blank(): three eighths of a blank, 6 ms. (It was 1 ms, and a
+// frame lost cost more than itself: the game then showed its next 15 at 30 a second (late_frame.hpp has what became of
+// that). On a busy computer the RSX's thread
+// woke 1.1 to 2.4 ms after one blank in a hundred, and seven of eight such stretches in 1,000 frames of a race began there.
+// What the RSX does between a blank and its next wait is a flip handed on, far below a millisecond.)
+// So the vertical blank's thread needn't wake at such a blank at all until the RSX's has come past it: it sleeps on until
+// g_blank_bell (Doorbell::sleep_behind). Both woke early and waited out the last of the time awake, and the one then
+// watched the other work.
 std::atomic<uint64_t> g_rsx_blank{0};       // the last blank the RSX's thread waited for (wait_for_vertical_blank)
 std::atomic<uint64_t> g_rsx_past_blank{0};  // the last such blank after which it has reached a wait again
 Doorbell g_blank_bell;                      // rung when g_rsx_past_blank moves
-constexpr std::chrono::microseconds kRsxAfterBlank{1000};
-constexpr WaitPlan kAfterBlankPlan{.spin = std::chrono::microseconds(20), .yielding = kRsxAfterBlank, .park = kRsxAfterBlank};
+std::chrono::nanoseconds rsx_after_blank() { return std::chrono::nanoseconds(vblank_offset_ns(1, vblank_cycle_ns()) * 3 / 8); }
 
 // The RSX's holds (a semaphore it acquires, a jump to itself) and reports (a label or reference it writes). The game lets
 // it go from a hold by a store, or acts on a report at once, and may then write over the commands after it
@@ -424,16 +432,21 @@ void vblank_thread() {
         if (hold_while_paused(HoldPoint::vertical_blank)) n = next_vertical_blank();
         // (Nor after the computer slept: every blank of those hours came at once, the game running at full speed through them.)
         if (std::chrono::steady_clock::now() - vblank_time(n) > std::chrono::seconds(1)) n = next_vertical_blank();
-        sleep_until_precisely(vblank_time(n));  // (a plain sleep on Windows is late by up to a millisecond or more)
+        const auto blank = vblank_time(n);
+        const auto rsx_due = [n] { return g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n; };
+        const auto rsx_past = [n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; };
+        Doorbell::Behind rsx = g_blank_bell.sleep_behind(rsx_due, rsx_past, blank, blank + rsx_after_blank());
         rsx_poke();  // (a RSX parked waiting for put, which the game moves by its own stores, looks at least once a blank)
         g_vblanks.store(n, std::memory_order_relaxed);
         // (The RSX's flip at this blank, and what follows it, first: see g_rsx_blank.)
-        if (g_rsx_blank.load(std::memory_order_acquire) == n && g_rsx_past_blank.load(std::memory_order_acquire) < n) {
-            const auto from = std::chrono::steady_clock::now();
-            if (!g_blank_bell.wait([n] { return g_rsx_past_blank.load(std::memory_order_acquire) >= n; }, from, from + kRsxAfterBlank, kAfterBlankPlan))
-                g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
+        if (!rsx.followed && rsx_due()) {  // (it began to wait for this blank only just before it)
+            rsx.followed = true;
+            rsx.came = g_blank_bell.wait(rsx_past, std::chrono::steady_clock::now(), blank + rsx_after_blank(), kRungEveryTime);
+        }
+        if (rsx.followed) {
+            if (!rsx.came) g_vblank_rsx_timeouts.fetch_add(1, std::memory_order_relaxed);
             g_vblank_rsx_waits.fetch_add(1, std::memory_order_relaxed);
-            g_vblank_rsx_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count()),
+            g_vblank_rsx_wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - blank).count()),
                                            std::memory_order_relaxed);
         }
         if (const uint32_t handler = g_vblank_handler.load()) {
@@ -490,7 +503,7 @@ void wait_for_vertical_blank(uint64_t n) {
     g_hold.gone_on();
     rsx_reaches_wait();
     g_rsx_blank.store(n, std::memory_order_release);
-    sleep_until_precisely(vblank_time(n));
+    sleep_until_on_time(vblank_time(n));
 }
 
 VblankTimes take_vblank_times() {
@@ -506,16 +519,25 @@ VblankTimes take_vblank_times() {
 }
 
 namespace {
+// A hold is let go by a store of the game's, whose next call into the system (any thread's: rsx_poke) rings, and waits for
+// the RSX to go on: asleep until then, a quarter of a millisecond at a time. (It yielded: on a full computer each yield
+// gave the core away for up to milliseconds, the game's thread waiting for it at its call; on an idle one it kept a core
+// awake for as long as the hold.) put's waits still yield: the game may move it many times without a call.
+constexpr WaitPlan kHoldPlan{.brief = std::chrono::microseconds(250)};
+
+// (The commands after it are read after the word that lets the RSX go: the game writes them first, and ARM may read them first.)
 uint32_t wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until,
                    bool hold) {
     uint32_t word = load32(address);
+    std::atomic_thread_fence(std::memory_order_acquire);
     if ((word == value) == equal) return word;
     if (hold) g_hold.blocked();  // (held, and not let go yet: gone on from everything before)
     // (Set before the doorbell is marked waited on, which rsx_poke looks at first.)
     g_rsx_address.store(address, std::memory_order_relaxed);
     g_rsx_value.store(value, std::memory_order_relaxed);
     g_rsx_equal.store(equal, std::memory_order_relaxed);
-    g_rsx_bell.wait([&] { return ((word = load32(address)) == value) == equal; }, since, until);
+    g_rsx_bell.wait([&] { return ((word = load32(address)) == value) == equal; }, since, until, hold ? kHoldPlan : WaitPlan{});
+    std::atomic_thread_fence(std::memory_order_acquire);
     return word;
 }
 }  // namespace
@@ -528,19 +550,23 @@ uint32_t rsx_wait_word(uint32_t address, uint32_t value, bool equal, std::chrono
 }
 
 uint32_t rsx_hold_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since,
-                       std::chrono::steady_clock::time_point until) {
+                       std::chrono::steady_clock::time_point until, void (*begun)()) {
     g_hold.begin(address, value, equal);  // (before anything before it is marked gone on from: see Hold)
+    if (begun) begun();
     rsx_reaches_wait();
     return wait_word(address, value, equal, since, until, true);
 }
 
 void rsx_reported() { g_hold.report(); }
 void rsx_reads_on() { g_hold.gone_on(); }
+void rsx_report_seen() { ReportPoll::done(); }
 void rsx_waits_mark(bool mark) { g_waits_mark.store(mark, std::memory_order_relaxed); }
 uint64_t rsx_waited_blank() { return g_rsx_blank.load(std::memory_order_relaxed); }
 void rsx_past_blank(uint64_t n) { past_blank(n); }
 
 void rsx_poke() {
+    // (A label the game's own code has seen by a plain load: the report it was written for is seen here too.)
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (g_rsx_bell.waited_on() &&
         (load32(g_rsx_address.load(std::memory_order_relaxed)) == g_rsx_value.load(std::memory_order_relaxed)) == g_rsx_equal.load(std::memory_order_relaxed))
         g_rsx_bell.ring();

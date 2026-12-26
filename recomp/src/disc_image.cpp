@@ -4,12 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
+#include <deque>
 #include <format>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "bytes.hpp"
@@ -300,16 +304,82 @@ void DiscImage::write(const File& file, const fs::path& to) {
     errno = 0;
     std::ofstream out(to, std::ios::binary | std::ios::trunc);
     if (!out) why = errno;
-    std::vector<uint8_t> buffer(4 << 20);
-    for (const Extent& e : file.extents)
-        for (uint64_t done = 0; done < e.size && out;) {
-            const std::span<uint8_t> chunk(buffer.data(), static_cast<size_t>(std::min<uint64_t>(buffer.size(), e.size - done)));
-            read_at(e.offset + done, chunk);
-            errno = 0;
-            out.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
-            if (!out) why = errno;
-            done += chunk.size();
+    constexpr size_t kChunk = 4 << 20;
+    // Each part of the file in turn, read into `chunk` (kChunk at the most); false after the last.
+    size_t extent = 0;
+    uint64_t done = 0;
+    const auto read_next = [&](std::vector<uint8_t>& chunk) {
+        while (extent < file.extents.size() && done == file.extents[extent].size) ++extent, done = 0;
+        if (extent == file.extents.size()) return false;
+        const Extent& e = file.extents[extent];
+        chunk.resize(static_cast<size_t>(std::min<uint64_t>(kChunk, e.size - done)));
+        read_at(e.offset + done, chunk);
+        done += chunk.size();
+        return true;
+    };
+    const auto put = [&](const std::vector<uint8_t>& chunk) {
+        errno = 0;
+        out.write(reinterpret_cast<const char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+        if (!out && !why) why = errno;  // (errno is this thread's: `why` is read once the writer has ended)
+        return static_cast<bool>(out);
+    };
+    if (file.size() <= kChunk) {
+        for (std::vector<uint8_t> chunk; out && read_next(chunk);) put(chunk);
+    } else {
+        // Read here and written by a thread of its own, up to three parts between them, so that the drive read from and the
+        // one written to both work all the time: they took turns, each idle while the other was at it.
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::vector<uint8_t>> full, spare(3);
+        bool ended = false, failed = false;
+        std::thread writer([&] {
+            for (;;) {
+                std::vector<uint8_t> chunk;
+                {
+                    std::unique_lock lock(mutex);
+                    changed.wait(lock, [&] { return ended || !full.empty(); });
+                    if (full.empty()) return;
+                    chunk = std::move(full.front());
+                    full.pop_front();
+                }
+                const bool written = put(chunk);
+                const std::lock_guard lock(mutex);
+                spare.push_back(std::move(chunk));
+                failed = failed || !written;
+                changed.notify_all();
+            }
+        });
+        const auto finish = [&] {
+            {
+                const std::lock_guard lock(mutex);
+                ended = true;
+            }
+            changed.notify_all();
+            writer.join();
+        };
+        try {
+            for (;;) {
+                std::vector<uint8_t> chunk;
+                {
+                    std::unique_lock lock(mutex);
+                    changed.wait(lock, [&] { return failed || !spare.empty(); });
+                    if (failed) break;
+                    chunk = std::move(spare.front());
+                    spare.pop_front();
+                }
+                if (!read_next(chunk)) break;
+                {
+                    const std::lock_guard lock(mutex);
+                    full.push_back(std::move(chunk));
+                }
+                changed.notify_all();
+            }
+        } catch (...) {
+            finish();
+            throw;
         }
+        finish();
+    }
     const bool written = out.good();
     errno = 0;
     out.close();

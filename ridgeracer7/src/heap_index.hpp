@@ -15,6 +15,10 @@
 // its registers and every write are as the walk from the start leaves them.
 //
 // RR7_HEAP_INDEX=0 leaves every walk as it was. RR7_HEAP_CHECK=1 also walks each list from its start and compares.
+//
+// The free list is not indexed: the allocation walks it to the first block large enough, and the free to the block's
+// place by address. RR7_HEAP_WALKS=1 (a development aid) goes through it as each of them does, and logs every 8,192
+// how many blocks that was and how long it took. An allocation that finds no block is not counted.
 #pragma once
 
 #include <cstdint>
@@ -40,7 +44,13 @@ struct HeapIndexStats {
     uint64_t differed = 0;  // and those that weren't the same (the full walk's answer was given)
 };
 HeapIndexStats heap_index_stats();
-// (For the tests: as RR7_HEAP_INDEX and RR7_HEAP_CHECK, and every heap's index dropped.)
-void heap_index_configure(bool enabled, bool check);
+
+// RR7_HEAP_WALKS's counts since the last line logged: [0] the frees', [1] the allocations'.
+struct HeapWalks {
+    uint64_t calls = 0, blocks = 0, longest = 0, ns = 0;
+};
+HeapWalks heap_walks(bool allocations);
+// (For the tests: as RR7_HEAP_INDEX, RR7_HEAP_CHECK and RR7_HEAP_WALKS, and every heap's index dropped.)
+void heap_index_configure(bool enabled, bool check, bool walks = false);
 
 }  // namespace rr7

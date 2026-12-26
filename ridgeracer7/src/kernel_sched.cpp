@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "qilin/rt/report.hpp"
@@ -23,8 +24,15 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <mach/thread_switch.h>
+#include <pthread.h>
 #elif defined(__linux__)
+#include <cerrno>
+#include <linux/futex.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 namespace rr7 {
@@ -39,18 +47,63 @@ int64_t wait_clock_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+namespace {
+
+// The parkers threads wait on, given back as the threads end and kept for others, never freed: one woken may go on, and
+// end, before its waker has finished telling it. (What such a waker then tells is the parker's next owner, who looks
+// whether what it waits for has come and parks again, as after any wake.)
+class Parkers {
+public:
+    Parker* take() {
+        {
+            const std::lock_guard lock(mutex_);
+            if (!spare_.empty()) {
+                Parker* const parker = spare_.back();
+                spare_.pop_back();
+                return parker;
+            }
+        }
+        return new Parker;
+    }
+    void give(Parker* parker) {
+        const std::lock_guard lock(mutex_);
+        spare_.push_back(parker);
+    }
+
+private:
+    std::mutex mutex_;
+    std::vector<Parker*> spare_;
+};
+Parkers& parkers() {
+    static Parkers* const all = new Parkers;  // (never destroyed: detached threads may end after the program's statics)
+    return *all;
+}
+struct LeasedParker {
+    Parker* const parker = parkers().take();
+    LeasedParker() = default;
+    LeasedParker(const LeasedParker&) = delete;
+    LeasedParker& operator=(const LeasedParker&) = delete;
+    ~LeasedParker() { parkers().give(parker); }
+};
+
+}  // namespace
+
 struct SchedThread {
     uint32_t id = 0;
     std::atomic<int32_t> priority{0};  // changed by any thread, under g_mutex; read by its own without it
-    std::atomic<bool> holding{false};  // written by its own thread; read by the lender's scan, under g_mutex
-    bool granted = false, queued = false;  // under g_mutex
+    // Written by its own thread, and by the one that grants it a token (under g_mutex, while it waits for one); read by
+    // the lender's scan, under g_mutex.
+    std::atomic<bool> holding{false};
+    std::atomic<bool> granted{false};  // set under g_mutex; read by its own thread without it: it then goes on at once
+    bool queued = false;               // under g_mutex
     int64_t seq = 0;                       // its place among equals while queued
     std::chrono::steady_clock::time_point since;  // queued since
     // When it wakes to look at lending again if not given a token before (under g_mutex): the earliest it may borrow.
     std::chrono::steady_clock::time_point wake_at = std::chrono::steady_clock::time_point::max();
     uint32_t granted_by = 0;  // who gave it its token, and when (under g_mutex; only while waits are recorded)
     int64_t granted_at = 0;
-    Parker parker;
+    LeasedParker lease;
+    Parker& parker = *lease.parker;
 };
 
 namespace {
@@ -65,21 +118,23 @@ constexpr uint64_t kLentLogged = 8;  // the first so many lent tokens are logged
 
 // The tokens free (negative while some are lent) and the threads waiting for one, in one word, so that both are seen
 // and changed together. Waiting threads > 0 means none is free: a token given back then goes straight to one.
-std::atomic<uint64_t> g_state{0};
+// (What follows is on cache lines of its own by who touches it: the word at every token taken and given back; what the lock
+// guards; what every thread reads at each return from the system; and the counts.)
+alignas(64) std::atomic<uint64_t> g_state{0};
 constexpr uint64_t pack(int32_t free, uint32_t waiting) { return uint64_t{waiting} << 32 | static_cast<uint32_t>(free); }
 constexpr int32_t free_of(uint64_t s) { return static_cast<int32_t>(static_cast<uint32_t>(s)); }
 constexpr uint32_t waiting_of(uint64_t s) { return static_cast<uint32_t>(s >> 32); }
 
-std::mutex g_mutex;                          // guards what follows, and every thread's granted, queued and seq
+alignas(64) std::mutex g_mutex;              // guards what follows, and every thread's granted, queued and seq
 std::vector<SchedThread*> g_ready;           // waiting for a token
 std::vector<SchedThread*> g_threads;        // every scheduled thread, sorted by id
 int64_t g_back_seq = 0, g_front_seq = 0;     // places: a new waiter's (last among equals), a preempted one's (first)
 SchedThread* g_best_ready = nullptr;  // the first waiter by priority and order, under g_mutex
-std::atomic<int32_t> g_best_waiting{INT32_MAX};  // the best priority in g_ready (INT32_MAX: none), read without the lock
+alignas(64) std::atomic<int32_t> g_best_waiting{INT32_MAX};  // the best priority in g_ready (INT32_MAX: none), read without the lock
 std::atomic<bool> g_free{false};
 std::atomic<bool> g_configured{false};
 bool g_lend = true;  // (under g_mutex)
-std::atomic<uint64_t> g_lent{0}, g_waits{0}, g_wakeups{0};
+alignas(64) std::atomic<uint64_t> g_lent{0}, g_waits{0}, g_wakeups{0};
 std::atomic<int64_t> g_lend_patience_us{-1};  // (last_lend_patience)
 thread_local SchedThread* t_self = nullptr;
 
@@ -134,11 +189,16 @@ void dequeue(SchedThread* t) {
     if (t == g_best_ready) refresh_best();
 }
 
-void grant(SchedThread* t) {
+// `t` has a token from here on: counted among the holders at once, and free to go on without the lock as soon as it sees
+// so. Returns the parker the caller wakes once it has let go of the lock (a thread woken under it woke only to wait again,
+// for the lock).
+Parker* grant(SchedThread* t) {
     dequeue(t);
-    t->granted = true;
+    t->holding.store(true, std::memory_order_relaxed);
     if (wait_hook()) t->granted_by = t_self ? t_self->id : 0, t->granted_at = wait_clock_ns();
-    t->parker.unpark();
+    Parker* const parker = &t->parker;
+    t->granted.store(true, std::memory_order_release);
+    return parker;
 }
 
 // The worst priority among the threads holding a token (INT32_MIN if none holds one). Under g_mutex.
@@ -170,24 +230,32 @@ void hurry_waiters() {
         if (borrow_time(other, worst) < other->wake_at) other->parker.unpark();
 }
 
-// Waits, queued, until `t` is given a token (or lent one). Under g_mutex. RR7_TRACE has the wait and how it ended.
-void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
+// Waits, queued, until `t` is given a token (or lent one). Called with g_mutex held, returns without it; `tell` is woken as
+// soon as the lock is let go. RR7_TRACE has the wait and how it ended.
+void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t, Parker* tell = nullptr) {
     trace::note(trace::Kind::TokenWait);
     const MarkWait mark(WaitMark::core);
     const WaitHook hook = wait_hook();
     const int64_t began = hook ? wait_clock_ns() : 0;
     bool parked = false;
     uint16_t lent_one = 0;
-    while (!t->granted) {
+    const auto let_go = [&] {
+        lock.unlock();
+        if (tell) std::exchange(tell, nullptr)->unpark();
+    };
+    while (!t->granted.load(std::memory_order_acquire)) {
+        if (!lock.owns_lock()) {
+            lock.lock();
+            if (t->granted.load(std::memory_order_relaxed)) break;
+        }
         // (Asked before waiting at all, so that a thread outranking a holder runs at once, and again after each wait: it
         // wakes when given a token, when it may borrow one, and when hurry_waiters says that time has come sooner.)
         const auto now = std::chrono::steady_clock::now();
         const auto when = borrow_time(t);
         if (when > now) {
             t->wake_at = when;
-            lock.unlock();
+            let_go();
             t->parker.park_until_precisely(when);  // (on time: the sound thread borrows at kPatience every 5.33 ms block)
-            lock.lock();
             parked = true;
             g_wakeups.fetch_add(1, std::memory_order_relaxed);
             continue;
@@ -214,15 +282,17 @@ void wait_for_grant(std::unique_lock<std::mutex>& lock, SchedThread* t) {
                            lent == kLentLogged ? " (no more of these are logged)" : "");
         }
         lent_one = 1;
+        t->holding.store(true, std::memory_order_relaxed);
+        hurry_waiters();  // (a holder more: one waiting may now outrank it, or equal it)
         break;
     }
+    if (lock.owns_lock()) let_go();
     trace::note(trace::Kind::TokenGot, 0, 0, lent_one);
     // (Only a wait that parked: a token lent at once, or a lookup, is no wait.)
     if (hook && parked) hook({WaitKind::core, false, lent_one ? 0u : t->granted_by, began, lent_one ? 0 : t->granted_at, wait_clock_ns()});
-    t->granted = false;
+    // (Its own again: out of the queue, no other thread looks at these.)
+    t->granted.store(false, std::memory_order_relaxed);
     t->wake_at = std::chrono::steady_clock::time_point::max();
-    t->holding.store(true, std::memory_order_relaxed);
-    hurry_waiters();  // (a holder more: one waiting may now outrank it, or equal it)
 }
 
 // A token given back: to the best waiting thread if one waits, else to the pool (or a lent one repaid).
@@ -230,7 +300,7 @@ void give_back() {
     uint64_t s = g_state.load(std::memory_order_relaxed);
     while (waiting_of(s) == 0)
         if (g_state.compare_exchange_weak(s, pack(free_of(s) + 1, 0), std::memory_order_release, std::memory_order_relaxed)) return;
-    const std::lock_guard lock(g_mutex);
+    std::unique_lock lock(g_mutex);
     s = g_state.load();
     for (;;) {
         if (waiting_of(s) == 0 || free_of(s) < 0) {  // (a lent token repaid: the waiting go on waiting for a real one)
@@ -239,7 +309,10 @@ void give_back() {
         }
         if (g_state.compare_exchange_weak(s, pack(free_of(s), waiting_of(s) - 1))) break;
     }
-    grant(g_best_ready);
+    Parker* const next = grant(g_best_ready);
+    hurry_waiters();  // (a holder more: one waiting may now outrank it, or equal it)
+    lock.unlock();
+    next->unpark();
 }
 
 // `t` gives its token straight to the best waiting thread if that is better than it (or as good, with `equal`), and
@@ -254,9 +327,10 @@ void give_way(SchedThread* t, bool equal) {
     t->holding.store(false, std::memory_order_relaxed);
     trace::note(trace::Kind::TokenGive);
     t->seq = equal ? ++g_back_seq : --g_front_seq;
+    Parker* const parker = grant(next);
+    hurry_waiters();  // (the holders have changed)
     enqueue(t);
-    grant(next);
-    wait_for_grant(lock, t);
+    wait_for_grant(lock, t, parker);
 }
 
 }  // namespace
@@ -409,24 +483,48 @@ void Waiter::stamp_wake() {
     woken_at = wait_clock_ns();
 }
 
+void Waiter::wake(Wakes* wakes) {
+    Parker* const parker = parker_;
+    if (wait_hook()) stamp_wake();
+    woken.store(true, std::memory_order_release);  // (from here on it may be gone)
+    if (!parker) return;                           // (not waiting yet: it sees it as it begins to)
+    if (wakes) wakes->add(parker);
+    else parker->unpark();
+}
+
+void Wakes::tell() {
+    for (size_t i = 0; i < count_; ++i) parkers_[i]->unpark();
+    count_ = 0;
+}
+
 bool Waiter::wait(std::unique_lock<std::mutex>& lock, uint64_t timeout) {
-    if (woken) return true;  // (handed over already: no wait, and none recorded)
+    if (woken.load(std::memory_order_acquire)) return true;  // (handed over already: no wait, and none recorded)
+    thread_local const LeasedParker mine;
+    parker_ = mine.parker;
     const MarkWait mark(WaitMark::blocked);
     const WaitHook hook = wait_hook();
     const int64_t began = hook ? wait_clock_ns() : 0;
     waker = 0, woken_at = 0;
     // (A timeout of more than a year is for ever: the clock's arithmetic would overflow on the largest.)
     constexpr uint64_t kForever = uint64_t{366} * 24 * 3600 * 1000000;
+    using Clock = std::chrono::steady_clock;
+    const auto until = timeout == 0 || timeout > kForever ? Clock::time_point::max() : Clock::now() + std::chrono::microseconds(timeout);
+    lock.unlock();
     bool came = true;
-    if (timeout == 0 || timeout > kForever) cv.wait(lock, [this] { return woken; });
-    else came = cv.wait_for(lock, std::chrono::microseconds(timeout), [this] { return woken; });
+    while (!woken.load(std::memory_order_acquire)) {
+        if (parker_->park_until(until) || Clock::now() < until) continue;
+        lock.lock();  // (woken after all, or not to be from here on: whoever wakes it holds the lock)
+        came = woken.load(std::memory_order_acquire);
+        if (came) lock.unlock();
+        break;
+    }
     if (hook) hook({WaitKind::object, !came, came ? waker : 0u, began, came ? woken_at : 0, wait_clock_ns()});
     return came;
 }
 
 void WaitQueue::push(Waiter& w) {
     g_waits.fetch_add(1, std::memory_order_relaxed);
-    w.woken = false;
+    w.woken.store(false, std::memory_order_relaxed);
     if (last_) last_->next_ = &w;
     else first_ = &w;
     last_ = &w;
@@ -487,6 +585,25 @@ struct ThreadTimer {
     ThreadTimer(const ThreadTimer&) = delete;
     ThreadTimer& operator=(const ThreadTimer&) = delete;
 };
+// A thread's wait on a word, and its wake (Windows 8 on; from the system's own library, so that nothing more is linked):
+// quicker both ways than an event's, and it looks at the word for some microseconds before it sleeps, as a condition
+// variable's wait does. It can't be had with a timer: a timed wait goes by the parker's event.
+struct WaitOnWord {
+    using Wait = BOOL(WINAPI*)(volatile void*, void*, SIZE_T, DWORD);
+    using Wake = void(WINAPI*)(void*);
+    Wait wait = nullptr;
+    Wake wake = nullptr;
+    WaitOnWord() {
+        const HMODULE system = GetModuleHandleW(L"kernelbase.dll");
+        if (!system) return;
+        const auto w = reinterpret_cast<void*>(GetProcAddress(system, "WaitOnAddress")), k = reinterpret_cast<void*>(GetProcAddress(system, "WakeByAddressSingle"));
+        if (w && k) wait = reinterpret_cast<Wait>(w), wake = reinterpret_cast<Wake>(k);
+    }
+};
+const WaitOnWord& wait_on_word() {
+    static const WaitOnWord functions;
+    return functions;
+}
 // The timer, set to go off at `when` (which is in the future).
 HANDLE timer_at(std::chrono::steady_clock::time_point when) {
     thread_local ThreadTimer timer;
@@ -615,7 +732,7 @@ void yield_host() {
 }
 uint64_t host_yields() { return g_host_yields.load(std::memory_order_relaxed); }
 
-#if defined(_WIN32)
+namespace {
 bool priority_stays_normal() {
     static const bool normal = [] {
         const char* e = std::getenv("RR7_PRIORITY");
@@ -623,7 +740,7 @@ bool priority_stays_normal() {
     }();
     return normal;
 }
-#endif
+}  // namespace
 
 void run_above_background() {
 #if defined(_WIN32)
@@ -633,68 +750,171 @@ void run_above_background() {
     }
     if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
         qilin::rt::log("(scheduler) the process's priority stays normal (SetPriorityClass: error %lu)", static_cast<unsigned long>(GetLastError()));
+    // Windows 11 runs a program slower (efficient cores, a low clock) and its timers coarser once its window is covered or
+    // another has the focus: the game on a second screen beside a browser. Neither, for a game that is running. (Windows
+    // before 11 doesn't know the timers' flag and refuses the call with it.)
+    PROCESS_POWER_THROTTLING_STATE throttling{};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    constexpr ULONG kIgnoreTimerResolution = 0x4;  // PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION (not in every SDK's header)
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | kIgnoreTimerResolution;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling)) {
+        throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof throttling);
+    }
 #endif
 }
 
 void raise_frame_thread([[maybe_unused]] const char* name) {
-#if defined(_WIN32)
     if (priority_stays_normal()) return;
-    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+#if defined(_WIN32)
+    // (Two steps above the process's others, not one: with every core taken a thread one step up still woke up to 5 ms late,
+    // as Windows lifts other programs' threads to about there for a while, and the game waits for these. Time-critical was no better.)
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
         qilin::rt::log("(scheduler) the %s thread's priority stays normal (SetThreadPriority: error %lu)", name, static_cast<unsigned long>(GetLastError()));
+#elif defined(__APPLE__)
+    // (The class of what the picture waits for. A thread that asks for none is of the default class: behind the window
+    // server's and the apps' own, and its timed waits are put off by milliseconds to be gathered with others.)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#elif defined(__linux__)
+    // (Android lets every app do this, and gives its own drawing threads as much; elsewhere it is for those whose limits
+    // allow it, as the `audio` and `games` groups' often do. Refused, the thread stays as it is.)
+    constexpr int kNice = -8;
+    if (setpriority(PRIO_PROCESS, 0, kNice) == 0) return;  // (0: the calling thread, on Linux)
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NICE, &limit) == 0 && limit.rlim_cur > 20 && limit.rlim_cur <= 40)
+        setpriority(PRIO_PROCESS, 0, std::max(kNice, 20 - static_cast<int>(limit.rlim_cur)));
 #endif
+}
+
+void sleep_until_nearly(std::chrono::steady_clock::time_point when) {
+    using Clock = std::chrono::steady_clock;
+    // The timer for what lies above its floor (it then wakes at about `when - floor` or, for a part shorter than the
+    // floor, after the floor: never past `when`). Each timed wait's lateness keeps the floor up to date.
+    for (;;) {
+        const auto now = Clock::now();
+        if (when <= now) return;
+        const auto floor = timer_floor();
+        if (when - now <= floor) return;
+        timer_sleep_until(when - floor);
+        note_timer_wake(now, when - floor, Clock::now());
+    }
 }
 
 void sleep_until_precisely(std::chrono::steady_clock::time_point when) {
     using Clock = std::chrono::steady_clock;
-    if (when <= Clock::now()) return;
-    // The timer for what lies above its floor (it then wakes at about `when - floor` or, for a part shorter than the
-    // floor, after the floor: never past `when`); the rest by a short spin, then yields. Each timed wait's lateness keeps
-    // the floor up to date.
-    for (;;) {
-        const auto floor = timer_floor();
-        const auto now = Clock::now();
-        if (when - now <= floor) break;
-        timer_sleep_until(when - floor);
-        note_timer_wake(now, when - floor, Clock::now());
-    }
+    sleep_until_nearly(when);
+    // The rest by a short spin, then yields.
     const auto spin_until = Clock::now() + std::chrono::microseconds(5);
     for (auto t = Clock::now(); t < when; t = Clock::now()) {
         if (t < spin_until) cpu_relax();
-        else yield_host();
+        else yield_and_rest(when, [] { return false; });
     }
 }
 
+void sleep_until_on_time(std::chrono::steady_clock::time_point when) {
+    using Clock = std::chrono::steady_clock;
+    // (More than this is left only where the timer is coarse or its floor was measured on a busy host: yields until then.)
+    constexpr auto kUnyielding = std::chrono::microseconds(600);
+    sleep_until_nearly(when);
+    for (auto t = Clock::now(); t < when; t = Clock::now()) {
+        if (when - t > kUnyielding) yield_and_rest(when - kUnyielding, [] { return false; });
+        else for (int i = 0; i < 4; ++i) cpu_relax();
+    }
+}
+
+// (The one parked is the only one that takes a wake; one that comes meanwhile stands, for the next look.)
+bool Parker::take_wake() {
+    return state_.load(std::memory_order_relaxed) == kWoken && state_.exchange(kNone, std::memory_order_acquire) == kWoken;
+}
 
 #if defined(_WIN32)
 Parker::Parker() : event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
     if (!event_) qilin::rt::fatal("the host refused an event (error %lu)", GetLastError());
 }
 Parker::~Parker() { CloseHandle(event_); }
-void Parker::unpark() { SetEvent(event_); }
+void Parker::unpark() {
+    const int32_t was = state_.exchange(kWoken, std::memory_order_acq_rel);
+    if (was == kParked) SetEvent(event_);
+    else if (was == kParkedOnWord) wait_on_word().wake(&state_);
+}
 bool Parker::park_until(std::chrono::steady_clock::time_point when) {
-    if (when == std::chrono::steady_clock::time_point::max()) return WaitForSingleObject(event_, INFINITE) == WAIT_OBJECT_0;
-    if (when <= std::chrono::steady_clock::now()) return WaitForSingleObject(event_, 0) == WAIT_OBJECT_0;
-    const HANDLE handles[2] = {event_, timer_at(when)};
-    return WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0;  // (the event first, if both)
+    if (take_wake()) return true;
+    const bool timed = when != std::chrono::steady_clock::time_point::max();
+    if (timed && when <= std::chrono::steady_clock::now()) return false;
+    int32_t none = kNone;
+    if (!timed && wait_on_word().wait) {
+        if (!state_.compare_exchange_strong(none, kParkedOnWord, std::memory_order_acq_rel, std::memory_order_acquire)) return take_wake();
+        int32_t parked = kParkedOnWord;
+        while (state_.load(std::memory_order_acquire) == kParkedOnWord) wait_on_word().wait(&state_, &parked, sizeof parked, INFINITE);
+        return state_.exchange(kNone, std::memory_order_acq_rel) == kWoken;
+    }
+    if (!state_.compare_exchange_strong(none, kParked, std::memory_order_acq_rel, std::memory_order_acquire)) return take_wake();
+    for (;;) {
+        bool rang;
+        if (timed) {
+            const HANDLE handles[2] = {event_, timer_at(when)};
+            rang = WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0;  // (the event first, if both)
+        } else {
+            rang = WaitForSingleObject(event_, INFINITE) == WAIT_OBJECT_0;
+        }
+        // (The event may be one rung for a wake that was taken as the time ran out: nobody has woken it since.)
+        if (rang && state_.load(std::memory_order_relaxed) == kParked) continue;
+        return state_.exchange(kNone, std::memory_order_acq_rel) == kWoken;
+    }
+}
+#elif defined(__linux__)
+namespace {
+// The wait goes on while the word is `value`, at most until `until` (the steady clock's time, CLOCK_MONOTONIC's here).
+int futex_wait(std::atomic<int32_t>& word, int32_t value, const timespec* until) {
+    static_assert(sizeof(std::atomic<int32_t>) == 4 && std::atomic<int32_t>::is_always_lock_free);
+    return syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, value, until, nullptr, FUTEX_BITSET_MATCH_ANY) == 0 ? 0 : errno;
+}
+}  // namespace
+Parker::Parker() = default;
+Parker::~Parker() = default;
+void Parker::unpark() {
+    if (state_.exchange(kWoken, std::memory_order_acq_rel) == kParked) syscall(SYS_futex, &state_, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, nullptr, nullptr, 0);
+}
+bool Parker::park_until(std::chrono::steady_clock::time_point when) {
+    if (take_wake()) return true;
+    const bool timed = when != std::chrono::steady_clock::time_point::max();
+    timespec until{};
+    if (timed) {
+        if (when <= std::chrono::steady_clock::now()) return false;
+        precise_timers();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count();
+        until.tv_sec = static_cast<time_t>(ns / 1'000'000'000);
+        until.tv_nsec = static_cast<long>(ns % 1'000'000'000);
+    }
+    int32_t none = kNone;
+    if (!state_.compare_exchange_strong(none, kParked, std::memory_order_acq_rel, std::memory_order_acquire)) return take_wake();
+    for (;;) {
+        const int error = futex_wait(state_, kParked, timed ? &until : nullptr);
+        if (error && error != ETIMEDOUT && error != EINTR && error != EAGAIN) qilin::rt::fatal("the host refused a thread's wait (futex: %s)", std::strerror(error));
+        // (Woken by a signal, or by a wake meant for this word's last use: nobody has woken it.)
+        if (error != ETIMEDOUT && state_.load(std::memory_order_relaxed) == kParked) continue;
+        return state_.exchange(kNone, std::memory_order_acq_rel) == kWoken;
+    }
 }
 #else
 Parker::Parker() = default;
 Parker::~Parker() = default;
 void Parker::unpark() {
-    {
-        const std::lock_guard lock(mutex_);
-        permit_ = true;
-    }
+    if (state_.exchange(kWoken, std::memory_order_acq_rel) != kParked) return;
+    { const std::lock_guard lock(mutex_); }  // (one between its look at the word and its wait is waiting by now)
     cv_.notify_one();
 }
 bool Parker::park_until(std::chrono::steady_clock::time_point when) {
-    precise_timers();
+    if (take_wake()) return true;
+    const bool timed = when != std::chrono::steady_clock::time_point::max();
+    if (timed && when <= std::chrono::steady_clock::now()) return false;
     std::unique_lock lock(mutex_);
-    if (when == std::chrono::steady_clock::time_point::max()) cv_.wait(lock, [this] { return permit_; });
-    else cv_.wait_until(lock, when, [this] { return permit_; });
-    const bool woken = permit_;
-    permit_ = false;
-    return woken;
+    int32_t none = kNone;
+    if (!state_.compare_exchange_strong(none, kParked, std::memory_order_acq_rel, std::memory_order_acquire)) return take_wake();
+    const auto woken = [this] { return state_.load(std::memory_order_relaxed) == kWoken; };
+    if (timed) cv_.wait_until(lock, when, woken);
+    else cv_.wait(lock, woken);
+    return state_.exchange(kNone, std::memory_order_acq_rel) == kWoken;
 }
 #endif
 
@@ -710,11 +930,11 @@ bool Parker::park_until_precisely(std::chrono::steady_clock::time_point when) {
     }
     const auto spin_until = Clock::now() + std::chrono::microseconds(5);
     for (auto t = Clock::now(); t < when; t = Clock::now()) {
-        if (park_until(Clock::time_point::min())) return true;  // (only a look: the time is past)
+        if (take_wake()) return true;
         if (t < spin_until) cpu_relax();
-        else yield_host();
+        else yield_and_rest(when, [this] { return state_.load(std::memory_order_relaxed) == kWoken; });
     }
-    return park_until(Clock::time_point::min());
+    return take_wake();
 }
 
 void Doorbell::begin() {
@@ -726,6 +946,10 @@ void Doorbell::park(Clock::time_point when) {
     parker_.park_until(when);
     wakeups_.fetch_add(1, std::memory_order_relaxed);
 }
+
+Doorbell ReportPoll::bell_;
+std::atomic<bool> ReportPoll::taken_{false};
+void ReportPoll::done() { bell_.ring(); }
 
 void Hold::stuck() const {
     // (mutex_ held, by catch_up)

@@ -42,6 +42,7 @@ struct Where {
     // The top of its stack, as its registers were given (RR7_PROFILE_HITCH walks its frames' back chain only below it).
     std::atomic<uint32_t> stack_top{0};
     std::atomic<uint8_t> mark{0};  // inside a call: what it waits for, if anything (WaitMark, kernel_sched.hpp)
+    char apart[64] = {};  // (each thread writes its own at every call: not on a cache line of the next one's)
 };
 thread_local uint32_t t_thread = 0;
 thread_local Where* t_where = nullptr;
@@ -128,8 +129,9 @@ void thread_enters(const char* what, uint32_t number, uint32_t from) {
     t_where->number.store(number, std::memory_order_relaxed);
     t_where->from.store(from, std::memory_order_relaxed);
     t_where->what.store(what, std::memory_order_relaxed);
-    t_where->past[t_where->calls.load(std::memory_order_relaxed) % 16] = {number ? nullptr : what, number, from};
-    t_where->calls.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t calls = t_where->calls.load(std::memory_order_relaxed);
+    t_where->past[calls % 16] = {number ? nullptr : what, number, from};
+    t_where->calls.store(calls + 1, std::memory_order_relaxed);  // (only its own thread counts: no locked addition)
 }
 
 size_t past_calls(PastCall* out, size_t most) {

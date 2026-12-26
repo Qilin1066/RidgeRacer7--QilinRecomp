@@ -249,6 +249,10 @@ void describe(const char* what, uintptr_t address, bool has_address) {
         // (The guard reserved past the 4 GiB, runtime/src/memory.cpp: an access that ran off the end of guest memory.)
         qilin::rt::crash_line("stopped: %s at %llu bytes past the end of the guest's 4 GiB of memory (thread %08x)", what,
                               static_cast<unsigned long long>(address - g_guest_base - (uint64_t{1} << 32)), current_thread());
+    else if (has_address && g_guest_base && address < g_guest_base && g_guest_base - address <= 0x10000)
+        // (The guard below it: an access through a null pointer with a negative displacement.)
+        qilin::rt::crash_line("stopped: %s at %llu bytes before the start of the guest's memory (thread %08x)", what,
+                              static_cast<unsigned long long>(g_guest_base - address), current_thread());
     else if (has_address)
         qilin::rt::crash_line("stopped: %s at host address %p, outside the guest's memory (thread %08x)", what, reinterpret_cast<void*>(address), current_thread());
     else
@@ -262,6 +266,8 @@ void describe(const char* what, uintptr_t address, bool has_address) {
 LONG WINAPI on_first_chance(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD& record = *info->ExceptionRecord;
     uint32_t guest = 0;
+    if (record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 && record.ExceptionInformation[0] == 1 && spu_store_fault(static_cast<uintptr_t>(record.ExceptionInformation[1])))
+        return EXCEPTION_CONTINUE_EXECUTION;
     if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || !to_guest(static_cast<uintptr_t>(record.ExceptionInformation[1]), guest))
         return EXCEPTION_CONTINUE_SEARCH;
     if (record.ExceptionInformation[0] == 1 && watch_fault(guest)) return EXCEPTION_CONTINUE_EXECUTION;
@@ -392,6 +398,7 @@ const char* signal_text(int signal, int code) {
 }
 
 void on_signal(int signal, siginfo_t* info, void*) {
+    if ((signal == SIGSEGV || signal == SIGBUS) && spu_store_fault(reinterpret_cast<uintptr_t>(info->si_addr))) return;
     // (A page the renderer made unreadable: its to resolve, and the access is made again when this returns.)
     if (uint32_t guest = 0; (signal == SIGSEGV || signal == SIGBUS) && to_guest(reinterpret_cast<uintptr_t>(info->si_addr), guest) && (watch_fault(guest) || renderer_fault(guest)))
         return;

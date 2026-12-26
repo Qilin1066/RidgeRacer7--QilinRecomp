@@ -9,6 +9,7 @@
 // Runtime code: no std::format (macOS 10.15).
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -36,6 +37,7 @@ public:
         int x = kCentered, y = kCentered;     // the window's corner on the desktop, where a display still shows it; else centred
         bool maximized = false;
         bool stick_as_dpad = true;            // the left stick also presses the D-pad's bits past half way
+        bool gyro = false;                    // read the pads' gyroscopes (gyro(), below): this game has no use for them
         Picture picture;
     };
     explicit Display(const Options& options);
@@ -226,6 +228,15 @@ public:
     // Called inside each present's drawing (dynamic rendering into the window
     // image, after the picture), to draw over it.
     void set_overlay(std::function<void(VkCommandBuffer)> overlay);
+    // What the overlay draws from the next present: nothing, something that changes only as new pictures come, or something
+    // that moves by itself (as is taken until this is called). A picture that is in the window already is presented again
+    // only for the last (at the display's refresh), and otherwise twenty times a second. `uses_queue`: it submits work of its
+    // own as it draws, so the queue's lock is held while the picture is recorded, not only while it is submitted.
+    enum class Overlay { none, with_pictures, always };
+    void set_overlay_use(Overlay use, bool uses_queue);
+    // After a pass that had nothing to present, the next poll waits a moment (4 ms at the most) for something to do:
+    // through this, which may return sooner (a new picture has come), or asleep.
+    void set_idle_wait(std::function<void(std::chrono::nanoseconds)> wait);
 
 private:
     struct Impl;

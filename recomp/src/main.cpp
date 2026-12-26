@@ -23,9 +23,10 @@
 //   qilin spu-disasm  <file> [--base address] [--ignore-reserved]   a file of raw SPU words
 //   qilin lift    <game> [--out folder] [--per-file N] [--file-kb K] [--pc] [--registers]
 //                                            lift the PPU code to C++: how many functions the lifter covers, and why not the
-//                                            rest; with --out, at most N functions to a file (256 if not given), and a new
-//                                            file once one holds K KiB of code (a larger function has a file to itself):
-//                                            what one compile of a file needs grows with its size
+//                                            rest; with --out, a file holds the functions of one range of addresses, at
+//                                            most N functions (4096 if not given) and K KiB of code (3072 if not given;
+//                                            a larger function has a file to itself): what one compile of a file needs
+//                                            grows with its size (lift_files.hpp)
 //   qilin extract <disc image> --out <folder>
 //                                            a PS3 disc image (.iso, whole or in parts) to a game folder (disc_image.hpp)
 //   qilin identify <game folder> [--json] [--build <name>]
@@ -52,20 +53,24 @@
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <print>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <system_error>
 #include <vector>
 
@@ -79,6 +84,8 @@
 #include "json_text.hpp"
 #include "import_names.hpp"
 #include "lift.hpp"
+#include "lift_files.hpp"
+#include "parallel.hpp"
 #include "qilin/command_line.hpp"
 #include "qilin/path.hpp"
 #include "qilin/rt/shaders.hpp"
@@ -143,8 +150,8 @@ struct Args {
     std::string command, input;
     std::optional<std::string> json, out;
     uint32_t base = 0;
-    size_t per_file = 256;  // lift: functions to a file at most
-    size_t file_bytes = 0;  // lift: a new file once one holds this much code (0: no limit)
+    size_t per_file = 4096;               // lift: functions to a file at most
+    size_t file_bytes = size_t{3} << 20;  // lift: and this much code (docs/toolchain.md, "The lifted files")
     bool list_files = false, ignore_reserved = false, keep_pc = false, keep_registers = false, disasm = false;
 };
 
@@ -794,10 +801,10 @@ int cmd_shaders(const Args& a) {
     size_t translated = 0, variants = 0;
     std::string table;
     std::vector<std::string> modules;
-    const auto words_of = [](const std::vector<uint32_t>& spirv) {
-        std::string words;
-        for (size_t i = 0; i < spirv.size(); ++i) words += std::format("{}0x{:08x}u,", i % 8 ? " " : "\n    ", spirv[i]);
-        return words;
+    const auto module_of = [](const std::string& name, const std::vector<uint32_t>& spirv) {
+        std::string text = spirv_definition(name, spirv);
+        if (text.empty()) throw Failure{std::format("the translated shader {} is no SPIR-V module", name)};
+        return text;
     };
     // (A two-sided form is of use only if some vertex program writes a back colour, BFC0 or BFC1: outputs 3 and 4.)
     bool back_colours = false;
@@ -812,36 +819,51 @@ int cmd_shaders(const Args& a) {
     const auto emit = [&](const rsx::CgProgram& p, const rsx::Translation& t, uint64_t key, std::optional<uint32_t> cubes) {
         // The forms it needs: a fragment program that reads a colour, a flat one, and two-sided ones where a vertex program
         // writes a back colour; a vertex program that writes a clip plane's distance, a clip one, and a 3D one (four
-        // constants or more: a matrix to place things by), a motion one (FSR 3's motion vectors).
-        std::array<std::string, rsx::kVariants> variant_names{std::format("kSpirv{}", modules.size())};
+        // constants or more: a matrix to place things by), a motion one (FSR 3's motion vectors); and those whose own
+        // parameters name a cylinder's coordinate (TexCoordCylinder), one round a cylinder: 14 fragment programs look a
+        // texture up by TEXCOORD1 and 77 vertex programs write it, and the game asks for the wrap with these alone. And
+        // a vertex program that writes nothing but the position has one for points of a size: the game draws points in one
+        // place, one point with such a program (docs/runtime.md, Points).
+        static_assert(rsx::kVariants == rt::kShaderForms && rsx::variant_of(true, rt::kWrapForm).wrap && rsx::variant_of(false, rt::kWrapForm).wrap &&
+                      rsx::variant_of(true, rt::kPointsForm).points);
+        const bool cylinder = t.wraps && std::ranges::any_of(p.parameters, [](const rsx::CgParameter& c) { return c.name.ends_with("TexCoordCylinder"); });
+        const std::string plain = std::format("kSpirv{}", modules.size());
+        std::array<std::string, rsx::kVariants> variant_words{spirv_words(plain)};
+        std::array<size_t, rsx::kVariants> variant_sizes{t.spirv.size()};
         std::string variant_text;
         for (unsigned n = 1; n < rsx::kVariants; ++n) {
             rsx::Variant v = rsx::variant_of(p.vertex, n);
             v.cube_textures = cubes;
             // (A number whose form isn't defined yet comes back as another's.)
             const bool wanted = rsx::variant_number(v) == n &&
-                                (p.vertex ? (v.clip && t.clip_planes) || (v.motion && t.constants_end >= t.constants_first + 4)
+                                (v.points ? t.outputs == 1
+                                 : v.wrap ? cylinder
+                                 : p.vertex ? (v.clip && t.clip_planes) || (v.motion && t.constants_end >= t.constants_first + 4)
                                           : (t.inputs & 6) && (!v.two_sided || back_colours));
             if (!wanted) continue;
             const auto form = rsx::translate(p, v);
             if (!form) throw Failure{std::format("{} (its form {})", form.error(), n)};
-            variant_names[n] = std::format("kSpirv{}v{}", modules.size(), n);
-            variant_text += std::format("const uint32_t {}[] = {{{}\n}};\n", variant_names[n], words_of(form->spirv));
+            if (a.out) {
+                const std::string name = std::format("{}v{}", plain, n);
+                variant_words[n] = spirv_words(name);
+                variant_sizes[n] = form->spirv.size();
+                variant_text += module_of(name, form->spirv);
+            }
             if (!cubes) ++variants;
         }
         if (a.out) {
-            modules.push_back(std::format("const uint32_t kSpirv{}[] = {{{}\n}};\n", modules.size(), words_of(t.spirv)) + variant_text);
+            modules.push_back(module_of(plain, t.spirv) + variant_text);
             std::string slots;
             for (const uint32_t o : t.constant_slots) slots += std::format("{}, ", o);
             if (!slots.empty()) modules.back() += std::format("const uint32_t kSlots{}[] = {{{}}};\n", modules.size() - 1, slots);
             std::string forms, sizes;
             for (unsigned n = 0; n < rsx::kVariants; ++n) {
-                forms += std::format("{}{}", n ? ", " : "", variant_names[n].empty() ? "nullptr" : variant_names[n]);
-                sizes += std::format("{}{}", n ? ", " : "", variant_names[n].empty() ? "0" : std::format("std::size({})", variant_names[n]));
+                forms += std::format("{}{}", n ? ", " : "", variant_words[n].empty() ? "nullptr" : variant_words[n]);
+                sizes += std::format("{}{}", n ? ", " : "", variant_sizes[n]);
             }
             const std::string source_key = cubes ? std::format(", 0x{:016x}ull", rsx::program_key(p)) : "";
-            table += std::format("    {{0x{:016x}ull, {}, 0x{:08x}u, kSpirv{}, std::size(kSpirv{}), 0x{:x}u, 0x{:x}u, 0x{:x}u, 0x{:x}u, {}, {}, {{{}}}, {{{}}}, 0x{:x}u, {}u, {}u{}}},\n",
-                                 key, p.vertex ? "true" : "false", p.address, modules.size() - 1, modules.size() - 1, t.inputs, t.outputs, t.textures,
+            table += std::format("    {{0x{:016x}ull, {}, 0x{:08x}u, {}, {}, 0x{:x}u, 0x{:x}u, 0x{:x}u, 0x{:x}u, {}, {}, {{{}}}, {{{}}}, 0x{:x}u, {}u, {}u{}}},\n",
+                                 key, p.vertex ? "true" : "false", p.address, variant_words[0], variant_sizes[0], t.inputs, t.outputs, t.textures,
                                  t.cube_textures, slots.empty() ? "nullptr" : std::format("kSlots{}", modules.size() - 1), t.constant_slots.size(), forms, sizes,
                                  t.clip_planes, t.constants_first, t.constants_end, source_key);
         }
@@ -892,23 +914,11 @@ int cmd_shaders(const Args& a) {
         std::string text = "// Translated from the game's shaders by qilin: do not share.\n#include <iterator>\n#include \"qilin/rt/shaders.hpp\"\n\nnamespace {\n";
         for (const std::string& m : modules) text += m;
         text += "}  // namespace\n\nnamespace qilin::rt {\nconst TranslatedShader kTranslatedShaders[] = {\n" + table + "};\nconst size_t kTranslatedShaderCount = std::size(kTranslatedShaders);\n}  // namespace qilin::rt\n";
-        // A file that already says the same is left alone, as lift's are: rewritten every time, the build compiled it (a
-        // large file) and linked the game again at every update, with nothing changed.
-        if (const auto old = read_file(folder / "shaders.cpp");
-            old && std::string_view(reinterpret_cast<const char*>(old->data()), old->size()) == text) {
-            std::println("{} is up to date", utf8_path(folder / "shaders.cpp"));
-        } else {
-            errno = 0;
-            std::ofstream f(folder / "shaders.cpp", std::ios::binary);
-            if (f) f << text;
-            const int why = f ? 0 : errno;
-            errno = 0;
-            f.close();  // (a write that fails as the file is flushed, a full disk, is seen only here: it said "written", the file cut short)
-            if (const int reason = why ? why : errno; !f)
-                throw Failure{std::format("cannot write {}: {}", utf8_path(folder / "shaders.cpp"),
-                                          reason ? std::generic_category().message(reason) : "the disk may be full")};
-            std::println("written to {}", utf8_path(folder / "shaders.cpp"));
-        }
+        // A file that already says the same is left alone, as lift's are: rewritten every time, the build compiled it and
+        // linked the game again at every update, with nothing changed.
+        const auto changed = write_if_changed(folder / "shaders.cpp", text);
+        if (!changed) throw Failure{changed.error()};
+        std::println("{}{}", *changed ? "written to " : "up to date: ", utf8_path(folder / "shaders.cpp"));
     }
     if (translated != programs->size()) return 1;
     std::println("what the programs use, in how many:");
@@ -1052,8 +1062,12 @@ int cmd_spu_cfg(const Args& a) {
 // Lifts every function the control-flow pass found. Says how many the
 // lifter's slice covers, and for the rest the reason, most frequent first.
 // With --out, writes the lifted code there (derived from the game: keep it
-// out of the repository), 256 functions to a file.
+// out of the repository), laid out in files as lift_files.hpp says.
 int cmd_lift(const Args& a) {
+    // How long each part took, said at the end: the launcher's build log has it, from the player's own computer.
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point began = Clock::now();
+    const auto seconds = [](Clock::time_point from, Clock::time_point to) { return std::chrono::duration<double>(to - from).count(); };
     const Elf elf = elf_of(files_of(a));
     const auto cfg = Cfg::build(elf);
     if (!cfg) throw Failure{cfg.error()};
@@ -1064,8 +1078,7 @@ int cmd_lift(const Args& a) {
     };
     std::vector<Reason> reasons;
     size_t lifted = 0, words = 0, lifted_words = 0, catching = 0, pads = 0, eh_returns = 0, unwinders = 0;
-    std::vector<std::string> code;
-    std::string declarations, stubs, table;
+    std::string stubs, table;
     // What each function may read and write of the registers (lift.hpp), for its callers' calls: not with --registers,
     // whose reports want every register in the Cpu.
     // The two 01.02 executables have the same projection routine and distance loads, shifted by 0xa4.
@@ -1091,9 +1104,16 @@ int cmd_lift(const Args& a) {
     // The C library's memcpy, as the PS3's SDK builds it into a program: known by a hash (64-bit FNV-1a) of its
     // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
     // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
-    // instead (lift.hpp's native_copy).
-    struct NativeCopy { uint64_t hash; uint32_t words; };
-    constexpr NativeCopy kNativeCopies[] = {{0x7D5753C11D755AEEull, 485}};
+    // instead (lift.hpp's NativeBody). Its memmove and memset likewise, the last called from 261 places; and the game's own unpacker of its
+    // archive's packs, whose hash differs between the USA's and Japan's programs by its two calls of memcpy.
+    struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
+    constexpr KnownBody kKnownBodies[] = {
+        {0x7D5753C11D755AEEull, 485, {"#include \"qilin/rt/native_calls.hpp\"", "native_copy"}, "the C library's memcpy"},
+        {0xDC6FDF33BE58562Cull, 1152, {"#include \"qilin/rt/native_calls.hpp\"", "native_move"}, "the C library's memmove"},
+        {0x71EBD579E1BF8FD4ull, 72, {"#include \"qilin/rt/native_calls.hpp\"", "native_set"}, "the C library's memset"},
+        {0x6978E7FBFB8EAA56ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
+        {0x0D923E1B5F613286ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
+    };
     const auto code_hash = [&](const Function& f) {
         const auto bytes = elf.bytes_at(f.start, uint64_t{f.end} - f.start);
         uint64_t h = 0xCBF29CE484222325ull;
@@ -1116,18 +1136,19 @@ int cmd_lift(const Args& a) {
     // 33 samples in its longest gap. rr7::heap_* (ridgeracer7/src/heap_index.cpp) keep an index of each list beside
     // it and start the walk at the node just before the place, so the lifted code still does the walk's last step
     // and its compares, and every register and memory write is the walk's own. Known by a hash of the instructions,
-    // as memcpy is; `at` is from the function's start.
+    // as memcpy is; `at` is from the function's start. Japan's program has the same three 0xA4 further on, instruction for
+    // instruction but for where their calls go: two hashes each.
     struct HostBefore { uint32_t at; const char* code; };
-    struct HeapFunction { uint64_t hash; uint32_t words; std::vector<HostBefore> before; };
+    struct HeapFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
     const std::vector<HeapFunction> heap_functions = {
         // The heap's set-up (r3 the heap): a new list, so its index starts again.
-        {0x5C822ABFF0F73422ull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
+        {0x5C822ABFF0F73422ull, 0x1E6A4B9A263B808Aull, 25, {{0x0, "    rr7::heap_reset(m, r3);\n"}}},
         // Allocation (r27 the heap, r31 the block's node): at the walk's first compare, r3 the list's first node; at
         // the insert, r3 the node it goes before.
-        {0xA9600BF00E224F85ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
+        {0xA9600BF00E224F85ull, 0xF380999E978EE558ull, 105, {{0x74, "    r3 = rr7::heap_used_from(m, r27, r31, r3);\n"}, {0x88, "    rr7::heap_used_insert(m, r27, r31, r3);\n"}}},
         // Free (r7 the heap, r4 the block's address): at the walk's first compare, r3 the list's first node; where it
         // finds the node, and where it doesn't.
-        {0x44CF9CFB387B63D9ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
+        {0x44CF9CFB387B63D9ull, 0xAF24CC883652C1A1ull, 120, {{0x20, "    r3 = rr7::heap_used_find(m, r7, r4, r3);\n"}, {0x44, "    rr7::heap_used_remove(m, r7, r3);\n"},
                      {0x1B0, "    rr7::heap_used_lost(m, r7);\n"}}},
     };
     constexpr const char* kHeapDeclarations =
@@ -1135,6 +1156,57 @@ int cmd_lift(const Args& a) {
         "void heap_used_insert(uint8_t*, uint64_t, uint64_t, uint64_t);\nuint64_t heap_used_find(uint8_t*, uint64_t, uint64_t, uint64_t);\n"
         "void heap_used_remove(uint8_t*, uint64_t, uint64_t);\nvoid heap_used_lost(uint8_t*, uint64_t);\n}\n";
     size_t heap_hooked = 0;
+    // The game's table of textures by id: its look-up, removal and insertion each write the id they look for into the
+    // one node every branch ends at, and two of its threads come there without a lock (ridgeracer7/src/resource_table.hpp).
+    // Each is held to one thread at a time from its first instruction to where it has what it returns, on both of its
+    // ways out; the calls change no register. The same bytes in the American and the Japanese program.
+    struct TableFunction { uint64_t hash; uint32_t words; std::vector<uint32_t> leaves; };
+    const std::vector<TableFunction> table_functions = {
+        {0xD108C1D3ECF86F22ull, 38, {0x58}},
+        {0x4649D9DA7EBABFAEull, 75, {0xFC}},
+        {0x7A2E826F858600E5ull, 68, {0x34, 0xF8}},
+    };
+    constexpr const char* kTableDeclarations = "namespace rr7 {\nvoid resource_table_enter();\nvoid resource_table_leave();\n}\n";
+    size_t table_hooked = 0;
+    // What else the game keeps its textures in, used by the same two threads without a lock (ridgeracer7/src/
+    // texture_lists.hpp): the list of cells, the list of groups, and the number the ids are marked with, which each
+    // thread reads back as it set it itself. The first two functions, the mark's, are small enough to be copied into their
+    // callers: the code goes into each copy too. Hashes of the USA's and of Japan's program.
+    struct TextureFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
+    const std::vector<TextureFunction> texture_functions = {
+        // The mark set (before its store, r3 the mark), and an id marked (after its load into r0).
+        {0x493B926F297112BCull, 0x493B926F297112BCull, 7, {{0x14, "    rr7::texture_id_mark_set(r3);\n"}}},
+        {0xEC1C15E752E8B2CAull, 0xEC1C15E752E8B2CAull, 12, {{0x20, "    r0 = rr7::texture_id_mark();\n"}}},
+        // An entry put in its group (its id marked too), a group emptied, a group's nth entry.
+        {0x1BA4A3EF7BBEE479ull, 0x2050830FA6AA891Dull, 98, {{0x0, "    rr7::texture_groups_enter();\n"}, {0xD0, "    r0 = rr7::texture_id_mark();\n"},
+                     {0x128, "    rr7::texture_groups_leave();\n"}, {0x158, "    rr7::texture_groups_leave();\n"}}},
+        {0xDE894B3300EDDC8Aull, 0x5F6467FB96697ED6ull, 70, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x68, "    rr7::texture_groups_leave();\n"}}},
+        {0xC8CC04BF2B749B21ull, 0xC8CC04BF2B749B21ull, 30, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x6C, "    rr7::texture_groups_leave();\n"}}},
+        // A cell taken, and given back if the table refuses the id: not across the table's insertion or the allocator.
+        {0xCD673AE22E671A0Dull, 0x648DA1EFC1DD097Dull, 90, {{0x20, "    rr7::texture_cells_enter();\n"}, {0x80, "    rr7::texture_cells_leave();\n"},
+                     {0xA0, "    rr7::texture_cells_enter();\n"}, {0xB4, "    rr7::texture_cells_leave();\n"}}},
+        // A texture freed: its cell looked for and given back; the way out at 0x11C is shared with ways that didn't go in.
+        {0xC265D3C21263F4C9ull, 0xC063341DA3183411ull, 102, {{0x94, "    rr7::texture_cells_enter();\n"}, {0xE0, "    rr7::texture_cells_leave();\n"},
+                     {0x11C, "    rr7::texture_cells_leave();\n"}, {0x188, "    rr7::texture_cells_leave();\n"}}},
+    };
+    constexpr const char* kTextureDeclarations =
+        "namespace rr7 {\nvoid texture_cells_enter();\nvoid texture_cells_leave();\nvoid texture_groups_enter();\nvoid texture_groups_leave();\n"
+        "void texture_id_mark_set(uint64_t);\nuint64_t texture_id_mark();\n}\n";
+    std::map<uint32_t, const TextureFunction*> texture_hooks;
+    for (const auto& [start, f] : cfg->functions())
+        for (const TextureFunction& t : texture_functions) {
+            if (t.words != f.words || f.end - f.start != f.words * 4) continue;
+            if (const uint64_t hash = code_hash(f); hash == t.usa || hash == t.japan) texture_hooks.emplace(start, &t);
+        }
+    // (All or none: a mark set for the thread but read from the game's global would be another one.)
+    if (texture_hooks.size() != texture_functions.size()) texture_hooks.clear();
+    // The game's frame function (000BDB84): a frame the RSX was too late for starts a countdown of 30 in which every second
+    // frame isn't drawn. Counted from its first instruction; before the countdown's store (r0 the 30) the host says whether
+    // it is to start (ridgeracer7/src/late_frame.hpp). Hashes of the USA's and of Japan's program.
+    const HeapFunction frame_function = {0xB8D6E0D6A05C57D0ull, 0x17BCC322F7403D77ull, 145,
+                                         {{0x0, "    rr7::late_frame_begin();\n"}, {0x208, "    r0 = rr7::late_frame_countdown(r0);\n"}}};
+    constexpr const char* kFrameDeclarations = "namespace rr7 {\nvoid late_frame_begin();\nuint64_t late_frame_countdown(uint64_t);\n}\n";
+    size_t frame_hooked = 0;
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1143,11 +1215,13 @@ int cmd_lift(const Args& a) {
         input.keep_registers = a.keep_registers;
         if (std::ranges::find(hash_of, start) != hash_of.end())
             std::println("function {:08X}: hash {:016X}, {} words, {} bytes", start, code_hash(f), f.words, f.end - f.start);
-        if (f.landing_pads.empty() && std::ranges::any_of(kNativeCopies, [&](const NativeCopy& n) { return n.words == f.words && n.hash == code_hash(f); }))
-            input.native_copy = true, ++native_copies;
+        if (f.landing_pads.empty())
+            for (const KnownBody& known : kKnownBodies)
+                if (known.words == f.words && known.hash == code_hash(f)) input.native = known.host, ++native_copies;
         if (f.landing_pads.empty())
             for (const HeapFunction& h : heap_functions) {
-                if (h.words != f.words || h.hash != code_hash(f)) continue;
+                if (h.words != f.words) continue;
+                if (const uint64_t hash = code_hash(f); hash != h.usa && hash != h.japan) continue;
                 // Each place must be an instruction of the function's (the hash pins the bytes, so this holds).
                 if (!std::ranges::all_of(h.before, [&](const HostBefore& b) {
                         return std::ranges::any_of(input.insns, [&](const auto& i) { return i.first == start + b.at; });
@@ -1158,6 +1232,29 @@ int cmd_lift(const Args& a) {
                 ++heap_hooked;
                 break;
             }
+        if (f.landing_pads.empty())
+            for (const TableFunction& t : table_functions) {
+                if (t.words != f.words || t.hash != code_hash(f)) continue;
+                input.host_before.emplace_back(start, "    rr7::resource_table_enter();\n");
+                for (const uint32_t at : t.leaves) input.host_before.emplace_back(start + at, "    rr7::resource_table_leave();\n");
+                input.declarations = kTableDeclarations;
+                ++table_hooked;
+                break;
+            }
+        if (f.landing_pads.empty() && f.words == frame_function.words)
+            if (const uint64_t hash = code_hash(f); hash == frame_function.usa || hash == frame_function.japan) {
+                for (const HostBefore& b : frame_function.before) input.host_before.emplace_back(start + b.at, b.code);
+                input.declarations = kFrameDeclarations;
+                ++frame_hooked;
+            }
+        const auto hook_textures = [&](uint32_t of, uint32_t at) {
+            const auto it = texture_hooks.find(of);
+            if (it == texture_hooks.end()) return;
+            for (const HostBefore& h : it->second->before) input.host_before.emplace_back(at + h.at, h.code);
+            input.declarations = kTextureDeclarations;
+        };
+        hook_textures(start, start);
+        for (const InlineCopy& copy : input.copies) hook_textures(copy.of, copy.at);
         if (!camera_shift) continue;
         input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
         for (const auto& load : kDistanceLoads) {
@@ -1165,40 +1262,63 @@ int cmd_lift(const Args& a) {
             if (start <= pc && pc < f.bound) input.rr7_distance_loads.push_back(pc);
         }
     }
+    const Clock::time_point functions_found = Clock::now();
     const EffectsTable effects = a.keep_registers ? EffectsTable{} : register_effects(inputs);
-    // A function run as the host's copy leaves the registers its lifted body would change (all but r3, which it sets)
-    // as they were: volatile ones, which compiled code doesn't read after a call without writing them first. Each of
-    // its calls is checked for that (lift.hpp's read_after_return), and a function any of whose callers might read
-    // one keeps its lifted body alone.
+    // A function run as the host's own leaves the registers its lifted body would change (all but r3, the result) as they
+    // were. Those the ABI keeps, the body gives back as it found them (memcpy and memset touch none, the unpacker's one
+    // return restores r23 to r31 and the stack pointer: read off their code, which the hash pins). The volatile ones
+    // compiled code doesn't read after a call without writing them first: each of its calls is checked for that
+    // (lift.hpp's read_after_return), and a function any of whose callers might read one keeps its lifted body alone.
     size_t native_dropped = 0;
     const EffectsTable own_effects = a.keep_registers && native_copies ? register_effects(inputs) : EffectsTable{};
     const EffectsTable& body_effects = a.keep_registers ? own_effects : effects;
-    for (LiftInput& input : inputs) {
-        if (!input.native_copy) continue;
+    std::vector<Replaced> replaced;
+    for (const LiftInput& input : inputs) {
+        if (!input.native.function) continue;
         const auto it = body_effects.find(input.start);
         std::bitset<kRegisterSlots> left = it == body_effects.end() ? ~std::bitset<kRegisterSlots>{} : it->second.writes;
-        left.reset(3);
-        const bool explain = std::getenv("QILIN_LIFT_READ_AFTER") != nullptr;  // (a development aid: every call, and where)
-        const ReadAfter after = read_after_return(inputs, input.start, left, explain);
+        std::bitset<kRegisterSlots> kept = abi_after_return();
+        kept.reset(32 + 1);  // (f1, a result)
+        left &= ~kept;
+        replaced.push_back({input.start, left});
+    }
+    const bool explain = std::getenv("QILIN_LIFT_READ_AFTER") != nullptr;  // (a development aid: every call, and where)
+    const std::vector<ReadAfter> read_after = replaced.empty() ? std::vector<ReadAfter>{} : read_after_return(inputs, replaced, explain);
+    for (size_t r = 0; r < replaced.size(); ++r) {
+        LiftInput& input = *std::ranges::find(inputs, replaced[r].start, &LiftInput::start);
+        const ReadAfter& after = read_after[r];
+        const char* const name = std::ranges::find_if(kKnownBodies, [&](const KnownBody& k) { return k.host.function == input.native.function; })->name;
         size_t reading = 0, passing = 0;
         for (const ReadAfter::Site& site : after.sites) {
+            const bool passes = (site.live & replaced[r].watched).any();
             reading += site.read.any();
-            passing += (site.live & left).any();
-            if (explain && (site.read.any() || (site.live & left).any())) {
+            passing += passes;
+            if (explain && (site.read.any() || passes)) {
                 std::string read;
                 for (size_t slot = 0; slot < kRegisterSlots; ++slot)
                     if (site.read[slot]) read += std::format(" {}", slot);
                 std::println("function {:08X}, its call at {:08X}{}{}:{}", input.start, site.at, read.empty() ? "" : ", read after it:", read, site.where);
             }
         }
-        std::println("function {:08X} as the host's copy: {} calls, {} of them followed by reading what its lifted body leaves, {} by passing it on unset",
-                     input.start, after.sites.size(), reading, passing);
+        std::println("function {:08X}, {}, as the host's own: {} calls, {} of them followed by reading what its lifted body leaves, {} by passing it on unset",
+                     input.start, name, after.sites.size(), reading, passing);
         if (!reading && after.unread.empty()) continue;
         std::println("function {:08X} kept lifted: {} callers read what it leaves, {} callers' code unread", input.start, reading, after.unread.size());
-        input.native_copy = false, --native_copies, ++native_dropped;
+        input.native = {}, --native_copies, ++native_dropped;
     }
     size_t narrowed = 0, calls_known = 0;
     for (const auto& [address, e] : effects) calls_known += e.reads.count() < kRegisterSlots || e.writes.count() < kRegisterSlots;
+    const Clock::time_point effects_known = Clock::now();
+    // Each function on its own, on every processor: what one gives depends on its own input and the finished effects.
+    std::vector<Lifted> all(inputs.size());
+    for_each_index(inputs.size(), [&](size_t i) {
+        if (!a.keep_registers) inputs[i].effects = &effects;
+        all[i] = lift(inputs[i]);
+        inputs[i].insns = {};  // (the instructions of a function that is lifted aren't read again)
+        if (!a.out) all[i].code = {};
+    });
+    std::vector<LiftedSize> sizes;  // of the lifted ones, in address order, and which of `all` each is
+    std::vector<size_t> lifted_ones;
     size_t which = 0;
     for (const auto& [start, f] : cfg->functions()) {
         if (a.out) table += std::format("    {{0x{:08X}u, &{}}},\n", start, fn_name(start));
@@ -1209,9 +1329,7 @@ int cmd_lift(const Args& a) {
         if (!f.pads_beyond.empty())
             throw Failure{std::format("the function at {:#x} ends at {:#x}, before its landing pad at {:#x}: the lifter can't enter it there", start, f.bound,
                                       f.pads_beyond[0])};
-        LiftInput& input = inputs[which++];
-        if (!a.keep_registers) input.effects = &effects;
-        const Lifted l = lift(input);
+        const Lifted& l = all[which++];
         narrowed += l.narrowed;
         if (l.ok) {
             ++lifted;
@@ -1220,14 +1338,13 @@ int cmd_lift(const Args& a) {
             eh_returns += l.eh_returns;
             unwinders += l.eh_returns > 0;
             if (a.out) {
-                code.push_back(l.code);
-                declarations += std::format("void {}(Cpu& c);\n", fn_name(start));
+                sizes.push_back({start, l.code.size()});
+                lifted_ones.push_back(which - 1);
             }
             continue;
         }
         if (a.out) {
             // Not lifted: a function that stops the game, saying why, if it is ever called.
-            declarations += std::format("void {}(Cpu& c);  // not lifted: {} at {:08X}\n", fn_name(start), l.why, l.why_at);
             stubs += std::format("void {}(Cpu& c) {{ c.hooks->trap(c, 0x{:08X}u, \"this function is not lifted yet: {} at {:08X}\"); }}\n", fn_name(start),
                                  start, l.why, l.why_at);
         }
@@ -1240,8 +1357,12 @@ int cmd_lift(const Args& a) {
     std::println("{} of {} functions lifted ({} of {} instructions)", lifted, cfg->functions().size(), lifted_words, words);
     std::println("calls: {} of the lifted functions read and write less than everything; {} calls sync only what their callee may read or write",
                  calls_known, narrowed);
-    std::println("the C library's memcpy found {} times run as the host's, {} kept lifted for what its callers read", native_copies, native_dropped);
+    std::println("functions run as the host's own: {}, {} more kept lifted for what their callers read", native_copies, native_dropped);
     std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
+    std::println("the game's table of textures: {} of its 3 functions found, one thread at a time in them (ridgeracer7/src/resource_table.cpp)", table_hooked);
+    std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
+                 texture_hooks.size(), texture_functions.size());
+    std::println("the game's frames: {} of its 1 function found, one late frame costing one (ridgeracer7/src/late_frame.hpp)", frame_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw
@@ -1253,117 +1374,141 @@ int cmd_lift(const Args& a) {
     std::println("not lifted, by the first instruction outside the slice:");
     for (size_t i = 0; i < reasons.size() && i < 40; ++i)
         std::println("  {:6}  {} (first at {:#x})", reasons[i].functions, reasons[i].why, reasons[i].first);
-    // The SPU programs, each lifted into a file of its own.
+    // The SPU programs, each in a namespace of its own, several of the small ones to a file (split_programs).
     const auto images = find_spu_images(elf);
     if (!images) throw Failure{images.error()};
     std::vector<std::pair<std::string, std::string>> spu_files;  // name, text
     std::string spu_table, spu_declarations;
     {
         std::vector<Reason> spu_reasons;
-        size_t spu_lifted = 0, spu_functions = 0, index = 0;
-        for (const SpuImage& image : *images) {
+        size_t spu_lifted = 0, spu_functions = 0;
+        // Each program on its own, on every processor; what they come to is put together after, in their order.
+        struct Program {
+            size_t functions = 0, lifted = 0;
+            std::vector<SpuLifted> refused;  // (their code left empty)
+            bool host_loops = false;
+            std::string text;
+        };
+        std::vector<Program> programs(images->size());
+        for_each_index(images->size(), [&](size_t index) {
+            const SpuImage& image = (*images)[index];
+            Program& p = programs[index];
             const auto program = SpuCfg::build(image, elf.bytes_at(image.address, image.size));
             if (!program) throw Failure{program.error()};
-            const std::string space = std::format("spu_p{:02}", index++);
+            const std::string space = std::format("spu_p{:02}", index);
             std::string own, definitions, cases;
             for (const auto& [start, f] : program->functions()) {
-                ++spu_functions;
+                ++p.functions;
                 own += std::format("void {}(Spu& s);\n", spu_fn_name(start));
                 cases += std::format("    case 0x{:05X}u: {}(s); return;\n", start, spu_fn_name(start));
-                const SpuLifted l = spu_lift(*program, f);
+                SpuLifted l = spu_lift(*program, f);
+                p.host_loops |= l.host_loops;
                 if (l.ok) {
-                    ++spu_lifted;
+                    ++p.lifted;
                     definitions += "\n" + l.code;
                     continue;
                 }
                 definitions += std::format("\nvoid {}(Spu& s) {{ s.hooks->halt(s, 0x{:05X}u, \"this function is not lifted yet: {} at {:05X}\"); }}\n",
                                            spu_fn_name(start), start, l.why, l.why_at);
+                l.code.clear();
+                p.refused.push_back(std::move(l));
+            }
+            if (a.out)
+                p.text = std::format("\nnamespace {} {{\n\nvoid call(Spu& s, uint32_t target, uint32_t pc);\n{}{}\n"
+                                     "// The function at an address the program worked out.\nvoid call(Spu& s, uint32_t target, uint32_t pc) {{\n    switch (target) {{\n{}"
+                                     "    default: s.hooks->native_call(s, target, pc);\n    }}\n}}\n\n}}  // namespace {}\n",
+                                     space, own, definitions, cases, space);
+        });
+        for (size_t index = 0; index < programs.size(); ++index) {
+            const SpuImage& image = (*images)[index];
+            Program& p = programs[index];
+            const std::string space = std::format("spu_p{:02}", index);
+            spu_functions += p.functions;
+            spu_lifted += p.lifted;
+            for (const SpuLifted& l : p.refused) {
                 auto it = std::ranges::find(spu_reasons, l.why, &Reason::why);
                 if (it == spu_reasons.end()) it = spu_reasons.insert(spu_reasons.end(), Reason{l.why, 0, l.why_at});
                 ++it->functions;
             }
-            spu_files.emplace_back(space + ".cpp",
-                                   std::format("// Lifted from one of the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\nusing namespace qilin::rt;\n\n"
-                                               "namespace {} {{\n\nvoid call(Spu& s, uint32_t target, uint32_t pc);\n{}{}\n"
-                                               "// The function at an address the program worked out.\nvoid call(Spu& s, uint32_t target, uint32_t pc) {{\n    switch (target) {{\n{}"
-                                               "    default: s.hooks->native_call(s, target, pc);\n    }}\n}}\n\n}}  // namespace {}\n",
-                                               space, own, definitions, cases, space));
             spu_declarations += std::format("namespace {} {{ void call(Spu& s, uint32_t target, uint32_t pc); }}\n", space);
             spu_table += std::format("    {{0x{:08X}u, 0x{:X}u, 0x{:05X}u, &{}::call}},\n", image.address, image.size, image.entry, space);
+        }
+        std::vector<size_t> program_bytes;
+        for (const Program& p : programs) program_bytes.push_back(p.text.size());
+        for (const LiftedFile& file : a.out ? split_programs(program_bytes) : std::vector<LiftedFile>{}) {
+            bool host_loops = false;
+            std::string body;
+            for (size_t i = file.first; i < file.last; ++i) {
+                host_loops |= programs[i].host_loops;
+                body += programs[i].text;
+                programs[i].text = {};
+            }
+            spu_files.emplace_back(std::format("spu_p{:02}.cpp", file.first),
+                                   std::format("// Lifted from the game's SPU programs by qilin: do not share.\n#include \"qilin/rt/spu.hpp\"\n#include \"qilin/rt/spu_fp.hpp\"\n{}"
+                                               "using namespace qilin::rt;\n{}",
+                                               host_loops ? "#include \"qilin/rt/spu_loops.hpp\"\n" : "", body));
         }
         std::ranges::sort(spu_reasons, [](const Reason& x, const Reason& y) { return x.functions > y.functions; });
         std::println("SPU: {} of {} functions lifted, in {} programs", spu_lifted, spu_functions, images->size());
         for (size_t i = 0; i < spu_reasons.size() && i < 40; ++i)
             std::println("  {:6}  {} (first at {:#x})", spu_reasons[i].functions, spu_reasons[i].why, spu_reasons[i].first);
     }
+    const Clock::time_point code_made = Clock::now();
     if (a.out) {
         const fs::path folder = native_path(*a.out);
         std::error_code ec;
         fs::create_directories(folder, ec);
         // (Said: it failed later with "cannot write .../functions.hpp", the reason lost.)
         if (ec) throw Failure{std::format("cannot make {}: {}", utf8_path(folder), ec.message())};
-        // A file that already says the same is left alone, so that a build compiles only what changed.
-        size_t rewritten = 0;
-        const auto write = [&](const fs::path& path, const std::string& text) {
-            if (const auto old = read_file(path); old && std::string_view(reinterpret_cast<const char*>(old->data()), old->size()) == text) return;
-            std::ofstream f(path, std::ios::binary);
-            f << text;
-            f.close();
-            if (!f) throw Failure{std::format("cannot write {}", utf8_path(path))};
-            ++rewritten;
+        // The PPU files, each with the declarations of what it calls: put together, compared with what is there and
+        // written side by side (the reading and writing is most of it), each function's text let go once it is in one.
+        const std::vector<LiftedFile> files = split_lifted(sizes, a.per_file, a.file_bytes);
+        std::atomic<size_t> rewritten{0};
+        const auto write = [&](const std::string& name, const std::string& text) {
+            const auto changed = write_if_changed(folder / name, text);
+            if (!changed) throw Failure{changed.error()};
+            rewritten += *changed;
         };
-        write(folder / "functions.hpp", "// Lifted from the game's program by qilin: do not share.\n#pragma once\n#include <atomic>\n#include <bit>\n#include <cstdint>\n"
-                                        "#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" + declarations);
-        size_t files = 0;
-        // Functions in address order, so that neighbours (which often call each other, and may be inlined into each
-        // other only within a file) stay together.
-        for (size_t i = 0; i < code.size();) {
-            std::string text = "// Lifted from the game's program by qilin: do not share.\n#include \"functions.hpp\"\n";
-            size_t k = i, bytes = 0;
-            for (; k < code.size() && k < i + a.per_file && (k == i || !a.file_bytes || bytes + code[k].size() <= a.file_bytes); ++k) {
-                text += "\n" + code[k];
-                bytes += code[k].size() + 1;
+        // An earlier lift's other files first, so that a full disk has their room.
+        std::set<std::string> written;
+        for (const LiftedFile& file : files) written.insert(lifted_file_name(file.range));
+        for (const auto& [name, text] : spu_files) written.insert(name);
+        const auto removed = remove_stale_lift(folder, written);
+        if (!removed) throw Failure{removed.error()};
+        // (Four at a time: each holds its file's text twice, and the disk is one.)
+        for_each_index(files.size(), [&](size_t n) {
+            const LiftedFile& file = files[n];
+            std::string body;
+            size_t bytes = 0;
+            for (size_t i = file.first; i < file.last; ++i) bytes += sizes[i].bytes + 1;
+            body.reserve(bytes);
+            for (size_t i = file.first; i < file.last; ++i) {
+                std::string& code = all[lifted_ones[i]].code;
+                body += '\n';
+                body += code;
+                code = {};
             }
-            write(folder / std::format("lifted_{:03}.cpp", files++), text);
-            i = k;
-        }
-        // An earlier lift's files past this one's last (other limits, another lifter): every .cpp in the folder is
-        // built, so they would define the same functions again.
-        std::vector<fs::path> stale;
-        std::error_code listing;
-        for (fs::directory_iterator it(folder, listing), end; !listing && it != end; it.increment(listing)) {
-            const std::string name = utf8_path(it->path().filename());
-            // (An SPU program's file past this lift's last too: spu_pNN.cpp, left by a lift that found more of them.)
-            const bool ppu = name.starts_with("lifted_"), spu = name.starts_with("spu_p");
-            if ((!ppu && !spu) || !name.ends_with(".cpp")) continue;
-            const size_t prefix = ppu ? 7 : 5;
-            const std::string_view digits = std::string_view(name).substr(prefix, name.size() - prefix - 4);
-            size_t n = 0;
-            const auto [stop, error] = std::from_chars(digits.data(), digits.data() + digits.size(), n);
-            if (!digits.empty() && error == std::errc() && stop == digits.data() + digits.size() && n >= (ppu ? files : images->size()))
-                stale.push_back(it->path());
-        }
-        if (listing) throw Failure{std::format("cannot list {}: {}", utf8_path(folder), listing.message())};
-        for (const fs::path& old : stale) {
-            std::error_code gone;
-            if (!fs::remove(old, gone) || gone) throw Failure{std::format("cannot remove {}, an earlier lift's file", utf8_path(old))};
-        }
-        const size_t removed = stale.size();
-        write(folder / "stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"functions.hpp\"\n\n" + stubs);
+            write(lifted_file_name(file.range), "// Lifted from the game's program by qilin: do not share.\n#include <bit>\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" +
+                                                    declarations_for(body) + body);
+        }, std::min<size_t>(4, std::thread::hardware_concurrency()));
+        write("stubs.cpp", "// The functions qilin doesn't lift yet: each stops the game if called.\n#include \"qilin/rt/cpu.hpp\"\nusing namespace qilin::rt;\n" + declarations_for(stubs) + "\n" + stubs);
         // Every function by address, in order, and which program they were lifted from.
-        write(folder / "table.cpp", std::format("// Lifted from the game's program by qilin: do not share.\n#include \"functions.hpp\"\n#include \"qilin/rt/lifted.hpp\"\n\n"
-                                                "namespace qilin::rt {{\nconst LiftedFunction kLiftedFunctions[] = {{\n{}}};\n"
-                                                "const size_t kLiftedFunctionCount = {};\nconst char kLiftedFrom[] = \"{}\";\n}}  // namespace qilin::rt\n",
-                                                table, cfg->functions().size(), elf.sha256()));
-        for (const auto& [name, text] : spu_files) write(folder / name, text);
-        write(folder / "spu_table.cpp", std::format("// Lifted from the game's program by qilin: do not share.\n#include \"qilin/rt/lifted.hpp\"\nusing namespace qilin::rt;\n\n{}\n"
-                                                    "namespace qilin::rt {{\nconst LiftedSpuProgram kLiftedSpuPrograms[] = {{\n{}}};\n"
-                                                    "const size_t kLiftedSpuProgramCount = {};\n}}  // namespace qilin::rt\n",
-                                                    spu_declarations, spu_table, images->size()));
-        std::println("{} functions written to {} in {} files, with {} that stop if called, and the table of all {}", code.size(), utf8_path(folder), files,
-                     cfg->functions().size() - code.size(), cfg->functions().size());
-        std::println("{} files were new or changed, {} of an earlier lift's removed", rewritten, removed);
+        write("table.cpp", std::format("// Lifted from the game's program by qilin: do not share.\n#include \"qilin/rt/lifted.hpp\"\nusing namespace qilin::rt;\n{}\n"
+                                       "namespace qilin::rt {{\nconst LiftedFunction kLiftedFunctions[] = {{\n{}}};\n"
+                                       "const size_t kLiftedFunctionCount = {};\nconst char kLiftedFrom[] = \"{}\";\n}}  // namespace qilin::rt\n",
+                                       declarations_for(table), table, cfg->functions().size(), elf.sha256()));
+        for (const auto& [name, text] : spu_files) write(name, text);
+        write("spu_table.cpp", std::format("// Lifted from the game's program by qilin: do not share.\n#include \"qilin/rt/lifted.hpp\"\nusing namespace qilin::rt;\n\n{}\n"
+                                           "namespace qilin::rt {{\nconst LiftedSpuProgram kLiftedSpuPrograms[] = {{\n{}}};\n"
+                                           "const size_t kLiftedSpuProgramCount = {};\n}}  // namespace qilin::rt\n",
+                                           spu_declarations, spu_table, images->size()));
+        std::println("{} functions written to {} in {} files, with {} that stop if called, and the table of all {}", sizes.size(), utf8_path(folder), files.size(),
+                     cfg->functions().size() - sizes.size(), cfg->functions().size());
+        std::println("{} files were new or changed, {} of an earlier lift's removed", rewritten.load(), *removed);
     }
+    std::println("lifted in {:.1f} s on {} processors: the program read and its functions found in {:.1f}, what each call must keep {:.1f}, the code {:.1f}, the files {:.1f}",
+                 seconds(began, Clock::now()), std::max(1u, std::thread::hardware_concurrency()), seconds(began, functions_found), seconds(functions_found, effects_known), seconds(effects_known, code_made),
+                 seconds(code_made, Clock::now()));
     return 0;
 }
 

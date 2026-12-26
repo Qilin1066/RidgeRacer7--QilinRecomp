@@ -168,9 +168,9 @@ bool interpret(ref::State& s, uint32_t pc, const difftest::ProgramWord* words, s
             pc = taken ? in.branch_target(pc) : pc + 4;
             break;
         }
-        case ppu::Op::bclr:  // (only the unconditional return is in the program)
-            if (in.lk() || (in.rd() & 0x14) != 0x14) return false;
-            pc = static_cast<uint32_t>(s.lr) & ~3u;
+        case ppu::Op::bclr:
+            if (in.lk()) return false;
+            pc = ref::branch_taken(s, in.rd(), in.ra()) ? static_cast<uint32_t>(s.lr) & ~3u : pc + 4;
             break;
         default:
             if (!ref::step(s, in)) return false;
@@ -295,7 +295,7 @@ size_t run_rounding() {
                 // The element alone, and in a vector (whose fast path takes all four at once), beside three plain ones.
                 const rt::Vec va{{a, 0x3f800000u, c, 0x40000000u}}, vc{{c, 0x3f000000u, a, 0x3f800000u}}, vb{{b, 0x3f800000u, b, 0x00000000u}};
                 const uint32_t fast = (subtract != negate) ? rt::vmx::fused32(a, c, b, subtract, negate)
-                                    : subtract ? rt::vmx::vnmsubfp(va, vc, vb).w[0] : rt::vmx::vmaddfp(va, vc, vb).w[0];
+                                    : subtract ? rt::vmx::exact::vnmsubfp(va, vc, vb).w[0] : rt::vmx::exact::vmaddfp(va, vc, vb).w[0];
                 if (fast != general && ++failures <= 20)
                     std::println(stderr, "FAIL VMX fused element of {:08x} {:08x} {:08x} ({}{}): fast {:08x}, general {:08x}", a, c, b, subtract ? "subtract" : "add",
                                  negate ? ", negated" : "", fast, general);
@@ -428,6 +428,22 @@ DIFFTEST_NOINLINE void check_flushed(Report report) {
         const bool right = rt::fp::ordered_gt(denormal, 0.0) && !rt::fp::ordered_eq(denormal, 0.0) && rt::fp::ordered_lt(negative_denormal, denormal) &&
                            rt::fp::ordered_eq(negative_zero, 0.0) && !rt::fp::ordered_lt(negative_zero, 0.0) && rt::fp::ordered_lt(negative_denormal, negative_zero);
         if (!right) ++differ, report("double compares of denormals", 1, 0, 0, 0);
+        // Every pair of these, against what their bits say: infinities, NaNs, zeros, denormals and their neighbours.
+        static constexpr uint64_t kEdges[] = {0, 1, 0x000fffffffffffffull, 0x0010000000000000ull, 0x3ff0000000000000ull, 0x3ff0000000000001ull, 0x7fefffffffffffffull,
+                                              0x7ff0000000000000ull, 0x7ff0000000000001ull, 0x7ff8000000000000ull};
+        for (unsigned i = 0; i < 2 * std::size(kEdges); ++i)
+            for (unsigned k = 0; k < 2 * std::size(kEdges); ++k) {
+                const auto edge = [&](unsigned n) { return kEdges[n / 2] | (n % 2 ? 0x8000000000000000ull : 0); };
+                w = edge(i);
+                const double x = std::bit_cast<double>(static_cast<uint64_t>(w));
+                w = edge(k);
+                const double y = std::bit_cast<double>(static_cast<uint64_t>(w));
+                const auto key = [](uint64_t u) { return u >> 63 ? -static_cast<int64_t>(u & 0x7fffffffffffffffull) : static_cast<int64_t>(u); };
+                const bool ordered = kEdges[i / 2] <= 0x7ff0000000000000ull && kEdges[k / 2] <= 0x7ff0000000000000ull;
+                const int64_t a = key(edge(i)), b = key(edge(k));
+                if (rt::fp::ordered_lt(x, y) != (ordered && a < b) || rt::fp::ordered_gt(x, y) != (ordered && a > b) || rt::fp::ordered_eq(x, y) != (ordered && a == b))
+                    ++differ, report("double compares of edge values", i, k, 0, 0);
+            }
     }
     for (const auto& [what, r] : flushed)
         for (unsigned i = 0; i < 4; ++i)
@@ -526,6 +542,68 @@ RelaxedCounts run_relaxed() {
         n.worst_rsqrt = std::max<size_t>(n.worst_rsqrt, root);
         n.fused_differ += vnear("vmaddfp", vr::vmaddfp(va, vc, vb), vx::vmaddfp(va, vc, vb), 1) != 0;
         n.fused_differ += vnear("vnmsubfp", vr::vnmsubfp(va, vc, vb), vx::vnmsubfp(va, vc, vb), 1) != 0;
+        // A product with a zeroed addend: what the plain form gives for it, to the bit. (A NaN is a NaN: which of two
+        // NaNs' bits are kept is the host compiler's choice of operand order, there as here.)
+        const uint32_t odd[] = {0u, 0x80000000u, 1u, 0x80000001u, 0x007fffffu, 0x00800000u, 0x80800000u, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00000u, 0x20000000u};
+        rt::Vec pa = va, pc = vc;
+        for (unsigned i = 0; i < 4; ++i) {
+            if (rng() % 3 == 0) pa.w[i] = odd[rng() % std::size(odd)];
+            if (rng() % 3 == 0) pc.w[i] = odd[rng() % std::size(odd)];
+        }
+        const auto one_nan = [](rt::Vec v) {
+            for (uint32_t& w : v.w)
+                if ((w & 0x7fffffffu) > 0x7f800000u) w = 0x7fc00000u;
+            return v;
+        };
+        vsame("vmaddfp_zero", one_nan(vr::vmaddfp_zero(pa, pc)), one_nan(vr::vmaddfp(pa, pc, rt::Vec{})));
+        vsame("vmaddfp_zero (portable)", one_nan(vp::vmaddfp_zero(pa, pc)), one_nan(vp::vmaddfp(pa, pc, rt::Vec{})));
+        vsame("vmaddfp_zero (exact)", vx::vmaddfp_zero(pa, pc), vx::vmaddfp(pa, pc, rt::Vec{}));
+        // Element 0 of a product splatted at once, as every dot product of the game's ends. (MSVC 19.44 dropped that
+        // element where the two halves were put together with _mm_movelh_ps.)
+        const volatile uint32_t alone = vr::vmaddfp(va, vc, vb).w[0];
+        const uint32_t first = alone;
+        vsame("vmaddfp splatted", rt::vmx::vspltw(vr::vmaddfp(va, vc, vb), 0), rt::Vec{{first, first, first, first}});
+        vnear("vmaddfp splatted (exact)", rt::vmx::vspltw(vr::vmaddfp(va, vc, vb), 0), rt::vmx::vspltw(vx::vmaddfp(va, vc, vb), 0), 1);
+        // The operations on a register held in the host's (what lifted code uses) against those on a Vec.
+        namespace v = rt::vmx;
+        const rt::Vec any_bits{{static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng())}};
+        const auto reg = [&](const char* what, v::Reg x, const rt::Vec& y) {
+            rt::Vec out;
+            v::put(out, x);
+            vsame(what, out, y);
+        };
+        const v::Reg ra = v::get(pa), rb = v::get(any_bits), rc = v::get(pc);
+        reg("vand of registers", v::vand(ra, rb), v::vand(pa, any_bits));
+        reg("vandc of registers", v::vandc(ra, rb), v::vandc(pa, any_bits));
+        reg("vor of registers", v::vor(ra, rb), v::vor(pa, any_bits));
+        reg("vxor of registers", v::vxor(ra, rb), v::vxor(pa, any_bits));
+        reg("vnor of registers", v::vnor(ra, rb), v::vnor(pa, any_bits));
+        reg("vsel of registers", v::vsel(ra, rc, rb), v::vsel(pa, pc, any_bits));
+        reg("vperm of registers", v::vperm(ra, rc, rb), v::vperm(pa, pc, any_bits));
+        reg("vmrghw of registers", v::vmrghw(ra, rb), v::vmrghw(pa, any_bits));
+        reg("vmrglw of registers", v::vmrglw(ra, rb), v::vmrglw(pa, any_bits));
+        reg("vadduwm of registers", v::vadduwm(ra, rb), v::vadduwm(pa, any_bits));
+        reg("vcmpequw of registers", v::vcmpequw(ra, rb), v::vcmpequw(pa, any_bits));
+#if QILIN_VMX_SSE || QILIN_VMX_NEON
+        // A cleared register added or taken away: -0 + 0 is +0. (MSVC takes x + 0 for x where it sees the zero.)
+        const rt::Vec signs{{0x80000000u, 0u, va.w[0], 0x80000000u}};
+        vsame("vaddfp of a cleared register", vr::words(vr::vaddfp(vr::host(signs), v::zero())), vx::vaddfp(signs, rt::Vec{}));
+        vsame("vaddfp to a cleared register", vr::words(vr::vaddfp(v::zero(), vr::host(signs))), vx::vaddfp(rt::Vec{}, signs));
+        vsame("vsubfp of a cleared register", vr::words(vr::vsubfp(vr::host(signs), v::zero())), vx::vsubfp(signs, rt::Vec{}));
+        vsame("vmaddfp of a cleared register", vr::words(vr::vmaddfp(vr::host(signs), vr::host(vb), v::zero())), vr::vmaddfp(signs, vb, rt::Vec{}));
+#endif
+        const rt::Vec mask{{trial & 1 ? ~0u : 0u, trial & 2 ? ~0u : 0u, trial & 4 ? ~0u : 0u, trial & 8 ? ~0u : 0u}};
+        vsame("cr6 of registers", rt::Vec{{v::cr6(v::get(mask)), 0u, 0u, 0u}}, rt::Vec{{v::cr6(mask), 0u, 0u, 0u}});
+        reg("vspltw 0 of registers", v::vspltw<0>(rb), v::vspltw(any_bits, 0));
+        reg("vspltw 1 of registers", v::vspltw<1>(rb), v::vspltw(any_bits, 1));
+        reg("vspltw 2 of registers", v::vspltw<2>(rb), v::vspltw(any_bits, 2));
+        reg("vspltw 3 of registers", v::vspltw<3>(rb), v::vspltw(any_bits, 3));
+        [&]<size_t... S>(std::index_sequence<S...>) {
+            (reg("vsldoi of registers", v::vsldoi<S>(ra, rb), v::vsldoi(pa, any_bits, S)), ...);
+        }(std::make_index_sequence<16>{});
+        reg("vcfsx of registers", v::vcfsx(rb, static_cast<unsigned>(trial % 32)), v::vcfsx(any_bits, static_cast<unsigned>(trial % 32)));
+        reg("lvsl of registers", v::lvsl_reg(any_bits.w[0]), v::lvsl(any_bits.w[0]));
+        reg("lvsr of registers", v::lvsr_reg(any_bits.w[0]), v::lvsr(any_bits.w[0]));
         // vctsxs on any bits at all (NaNs, infinities, denormals, out of range): the same.
         const rt::Vec any{{static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()), static_cast<uint32_t>(rng()), trial % 2 ? 0x7fc00000u : 0xcf000001u}};
         const unsigned scale = static_cast<unsigned>(rng() % 32);
@@ -586,13 +664,29 @@ RelaxedCounts run_relaxed() {
 }
 
 // ---- the function index (dispatch.hpp): calls through a register find the function by address ----
-void f_a(rt::Cpu&) {}
-void f_b(rt::Cpu&) {}
-void f_c(rt::Cpu&) {}
+void f_a(rt::Cpu& c) { c.r[3] = 1; }
+void f_b(rt::Cpu& c) { c.r[3] = 2; }
+void f_c(rt::Cpu& c) { c.r[3] = 3; }
+// Lifted code's way to them (cpu.hpp's call_through): straight, or by the hook where no function starts.
+int reached(uint32_t target) {
+    rt::Cpu c;
+    c.hooks = &kHooks;
+    g_did_call = false;
+    rt::call_through(c, target);
+    return g_did_call ? (g_called == target ? -1 : -2) : static_cast<int>(c.r[3]);
+}
 bool check_index() {
     static const rt::LiftedFunction table[] = {{0x00010000u, &f_a}, {0x00010010u, &f_b}, {0x00010100u, &f_c}};
+    bool ok = reached(0x00010010u) == -1;  // (none published yet)
+    {
+        rt::FunctionIndex first(table);
+        const rt::FunctionIndex moved = std::move(first);  // (as the runtime keeps it)
+        ok &= reached(0x00010000u) == 1 && reached(0x00010010u) == 2 && reached(0x00010100u) == 3;
+        for (const uint32_t none : {0x00010004u, 0x0000FFFCu, 0x00010104u, 0xFFFFFFFCu, 0u}) ok &= reached(none) == -1;
+    }
+    ok &= reached(0x00010010u) == -1;  // (gone with it)
     const rt::FunctionIndex index(table);
-    bool ok = index.find(0x00010000u) == &f_a && index.find(0x00010010u) == &f_b && index.find(0x00010100u) == &f_c;
+    ok &= index.find(0x00010000u) == &f_a && index.find(0x00010010u) == &f_b && index.find(0x00010100u) == &f_c;
     for (const uint32_t none : {0x00010004u, 0x0000FFFCu, 0x00010102u, 0x00010104u, 0xFFFFFFFCu, 0u}) ok &= index.find(none) == nullptr;
     if (!ok) std::println(stderr, "FAIL the function index finds a function wrongly");
     return ok;

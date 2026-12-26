@@ -4,7 +4,10 @@
 # this builds on has). The list below was found from FFmpeg's configure (each component's "select") and its Makefiles'
 # object lists; nothing of FFmpeg's is copied into this repository.
 #
-# Its configuration is written here: portable C (no assembler, no threads, no hardware decoding). Every HAVE_, CONFIG_ and
+# Its configuration is written here: portable C (no assembler, no hardware decoding), with the busiest loops of the two
+# decoders in ridgeracer7/src/ffmpeg instead (the host's vectors, as intrinsics). Its threads are on for its locks: a
+# film's pictures are let go of by the game's thread while the decoder's takes new ones from the same pool, and the music
+# and a film's sound may set the ATRAC3plus tables up at once. (Without them its mutexes and "once" are empty.) Every HAVE_, CONFIG_ and
 # ARCH_ name the sources use is defined, 0 unless listed below: they are found by scanning the sources, so a new release
 # needs no new list of names, only a look at what should be on.
 
@@ -64,6 +67,9 @@ set(qilin_ffmpeg_sources
     libavcodec/parser.c
     libavcodec/parsers.c
     libavcodec/profiles.c
+    libavcodec/pthread.c
+    libavcodec/pthread_frame.c
+    libavcodec/pthread_slice.c
     libavcodec/qsv_api.c
     libavcodec/raw.c
     libavcodec/refstruct.c
@@ -174,19 +180,20 @@ set(qilin_ffmpeg_on
     HAVE_ATAN2F HAVE_ATANF HAVE_CBRT HAVE_CBRTF HAVE_COPYSIGN HAVE_COSF HAVE_ERF HAVE_EXP2 HAVE_EXP2F HAVE_EXPF HAVE_HYPOT
     HAVE_ISFINITE HAVE_ISINF HAVE_ISNAN HAVE_LDEXPF HAVE_LLRINT HAVE_LLRINTF HAVE_LOG10F HAVE_LOG2 HAVE_LOG2F HAVE_LRINT
     HAVE_LRINTF HAVE_POWF HAVE_RINT HAVE_ROUND HAVE_ROUNDF HAVE_SINF HAVE_TRUNC HAVE_TRUNCF
-    HAVE_FAST_64BIT HAVE_LOCAL_ALIGNED HAVE_SIMD_ALIGN_16 HAVE_GETENV)
+    HAVE_THREADS HAVE_FAST_64BIT HAVE_LOCAL_ALIGNED HAVE_SIMD_ALIGN_16 HAVE_GETENV)
 if(WIN32)
     list(APPEND qilin_ffmpeg_on HAVE_ALIGNED_MALLOC HAVE_IO_H HAVE_WINDOWS_H HAVE_GETPROCESSAFFINITYMASK HAVE_GETSYSTEMTIMEASFILETIME
-         HAVE_GETSTDHANDLE HAVE_SETCONSOLETEXTATTRIBUTE HAVE_DOS_PATHS HAVE_SLEEP)
+         HAVE_GETSTDHANDLE HAVE_SETCONSOLETEXTATTRIBUTE HAVE_DOS_PATHS HAVE_SLEEP HAVE_W32THREADS)
 else()
     list(APPEND qilin_ffmpeg_on HAVE_UNISTD_H HAVE_ISATTY HAVE_SYSCONF HAVE_CLOCK_GETTIME HAVE_GETTIMEOFDAY HAVE_GMTIME_R HAVE_LOCALTIME_R
-         HAVE_MKSTEMP HAVE_POSIX_MEMALIGN HAVE_NANOSLEEP HAVE_USLEEP HAVE_SYS_PARAM_H HAVE_FCNTL)
+         HAVE_MKSTEMP HAVE_POSIX_MEMALIGN HAVE_NANOSLEEP HAVE_USLEEP HAVE_SYS_PARAM_H HAVE_FCNTL HAVE_PTHREADS)
 endif()
 # Names the sources define for themselves, or pass on the command line.
 set(qilin_ffmpeg_own CONFIG_COUNT HAVE_TILEMAP HAVE_COMPRESSED_TILEMAP HAVE_7REGS HAVE_AV_CONFIG_H)
 
 set(qilin_ffmpeg_gen ${CMAKE_BINARY_DIR}/ffmpeg-config)
-if(NOT EXISTS ${qilin_ffmpeg_gen}/config.h)
+# (Written again when this file has changed: a build folder kept from before a change here went on with the old settings.)
+if(NOT EXISTS ${qilin_ffmpeg_gen}/config.h OR ${CMAKE_CURRENT_LIST_FILE} IS_NEWER_THAN ${qilin_ffmpeg_gen}/config.h)
     file(GLOB qilin_ffmpeg_headers ${QILIN_FFMPEG}/libavutil/*.h ${QILIN_FFMPEG}/libavcodec/*.h)
     set(names "")
     foreach(f IN LISTS qilin_ffmpeg_sources qilin_ffmpeg_headers)
@@ -219,7 +226,15 @@ if(NOT EXISTS ${qilin_ffmpeg_gen}/config.h)
     file(WRITE ${qilin_ffmpeg_gen}/libavcodec/bsf_list.c "static const FFBitStreamFilter * const bitstream_filters[] = {\n    &ff_null_bsf,\n    NULL };\n")
 endif()
 
-add_library(qilin_ffmpeg STATIC ${qilin_ffmpeg_sources} ${QILIN_FFMPEG}/libavcodec/bsf/null.c)
+# The busiest loops with the host's vectors (each file says how it stands in for FFmpeg's): the filter bank's file includes
+# FFmpeg's own, and the two set-up functions are FFmpeg's under another name, called by ours.
+set(qilin_ffmpeg_dsp ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/src/ffmpeg)
+list(REMOVE_ITEM qilin_ffmpeg_sources ${QILIN_FFMPEG}/libavcodec/atrac3plusdsp.c)
+set_source_files_properties(${QILIN_FFMPEG}/libavcodec/hpeldsp.c PROPERTIES COMPILE_DEFINITIONS ff_hpeldsp_init=qilin_c_hpeldsp_init)
+set_source_files_properties(${QILIN_FFMPEG}/libavcodec/idctdsp.c PROPERTIES COMPILE_DEFINITIONS ff_idctdsp_init=qilin_c_idctdsp_init)
+
+add_library(qilin_ffmpeg STATIC ${qilin_ffmpeg_sources} ${QILIN_FFMPEG}/libavcodec/bsf/null.c
+    ${qilin_ffmpeg_dsp}/video_dsp.c ${qilin_ffmpeg_dsp}/atrac_dsp.c)
 target_include_directories(qilin_ffmpeg PRIVATE ${qilin_ffmpeg_gen} ${QILIN_FFMPEG})
 set_source_files_properties(${QILIN_FFMPEG}/libavcodec/bsf/null.c PROPERTIES INCLUDE_DIRECTORIES ${QILIN_FFMPEG}/libavcodec)
 # What users of it see: a copy of the two libraries' headers (with the generated ones), not FFmpeg's root, whose file
@@ -233,8 +248,22 @@ if(MSVC)
     target_compile_options(qilin_ffmpeg PRIVATE /w /utf-8 /experimental:c11atomics)
     target_compile_definitions(qilin_ffmpeg PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
 else()
-    target_compile_options(qilin_ffmpeg PRIVATE -w -fno-math-errno -fno-signed-zeros -fno-tree-vectorize)
+    # (GCC's vectoriser stays off, as in FFmpeg's own build of these files; Clang's is on there, and here.)
+    target_compile_options(qilin_ffmpeg PRIVATE -w -fno-math-errno -fno-signed-zeros $<$<C_COMPILER_ID:GNU>:-fno-tree-vectorize>)
 endif()
 if(NOT WIN32)
-    target_link_libraries(qilin_ffmpeg PUBLIC m)
+    target_link_libraries(qilin_ffmpeg PUBLIC m Threads::Threads)
 endif()
+
+# Those loops against FFmpeg's own C, which stays in the library (FFmpeg's private headers: not for our warnings).
+add_executable(ridgeracer7_ffmpeg_dsp_test ${CMAKE_CURRENT_SOURCE_DIR}/ridgeracer7/tests/ffmpeg_dsp_test.c)
+target_include_directories(ridgeracer7_ffmpeg_dsp_test PRIVATE ${qilin_ffmpeg_gen} ${QILIN_FFMPEG})
+target_compile_definitions(ridgeracer7_ffmpeg_dsp_test PRIVATE HAVE_AV_CONFIG_H=1)
+target_link_libraries(ridgeracer7_ffmpeg_dsp_test PRIVATE qilin_ffmpeg)
+set_target_properties(ridgeracer7_ffmpeg_dsp_test PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED ON)
+if(MSVC)
+    target_compile_options(ridgeracer7_ffmpeg_dsp_test PRIVATE /w /utf-8 /experimental:c11atomics)
+else()
+    target_compile_options(ridgeracer7_ffmpeg_dsp_test PRIVATE -w)
+endif()
+add_test(NAME ridgeracer7_ffmpeg_dsp_test COMMAND ridgeracer7_ffmpeg_dsp_test)

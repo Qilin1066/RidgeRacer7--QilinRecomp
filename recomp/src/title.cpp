@@ -505,7 +505,7 @@ std::expected<Elf, std::string> load_game_elf(const GameFiles& files) {
     auto elf = Elf::load(files.elf);
     if (!elf) return elf;
     if (!files.self.empty()) {
-        auto self = Self::load(files.self);
+        auto self = Self::load(files.self, false);
         if (!self) return std::unexpected(self.error());
         if (const std::string what = differs_from(*self, elf->layout()); !what.empty())
             return std::unexpected(utf8_path(files.elf) + " is not the program in " + utf8_path(files.self) + ": they differ in " + what);

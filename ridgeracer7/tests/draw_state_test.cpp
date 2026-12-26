@@ -11,17 +11,23 @@
 // The vertex program (no vertex input, no fragment program: depth only), as glslang made it from
 //   layout(push_constant) uniform P { float z; } p;
 //   void main() { const vec2 c[3] = vec2[](vec2(-1, -1), vec2(3, -1), vec2(-1, 3)); gl_Position = vec4(c[gl_VertexIndex], p.z, 1); }
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <vector>
 
 #include "qilin/host/vulkan.hpp"
 #include "qilin/rt/shaders.hpp"
 #include "render_state.hpp"
 #include "renderer.hpp"
 #include "renderer_pipelines.hpp"
+
+// (The renderer's, which a pipeline's key asks: there is none here.)
+float rr7::renderer_widescreen() { return 1.0f; }
 
 namespace {
 
@@ -109,6 +115,85 @@ extern const size_t kTranslatedShaderCount = 0;
 }  // namespace qilin::rt
 
 int main() {
+    {
+        // Texture coordinates round a cylinder: both programs in that form or neither.
+        const uint32_t word = 0;
+        bool right = true;
+        qilin::rt::TranslatedShader vs{}, fs{};
+        fs.inputs = 1u << 5;
+        const auto chosen = [&](uint32_t wrap, rr7::Forms forms = {}) {
+            const bool can = rr7::choose_wrap(wrap, vs, fs, forms);
+            return std::array<unsigned, 3>{can, forms.vertex, forms.fragment};
+        };
+        const auto in_form = [](unsigned vertex, unsigned fragment) {
+            rr7::Forms f;
+            f.vertex = vertex, f.fragment = fragment;
+            return f;
+        };
+        using Chosen = std::array<unsigned, 3>;
+        right &= chosen(0x10) == Chosen({0, 0, 0});  // (programs translated before there was the form)
+        vs.variant_spirv[qilin::rt::kWrapForm] = &word;
+        right &= chosen(0x10) == Chosen({0, 0, 0});
+        fs.variant_spirv[qilin::rt::kWrapForm] = &word;
+        right &= chosen(0x10) == Chosen({1, 4, 4}) && chosen(0x30) == Chosen({1, 4, 4});
+        right &= chosen(0) == Chosen({1, 0, 0}) && chosen(0x20) == Chosen({1, 0, 0});
+        right &= chosen(0x10, in_form(1, 0)) == Chosen({0, 1, 0}) && chosen(0x10, in_form(0, 1)) == Chosen({0, 0, 1});
+        fs.inputs = 1u << 4;
+        right &= chosen(0x10) == Chosen({1, 0, 0});
+        if (!right) {
+            std::puts("FAILED: the programs' forms for texture coordinates round a cylinder");
+            return 1;
+        }
+    }
+    {
+        // Points: the form with a size, the RSX's times the render resolution, within the GPU's.
+        const uint32_t word = 0;
+        qilin::rt::TranslatedShader vs{};
+        vs.outputs = 1;
+        struct Chosen {
+            bool can;
+            unsigned form;
+            float size;
+            bool operator==(const Chosen&) const = default;
+        };
+        const auto chosen = [&](float size, uint32_t scale, float largest, unsigned form = 0) {
+            rr7::Forms forms;
+            forms.vertex = form;
+            const bool can = rr7::choose_points(size, scale, largest, vs, forms);
+            return Chosen{can, forms.vertex, forms.point_size};
+        };
+        bool right = chosen(1, 1, 64) == Chosen{false, 0, 0};  // (programs translated before there was the form)
+        vs.variant_spirv[qilin::rt::kPointsForm] = &word;
+        right &= chosen(1, 1, 64) == Chosen{true, 5, 1} && chosen(1, 3, 64) == Chosen{true, 5, 3} && chosen(2.5f, 2, 64) == Chosen{true, 5, 5};
+        right &= chosen(1, 1, 1) == Chosen{true, 5, 1} && chosen(1, 4, 1) == Chosen{false, 5, 1} && chosen(1, 1, 64, 1) == Chosen{false, 1, 0};
+        vs.outputs |= 1u << 6;
+        right &= chosen(1, 1, 64) == Chosen{true, 0, 0};
+        if (!right) {
+            std::puts("FAILED: the size of points");
+            return 1;
+        }
+    }
+    {
+        // The index list in 16 bits: each index's low half, the restart index the 16-bit one, at any length and place.
+        std::vector<uint32_t> list;
+        for (uint32_t i = 0; i < 40; ++i) list.push_back(i % 7 == 3 ? rr7::kRestart : (i * 9973u) % 65535u);
+        list[1] = 65534, list[2] = 32768, list[4] = 32767;
+        std::vector<uint8_t> out(2 * list.size() + 3);
+        for (size_t count = 0; count <= list.size(); ++count) {
+            std::ranges::fill(out, uint8_t{0xa5});
+            rr7::narrow_indices(out.data() + 1, std::span<const uint32_t>(list.data(), count));
+            bool right = out[0] == 0xa5 && out[1 + 2 * count] == 0xa5;
+            for (size_t i = 0; i < count; ++i) {
+                uint16_t v;
+                std::memcpy(&v, out.data() + 1 + 2 * i, 2);
+                right &= v == (list[i] == rr7::kRestart ? 0xffffu : list[i]);
+            }
+            if (!right) {
+                std::printf("16-bit indices: a list of %zu came out wrong\n", count);
+                return 1;
+            }
+        }
+    }
     {
         // A constant-colour factor: SET_BLEND_COLOR's A, R, G, B bytes as Vulkan's R, G, B, A constants.
         rr7::Draw d;

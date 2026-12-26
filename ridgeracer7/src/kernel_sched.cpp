@@ -767,7 +767,9 @@ void run_above_background() {
 void raise_frame_thread([[maybe_unused]] const char* name) {
     if (priority_stays_normal()) return;
 #if defined(_WIN32)
-    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL))
+    // (Two steps above the process's others, not one: with every core taken a thread one step up still woke up to 5 ms late,
+    // as Windows lifts other programs' threads to about there for a while, and the game waits for these. Time-critical was no better.)
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST))
         qilin::rt::log("(scheduler) the %s thread's priority stays normal (SetThreadPriority: error %lu)", name, static_cast<unsigned long>(GetLastError()));
 #elif defined(__APPLE__)
     // (The class of what the picture waits for. A thread that asks for none is of the default class: behind the window

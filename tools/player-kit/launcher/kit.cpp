@@ -106,6 +106,11 @@ std::expected<std::vector<std::string>, std::string> expand_command(const Kit& k
     for (const std::string& word : *words) {
         auto expanded = expand_placeholders(word, lookup);
         if (!expanded) return std::unexpected(expanded.error());
+#if defined(_WIN32)
+        // After a \\?\ (a very deep folder's path) Windows takes a '/' for a letter of a name: "{input}/sys/main.dol" wasn't found.
+        if (const auto deep = expanded->find("\\\\?\\"); deep != std::string::npos)
+            std::replace(expanded->begin() + static_cast<std::ptrdiff_t>(deep), expanded->end(), '/', '\\');
+#endif
         out.push_back(std::move(*expanded));
     }
     if (out.front().empty()) return std::unexpected("the command's executable is empty");

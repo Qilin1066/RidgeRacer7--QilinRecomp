@@ -4,6 +4,8 @@
 //
 //   qilin_launcher_test json | version | kit | ios | words
 //   qilin_launcher_test sheet <disc_sheet_vectors.txt>   the shared track sheet cases
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <clocale>
 #include <cstdio>
@@ -16,6 +18,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "desktop_text.hpp"
@@ -245,6 +248,19 @@ void test_kit() {
         CHECK(broken.again(501, 1000 + kLong) == 2000);               // one more byte: five minutes anew
         CHECK(broken.again(100, 2000 + kLong) == 4000);               // begun again from the start: not more than ever
         CHECK(!broken.again(400, 1000 + 2 * kLong));
+    }
+    // An answer from a server that says how long it is: closed before that, the connection broke, and the rest is asked for.
+    {
+        const auto body = [](std::optional<std::uint64_t> size, std::vector<int> pieces, bool taken = true) {
+            std::size_t at = 0;
+            return read_body(size, [&](char*, std::size_t) -> std::optional<std::size_t> {
+                if (at == pieces.size()) return std::size_t{0};
+                const int piece = pieces[at++];
+                return piece < 0 ? std::nullopt : std::optional(static_cast<std::size_t>(piece));
+            }, [&](const char*, std::size_t) { return taken; });
+        };
+        CHECK(body(300, {100, 200}) == BodyEnd::Whole && body(300, {100, 199}) == BodyEnd::CutShort && body(1, {}) == BodyEnd::CutShort);
+        CHECK(body({}, {100}) == BodyEnd::Whole && body(0, {}) == BodyEnd::Whole && body(300, {100, -1}) == BodyEnd::Lost && body(300, {100}, false) == BodyEnd::Stopped);
     }
     CHECK(duration_text(0) == "1 second" && duration_text(89) == "89 seconds" && duration_text(372) == "6 minutes" && duration_text(3900) == "1 hour 5 minutes");
     // The game's options as switches, and the line they make.
@@ -998,7 +1014,7 @@ void test_words() {
     bool from_recompiler = false, from_content = false;
     // From the recompiler (identify) and game.txt, or with a number inside.
     const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
-                                                  "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
+                                                  "seconds", "1 second", "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
                                                   "In full screen", "In a window", "Without sound", "In stereo", "The last time it took",
                                                   "This Xbox disc image is", "This extracted disc is", "the", "release", "releases", "and", "This disc image's default.xbe is the right one",
                                                   "Europe", "Japan", "Start with the default settings",
@@ -1017,13 +1033,15 @@ void test_words() {
         };
         for (const char* other : phrase.other) {
             const std::string_view words = other ? other : "";
-            if (words.empty() || places(words) != places(english) || words.find("{N}") != std::string_view::npos || words.find("{T}") != std::string_view::npos)
+            if (words.empty() || places(words) != places(english) || words.find("{N}") != std::string_view::npos || words.find("{C}") != std::string_view::npos || words.find("{T}") != std::string_view::npos)
                 std::printf("its places differ: %s -> %s\n", english.c_str(), other ? other : "(none)"), ++failures;
             // Letters the interface's fonts all have: Latin-1 (no curly quotes or dashes).
             for (const char c : words)
                 if (const auto byte = static_cast<unsigned char>(c); byte > 0xC3) std::printf("a letter beyond Latin-1: %s\n", other), ++failures;
         }
-        if (english.starts_with("Choose your Xbox disc image")) continue;  // games.sh's hint
+        // games.sh's hints and building time
+        if (english.starts_with("Choose your Xbox disc image") || english.starts_with("Choose the extracted 1.3.0 build") || english.starts_with("Choose your extracted APB ROM set") ||
+            english.starts_with("Choose your decrypted disc image") || english.starts_with("half an hour or more, longer on")) continue;
         if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
         if (english == "Extracting {0}") from_recompiler = false;
         if (from_recompiler && !xbox) continue;
@@ -1032,7 +1050,7 @@ void test_words() {
         const bool skip_content = from_content && !ps3_content;
         from_content = from_content && !content_end;
         if (skip_content) continue;
-        static const std::regex place("\\{[0-9NT]\\}");
+        static const std::regex place("\\{[0-9NCT]\\}");
         const std::string whole = phrase.english;
         for (std::sregex_token_iterator it(whole.begin(), whole.end(), place, -1), end; it != end; ++it) {
             std::string piece = it->str();
@@ -1146,7 +1164,67 @@ void test_words() {
                   .starts_with("L\xC3\xA4uft auf Player's iPad bis Samstag, 5. Dezember 2026 um 14:03 Uhr (Apps"));
         CHECK(german("[to do] Your iPad (or iPhone)") == "[noch zu tun] Dein iPad (oder iPhone)");
     }
-    CHECK(german("Choose your ROM set") == "Choose your ROM set");  // (another project's word: English, not half of each)
+    CHECK(german("Choose your cartridge") == "Choose your cartridge");  // (a word no project has: English, not half of each)
+    // Every sentence that names what the player owns, with each word a project has for it, in all four languages.
+    {
+        constexpr std::array<Language, 4> others{Language::German, Language::French, Language::Spanish, Language::Italian};
+        const auto known = [&](const std::string& text, std::string_view english) {
+            for (const Language language : others) {
+                const std::string other = translate(language, text);
+                bool left = other == text;
+                for (const std::string_view word : {"disc ", "game folder", "ROM set", "the ", "your ", "Your ", " again", " left", "1 second ", "1 second.", "seconds", "hour "})
+                    if (text.find(word) != std::string::npos && other.find(word) != std::string::npos) left = true;
+                if (left && !(english == "{C}" || english == "{C}: {0}")) std::printf("still English: %s -> %s\n", text.c_str(), other.c_str()), ++failures;
+                else if (left && language != Language::German) std::printf("still English: %s\n", text.c_str()), ++failures;
+            }
+        };
+        int sentences = 0;
+        const auto filled = [](std::string text) {
+            for (std::size_t at = next_place(text, 0); at != std::string::npos; at = next_place(text, at)) text.replace(at, 3, "X" + std::string(1, text[at + 1]));
+            return text;
+        };
+        for (const LauncherPhrase& phrase : kLauncherPhrases) {
+            const std::string_view english = phrase.english;
+            if (english.find("{N}") != std::string_view::npos || english.find("{C}") != std::string_view::npos)
+                for (const char* noun : {"disc", "game folder", "ROM set"}) known(filled(with_nouns(english, noun)), english), ++sentences;
+            if (english.find("{T}") != std::string_view::npos)
+                for (const char* thing : {"disc image or folder", "file or folder", "file", "folder"}) known(filled(with_nouns(english, kNoun, thing)), english), ++sentences;
+        }
+        CHECK(sentences > 110);
+        // The first screen of the three projects with a word of their own.
+        const std::pair<const char*, const char*> hints[] = {
+            {"game folder", "Choose the extracted 1.3.0 build (exefs and romfs), its collection folder, or the folder holding your NSP files and console keys."},
+            {"game folder", "Choose your decrypted disc image (.iso, or the first part of a split one), with your RPCS3 folder beside it, or the folder holding PS3_GAME, copied from your "
+                            "disc, with the EBOOT.elf RPCS3 decrypts (Utilities > Decrypt PS3 Binaries) in PS3_GAME/USRDIR beside EBOOT.BIN (made for you when RPCS3 is found with the PS3 fonts)."},
+            {"ROM set", "Choose your extracted APB ROM set. For an alternate set, select its folder beside or inside the extracted apb folder."}};
+        for (const auto& [noun, hint] : hints) known("This download builds the game from your own " + std::string(noun) + ": Game, ABC-1. " + hint, "");
+        known("Building the game from your game folder. This happens once (and after an update): half an hour or more, longer on a slower PC or one busy with other work.", "");
+        // Sentences put together with a time: a download's, and each kind of duration.
+        for (const double left : {20.0, 61.0, 300.0, 3600.0, 3700.0, 5400.0, 7300.0}) known("Downloading 58 MB of 177 MB, " + time_left_text(left), "");
+        for (const std::int64_t seconds : {1, 54, 90, 372, 3600, 3660, 3900, 7300}) {
+            known("Building for " + duration_text(seconds) + " so far.", "");
+            known("The game is built: it took " + duration_text(seconds) + ".", "");
+            known("Building the game from your disc. This happens once (and after an update): the last time it took " + duration_text(seconds) + " here.", "");
+        }
+        CHECK(german("Downloading 58 MB of 177 MB, less than a minute left") == "58 MB von 177 MB heruntergeladen, weniger als eine Minute");
+        CHECK(german("Building for 54 seconds so far.").find("54 Sekunden") != std::string::npos);
+        // No row twice, none without its places, no letter the fonts don't have.
+        std::set<std::string> rows;
+        for (const LauncherPhrase& phrase : kLauncherPhrases) rows.insert(with_nouns(phrase.english));
+        for (const LauncherNounPhrase& phrase : kLauncherNounPhrases) {
+            if (!rows.insert(with_nouns(phrase.english, phrase.word, phrase.word)).second) std::printf("twice: %s (%s)\n", phrase.english, phrase.word), ++failures;
+            if (std::ranges::none_of(kLauncherPhrases, [&](const LauncherPhrase& base) { return std::string_view(base.english) == phrase.english; }))
+                std::printf("not in launcher_phrases.inc: %s\n", phrase.english), ++failures;
+            const auto places = [](std::string_view text) {
+                std::multiset<char> out;
+                for (std::size_t at = next_place(text, 0); at != std::string_view::npos; at = next_place(text, at + 3)) out.insert(text[at + 1]);
+                return out;
+            };
+            for (const std::string_view other : phrase.other)
+                if (other.empty() || places(other) != places(phrase.english) || std::ranges::any_of(other, [](char c) { return static_cast<unsigned char>(c) > 0xC3; }))
+                    std::printf("its places or letters: %s (%s)\n", phrase.english, phrase.word), ++failures;
+        }
+    }
     CHECK(translate(Language::French, "Building the game from your disc. This happens once (and after an update): a few minutes, up to 15 on a slower computer.")
               .find("quelques minutes") != std::string::npos);
     // What the recompiler answers to a wrong disc, in one piece: no sentence of it left in English.

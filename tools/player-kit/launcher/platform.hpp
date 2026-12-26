@@ -128,6 +128,9 @@ void remove_tree(const std::filesystem::path& path, std::error_code& ec);
 
 // Replaces `to` with `from` in one step (a rename over it).
 std::expected<void, std::string> rename_over(const std::filesystem::path& from, const std::filesystem::path& to);
+// The same where `to` may be a program that runs: Windows allows that only while the file has a
+// second name (a hard link), and only on drives that have those (NTFS, not exFAT).
+std::expected<void, std::string> rename_over_running(const std::filesystem::path& from, const std::filesystem::path& to);
 // Publishes a complete staged file only if the destination is free.
 std::expected<bool, std::string> publish_new_file(const std::filesystem::path& from, const std::filesystem::path& to);
 // Puts `staged` in `target`'s place, keeping the old one as `previous`; a

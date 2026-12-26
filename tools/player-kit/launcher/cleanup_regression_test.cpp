@@ -23,9 +23,11 @@
 #endif
 #include "build.hpp"
 #include "disc_image.hpp"
+#include "disc_sheet.hpp"
 #include "extras.hpp"
 #include "files_folder.hpp"
 #include "folder_list.hpp"
+#include "hash.hpp"
 #include "kit.hpp"
 #include "own_crash.hpp"
 #include "platform.hpp"
@@ -64,6 +66,11 @@ int main(int argc, char** argv) {
             nowhere();
         }
         std::_Exit(0);
+    }
+    // (update_swap_test.cpp's running launcher: it is ended by the test, or ends by itself.)
+    if (argc == 2 && std::string_view(argv[1]) == "--wait") {
+        std::this_thread::sleep_for(std::chrono::seconds(60));
+        return 0;
     }
     if (argc > 3) return 2;
     const auto root = argc > 1 ? fs::absolute(argv[1]).lexically_normal()
@@ -317,6 +324,12 @@ int main(int argc, char** argv) {
                       !same_or_inside(root / "a disc", real / "disc"),
                   "a folder under another name isn't recognised");
         fs::remove(root / "home", link_error), fs::remove(root / "a disc", link_error);
+#if defined(_WIN32)
+        // The same folder in the form a very deep one has.
+        const fs::path prefixed(L"\\\\?\\" + fs::absolute(real / "discs").make_preferred().native());
+        check(same_or_inside(prefixed / "game", real) && same_or_inside(real / "discs" / "game", prefixed) && same_or_inside(prefixed / "gone", real) && !same_or_inside(prefixed, real / "disc"),
+              "a disc in use given by its long path doesn't count as in its folder");
+#endif
     }
 
     // The player's own folder for the big files: unpacked discs and the object cache move, saves never do.
@@ -679,6 +692,21 @@ int main(int argc, char** argv) {
             check(extraction_advice(image, "cannot make a temporary extraction directory", root / "pulled out", 1).find("was taken out") != std::string::npos,
                   "the unpacking's drive taken out isn't explained");
             check(extraction_advice(image, "not an Xbox disc image", root, 1).empty(), "another failure is explained as a drive's");
+            // A Wii game's reader says it in other words.
+            check(extraction_advice(image, "Couldn't unpack it: can't read 512 bytes at 0x40 of the image.", root, 1).find("read.iso can't be read to its end") == 0,
+                  "a bad sector of a Wii image isn't explained");
+            check(extraction_advice(image, "can't write C:/files/a.bin (is the drive full?)", root, 5'000'000'000).find("make room") != std::string::npos,
+                  "a drive filled by a Wii disc isn't explained");
+            // "Damaged" only where the image is, whatever its name.
+            for (const char* fault : {"block 12 is damaged (its zlib data doesn't decompress)", "the image is cut short: 512 bytes at 0x40 lie beyond its end",
+                                      "its file system table is malformed (3 entries)", "a chunk decompresses to 3 bytes, not 4", "chunk 4 is used twice"})
+                check(image_at_fault(image, fault) && extraction_advice(image, fault, root, 1).empty(), "a damaged image isn't called so");
+            for (const char* fault : {"", "The recompiler failed: bad allocation.", "can't create C:/files/a.bin: Permission denied", "can't open read.iso: Permission denied",
+                                      "an RVZ image of a newer version (0x2)"})
+                check(!image_at_fault(image, fault), "an image is called damaged for something else");
+            check(!image_at_fault(root / "damaged.rvz", "can't open damaged.rvz: Permission denied"), "an image is called damaged for its name");
+            check(system_at_fault("Error: Access is denied.") && system_at_fault("No space left on device") && !system_at_fault("Failed to read the disc's partition"),
+                  "Dolphin's reasons are mixed up");
             fs::remove(image);
             check(extraction_advice(image, "", root, 1).find("it isn't there any more") != std::string::npos, "a drive taken out isn't explained");
         }
@@ -701,6 +729,53 @@ int main(int argc, char** argv) {
             check(!up_to_date(game, "kit", root / "read elsewhere"), "another disc is taken for the one built");
             fs::remove_all(game.work);
         }
+
+#if defined(_WIN32)
+        // A disc in a folder past Windows' 260 characters: a command's path in it, and its track sheet.
+        {
+            fs::path below = root / "below";
+            while (below.native().size() < 270) below /= std::string(40, 'd');
+            fs::create_directories(long_path(below / "sys"));
+            write(long_path(below / "sys" / "main.dol"), "dol");
+            write(long_path(below / "one.bin"), "one");
+            const std::string sheet = "3\n1 0 4 2352 One.bin 0\n2 600 0 2352 one.bin 0\n3 45000 4 2352 one.bin 0\n";
+            write(long_path(below / "disc.gdi"), sheet.c_str());
+            const auto words = expand_command(game, "tool {input}/sys/main.dol --file={input}/sys/main.dol a/b", below);
+            check(words && words->size() == 4 && fs::is_regular_file(from_utf8((*words)[1])) && fs::is_regular_file(from_utf8((*words)[2].substr(7))),
+                  "a file in a very deep folder isn't found by a command");
+            check(words && words->back() == "a/b" && expand_command(game, "tool {input}/x", root)->back() == show(root) + "/x", "another word was changed");
+            const auto track = qilin::disc_sheet::resolve_disc_track_reference(long_path(below), "ONE.BIN");
+            check(track && std::ifstream(*track).good(), "a track in a very deep folder can't be opened");
+            // On a network drive too; one that isn't there is called missing. (Where this computer shares its drives with itself.)
+            const fs::path network = L"\\\\?\\UNC\\localhost\\" + std::wstring(1, below.native()[0]) + L"$" + below.native().substr(2);
+            if (fs::is_directory(network, ec)) {
+                const auto shared = qilin::disc_sheet::resolve_disc_track_reference(network, "ONE.BIN");
+                check(shared && std::ifstream(*shared).good(), "a track in a very deep network folder can't be opened");
+                const auto gone = qilin::disc_sheet::resolve_disc_track_reference(network, "gone.bin");
+                check(!gone && gone.error().ends_with(": missing gone.bin"), "a missing track in a network folder isn't called missing");
+            } else {
+                std::cerr << "(no network path to this computer's own drive: not looked at)\n";
+            }
+            // A sheet's build identity names its tracks by their plain paths, as every launcher before did: else all these games were built again.
+            const fs::path plain = root / "plain";
+            fs::create_directories(plain);
+            write(plain / "one.bin", "one");
+            const std::string cue = "FILE \"one.bin\" BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\n";
+            std::ofstream(plain / "disc.cue", std::ios::binary) << cue;
+            Sha256 expected;
+            const auto add = [&](const std::string& name, const std::string& contents) {
+                expected.add(sha256_hex(name));
+                expected.add(sha256_hex(contents));
+            };
+            expected.add(sha256_hex(show(fs::weakly_canonical(long_path(plain / "disc.cue")))));
+            expected.add(sha256_hex(std::string()));
+            expected.add(sha256_hex(cue));
+            add(show(fs::canonical(plain / "one.bin")), "one");
+            const auto identity = build_input_identity(plain / "disc.cue");
+            check(identity && *identity == expected.hex(), "a sheet's build identity isn't what it was");
+            fs::remove_all(long_path(root / "below"));
+        }
+#endif
 
         // One launcher for a folder: the second is told so.
         check(claim_folder(game) && !claim_folder(game), "two launchers for one folder");

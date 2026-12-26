@@ -39,11 +39,23 @@ inline constexpr LauncherPhrase kLauncherPhrases[] = {
 #include "launcher_phrases.inc"
 };
 
-// The words an English phrase has where it says {N} and {T}.
+// The sentences with {N}, {C} or {T} once more, for a project with another word there: the word each is for.
+struct LauncherNounPhrase {
+    const char* english;
+    const char* word;
+    std::array<const char*, 4> other;
+};
+inline constexpr LauncherNounPhrase kLauncherNounPhrases[] = {
+#include "launcher_nouns.inc"
+};
+
+// The words an English phrase has where it says {N} (a download's input_noun), {C} (the same with a
+// capital) and {T} (what is dragged onto the window), in launcher_phrases.inc.
 inline constexpr std::string_view kNoun = "disc", kThing = "disc image or folder";
-inline std::string with_nouns(std::string_view english) {
-    std::string out(english);
-    for (const auto& [mark, word] : {std::pair<std::string_view, std::string_view>{"{N}", kNoun}, {"{T}", kThing}})
+inline std::string with_nouns(std::string_view english, std::string_view noun = kNoun, std::string_view thing = kThing) {
+    std::string out(english), capital(noun);
+    if (!capital.empty() && capital[0] >= 'a' && capital[0] <= 'z') capital[0] = static_cast<char>(capital[0] - 'a' + 'A');
+    for (const auto& [mark, word] : {std::pair<std::string_view, std::string_view>{"{N}", noun}, {"{C}", capital}, {"{T}", thing}})
         for (std::size_t at = out.find(mark); at != std::string::npos; at = out.find(mark, at + word.size())) out.replace(at, mark.size(), word);
     return out;
 }
@@ -82,22 +94,23 @@ inline std::string translate(Language language, std::string_view text, int depth
 
 // One phrase's worth of `text`, or nothing. Of the phrases that fit, the one with the most words of its own.
 inline std::optional<std::string> translate_one(Language language, std::string_view text, int depth) {
-    static const std::vector<std::pair<std::string, const LauncherPhrase*>> phrases = [] {
-        std::vector<std::pair<std::string, const LauncherPhrase*>> out;
-        for (const LauncherPhrase& phrase : kLauncherPhrases) out.emplace_back(with_nouns(phrase.english), &phrase);
+    static const std::vector<std::pair<std::string, const std::array<const char*, 4>*>> phrases = [] {
+        std::vector<std::pair<std::string, const std::array<const char*, 4>*>> out;
+        for (const LauncherPhrase& phrase : kLauncherPhrases) out.emplace_back(with_nouns(phrase.english), &phrase.other);
+        for (const LauncherNounPhrase& phrase : kLauncherNounPhrases) out.emplace_back(with_nouns(phrase.english, phrase.word, phrase.word), &phrase.other);
         return out;
     }();
     std::array<std::string_view, 10> values{}, found{};
-    const LauncherPhrase* best = nullptr;
+    const std::array<const char*, 4>* best = nullptr;
     std::size_t most = 0;
-    for (const auto& [english, phrase] : phrases) {
+    for (const auto& [english, other] : phrases) {
         if (english.size() <= most || !match_phrase(text, english, found)) continue;
         most = english.size();
-        best = phrase;
+        best = other;
         values = found;
     }
     if (!best) return std::nullopt;
-    const std::string_view pattern = best->other[static_cast<std::size_t>(language) - 1];
+    const std::string_view pattern = (*best)[static_cast<std::size_t>(language) - 1];
     std::string out;
     std::size_t from = 0;
     for (std::size_t at = next_place(pattern, 0); at != std::string_view::npos; at = next_place(pattern, from)) {

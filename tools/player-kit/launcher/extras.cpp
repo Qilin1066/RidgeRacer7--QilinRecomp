@@ -37,6 +37,18 @@ fs::path settings_file(const Kit& kit) { return kit.shared_user() / "launcher-se
 
 }  // namespace
 
+// A path's plain name in full, to compare it with others. A very deep folder's (\\?\C:\a) loses its
+// prefix first: the library of the downloads' compiler makes "C:a" of it otherwise, another folder.
+static fs::path spelled_out(const fs::path& p, std::error_code& ec) {
+    fs::path whole = fs::absolute(p, ec);
+#if defined(_WIN32)
+    constexpr std::wstring_view kLong = L"\\\\?\\", kNetwork = L"\\\\?\\UNC\\";
+    if (const std::wstring name = whole.native(); name.starts_with(kNetwork)) whole = L"\\\\" + name.substr(kNetwork.size());
+    else if (name.starts_with(kLong)) whole = name.substr(kLong.size());
+#endif
+    return whole.lexically_normal();
+}
+
 // Whether `path` is `folder` or in it: by their text (Windows and macOS: any
 // case), else by what is there. One folder has several names (a short 8.3
 // one, a junction or a link to it, a drive letter made for it, another case
@@ -44,8 +56,7 @@ fs::path settings_file(const Kit& kit) { return kit.shared_user() / "launcher-se
 bool same_or_inside(const fs::path& path, const fs::path& folder) {
     std::error_code ec;
     const auto text = [&](const fs::path& p) {
-        const fs::path whole = fs::absolute(p, ec).lexically_normal();
-        const auto u8 = whole.generic_u8string();
+        const auto u8 = spelled_out(p, ec).generic_u8string();
         std::string s(u8.begin(), u8.end());
         while (s.size() > 1 && s.ends_with('/')) s.pop_back();
 #if defined(_WIN32) || defined(__APPLE__)
@@ -56,7 +67,7 @@ bool same_or_inside(const fs::path& path, const fs::path& folder) {
     const std::string inner = text(path), outer = text(folder);
     if (outer.empty()) return false;
     if (inner.starts_with(outer) && (inner.size() == outer.size() || inner[outer.size()] == '/')) return true;
-    const fs::path named = fs::absolute(path, ec).lexically_normal();
+    const fs::path named = spelled_out(path, ec);
     if (ec || !fs::exists(long_path(folder), ec)) return false;
     const auto below = [&](fs::path at) {
         for (;; at = at.parent_path()) {

@@ -204,7 +204,8 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
             for (std::size_t i = 1; i < files->size(); ++i) {
                 const auto resolved = resolve_disc_track_reference(long_path(directory), (*files)[i]);
                 if (!resolved) return std::unexpected(resolved.error());
-                if (auto added = add_file(show(*resolved), *resolved); !added) return std::unexpected(added.error());
+                // (Its plain name: with \\?\ before it every game built from a .cue or .gdi would count as another's.)
+                if (auto added = add_file(show(plain_path(*resolved)), *resolved); !added) return std::unexpected(added.error());
             }
         } else if (auto added = add_file({}, root); !added) {
             return std::unexpected(added.error());

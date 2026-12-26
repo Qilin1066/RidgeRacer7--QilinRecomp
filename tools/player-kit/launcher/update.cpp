@@ -1,6 +1,7 @@
 // The Update button (update.hpp).
 #include "update.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <functional>
@@ -48,6 +49,11 @@ fs::path with_suffix(fs::path p, std::string_view suffix) {
 // it stays for the player.
 constexpr std::string_view kStagingInfix = ".qilin-update-";
 constexpr std::string_view kKeptFile = "KEPT.txt";
+// What it says while the kit and the launcher change places. Only while the folder beside it has no
+// whole kit does it hold the only copy of anything: once it has, a later start removes it (over 1 GB).
+[[maybe_unused]] constexpr std::string_view kStoppedPartWay =
+    "An update was stopped part-way: the previous kit is in previous-kit. "
+    "Put previous-kit back as the kit folder beside the launcher, or unpack a new download.";
 // Held (platform.hpp's FileLock) by the launcher whose download it is, for as long as it uses the
 // folder: another launcher's cleanup of the same download (another user's, or one with another
 // data folder, whose claim_folder doesn't see this one) leaves such a folder alone. Before, it
@@ -75,6 +81,26 @@ bool retired_launcher(std::string_view name) {
     if (const auto dot = name.rfind('.'); dot != std::string_view::npos && decimal(name.substr(dot + 1))) name = name.substr(0, dot);
     const std::string_view suffix = executable_suffix();
     return name.size() > std::string_view("Play ").size() + suffix.size() && name.ends_with(suffix);
+}
+
+// A new launcher under a name of its own for the moment in which "Play <title>" is nobody's:
+// "Play <title>.qilin-next.exe". It starts like any other, so a launcher ended in that moment
+// leaves something to start; its start makes "Play <title>.exe" again (clean_after_update).
+constexpr std::string_view kStandIn = ".qilin-next";
+#if !defined(__APPLE__)
+fs::path stand_in_for(const fs::path& launcher) {
+    std::string name = show(launcher.filename());
+    name.resize(name.size() - executable_suffix().size());
+    return launcher.parent_path() / from_utf8(name + std::string(kStandIn) + std::string(executable_suffix()));
+}
+#endif
+// The launcher a stand-in is for; empty for any other name.
+fs::path launcher_of(const fs::path& stand_in) {
+    std::string name = show(stand_in.filename());
+    const std::string ending = std::string(kStandIn) + std::string(executable_suffix());
+    if (!name.starts_with("Play ") || !name.ends_with(ending) || name.size() <= std::string_view("Play ").size() + ending.size()) return {};
+    name.resize(name.size() - ending.size());
+    return stand_in.parent_path() / from_utf8(name + std::string(executable_suffix()));
 }
 
 // Startup cleanup and a new install may coincide within the launcher. Never destroyed: the
@@ -167,6 +193,24 @@ struct ProgressStage {
     explicit ProgressStage(std::atomic<bool>& active) : flag(active) { flag = true; }
     ~ProgressStage() { flag = false; }
 };
+
+// Every file of the kit that the release's list names is there. (The list names the launcher and
+// the licences too, which aren't the kit's.) Without a list nobody can say.
+[[maybe_unused]] bool whole_kit(const fs::path& top, const fs::path& kit) {
+    const auto list = read_file(kit / "files.txt", 64 << 20);
+    if (!list) return false;
+    bool named = false;
+    for (std::string_view rest = *list; !rest.empty();) {
+        const std::size_t end = std::min(rest.find('\n'), rest.size());
+        const std::string_view line = trim(rest.substr(0, end));
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+        if (!line.starts_with("kit/")) continue;
+        named = true;
+        std::error_code ec;
+        if (!fs::is_regular_file(long_path(top / from_utf8(line)), ec)) return false;
+    }
+    return named;
+}
 
 // Moves `from` to `to`; on a failure, says so. A rename on Windows fails for
 // a moment while a virus scanner or the search indexer holds a file in the
@@ -558,16 +602,21 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     // Marked as kept until the swap is done: a launcher ended between these moves (power
     // lost, Task Manager) left the only copy of the old kit here, and the next start
     // removed it as a stale download.
-    keep_staging(staging, "An update was stopped part-way: the previous kit is in previous-kit. "
-                          "Put previous-kit back as the kit folder beside the launcher, or unpack a new download.");
+    keep_staging(staging, kStoppedPartWay);
+    const auto step = [&] {
+        if (progress.after_step) progress.after_step();
+    };
+    step();
     if (const auto moved = move(kit.kit, kit_old); !moved)
         return give_up("Can't move the kit folder aside (" + moved.error() + "; is a file in it open?).");
+    step();
     if (const auto moved = move(root / "kit", kit.kit); !moved) {
         std::vector<std::string> failures;
         undo(failures, kit_old, kit.kit);
         if (!failures.empty()) return stuck("Can't move the new kit into place (" + moved.error() + ").", failures);
         return give_up("Can't move the new kit into place (" + moved.error() + ").");
     }
+    step();
     // One the player renamed goes into this update's folder: beside itself nothing would
     // know it for the launcher's later, and a "<name>.old" there may be the player's own.
     const bool own_name = show(kit.launcher.filename()).starts_with("Play ");
@@ -582,23 +631,48 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         undo(failures, kit.kit, root / "kit");
         if (failures.size() == before) undo(failures, kit_old, kit.kit);
     };
-    if (const auto moved = move(kit.launcher, launcher_old); !moved) {
-        std::vector<std::string> failures;
-        restore_kit(failures);
-        if (!failures.empty()) return stuck("Can't move this launcher aside (" + moved.error() + ").", failures);
-        return give_up("Can't move this launcher aside (" + moved.error() + ").");
+    // At every moment there is a "Play ..." to start, whenever this launcher is ended.
+    const bool same_name = fs::symlink_status(long_path(target), ec).type() != fs::file_type::not_found;
+    bool swapped = false;
+    if (same_name && target == kit.launcher && !progress.no_hard_links) {
+        // A second name for the old one, then the new one takes its first in one step.
+        fs::create_hard_link(long_path(kit.launcher), long_path(launcher_old), ec);
+        if (!ec) {
+            step();
+            swapped = rename_over_running(new_launcher, target).has_value();
+            if (!swapped) fs::remove(long_path(launcher_old), ec);
+        }
     }
-    if (const auto moved = move(new_launcher, target); !moved) {
-        std::vector<std::string> failures;
-        undo(failures, launcher_old, kit.launcher);
-        restore_kit(failures);
-        if (!failures.empty()) return stuck("Can't move the new launcher into place (" + moved.error() + ").", failures);
-        return give_up("Can't move the new launcher into place (" + moved.error() + ").");
+    if (!swapped) {
+        // (A drive without hard links, or another name: the new one is there before the old one goes,
+        // under its own name if that is free.)
+        const fs::path first = same_name ? stand_in_for(target) : target;
+        const auto put_back = [&](const std::string& what, const std::string& why, bool old_is_aside) {
+            std::vector<std::string> failures;
+            if (old_is_aside) undo(failures, launcher_old, kit.launcher);
+            undo(failures, first, new_launcher);
+            restore_kit(failures);
+            if (!failures.empty()) return stuck(what + " (" + why + ").", failures);
+            return give_up(what + " (" + why + ").");
+        };
+        if (const auto moved = move(new_launcher, first); !moved) {
+            std::vector<std::string> failures;
+            restore_kit(failures);
+            if (!failures.empty()) return stuck("Can't move the new launcher into place (" + moved.error() + ").", failures);
+            return give_up("Can't move the new launcher into place (" + moved.error() + ").");
+        }
+        step();
+        if (const auto moved = move(kit.launcher, launcher_old); !moved) return put_back("Can't move this launcher aside", moved.error(), false);
+        step();
+        if (first != target)
+            if (const auto moved = move(first, target); !moved) return put_back("Can't move the new launcher into place", moved.error(), true);
     }
+    step();
 
     // The swap is done: nothing here is needed to put the installation back now.
     std::error_code unmark;
     fs::remove(long_path(staging / from_utf8(kKeptFile)), unmark);
+    step();
 
     // Documentation is optional. Replace the README through a temporary file
     // so an existing hard link keeps its other name and contents.
@@ -675,6 +749,15 @@ void clean_after_update(const Kit& kit) {
                 const std::lock_guard lock(update_files);
                 if (!plain_directory(live_kit) || !plain_file(live_launcher)) return;
                 std::error_code ec;
+                // Started by the name an update cut short left it: the launcher's own name again.
+                if (const fs::path own = launcher_of(live_launcher);
+                    !own.empty() && fs::symlink_status(long_path(own), ec).type() == fs::file_type::not_found) {
+                    const fs::path half = with_suffix(own, ".qilin-new");  // (a copy cut short has the retired name)
+                    std::error_code failure;
+                    fs::copy_file(long_path(live_launcher), long_path(half), fs::copy_options::overwrite_existing, failure);
+                    if (!failure) (void)publish_new_file(long_path(half), long_path(own));
+                }
+                ec.clear();
                 const auto remove_folder = [&](const fs::path& p) {
                     if (!plain_directory(p)) return;
                     std::error_code rm;
@@ -704,8 +787,15 @@ void clean_after_update(const Kit& kit) {
                             continue;
                         std::error_code kept_error;
                         if (fs::symlink_status(long_path(sibling / from_utf8(kKeptFile)), kept_error).type() != fs::file_type::not_found ||
-                            (kept_error && kept_error != std::errc::no_such_file_or_directory))
+                            (kept_error && kept_error != std::errc::no_such_file_or_directory)) {
+#if defined(__APPLE__)
                             continue;
+#else
+                            // Kept for the player, but for one of an update cut short whose folder is whole again.
+                            const auto why = read_file(sibling / from_utf8(kKeptFile), 4096);
+                            if (!why || trim(*why) != kStoppedPartWay || !whole_kit(top, live_kit)) continue;
+#endif
+                        }
 #if defined(__APPLE__)
                         if (may_hold_mount(sibling)) continue;
 #endif
@@ -728,7 +818,10 @@ void clean_after_update(const Kit& kit) {
                 for (fs::directory_iterator it(long_path(top), ec), end; !ec && it != end; it.increment(ec)) {
                     const std::string name = show(it->path().filename());
                     // (".qilin-new": an earlier launcher's new launcher, from an update cut short.)
-                    if (retired_launcher(name) && plain_file(top / it->path().filename())) {
+                    const fs::path whose = launcher_of(top / it->path().filename());
+                    // (A stand-in only once the launcher it stands in for is there; never the one that runs.)
+                    const bool stand_in = !whose.empty() && plain_file(whose) && it->path().filename() != live_launcher.filename();
+                    if ((stand_in || retired_launcher(name)) && plain_file(top / it->path().filename())) {
                         std::error_code rm;
                         fs::remove(long_path(top / it->path().filename()), rm);
                         if (rm) {

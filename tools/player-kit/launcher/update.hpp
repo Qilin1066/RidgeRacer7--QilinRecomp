@@ -42,6 +42,10 @@ struct UpdateProgress {
     std::atomic<bool> unpacking{false};
     std::atomic<bool> stopped{false};  // the update ended because it was asked to stop (not a failure)
     std::atomic<bool> committing{false};  // past the last point it can be stopped
+    // Called after each step of the swap. For the tests: one that throws leaves the disk as a
+    // launcher ended there would (power lost, Task Manager).
+    std::function<void()> after_step;
+    bool no_hard_links = false;  // the tests: as on a drive that has none (exFAT)
 };
 
 // How the release's file is fetched: platform.hpp's download, and in the tests a copy of a file

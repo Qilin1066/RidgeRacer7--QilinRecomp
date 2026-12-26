@@ -2,8 +2,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 namespace qilin::launcher {
 
@@ -34,5 +36,23 @@ private:
     std::int64_t since_ = 0;
     int tries_ = 0;
 };
+
+// Hands a server's answer to `sink` piece by piece and says how it ended. `read`: into a buffer, how
+// many bytes came (0: no more), or nothing when the connection failed. `size`: how many the server
+// said there are. A connection closed before that many is a broken one: WinHTTP calls it the end,
+// and a download cut short counted as whole.
+enum class BodyEnd { Whole, Lost, CutShort, Stopped };
+template <class Read, class Sink>
+BodyEnd read_body(std::optional<std::uint64_t> size, Read&& read, Sink&& sink) {
+    std::vector<char> buffer(1 << 16);
+    std::uint64_t have = 0;
+    for (;;) {
+        const std::optional<std::size_t> got = read(buffer.data(), buffer.size());
+        if (!got) return BodyEnd::Lost;
+        if (*got == 0) return size && have < *size ? BodyEnd::CutShort : BodyEnd::Whole;
+        have += *got;
+        if (!sink(buffer.data(), *got)) return BodyEnd::Stopped;
+    }
+}
 
 }  // namespace qilin::launcher

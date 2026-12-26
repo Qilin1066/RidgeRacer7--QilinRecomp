@@ -8,9 +8,8 @@
 # ARCH_ name the sources use is defined, 0 unless listed below: they are found by scanning the sources, so a new release
 # needs no new list of names, only a look at what should be on.
 
-FetchContent_Declare(ffmpeg
-    URL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
-    URL_HASH SHA256=733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1)
+qilin_declare_archive(ffmpeg https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz
+    733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1)
 FetchContent_MakeAvailable(ffmpeg)  # (it has no CMakeLists: only unpacked)
 set(QILIN_FFMPEG ${ffmpeg_SOURCE_DIR})
 

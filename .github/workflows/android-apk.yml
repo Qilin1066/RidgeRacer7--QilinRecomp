@@ -46,12 +46,12 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q ninja-build
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          bash tools/player-kit/try-again.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           mkdir -p ../device-zig
           for arch in aarch64 x86_64; do
             name="zig-$arch-linux-$ZIG_VERSION"
-            curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+            curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
             if [ $arch = aarch64 ]; then sum=$ZIG_AARCH64_SHA256; else sum=$ZIG_X86_64_SHA256; fi
             echo "$sum  zig.tar.xz" | sha256sum -c
             tar xJf zig.tar.xz -C ../device-zig && rm zig.tar.xz

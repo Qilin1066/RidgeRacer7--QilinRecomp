@@ -427,9 +427,8 @@ if(QILIN_HOST)
     # theirs: the same commit (v1.93.0), its core and its SDL3 and Vulkan
     # backends, fetched and pinned. Its Vulkan backend loads its functions
     # through volk (no prototypes).
-    FetchContent_Declare(imgui
-        URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
-        URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+    qilin_declare_archive(imgui https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+        b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
     FetchContent_MakeAvailable(imgui)
     add_library(qilin_imgui STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -571,6 +570,9 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
 # failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
 if(Python3_Interpreter_FOUND)
+    # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
+    add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
+    set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
     add_test(NAME ridgeracer7_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(ridgeracer7_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
@@ -584,10 +586,9 @@ foreach(part ZLIB BZIP2 PNG HARFBUZZ BROTLI)
 endforeach()
 # (Savannah's file, or SourceForge's copy of the same when Savannah is down: every CI job failed on its 504s on
 # 2026-12-02. The hash is checked whichever answers.)
-FetchContent_Declare(freetype
-    URL https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
-        https://sourceforge.net/projects/freetype/files/freetype2/2.13.3/freetype-2.13.3.tar.xz/download
-    URL_HASH SHA256=0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289)
+qilin_declare_archive(freetype https://download.savannah.gnu.org/releases/freetype/freetype-2.13.3.tar.xz
+    0550350666d427c74daeb85d5ac7bb353acba5f76956395995311a9c6f063289
+    https://sourceforge.net/projects/freetype/files/freetype2/2.13.3/freetype-2.13.3.tar.xz/download)
 set(qilin_saved_shared ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
 FetchContent_MakeAvailable(freetype)

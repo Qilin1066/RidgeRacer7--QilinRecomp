@@ -120,18 +120,31 @@ def _passes(error):
         not isinstance(error, (ssl.SSLCertVerificationError, http.client.InvalidURL))
 
 
+def second_address(url):
+    """Another server's address of the same commit's file, for one of raw.githubusercontent.com's, or None.
+    (Not this project's own repositories: the other server keeps what it was once asked for.)"""
+    file = re.fullmatch(r"https://raw\.githubusercontent\.com/(?!Qilin1066/)([^/]+/[^/]+)/([^/]+)/(.+)", url)
+    return f"https://cdn.jsdelivr.net/gh/{file[1]}@{file[2]}/{file[3]}" if file else None
+
+
 def download(url, agent=None, pauses=(3, 10, 30)):
-    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass."""
-    request = urllib.request.Request(url, headers={"User-Agent": agent} if agent else {})
-    for pause in (*pauses, None):
-        try:
-            with urllib.request.urlopen(request, timeout=60) as r:
-                return r.read()
-        except (OSError, http.client.HTTPException) as error:
-            if pause is None or not _passes(error):
-                raise
-            print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
-            time.sleep(pause)
+    """The bytes at `url`: tried again after each of the pauses (seconds) where the failure may pass, from the
+    third try on at the second address first. (The callers check the file's hash.)"""
+    second = second_address(url)
+    for number, pause in enumerate((*pauses, None), 1):
+        for address in ((second, url) if second and number > 2 else (url,)):
+            request = urllib.request.Request(address, headers={"User-Agent": agent} if agent else {})
+            try:
+                with urllib.request.urlopen(request, timeout=60) as r:
+                    return r.read()
+            except (OSError, http.client.HTTPException) as error:
+                if address == second:
+                    print(f"{address}: {error}", file=sys.stderr)
+                    continue
+                if pause is None or not _passes(error):
+                    raise
+                print(f"{url}: {error}; trying again in {pause} s", file=sys.stderr)
+                time.sleep(pause)
 
 
 def third_party(root, src, tmp):

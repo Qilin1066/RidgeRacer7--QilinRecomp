@@ -114,7 +114,7 @@ jobs:
       - name: SPU binutils (build)
         if: matrix.sweep && steps.spu-binutils.outputs.cache-hit != 'true'
         run: |
-          curl -sSfL --retry 3 --retry-all-errors -o binutils.tar.xz https://ftp.gnu.org/gnu/binutils/binutils-2.31.1.tar.xz
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o binutils.tar.xz https://ftp.gnu.org/gnu/binutils/binutils-2.31.1.tar.xz
           echo "5d20086ecf5752cc7d9134246e9588fa201740d540f7eb84d795b1f7a93bca86  binutils.tar.xz" | sha256sum -c
           tar xf binutils.tar.xz
           cd binutils-2.31.1

@@ -62,7 +62,7 @@ jobs:
           # CMake 3.25 or later (22.04's own is 3.22), the same on both processors: PyPI's wheels, checked
           # against their published SHA-256s (x86-64's two, ARM64's).
           printf '%s\n' 'cmake==3.31.6 --hash=sha256:2297e9591307d9c61e557efe737bcf4d7c13a30f1f860732f684a204fee24dca --hash=sha256:1c8b05df0602365da91ee6a3336fe57525b137706c4ab5675498f662ae1dbcec --hash=sha256:42d9883b8958da285d53d5f69d40d9650c2d1bcf922d82b3ebdceb2b3a7d4521' > "$RUNNER_TEMP/cmake-requirements.txt"
-          python3 -m pip install --user --quiet --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/cmake-requirements.txt"
+          python3 -m pip install --retries 8 --user --quiet --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/cmake-requirements.txt"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Get zig (pinned, checked)
         env:
@@ -70,7 +70,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           name="zig-$ZIG_ARCH-linux-$ZIG_VERSION"
-          curl -sSfL --retry 3 --retry-all-errors -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/$name.tar.xz"
           if [ "$ZIG_ARCH" = x86_64 ]; then sum=$ZIG_X86_64_SHA256; else sum=$ZIG_AARCH64_SHA256; fi
           echo "$sum  zig.tar.xz" | sha256sum -c
           tar xJf zig.tar.xz

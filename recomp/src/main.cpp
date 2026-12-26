@@ -1191,6 +1191,13 @@ int cmd_lift(const Args& a) {
         }
     // (All or none: a mark set for the thread but read from the game's global would be another one.)
     if (texture_hooks.size() != texture_functions.size()) texture_hooks.clear();
+    // The game's frame function (000BDB84): a frame the RSX was too late for starts a countdown of 30 in which every second
+    // frame isn't drawn. Counted from its first instruction; before the countdown's store (r0 the 30) the host says whether
+    // it is to start (ridgeracer7/src/late_frame.hpp). Hashes of the USA's and of Japan's program.
+    const HeapFunction frame_function = {0xB8D6E0D6A05C57D0ull, 0x17BCC322F7403D77ull, 145,
+                                         {{0x0, "    rr7::late_frame_begin();\n"}, {0x208, "    r0 = rr7::late_frame_countdown(r0);\n"}}};
+    constexpr const char* kFrameDeclarations = "namespace rr7 {\nvoid late_frame_begin();\nuint64_t late_frame_countdown(uint64_t);\n}\n";
+    size_t frame_hooked = 0;
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1224,6 +1231,12 @@ int cmd_lift(const Args& a) {
                 input.declarations = kTableDeclarations;
                 ++table_hooked;
                 break;
+            }
+        if (f.landing_pads.empty() && f.words == frame_function.words)
+            if (const uint64_t hash = code_hash(f); hash == frame_function.usa || hash == frame_function.japan) {
+                for (const HostBefore& b : frame_function.before) input.host_before.emplace_back(start + b.at, b.code);
+                input.declarations = kFrameDeclarations;
+                ++frame_hooked;
             }
         const auto hook_textures = [&](uint32_t of, uint32_t at) {
             const auto it = texture_hooks.find(of);
@@ -1340,6 +1353,7 @@ int cmd_lift(const Args& a) {
     std::println("the game's table of textures: {} of its 3 functions found, one thread at a time in them (ridgeracer7/src/resource_table.cpp)", table_hooked);
     std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
                  texture_hooks.size(), texture_functions.size());
+    std::println("the game's frames: {} of its 1 function found, one late frame costing one (ridgeracer7/src/late_frame.hpp)", frame_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

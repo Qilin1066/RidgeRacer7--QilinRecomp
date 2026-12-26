@@ -242,6 +242,12 @@ target_include_directories(ridgeracer7_texture_lists_test PRIVATE ridgeracer7/sr
 target_link_libraries(ridgeracer7_texture_lists_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_texture_lists_test COMMAND ridgeracer7_texture_lists_test)
 set_tests_properties(ridgeracer7_texture_lists_test PROPERTIES TIMEOUT 30)
+# Its countdown of half-rate frames after a late one (late_frame_test.cpp).
+add_executable(ridgeracer7_late_frame_test ridgeracer7/tests/late_frame_test.cpp)
+target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
+set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
@@ -678,6 +684,7 @@ add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/atrac.cpp
     ridgeracer7/src/resource_table.cpp
     ridgeracer7/src/texture_lists.cpp
+    ridgeracer7/src/late_frame.cpp
     ridgeracer7/src/rsx.cpp
     ridgeracer7/src/rsx_state.cpp
     ridgeracer7/src/texture_packs.cpp

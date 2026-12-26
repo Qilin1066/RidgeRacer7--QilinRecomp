@@ -389,7 +389,8 @@ std::atomic<uint64_t> g_vblank_rsx_waits{0}, g_vblank_rsx_wait_ns{0}, g_vblank_r
 // the game's thread, finding the label not yet written, slept 5 ms (its own loop at 0xbd920): a frame lost. So the
 // vertical blank's thread, at a blank the RSX was waiting for, first waits until the RSX has reached its next wait
 // (rsx_wait_word, or the next blank's), at most rsx_after_blank(): three eighths of a blank, 6 ms. (It was 1 ms, and a
-// frame lost costs more than itself: the game then shows its next 15 at 30 a second. On a busy computer the RSX's thread
+// frame lost cost more than itself: the game then showed its next 15 at 30 a second (late_frame.hpp has what became of
+// that). On a busy computer the RSX's thread
 // woke 1.1 to 2.4 ms after one blank in a hundred, and seven of eight such stretches in 1,000 frames of a race began there.
 // What the RSX does between a blank and its next wait is a flip handed on, far below a millisecond.)
 // So the vertical blank's thread needn't wake at such a blank at all until the RSX's has come past it: it sleeps on until

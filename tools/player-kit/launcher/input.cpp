@@ -42,9 +42,8 @@ bool input_name_ok(const Kit& kit, const fs::path& path) {
 std::optional<fs::path> input_folder_for(const Kit& kit, const fs::path& chosen) {
     if (kit.input_inside.empty() || chosen.empty()) return std::nullopt;
     std::error_code ec;
-    fs::path at = fs::absolute(chosen, ec);
+    fs::path at = spelled_out(chosen, ec);
     if (ec) return std::nullopt;
-    at = at.lexically_normal();
     if (!at.has_filename()) at = at.parent_path();  // (a folder named with its trailing separator)
     const auto exists = [](const fs::path& p) {
         std::error_code e;

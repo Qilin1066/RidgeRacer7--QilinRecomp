@@ -61,12 +61,14 @@ std::string refusal_note();
 // How long the last build that compiled (nearly) everything took here, in seconds.
 std::optional<std::int64_t> last_build_time(const Kit& kit);
 
-// What the download's games take on the disk besides the download itself.
+// What the download and its games take on the disk.
 struct Storage {
     std::uintmax_t cache = 0;         // the compiled files kept for quick rebuilds
     std::uintmax_t unused_discs = 0;  // unpacked disc images no game is set up from
     std::uintmax_t builds = 0;        // the built games, with their C++ and logs
     std::uintmax_t used_discs = 0;    // unpacked disc images the games play from
+    std::uintmax_t download = 0;      // the download itself (what kit/files.txt names)
+    std::uintmax_t update_leftovers = 0;  // folders of updates that didn't finish (update_leftovers, update.hpp)
 };
 Storage measure_storage(const std::vector<Kit>& kits);
 // An unpacked disc's folder and the notes beside it, out of its place in one

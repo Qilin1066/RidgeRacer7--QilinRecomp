@@ -904,6 +904,20 @@ int main(int argc, char** argv) {
         clouded.top = root / "Dropbox (Work)" / "game";
         clouded.work = clouded.top / "work";
         check(folder_note(clouded).find("Dropbox") != std::string::npos, "a folder a cloud service keeps isn't noticed");
+#if defined(_WIN32)
+        // As long as the compiler still starts from it, and no longer.
+        Kit far_down = game;
+        const auto work_of = [&](std::size_t length) {
+            const fs::path in = fs::absolute(root);
+            return in / std::string(std::max<std::size_t>(length, in.native().size() + 7) - in.native().size() - 6, 'd') / "work";
+        };
+        far_down.work = work_of(210);
+        check(folder_note(far_down).empty(), "a folder the compiler works in is warned about");
+        fs::remove_all(long_path(far_down.work.parent_path()));
+        far_down.work = work_of(216);
+        check(folder_note(far_down).find("too long") != std::string::npos, "a folder too deep for the compiler isn't noticed");
+        fs::remove_all(long_path(far_down.work.parent_path()));
+#endif
         Kit small = game;
         small.build_space_mb = 1;
         check(room_note(small).empty(), "there isn't room for a build of a megabyte");
@@ -929,6 +943,13 @@ int main(int argc, char** argv) {
         check(back.text_percent == 150 && back.high_contrast && !back.start_game && back.look_for_updates && back.read_aloud && back.language == "fr" && back.skip_update == "1.2.3" &&
                   back.run_options == settings.run_options,
               "the window's settings didn't come back");
+        // A newer launcher's own setting stays when this one saves.
+        write(game.user / "launcher-settings.txt", (read_file(game.user / "launcher-settings.txt").value_or("") + "of_a_later_version=1=2\n").c_str());
+        check(save_settings(game, settings).has_value() && save_settings(game, settings).has_value(), "the settings aren't saved again");
+        const std::string saved = read_file(game.user / "launcher-settings.txt").value_or("");
+        check(saved.find("of_a_later_version=1=2\n") != std::string::npos && saved.find("of_a_later") == saved.rfind("of_a_later") &&
+                  saved.find("language") == saved.rfind("language"),
+              "a newer launcher's setting was dropped, or one is there twice");
 
         write(kit.kit / "files.txt", "kit/files.txt\nkit/gone.dll\nLICENSES/x.txt\n");
         check(missing_files(kit) == std::vector<std::string>{"kit/gone.dll"}, "a missing file of the download isn't noticed");
@@ -970,6 +991,30 @@ int main(int argc, char** argv) {
     check(plain_path(L"\\\\?\\UNC\\server\\share\\kit") == fs::path(L"\\\\server\\share\\kit"), "plain_path kept a UNC prefix");
     check(plain_path(L"\\\\?\\Volume{1}\\kit") == fs::path(L"\\\\?\\Volume{1}\\kit"), "plain_path changed a volume path");
     check(plain_path(L"C:\\Games") == fs::path(L"C:\\Games"), "plain_path changed a plain path");
+    {
+        // The long form's prefix is no part of a path's spelling, and half a character no reason to end.
+        std::error_code e;
+        check(spelled_out(L"\\\\?\\C:\\Games\\a\\..\\kit", e) == fs::path(L"C:\\Games\\kit") && !e, "a long path loses its drive");
+        check(spelled_out(L"\\\\?\\Volume{1}\\a\\..\\kit", e) == fs::path(L"\\\\?\\Volume{1}\\kit"), "a volume's path loses its volume");
+        check(generic_name(L"C:\\\x00e4\\b") == "C:/\xC3\xA4/b", "a path's name isn't UTF-8 with slashes");
+        const std::wstring half = std::wstring(L"half ") + wchar_t(0xD800) + L".txt";
+        check(!generic_name(half).empty() && generic_name(half) != generic_name(L"half .txt"), "half a character has no name");
+        Kit odd;
+        odd.top = root / "odd name";
+        odd.kit = odd.top / "kit";
+        odd.work = odd.top / "work";
+        fs::create_directories(odd.kit);
+        write(odd.kit / "files.txt", "kit/files.txt\nkit/game.txt\nkit/qilin.exe\n");
+        write(odd.kit / "game.txt", "x");
+        std::ofstream(odd.kit / half) << "x";
+        try {
+            (void)tidy_folder(odd);
+            check(fs::exists(odd.kit / "game.txt") && !fs::exists(odd.kit / half), "a file of the release was tidied away, or one with half a character stayed");
+        } catch (const std::exception& e2) {
+            check(false, (std::string("a file with half a character in its name ends the launcher: ") + e2.what()).c_str());
+        }
+        fs::remove_all(odd.top, e);
+    }
 #endif
     // The launcher's own crash: a report for the next start, once; none for a crash as it closes.
 #if defined(_MSC_VER) && defined(__clang__)

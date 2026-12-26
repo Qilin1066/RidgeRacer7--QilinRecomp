@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
     if (n == 5 && args[1] == "extract" && args[3] == "--out") return kit_extract(native(args[2]), native(args[4]));
     if (n == 4 && args[1] == "library" && args[3] == "--json") return library(native(args[2]));
     if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");
-    if (n == 7 && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
+    if ((n == 7 || (n == 9 && args[7] == "--stamp")) && args[1] == "lift" && args[3] == "--out" && args[5] == "--files") {
         if (!fs::exists(native(args[2]))) return 7;
         if (std::getenv("QILIN_STUB_MUTATE_LIFT_INPUT")) {
             std::ofstream changed(native(args[2]), std::ios::binary | std::ios::app);
@@ -340,6 +340,31 @@ int main(int argc, char** argv) {
         if (arg == "-c") compile = true;
         if (arg == "-o" && i + 1 < n) output = args[++i];
         else if (arg.ends_with(".o")) objects.push_back(arg);
+    }
+    // A file in another program's hands for a moment, as clang and LLD say it: each output's first try.
+    if (!output.empty() && std::getenv("QILIN_STUB_HELD")) {
+        const fs::path held = native(output + ".held");
+        if (!fs::exists(held)) {
+            std::ofstream(held, std::ios::binary) << "held";
+            std::fprintf(stderr, "error: unable to open output file '%s': 'Permission denied'\n", output.c_str());
+            return 1;
+        }
+    }
+    // zig's own second copy of an object, and where it went.
+    if (compile && !output.empty() && std::getenv("QILIN_STUB_ZIG")) {
+#if defined(_WIN32)
+        const wchar_t* cache = _wgetenv(L"ZIG_GLOBAL_CACHE_DIR");
+        const wchar_t* local = _wgetenv(L"ZIG_LOCAL_CACHE_DIR");
+#else
+        const char* cache = std::getenv("ZIG_GLOBAL_CACHE_DIR");
+        const char* local = std::getenv("ZIG_LOCAL_CACHE_DIR");
+#endif
+        if (!cache || !local) return 7;
+        const fs::path folder(cache);
+        fs::create_directories(folder / "o");
+        std::ofstream(folder / "o" / "copy.o", std::ios::binary) << "copy";
+        const std::u8string name = folder.u8string();
+        std::ofstream(native(output + ".zig"), std::ios::binary) << std::string(name.begin(), name.end());
     }
     if (!output.empty()) {
         if (!record(compile ? "compile" : "link")) return 6;

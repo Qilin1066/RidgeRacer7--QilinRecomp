@@ -1180,8 +1180,59 @@ int main(int argc, char** argv) {
     }
     CHECK(file_hash(kit.game_exe()) == hash);
     CHECK(built_with(kit) == stamp);
-    CHECK(build());
+    // Held for five seconds only (a virus scanner reading a large program): waited for.
+    {
+        const HANDLE held = CreateFileW(kit.game_exe().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        std::thread release([&] {
+            while (progress.stage != Stage::Linking) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            CloseHandle(held);
+        });
+        progress.stage = Stage::Checking;
+        CHECK(build());
+        progress.stage = Stage::Linking;  // (a build that failed before it: the thread's end)
+        release.join();
+    }
+    // A log another program holds for a moment: the tool starts all the same.
+    {
+        const fs::path out = top / "held-output.log";
+        const HANDLE held = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        std::thread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            CloseHandle(held);
+        });
+        const auto code = run(tool(compiler, {"--version"}, top, out));
+        release.join();
+        CHECK(code && *code == 0);
+    }
 #endif
+
+    // The recompiled C++ goes with a build that is done, but where the recompiler keeps a record of it.
+    {
+        CHECK(!fs::exists(kit.work / "gen") && !fs::exists(kit.work / "obj"));
+        Kit stamped = kit;
+        stamped.steps.front() += " --stamp {work}/lift.stamp";
+        const auto r = build_game(stamped, disc, progress, cancel, options);
+        CHECK(r && fs::exists(kit.work / "gen" / "fixture.cpp") && !fs::exists(kit.work / "obj"));
+        CHECK(build());
+    }
+    // A linker and a compiler that find a file in another program's hands are run once more.
+    set_env("QILIN_STUB_HELD", "1");
+    options.use_cache = false;
+    CHECK(build());
+    options.use_cache = true;
+    set_env("QILIN_STUB_HELD", nullptr);
+    // The download on a stick that was pulled: said as that, and the build goes on when it is back.
+    {
+        const fs::path away = top / "kit-away";
+        fs::rename(top / "kit", away);
+        const auto r = build_game(kit, disc, progress, cancel, options);
+        fs::rename(away, top / "kit");
+        CHECK(!r && r.error().starts_with("This download's folder can't be reached any more ("));
+        CHECK(build());
+    }
 
     // Not enough room: said plainly, with the drive and the amounts.
     options.need_bytes = ~0ull >> 2;
@@ -1931,6 +1982,22 @@ int main(int argc, char** argv) {
             forget();
             fs::remove(source_dir / "memory.cpp");
             job.jobs = jobs;
+            job.use_cache = use_cache;
+        }
+        {
+            // zig's second copy of each object: in a cache of the compile's own, and gone with it.
+            const fs::path before = job.compiler;
+            const bool use_cache = job.use_cache;
+            job.compiler = job.cwd / "zig-test" / ("zig" + suffix);
+            fs::create_directories(job.compiler.parent_path());
+            copy_program(compiler, job.compiler);
+            job.use_cache = false;
+            job.environment = {{"QILIN_STUB_ZIG", "1"}};
+            compile(0, __LINE__);
+            const auto where = read_file(job.cwd / job.obj / "a.o.zig");
+            CHECK(where && from_utf8(*where).parent_path() == job.cwd / job.obj && !fs::exists(from_utf8(*where)));
+            fs::remove(job.cwd / job.obj / "a.o.zig", ec);
+            job.compiler = before;
             job.use_cache = use_cache;
         }
         job.environment.clear();

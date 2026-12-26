@@ -48,6 +48,13 @@ namespace {
 std::string definition_name(const Kit& kit) { return kit.one_of_several() ? "kit/games/" + show(kit.definition.filename()) : "kit/game.txt"; }
 
 constexpr const char* kSeeLog = " The details are in build.log (Show build.log opens it).";
+// A file just made that another program has open: a virus scanner reads each new program first.
+constexpr const char* kHeld =
+#if defined(_WIN32)
+    " Another program is holding it, most often an antivirus that is still reading it: wait a moment, then try again. What was compiled is kept.";
+#else
+    "";
+#endif
 constexpr const char* kTaken = " An antivirus has probably taken it: in its settings, leave this folder alone, then try again.";
 
 // A game.txt command as a Command: the program first (a relative one is in
@@ -85,8 +92,7 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
         if (ec == std::errc::no_such_file_or_directory) ec.clear();
         if (ec) break;
         if (!fs::is_regular_file(status)) continue;
-        const auto name = it->path().lexically_relative(native).generic_u8string();
-        out.emplace_back(std::string(name.begin(), name.end()), it->path());
+        out.emplace_back(generic_name(it->path().lexically_relative(native)), it->path());
     }
     if (ec) return std::unexpected("Can't list " + show(root) + ": " + ec.message() + ".");
     std::sort(out.begin(), out.end());
@@ -262,11 +268,13 @@ bool nonempty_file(const fs::path& path) {
 // and while it is, removing or replacing it fails. Such a step is tried
 // again for up to two seconds; a file held for longer still fails. Elsewhere
 // an open file doesn't stop either, so one try is all there is.
+// (`patience`: longer for the finished game, a large new program that a scanner reads whole.)
+constexpr std::chrono::seconds kGamePatience{10};
 template <class Step>
-bool settled(Step step, const std::atomic<bool>& cancel) {
+bool settled(Step step, const std::atomic<bool>& cancel, [[maybe_unused]] std::chrono::seconds patience = std::chrono::seconds(2)) {
 #if defined(_WIN32)
     using namespace std::chrono_literals;
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    const auto deadline = std::chrono::steady_clock::now() + patience;
     for (auto pause = 10ms;; pause = std::min(pause * 2, std::chrono::milliseconds(200))) {
         if (step()) return true;
         if (cancel || std::chrono::steady_clock::now() >= deadline) return false;
@@ -559,9 +567,16 @@ std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
     const bool log_says = said.find("no space left on device") != std::string::npos || said.find("not enough space on the disk") != std::string::npos ||
                           said.find("disk quota exceeded") != std::string::npos || said.find("enospc") != std::string::npos;
     std::error_code ec;
-    const fs::space_info space = fs::space(work, ec);
+    const fs::space_info space = fs::space(long_path(work), ec);
     const bool nearly_none = !ec && space.available < (std::uintmax_t{64} << 20);
     if (!log_says && !nearly_none) return {};
+    // The tool's temporary files can be on another drive than the build's, and that be the full one:
+    // the player was told to make room on a drive with fifty gigabytes free.
+    if (std::error_code none; !ec && !nearly_none) {
+        const fs::path temporary = fs::temp_directory_path(none);
+        if (const auto there = none ? fs::space_info{} : fs::space(long_path(temporary), none); !none && there.available < (std::uintmax_t{64} << 20))
+            return " The disk is full: " + disk_of(temporary) + " has " + show_bytes(there.available) + " free. Free some space there, then try again.";
+    }
     return " The disk is full: " + disk_of(work) + " has " + (ec ? std::string("almost nothing") : show_bytes(space.available)) + " free. " +
            make_room_advice();
 }
@@ -583,6 +598,14 @@ bool out_of_memory(const fs::path& tool_log, unsigned long code) {
                                [&](const char* words) { return said.contains(words); });
 }
 
+// Whether what stopped a tool was a file in another program's hands (a virus scanner's, an indexer's):
+// for a moment, mostly, so the same is worth one more try.
+bool held_elsewhere(const fs::path& tool_log) {
+    const std::string said = lower(tail(tool_log, 40));
+    return std::ranges::any_of(std::array{"permission denied", "access is denied", "being used by another process"},
+                               [&](const char* words) { return said.contains(words); });
+}
+
 // Whether a program ended by a crash, not by its own word.
 bool crashed(unsigned long code) {
 #if defined(_WIN32)
@@ -597,6 +620,15 @@ std::string unreadable_input(const Kit& kit, std::string_view why) {
     while (why.ends_with('.')) why.remove_suffix(1);
     return "Can't read the whole " + kit.input_noun + " (" + std::string(why) + "). If its drive was taken out, connect it again and try again; else choose your " +
            kit.input_noun + " again.";
+}
+
+// The download itself is out of reach (it is on a stick that was pulled, a network drive that went):
+// said as that, where each step would call it by what it missed first ("The compiler doesn't start").
+std::string kit_gone_note(const Kit& kit) {
+    std::error_code ec;
+    if (fs::exists(long_path(kit.kit), ec)) return {};
+    return "This download's folder can't be reached any more (" + show(kit.kit) + "). If it is on a drive that was taken out, connect it again, then try "
+           "again: what was compiled is kept.";
 }
 
 std::expected<std::string, std::string> build_identity(const Kit& kit, const std::atomic<bool>* cancel) {
@@ -731,6 +763,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     const fs::path& work = job.cwd;
     const fs::path gen = work / from_utf8(job.gen);
     const fs::path obj = work / from_utf8(job.obj);
+    // zig keeps every object it makes once more in a cache of its own, in the home folder, which it never
+    // empties: each compile has one here instead, gone with it. (Linking uses the usual one, which holds
+    // zig's C++ library, made once for all games.)
+    const bool own_zig_cache = lower(show(job.compiler.stem())) == "zig";
     const auto compiler_tool = [&](const std::vector<std::string>& args, const fs::path& out) {
         Command c = for_build(tool(job.compiler, job.compiler_args, work, out));
         c.args.insert(c.args.end(), args.begin(), args.end());
@@ -970,18 +1006,25 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
+                    // (Absolute: work may be named by a relative path, and the compiler runs in it.)
+                    std::error_code full;
+                    const fs::path zig_cache = own_zig_cache ? fs::absolute(obj, full) / ("zig-" + std::to_string(s.index)) : fs::path();
+                    if (own_zig_cache)
+                        for (const char* name : {"ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR"}) cc.environment.emplace_back(name, show(zig_cache));
                     // Ended by Stop or another file's failure, even one started just after it.
                     const auto result = run_until(cc, [&] { return cancel.load() || broken.load(); }, &peak);
                     if (!result || *result != 0) disk_full = disk_full_note(work, cc.out), said = cause_in(cc.out);
                     no_memory = result && *result != 0 && disk_full.empty() && out_of_memory(cc.out, *result);
-                    odd_end = disk_full.empty() && !no_memory && (!result || crashed(*result));
+                    odd_end = disk_full.empty() && !no_memory && (!result || crashed(*result) || (*result != 0 && held_elsewhere(cc.out)));
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
+                    if (own_zig_cache) remove_tree(zig_cache, full);
                     return result;
                 }();
                 if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel || broken) return;  // (stopped with the rest: not this file's own failure)
                     const std::lock_guard lock(error_mutex);
-                    // (A compiler that crashed or couldn't start, once, too: an antivirus looking at it, a computer short of something.)
+                    // (A compiler that crashed, couldn't start or couldn't open a file, once, too: an antivirus looking at it, a
+                    // computer short of something.)
                     if ((no_memory || odd_end) && !alone && starved.size() < 8) {
                         // (And no more at once than the first guess allowed.)
                         if (no_memory) {
@@ -1158,12 +1201,12 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
     command->build_tool = true;
     for (const auto& variable : options.game_environment) command->environment.push_back(variable);
     log.line("Preparing shaders using an isolated scratch disk (up to 18 seconds).");
-    const auto deadline = std::chrono::steady_clock::now() + 18s;
+    const std::int64_t deadline = awake_ms() + 18'000;  // (a computer that slept meanwhile: its time asleep isn't the game's)
     bool ready = false;
     std::string result;
     auto process = Process::start(*command);
     if (process) {
-        while (process->running() && !cancel && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(50ms);
+        while (process->running() && !cancel && awake_ms() < deadline) std::this_thread::sleep_for(50ms);
         if (process->running()) {
             process->terminate();
             result = cancel ? "cancelled" : "timed out";
@@ -1205,6 +1248,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
     const fs::path& work = kit.work;
+    if (std::string gone = kit_gone_note(kit); !gone.empty()) return std::unexpected(std::move(gone));
     fs::create_directories(long_path(work / "logs"), ec);
     if (ec) return std::unexpected("Can't make the folder " + show(work) + ": " + ec.message() + ".");
     BuildLog log(kit.build_log());
@@ -1214,12 +1258,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     log.line(capitalised(kit.input_noun) + ": " + show(input));
     {
         // What a report of a slow or failed build needs to know about the computer.
-        const fs::space_info disk = fs::space(work, ec);
+        const fs::space_info disk = fs::space(long_path(work), ec);
         log.line("This computer: " + std::to_string(std::max(1u, std::thread::hardware_concurrency())) + " cores (" + host_architecture() + "), " +
                  show_bytes(available_memory()) + " of memory free, " + (ec ? std::string("?") : show_bytes(disk.available)) + " free on the disk.");
     }
     const std::int64_t build_start = awake_ms();
     const auto failed = [&](std::string message) -> std::unexpected<std::string> {
+        if (std::string gone = cancel ? std::string() : kit_gone_note(kit); !gone.empty()) message = std::move(gone);
         log.line("Stopped: " + message);
         return std::unexpected(std::move(message));
     };
@@ -1261,7 +1306,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
-    const fs::space_info space = fs::space(work, ec);
+    const fs::space_info space = fs::space(long_path(work), ec);
     if (!ec) {
         const std::uintmax_t have = folder_size(work / "gen") + folder_size(work / "obj");
         const std::uintmax_t want = options.need_bytes.value_or(kit.build_space_mb << 20);
@@ -1388,12 +1433,22 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         link.args.insert(link.args.end(), objects->begin(), objects->end());
         if (!kit.runner_lib.empty()) link.args.push_back(kit_dir + "/" + kit.runner_lib);
         link.args.insert(link.args.end(), libs.begin(), libs.end());
-        const auto code = run(link, &cancel);
-        const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
-        if (code && *code != 0) progress.cause = cause_in(link.out);
-        const bool memory_out = code && *code != 0 && out_of_memory(link.out, *code);  // (log.tool takes the output away)
-        log.tool(link, link.out, code ? describe_exit(*code) : code.error());
-        if (cancel) return stopped();
+        std::expected<unsigned long, std::string> code;
+        std::string disk_full;
+        bool memory_out = false;
+        for (bool first = true;; first = false) {
+            code = run(link, &cancel);
+            disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
+            progress.cause = code && *code != 0 ? cause_in(link.out) : std::string();
+            memory_out = code && *code != 0 && out_of_memory(link.out, *code);  // (log.tool takes the output away)
+            // As a compile that crashed, didn't start or couldn't open a file: once more, before a build of half an hour is called failed.
+            const bool again = first && disk_full.empty() && !memory_out && (!code || crashed(*code) || (*code != 0 && held_elsewhere(link.out)));
+            log.tool(link, link.out, code ? describe_exit(*code) : code.error());
+            if (cancel) return stopped();
+            if (!again) break;
+            log.line("The linker didn't run to its end: once more.");
+            for (int tenths = 0; tenths < 10 && !cancel; ++tenths) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
         if (!code || *code != 0 || !nonempty_file(linked)) {
             if (code && *code == 0 && disk_full.empty()) return failed("The game was put together, but its program is gone again." + std::string(kTaken) + kSeeLog);
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
@@ -1409,9 +1464,16 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!final_input_identity) return failed(unreadable_input(kit, final_input_identity.error()));
     if (*final_input_identity != *input_identity)
         return failed("The build input changed during the build. Choose it again and rebuild.");
-    const auto executable_identity = sha256_file(linked, &cancel);
+    std::expected<std::string, std::string> executable_identity;
+    settled([&] {
+        executable_identity = sha256_file(linked, &cancel);
+        return executable_identity || !nonempty_file(linked);  // (gone: no waiting brings it back)
+    }, cancel, kGamePatience);
     if (cancel) return stopped();
-    if (!executable_identity) return failed(executable_identity.error());
+    if (!executable_identity) {
+        if (!nonempty_file(linked)) return failed("The game was put together, but its program is gone again." + std::string(kTaken) + kSeeLog);
+        return failed("The new game can't be read back (" + executable_identity.error() + ")." + kHeld);
+    }
 
     // Stage beside the old one and swap: a failure leaves the old game working.
     const Settling settling = settle_on_disk(linked, 0, &cancel);  // (before built-with.txt vouches for it)
@@ -1431,8 +1493,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         fs::remove(long_path(staged), ec);
         fs::rename(long_path(linked), long_path(staged), ec);
         return !ec;
-    }, cancel);
-    if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + ".");
+    }, cancel, kGamePatience);
+    if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + "." + kHeld);
     if (cancel) {
         fs::remove(long_path(staged), ec);
         return stopped();
@@ -1441,9 +1503,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     settled([&] {
         replaced = swap_in(game, staged, previous);
         return replaced.has_value();
-    }, cancel);
+    }, cancel, kGamePatience);
     if (!replaced) {
         fs::remove(long_path(staged), ec);
+        // (No game was there before: none can be running.)
+        if (!had_game) return failed("Can't move the game into " + show(work) + ": " + replaced.error() + "." + kHeld);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
     const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
@@ -1467,6 +1531,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     // The objects are in the cache, which the next build takes them from: a second copy of them all only takes room.
     remove_tree(work / "obj", ec);
+#if !defined(__APPLE__)  // ("Play on iPad" compiles the Mac build's)
+    // Nor is the C++ read again: the next build has the recompiler write it anew. (But for a recompiler
+    // that keeps a record of what it wrote, --stamp, and does nothing while all of that is there.)
+    if (std::ranges::none_of(kit.steps, [](const std::string& step) { return step.contains("--stamp"); })) remove_tree(work / "gen", ec);
+#endif
     log.line("Built " + kit.exe + " in " + took(build_start) + ": " + std::to_string(progress.cached.load()) + " of " +
              std::to_string(progress.total.load()) + " files from the cache.");
     progress.seconds = std::max<std::int64_t>((awake_ms() - build_start + 500) / 1000, 1);

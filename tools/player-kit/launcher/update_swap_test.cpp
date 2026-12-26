@@ -55,10 +55,40 @@ void put(const fs::path& p, std::string_view text) {
     std::ofstream(p, std::ios::binary) << text;
 }
 
+// What the test is at, for one that ends in an exception.
+std::string at_step = "the start";
+
 // (Windows answers "access denied" for a file on its way out, which exists() without an error code throws.)
 bool there(const fs::path& p) {
     std::error_code ec;
     return fs::symlink_status(p, ec).type() != fs::file_type::not_found;
+}
+
+// Removes the test's own folder, also while something of it is on its way out or a virus scanner reads it.
+void clear(const fs::path& p) {
+    std::error_code ec;
+    for (int i = 0; i < 100; ++i) {
+        ec.clear();
+        fs::remove_all(p, ec);
+        if (!ec && !there(p)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    throw fs::filesystem_error("the test's folder can't be removed", p, ec ? ec : std::make_error_code(std::errc::device_or_resource_busy));
+}
+
+// The next start's clean-up, waited for: it takes its log of an earlier start away, or writes it anew, as the last thing it does.
+void clean_up(const Kit& kit) {
+    const fs::path log = kit.user / "update-cleanup.log";
+    constexpr std::string_view before = "before the clean-up";
+    fs::create_directories(kit.user);
+    std::ofstream(log, std::ios::binary) << before;
+    clean_after_update(kit);
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    std::error_code ec;
+    while (there(log) && fs::file_size(log, ec) == before.size()) {  // (not opened: that would hold it)
+        if (std::chrono::steady_clock::now() > limit) return check(false, "the clean-up never ended: " + at_step);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
 }
 
 std::string play(std::string_view title) { return "Play " + std::string(title) + std::string(executable_suffix()); }
@@ -117,9 +147,10 @@ public:
     explicit Swap(fs::path root) : root_(std::move(root)) {}
 
     // A folder of version 1.0.0 as the player has it, the only thing in the folder it is in.
-    Kit installed(const std::string& title = "Test") {
-        fs::remove_all(place());
-        fs::remove_all(root_ / "data");
+    Kit installed(const std::string& title = "Test", std::source_location at = std::source_location::current()) {
+        at_step = "the case at line " + std::to_string(at.line());
+        clear(place());
+        clear(root_ / "data");
 #if defined(__APPLE__)
         const fs::path top = place() / (title + ".app");
 #else
@@ -132,16 +163,16 @@ public:
     }
     fs::path place() const { return root_ / "place"; }
 
-    // The files of version 2.0.0, for the archive and to compare with.
+    // The files of version 2.0.0, for the archive and to compare with. (Made once for each title, as is the
+    // archive: nothing changes them.)
     fs::path next(const std::string& title) {
-        const fs::path packed = root_ / "next";
-        fs::remove_all(packed);
+        const fs::path packed = root_ / ("next " + title);
 #if defined(__APPLE__)
         const fs::path top = packed / (title + ".app");
 #else
         const fs::path top = packed / "TestGame--QilinRecomp";
 #endif
-        (void)make_version(top, "2.0.0", title);
+        if (!there(packed)) (void)make_version(top, "2.0.0", title);
         return top;
     }
 
@@ -149,11 +180,8 @@ public:
     Outcome update(const Kit& kit, const std::string& title, const std::function<void(const fs::path&)>& during = {},
                    std::atomic<bool>* stop = nullptr, bool stop_while_unpacking = false, int end_after = 0, bool hard_links = true) {
         (void)next(title);
-        const fs::path archive = root_ / "next.tar";
-        std::error_code ec;
-        fs::remove(archive, ec);
-        const auto packed = pack_staged(archive, root_ / "next");
-        check(packed.has_value(), "the test's archive can't be packed");
+        const fs::path archive = root_ / ("next " + title + ".tar");
+        if (!there(archive)) check(pack_staged(archive, root_ / ("next " + title)).has_value(), "the test's archive can't be packed");
         Release release;
         release.version = {2, 0, 0};
         release.tag = "v2.0.0";
@@ -202,9 +230,7 @@ private:
     fs::path root_;
 };
 
-}  // namespace
-
-int update_swap_test(const fs::path& root) {
+int run(const fs::path& root) {
     Swap swap(root);
 
     // Done: every file is the new version's, the old launcher is aside, and the next start takes it away.
@@ -227,8 +253,7 @@ int update_swap_test(const fs::path& root) {
         check(*done.result == updated.launcher, "the new launcher's path is another");
         check(fs::exists(old), "the old launcher isn't aside");
         swap.check_tidy();
-        clean_after_update(updated);
-        for (int i = 0; i < 150 && there(old); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        clean_up(updated);
         check(!there(old), "the next start left the old launcher");
         check(contents(updated.top) == contents(swap.next(title)), "an updated folder isn't the new version, whole");
     }
@@ -354,16 +379,17 @@ int update_swap_test(const fs::path& root) {
             const auto found = startable();
             check(!found.empty(), at + "there is no \"Play ...\" to start");
             const fs::path state = swap.place().parent_path() / "state";
-            fs::remove_all(state);
+            clear(state);
             fs::copy(swap.place(), state, fs::copy_options::recursive);
             for (const fs::path& launcher : found) {
-                fs::remove_all(swap.place());
+                at_step = at + show(launcher.filename()) + " started";
+                clear(swap.place());
                 fs::copy(state, swap.place(), fs::copy_options::recursive);
                 const std::string started = at + show(launcher.filename()) + " started: ";
                 if (!fs::exists(kit.kit)) check(restore_cut_off_update(launcher), started + "the kit isn't put back");
                 Kit now = kit;
                 now.launcher = launcher;
-                clean_after_update(now);
+                clean_up(now);
                 // The old version whole, or the new one whole: kit, launcher and documents. (A stand-in stays while it runs.)
                 const bool stand_in = show(launcher.filename()).find(".qilin-next") != std::string::npos;
                 const auto in_top = [](const std::string& name) { return show(fs::path("TestGame") / from_utf8(name)); };
@@ -376,21 +402,13 @@ int update_swap_test(const fs::path& root) {
                 };
                 const auto next_version = contents(swap.next(way.title));
                 const auto in_order = [&] { return is(before) || is(next_version); };
-                bool ordered = false;
-                for (int i = 0; i < 80 && !ordered; ++i) {
-                    try {
-                        ordered = in_order();
-                    } catch (const fs::filesystem_error&) {  // (a folder that goes while it is looked at)
-                    }
-                    if (!ordered) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                if (!ordered) {
+                if (!in_order()) {
                     std::string names;
                     for (const auto& [name, text] : contents(swap.place())) names += "\n    " + name + ": " + text.substr(0, 24);
                     check(false, started + "neither version whole, and nothing else:" + names);
                 }
             }
-            fs::remove_all(state);
+            clear(state);
         }
         check(steps >= 5, which + ": only " + std::to_string(steps) + " steps");
     }
@@ -413,13 +431,37 @@ int update_swap_test(const fs::path& root) {
         else if (way == "a large file is short") fs::resize_file(kit.kit / "lib" / "large.a", 1 << 20);
         else if (way == "no note of the new version") fs::remove(staging / "new-version.txt");
         else put(staging / "KEPT.txt", "The previous licence files couldn't be put back: they are in previous-licenses.\n");
-        // (The clean-up has been through the folder once this is gone.)
         const fs::path last = kit.top / (play("Test") + ".old");
         put(last, "old");
-        clean_after_update(kit);
-        for (int i = 0; i < 80 && there(last); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        clean_up(kit);
         check(!there(last) && fs::exists(staging / "previous-kit" / "game.txt"), "the previous kit was removed: " + std::string(way));
+        // The disk's page names it, and removes it when the player says so: not one in use, nor while a file is missing here.
+        // (Nor while a power cut's damage is in a file here: the version before may be the only whole one.)
+        const bool missing = way == "a file of the kit is missing" || way == "a file is empty" || way == "a file is all zeros" || way == "a file ends in zeros";
+        const bool in_use = way == "in use";
+        check(update_leftovers(kit).size() == (in_use ? 0u : 1u), "what an update left isn't found: " + std::string(way));
+        const std::string problem = remove_update_leftovers(kit);
+        check(problem.empty() == !missing && there(staging) == (missing || in_use), "what an update left: " + std::string(way) + ": " + problem);
+        check(fs::exists(kit.kit / "game.txt") && fs::exists(kit.launcher), "a file of the download went with what an update left");
     }
+#if defined(_WIN32)
+    {
+        // Two of them, and a file in the first that another program holds: it stays and is said; the second goes whole.
+        const Kit kit = swap.installed();
+        const fs::path first = swap.place() / (show(kit.top.filename()) + ".qilin-update-1-0"), second = swap.place() / (show(kit.top.filename()) + ".qilin-update-2-0");
+        for (const fs::path& folder : {first, second}) {
+            put(folder / "KEPT.txt", "The previous licence files couldn't be put back: they are in previous-licenses.\n");
+            put(folder / "previous-kit" / "game.txt", "old");
+        }
+        const HANDLE held = CreateFileW((first / "previous-kit" / "game.txt").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE && update_leftovers(kit).size() == 2, "the test's two folders aren't found");
+        const std::string problem = remove_update_leftovers(kit);
+        CloseHandle(held);
+        check(problem.find(".qilin-update-1-0") != std::string::npos && fs::exists(first / "KEPT.txt"), "a folder that couldn't go isn't said, or lost its mark: " + problem);
+        check(!there(second), "one folder that couldn't go kept the next one's mark behind");
+        check(remove_update_leftovers(kit).empty() && !there(first), "what an update left can't be removed at the second try");
+    }
+#endif
     {
         // Another launcher is between the two moves of its update: its folder is left alone, and the kit it
         // puts there is waited for.
@@ -461,9 +503,8 @@ int update_swap_test(const fs::path& root) {
         if (!done.result) continue;
         Kit updated = kit;
         updated.launcher = *done.result;
-        clean_after_update(updated);
+        clean_up(updated);
         const auto wanted = contents(swap.next(way.title));
-        for (int i = 0; i < 80 && contents(kit.top) != wanted; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         check(contents(kit.top) == wanted, which + "the folder isn't the new version, whole");
         swap.check_tidy();
         // And one that fails leaves both names as they were.
@@ -495,9 +536,8 @@ int update_swap_test(const fs::path& root) {
             check(contents(kit.top)[play("Test")] == "2.0.0 launcher", "the running launcher wasn't replaced");
             running->terminate();
             running->wait();
-            clean_after_update(kit);
+            clean_up(kit);
             const fs::path old = kit.top / (play("Test") + ".old");
-            for (int i = 0; i < 80 && there(old); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
             check(!there(old), "the old launcher stayed after it had ended");
         }
     }
@@ -511,4 +551,17 @@ int update_swap_test(const fs::path& root) {
     }
     std::cerr << (failures ? std::to_string(failures) + " check(s) failed\n" : std::string("all update tests passed\n"));
     return failures ? 1 : 0;
+}
+
+}  // namespace
+
+int update_swap_test(const fs::path& root) {
+    try {
+        return run(root);
+    } catch (const std::exception& e) {
+        std::cerr << "the test can't go on (" << at_step << "): " << e.what() << '\n';
+    } catch (const Ended&) {
+        std::cerr << "the test can't go on (" << at_step << "): an update was ended where none should be\n";
+    }
+    return 1;
 }

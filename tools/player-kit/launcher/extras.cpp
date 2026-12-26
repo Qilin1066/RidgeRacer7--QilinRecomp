@@ -2,6 +2,7 @@
 #include "extras.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <ctime>
 #include <map>
@@ -20,6 +21,7 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "shortcut.hpp"
+#include "update.hpp"
 
 namespace qilin::launcher {
 
@@ -37,18 +39,6 @@ fs::path settings_file(const Kit& kit) { return kit.shared_user() / "launcher-se
 
 }  // namespace
 
-// A path's plain name in full, to compare it with others. A very deep folder's (\\?\C:\a) loses its
-// prefix first: the library of the downloads' compiler makes "C:a" of it otherwise, another folder.
-static fs::path spelled_out(const fs::path& p, std::error_code& ec) {
-    fs::path whole = fs::absolute(p, ec);
-#if defined(_WIN32)
-    constexpr std::wstring_view kLong = L"\\\\?\\", kNetwork = L"\\\\?\\UNC\\";
-    if (const std::wstring name = whole.native(); name.starts_with(kNetwork)) whole = L"\\\\" + name.substr(kNetwork.size());
-    else if (name.starts_with(kLong)) whole = name.substr(kLong.size());
-#endif
-    return whole.lexically_normal();
-}
-
 // Whether `path` is `folder` or in it: by their text (Windows and macOS: any
 // case), else by what is there. One folder has several names (a short 8.3
 // one, a junction or a link to it, a drive letter made for it, another case
@@ -56,8 +46,7 @@ static fs::path spelled_out(const fs::path& p, std::error_code& ec) {
 bool same_or_inside(const fs::path& path, const fs::path& folder) {
     std::error_code ec;
     const auto text = [&](const fs::path& p) {
-        const auto u8 = spelled_out(p, ec).generic_u8string();
-        std::string s(u8.begin(), u8.end());
+        std::string s = generic_name(spelled_out(p, ec));
         while (s.size() > 1 && s.ends_with('/')) s.pop_back();
 #if defined(_WIN32) || defined(__APPLE__)
         s = ascii_lower(std::move(s));
@@ -230,6 +219,14 @@ std::expected<void, std::string> save_settings(const Kit& kit, const LauncherSet
     for (const auto& [game, options] : s.run_options)
         if (!options.empty()) text += "run_options." + game + "=" + options + "\n";
     if (!s.language.empty()) text += "language=" + s.language + "\n";
+    // What a newer launcher keeps here and this one doesn't know stays: two downloads of a game, of two
+    // versions, share the file, and the older one's More page took the newer one's settings away.
+    if (const auto before = read_file(settings_file(kit), 64 * 1024))
+        for (const auto& [key, value] : parse_settings(*before))
+            if (!key.starts_with("run_options.") && std::ranges::none_of(std::array<std::string_view, 7>{"text_size", "high_contrast", "start_game", "look_for_updates",
+                                                                                                         "read_aloud", "skip_update", "language"},
+                                                                         [&](std::string_view known) { return key == known; }))
+                text += key + "=" + value + "\n";
     return write_file(settings_file(kit), text);
 }
 
@@ -239,7 +236,10 @@ bool game_taken(const Kit& kit) {
            fs::status(long_path(kit.game_exe()), ec).type() == fs::file_type::not_found;
 }
 
-std::vector<std::string> missing_files(const Kit& kit) {
+namespace {
+
+// The release's files as kit/files.txt names them; none without the list.
+std::vector<std::string> listed_files(const Kit& kit) {
     std::vector<std::string> out;
     const auto list = read_file(kit.kit / "files.txt", 64 << 20);
     if (!list) return out;
@@ -248,8 +248,18 @@ std::vector<std::string> missing_files(const Kit& kit) {
         std::string_view line = trim(rest.substr(0, end));
         rest.remove_prefix(std::min(end + 1, rest.size()));
         if (line.starts_with("\xEF\xBB\xBF")) line.remove_prefix(3);
+        if (!line.empty()) out.emplace_back(line);
+    }
+    return out;
+}
+
+}  // namespace
+
+std::vector<std::string> missing_files(const Kit& kit) {
+    std::vector<std::string> out;
+    for (const std::string& line : listed_files(kit)) {
         // The licences and the README aren't needed to build or play.
-        if (line.empty() || line.find("LICENSES/") != std::string_view::npos || line.ends_with("README.txt")) continue;
+        if (line.find("LICENSES/") != std::string::npos || line.ends_with("README.txt")) continue;
         std::error_code ec;
         const auto status = fs::status(long_path(kit.top / from_utf8(line)), ec);
         if (status.type() == fs::file_type::not_found) out.emplace_back(line);
@@ -301,8 +311,10 @@ std::string folder_note(const Kit& kit) {
     }
     fs::remove(long_path(probe), ec);
 #if defined(_WIN32)
-    // The compiler's own files have the old limit of 260 characters, and the longest of the build's are some 60 below this.
-    if (const std::size_t length = fs::absolute(kit.work, ec).native().size(); !ec && length > 195)
+    // The compiler starts its own programs by their paths, which Windows' old limit of 260 characters stops:
+    // measured with the kit's toolchain, it compiles and links with work at 218 characters, and not at 230.
+    // (Its headers and the build's files may be further down: the compiler opens those all the same.)
+    if (const std::size_t length = fs::absolute(kit.work, ec).native().size(); !ec && length > 210)
         return "This folder's path is " + std::to_string(length) + " characters long, which can be too long for the compiler. " + kElsewhere;
 #endif
     const auto synced = [&](std::string_view service) {
@@ -358,6 +370,15 @@ Storage measure_storage(const std::vector<Kit>& kits) {
     for (const Kit& kit : kits) {
         out.cache += folder_size(kit.cache()) + folder_size(kit.ios_cache());
         out.builds += folder_size(kit.work);
+    }
+    if (!kits.empty()) {
+        // (By the release's list: the player's own files beside the kit aren't the download's.)
+        const Kit& first = kits.front();
+        for (const std::string& line : listed_files(first)) {
+            std::error_code ec;
+            if (const auto size = fs::file_size(long_path(first.top / from_utf8(line)), ec); !ec) out.download += size;
+        }
+        for (const fs::path& folder : update_leftovers(first)) out.update_leftovers += folder_size(folder);
     }
     for (const fs::path& disc : unused_discs(kits)) out.unused_discs += folder_size(disc);
     for (const fs::path& disc : unpacked_discs(kits, true)) out.used_discs += folder_size(disc);
@@ -616,10 +637,10 @@ std::expected<void, std::string> remember_disc(const Kit& kit, const fs::path& d
 #if !defined(_WIN32)  // (Windows: as before, by the names given; a junction there stays as named)
         if (fs::path r = fs::weakly_canonical(p, e); !e) return r;
 #endif
-        return fs::absolute(p, e).lexically_normal();
+        return spelled_out(p, e);
     };
     // (The disc's own name kept: a link to a disc is found by its name, as its tracks are.)
-    const fs::path named = fs::absolute(disc, ec).lexically_normal();
+    const fs::path named = spelled_out(disc, ec);
     const fs::path relative = (real(named.parent_path()) / named.filename()).lexically_relative(real(kit.top));
     // (Nothing for another drive, or a disc unpacked in the data folder, which doesn't move with the download.)
     if (relative.empty() || relative.is_absolute() || within(disc, kit.user) || within(disc, kit.discs())) fs::remove(nearby, ec);
@@ -634,7 +655,7 @@ std::optional<fs::path> find_remembered_disc(const Kit& kit) {
     if (fs::exists(long_path(*disc), ec)) return disc;
     const auto text = read_file(kit.user / "launcher-disc-nearby.txt", 64 * 1024);
     if (!text || trim(*text).empty()) return disc;
-    const fs::path nearby = (kit.top / from_utf8(trim(*text))).lexically_normal();
+    const fs::path nearby = spelled_out(kit.top / from_utf8(trim(*text)), ec);
     return fs::exists(long_path(nearby), ec) ? nearby : *disc;
 }
 

@@ -17,9 +17,7 @@
 #include <vector>
 
 #include "build.hpp"
-#if defined(__APPLE__)
 #include "extras.hpp"
-#endif
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -278,6 +276,17 @@ std::optional<NewVersion> read_new_version(const fs::path& staging) {
 bool is_new_kit(const NewVersion& next, const fs::path& kit) {
     return std::ranges::all_of(next.kit, [&](const auto& file) { return as_unpacked(kit / from_utf8(file.first), file.second); });
 }
+
+// Whether a power cut left a small file of the kit here empty or ending in zeros, as is_new_kit sees it, but
+// whichever version is here now: a later one's files have other sizes, and aren't damaged for that.
+bool cut_short(const NewVersion& next, const fs::path& kit) {
+    return std::ranges::any_of(next.kit, [&](const auto& file) {
+        const fs::path here = kit / from_utf8(file.first);
+        std::error_code ec;
+        const std::uintmax_t size = fs::file_size(long_path(here), ec);
+        return !ec && file.second != 0 && (size == 0 || !as_unpacked(here, size));
+    });
+}
 #endif
 
 // Every file of the kit that the release's list names is there. (The list names the launcher and
@@ -338,7 +347,8 @@ void note_update(const Kit& kit, const Release& release, std::string_view what) 
 #if !defined(__APPLE__)
 // The new version's README, recomplauncher.json and licences, from its unpacked folder `root`.
 // Optional: a failure leaves the old ones, or says where the old licences are.
-std::string bring_documents(const fs::path& top, const fs::path& root, const fs::path& staging) {
+// `between`: called when the old licences are aside and the new ones not there yet (the tests').
+std::string bring_documents(const fs::path& top, const fs::path& root, const fs::path& staging, const std::function<void()>& between = {}) {
     std::error_code ec;
     // Replace the README through a temporary file
     // so an existing hard link keeps its other name and contents.
@@ -360,6 +370,7 @@ std::string bring_documents(const fs::path& top, const fs::path& root, const fs:
     const bool had_licences = !ec && fs::is_directory(licence_status);
     const fs::path previous = staging / "previous-licenses";
     if (licence_status.type() != fs::file_type::not_found && !(had_licences && move(licences, previous))) return {};
+    if (between) between();
     if (move(root / "LICENSES", licences) || !had_licences) return {};
     if (const auto restored = move(previous, licences); !restored)
         return "Couldn't restore the licence files (" + restored.error() + "). They are kept at " + show(previous) + ".";
@@ -845,7 +856,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     }
     step();
 
-    if (const std::string lost = bring_documents(kit.top, root, staging); !lost.empty()) {
+    if (const std::string lost = bring_documents(kit.top, root, staging, step); !lost.empty()) {
         note_update(kit, release, lost);
         if (const std::string unmarked =
                 keep_staging(staging, "The previous licence files couldn't be put back: they are in previous-licenses.");
@@ -1032,6 +1043,74 @@ void clean_after_update(const Kit& kit) {
         for (const std::string& line : failed) text += line + "\n";
         (void)write_file(log, text);
     }).detach();
+}
+
+std::vector<fs::path> update_leftovers(const Kit& kit) {
+    std::vector<fs::path> out;
+    const fs::path& top = kit.top;
+    if (!top.has_parent_path() || top.parent_path() == top) return out;
+    const std::string prefix = show(top.filename()) + std::string(kStagingInfix);
+    const std::lock_guard lock(update_files);
+    std::error_code ec;
+    for (fs::directory_iterator it(long_path(top.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path folder = top.parent_path() / it->path().filename();
+        const std::string name = show(folder.filename());
+        if (!name.starts_with(prefix) || !staging_suffix(std::string_view(name).substr(prefix.size())) || active_staging.contains(folder)) continue;
+        // (One without the mark goes by itself.)
+        if (plain_directory(folder) && plain_file(folder / from_utf8(kKeptFile)) && !staging_in_use(folder)) out.push_back(folder);
+    }
+    return out;
+}
+
+std::string remove_update_leftovers(const Kit& kit) {
+    // (Without a list nothing is known to be missing, nor that nothing is.)
+    if (std::error_code ec; !fs::is_regular_file(long_path(kit.kit / "files.txt"), ec) || !missing_files(kit).empty() || !plain_file(kit.launcher))
+        return "files of this download are missing: repair it first";
+    const std::vector<fs::path> folders = update_leftovers(kit);
+#if !defined(__APPLE__)
+    // (Nor while one here is damaged: the version before may be the only whole one.)
+    for (const fs::path& folder : folders) {
+        if (!plain_directory(folder / "previous-kit")) continue;
+        const auto next = read_new_version(folder);
+        if (next && cut_short(*next, kit.kit)) return "files of this download are damaged: repair it first";
+    }
+#endif
+    std::string problem;
+    for (const fs::path& folder : folders) {
+        const std::lock_guard lock(update_files);
+        if (staging_in_use(folder)) continue;  // (another launcher is finishing that update now)
+        bool stays = false;  // (this folder; another's trouble is no reason to leave this one's mark behind)
+        const auto say = [&](const std::string& why) {
+            stays = true;
+            if (problem.empty()) problem = show(folder) + ": " + why;
+        };
+#if defined(__APPLE__)
+        if (may_hold_mount(folder)) {
+            say("eject its disk image first");
+            continue;
+        }
+#endif
+        std::error_code ec;
+        const fs::path licences = kit.top / "LICENSES", previous = folder / "previous-licenses";
+        if (plain_directory(previous) && fs::symlink_status(long_path(licences), ec).type() == fs::file_type::not_found)
+            if (const auto moved = move(previous, licences); !moved) {
+                say(moved.error());
+                continue;
+            }
+        // (The mark last: what couldn't go stays known, and isn't taken for a stale download.)
+        ec.clear();
+        for (fs::directory_iterator it(long_path(folder), ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().filename() == from_utf8(kKeptFile)) continue;
+            std::error_code gone;
+            remove_tree(it->path(), gone);
+            if (gone) say(gone.message());
+        }
+        if (ec) say(ec.message());
+        if (stays) continue;
+        remove_tree(folder, ec);
+        if (ec) say(ec.message());
+    }
+    return problem;
 }
 
 std::expected<void, std::string> start_detached(const fs::path& exe, std::string_view game) {

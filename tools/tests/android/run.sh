@@ -25,4 +25,5 @@ run() { "${JAVA_HOME:+$JAVA_HOME/bin/}java" -Dfile.encoding=UTF-8 -Dqilin.pause=
 run LostSourceTest
 run SaveBackupTest "$work/saves"
 run LauncherRulesTest "$work/rules"
+run ObjectKeysTest
 run DurableTest

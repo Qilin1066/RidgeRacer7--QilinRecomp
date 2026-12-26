@@ -145,27 +145,6 @@ final class DeviceBuild {
         return null;
     }
 
-    // What the compiled files depend on besides themselves: the compiler, and every header it may read, by their contents
-    // (an app update that brings the same ones keeps the files). Read once for each kit unpacked.
-    private static String compilerId(Context context, Path kit) throws IOException {
-        Path known = kit.resolve("compiler-id");
-        if (Files.isRegularFile(known) && Files.size(known) > 0) return readText(known);
-        List<String> parts = new ArrayList<>(List.of(ObjectCache.digest(tool(context, "qilin_clang").toPath())));
-        for (String folder : List.of("include", "clang/include", "sysroot/usr/include")) {
-            List<Path> headers;
-            try (Stream<Path> found = Files.walk(kit.resolve(folder))) {
-                headers = found.filter(Files::isRegularFile).sorted().collect(Collectors.toList());
-            }
-            for (Path header : headers) {
-                parts.add(kit.relativize(header).toString());
-                parts.add(ObjectCache.digest(header));
-            }
-        }
-        String id = ObjectCache.key(parts);
-        writeText(known, id);
-        return id;
-    }
-
     private static void appendLog(Context context, String text) throws IOException {
         Files.write(log(context).toPath(), text.getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE, StandardOpenOption.APPEND);
     }
@@ -295,26 +274,15 @@ final class DeviceBuild {
         List<String> flags = new ArrayList<>(List.of("--target=" + PLATFORM,
             "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc"));
         flags.addAll(DeviceRecipe.compilerFlags());
-        List<String> common = new ArrayList<>(flags);
-        if (cache != null) {
-            common.add(compilerId(context, kit));
-            List<Path> headers;
-            try (Stream<Path> entries = Files.walk(generated)) {
-                headers = entries.filter(file -> file.toString().endsWith(".hpp")).sorted().collect(Collectors.toList());
-            }
-            for (Path header : headers) {
-                common.add(generated.relativize(header).toString());
-                common.add(ObjectCache.digest(header));
-            }
-        }
+        // (The compiler and its headers are read once for each kit unpacked.)
+        Path id = kit.resolve("compiler-id");
+        if (cache != null && (!Files.isRegularFile(id) || Files.size(id) == 0)) ObjectKeys.writeId(tool(context, "qilin_clang").toPath(), kit);
+        final ObjectKeys known = cache == null ? null : new ObjectKeys(flags, kit, generated);
         String[] objects = new String[sources.size()], keys = new String[sources.size()];
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < sources.size(); ++i) {
-            if (cache != null) {
-                List<String> parts = new ArrayList<>(common);
-                parts.add(generated.relativize(sources.get(i)).toString());
-                parts.add(ObjectCache.digest(sources.get(i)));
-                keys[i] = ObjectCache.key(parts);
+            if (known != null) {
+                keys[i] = known.key(sources.get(i));
                 Path kept = cache.find(keys[i]);
                 if (kept != null) {
                     objects[i] = kept.toString();

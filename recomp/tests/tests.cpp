@@ -1,5 +1,6 @@
 // Unit tests: no game files needed. Run by ctest.
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cstdio>
 #include <cstring>
@@ -31,6 +32,7 @@
 #include "spu_cfg.hpp"
 #include "shaders.hpp"
 #include "spu_image.hpp"
+#include "spu_lift.hpp"
 #include "syscall_names.hpp"
 #include "title.hpp"
 
@@ -1328,6 +1330,40 @@ void test_spu_cfg() {
     CHECK(broken && broken->functions().at(0x3004).bad.size() == 1);
 }
 
+// A loop that fills memory, whose count is brought to its place by an address: made ahead by the host only where that
+// address is worked out before the count is read (spu_lift.cpp, fill_loop).
+void test_spu_fill_loop() {
+    const auto rr = [](uint32_t op, uint32_t t, uint32_t a, uint32_t b) { return op << 21 | b << 14 | a << 7 | t; };
+    const auto ri10 = [](uint32_t op, uint32_t t, uint32_t a, uint32_t i) { return op << 24 | (i & 0x3ff) << 14 | a << 7 | t; };
+    const uint32_t address = ri10(0x1c, 4, 8, 14), low = rr(0x0c1, 2, 5, 7), offset = rr(0x07b, 2, 2, 4), next = ri10(0x1d, 5, 5, 1),
+                   store = rr(0x144, 6, 2, 3), load = ri10(0x34, 2, 8, 0), turn = rr(0x1dc, 2, 2, 4), compare = rr(0x2c8, 2, 2, 5);
+    const auto lifted = [&](const std::array<uint32_t, 8>& loop) {
+        Bytes file = make_spu_elf();
+        // The code where the section headers were, and those after it.
+        constexpr uint32_t at = 0x1a0, bytes = 48, sections = at + bytes;
+        file.insert(file.begin() + at, bytes, 0);
+        put_be32(file, 24, 0x3000);  // the entry point
+        put_be32(file, 32, sections);
+        put_be32(file, 52 + 4, at), put_be32(file, 52 + 16, bytes), put_be32(file, 52 + 20, bytes);
+        put_be32(file, sections + 40 + 16, at), put_be32(file, sections + 40 + 20, bytes);
+        put_be32(file, at, 0x21u << 25 | 0xffffu << 7 | 7);  // 0x3000: ila $7,0xffff
+        for (size_t i = 0; i < loop.size(); ++i) put_be32(file, at + 4 + 4 * i, loop[i]);
+        put_be32(file, at + 36, 0x046u << 23 | 0xfff8u << 7 | 2);  // 0x3024: brhnz $2,0x3004
+        put_be32(file, at + 40, 0x35000000);                       // bi $0
+        put_be32(file, at + 44, 0x00200000);                       // lnop
+        const auto image = parse_spu_image(file, 0x10052b00);
+        if (!image) return image.error();
+        const auto cfg = SpuCfg::build(*image, file);
+        if (!cfg) return cfg.error();
+        const SpuLifted f = spu_lift(*cfg, cfg->functions().at(0x3000));
+        return f.ok ? f.code : f.why;
+    };
+    const std::string before = lifted({low, address, offset, next, store, load, turn, compare});
+    CHECK(has(before, "spu::fill_ahead("));
+    const std::string after = lifted({low, offset, next, store, load, address, turn, compare});
+    CHECK(has(after, "spu::rotqby(") && !has(after, "spu::fill_ahead("));
+}
+
 // ---------------------------------------------------------------- sound banks and films
 
 // A bank of two sounds: one of PCM, one of ATRAC3plus.
@@ -2092,6 +2128,7 @@ int main(int argc, char** argv) {
     test_sfo();
     test_media();
     test_spu_cfg();
+    test_spu_fill_loop();
     test_shaders();
     test_archive();
     test_rsx_program();

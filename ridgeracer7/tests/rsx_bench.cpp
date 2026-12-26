@@ -1845,7 +1845,8 @@ constexpr uint32_t kColdDraws = 1000, kColdVertices = 640, kColdIndices = 768, k
 constexpr uint32_t kColdIndicesAt = 22u << 20, kColdTexturesAt = 24u << 20, kColdSurfaceAt = 28u << 20;  // in a scene's memory
 uint32_t cold_scene(uint32_t scene) { return kColdBase + scene * kColdScene; }
 
-uint32_t cold_commands(uint32_t scene, uint32_t draws) {
+// (The scene's `draws` draws from `first`, all of them `times` over.)
+uint32_t cold_commands(uint32_t scene, uint32_t draws, uint32_t first = 0, uint32_t times = 1) {
     const uint32_t at = cold_scene(scene);
     Stream s;
     s.method(0x0194, {0xFEED0000u, 0xFEED0000u});
@@ -1856,7 +1857,8 @@ uint32_t cold_commands(uint32_t scene, uint32_t draws) {
     s.method(0x1d8c, {0xffffff00u, 0u}), s.method(0x1d98, {0x0fff0000u, 0x0fff0000u}), s.method(0x1d94, {0x3});
     s.method(0x1740, {2u | 3u << 4 | kVertexStride << 8}), s.method(0x174c, {4u | 4u << 4 | kVertexStride << 8}), s.method(0x1760, {2u | 2u << 4 | kVertexStride << 8});
     s.method(0x0a6c, {0x203u, 1, 1}), s.method(0x0310, {0, 0x03030302u, 0x03030303u}), s.method(0x1830, {0x405u, 0x901u}), s.method(0x183c, {0});
-    for (uint32_t d = 0; d < draws; ++d) {
+    for (uint32_t n = 0; n < draws * times; ++n) {
+        const uint32_t d = first + n % draws;
         if (d % 100 == 0) s.method(0x1ea0, {(d / 100 % kVertexPrograms) * 32});
         s.method(0x08e4, {(kFragment + d / 5 * 128) | 1u});
         std::vector<uint32_t> matrix(16);
@@ -1959,8 +1961,28 @@ bool verify_cold(rr7::RsxState& s) {
     std::printf("scenes written over: %llu draws, digest %016llx\n", static_cast<unsigned long long>(g_vk_draws), static_cast<unsigned long long>(g_digest));
     // (What the renderer that hashed everything a draw reads gave.)
     constexpr uint64_t kExpected = 0xe7961454ce1c19bb;
-    if (g_digest != kExpected) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected));
-    return g_digest == kExpected;
+    if (g_digest != kExpected) return std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpected)), false;
+    // Vertices drawn for the first time, then written over by the game once get is past them (which ends no batch), and drawn
+    // again in the same batch.
+    constexpr uint32_t kAgain = 40, kUnseen = 200;
+    const uint32_t bytes = cold_commands(0, kAgain, kUnseen, 2);
+    uint32_t drawn = 0;
+    acts.before_draw = [&] {
+        if (drawn++ != kAgain) return;
+        rr7::renderer_vertices_read();
+        for (uint32_t d = kUnseen; d < kUnseen + kAgain; ++d) {
+            const uint32_t at = rr7::kRsxLocal + cold_scene(0) + d * kColdVertices * kVertexStride;
+            allowed(at), write(at, 0);
+        }
+    };
+    g_digest = 0xcbf29ce484222325ull;
+    run_frame(s, acts, bytes);
+    acts.before_draw = nullptr;
+    std::printf("written over in a batch: %u draws, digest %016llx\n", drawn, static_cast<unsigned long long>(g_digest));
+    // (What RR7_KEEP_VERTICES=0 gives.)
+    constexpr uint64_t kExpectedAgain = 0x913a2d98e6b96dcf;
+    if (g_digest != kExpectedAgain) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpectedAgain));
+    return g_digest == kExpectedAgain;
 }
 void cold_time(rr7::RsxState& s) {
     g_digesting = false;

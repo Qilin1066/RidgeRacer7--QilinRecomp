@@ -2020,7 +2020,51 @@ bool verify_cold(rr7::RsxState& s) {
     // (Each draw's vertices on pages of 4 KB of their own; then each draw's last page the next one's first. With larger pages
     // draws share them both times. The digests are what RR7_KEEP_VERTICES=0 gives.)
     const bool apart = again(200, 0, 0x913a2d98e6b96dcf), shared = again(300, 2048, 0x1376dad2721b1fc3);
-    return apart && shared;
+    // The same of vertices, index lists and textures, each drawn before and watched, and each written over a frame earlier, so
+    // that the batch draws it unwatched. (Then the renderer must say so too: in one thread get is shown after every command
+    // unless it does. The digests are what the renderer gives that looks at all of a draw's memory at every draw.)
+    bool rest = true;
+    const auto over = [&](uint32_t what, uint32_t from) {
+        const uint32_t base = rr7::kRsxLocal + cold_scene(0);
+        for (uint32_t d = from; d < from + kAgain; ++d) {
+            if (what == 2 && d % 5) continue;
+            for (uint32_t u = 0; u < (what == 2 ? 2u : 1u); ++u) {
+                const uint32_t at = what == 0 ? base + d * kColdVertices * kVertexStride : what == 1 ? base + kColdIndicesAt + d * 2048 : base + kColdTexturesAt + (d / 5 * 3 + u * 41) % kColdTextures * 32768;
+                allowed(at), write(at, 0);
+            }
+        }
+    };
+    constexpr std::array<const char*, 3> kWhat{"vertices", "index lists", "textures"};
+    constexpr std::array<uint64_t, 6> kExpectedRest{0x36fab48737cdd2b4, 0x77206eccd64235fb, 0xc05f44e132cce569, 0x17cb7f9b5e9efe02, 0x2bdb703ff4b89a46, 0xeb12be87a20c187d};
+    for (uint32_t part = 0; part < 6; ++part) {
+        const uint32_t what = part / 2, from = 400 + part * kAgain;
+        const bool unwatched = part % 2 != 0;
+        const uint32_t once = cold_commands(0, kAgain, from);
+        for (uint32_t frame = 0; frame < 4; ++frame) run_frame(s, acts, once);
+        if (unwatched) over(what, from), run_frame(s, acts, once);
+        const uint32_t twice = cold_commands(0, kAgain, from, 2);
+        uint32_t drawn = 0;
+        bool told = true;
+        acts.before_draw = [&] {
+            if (drawn++ != kAgain) return;
+            told = !unwatched || rr7::renderer_reads_unwatched();
+            rr7::renderer_vertices_read(), over(what, from);
+        };
+        g_digest = 0xcbf29ce484222325ull;
+        const auto before = rr7::renderer_times().read_again;
+        run_frame(s, acts, twice);
+        acts.before_draw = nullptr;
+        // (Counted as read again, by whether it was watched, and found changed.)
+        const auto after = rr7::renderer_times().read_again;
+        const size_t kind = what * 4 + (unwatched ? 0 : 2);
+        const uint64_t hashed = after[kind] - before[kind], changed = after[kind + 1] - before[kind + 1];
+        std::printf("%s written over in a batch, %s: digest %016llx; %llu read again, %llu found changed\n", kWhat[what], unwatched ? "unwatched" : "watched",
+                    static_cast<unsigned long long>(g_digest), static_cast<unsigned long long>(hashed), static_cast<unsigned long long>(changed));
+        if (!hashed) std::printf("wrong: nothing counted as read again\n"), rest = false;
+        if (!told) std::printf("wrong: nothing said to be read unwatched\n"), rest = false;
+        if (g_digest != kExpectedRest[part]) std::printf("wrong: expected digest %016llx\n", static_cast<unsigned long long>(kExpectedRest[part])), rest = false;
+    }
+    return apart && shared && rest;
 }
 // A long session (--session): the same course raced ten times, its data loaded over the last race's each time, then five
 // courses in turn, three times, each time with other textures (1,500 in all, and 20,000 runs of vertices and lists). What is drawn must be what guest memory holds, and the last race must be read from guest memory as

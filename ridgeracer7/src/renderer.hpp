@@ -327,6 +327,11 @@ struct RendererTimes {
     uint64_t program_ns = 0, vertex_ns = 0, constant_ns = 0;  // parts of draw_ns: the programs found, the vertices and indices, the constants
     uint64_t watched_bytes = 0, watch_faults = 0;  // textures' bytes not hashed (their pages read-only), and writes to such pages
     uint64_t kept_vertex_bytes = 0;  // vertices' bytes drawn from a run kept between draws, not converted again
+    // What a batch had read and hashed again as it used it once more, the game told in between that it may write there (get): runs
+    // of vertices, index lists and textures, each those never watched, of them found changed, those that lost their watch to a
+    // write there or beside, of them found changed (where a hash was there to tell); their bytes; how often the game was told.
+    std::array<uint64_t, 12> read_again{};
+    uint64_t read_again_bytes = 0, reads_told = 0;
     uint64_t pipeline_ns = 0;  // pipelines made when a draw needed them (part of draw_ns)
     uint64_t arena_bytes = 0;  // written by the CPU into the arenas (vertices, indices, constants, texels)
     std::array<uint64_t, 4> arena_kinds{};  // ...of which vertices, indices, constants, texels

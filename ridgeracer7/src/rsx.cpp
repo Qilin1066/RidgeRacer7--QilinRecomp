@@ -244,6 +244,13 @@ void FrameTimes::report(uint64_t flips) {
                    static_cast<double>(now.arena_kinds[0] - was.arena_kinds[0]) / 1e6 / count, static_cast<double>(now.arena_kinds[1] - was.arena_kinds[1]) / 1e6 / count,
                    static_cast<double>(now.arena_kinds[2] - was.arena_kinds[2]) / 1e6 / count, static_cast<double>(now.arena_kinds[3] - was.arena_kinds[3]) / 1e6 / count,
                    per(now.constant_ns - was.constant_ns), static_cast<double>(now.watched_bytes - was.watched_bytes) / 1e6 / count, each(now.watch_faults - was.watch_faults));
+    {
+        const auto again = [&](size_t i) { return static_cast<ull>(now.read_again[i] - was.read_again[i]); };
+        qilin::rt::log("frames:   read again in one batch, in all these flips (get shown %.1f times a flip): not watched / of them changed / a watch lost / of them changed: "
+                       "runs of vertices %llu/%llu/%llu/%llu, index lists %llu/%llu/%llu/%llu, textures %llu/%llu/%llu/%llu; %.1f KB hashed a flip for it",
+                       each(now.reads_told - was.reads_told), again(0), again(1), again(2), again(3), again(4), again(5), again(6), again(7), again(8), again(9), again(10), again(11),
+                       static_cast<double>(now.read_again_bytes - was.read_again_bytes) / 1024 / count);
+    }
     qilin::rt::log("frames:   surfaces' images made %.2f (%.2f ms), staging buffers made %.2f (%.2f ms), grown %.2f (%.2f ms), flushed for an overlap %.2f (%.2f ms); "
                    "read in from guest memory %.2f (%.2f ms, into new images %.2f in %.2f ms; of one colour, cleared, %.2f), first uses replacing every pixel %.2f",
                    each(now.surface_images - was.surface_images), per(now.surface_image_ns - was.surface_image_ns), each(now.surface_stagings - was.surface_stagings),

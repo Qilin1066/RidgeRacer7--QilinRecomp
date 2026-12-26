@@ -63,6 +63,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <print>
 #include <set>
@@ -1158,6 +1159,38 @@ int cmd_lift(const Args& a) {
     };
     constexpr const char* kTableDeclarations = "namespace rr7 {\nvoid resource_table_enter();\nvoid resource_table_leave();\n}\n";
     size_t table_hooked = 0;
+    // What else the game keeps its textures in, used by the same two threads without a lock (ridgeracer7/src/
+    // texture_lists.hpp): the list of cells, the list of groups, and the number the ids are marked with, which each
+    // thread reads back as it set it itself. The first two functions, the mark's, are small enough to be copied into their
+    // callers: the code goes into each copy too. Hashes of the USA's and of Japan's program.
+    struct TextureFunction { uint64_t usa, japan; uint32_t words; std::vector<HostBefore> before; };
+    const std::vector<TextureFunction> texture_functions = {
+        // The mark set (before its store, r3 the mark), and an id marked (after its load into r0).
+        {0x493B926F297112BCull, 0x493B926F297112BCull, 7, {{0x14, "    rr7::texture_id_mark_set(r3);\n"}}},
+        {0xEC1C15E752E8B2CAull, 0xEC1C15E752E8B2CAull, 12, {{0x20, "    r0 = rr7::texture_id_mark();\n"}}},
+        // An entry put in its group (its id marked too), a group emptied, a group's nth entry.
+        {0x1BA4A3EF7BBEE479ull, 0x2050830FA6AA891Dull, 98, {{0x0, "    rr7::texture_groups_enter();\n"}, {0xD0, "    r0 = rr7::texture_id_mark();\n"},
+                     {0x128, "    rr7::texture_groups_leave();\n"}, {0x158, "    rr7::texture_groups_leave();\n"}}},
+        {0xDE894B3300EDDC8Aull, 0x5F6467FB96697ED6ull, 70, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x68, "    rr7::texture_groups_leave();\n"}}},
+        {0xC8CC04BF2B749B21ull, 0xC8CC04BF2B749B21ull, 30, {{0x0, "    rr7::texture_groups_enter();\n"}, {0x6C, "    rr7::texture_groups_leave();\n"}}},
+        // A cell taken, and given back if the table refuses the id: not across the table's insertion or the allocator.
+        {0xCD673AE22E671A0Dull, 0x648DA1EFC1DD097Dull, 90, {{0x20, "    rr7::texture_cells_enter();\n"}, {0x80, "    rr7::texture_cells_leave();\n"},
+                     {0xA0, "    rr7::texture_cells_enter();\n"}, {0xB4, "    rr7::texture_cells_leave();\n"}}},
+        // A texture freed: its cell looked for and given back; the way out at 0x11C is shared with ways that didn't go in.
+        {0xC265D3C21263F4C9ull, 0xC063341DA3183411ull, 102, {{0x94, "    rr7::texture_cells_enter();\n"}, {0xE0, "    rr7::texture_cells_leave();\n"},
+                     {0x11C, "    rr7::texture_cells_leave();\n"}, {0x188, "    rr7::texture_cells_leave();\n"}}},
+    };
+    constexpr const char* kTextureDeclarations =
+        "namespace rr7 {\nvoid texture_cells_enter();\nvoid texture_cells_leave();\nvoid texture_groups_enter();\nvoid texture_groups_leave();\n"
+        "void texture_id_mark_set(uint64_t);\nuint64_t texture_id_mark();\n}\n";
+    std::map<uint32_t, const TextureFunction*> texture_hooks;
+    for (const auto& [start, f] : cfg->functions())
+        for (const TextureFunction& t : texture_functions) {
+            if (t.words != f.words || f.end - f.start != f.words * 4) continue;
+            if (const uint64_t hash = code_hash(f); hash == t.usa || hash == t.japan) texture_hooks.emplace(start, &t);
+        }
+    // (All or none: a mark set for the thread but read from the game's global would be another one.)
+    if (texture_hooks.size() != texture_functions.size()) texture_hooks.clear();
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1192,6 +1225,14 @@ int cmd_lift(const Args& a) {
                 ++table_hooked;
                 break;
             }
+        const auto hook_textures = [&](uint32_t of, uint32_t at) {
+            const auto it = texture_hooks.find(of);
+            if (it == texture_hooks.end()) return;
+            for (const HostBefore& h : it->second->before) input.host_before.emplace_back(at + h.at, h.code);
+            input.declarations = kTextureDeclarations;
+        };
+        hook_textures(start, start);
+        for (const InlineCopy& copy : input.copies) hook_textures(copy.of, copy.at);
         if (!camera_shift) continue;
         input.rr7_camera_update = start == 0x000D038Cu + *camera_shift;
         for (const auto& load : kDistanceLoads) {
@@ -1297,6 +1338,8 @@ int cmd_lift(const Args& a) {
     std::println("functions run as the host's own: {}, {} more kept lifted for what their callers read", native_copies, native_dropped);
     std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
     std::println("the game's table of textures: {} of its 3 functions found, one thread at a time in them (ridgeracer7/src/resource_table.cpp)", table_hooked);
+    std::println("the game's lists of textures: {} of their {} functions found, one thread at a time in them (ridgeracer7/src/texture_lists.cpp)",
+                 texture_hooks.size(), texture_functions.size());
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

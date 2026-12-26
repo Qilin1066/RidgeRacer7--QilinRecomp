@@ -51,7 +51,8 @@ struct EffectsTable : std::unordered_map<uint32_t, RegisterEffects> {
 // kCopies up, past any code's.
 inline constexpr uint32_t kCopies = 0x80000000u;
 // The largest function copied so. A function that is lifted in a way of its own (native_copy, host_before,
-// rr7_distance_loads: main.cpp) must be larger, or its copies would be lifted plainly.
+// rr7_distance_loads: main.cpp) must be larger, or its copies would be lifted plainly (main.cpp puts host_before in the
+// copies of the two small ones it has).
 inline constexpr uint32_t kCopyWords = 24;
 struct InlineCopy {
     uint32_t call = 0;  // the bl (or b) it stands for, as an address of `insns`

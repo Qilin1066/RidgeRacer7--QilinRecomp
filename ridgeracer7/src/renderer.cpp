@@ -631,6 +631,7 @@ struct KeptRun : Watch {
     bool hashed = false;  // `hash` is its bytes': not where it was kept as it was first seen (keep_run)
     int32_t block = -1;  // its vertices' place, once kept (VertexKeep; -1: not kept)
     VkDeviceSize at = 0, size = 0;
+    uint32_t faults = 0;  // watch_faults when `checked`: a write since, in the same batch, has it hashed again
 };
 }  // namespace
 // An index list kept the same way: the list the GPU is given for an index array (of 16 or 32 bits, a strip's or fan's made
@@ -638,7 +639,6 @@ struct KeptRun : Watch {
 // memory, put in the host's order, rebased and written into the arena again every frame. The draw's gathering asks for it
 // (renderer_kept_indices), so that a list kept is not read at all.
 struct KeptIndices : KeptRun {
-    uint32_t faults = 0;  // watch_faults when `checked`: a write since, in the same batch, has it hashed again
     // Whether the list was found changed while gathering the draw now being drawn (it isn't hashed twice); how often it has
     // been found so in a row, and the batch before which such a list isn't looked at again.
     bool changed = false;
@@ -3237,7 +3237,7 @@ void drop_kept(Renderer& r, KeptRun& k) {
 // The run's bytes found as it holds them, in the batch being recorded (renderer_guest_written may undo that).
 void mark_kept(Renderer& r, KeptRun& k) {
     if (r.kept_batch != r.flushes) r.kept_now.clear(), r.kept_batch = r.flushes;
-    k.checked = r.flushes;
+    k.checked = r.flushes, k.faults = k.watch_faults.load(std::memory_order_relaxed);
     r.kept_now.push_back(&k);
     r.checked_pages.mark(r.flushes, k.address, k.bytes);
 }
@@ -3333,7 +3333,9 @@ const KeptPlace* keep_run(Renderer& r, const VertexJobs::Job& job, uint32_t addr
     KeptRun& k = *found;
     now.used = k.used = r.flushes;
     const bool watched = k.watched.load(std::memory_order_acquire);
-    if (k.block >= 0 && (k.checked == r.flushes || watched)) {
+    // (Looked at in this batch counts only with no write found since: the game may write there again once get is past the draws
+    // before, which ends no batch.)
+    if (k.block >= 0 && (watched || (k.checked == r.flushes && k.faults == k.watch_faults.load(std::memory_order_relaxed)))) {
         // (Not among those renderer_guest_written goes through, if watched: a write there by the RSX itself faults as any.)
         now.place = {r.vertex_keep.buffer(k.block), k.at, bytes};
         if (watched) now.unwatched = unwatched;
@@ -3420,7 +3422,6 @@ const KeptList* keep_list(Renderer& r, const Draw& d, const Assembly& assembly, 
         return nullptr;
     }
     mark_kept(r, k);
-    k.faults = k.watch_faults.load(std::memory_order_relaxed);
     k.block = place->block, k.at = place->at, k.size = size;
     k.lowest = d.first, k.vertices = d.count, k.restarts = d.restarts, k.assembly = assembly, k.count = static_cast<uint32_t>(list.size());
     const auto write = [&](uint8_t* out) {
@@ -3534,7 +3535,7 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
             return false;
         }
         k.changes = 0;
-        if (r.recording) mark_kept(r, k), k.faults = k.watch_faults.load(std::memory_order_relaxed);
+        if (r.recording) mark_kept(r, k);
     }
     const KeptList* const list = give_list(r, k);
     if (watched) {

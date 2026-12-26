@@ -52,12 +52,12 @@ public final class WorkService extends Service {
     // be an hour's build. (Android drops it where notifications aren't allowed.)
     static void done(Context app, String title, String what) {
         NotificationManager notifications = app.getSystemService(NotificationManager.class);
-        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, "Finished", NotificationManager.IMPORTANCE_DEFAULT));
+        notifications.createNotificationChannel(new NotificationChannel(DONE_CHANNEL, Say.it(app, "Finished"), NotificationManager.IMPORTANCE_DEFAULT));
         notifications.notify(DONE, new Notification.Builder(app, DONE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
-            .setContentTitle(title)
-            .setContentText(what)
-            .setStyle(new Notification.BigTextStyle().bigText(what))
+            .setContentTitle(Say.it(app, title))
+            .setContentText(Say.it(app, what))
+            .setStyle(new Notification.BigTextStyle().bigText(Say.it(app, what)))
             .setContentIntent(open(app))
             .setAutoCancel(true)
             .build());
@@ -72,7 +72,7 @@ public final class WorkService extends Service {
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         running = this;
         NotificationManager manager = getSystemService(NotificationManager.class);
-        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "Copying and building", NotificationManager.IMPORTANCE_LOW));
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, Say.it(this, "Copying and building"), NotificationManager.IMPORTANCE_LOW));
         startForeground(NOTIFICATION, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
         if (!wanted) {
             end();
@@ -89,7 +89,7 @@ public final class WorkService extends Service {
         return new Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(getString(R.string.app_name))
-            .setContentText(text.isEmpty() ? "Working…" : text)
+            .setContentText(Say.it(this, text.isEmpty() ? "Working…" : text))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open(this))

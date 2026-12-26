@@ -4,6 +4,10 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
+
 ### Changed
 
 - Phones and tablets: play without a controller. Touch the screen and the race's controls are drawn on it: gas and brake, held as far as you like, nitro, the gears, the steering under the other thumb, and the buttons for the menus. They follow the controller configuration you choose in the game. Their size, how solid they are, a left-handed layout and turning them off are in the settings menu, which a finger now scrolls and presses.

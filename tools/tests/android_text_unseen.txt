@@ -1,0 +1,29 @@
+# android_text_test.py: texts of the Android app that no player reads in the app: the logs' and reports', the self-test's,
+# names, and faults of the app's own kit.
+qilin copy 1\\t
+Invalid path in the compiler kit.
+ at a time (
+ kept from an earlier build)\n
+: its compiler was ended for want of memory; again on its own\n
+Self-test compiler version
+Self-test recompiler
+The self-test linked an empty library.
+Preparing the game on this device\n
+Could not make the game runtime read-only.
+The runtime was installed, but temporary build files could not be removed: 
+This system has no SHA-256.
+ was ended by Android for want of memory: started again\n
+Android doesn't say how the game ended
+Android 13+ · ARM64 · Vulkan 1.3
+Ridge Racer 7 saves.zip
+Starting the compiler self-test…
+SELFTEST OK\n
+SELFTEST FAILED: 
+Ridge Racer 7 QilinRecomp 
+stopped: RR7_SECONDS's 
+EIO (
+ENODEV (
+ENXIO (
+ENOTCONN (
+quota exceeded
+Cannot start the foreground service

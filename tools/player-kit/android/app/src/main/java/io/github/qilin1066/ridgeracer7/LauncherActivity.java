@@ -85,22 +85,22 @@ public final class LauncherActivity extends Activity {
         int pad = Math.round(20 * getResources().getDisplayMetrics().density);
         view.setPadding(pad, pad, pad, pad);
         TextView name = new TextView(this);
-        name.setText(title()); name.setTextSize(28);
+        name.setText(Say.it(this, title())); name.setTextSize(28);
         name.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(name);
         TextView notice = new TextView(this);
-        notice.setText("Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3");
+        notice.setText(Say.it(this, "Experimental Android build\nAndroid 13+ · ARM64 · Vulkan 1.3"));
         notice.setTextSize(14); notice.setPadding(0, 8, 0, pad); view.addView(notice);
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
-        instruction.setText("Choose your own disc folder. Keep your decrypted EBOOT.elf in PS3_GAME/USRDIR "
-            + "and the fonts from your PS3's system software in dev_flash/data/font.");
+        instruction.setText(Say.it(this, "Choose your own disc folder. Keep your decrypted EBOOT.elf in PS3_GAME/USRDIR "
+            + "and the fonts from your PS3's system software in dev_flash/data/font."));
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
         choose.setOnClickListener(v -> {
             if (workStatus == null) pick(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), IMPORT);
         });
-        play = new Button(this); play.setText("Play"); play.setAllCaps(false); view.addView(play);
+        play = new Button(this); play.setText(Say.it(this, "Play")); play.setAllCaps(false); view.addView(play);
         play.setOnClickListener(v -> {
             if (workStatus != null) return;
             File disc = gameFolder(this);
@@ -114,24 +114,24 @@ public final class LauncherActivity extends Activity {
                 startGame(disc, 80);
             } else buildGame(false);
         });
-        stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
+        stop = new Button(this); stop.setText(Say.it(this, "Stop")); stop.setAllCaps(false); view.addView(stop);
         stop.setOnClickListener(v -> stopWork());
         Button help = new Button(this);
-        help.setText("Setup help");
+        help.setText(Say.it(this, "Setup help"));
         view.addView(help);
         help.setOnClickListener(v -> message("Playing Ridge Racer 7",
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
             + "dev_flash fonts. Import that folder here. Play it by touch or with a game controller."));
-        log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
+        log = new Button(this); log.setText(Say.it(this, "Save troubleshooting log")); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> chooseLog());
-        backUp = new Button(this); backUp.setText("Back up saves"); backUp.setAllCaps(false); view.addView(backUp);
+        backUp = new Button(this); backUp.setText(Say.it(this, "Back up saves")); backUp.setAllCaps(false); view.addView(backUp);
         backUp.setOnClickListener(v -> {
             if (workStatus != null) return;
             if (!SaveBackup.exists(SaveBackup.home(getFilesDir()))) { message("No saves yet", "The game hasn't saved anything on this device."); return; }
             pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE)
                 .putExtra(Intent.EXTRA_TITLE, "Ridge Racer 7 saves.zip"), BACK_UP);
         });
-        restore = new Button(this); restore.setText("Restore saves"); restore.setAllCaps(false); view.addView(restore);
+        restore = new Button(this); restore.setText(Say.it(this, "Restore saves")); restore.setAllCaps(false); view.addView(restore);
         restore.setOnClickListener(v -> {
             if (workStatus != null) return;
             if (gameRunning()) { message("The game is running", "Leave the game first, then restore your saves."); return; }
@@ -139,17 +139,17 @@ public final class LauncherActivity extends Activity {
         });
         // The disc's copy and the build take gigabytes; and a build that is there and won't start had no way out but clearing
         // the app's storage, the saves with it (the same disc chosen again builds nothing new).
-        remove = new Button(this); remove.setText("Remove or rebuild the game…"); remove.setAllCaps(false); view.addView(remove);
+        remove = new Button(this); remove.setText(Say.it(this, "Remove or rebuild the game…")); remove.setAllCaps(false); view.addView(remove);
         remove.setOnClickListener(v -> {
             if (workStatus != null) return;
             if (gameRunning()) { message("The game is running", "Leave the game first."); return; }
-            AlertDialog.Builder ask = new AlertDialog.Builder(this).setTitle("Remove or rebuild the game?")
-                .setMessage("Remove takes the copy of your disc and the built game off this device. Your saves are kept: choose the "
+            AlertDialog.Builder ask = new AlertDialog.Builder(this).setTitle(Say.it(this, "Remove or rebuild the game?"))
+                .setMessage(Say.it(this, "Remove takes the copy of your disc and the built game off this device. Your saves are kept: choose the "
                     + "disc folder again to play on.\n\nRebuild keeps the copy of your disc and builds the game again from the "
-                    + "beginning, for a game that doesn't start.")
-                .setPositiveButton("Remove", (dialog, which) -> removeGame()).setNegativeButton("Cancel", null);
+                    + "beginning, for a game that doesn't start."))
+                .setPositiveButton(Say.it(this, "Remove"), (dialog, which) -> removeGame()).setNegativeButton(Say.it(this, "Cancel"), null);
             if (VulkanSupport.enough(vulkanVersion()) && DiscImport.complete(gameFolder(this).toPath()))
-                ask.setNeutralButton("Rebuild", (dialog, which) -> buildGame(true));
+                ask.setNeutralButton(Say.it(this, "Rebuild"), (dialog, which) -> buildGame(true));
             ask.show();
         });
         ScrollView scroll = new ScrollView(this);
@@ -200,7 +200,7 @@ public final class LauncherActivity extends Activity {
         if (workStatus != null) return;
         play.setEnabled(false);
         if (looks > 0 && gameRunning()) {
-            status.setText("The last game is still ending…");
+            status.setText(Say.it(this, "The last game is still ending…"));
             waiting = () -> startGame(disc, looks - 1);
             play.postDelayed(waiting, 100);
             return;
@@ -342,21 +342,21 @@ public final class LauncherActivity extends Activity {
         List<String> labels = new ArrayList<>();
         if (logFile(EXPORT_GAME_LOG).isFile()) {
             requests.add(EXPORT_GAME_LOG);
-            labels.add("Latest game session");
+            labels.add(Say.it(this, "Latest game session"));
         }
         if (logFile(EXPORT_PREVIOUS_GAME_LOG).isFile()) {
             requests.add(EXPORT_PREVIOUS_GAME_LOG);
-            labels.add("Previous game session");
+            labels.add(Say.it(this, "Previous game session"));
         }
         if (logFile(EXPORT_BUILD_LOG).isFile()) {
             requests.add(EXPORT_BUILD_LOG);
-            labels.add("On-device build");
+            labels.add(Say.it(this, "On-device build"));
         }
         if (requests.isEmpty()) {
             message("No troubleshooting log yet", "Build or start the game first.");
             return;
         }
-        new AlertDialog.Builder(this).setTitle("Save troubleshooting log")
+        new AlertDialog.Builder(this).setTitle(Say.it(this, "Save troubleshooting log"))
             .setItems(labels.toArray(new String[0]), (dialog, which) -> {
                 int request = requests.get(which);
                 pick(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
@@ -387,9 +387,9 @@ public final class LauncherActivity extends Activity {
         remove.setEnabled(workStatus == null);
         stop.setVisibility(worker != null ? android.view.View.VISIBLE : android.view.View.GONE);
         if (workStatus != null) {
-            choose.setText("Choose game folder");
+            choose.setText(Say.it(this, "Choose game folder"));
             play.setEnabled(false);
-            status.setText(workStatus);
+            status.setText(Say.it(this, workStatus));
             return;
         }
         int vulkan = vulkanVersion();
@@ -398,16 +398,16 @@ public final class LauncherActivity extends Activity {
         boolean imported = DiscImport.complete(disc.toPath());
         boolean ready = imported && DeviceBuild.ready(this, disc), away = !imported && storageAway();
         if (away) choose.setEnabled(false);
-        status.setText(resultStatus != null ? resultStatus : !supported ? VulkanSupport.status(vulkan)
+        status.setText(Say.it(this, resultStatus != null ? resultStatus : !supported ? VulkanSupport.status(vulkan)
             : ready && gameStopped ? "The game stopped unexpectedly. Save the latest game session log for details."
-            : ready ? "Ready to play" : imported ? "Ready to build on this device" : away ? STORAGE_AWAY : "Choose your disc folder to get started");
-        choose.setText(imported ? "Change game folder" : "Choose game folder");
-        play.setText(ready ? "Play" : "Build game");
+            : ready ? "Ready to play" : imported ? "Ready to build on this device" : away ? STORAGE_AWAY : "Choose your disc folder to get started"));
+        choose.setText(Say.it(this, imported ? "Change game folder" : "Choose game folder"));
+        play.setText(Say.it(this, ready ? "Play" : "Build game"));
         play.setEnabled(supported && imported);
         Path copy = discDestination(this).toPath();
         boolean begun = CopyMarks.from(DiscImport.marks(copy), DiscImport.importing(copy)) != null;
         if (!imported && !away && begun && supported && resultStatus == null)
-            status.setText("Part of your disc is copied: choose the same folder again to go on");
+            status.setText(Say.it(this, "Part of your disc is copied: choose the same folder again to go on"));
         remove.setVisibility(discs(this).stream().anyMatch(DiscImport::anything) ? android.view.View.VISIBLE : android.view.View.GONE);
     }
     private void removeGame() {
@@ -468,7 +468,7 @@ public final class LauncherActivity extends Activity {
     }
     private void message(String title, String text) {
         if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
+        new AlertDialog.Builder(this).setTitle(Say.it(this, title)).setMessage(Say.it(this, text)).setPositiveButton("OK", null).show();
     }
     private boolean gameRunning() {
         List<ActivityManager.RunningAppProcessInfo> all = getSystemService(ActivityManager.class).getRunningAppProcesses();

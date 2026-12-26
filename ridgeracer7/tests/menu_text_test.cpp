@@ -213,7 +213,7 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     // What of the menus' texts nobody reads on screen: files' names, ImGui's names, a report's text (it
     // stays English).
     const std::set<std::string_view> unseen = {
-        "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
+        "SELECT", "START", "The ", "file://", "screenshots", "captures", "capture-", "save-history", "dev_hdd0", "pages", "bindings", ".tar", ".png", ").png", "/frame_", "/ridgeracer7.ini",
         "/ridgeracer7.log", "ridgeracer7.log", "/info.txt", "Ridge Racer 7 ", "Ridge Racer 7 QilinRecomp ", "unknown", "unknown time", "%d ms",
         "off", "native", "quality", "balanced", "performance", "auto", "edges", "middle", "stretched", "original", "custom", "cross", "circle",
         "\nSystem: ", "\nGraphics: ", "Window: ", ", full screen, ", " Hz\nSettings not at their defaults:\n", "graphics device: ", "render resolution: ",

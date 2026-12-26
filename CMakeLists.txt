@@ -869,6 +869,13 @@ target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)
 set_tests_properties(ridgeracer7_settings_test PROPERTIES TIMEOUT 60)
+# The controls on a phone's screen and the menu under a finger: no window needed.
+add_executable(ridgeracer7_touch_test ridgeracer7/tests/touch_test.cpp ridgeracer7/src/settings.cpp ridgeracer7/src/pause.cpp
+               ridgeracer7/src/kernel_sched.cpp host/src/cache_file.cpp)
+target_include_directories(ridgeracer7_touch_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
+target_link_libraries(ridgeracer7_touch_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
+add_test(NAME ridgeracer7_touch_test COMMAND ridgeracer7_touch_test)
+set_tests_properties(ridgeracer7_touch_test PROPERTIES TIMEOUT 60)
 # The settings menu in its languages: every text has its phrase (menu_text.hpp), and every page fits a
 # computer's window and, drawn as a phone or tablet has it, theirs. No window and no graphics card.
 if(NOT QILIN_IOS AND NOT ANDROID)

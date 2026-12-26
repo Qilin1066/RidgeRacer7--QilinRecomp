@@ -113,6 +113,7 @@ int main() {
     changed.gpu = "NVIDIA GeForce RTX 4070";
     changed.performance_overlay = true;
     changed.stick_deadzone = 10;
+    changed.touch = TouchMode::always, changed.touch_size = 120, changed.touch_opacity = 45, changed.touch_left_handed = true;
     changed.volume = 35, changed.mute_unfocused = true, changed.sound_device = "Speakers (Realtek(R) Audio)";
     changed.language = "japanese";
     changed.enter_button = "circle";
@@ -138,6 +139,7 @@ int main() {
     check(!back.vsync && !back.low_latency && !back.match_refresh && back.variable_refresh && back.gpu == "NVIDIA GeForce RTX 4070" && back.performance_overlay,
           "vsync, the refresh, the device, the frame times");
     check(back.hud == "stretched" && back.hud_placement == "custom" && back.hud_inset_x == 12 && back.hud_inset_y == 25, "the HUD's place");
+    check(back.touch == TouchMode::always && back.touch_size == 120 && back.touch_opacity == 45 && back.touch_left_handed, "the controls on the screen");
     check(back.stick_deadzone == 10, "the sticks' dead zone");
     check(back.volume == 35 && back.mute_unfocused && back.sound_device == "Speakers (Realtek(R) Audio)", "the sound");
     check(back.controls[kCtlR3].empty() && back.controls[kCtlCross].size() == 2, "the controls");

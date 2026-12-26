@@ -99,6 +99,10 @@ inline constexpr unsigned kSoundExtraMost = 100;
 // [display] menu_language's names (menu_text.hpp's languages).
 inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
 
+// The controls drawn on the screen for fingers: by themselves on a phone or tablet once it is touched with no controller
+// connected, always, or not at all.
+enum class TouchMode : uint8_t { automatic, always, off };
+
 struct Settings {
     // The settings file wasn't there: a first start (the menu's hint is shown on one). Not kept in the file.
     bool first_start = false;
@@ -169,6 +173,11 @@ struct Settings {
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     std::array<std::vector<Binding>, kControlCount> controls;
+    // The controls drawn on the screen for fingers (touch_controls.hpp).
+    static constexpr unsigned kTouchSizeLeast = 50, kTouchSizeMost = 150, kTouchOpacityLeast = 10;
+    TouchMode touch = TouchMode::automatic;
+    unsigned touch_size = 100, touch_opacity = 60;  // percent: its size, and how solid it is
+    bool touch_left_handed = false;                 // steered on the right
     // [console]: what the game reads as the console's own settings (from the next start)
     std::string language = "english";  // one of kLanguages' names
     std::string enter_button = "cross";  // cross or circle
@@ -265,6 +274,10 @@ struct HostInput {
     // configuration `game_config` (1 to 5, A to E; 0: not known, taken as A), whichever those are.
     float gas = 0, brake = 0;
     int game_config = 0;
+    // The controls on the screen (touch_controls.hpp): the controls held (bit c: Control c), and the configuration's own
+    // buttons for the nitrous, two of them at once, and the gears.
+    uint32_t controls = 0;
+    bool nitrous = false, nitrous2 = false, gear_down = false, gear_up = false;
 };
 // The DualShock 3 as the game reads it (pad.cpp's PadState). A control bound
 // to a trigger (pad:LT, pad:RT) is held from a sixteenth of its pull and

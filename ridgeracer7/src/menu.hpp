@@ -31,12 +31,18 @@
 #include "qilin/host/menu_shortcut.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
+#include "menu_touch.hpp"
+#include "touch_controls.hpp"
 
 // A phone or tablet: the menu without what only a computer has (a window, screens to choose, F keys).
 // Defined by hand too, to draw that menu in a test (menu_layout_test.cpp).
 #if (defined(QILIN_IOS) || defined(__ANDROID__)) && !defined(QILIN_MENU_HANDHELD)
 #define QILIN_MENU_HANDHELD 1
 #endif
+
+struct ImDrawList;
+struct ImFont;
+union SDL_Event;
 
 namespace rr7 {
 
@@ -70,6 +76,8 @@ public:
     void notify(const std::string& text, uint64_t ms = 20000);
     // Whether the controls changed since the last call (the main loop's table of them is rebuilt).
     bool take_controls_changed();
+    // What the fingers on the controls drawn on the screen press (main.cpp adds it to the controller's).
+    TouchState touch_state() const { return open_ || opening_ ? TouchState{} : touch_.state(); }
     // F9's capture for a report (captures/capture-<date>-<time>.tar in the data folder: the next frames as PNG, the log,
     // the settings and what the program knows of the machine). `source` gives the game's last picture (RGBA8, its size)
     // or false when there is none yet; the main loop calls frame_shown() after each new one is shown.
@@ -100,6 +108,16 @@ private:
     void finish_capture();
     void draw_frame_times();
     void bind(const Binding& b);
+    // Fingers: the controller drawn on the screen (touch_controls.hpp), and the menu itself (menu_touch.hpp).
+    bool finger(const SDL_Event& e);
+    bool controller_connected() const;
+    void place_touch();         // the layout for the window as it is now
+    bool update_touch();        // once a picture: whether any of it shows
+    void menu_finger_input();   // the menu's finger to ImGui, before its frame
+    void menu_finger_scroll();  // and what it scrolls, in it
+    void draw_touch(ImDrawList* to, const TouchLayout& l, bool whole) const;
+    void touch_settings();
+    bool small_button(const char* label) const;  // a table's; larger where a finger works the menu
 
     qilin::host::Display& display_;
     Settings& s_;
@@ -135,6 +153,31 @@ private:
     bool save_copies_read_ = false;
     std::string restore_note_, data_note_;
     bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
+    struct TouchPicture {  // what the controls look like: drawn again only as it changes
+        TouchLayout layout;
+        TouchControls::Show show = TouchControls::Show::None;
+        TouchControls::Stick stick;
+        uint32_t pressed = 0;
+        uint32_t pad = 0;
+        float brake = 0, gas = 0;
+        unsigned opacity = 0;
+        bool operator==(const TouchPicture&) const = default;
+    };
+    TouchControls touch_;
+    TouchPicture touch_drawn_;
+    ImFont* touch_font_ = nullptr;  // sharp at any size
+    MenuTouch menu_touch_;
+    MenuTouch::Step menu_step_;
+    unsigned scroll_window_ = 0;    // the ImGui window the finger scrolls (its id; 0: none yet)
+#if defined(QILIN_MENU_HANDHELD)
+    const bool touch_device_ = true;
+#else
+    const bool touch_device_ = false;
+#endif
+    bool touch_last_ = false;       // the player's last input was a finger's
+    bool finger_menu_ = false;      // the menu was opened by one: laid out for fingers until it closes
+    bool finger_sized_ = false;     // the style is
+    uint64_t touch_try_until_ = 0;  // the controls shown over the menu while their settings change
     std::string note_;           // said under the table (what moved where)
     // What the file worker's jobs have to say (a failed save, where a capture went), shown by tick().
     struct Mailbox {

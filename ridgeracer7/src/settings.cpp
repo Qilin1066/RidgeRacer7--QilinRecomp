@@ -278,21 +278,20 @@ std::string driving_help(const Settings& s, int game_config, const KeyLabel& key
 }
 
 std::string start_hint(const Settings& s, int game_config, const KeyLabel& key_label) {
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+    (void)s, (void)game_config, (void)key_label;  // (what is pressed there is drawn on the screen)
+    return "Touch the screen for the controls; the cog at the top opens the settings (controller: Back + Start)";
+#else
     const GameLayout& g = layout_of(game_config);
     const auto key = [&](Control c) {
         const std::string keys = inputs_for(s, c, false, key_label);
         return button_name(c) + " (" + (keys == "no key" ? keys : "key " + keys) + ")";
     };
-#if defined(__ANDROID__)
-    constexpr const char* kMenu = "Back (controller: Back + Start)";
-#elif defined(QILIN_IOS)
-    constexpr const char* kMenu = "Controller: Back + Start (keyboard: F1 or Esc)";
-#else
     constexpr const char* kMenu = "F1 or Esc (controller: Back + Start)";
-#endif
     return std::string(kMenu) + ": settings.\nAccelerate: " + key(g.accelerate) + ", brake: " + key(g.brake) +
            (game_config >= 1 && game_config <= 5 ? std::string(" (the game's controller configuration ") + letter_of(game_config) + ")"
                                                  : std::string(" (a new save's configuration A; the game's Options, Controller changes it)"));
+#endif
 }
 
 Settings default_settings() {
@@ -488,7 +487,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (eq == std::string::npos) return fail("expected name = value");
         const std::string name = lower(trim(line.substr(0, eq)));
         // (stick_deadzone and pause_on_disconnect too, the settings of [controls] that aren't controls: set twice, the last one was taken unsaid.)
-        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect")) {
+        if (!section.empty() && section != "?" && (section != "controls" || name == "stick_deadzone" || name == "pause_on_disconnect" || name.starts_with("touch_"))) {
             setting = section + "." + name;
             if (scalar_seen.contains(setting)) return fail("'" + name + "' is set twice");
         }
@@ -675,6 +674,16 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             return true;
         }
         if (name == "pause_on_disconnect") return boolean(s.pause_on_disconnect);
+        if (name == "touch_controls") {
+            if (v == "auto") s.touch = TouchMode::automatic;
+            else if (v == "always") s.touch = TouchMode::always;
+            else if (v == "off") s.touch = TouchMode::off;
+            else return fail("touch_controls is auto, always or off");
+            return true;
+        }
+        if (name == "touch_size") return number(s.touch_size, Settings::kTouchSizeLeast, Settings::kTouchSizeMost);
+        if (name == "touch_opacity") return number(s.touch_opacity, Settings::kTouchOpacityLeast, 100);
+        if (name == "touch_left_handed") return boolean(s.touch_left_handed);
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
         if (c == kControlCount)
@@ -850,6 +859,13 @@ std::string settings_text(const Settings& s) {
         "stick_deadzone = " + std::to_string(s.stick_deadzone) + "\n"
         "# pause_on_disconnect: the settings menu opens, pausing the game, when a controller is unplugged or its battery ends.\n"
         "pause_on_disconnect = " + b(s.pause_on_disconnect) + "\n"
+        "# The controls drawn on the screen for fingers: auto (on a phone or tablet, once it is touched with no\n"
+        "# controller connected), always, or off. Their size, 50 to 150 percent, how solid they are, 10 to 100\n"
+        "# percent, and whether the car is steered on the right.\n"
+        "touch_controls = " + (s.touch == TouchMode::always ? "always" : s.touch == TouchMode::off ? "off" : "auto") + "\n"
+        "touch_size = " + std::to_string(s.touch_size) + "\n"
+        "touch_opacity = " + std::to_string(s.touch_opacity) + "\n"
+        "touch_left_handed = " + b(s.touch_left_handed) + "\n"
         "# The DualShock 3. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
@@ -1190,6 +1206,9 @@ PadState compose(const ControlTable& t, const HostInput& in) {
     const float gas = trigger(in.gas), brake = trigger(in.brake);
     // How far each control is pressed, 0 to 1.
     const auto amount = [&](unsigned c) {
+        const auto is = [&](Control k) { return c == static_cast<unsigned>(k); };
+        if (((in.controls >> c) & 1u) || (in.nitrous && is(layout.nitrous1)) || (in.nitrous2 && is(layout.nitrous2)) ||
+            (in.gear_up && is(layout.upshift)) || (in.gear_down && is(layout.downshift))) return 1.0f;
         const float pedal = c == static_cast<unsigned>(layout.accelerate) ? gas : c == static_cast<unsigned>(layout.brake) ? brake : 0.0f;
         return std::max(pedal, bound(c));
     };

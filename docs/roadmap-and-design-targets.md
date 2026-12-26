@@ -96,7 +96,6 @@ Everything is kept in `ridgeracer7.ini` in the game's data folder, `qilin/ridger
 Things the sister ports have or plan and this one doesn't yet, with what each takes:
 
 - **Going on after the graphics card is lost** (a driver update or reset): the game stops with a message now. It takes making the device, the swapchain, every surface, texture and pipeline again, and writing back what only the card held. AV-Flipper's is the model.
-- **Touch controls** on Android and the iPad: a drawn pad with the pressure of R2 and L2, places the player can move, and its own page in the menu. It needs trying on a phone.
 - **The menu, and the Android app's screens, in the player's language:** every text of the menu through one table, with fonts for Japanese. The launcher has five languages already.
 - **At most 30 frames a second while a phone is hot:** Android's thermal status read by the app, and a decision on the game's 60 Hz clock, which 30 shown frames must not slow.
 - **Brightness, contrast, gamma, saturation, an aid for colour blindness, night mode, mono sound and balance:** a last pass over the picture and a step in the mixer. The settings' names should be the sister ports'.

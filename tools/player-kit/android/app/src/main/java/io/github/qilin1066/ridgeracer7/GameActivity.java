@@ -5,6 +5,7 @@ import android.hardware.display.DisplayManager;
 import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceHolder;
+import java.util.List;
 import org.libsdl.app.SDLActivity;
 
 public final class GameActivity extends SDLActivity {
@@ -30,6 +31,9 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         if (!stale) {
+            // The edges are the thumbs' too, not the system's gestures'.
+            getWindow().getDecorView().addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) ->
+                view.setSystemGestureExclusionRects(List.of(new Rect(0, 0, right - left, bottom - top))));
             followPictureRate();
             return;
         }

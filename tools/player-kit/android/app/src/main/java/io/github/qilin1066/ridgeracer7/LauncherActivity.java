@@ -121,7 +121,7 @@ public final class LauncherActivity extends Activity {
         view.addView(help);
         help.setOnClickListener(v -> message("Playing Ridge Racer 7",
             "Prepare your disc folder as described in the project's README, including your EBOOT.elf and "
-            + "dev_flash fonts. Import that folder here and connect a game controller to play."));
+            + "dev_flash fonts. Import that folder here. Play it by touch or with a game controller."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> chooseLog());
         backUp = new Button(this); backUp.setText("Back up saves"); backUp.setAllCaps(false); view.addView(backUp);

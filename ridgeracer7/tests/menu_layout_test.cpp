@@ -75,6 +75,7 @@ struct MenuLayoutTest {
 
     void run(const Screen& screen, unsigned language) {
         Settings s = default_settings();
+        s.touch = TouchMode::always;
         s.menu_language = language;
         qilin::host::Display display({});
         std::mutex queue;
@@ -87,6 +88,10 @@ struct MenuLayoutTest {
         io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
         io.DisplaySize = ImVec2(screen.w, screen.h);
         ImGuiStyle& style = ::ImGui::GetStyle();
+#if defined(QILIN_MENU_HANDHELD)
+        menu.finger_menu_ = true;
+        room_for_fingers(style);
+#endif
         style.FontScaleMain = 1.25f, style.FontScaleDpi = screen.dpi;
         style.ScaleAllSizes(1.25f * screen.dpi);
         menu.open_ = menu.save_copies_read_ = true;

@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- Phones and tablets: play without a controller. Touch the screen and the race's controls are drawn on it: gas and brake, held as far as you like, nitro, the gears, the steering under the other thumb, and the buttons for the menus. They follow the controller configuration you choose in the game. Their size, how solid they are, a left-handed layout and turning them off are in the settings menu, which a finger now scrolls and presses.
 - The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
 - Long texts and buttons in the settings menu stay inside the window, on small screens too.
 - Phones and tablets: the settings menu leaves out what only a computer has (refresh rate modes, function keys, muting for another window).

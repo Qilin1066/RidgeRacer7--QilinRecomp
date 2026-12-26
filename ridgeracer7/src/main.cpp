@@ -218,7 +218,8 @@ std::filesystem::path starting_file(const std::filesystem::path& folder) { retur
 
 // The controller from the window's gamepad and the keyboard, through the settings' bindings (settings.hpp). `pressed` adds
 // buttons a test asks for (RR7_PRESS).
-rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed) {
+rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTable& controls, const rr7::PadState& pressed,
+                       const rr7::TouchState& touch) {
     rr7::HostInput in;
     in.buttons = display.buttons();
     const auto keyboard = display.keyboard_state();
@@ -228,6 +229,7 @@ rr7::PadState read_pad(const qilin::host::Display& display, const rr7::ControlTa
     display.triggers(in.left_trigger, in.right_trigger);
     display.pedals(in.gas, in.brake);
     in.game_config = rr7::game_controller_config();
+    rr7::touch_input(in, touch);
     rr7::PadState pad = rr7::compose(controls, in);
     if (pressed.digital1 || pressed.digital2) {
         pad.digital1 |= pressed.digital1, pad.digital2 |= pressed.digital2;
@@ -1078,7 +1080,7 @@ int main(int argc, char** argv) {
                     if (p.pressure >= 0) pressed.pressure[p.pressure] = 255;
                 }
             // The menu's input does not reach the game.
-            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed);
+            const rr7::PadState current = quiet || menu.is_open() ? pressed : read_pad(display, controls, pressed, menu.touch_state());
             if (current != published_pad) {
                 rr7::set_pad_state(current);
                 published_pad = current;

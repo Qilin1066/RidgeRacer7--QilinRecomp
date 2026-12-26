@@ -10,6 +10,7 @@
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_vulkan.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <chrono>
@@ -125,6 +126,15 @@ void name_field(const char* label, std::string& value, size_t most) {
     }
 }
 
+// Rows a finger can hit.
+void room_for_fingers(ImGuiStyle& style) {
+    style.FramePadding = ImVec2(9, 10);
+    style.ItemSpacing = ImVec2(9, 8);
+    style.TouchExtraPadding = ImVec2(4, 4);
+    style.GrabMinSize = 26;
+    style.ScrollbarSize = 18;
+}
+
 // The scale of the display the window is on.
 float window_scale(SDL_Window* window) {
     float dpi = SDL_GetWindowDisplayScale(window);
@@ -235,10 +245,12 @@ Menu::~Menu() {
 void Menu::follow_scale() {
     const float dpi = window_scale(static_cast<SDL_Window*>(display_.sdl_window()));
     const unsigned zoom = std::clamp(s_.menu_scale, kMenuScaleMin, kMenuScaleMax);
-    if (dpi == scaled_dpi_ && zoom == scaled_for_) return;
-    scaled_dpi_ = dpi, scaled_for_ = zoom;
+    const bool fingers = open_ && finger_menu_;
+    if (dpi == scaled_dpi_ && zoom == scaled_for_ && fingers == finger_sized_) return;
+    scaled_dpi_ = dpi, scaled_for_ = zoom, finger_sized_ = fingers;
     ImGuiStyle style;  // (a new one: ScaleAllSizes multiplies what is there)
     ImGui::StyleColorsDark(&style);
+    if (fingers) room_for_fingers(style);
     style.FontScaleMain = 1.25f * static_cast<float>(zoom) / 100.0f;
     style.FontScaleDpi = dpi;
     style.ScaleAllSizes(style.FontScaleMain * dpi);
@@ -309,6 +321,27 @@ void Menu::pause_for(const std::string& why) {
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    switch (e.type) {
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED: return finger(e);
+        // (SDL gives a finger as the mouse too: it would press everything twice.)
+        case SDL_EVENT_MOUSE_MOTION:
+            if (e.motion.which == SDL_TOUCH_MOUSEID) return true;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.which == SDL_TOUCH_MOUSEID) return true;
+            break;
+        case SDL_EVENT_KEY_DOWN:
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN: touch_last_ = false; break;
+        default: break;
+    }
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+        touch_.release();
+        menu_touch_.cancel();
+    }
     if (e.type == SDL_EVENT_LOCALE_CHANGED && s_.menu_language == 0) qilin::text::choose_language(0);
     if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) menu_shortcut_.clear();
     // A control waiting for its press takes none made in another program (a controller's come here whichever window has the
@@ -416,14 +449,249 @@ void Menu::toggle() {
         close();
         return;
     }
+    touch_.release();
     opening_ = true;
     opening_since_ = SDL_GetTicks();
     request_pause(true);  // the game's frames, vertical blanks and sound stop at their next; tick() opens then
 }
 
+bool Menu::controller_connected() const { return SDL_HasGamepad() || display_.has_wheel(); }
+
+void Menu::place_touch() {
+    auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
+    SDL_Rect safe{};
+    if (!SDL_GetWindowSafeArea(window, &safe) || safe.w <= 0 || safe.h <= 0) safe = {0, 0, width, height};
+    touch_.place(touch_layout({float(safe.x), float(safe.y), float(safe.w), float(safe.h)}, window_scale(window), s_.touch_size, s_.touch_left_handed));
+}
+
+bool Menu::update_touch() {
+    if (touch_device_ || s_.touch == TouchMode::always || touch_.show() != TouchControls::Show::None) {
+        place_touch();
+        touch_.update(s_.touch, touch_device_, controller_connected(), SDL_GetTicks());
+    }
+    return touch_.show() != TouchControls::Show::None;
+}
+
+bool Menu::finger(const SDL_Event& e) {
+    // (A mouse as a finger, which SDL makes on phones; a laptop's touchpad; a pen, which is the mouse too.)
+    if (e.tfinger.touchID == SDL_MOUSE_TOUCHID || e.tfinger.touchID == SDL_PEN_TOUCHID) return open_;
+    if (const SDL_TouchDeviceType kind = SDL_GetTouchDeviceType(e.tfinger.touchID);
+        kind == SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE || kind == SDL_TOUCH_DEVICE_INDIRECT_RELATIVE) return open_;
+    auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
+    int width = 0, height = 0;
+    if (!SDL_GetWindowSize(window, &width, &height)) return open_;
+    const uint64_t id = e.tfinger.fingerID, now = SDL_GetTicks();
+    const float x = e.tfinger.x * float(width), y = e.tfinger.y * float(height);
+    const bool down = e.type == SDL_EVENT_FINGER_DOWN;
+    if (down) touch_last_ = true;
+    if (open_) {
+        if (peek_) {  // a touch comes back from looking at the picture, and presses nothing in the menu
+            if (down) peek_ = false;
+            return true;
+        }
+        if (down && capture_ >= 0) {  // a control waits for a key or a button: a finger gives it up
+            capture_ = -1, wait_release_ = true;
+            note_.clear();
+            return true;
+        }
+        if (down) menu_touch_.down(id, x, y, 10 * window_scale(window), now);
+        else if (e.type == SDL_EVENT_FINGER_MOTION) menu_touch_.move(id, x, y);
+        else if (e.type == SDL_EVENT_FINGER_UP) menu_touch_.up(id);
+        else menu_touch_.cancel();
+        return true;
+    }
+    if (opening_) return true;
+    if (down) {
+        place_touch();
+        touch_.down(id, x, y, now);
+    } else if (e.type == SDL_EVENT_FINGER_MOTION) {
+        touch_.move(id, x, y);
+    } else {
+        touch_.up(id, e.type == SDL_EVENT_FINGER_UP, now);
+    }
+    if (touch_.take_settings()) toggle();
+    return true;
+}
+
+void Menu::menu_finger_input() {
+    menu_step_ = menu_touch_.step(SDL_GetTicks());
+    if (!menu_step_.pointer && !menu_step_.leave) return;
+    // (After the backend's own frame, which gives the mouse's place: the finger's is the one that counts.)
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    if (menu_step_.leave) {
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        return;
+    }
+    io.AddMousePosEvent(menu_step_.x, menu_step_.y);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, menu_step_.button);
+}
+
+void Menu::menu_finger_scroll() {
+    if (!menu_step_.scrolls) {
+        scroll_window_ = 0;
+        return;
+    }
+    if (!scroll_window_) {
+        // The window the finger began on, or the one around it that scrolls (a list is one of its own).
+        ImGuiWindow* on = nullptr;
+        ImGui::FindHoveredWindowEx(ImVec2(menu_step_.from_x, menu_step_.from_y), false, &on, nullptr);
+        while (on && on->ScrollMax.y <= 0 && (on->Flags & ImGuiWindowFlags_ChildWindow)) on = on->ParentWindow;
+        if (!on) return;
+        scroll_window_ = on->ID;
+    }
+    if (ImGuiWindow* on = ImGui::FindWindowByID(scroll_window_); on && menu_step_.scroll != 0)
+        ImGui::SetScrollY(on, std::clamp(on->Scroll.y - menu_step_.scroll, 0.0f, on->ScrollMax.y));
+}
+
+bool Menu::small_button(const char* label) const { return finger_menu_ ? ImGui::Button(label) : ImGui::SmallButton(label); }
+
+// White, on a darker edge so they show over a bright picture; what is held is lit.
+void Menu::draw_touch(ImDrawList* to, const TouchLayout& l, bool whole) const {
+    const float u = l.unit, solid = float(s_.touch_opacity) / 100.0f;
+    const uint32_t pressed = touch_.pressed();
+    const auto ink = [&](float grey, float alpha) { return ImGui::GetColorU32(ImVec4(grey, grey, grey, alpha * solid)); };
+    // (Words a good deal more solid than their buttons: a blue B over a blue sky.)
+    const float words = std::min(1.0f, solid * 1.6f);
+    const auto held = [&](TouchKey k) { return ((pressed >> unsigned(k)) & 1u) != 0; };
+    const auto label = [&](ImVec2 at, const char* text, float size, ImVec4 colour) {
+        ImFont* const font = touch_font_ ? touch_font_ : ImGui::GetFont();
+        const ImVec2 box = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+        const ImVec2 from(std::round(at.x - box.x / 2), std::round(at.y - box.y / 2));
+        to->AddText(font, size, ImVec2(from.x + u, from.y + u), ImGui::GetColorU32(ImVec4(0, 0, 0, 0.7f * words)), text);
+        colour.w = words;
+        to->AddText(font, size, from, ImGui::GetColorU32(colour), text);
+    };
+    // Round, or a bar with round ends.
+    const auto plate = [&](const TouchSpot& s, ImVec4 fill, bool lit, float corner) {
+        const ImVec2 a(s.x - s.w, s.y - s.h), b(s.x + s.w, s.y + s.h);
+        fill.w *= solid;
+        to->AddRectFilled(a, b, ImGui::GetColorU32(fill), corner);
+        to->AddRect(a, b, ink(0, 0.55f), corner, 4.0f * u);
+        to->AddRect(a, b, ink(1, lit ? 1.0f : 0.85f), corner, 2.0f * u);
+    };
+    const auto small = [](const TouchSpot& s) { return std::min(s.w, s.h); };
+    {  // the settings' cog
+        const auto& s = l.at(TouchKey::Settings);
+        const float v = s.w / 18;  // (it doesn't shrink with the rest)
+        const bool lit = held(TouchKey::Settings);
+        plate(s, lit ? ImVec4(1, 1, 1, 0.5f) : ImVec4(0, 0, 0, 0.35f), lit, small(s));
+        for (int k = 0; k < 8; ++k) {
+            const float angle = float(k) * 0.7853982f, c = std::cos(angle), n = std::sin(angle);
+            to->AddLine(ImVec2(s.x + c * 6 * v, s.y + n * 6 * v), ImVec2(s.x + c * 11 * v, s.y + n * 11 * v), ink(1, 1), 3.6f * v);
+        }
+        to->AddCircle(ImVec2(s.x, s.y), 6 * v, ink(1, 1), 0, 3.4f * v);
+    }
+    if (!whole) return;
+    // The pedals fill from the foot as far as they are pressed.
+    for (const auto& [key, name] : {std::pair{TouchKey::Brake, "Brake"}, std::pair{TouchKey::Gas, "Gas"}}) {
+        const auto& s = l.at(key);
+        const float corner = 14 * u, far = touch_.trigger(key);
+        plate(s, ImVec4(0, 0, 0, 0.35f), far > 0, corner);
+        if (far > 0) to->AddRectFilled(ImVec2(s.x - s.w, s.y + s.h - 2 * s.h * far), ImVec2(s.x + s.w, s.y + s.h), ink(1, 0.5f), corner);
+        const std::string word = qilin::text::say(name);
+        label(ImVec2(s.x, s.y), word.c_str(), (word.size() > 5 ? 18.0f : 22.0f) * u, ImVec4(1, 1, 1, 1));
+    }
+    // The four faces, by the shapes and colours on the pad.
+    for (const TouchKey k : {TouchKey::Cross, TouchKey::Circle, TouchKey::Square, TouchKey::Triangle}) {
+        static const ImVec4 kColours[] = {ImVec4(0.55f, 0.7f, 1.0f, 1), ImVec4(1.0f, 0.42f, 0.4f, 1), ImVec4(1.0f, 0.6f, 0.85f, 1), ImVec4(0.35f, 0.9f, 0.7f, 1)};
+        const auto& s = l.at(k);
+        const bool lit = held(k);
+        ImVec4 colour = kColours[size_t(k)];
+        plate(s, lit ? ImVec4(colour.x, colour.y, colour.z, 0.75f) : ImVec4(0, 0, 0, 0.35f), lit, small(s));
+        if (lit) colour = ImVec4(1, 1, 1, 1);
+        colour.w = words;
+        const ImU32 line = ImGui::GetColorU32(colour), under = ImGui::GetColorU32(ImVec4(0, 0, 0, 0.6f * words));
+        const float r = 9 * u;
+        for (const auto& [ink_, wide] : {std::pair{under, 6.0f * u}, std::pair{line, 3.6f * u}}) {
+            if (k == TouchKey::Cross) {
+                to->AddLine(ImVec2(s.x - r, s.y - r), ImVec2(s.x + r, s.y + r), ink_, wide);
+                to->AddLine(ImVec2(s.x - r, s.y + r), ImVec2(s.x + r, s.y - r), ink_, wide);
+            } else if (k == TouchKey::Circle) {
+                to->AddCircle(ImVec2(s.x, s.y), 1.1f * r, ink_, 0, wide);
+            } else if (k == TouchKey::Square) {
+                to->AddRect(ImVec2(s.x - r, s.y - r), ImVec2(s.x + r, s.y + r), ink_, 0, wide);
+            } else {
+                to->AddTriangle(ImVec2(s.x, s.y - 1.2f * r), ImVec2(s.x + 1.15f * r, s.y + 0.8f * r), ImVec2(s.x - 1.15f * r, s.y + 0.8f * r), ink_, wide);
+            }
+        }
+    }
+    struct Key {
+        TouchKey key;
+        const char* name;
+        ImVec4 colour;
+        float text;  // its height, where the button is `half` high
+        float half;
+    };
+    static const Key kKeys[] = {{TouchKey::Nitrous, "Nitro", ImVec4(0.45f, 0.85f, 1.0f, 1), 18, 30},   {TouchKey::Nitrous2, "Nitro x2", ImVec4(0.45f, 0.85f, 1.0f, 1), 12.5f, 30},
+                                {TouchKey::Select, "SELECT", ImVec4(1, 1, 1, 1), 14, 16},              {TouchKey::Start, "START", ImVec4(1, 1, 1, 1), 14, 16},
+                                {TouchKey::GearDown, "Gear -", ImVec4(1, 1, 1, 1), 12, 18},            {TouchKey::GearUp, "Gear +", ImVec4(1, 1, 1, 1), 12, 18}};
+    for (const Key& k : kKeys) {
+        const auto& s = l.at(k.key);
+        const bool lit = held(k.key);
+        plate(s, lit ? ImVec4(k.colour.x, k.colour.y, k.colour.z, 0.6f) : ImVec4(0, 0, 0, 0.35f), lit, small(s));
+        label(ImVec2(s.x, s.y), qilin::text::say(k.name).c_str(), k.text * s.h / k.half, lit ? ImVec4(1, 1, 1, 1) : k.colour);
+    }
+    {  // the D-pad: a disc with four arrows
+        const auto& s = l.at(TouchKey::Pad);
+        plate(s, ImVec4(0, 0, 0, 0.35f), false, small(s));
+        const uint32_t ways = touch_.pad();
+        const auto arrow = [&](float dx, float dy, Control c) {
+            const float r = s.w, x = s.x + dx * r * 0.6f, y = s.y + dy * r * 0.6f, h = r * 0.2f;
+            const ImVec2 tip(x + dx * h, y + dy * h), one(x - dx * h - dy * h * 1.3f, y - dy * h + dx * h * 1.3f),
+                two(x - dx * h + dy * h * 1.3f, y - dy * h - dx * h * 1.3f);
+            if ((ways >> unsigned(c)) & 1u) to->AddCircleFilled(ImVec2(x, y), r * 0.36f, ink(1, 0.45f));
+            to->AddTriangleFilled(tip, two, one, ink(1, 1));
+        };
+        arrow(0, -1, kCtlUp), arrow(0, 1, kCtlDown), arrow(-1, 0, kCtlLeft), arrow(1, 0, kCtlRight);
+    }
+    // The stick: where the thumb has it, or faintly where it might land.
+    const TouchControls::Stick now = touch_.stick();
+    const ImVec2 middle(now.held ? now.x : l.stick.x, now.held ? now.y : l.stick.y), top(now.held ? now.at_x : l.stick.x, now.held ? now.at_y : l.stick.y);
+    const float faint = now.held ? 1.0f : 0.55f;
+    to->AddCircleFilled(middle, l.stick.w, ink(0, 0.3f * faint));
+    to->AddCircle(middle, l.stick.w, ink(0, 0.55f * faint), 0, 4.0f * u);
+    to->AddCircle(middle, l.stick.w, ink(1, 0.85f * faint), 0, 2.0f * u);
+    to->AddCircleFilled(top, 24 * u, ink(1, (now.held ? 0.7f : 0.45f) * faint));
+    to->AddCircle(top, 24 * u, ink(0, 0.5f * faint), 0, 1.5f * u);
+}
+
+void Menu::touch_settings() {
+    ImGui::SeparatorText("Controls on the screen");
+    static const char* const kShow[] = {"On phones and tablets, when touched", "Always", "Off"};
+    int show = int(s_.touch);
+    if (ImGui::Combo("Show them", &show, kShow, 3)) s_.touch = TouchMode(show);
+    if (touch_device_ && s_.touch != TouchMode::always)
+        ImGui::TextDisabled(s_.touch == TouchMode::off ? "(touch the screen for the settings button alone)"
+                                                       : "(gone while a controller is connected)");
+    if (s_.touch == TouchMode::off || (!touch_device_ && s_.touch != TouchMode::always)) return;
+    ImGui::TextWrapped("The higher your thumb is on Gas or Brake, the further it is pressed. Slide from the gas onto Nitro to hold both. "
+                       "They follow the game's own controller configuration, whichever you choose there.");
+    bool trying = false;
+    const auto slider = [&](const char* label, unsigned* value, unsigned least, unsigned most) {
+        int v = int(*value);
+        if (ImGui::SliderInt(label, &v, int(least), int(most), "%d%%", ImGuiSliderFlags_AlwaysClamp)) *value = unsigned(v);
+        trying |= ImGui::IsItemActive();
+    };
+    slider("Their size", &s_.touch_size, Settings::kTouchSizeLeast, Settings::kTouchSizeMost);
+    slider("How solid they are", &s_.touch_opacity, Settings::kTouchOpacityLeast, 100);
+    trying |= ImGui::Checkbox("Left-handed (steer on the right)", &s_.touch_left_handed);
+    // Shown over the menu while they change.
+    const uint64_t now = SDL_GetTicks();
+    if (trying) touch_try_until_ = now + 1200;
+    if (now < touch_try_until_) {
+        place_touch();
+        draw_touch(ImGui::GetForegroundDrawList(), touch_.layout(), true);
+    }
+}
+
 void Menu::close() {
     if (open_) save();
     open_ = opening_ = peek_ = false;
+    menu_touch_.cancel();
+    touch_try_until_ = 0;
     capture_ = -1;
     drawn_ = false;
     // Typing in a field (the nickname, the time zone) when the menu closed: no frame is built to end it, so the
@@ -478,6 +746,8 @@ void Menu::tick() {
                                "it is held at its next",
                                static_cast<unsigned long long>(kPauseWaitMs));
             opening_ = false, open_ = true, hint_ = false;
+            finger_menu_ = touch_last_ || (touch_device_ && !controller_connected());
+            touch_.release();
             save_copies_read_ = false;  // (the game may have saved since)
             restore_note_.clear(), data_note_.clear();
             ImGui::GetIO().ClearInputKeys();
@@ -502,7 +772,9 @@ void Menu::tick() {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
     }
-    if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
+    const bool touch = update_touch() && (!open_ || peek_);
+    // (Once the controls are up the hint has done its work, and would lie over them.)
+    if (hint_ && (SDL_GetTicks() >= hint_until_ || touch_.show() == TouchControls::Show::All)) hint_ = false;
     // A paused or stalled game may stop before all requested frames arrive.
     if (frames_wanted_ && (open_ || SDL_GetTicks() - capture_last_frame_ms_ >= 1000)) {
         capture_stuck_ = !open_;
@@ -512,14 +784,24 @@ void Menu::tick() {
         capture_stuck_ = false;
     }
     const bool banner = !banner_.empty() && SDL_GetTicks() < banner_until_;
-    if (!open_ && !hint_ && !banner && !s_.performance_overlay) {
+    if (!open_ && !hint_ && !banner && !s_.performance_overlay && !touch) {
         drawn_ = false;
+        touch_drawn_ = {};
         overlay_use();
         return;
     }
     // F3's frame times by themselves change only as pictures are shown: drawn once for each, not at every pass.
     const bool only_times = !open_ && !hint_ && !banner;
-    if (only_times && only_times_ && drawn_ && times_drawn_at_ == frames_shown_) return overlay_use();
+    // The controls on the screen only as something about them does.
+    TouchPicture picture;
+    if (touch) picture = {touch_.layout(), touch_.show(), touch_.stick(), touch_.pressed(), touch_.pad(), touch_.trigger(TouchKey::Brake), touch_.trigger(TouchKey::Gas), s_.touch_opacity};
+    if (only_times && only_times_ && drawn_ && picture == touch_drawn_ && (!s_.performance_overlay || times_drawn_at_ == frames_shown_)) return overlay_use();
+    touch_drawn_ = picture;
+    if ((touch || touch_try_until_) && !touch_font_) {
+        ImFontAtlas* const fonts = ImGui::GetIO().Fonts;
+        if (fonts->Fonts.empty()) fonts->AddFontDefault();  // (the menu's stays the first)
+        touch_font_ = fonts->AddFontDefaultVector();
+    }
     only_times_ = only_times, times_drawn_at_ = frames_shown_;
     follow_scale();
     ImGui_ImplVulkan_NewFrame();
@@ -527,10 +809,13 @@ void Menu::tick() {
     if (display_.cursor_hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     ImGui_ImplSDL3_NewFrame();
+    menu_finger_input();
     // The menu confirms with the button the game does: circle (the pad's right face) on a console set so, where the
     // menu took cross and went back with circle, the game's opposite (a "back" could press Quit).
     ImGui::GetIO().ConfigNavSwapGamepadButtons = s_.enter_button == "circle";
     ImGui::NewFrame();
+    menu_finger_scroll();
+    if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == TouchControls::Show::All);
     if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
     if (banner) draw_banner();
@@ -820,7 +1105,9 @@ void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    if (n == 0 && !display_.has_wheel()) ImGui::TextDisabled("None connected: the keyboard plays the DualShock 3.");
+    if (n == 0 && !display_.has_wheel())
+        ImGui::TextWrapped("%s", touch_device_ ? "None connected: touch the screen in the game to play with the controls drawn on it."
+                                               : "None connected: the keyboard plays the DualShock 3.");
     // (Two of the same kind numbered, (1) and (2): they read the same, with nothing to tell them apart.)
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
@@ -866,6 +1153,7 @@ void Menu::controls_page() {
         ImGui::TextDisabled("(how far a stick moves before it steers)");
         ImGui::PopTextWrapPos();
     }
+    touch_settings();
     ImGui::SeparatorText("The DualShock 3's controls (a controller's sticks are its sticks)");
     // How to drive, before the list: nothing in the game or the menu said which key accelerates (a player's report).
     ImGui::PushTextWrapPos(0.0f);
@@ -902,7 +1190,7 @@ void Menu::controls_page() {
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
                     if (i) ImGui::SameLine();
-                    if (ImGui::SmallButton(binding_label(list[i], kLayoutKeys).c_str())) {
+                    if (small_button(binding_label(list[i], kLayoutKeys).c_str())) {
                         list.erase(list.begin() + std::ptrdiff_t(i));
                         controls_changed_ = true;
                         note_.clear();
@@ -914,7 +1202,7 @@ void Menu::controls_page() {
             }
             ImGui::TableNextColumn();
             ImGui::BeginDisabled(capture_ >= 0);
-            if (ImGui::SmallButton("Add")) {
+            if (small_button("Add")) {
                 capture_ = int(c);
                 capture_until_ = SDL_GetTicks() + kCaptureMs;
                 capture_held_ = display_.buttons_for_menu();
@@ -1099,7 +1387,7 @@ void Menu::display_page() {
     }
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
-    ImGui::TextDisabled("(any key or button comes back)");
+    ImGui::TextDisabled(finger_menu_ ? "(touch the screen to come back)" : "(any key or button comes back)");
 
 #if !defined(QILIN_MENU_HANDHELD)  // a phone or tablet: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");

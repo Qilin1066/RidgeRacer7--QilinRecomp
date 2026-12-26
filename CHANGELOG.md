@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- The game no longer drops to 30 frames a second for half a second at a time on a busy computer. Work on the graphics side that woke a thousandth of a second late cost one frame, and the game answers a lost frame with fifteen slow ones.
 - Loading: the game's data is read from the disc copy ahead of time, going by the game's own list of what it loads next, and the menus' data already while the game starts. What is read is unpacked by code made for your computer, byte for byte the same as the console's.
 - Starting: the game's program is loaded while the disc's files are checked, and the log says how long each part of the start took.
 - Saving, listing replays and looking for downloadable content no longer hold up the game's other threads while the disk is at work.

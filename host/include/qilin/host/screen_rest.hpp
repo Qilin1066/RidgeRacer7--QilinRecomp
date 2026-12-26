@@ -4,7 +4,9 @@
 
 #include "qilin/host/pause_rest.hpp"
 
-#include <SDL3/SDL.h>
+#include <SDL3/SDL_events.h>  // (not SDL.h: with llvm-mingw it brings <intrin.h>, which clashes with <cpuid.h>)
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
 
 #include <atomic>
 #include <cstdint>

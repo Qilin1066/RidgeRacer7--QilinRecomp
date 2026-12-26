@@ -29,6 +29,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: a saves file that was cut off while it was copied is always refused, and your saves stay as they are. One cut exactly between two files was taken for whole, and the saves after the cut were gone from the game.
 - Leftover files of up to 100 MB in the data folder, from a game that ended while it saved its compiled shaders, are removed.
 - The download has the full licence texts of the Vulkan headers.
+- The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
+- Android: the phone's screen is asked for the rate of the game's pictures, 60, or 120 with one put between each two. A 90 Hz screen can then show 60 evenly, and one at 120 Hz needn't refresh twice for each.
 
 ## [0.18.1] - 2026-12-25
 

@@ -1,5 +1,10 @@
 package io.github.qilin1066.ridgeracer7;
 
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.view.Display;
+import android.view.Surface;
+import android.view.SurfaceHolder;
 import org.libsdl.app.SDLActivity;
 
 public final class GameActivity extends SDLActivity {
@@ -24,7 +29,10 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected void onCreate(android.os.Bundle state) {
         super.onCreate(state);
-        if (!stale) return;
+        if (!stale) {
+            followPictureRate();
+            return;
+        }
         if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
         finish();
     }
@@ -40,6 +48,52 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected String[] getArguments() { return new String[] { disc() }; }
 
+    // The game's word (main.cpp): the pictures a second it shows, 0 for as many as the screen does. The screen's own rate
+    // then follows where it can do so unseen: 60 pictures a second on a screen at 90 come unevenly, and one at 120 only
+    // empties the battery.
+    private static final int PICTURE_RATE = 0x8001;
+    private int pictureRate;
+
+    private void askPictureRate() {
+        Surface surface = mSurface.getHolder().getSurface();
+        if (surface.isValid()) surface.setFrameRate(pictureRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
+
+    @Override protected boolean onUnhandledMessage(int command, Object value) {
+        if (command != PICTURE_RATE || !(value instanceof Integer)) return false;
+        pictureRate = (Integer)value;
+        if (mSurface != null) askPictureRate();
+        return true;
+    }
+
+    // SDL reads the screen's rate only when the surface changes, and the game times its frames by it.
+    private float screenRate;
+    private final DisplayManager.DisplayListener screens = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int display) {}
+        @Override public void onDisplayRemoved(int display) {}
+        @Override public void onDisplayChanged(int display) {
+            Display screen = getDisplay();
+            if (screen == null || screen.getDisplayId() != display || mSurface == null) return;
+            float rate = screen.getRefreshRate();
+            Rect picture = mSurface.getHolder().getSurfaceFrame(), whole = getWindowManager().getMaximumWindowMetrics().getBounds();
+            if (Math.abs(rate - screenRate) < 0.5f || picture.isEmpty() || !mSurface.getHolder().getSurface().isValid()) return;
+            screenRate = rate;
+            nativeSetScreenResolution(picture.width(), picture.height(), whole.width(), whole.height(),
+                getResources().getConfiguration().densityDpi / 160f, rate);
+            onNativeResize();
+        }
+    };
+
+    private void followPictureRate() {
+        if (mSurface == null) return;
+        mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
+            @Override public void surfaceDestroyed(SurfaceHolder holder) {}
+        });
+        getSystemService(DisplayManager.class).registerDisplayListener(screens, null);
+    }
+
     @Override protected void onDestroy() {
         // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's
         // onDestroy, which waits 1 s only and then frees what a running SDL thread would use.
@@ -53,6 +107,7 @@ public final class GameActivity extends SDLActivity {
             }
             if (!game.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
         }
+        getSystemService(DisplayManager.class).unregisterDisplayListener(screens);
         super.onDestroy();
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
     }

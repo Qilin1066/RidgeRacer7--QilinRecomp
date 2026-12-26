@@ -1,6 +1,7 @@
 // FrameTimes (averages, lows, the rolling window) and the sound queue's steering.
 #include "qilin/host/frame_times.hpp"
 #include "qilin/host/audio.hpp"
+#include "qilin/host/pause_rest.hpp"
 
 #include <cmath>
 #include <limits>
@@ -98,6 +99,17 @@ int main() {
     check(audio_rate_ratio(0, 40) < 1.0 && near(audio_rate_ratio(0, 40), 0.996), "sound under target");
     check(near(audio_rate_ratio(1000, 40), 1.005) && near(audio_rate_ratio(-1000, 40), 0.995), "sound speed bounded");
 
+    // When the screen may go off while the game waits (pause_rest.hpp).
+    {
+        using qilin::host::PauseRest;
+        constexpr uint64_t kSecond = 1'000'000'000;
+        PauseRest rest;
+        check(!rest.may(500 * kSecond, 0, false), "never while the game runs");
+        check(!rest.may(600 * kSecond, 0, true) && !rest.may(659 * kSecond, 0, true) && rest.may(660 * kSecond, 0, true), "a minute after the pause began");
+        check(!rest.may(661 * kSecond, 661 * kSecond, true) && !rest.may(720 * kSecond, 661 * kSecond, true) && rest.may(721 * kSecond, 661 * kSecond, true),
+              "touched: a minute after that");
+        check(!rest.may(722 * kSecond, 661 * kSecond, false) && !rest.may(723 * kSecond, 661 * kSecond, true), "a new pause begins a new minute");
+    }
     if (failures) return EXIT_FAILURE;
     std::puts("frame_times_test: ok");
     return EXIT_SUCCESS;

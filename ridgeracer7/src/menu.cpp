@@ -166,48 +166,7 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists (which can be a virtual pad, or a wheel's base).
     if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
-    host::Gpu& gpu = display.gpu();
-    g_instance = gpu.instance;
-    if (!sdl_backend_ || !ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, load)) {
-        qilin::rt::log("the settings menu can't start (its SDL or Vulkan side)");
-        return;
-    }
-    ImGui_ImplVulkan_InitInfo ii{};
-    ii.ApiVersion = VK_API_VERSION_1_3;
-    ii.Instance = gpu.instance;
-    ii.PhysicalDevice = gpu.physical;
-    ii.Device = gpu.device;
-    ii.QueueFamily = gpu.family;
-    ii.Queue = gpu.queue;
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
-    ii.MinImageCount = std::max(2u, display.swap_image_count());
-    ii.ImageCount = ii.MinImageCount;
-    ii.UseDynamicRendering = true;
-    // The backend can start without a main pipeline. The first actual
-    // presentation provides the attachment format.
-    ii.CheckVkResultFn = check;
-    vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
-    if (!vulkan_backend_) {
-        qilin::rt::log("the settings menu can't start (its Vulkan side)");
-        return;
-    }
-    // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock) where the
-    // backend has submissions of its own to make (its font texture's uploads: overlay_use).
-    display.set_overlay([this](VkCommandBuffer cb) {
-        if (!drawn_) return;
-        const VkFormat format = display_.swap_format();
-        if (format == VK_FORMAT_UNDEFINED) return;
-        if (format != overlay_format_) {
-            ImGui_ImplVulkan_PipelineInfo pipeline{};
-            auto& rendering = pipeline.PipelineRenderingCreateInfo;
-            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-            rendering.colorAttachmentCount = 1;
-            rendering.pColorAttachmentFormats = &format;
-            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
-            overlay_format_ = format;
-        }
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
-    });
+    if (!start_drawing()) return;
     // A picture that is in the window already isn't presented again: the main loop waits for the game's next one. (With
     // pictures between the game's, which are due by the clock, only a millisecond at a time.)
     display.set_idle_wait([this](std::chrono::nanoseconds most) {
@@ -224,6 +183,68 @@ Menu::Menu(host::Display& display, Settings& settings, std::filesystem::path fol
     hint_ = std::exchange(s_.first_start, false);  // (every start had it over the picture, for those who know it too)
     hint_until_ = SDL_GetTicks() + kHintMs;
     qilin::rt::log("%s", start_hint(s_, game_controller_config(), kLayoutKeys).c_str());
+}
+
+// What draws the menu, on the graphics device there is: at the start, and again after a lost one.
+bool Menu::start_drawing() {
+    host::Gpu& gpu = display_.gpu();
+    g_instance = gpu.instance;
+    if (!sdl_backend_ || !ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, load)) {
+        qilin::rt::log("the settings menu can't start (its SDL or Vulkan side)");
+        return false;
+    }
+    ImGui_ImplVulkan_InitInfo ii{};
+    ii.ApiVersion = VK_API_VERSION_1_3;
+    ii.Instance = gpu.instance;
+    ii.PhysicalDevice = gpu.physical;
+    ii.Device = gpu.device;
+    ii.QueueFamily = gpu.family;
+    ii.Queue = gpu.queue;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+    ii.MinImageCount = std::max(2u, display_.swap_image_count());
+    ii.ImageCount = ii.MinImageCount;
+    ii.UseDynamicRendering = true;
+    // The backend can start without a main pipeline. The first actual
+    // presentation provides the attachment format.
+    ii.CheckVkResultFn = check;
+    vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
+    if (!vulkan_backend_) {
+        qilin::rt::log("the settings menu can't start (its Vulkan side)");
+        return false;
+    }
+    // Drawn inside the window's presentation, while the display holds the queue's lock (Display::set_queue_lock) where the
+    // backend has submissions of its own to make (its font texture's uploads: overlay_use).
+    display_.set_overlay([this](VkCommandBuffer cb) {
+        if (!drawn_) return;
+        const VkFormat format = display_.swap_format();
+        if (format == VK_FORMAT_UNDEFINED) return;
+        if (format != overlay_format_) {
+            ImGui_ImplVulkan_PipelineInfo pipeline{};
+            auto& rendering = pipeline.PipelineRenderingCreateInfo;
+            rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            rendering.colorAttachmentCount = 1;
+            rendering.pColorAttachmentFormats = &format;
+            ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
+            overlay_format_ = format;
+        }
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
+    });
+    return true;
+}
+
+// The graphics device is lost (Display::graphics_gone, just after): what the menu has on it goes. An open menu stays open.
+void Menu::graphics_gone() {
+    if (!ok_) return;
+    display_.set_overlay(nullptr);
+    drawn_ = false, overlay_format_ = VK_FORMAT_UNDEFINED;
+    if (std::exchange(vulkan_backend_, false)) ImGui_ImplVulkan_Shutdown();
+}
+// ... and there is one again. (Without the menu, if it can't be drawn there: the game goes on.)
+void Menu::graphics_back() {
+    if (!ok_) return;
+    ok_ = start_drawing();
+    if (ok_) notify("The graphics driver stopped and was started again. The game goes on where it was.");
+    else if (open_ || opening_) open_ = opening_ = false, request_pause(false);
 }
 
 Menu::~Menu() {

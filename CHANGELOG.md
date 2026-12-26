@@ -11,6 +11,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Changed
 
+- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game pauses, starts drawing again on the restarted driver and goes on where it was, with the settings menu still open if it was. While no graphics card is there the window waits and can be closed. Before, the game ended there and the race was lost.
 - Phones and tablets: play without a controller. Touch the screen and the race's controls are drawn on it: gas and brake, held as far as you like, nitro, the gears, the steering under the other thumb, and the buttons for the menus. They follow the controller configuration you choose in the game. Their size, how solid they are, a left-handed layout and turning them off are in the settings menu, which a finger now scrolls and presses.
 - The settings menu, its notices and its questions speak German, French, Spanish and Italian as well as English: your system's language, or the one you choose under "The menu's language" on the Game page. If a wording reads wrong in your language, tell us and it is corrected.
 - Long texts and buttons in the settings menu stay inside the window, on small screens too.

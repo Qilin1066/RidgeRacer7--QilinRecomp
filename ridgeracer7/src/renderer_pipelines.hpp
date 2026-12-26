@@ -197,6 +197,10 @@ public:
     // made_elsewhere() has the files written again, if the driver's cache has grown for them.
     VkPipelineCache driver_cache() const { return vk_cache_; }
     void made_elsewhere();
+    // The worker ended (once it is done with the pipeline it is making) and what was made since kept on disk: before the
+    // device goes, lost. The cache is of no use after.
+    void stop();
+    ~PipelineCache() { stop(); }
     // Waits until the worker has made every pipeline it found at the start (a development aid, for the bench).
     void wait_ahead();
     struct Counts {
@@ -215,6 +219,7 @@ private:
     // The pipeline a key describes (on whichever thread asks), or null for one this device can't make (a recorded key).
     VkPipeline make(const PipelineKey& key, bool recorded);
     void worker();
+    void make_pipelines();  // (the worker's work)
     void write_files(bool now);
 
     const qilin::host::Gpu* gpu_ = nullptr;
@@ -255,7 +260,7 @@ private:
     std::chrono::steady_clock::time_point last_special_{};
     bool working_ = false;  // whether there is a worker
     std::atomic<uint64_t> made_special_{0};
-    bool ahead_done_ = false, save_asked_ = false;
+    bool ahead_done_ = false, save_asked_ = false, stopping_ = false;
     static constexpr std::chrono::seconds kFirstRetry{3}, kLongestRetry{300};
     std::chrono::steady_clock::time_point retry_after_{};  // under mutex_, as the next:
     std::chrono::seconds retry_wait_ = kFirstRetry;        // how long the next failed save is left

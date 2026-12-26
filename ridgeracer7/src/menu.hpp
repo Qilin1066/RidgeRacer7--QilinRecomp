@@ -69,6 +69,10 @@ public:
     // the game's frames have stopped, builds the menu's (or the hint's, or
     // the frame times') drawing.
     void tick();
+    // The graphics device lost, and there again: before Display::graphics_gone, and after its graphics_back. An open menu
+    // stays open.
+    void graphics_gone();
+    void graphics_back();
     bool quit_requested() const { return quit_; }
     // The menu opened by the program, pausing the game, with `why` beside it (a controller unplugged, the computer slept).
     void pause_for(const std::string& why);
@@ -124,6 +128,7 @@ private:
     std::filesystem::path folder_;
     std::mutex& queue_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
+    bool start_drawing();  // ImGui's Vulkan side, and the overlay
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float scaled_dpi_ = 0.0f;  // what the style is scaled for: the display's scale, and the settings' menu_scale
     unsigned scaled_for_ = 0;

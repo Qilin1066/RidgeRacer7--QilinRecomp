@@ -56,6 +56,7 @@
 #include "qilin/host/pad.hpp"
 #include "qilin/host/quit_request.hpp"
 #include "qilin/host/screen_rest.hpp"
+#include "qilin/host/vulkan.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
 #include "qilin/host/paths.hpp"
@@ -731,8 +732,14 @@ int main(int argc, char** argv) {
     // F9's pictures: the game's last, as RR7_SAVE_FRAME writes it.
     menu.set_frame_source([](std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
         const std::lock_guard lock(frame_mutex);
-        if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, rgba, width, height);
-        else {
+        if (host::device_lost()) return false;
+        if (gpu_frame >= 0) {
+            try {
+                rr7::renderer_frame_pixels(gpu_frame, rgba, width, height);
+            } catch (const host::DeviceLost&) {
+                return false;
+            }
+        } else {
             rgba = frame;
             width = frame_width;
             height = frame_height;
@@ -805,8 +812,9 @@ int main(int argc, char** argv) {
             }
         }
         // The RSX's thread is held here, its picture handed over, while the settings menu pauses the game (pause.hpp).
-        rr7::hold_while_paused(rr7::HoldPoint::flip);
+        rr7::renderer_while_away([] { rr7::hold_while_paused(rr7::HoldPoint::flip); });
     });
+    host::recover_lost_devices(true);  // (from here on draw_again, below, makes everything again)
     static rr7::GameInfo game_info = std::move(info);
     g_start.game = std::chrono::steady_clock::now();
     static const qilin::Elf* program = &*elf;
@@ -816,7 +824,10 @@ int main(int argc, char** argv) {
     }).detach();
     // Until the game's first flip, black.
     const uint8_t black[4] = {0, 0, 0, 255};
-    display.present(1, 1, black, 16.0f / 9.0f, 1080);
+    try {
+        display.present(1, 1, black, 16.0f / 9.0f, 1080);
+    } catch (const host::DeviceLost&) {
+    }
     display.pause_frame_times();
     uint64_t shown = 0;
     int shown_gpu_frame = -1;
@@ -907,7 +918,7 @@ int main(int argc, char** argv) {
     };
     // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
     // (which holds that loop on Windows).
-    const auto show_picture = [&] {
+    const auto show_picture_now = [&] {
         if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
         {
             // (A flip held back after an interpolated frame, once due.)
@@ -944,6 +955,70 @@ int main(int argc, char** argv) {
         } else {
             display.present_again();
         }
+    };
+    const auto show_picture = [&] {
+        if (host::device_lost()) return;
+        try {
+            show_picture_now();
+        } catch (const host::DeviceLost&) {  // (the loop below has it made again)
+        }
+    };
+    // The graphics device lost (vulkan.hpp): the game held, all that draws let go of and made again on the device there is,
+    // looked for once a second, the window answering meanwhile. True once it is done. The controllers, the sound and an open
+    // menu stay as they are.
+    bool graphics_gone = false;
+    std::vector<std::chrono::steady_clock::time_point> losses;  // of the last two minutes
+    std::chrono::steady_clock::time_point next_look{}, gone_since{};
+    unsigned looks = 0;
+    const auto let_go_of_graphics = [&] {
+        rr7::renderer_let_go();
+        {
+            const std::lock_guard lock(frame_mutex);
+            // (The last picture went with the device: black until the game's next.)
+            gpu_frame = held_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
+        }
+        shown_gpu_frame = -1;
+        menu.graphics_gone();
+        display.graphics_gone();
+    };
+    const auto draw_again = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        if (!graphics_gone) {
+            std::erase_if(losses, [&](const auto& t) { return now - t > std::chrono::minutes(2); });
+            losses.push_back(now);
+            if (losses.size() >= 3)
+                qilin::rt::fatal("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the game again. If it keeps "
+                                 "happening, update the graphics driver.");
+            qilin::rt::log("the graphics device is lost: the game is held while everything on it is made again");
+            rr7::request_pause(true, rr7::PauseFor::lost_device);
+            let_go_of_graphics();
+            graphics_gone = true, next_look = gone_since = now, looks = 0;
+        }
+        if (now < next_look) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            return false;
+        }
+        next_look = now + std::chrono::seconds(1);
+        std::string why;
+        try {
+            if (display.graphics_back(why)) {
+                rr7::renderer_start(display.gpu(), queue, data_folder);
+                configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
+                menu.graphics_back();
+                graphics_gone = false;
+                qilin::rt::log("the game draws again, on %s, %.1f s after the loss", display.device_name().c_str(),
+                               std::chrono::duration<double>(std::chrono::steady_clock::now() - gone_since).count());
+                host::device_made_again();
+                rr7::request_pause(false, rr7::PauseFor::lost_device);
+                return true;
+            }
+        } catch (const host::DeviceLost&) {
+            let_go_of_graphics();
+            why = "it was lost again";
+        }
+        if (looks++ == 0) qilin::rt::log("no graphics device yet (%s): looked for once a second", why.c_str());
+        if (quiet && now - gone_since > std::chrono::seconds(90)) qilin::rt::fatal("no graphics device came back within 90 seconds (%s)", why.c_str());
+        return false;
     };
     if (!quiet)
         display.set_live_resize([&] {
@@ -994,6 +1069,7 @@ int main(int argc, char** argv) {
             continue;
         }
 #endif
+        if (host::device_lost() && !draw_again()) continue;
         {
             // (The watchdog's word, above: shown until the first picture comes.)
             static bool told = false;
@@ -1057,7 +1133,10 @@ int main(int argc, char** argv) {
                 std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - run_started).count()) >= duration) {
             const std::lock_guard lock(frame_mutex);
             uint32_t saved_width = frame_width, saved_height = frame_height;
-            if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame, saved_width, saved_height);
+            try {
+                if (gpu_frame >= 0) rr7::renderer_frame_pixels(gpu_frame, frame, saved_width, saved_height);
+            } catch (const host::DeviceLost&) {
+            }
             if (!frame.empty()) write_bmp(0, frame, saved_width, saved_height);
             rr7::renderer_report();
             rr7::profile_report();

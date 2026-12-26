@@ -798,17 +798,41 @@ void PipelineCache::start(const host::Gpu& gpu, VkPipelineLayout layout, VkForma
                    ahead_.size(), seeded, known - seeded, ahead_.size() - known, data.size());
     qilin::rt::wanted_thread("making pipelines ahead", [this] {
         thread_ = std::thread([this] { worker(); });
-        thread_.detach();  // (for the process's life: it ends without unwinding)
         const std::lock_guard lock(mutex_);
         working_ = true;
     });
 }
 
 void PipelineCache::worker() {
+    try {
+        make_pipelines();
+    } catch (const host::DeviceLost&) {
+        // (Noted where it was found: the renderer ends this cache. What was being made never will be: a draw waiting for it
+        // makes its own, and finds the device lost too.)
+        const std::lock_guard lock(mutex_);
+        std::erase_if(pipelines_, [](const auto& entry) { return !entry.second; });
+        ahead_done_ = true;
+        made_.notify_all();
+    }
+}
+
+void PipelineCache::stop() {
+    {
+        const std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    work_.notify_all();
+    if (!thread_.joinable()) return;
+    thread_.join();
+    save(true);
+}
+
+void PipelineCache::make_pipelines() {
     for (size_t i = 0; i < general_; ++i) {
         const PipelineKey& key = ahead_[i];
         {
             const std::lock_guard lock(mutex_);
+            if (stopping_) break;
             if (!pipelines_.emplace(key, VK_NULL_HANDLE).second) continue;  // (made already, or being made, for a draw)
         }
         const VkPipeline p = make(key, true);
@@ -832,17 +856,18 @@ void PipelineCache::worker() {
         made_special_.fetch_add(1, std::memory_order_release);
     };
     const auto make_asked = [&] {
-        while (!special_.empty()) {
+        while (!special_.empty() && !stopping_) {
             const PipelineKey key = special_.front();
             special_.pop_front();
             make_special(key, false);
         }
     };
-    for (size_t i = general_; i < ahead_.size(); ++i) make_asked(), make_special(ahead_[i], true);
+    for (size_t i = general_; i < ahead_.size() && !stopping_; ++i) make_asked(), make_special(ahead_[i], true);
     ahead_done_ = true;
     made_.notify_all();
     for (;;) {
-        work_.wait(lock, [&] { return save_asked_ || !special_.empty(); });
+        work_.wait(lock, [&] { return save_asked_ || stopping_ || !special_.empty(); });
+        if (stopping_) return;
         make_asked();
         if (!save_asked_) continue;
         save_asked_ = false;

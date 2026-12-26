@@ -285,6 +285,9 @@ struct Display::Impl {
     std::function<void()> on_background;
     static bool SDLCALL app_event_watch(void* user, SDL_Event* event);
     void finish_submitted();
+    void make_gpu();
+    void make_graphics();
+    void release_graphics();
     // With vsync and VK_KHR_present_wait: each present has an id, and the next
     // frame waits until the one before is on screen, so at most one waits in
     // the queue (a frame less latency than a full FIFO queue). 0: none yet on
@@ -982,9 +985,7 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     set_picture(options.picture);
     d.stick_as_dpad = options.stick_as_dpad;
     if (options.headless) {
-        d.gpu = Gpu::create({}, false);
-        d.target = Image::create(d.gpu, options.width, options.height, kFrameFormat,
-                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        d.make_gpu();
     } else {
         driver_ahead::begin();  // (loaded while the window is made)
         // Controllers work whichever window has the focus (the game is often
@@ -1047,19 +1048,39 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
         // (Dragged down to a few pixels, the menu couldn't be used in it.)
         SDL_SetWindowMinimumSize(d.window, 320, 180);
 #endif
-#if defined(QILIN_IOS)
-        static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
-        d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
-#else
+#if !defined(QILIN_IOS)
         // Apply the same refresh policy as a runtime fullscreen toggle before creating the swapchain.
         if (full_screen) set_fullscreen(true);
-        Uint32 n = 0;
-        const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
-        if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
         driver_ahead::wait();
-        d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
 #endif
+        d.make_gpu();
     }
+    d.make_graphics();
+}
+
+// The graphics device, with the window's surface (or the image a headless run draws into).
+void Display::Impl::make_gpu() {
+    Impl& d = *this;
+    if (!d.window) {
+        d.gpu = Gpu::create({}, false);
+        d.target = Image::create(d.gpu, d.options.width, d.options.height, kFrameFormat,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        return;
+    }
+#if defined(QILIN_IOS)
+    static const char* const ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
+    d.gpu = Gpu::create(ext, true, make_metal_surface, d.window, &d.surface);
+#else
+    Uint32 n = 0;
+    const char* const* ext = SDL_Vulkan_GetInstanceExtensions(&n);
+    if (!ext) die("SDL has no Vulkan surface support here: %s", SDL_GetError());
+    d.gpu = Gpu::create(std::span(ext, n), true, make_sdl_surface, d.window, &d.surface);
+#endif
+}
+
+// What the window draws with, on it.
+void Display::Impl::make_graphics() {
+    Impl& d = *this;
     need_format(d.gpu, kFrameFormat, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
                 "frames");
     d.make_drawing();
@@ -1082,9 +1103,9 @@ Display::Display(const Options& options) : impl_(std::make_unique<Impl>()) {
     check(vkCreateFence(d.gpu.device, &fi, nullptr, &d.done), "vkCreateFence");
 }
 
-Display::~Display() {
-    Impl& d = *impl_;
-    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+// All of that let go of: the display's end, or a device lost (then what comes next is a new one: graphics_back).
+void Display::Impl::release_graphics() {
+    Impl& d = *this;
     if (d.gpu.device) {
         {
             const auto q = d.lock_queue();
@@ -1112,11 +1133,69 @@ Display::~Display() {
         if (d.swapchain) vkDestroySwapchainKHR(d.gpu.device, d.swapchain, nullptr);
     }
     if (d.surface) vkDestroySurfaceKHR(d.gpu.instance, d.surface, nullptr);
+    d.gpu.destroy();
+    d.gpu = Gpu{};
+    d.surface = VK_NULL_HANDLE, d.swapchain = VK_NULL_HANDLE;
+    d.swap_images.clear(), d.rendered.clear();
+    d.acquired = VK_NULL_HANDLE, d.done = VK_NULL_HANDLE, d.pool = VK_NULL_HANDLE, d.cmd = VK_NULL_HANDLE;
+    d.linear = d.nearest = VK_NULL_HANDLE;
+    d.vert = d.plain = d.crt = VK_NULL_HANDLE;
+    d.set_layout = VK_NULL_HANDLE, d.layout = VK_NULL_HANDLE, d.dpool = VK_NULL_HANDLE, d.set = d.set2 = VK_NULL_HANDLE;
+    d.pipeline_format = VK_FORMAT_UNDEFINED;
+    d.readback_current = false, d.need_rebuild = false, d.acquire_stuck = false, d.surface_stale = false;
+    d.present_id = d.waitable_id = 0;
+    d.surfaces_lost = d.suboptimal_rebuilds = 0;
+    // (No picture of before is left to show again.)
+    d.repeat_bindings.reset();
+    d.last = d.last_second = {};
+    d.last_had_second = d.shown_any = false;
+    d.repeats.lost();
+    d.idle = {};
+}
+
+void Display::graphics_gone() {
+    Impl& d = *impl_;
+    d.release_graphics();
+    if (d.window) SDL_SetWindowTitle(d.window, (std::string(d.options.title) + " (waiting for the graphics driver)").c_str());
+}
+
+bool Display::graphics_back(std::string& why) {
+    Impl& d = *impl_;
+    // QILIN_TEST_NO_CARD=<n>: the first n looks find no device.
+    static long refuse = [] {
+        const char* const v = std::getenv("QILIN_TEST_NO_CARD");
+        return v ? std::strtol(v, nullptr, 10) : 0;
+    }();
+    if (refuse > 0) {
+        --refuse, why = "QILIN_TEST_NO_CARD";
+        return false;
+    }
+    {
+        const Attempt attempt;
+        Gpu::forget_refusals();
+        try {
+            d.make_gpu();
+            d.make_graphics();
+            if (d.window) SDL_SetWindowTitle(d.window, d.options.title);
+            return true;
+        } catch (const NoDevice& none) {
+            why = none.why;
+        } catch (const DeviceLost&) {
+            why = "it was lost again";
+        }
+    }
+    d.release_graphics();
+    return false;
+}
+
+Display::~Display() {
+    Impl& d = *impl_;
+    if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
+    d.release_graphics();
 #if defined(QILIN_IOS)
     if (g_metal_view) SDL_Metal_DestroyView(g_metal_view);
     g_metal_view = nullptr;
 #endif
-    d.gpu.destroy();
     if (d.window) {
         if (d.live_watch) SDL_RemoveEventWatch(d.live_watch, &d);
         d.show_idle_cursor(false);

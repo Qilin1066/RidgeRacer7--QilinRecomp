@@ -1,4 +1,5 @@
 // Vulkan 1.3 device setup (vulkan.hpp).
+#include "device_objects.hpp"
 #include "qilin/host/vulkan.hpp"
 #include "qilin/host/display_names.hpp"
 #include "vulkan_list.hpp"
@@ -49,12 +50,19 @@ void note(const char* format, ...) {
 PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp
 #endif
 
+namespace {
+thread_local bool t_attempt = false;
+}
+Attempt::Attempt() { t_attempt = true; }
+Attempt::~Attempt() { t_attempt = false; }
+
 void die(const char* format, ...) {
     char text[2048];
     va_list args;
     va_start(args, format);
     std::vsnprintf(text, sizeof text, format, args);
     va_end(args);
+    if (t_attempt) throw NoDevice{text};
     if (const auto handler = g_fatal.load(std::memory_order_acquire)) handler(text);  // (doesn't return)
     std::fprintf(stderr, "ridgeracer7: %s\n", text);
     std::fflush(nullptr);
@@ -97,8 +105,45 @@ std::atomic<const char* (*)()> g_memory_out{nullptr};
 }
 void set_memory_out_handler(const char* (*handler)()) { g_memory_out.store(handler, std::memory_order_release); }
 
+namespace {
+std::atomic<bool> g_recover{false}, g_lost{false}, g_lose{false};
+// Whether this submission is to find the device lost (a test: lose_device, QILIN_TEST_DEVICE_LOST).
+bool lose_now() {
+    static std::mutex lock;
+    static std::vector<double> at;
+    static const auto start = std::chrono::steady_clock::now();
+    static const bool timed = [] {
+        const char* v = std::getenv("QILIN_TEST_DEVICE_LOST");
+        for (char* end = nullptr; v && *v; v = *end == ',' ? end + 1 : end) {
+            const double s = std::strtod(v, &end);
+            if (end == v || !(s >= 0)) {
+                note("QILIN_TEST_DEVICE_LOST is seconds, with commas between them");
+                break;
+            }
+            at.push_back(s);
+        }
+        return !at.empty();
+    }();
+    if (g_lose.load(std::memory_order_relaxed) && g_lose.exchange(false)) return true;
+    if (!timed) return false;
+    const std::lock_guard l(lock);
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return std::erase_if(at, [now](double s) { return now >= s; }) > 0;
+}
+}  // namespace
+void recover_lost_devices(bool on) { g_recover = on; }
+bool device_lost() { return g_lost.load(); }
+void device_made_again() { g_lost = false; }
+void lose_device() { g_lose = true; }
+
 void check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
+    if (r == VK_ERROR_DEVICE_LOST && g_recover.load()) {
+        if (!g_lost.exchange(true))
+            note("Vulkan: %s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (a driver crash, timeout or update, the GPU removed, "
+                 "or the PC woken from sleep)", what);
+        throw DeviceLost{};
+    }
     // What a player can do about the commonest: a driver that stopped is the driver's (or the
     // GPU's) failure, not something a restart of this program alone prevents next time.
     const char* hint = r == VK_ERROR_DEVICE_LOST
@@ -120,6 +165,7 @@ std::atomic<bool> g_software{false};  // (Gpu::create: the processor draws)
 template <typename Submit>
 void submit_or_wait(const Gpu& gpu, const std::function<void()>& give_back, const char* what, Submit&& submit) {
     constexpr int kTries = 60;
+    if (g_recover.load(std::memory_order_relaxed) && lose_now()) check(VK_ERROR_DEVICE_LOST, "a submission (a test)");
     VkResult r = submit();
     for (int tried = 0; tried < kTries && (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY); ++tried) {
         if (tried == 0) {
@@ -276,6 +322,8 @@ static void let_go_of_instance(VkInstance instance) {
     if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
 }
 
+void Gpu::forget_refusals() { g_not_starting.clear(); }
+
 Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swapchain,
                 VkSurfaceKHR (*make_surface)(VkInstance, void*), void* surface_arg, VkSurfaceKHR* surface_out) {
 #if defined(QILIN_IOS)
@@ -288,6 +336,21 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
         die("the Vulkan loader is older than 1.3: update your GPU driver");
 
     Gpu g;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    // (An attempt that comes to nothing, once a second while there is no device, leaves nothing behind.)
+    struct Undo {
+        Gpu& g;
+        VkSurfaceKHR& surface;
+        VkSurfaceKHR* out;
+        bool made = false;
+        ~Undo() {
+            if (made) return;
+            if (surface) vkDestroySurfaceKHR(g.instance, surface, nullptr);
+            if (out) *out = VK_NULL_HANDLE;
+            if (g.device) vkDestroyDevice(g.device, nullptr);
+            if (g.instance) let_go_of_instance(g.instance);
+        }
+    } undo{g, surface, surface_out};
     // The layers the loader offers, for the log: another program's implicit layer comes into the game unasked, and one
     // that misbehaves can stop it starting with nothing said (GitHub issue 2's log had Steam's Fossilize in it).
     {
@@ -337,7 +400,6 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     check(vkCreateInstance(&ici, nullptr, &g.instance), "vkCreateInstance");
     volkLoadInstance(g.instance);
 
-    VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (make_surface) {
         surface = make_surface(g.instance, surface_arg);
         if (surface_out) *surface_out = surface;
@@ -614,20 +676,23 @@ Gpu Gpu::create(std::span<const char* const> instance_extensions, bool want_swap
     if (const VkResult made = vkCreateDevice(g.physical, &dci, nullptr, &g.device); made != VK_SUCCESS) {
         // A driver that lists its card but won't start it (a broken install, a card handed to a virtual machine) ended the
         // game though another card would have done: it is left out, and the choice made again without it.
-        note("Vulkan: %s's driver wouldn't start (vkCreateDevice: %s): trying another graphics device", g.name.c_str(), result_name(made));
+        if (!t_attempt) note("Vulkan: %s's driver wouldn't start (vkCreateDevice: %s): trying another graphics device", g.name.c_str(), result_name(made));
         g_not_starting.emplace_back(g.name, result_name(made));
         if (surface) vkDestroySurfaceKHR(g.instance, surface, nullptr);
         if (surface_out) *surface_out = VK_NULL_HANDLE;
         let_go_of_instance(g.instance);
+        undo.made = true;  // (nothing left to undo: the next try has its own)
         return create(instance_extensions, want_swapchain, make_surface, surface_arg, surface_out);
     }
     volkLoadDevice(g.device);
+    detail::DeviceObjects::wrap();
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
+    undo.made = true;
     return g;
 }
 
 void Gpu::destroy() {
-    if (device) vkDestroyDevice(device, nullptr);
+    if (device) detail::DeviceObjects::let_go(device), vkDestroyDevice(device, nullptr);
     if (instance) let_go_of_instance(instance);
     device = VK_NULL_HANDLE;
     instance = VK_NULL_HANDLE;

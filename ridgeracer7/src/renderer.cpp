@@ -1721,6 +1721,50 @@ bool lazy_writeback() {
     static const bool lazy = faults_handled() && !std::getenv("RR7_EAGER_WRITEBACK");
     return lazy;
 }
+// ---- The graphics device lost ----
+//
+// What draws (the RSX's thread, or its two) goes in by on_card and comes out as it is done: while the device is lost it waits
+// at the door, wherever in a frame it is, until the window's thread has let go of the Renderer whole (renderer_let_go, with
+// nobody inside) and made another (renderer_start). The call that found the loss is given up, and so is what was drawn
+// and not yet in guest memory. Threads that only touch guest memory wait for nothing: write_back_pages.
+std::atomic<int> g_inside{0};
+thread_local bool t_inside = false;
+std::atomic<uint32_t> g_let_go{0};  // Renderers let go of
+uint32_t g_kept_of = 0;             // ...when renderer_kept_indices last gave a draw a list, which is one's own
+struct Carried {
+    uint64_t flushes = 0, reads = 0, textures_written = 0;  // (what outlives a Renderer is compared with these: they go on)
+} g_carried;
+bool g_ever_started = false;
+void reset_records();  // (the frames kept for interpolation)
+void go_in() {
+    for (;;) {
+        g_inside.fetch_add(1);
+        if (!host::device_lost()) break;
+        g_inside.fetch_sub(1);
+        while (host::device_lost()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    t_inside = true;
+}
+void go_out() {
+    t_inside = false;
+    g_inside.fetch_sub(1);
+}
+template <typename F>
+void on_card(F&& use) {
+    if (t_inside) return use();
+    struct In {
+        In() { go_in(); }
+        ~In() { go_out(); }
+    } in;
+    try {
+        use();
+    } catch (const host::DeviceLost&) {
+        t_holding_pending = false;
+    }
+}
+// The pipeline cache's counts, from any thread: none while there is no Renderer (nobody waits for them).
+PipelineCache::Counts pipeline_counts();
+
 std::mutex g_present_mutex;
 std::mutex g_frames_mutex;  // (renderer_frames_mutex)
 std::function<void(const Frame&)> g_present;
@@ -2217,7 +2261,8 @@ VkDescriptorPool batch_sets_pool(Renderer& r) {
 
 void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
     if (parts_timed()) count_vulkan_calls();
-    auto* r = new Renderer;  // (for the process's life: it ends without unwinding)
+    auto* r = new Renderer;  // (for the process's life, which ends without unwinding, or until the device is lost: renderer_let_go)
+    r->flushes = g_carried.flushes, r->reads = g_carried.reads, r->textures_written = g_carried.textures_written;
     r->gpu = &gpu;
     r->queue = &queue;
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -2347,7 +2392,7 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     if (const char* copy = std::getenv("RR7_COPY_SURFACES"); copy && *copy && *copy != '0') g_copy_surfaces = true;
     if (g_copy_surfaces) qilin::rt::log("renderer: surfaces sampled are copied, and made ready to copy at each flush (RR7_COPY_SURFACES)");
     r->kept_runs.reserve(kMostKnownRuns + kMostKnownRuns / 8), r->kept_lists.reserve(kMostKnownRuns / 4);  // (not grown, and gone through whole, in a scene's first frame)
-    g_renderer = r;
+    g_renderer = r, g_ever_started = true;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
     if (r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT && !gpu.depth_bias_unorm)
         qilin::rt::log("renderer: this GPU has no VK_EXT_depth_bias_control, so polygon offset on the float depth buffer is smaller than the console's for near geometry");
@@ -2356,6 +2401,44 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
 }
 
 bool renderer_started() { return g_renderer != nullptr; }
+
+void renderer_let_go() {
+    // (Nobody comes in while the device is lost; who is inside finds it lost, or is done.)
+    for (unsigned waited = 0; g_inside.load() != 0; ++waited) {
+        if (waited == 10'000) fatal("the renderer didn't stop within ten seconds of the graphics device's loss");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!g_renderer) return;
+    Renderer& r = *g_renderer;
+    vertex_jobs().finish();  // (they write into the arenas; one may touch a surface's pages: before the lock)
+    {
+        const std::lock_guard lock(*r.queue);
+        (void)vkDeviceWaitIdle(r.gpu->device);
+    }
+    {
+        const std::lock_guard lock(g_pending_mutex);
+        for (SurfaceEntry* s : g_pending) guest_protect(s->page_from, s->page_to, true), s->pending.store(false, std::memory_order_release);
+        g_pending.clear();
+        // (Every page watched is writable again, and names nothing of the Renderer's.)
+        if (write_watch()) unwatch_bytes(0, uint64_t{1} << 32);
+        g_renderer = nullptr;
+    }
+    r.cache.stop();
+    fsr3_fg_shutdown(), fsr3_upscale_shutdown();
+    r.fsr3.inputs.destroy();
+    reset_records();
+    g_carried = {r.flushes + 1, r.reads + 1, r.textures_written + 1};
+    // (Its buffers and images are the device's, let go of with it: host::Gpu::destroy.)
+    delete &r;
+    ++g_let_go;
+}
+
+void renderer_while_away(const std::function<void()>& wait) {
+    if (!t_inside) return wait();
+    go_out();
+    wait();
+    go_in();
+}
 bool renderer_fsr3_available() { return g_renderer && g_renderer->gpu->storage_without_format; }
 
 namespace {
@@ -2609,6 +2692,7 @@ uint64_t surface_to_guest(SurfaceEntry& s) {
     return h;
 }
 
+void copy_back(const std::vector<SurfaceEntry*>& due);
 // Writes back the pending surfaces on guest pages [from, to), and every pending surface sharing a page with one of those
 // (making a page readable makes it readable for all of them). g_pending_mutex held.
 void write_back_pages(uint64_t from, uint64_t to) {
@@ -2629,6 +2713,15 @@ void write_back_pages(uint64_t from, uint64_t to) {
         }
     }
     if (due.empty()) return;
+    try {
+        if (!host::device_lost()) return copy_back(due);
+    } catch (const host::DeviceLost&) {
+    }
+    // (The device is lost, and the pictures with it: guest memory stays as it was, and can be touched again.)
+    for (SurfaceEntry* s : due) guest_protect(s->page_from, s->page_to, true), s->pending.store(false, std::memory_order_release);
+}
+
+void copy_back(const std::vector<SurfaceEntry*>& due) {
     const Clock::time_point start = Clock::now();
     // Their images to their staging buffers. (Each is in the layout the last batch submitted left it in, and is given back
     // in it: a batch being recorded meanwhile goes on from there. The lock is held at each submission, so none comes
@@ -3584,9 +3677,15 @@ void begin_batch(Renderer& r, bool update_packs = true) {
 
 // The batch: everything drawn since the last flush is submitted, and its surfaces written back to guest memory (when
 // touched: then nothing waits for it here).
-void renderer_vertices_converted() { vertex_jobs().finish(); }
-bool renderer_reads_unwatched() { return g_renderer && (g_renderer->read_unwatched || !g_renderer->to_watch.empty()); }
-void renderer_vertices_read() {
+void renderer_vertices_converted() {
+    on_card([] { vertex_jobs().finish(); });
+}
+bool renderer_reads_unwatched() {
+    bool unwatched = false;
+    on_card([&] { unwatched = g_renderer && (g_renderer->read_unwatched || !g_renderer->to_watch.empty()); });
+    return unwatched;
+}
+static void vertices_read_now() {
     vertex_jobs().finish();
     if (!g_renderer) return;
     Renderer& r = *g_renderer;
@@ -3596,7 +3695,9 @@ void renderer_vertices_read() {
     add_draw_stat(g_stats.reads_told, 1);
 }
 
-bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
+void renderer_vertices_read() { on_card(vertices_read_now); }
+
+static bool kept_indices_now(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
@@ -3636,7 +3737,13 @@ bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
     return true;
 }
 
-void renderer_flush(const char* why) {
+bool renderer_kept_indices(const IndexArray& array, KeptIndicesFound& found) {
+    bool kept = false;
+    on_card([&] { g_kept_of = g_let_go.load(), kept = kept_indices_now(array, found); });
+    return kept;
+}
+
+static void flush_now(const char* why) {
     if (!g_renderer || !g_renderer->recording) return;
     vertex_jobs().finish();  // (the batch's vertices in the arena before it is submitted)
     const Clock::time_point flush_start = Clock::now();
@@ -3850,7 +3957,11 @@ void renderer_flush(const char* why) {
 }
 
 
-void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
+void renderer_flush(const char* why) {
+    on_card([&] { flush_now(why); });
+}
+
+static void guest_written_now(uint32_t address, uint64_t bytes, const char* why) {
     // (The RSX writes guest memory itself here: draws before it read their vertices first, as a console's would. Only
     // those still being read there are waited for: the game's inline transfers, one a draw or more, rarely are.)
     vertex_jobs().finish_if_reads(guest_memory() + address, static_cast<size_t>(bytes));
@@ -3871,6 +3982,10 @@ void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
     if (r.kept_batch == r.flushes)
         for (KeptRun* k : r.kept_now)
             if (k->checked == r.flushes && overlaps(address, bytes, k->address, k->bytes)) k->checked = UINT64_MAX;
+}
+
+void renderer_guest_written(uint32_t address, uint64_t bytes, const char* why) {
+    on_card([&] { guest_written_now(address, bytes, why); });
 }
 
 void renderer_film_picture_written(uint32_t address, uint64_t bytes) {
@@ -3913,7 +4028,7 @@ RendererGuestWrite::~RendererGuestWrite() {
 }
 
 bool renderer_fault(uint32_t address) {
-    if (!renderer_started()) return false;
+    if (!g_ever_started) return false;  // (while a lost device's renderer is being made again too: a page let go of just now)
     if (write_watch() && watch_fault(address / guest_page_size())) return true;  // (a write to a watched texture's page)
     if (!lazy_writeback()) return false;
     if (t_holding_pending) fatal("the renderer touched guest memory at %08x, on a page of a surface not yet written back, while writing surfaces back", address);
@@ -3958,7 +4073,7 @@ void renderer_report() {
                    ms(g_stats.gpu_draw_ns), ms(g_stats.gpu_copy_ns));
     qilin::rt::log("renderer: %llu textures copied from surfaces on the GPU, %llu surfaces sampled as they are", static_cast<unsigned long long>(g_stats.surface_textures.load()),
                    static_cast<unsigned long long>(g_stats.surfaces_sampled.load()));
-    const PipelineCache::Counts pipelines = g_renderer ? g_renderer->cache.counts() : PipelineCache::Counts{};
+    const PipelineCache::Counts pipelines = pipeline_counts();
     qilin::rt::log("renderer: %llu pipelines made ahead, %llu when a draw needed them (%.0f ms making them; %llu draws waited for one being made ahead); %llu MB written to the arenas, %llu MB copied on the GPU",
                    static_cast<unsigned long long>(pipelines.ahead), static_cast<unsigned long long>(pipelines.drawing),
                    static_cast<double>(pipelines.drawing_ns) / 1e6, static_cast<unsigned long long>(pipelines.waited),
@@ -4023,8 +4138,18 @@ void renderer_report() {
     for (const auto& [why, count] : g_flush_reasons) qilin::rt::log("renderer: %llu flushes for %s", static_cast<unsigned long long>(count), why.c_str());
 }
 
+namespace {
+PipelineCache::Counts pipeline_counts() {
+    PipelineCache::Counts counts;
+    g_inside.fetch_add(1);
+    if (!host::device_lost() && g_renderer) counts = g_renderer->cache.counts();
+    g_inside.fetch_sub(1);
+    return counts;
+}
+}  // namespace
+
 RendererCounters renderer_counters() {
-    const PipelineCache::Counts pipelines = g_renderer ? g_renderer->cache.counts() : PipelineCache::Counts{};
+    const PipelineCache::Counts pipelines = pipeline_counts();
     return {g_stats.draws.load(), pipelines.ahead, pipelines.drawing, pipelines.waited, g_stats.arena_bytes.load(), g_stats.copied_bytes.load(), g_stats.kept_lists.load()};
 }
 
@@ -4056,7 +4181,7 @@ RendererTimes renderer_times() {
     t.overlap_flushes = g_stats.overlap_flushes, t.overlap_flush_ns = g_stats.overlap_flush_ns;
     t.evicted = g_stats.evicted, t.evict_ns = g_stats.evict_ns;
     for (size_t i = 0; i < kDrawSteps; ++i) t.step_ns[i] = g_stats.step_ns[i];
-    if (g_renderer) t.pipeline_ns = g_renderer->cache.counts().drawing_ns;
+    t.pipeline_ns = pipeline_counts().drawing_ns;
     return t;
 }
 
@@ -4106,6 +4231,7 @@ struct FrameRecord {
 };
 FrameRecord g_records[2];
 unsigned g_record_now = 0;  // this frame's
+void reset_records() { g_records[0].reset(), g_records[1].reset(); }
 
 uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qilin::rt::TranslatedShader& fs, uint32_t surface) {
     uint64_t h = 1469598103934665603ull;
@@ -4803,7 +4929,7 @@ bool fsr3_make_between(Renderer& r, const SurfaceEntry& display, uint32_t width,
 }
 }  // namespace
 
-void renderer_draw(const Draw& d) {
+static void draw_now(const Draw& d) {
     if (!g_renderer) fatal("the game draws, and there is no renderer (no window)");
     const Clock::time_point draw_start = timed_now();
     Renderer& r = *g_renderer;
@@ -6009,7 +6135,15 @@ void renderer_draw(const Draw& d) {
     add_draw_stat(g_stats.draw_ns, timed_since(draw_start));
 }
 
-void renderer_clear(const Clear& c) {
+void renderer_draw(const Draw& d) {
+    on_card([&] {
+        // (Given its indices as a list of a Renderer let go of since: left out.)
+        if (d.kept_indices && g_kept_of != g_let_go.load()) return;
+        draw_now(d);
+    });
+}
+
+static void clear_now(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
     Renderer& r = *g_renderer;
@@ -6166,7 +6300,11 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
 }
 }  // namespace
 
-bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
+void renderer_clear(const Clear& c) {
+    on_card([&] { clear_now(c); });
+}
+
+static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
     if (!g_renderer) return false;
     hud_turn();  // (the HUD's groups: this frame's 2D places the next frame's)
     Renderer& r = *g_renderer;
@@ -6174,7 +6312,15 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
     // and FSR 3's next scene chosen.)
     struct Next {
         Renderer& r;
-        ~Next() { g_record_now ^= 1, g_records[g_record_now].reset(), fsr3_turn(r); }
+        uint32_t let_go = g_let_go.load();
+        ~Next() {
+            if (g_let_go.load() != let_go) return;  // (the game was held at this flip, and the Renderer let go of meanwhile)
+            g_record_now ^= 1, g_records[g_record_now].reset();
+            try {
+                fsr3_turn(r);
+            } catch (const host::DeviceLost&) {  // (noted: the next call waits for the device made again)
+            }
+        }
     } next{r};
     g_records[g_record_now].shown = address;
     // (FSR 3's scene not ended by a draw after it: ended now.)
@@ -6217,8 +6363,15 @@ bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t he
         submit_flip_commands(r);
     }
     if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
+    if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
     present_frame(Frame{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)});
     return true;
+}
+
+bool renderer_flip(uint32_t address, uint32_t pitch, uint32_t width, uint32_t height) {
+    bool shown = true;  // (a flip the device was lost in: nothing to show)
+    on_card([&] { shown = flip_now(address, pitch, width, height); });
+    return shown;
 }
 
 void renderer_frame_image(int gpu_frame, VkImage& image, VkImageView& view, uint32_t& width, uint32_t& height, float& aspect, uint32_t& lines) {

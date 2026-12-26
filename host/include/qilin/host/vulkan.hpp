@@ -19,7 +19,30 @@
 namespace qilin::host {
 
 [[noreturn]] void die(const char* format, ...);
-void check(VkResult r, const char* what);  // dies with the call's name and the error, by name
+void check(VkResult r, const char* what);  // dies with the call's name and the error, by name (a lost device: below)
+// ---- The graphics device lost (VK_ERROR_DEVICE_LOST: the driver stopped or reset the GPU, or the card is gone) ----
+// Once the program says it can go on after one (recover_lost_devices), check notes the loss and throws DeviceLost instead of
+// ending the program: whoever drives the device from a thread takes it there, draws nothing more while device_lost() says so,
+// and the window's thread lets go of all that is on the device and has it made again (device_made_again).
+struct DeviceLost {};
+void recover_lost_devices(bool on);
+bool device_lost();
+void device_made_again();
+// Tests: the next submission finds the device lost. So does the first one so many seconds after the program can go on that
+// QILIN_TEST_DEVICE_LOST says (several: with commas between them).
+void lose_device();
+// While one of these is there, what would end the program on this thread (die) throws NoDevice instead: for trying whether
+// there is a device again.
+struct NoDevice {
+    std::string why;
+};
+class Attempt {
+public:
+    Attempt();
+    ~Attempt();
+    Attempt(const Attempt&) = delete;
+    Attempt& operator=(const Attempt&) = delete;
+};
 const char* result_name(VkResult r);       // "VK_ERROR_DEVICE_LOST", or "an unknown result"
 // Where die's message goes instead of only stderr: the program's own fatal
 // path (its log), which doesn't return. Unset, die writes to stderr and exits.
@@ -110,8 +133,11 @@ struct Gpu {
     static Gpu create(std::span<const char* const> instance_extensions, bool want_swapchain,
                       VkSurfaceKHR (*make_surface)(VkInstance, void*) = nullptr, void* surface_arg = nullptr,
                       VkSurfaceKHR* surface_out = nullptr);
+    // (With whatever was made on the device and is still there: device_objects.hpp.)
     void destroy();
 
+    // The devices whose driver wouldn't start this run are tried again (after a lost device).
+    static void forget_refusals();
     // The device to use when it's there (by its name; empty: the best one).
     // Set before create.
     static void prefer(const std::string& name);

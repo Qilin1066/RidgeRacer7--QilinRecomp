@@ -285,6 +285,16 @@ void trace_parts() {
     part(trace::kPartDecodeNs, now.decode_ns - was.decode_ns);
     part(trace::kPartImageNs, now.image_ns - was.image_ns);
     part(trace::kPartEvictNs, now.evict_ns - was.evict_ns);
+    part(trace::kPartFinishNs, now.finish_ns - was.finish_ns);
+    part(trace::kPartWatchNs, now.watch_ns - was.watch_ns);
+    part(trace::kPartClearNs, now.clear_ns - was.clear_ns);
+    part(trace::kPartBlockNs, now.block_ns - was.block_ns);
+    if (g_render.on) {
+        static std::array<uint64_t, 4> waits_was{};
+        const std::array<uint64_t, 4> waits{g_render.idle_ns.load(), g_render.report_ns.load(), g_render.read_ns.load(), g_render.behind_ns.load()};
+        for (uint32_t i = 0; i < waits.size(); ++i) part(trace::kPartIdleNs + i, waits[i] - waits_was[i]);
+        waits_was = waits;
+    }
     for (size_t i = 0; i < kDrawSteps; ++i) part(trace::kPartStepNs + static_cast<uint32_t>(i), now.step_ns[i] - was.step_ns[i]);
     static uint64_t cpu_was = trace::thread_cpu_ns();
     const uint64_t cpu = trace::thread_cpu_ns();
@@ -835,7 +845,7 @@ void serve() {
         g_times.begin(g_flips);
     }
     if (split) {
-        g_render.timing = g_times.every != 0;
+        g_render.timing = g_times.every != 0 || trace::on();
         g_render.on = true;
         rsx_waits_mark(false);  // (the render thread marks the blank, in turn: before_wait)
         qilin::rt::needed_thread("drawing", [] {

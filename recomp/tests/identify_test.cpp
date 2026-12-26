@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <print>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -141,7 +142,7 @@ std::string file_text(const fs::path& path) {
 // accents together): it must read its arguments in UTF-8 from the UTF-16 command line on Windows, and every path it
 // makes from one, or finds in the folder, must stay Unicode.
 int test_command_line(const fs::path& qilin_exe) {
-    const fs::path root = fs::temp_directory_path() / u8"qilin-rr7-\u30ea\u30c3\u30b8 \u00e9t\u00e9";
+    const fs::path root = (fs::temp_directory_path() / u8"qilin-rr7-\u30ea\u30c3\u30b8 \u00e9t\u00e9").concat("-" + std::to_string(std::random_device{}()));
     const fs::path game = root / u8"\u30ea\u30c3\u30b8\u30ec\u30fc\u30b5\u30fc7 \u00e9t\u00e9 \u00fc";
     make_game(game, make_elf(), "BLUS30001", "01.02", true, true);
     write(game / "PS3_GAME" / "USRDIR" / u8"\u4fdd\u5b58 \u00e9.txt", Bytes{1});  // (a file the search for EBOOT.BIN passes)
@@ -191,7 +192,7 @@ int main(int argc, char** argv) {
     const CommandLine command_line(argc, argv);
     if (command_line.count() == 3 && std::string_view(command_line.values()[1]) == "--qilin")
         return test_command_line(native_path(command_line.values()[2]));
-    const fs::path root = fs::temp_directory_path() / "qilin-rr7-identify-test";
+    const fs::path root = (fs::temp_directory_path() / "qilin-rr7-identify-test").concat("-" + std::to_string(std::random_device{}()));
     const fs::path game = root / "Ridge Racer 7 (USA)";
     const Bytes elf = make_elf();
     const auto program = Elf::parse(elf);

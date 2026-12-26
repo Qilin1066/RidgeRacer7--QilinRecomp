@@ -9,6 +9,7 @@
 #include <functional>
 #include <iterator>
 #include <print>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -314,7 +315,7 @@ void test_images(const fs::path& root) {
 }  // namespace
 
 int main() {
-    test_images(fs::temp_directory_path() / "qilin-rr7-disc-image-test");
+    test_images((fs::temp_directory_path() / "qilin-rr7-disc-image-test").concat("-" + std::to_string(std::random_device{}())));
     {
         // The same in a folder very deep in others, as the launcher names one on Windows (\\?\C:\...).
         const deep::Folder far_down("qilin-rr7-disc-image");

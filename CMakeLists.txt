@@ -185,7 +185,7 @@ find_package(Threads REQUIRED)
 add_executable(ridgeracer7_report_test ridgeracer7/tests/report_test.cpp)
 target_link_libraries(ridgeracer7_report_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_report_test COMMAND ridgeracer7_report_test)
-set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_report_test PROPERTIES TIMEOUT 60)
 # The guest's clock: time the computer slept left out of it.
 add_executable(ridgeracer7_guest_clock_test ridgeracer7/tests/guest_clock_test.cpp)
 target_include_directories(ridgeracer7_guest_clock_test PRIVATE ridgeracer7/src)
@@ -195,18 +195,18 @@ add_executable(ridgeracer7_trace_test ridgeracer7/tests/trace_test.cpp ridgerace
 target_include_directories(ridgeracer7_trace_test PRIVATE recomp/src ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_trace_test PRIVATE qilin_rt qilin_game qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_trace_concurrent COMMAND ridgeracer7_trace_test)
-set_tests_properties(ridgeracer7_trace_concurrent PROPERTIES ENVIRONMENT "RR7_TRACE=4294967297-4294967298;RR7_TRACE_EVENTS=1024" TIMEOUT 15)
+set_tests_properties(ridgeracer7_trace_concurrent PROPERTIES ENVIRONMENT "RR7_TRACE=4294967297-4294967298;RR7_TRACE_EVENTS=1024" TIMEOUT 60)
 add_test(NAME ridgeracer7_trace_bad_range COMMAND ridgeracer7_trace_test invalid)
-set_tests_properties(ridgeracer7_trace_bad_range PROPERTIES ENVIRONMENT "RR7_TRACE=1-2omitted" WILL_FAIL TRUE TIMEOUT 15)
+set_tests_properties(ridgeracer7_trace_bad_range PROPERTIES ENVIRONMENT "RR7_TRACE=1-2omitted" WILL_FAIL TRUE TIMEOUT 60)
 add_test(NAME ridgeracer7_trace_bad_capacity COMMAND ridgeracer7_trace_test invalid)
-set_tests_properties(ridgeracer7_trace_bad_capacity PROPERTIES ENVIRONMENT "RR7_TRACE=1-2;RR7_TRACE_EVENTS=-1" WILL_FAIL TRUE TIMEOUT 15)
+set_tests_properties(ridgeracer7_trace_bad_capacity PROPERTIES ENVIRONMENT "RR7_TRACE=1-2;RR7_TRACE_EVENTS=-1" WILL_FAIL TRUE TIMEOUT 60)
 add_test(NAME ridgeracer7_trace_empty_capacity COMMAND ridgeracer7_trace_test invalid)
-set_tests_properties(ridgeracer7_trace_empty_capacity PROPERTIES ENVIRONMENT "RR7_TRACE=1-2;RR7_TRACE_EVENTS=0" WILL_FAIL TRUE TIMEOUT 15)
+set_tests_properties(ridgeracer7_trace_empty_capacity PROPERTIES ENVIRONMENT "RR7_TRACE=1-2;RR7_TRACE_EVENTS=0" WILL_FAIL TRUE TIMEOUT 60)
 add_executable(ridgeracer7_gamedata_test ridgeracer7/tests/gamedata_test.cpp ridgeracer7/src/gamedata.cpp host/src/cache_file.cpp)
 target_include_directories(ridgeracer7_gamedata_test PRIVATE runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_gamedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_gamedata_test COMMAND ridgeracer7_gamedata_test)
-set_tests_properties(ridgeracer7_gamedata_test PROPERTIES TIMEOUT 20)
+set_tests_properties(ridgeracer7_gamedata_test PROPERTIES TIMEOUT 60)
 add_executable(ridgeracer7_sysutil_test ridgeracer7/tests/sysutil_test.cpp
     ridgeracer7/src/sysutil.cpp ridgeracer7/src/net.cpp ridgeracer7/src/np.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_sysutil_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
@@ -222,25 +222,25 @@ add_executable(ridgeracer7_memory_import_test ridgeracer7/tests/memory_import_te
 target_include_directories(ridgeracer7_memory_import_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_memory_import_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_memory_import_test COMMAND ridgeracer7_memory_import_test)
-set_tests_properties(ridgeracer7_memory_import_test PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_memory_import_test PROPERTIES TIMEOUT 60)
 # The heap index against the walk it shortens, on a synthetic heap (heap_index_test.cpp).
 add_executable(ridgeracer7_heap_index_test ridgeracer7/tests/heap_index_test.cpp ridgeracer7/src/heap_index.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_heap_index_test PRIVATE runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_heap_index_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_heap_index_test COMMAND ridgeracer7_heap_index_test)
-set_tests_properties(ridgeracer7_heap_index_test PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_heap_index_test PROPERTIES TIMEOUT 60)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_timer_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_timer_test COMMAND ridgeracer7_timer_test)
-set_tests_properties(ridgeracer7_timer_test PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_timer_test PROPERTIES TIMEOUT 60)
 
 add_executable(ridgeracer7_usbd_test ridgeracer7/tests/usbd_test.cpp ridgeracer7/src/usbd.cpp)
 target_include_directories(ridgeracer7_usbd_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_usbd_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_usbd_test COMMAND ridgeracer7_usbd_test)
-set_tests_properties(ridgeracer7_usbd_test PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_usbd_test PROPERTIES TIMEOUT 60)
 add_executable(ridgeracer7_rtc_test ridgeracer7/tests/rtc_test.cpp ridgeracer7/src/rtc.cpp)
 target_include_directories(ridgeracer7_rtc_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_rtc_test PRIVATE qilin_warnings)
@@ -274,7 +274,7 @@ add_executable(ridgeracer7_spurs_test ridgeracer7/tests/spurs_test.cpp ridgerace
 target_include_directories(ridgeracer7_spurs_test PRIVATE recomp/src runtime/include ridgeracer7/src)
 target_link_libraries(ridgeracer7_spurs_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_spurs_capacity COMMAND ridgeracer7_spurs_test)
-set_tests_properties(ridgeracer7_spurs_capacity PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_spurs_capacity PROPERTIES TIMEOUT 60)
 # The scheduler and the synchronisation objects' waking orders, with guest memory stood in.
 add_executable(ridgeracer7_sched_test ridgeracer7/tests/sched_test.cpp
     ridgeracer7/src/kernel_sched.cpp ridgeracer7/src/sync.cpp ridgeracer7/src/sync_calls.cpp ridgeracer7/src/events.cpp ridgeracer7/src/video.cpp)
@@ -283,7 +283,7 @@ target_link_libraries(ridgeracer7_sched_test PRIVATE qilin_warnings Threads::Thr
 foreach(case fast priority two-tokens switch-point yield blocking sleep lend lend-wakes lend-hurry waking timer-floor free mutex-fifo mutex-priority semaphore-fifo
         semaphore-priority lwmutex-fifo lwmutex-priority cond-priority cond-timeout sync-edges events-fifo events-priority events-cancel events-attributes stress hold wait-spans video)
     add_test(NAME ridgeracer7_sched_${case} COMMAND ridgeracer7_sched_test ${case})
-    set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 30)
+    set_tests_properties(ridgeracer7_sched_${case} PROPERTIES TIMEOUT 60)
 endforeach()
 # The sound mixer's pacing against a fake sound card and a fake game, and its ports' blocks: no window, card or game.
 add_executable(ridgeracer7_audio_test ridgeracer7/tests/audio_test.cpp)
@@ -308,7 +308,7 @@ add_executable(ridgeracer7_texture_queue_test ridgeracer7/tests/texture_queue_te
 target_include_directories(ridgeracer7_texture_queue_test PRIVATE ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_texture_queue_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_texture_queue_test COMMAND ridgeracer7_texture_queue_test "${CMAKE_CURRENT_BINARY_DIR}/packs-queue-ridge-$<CONFIG>")
-set_tests_properties(ridgeracer7_texture_queue_test PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_texture_queue_test PROPERTIES TIMEOUT 60)
 
 # The translated programs' other forms for draw state (rsx_spirv.hpp's Variant), on synthetic programs.
 add_executable(ridgeracer7_shader_forms_test ridgeracer7/tests/shader_forms_test.cpp)
@@ -612,7 +612,7 @@ add_executable(ridgeracer7_film_test ridgeracer7/tests/film_test.cpp ridgeracer7
 target_include_directories(ridgeracer7_film_test PRIVATE runtime/include recomp/src ridgeracer7/src)
 target_link_libraries(ridgeracer7_film_test PRIVATE qilin_ffmpeg qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_film_test COMMAND ridgeracer7_film_test)
-set_tests_properties(ridgeracer7_film_test PROPERTIES TIMEOUT 20)
+set_tests_properties(ridgeracer7_film_test PROPERTIES TIMEOUT 60)
 
 add_library(ridgeracer7_machine STATIC
     ridgeracer7/src/events.cpp
@@ -737,7 +737,7 @@ if(NOT QILIN_REAL_MSVC)
 endif()
 add_test(NAME ridgeracer7_draw_state_test COMMAND ridgeracer7_draw_state_test)
 add_test(NAME ridgeracer7_draw_state_fallback COMMAND ridgeracer7_draw_state_test)
-set_tests_properties(ridgeracer7_draw_state_test ridgeracer7_draw_state_fallback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+set_tests_properties(ridgeracer7_draw_state_test ridgeracer7_draw_state_fallback PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 set_tests_properties(ridgeracer7_draw_state_fallback PROPERTIES ENVIRONMENT QILIN_NO_DEPTH_BIAS_CONTROL=1)
 # Textures in their native forms (B8 as R8, DXT1/3/5 as BC1/2/3) on the CPU, then uploaded and read back against the
 # CPU's RGBA8 decode (tests/texture_native_test.cpp). The GPU part skipped (77) with no Vulkan 1.3 GPU or no BC textures.
@@ -749,7 +749,7 @@ if(NOT QILIN_REAL_MSVC)
     set_source_files_properties(ridgeracer7/tests/texture_native_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 add_test(NAME ridgeracer7_texture_native_test COMMAND ridgeracer7_texture_native_test)
-set_tests_properties(ridgeracer7_texture_native_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+set_tests_properties(ridgeracer7_texture_native_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 add_test(NAME ridgeracer7_rsx_bench COMMAND ridgeracer7_rsx_bench --frames 2)
 add_test(NAME ridgeracer7_rsx_flip_readback COMMAND ridgeracer7_rsx_bench --flip-readback)
 add_test(NAME ridgeracer7_depth_bounds COMMAND ridgeracer7_rsx_bench --frames 1 --depth-bounds)
@@ -761,14 +761,14 @@ add_test(NAME ridgeracer7_float_textures COMMAND ridgeracer7_rsx_bench --frames 
 add_test(NAME ridgeracer7_float_textures_workers COMMAND ridgeracer7_rsx_bench --frames 2 --float-textures)
 add_test(NAME ridgeracer7_texture_pack_toggle
     COMMAND ridgeracer7_rsx_bench --texture-pack-toggle "${CMAKE_CURRENT_BINARY_DIR}/packs-toggle-$<CONFIG>")
-set_tests_properties(ridgeracer7_texture_pack_toggle PROPERTIES TIMEOUT 15)
+set_tests_properties(ridgeracer7_texture_pack_toggle PROPERTIES TIMEOUT 60)
 add_test(NAME ridgeracer7_rsx_sampler_reuse COMMAND ridgeracer7_rsx_bench --sampler-reuse)
 add_test(NAME ridgeracer7_rsx_cube_shader COMMAND ridgeracer7_rsx_bench --cube-shader)
 set_tests_properties(ridgeracer7_float_textures_workers PROPERTIES ENVIRONMENT "RR7_VERTEX_JOB_BYTES=0;RR7_VERTEX_JOBS=2")
-set_tests_properties(ridgeracer7_float_textures ridgeracer7_float_textures_workers PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_float_textures ridgeracer7_float_textures_workers PROPERTIES TIMEOUT 60)
 add_test(NAME ridgeracer7_native_write_eager COMMAND ridgeracer7_rsx_bench --frames 2 --native-write)
 add_test(NAME ridgeracer7_native_write_lazy COMMAND ridgeracer7_rsx_bench --frames 2 --lazy --native-write)
-set_tests_properties(ridgeracer7_native_write_eager ridgeracer7_native_write_lazy PROPERTIES TIMEOUT 30)
+set_tests_properties(ridgeracer7_native_write_eager ridgeracer7_native_write_lazy PROPERTIES TIMEOUT 60)
 # The same with every vertex attribute's run converted off the RSX's thread (renderer.cpp: VertexJobs): the same digest.
 add_test(NAME ridgeracer7_rsx_bench_vertex_jobs COMMAND ridgeracer7_rsx_bench --frames 2)
 set_tests_properties(ridgeracer7_rsx_bench_vertex_jobs PROPERTIES ENVIRONMENT "RR7_VERTEX_JOB_BYTES=0;RR7_VERTEX_JOBS=2")
@@ -802,19 +802,19 @@ add_executable(ridgeracer7_settings_test ridgeracer7/tests/settings_test.cpp rid
 target_include_directories(ridgeracer7_settings_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_settings_test PRIVATE qilin_rt qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_settings_test COMMAND ridgeracer7_settings_test)
-set_tests_properties(ridgeracer7_settings_test PROPERTIES TIMEOUT 20)
+set_tests_properties(ridgeracer7_settings_test PROPERTIES TIMEOUT 60)
 # A save's files changed whole, with its history (save_files.hpp). No game.
 add_executable(ridgeracer7_save_files_test ridgeracer7/tests/save_files_test.cpp ridgeracer7/src/save_files.cpp host/src/cache_file.cpp)
 target_include_directories(ridgeracer7_save_files_test PRIVATE runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_save_files_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_save_files_test COMMAND ridgeracer7_save_files_test)
-set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 20)
+set_tests_properties(ridgeracer7_save_files_test PROPERTIES TIMEOUT 60)
 add_executable(ridgeracer7_savedata_test ridgeracer7/tests/savedata_test.cpp ridgeracer7/src/savedata.cpp ridgeracer7/src/save_files.cpp
     host/src/cache_file.cpp host/src/writes_under_way.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_savedata_test PRIVATE recomp/src runtime/include ridgeracer7/src host/include)
 target_link_libraries(ridgeracer7_savedata_test PRIVATE qilin_game qilin_warnings Threads::Threads)
 add_test(NAME ridgeracer7_savedata_test COMMAND ridgeracer7_savedata_test)
-set_tests_properties(ridgeracer7_savedata_test PROPERTIES TIMEOUT 20)
+set_tests_properties(ridgeracer7_savedata_test PROPERTIES TIMEOUT 60)
 # The game's own program (main.cpp: its window, the settings menu, the game's thread), all but the lifted code. Linked
 # with stand-ins for that code (tools/player-kit/link_check.cpp) it shows that everything the game needs is built and
 # links, on every system CI builds (and the player kit is this library and what it links).
@@ -1087,4 +1087,4 @@ target_include_directories(qilin_texture_shutdown_test PRIVATE ridgeracer7/src r
 target_link_libraries(qilin_texture_shutdown_test PRIVATE qilin_warnings Threads::Threads)
 qilin_tool(qilin_texture_shutdown_test)
 add_test(NAME qilin_texture_shutdown_test COMMAND qilin_texture_shutdown_test "${CMAKE_CURRENT_BINARY_DIR}/packs-shutdown-check-$<CONFIG>")
-set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 15)
+set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 60)

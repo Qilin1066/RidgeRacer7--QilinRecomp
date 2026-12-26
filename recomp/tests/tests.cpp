@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <print>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1473,7 +1474,7 @@ void write(const std::filesystem::path& path, const Bytes& bytes) {
 
 void test_title() {
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "qilin-rr7-title-test";
+    const fs::path root = (fs::temp_directory_path() / "qilin-rr7-title-test").concat("-" + std::to_string(std::random_device{}()));
     std::error_code ec;
     fs::remove_all(root, ec);
     const fs::path usrdir = root / "PS3_GAME" / "USRDIR";
@@ -1579,7 +1580,7 @@ void test_content() {
         // The hard disk's content as the player is told of it, and `qilin dlc` from what players have (no RPCS3 needed for
         // content that is decrypted already).
         namespace fs = std::filesystem;
-        const fs::path root = fs::temp_directory_path() / "qilin-rr7-content-test";
+        const fs::path root = (fs::temp_directory_path() / "qilin-rr7-content-test").concat("-" + std::to_string(std::random_device{}()));
         fs::remove_all(root);
         const auto write = [](const fs::path& file, const std::string& bytes) {
             fs::create_directories(file.parent_path());
@@ -1671,7 +1672,7 @@ void test_content() {
     // `qilin decrypt`: what it says without a game, or without RPCS3 (it decrypts nothing itself).
     {
         namespace fs = std::filesystem;
-        const fs::path root = fs::temp_directory_path() / "qilin-rr7-decrypt-test";
+        const fs::path root = (fs::temp_directory_path() / "qilin-rr7-decrypt-test").concat("-" + std::to_string(std::random_device{}()));
         fs::remove_all(root);
         fs::create_directories(root / "PS3_GAME" / "USRDIR");
         const auto said = [&](const fs::path& game, const fs::path& rpcs3) {

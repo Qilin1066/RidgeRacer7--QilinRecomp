@@ -31,6 +31,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 - Android: a saves file that was cut off while it was copied is refused, also when the cut lies exactly between two files, and nothing is changed. It was taken for a whole one, and the saves after the cut were gone from the game (they stayed in the copy the app keeps of the saves before).
 - Windows: a file whose name holds half a character (Windows allows it, other programs rarely make one) no longer ends the program when it lies in the game's folder.
+- Linux: building the game takes less time and much less room. The bundled compiler wrote debug information nobody uses into every compiled file. The game is built again once after this update.
 
 ## [0.18.1] - 2026-12-25
 

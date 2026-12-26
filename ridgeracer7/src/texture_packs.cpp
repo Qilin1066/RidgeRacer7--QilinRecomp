@@ -338,7 +338,10 @@ bool TexturePacks::update() {
         lock.unlock();
 
         if (reindex) {
-            index_.clear(), ready_.clear(), ready_order_.clear(), requested_.clear(), held_bytes_ = 0;
+            std::vector<std::unique_ptr<PackImage>> gone;
+            for (Ready& ready : ready_order_) gone.push_back(std::move(ready.image));
+            free_later(std::move(gone));
+            index_.clear(), ready_.clear(), ready_order_.clear(), requested_.clear(), missed_.clear(), held_bytes_ = 0;
             if (!load_.empty()) work_added(waiting, idle);
         }
         if (!dump_.empty()) {
@@ -402,21 +405,37 @@ bool TexturePacks::update() {
 }
 
 void TexturePacks::keep_within_budget() {
+    if (held_bytes_ <= budget_) return;
+    std::vector<std::unique_ptr<PackImage>> gone;
     while (held_bytes_ > budget_ && ready_.size() > 1) {
-        const Ready& oldest = ready_order_.front();
+        Ready& oldest = ready_order_.front();
         held_bytes_ -= oldest.image->pixels.size() * sizeof(uint32_t);
+        gone.push_back(std::move(oldest.image));
+        if (!oldest.drawn) missed_.insert(oldest.name);
         requested_.erase(oldest.name);  // (asked for again when next drawn)
         ready_.erase(oldest.name);
         ready_order_.pop_front();
     }
+    free_later(std::move(gone));
+}
+
+void TexturePacks::free_later(std::vector<std::unique_ptr<PackImage>> images) {
+    if (images.empty()) return;
+    {
+        const std::lock_guard lock(m_);
+        for (std::unique_ptr<PackImage>& image : images) spent_.push_back(std::move(image));
+    }
+    work_.notify_one();  // (there is a worker: one read them)
 }
 
 const PackImage* TexturePacks::replacement(const PackName& name, bool mipmapped) {
     if (const auto it = ready_.find(name); it != ready_.end()) {
         ready_order_.splice(ready_order_.end(), ready_order_, it->second);
         ++replaced_;
+        it->second->drawn = true;
         return it->second->image.get();
     }
+    if (!missed_.empty()) missed_.erase(name);
     const auto file = index_.find(name);
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     size_t waiting;
@@ -497,13 +516,16 @@ bool TexturePacks::retry_dump(const std::string& name) {
 void TexturePacks::run() {
     for (;;) {
         std::optional<ScanRequest> scan;
+        std::vector<std::unique_ptr<PackImage>> spent;  // (freed as this goes, out of the lock)
         Job job;
         {
             std::unique_lock lock(m_);
             ++idle_;
-            work_.wait(lock, [&] { return stop_ || scan_request_ || !queue_.empty(); });
+            work_.wait(lock, [&] { return stop_ || scan_request_ || !queue_.empty() || !spent_.empty(); });
             --idle_;
             if (stop_ && queue_.empty()) return;
+            spent.swap(spent_);
+            if (!spent.empty()) continue;
             scan = std::exchange(scan_request_, std::nullopt);
             if (!scan) {
                 job = std::move(queue_.front());

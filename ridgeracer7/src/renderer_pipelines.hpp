@@ -226,7 +226,9 @@ private:
     bool working_ = false;  // whether there is a worker
     std::atomic<uint64_t> made_special_{0};
     bool ahead_done_ = false, save_asked_ = false;
-    std::chrono::steady_clock::time_point retry_after_{};  // under mutex_
+    static constexpr std::chrono::seconds kFirstRetry{3}, kLongestRetry{300};
+    std::chrono::steady_clock::time_point retry_after_{};  // under mutex_, as the next:
+    std::chrono::seconds retry_wait_ = kFirstRetry;        // how long the next failed save is left
     std::condition_variable work_;
     std::thread thread_;
     std::mutex files_mutex_;  // (one writer of the files at a time)

@@ -314,6 +314,21 @@ int main(int argc, char** argv) {
     }
     check(packs.ready(kept[1]) && !packs.ready(kept[2]), "using a replacement did not move it ahead of the oldest entry");
 
+    // One let go for room before it was ever drawn: the texture waiting for it is told to look again, asks again, and gets it.
+    packs.reload(); (void)packs.update();
+    if (!wait_for_index(kept.front())) return 2;
+    const auto read_in = [&](const std::string& name) {
+        for (const auto until = std::chrono::steady_clock::now() + 5s; !packs.ready(name) && std::chrono::steady_clock::now() < until;) {
+            std::this_thread::sleep_for(1ms);
+            (void)packs.update();
+        }
+    };
+    for (const std::string& name : kept) (void)packs.replacement(name, false), read_in(name);  // (none drawn)
+    check(packs.held_bytes() <= 8 && packs.ready(kept[0]), "a replacement let go before it was drawn leaves its texture waiting for good");
+    check(!packs.replacement(kept[0], false) && !packs.ready(kept[0]), "a replacement let go before it was drawn wasn't asked for again");
+    read_in(kept[0]);
+    check(packs.replacement(kept[0], false) != nullptr, "a replacement let go before it was drawn wasn't read again");
+
     std::ofstream(root / "blocked-dump") << "regular file";
     packs.configure(root / "load", root / "blocked-dump"); (void)packs.update();
     check(!packs.dumping() && !packs.want_dump(good_name), "an unusable dump directory stayed active");

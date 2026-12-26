@@ -896,15 +896,22 @@ void PipelineCache::write_files(bool now) {
         if (now || !qilin::rt::wanted_thread("writing the pipelines' files", behind)) write();
     }
     const bool saved = keys_written && cache_written;
+    bool first_failure = false;
     {
         const std::lock_guard lock(mutex_);
         retry_after_ = {};
-        if (!saved) {
-            retry_after_ = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        if (saved) {
+            retry_wait_ = kFirstRetry;
+        } else {
+            // (Each time twice as long after the last, and said once: a full disk had the files made and written in vain,
+            // and a line in the log, every three seconds for as long as the game ran.)
+            first_failure = retry_wait_ == kFirstRetry;
+            retry_after_ = std::chrono::steady_clock::now() + retry_wait_;
+            retry_wait_ = std::min(retry_wait_ * 2, kLongestRetry);
             made_since_save_.fetch_add(pending);  // keep failures and concurrent additions pending
         }
     }
-    if (!saved) qilin::rt::log("the renderer couldn't save its pipeline cache in %s", qilin::utf8_path(folder_).c_str());
+    if (first_failure) qilin::rt::log("the renderer couldn't save its pipeline cache in %s", qilin::utf8_path(folder_).c_str());
 }
 
 }  // namespace rr7

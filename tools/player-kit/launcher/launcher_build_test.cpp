@@ -1211,7 +1211,12 @@ int main(int argc, char** argv) {
 
     // The recompiled C++ goes with a build that is done, but where the recompiler keeps a record of it.
     {
-        CHECK(!fs::exists(kit.work / "gen") && !fs::exists(kit.work / "obj"));
+#if defined(__APPLE__)
+        constexpr bool sources_go = false;  // (Install on iPhone or iPad builds from them)
+#else
+        constexpr bool sources_go = true;
+#endif
+        CHECK(fs::exists(kit.work / "gen") == !sources_go && !fs::exists(kit.work / "obj"));
         Kit stamped = kit;
         stamped.steps.front() += " --stamp {work}/lift.stamp";
         const auto r = build_game(stamped, disc, progress, cancel, options);

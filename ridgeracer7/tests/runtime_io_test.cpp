@@ -685,6 +685,7 @@ RendererGuestWrite::~RendererGuestWrite() = default;
 uint32_t current_thread() { return thread_id; }
 void set_current_thread(uint32_t id) { thread_id = id; }
 void profile_guest_thread(uint32_t) {}
+void profile_guest_thread_ends() {}
 void set_current_cpu(const Cpu* cpu) { active_cpu = cpu; }
 const qilin::rt::CpuHooks& guest_hooks() { static const qilin::rt::CpuHooks hooks{}; return hooks; }
 TlsImage tls_image() { return {}; }

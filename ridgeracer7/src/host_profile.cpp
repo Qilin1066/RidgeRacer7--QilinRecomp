@@ -116,6 +116,7 @@ std::mutex g_mutex;
 std::deque<HostThread> g_threads;
 std::map<std::string, Samples> g_work;  // the named work's, by its name
 std::once_flag g_started;
+thread_local HostThread* t_sampled = nullptr;  // the calling thread's, where it is one of the game's
 
 // The return addresses on a stopped thread's stack, the innermost first (no memory is allocated: the thread may hold the
 // heap's lock).
@@ -172,6 +173,7 @@ void sample() {
         if (flip < g_first || flip > g_last) continue;
         const std::lock_guard lock(g_mutex);
         for (HostThread& t : g_threads) {
+            if (!t.handle) continue;  // (it has ended)
             uint64_t pcs[kDepth];
             if (t.work && !t.work->load(std::memory_order_relaxed)) continue;  // (idle: not stopped for nothing)
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) continue;
@@ -313,6 +315,7 @@ void add_thread(const char* name, const std::atomic<const char*>* work, bool gue
         const std::lock_guard lock(g_mutex);
         HostThread& t = g_threads.emplace_back();
         t.name = name, t.handle = handle, t.work = work, t.guest = guest;
+        if (guest) t_sampled = &t;
     }
     std::call_once(g_started, [] { std::thread(sample).detach(); });
 }
@@ -338,6 +341,17 @@ void profile_guest_thread([[maybe_unused]] uint32_t id) {
     char name[32];
     std::snprintf(name, sizeof name, "of the game's %08x", static_cast<unsigned>(id));
     add_thread(name, nullptr, true);
+#endif
+}
+
+void profile_guest_thread_ends() {
+#ifdef RR7_HOST_PROFILE
+    if (!t_sampled) return;
+    // (With the lock held the sampler isn't in this thread's stack, which is gone soon after: it walked one that was, and
+    // the run ended with a fault.)
+    const std::lock_guard lock(g_mutex);
+    CloseHandle(t_sampled->handle);
+    t_sampled->handle = nullptr, t_sampled = nullptr;
 #endif
 }
 

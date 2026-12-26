@@ -121,9 +121,14 @@ inline constexpr std::string_view kDolphinVersion = "2609";
 // What the launcher says (the log, the progress line) when it reads a disc
 // with it: the player is told, not asked.
 inline constexpr std::string_view kDolphinNote =
+#if defined(_WIN32)
     "Reading the disc with Dolphin's disc tool (downloaded once from dolphin-emu.org, GPL)";
-// <LOCALAPPDATA>/qilin/tools/dolphin-<version> (macOS: under ~/Library/
-// Application Support); empty where Dolphin has no portable build (Linux).
+#else  // (the player's own)
+    "Reading the disc with Dolphin's disc tool";
+#endif
+// <LOCALAPPDATA>/qilin/tools/dolphin-<version>; empty where Dolphin has no
+// download with its disc tool (Linux has no portable build, the Mac's holds
+// Dolphin without the tool).
 std::filesystem::path fetched_dolphin_folder();
 // DolphinTool from there, if it has been fetched.
 std::optional<DolphinTool> fetched_dolphin_tool();

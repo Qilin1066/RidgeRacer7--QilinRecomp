@@ -2395,12 +2395,22 @@ int main(int argc, char** argv) {
 
         // No Dolphin at all: why the fetch failed, what needs none, how to show one.
         const std::string window = dolphin_missing(nk, false, "wbfs", "no connection"), frontend = dolphin_missing(ik, true);
+#if defined(__APPLE__)
+        // (The Mac's Dolphin has no disc tool: the ways that work there, and nothing about a download or the internet.)
+        CHECK(window.starts_with("This Mac can't read a .wbfs file directly") && window.find("Convert the image to .rvz") != std::string::npos &&
+              window.find("Extract Entire Disc") != std::string::npos && window.find("onto this window") != std::string::npos &&
+              window.find("internet") == std::string::npos && window.find("no connection") == std::string::npos);
+        CHECK(frontend.starts_with("This Mac can't read a .wbfs or .iso file") && frontend.find("in the Dolphin row") != std::string::npos &&
+              frontend.find("onto this window") == std::string::npos && frontend.find(".rvz") == std::string::npos);
+        CHECK(fetched_dolphin_folder().empty() && !fetched_dolphin_tool());
+#else
         CHECK(window.starts_with("To read a .wbfs file this download uses Dolphin's disc tool") &&
               window.find("onto this window") != std::string::npos && window.find("nothing is uploaded") != std::string::npos &&
               window.find("A .rvz image needs no Dolphin") != std::string::npos);
         if (!fetched_dolphin_folder().empty()) CHECK(window.find("(no connection)") != std::string::npos);
         CHECK(frontend.starts_with("To read a .wbfs or .iso file") && frontend.find("in the Dolphin row") != std::string::npos &&
               frontend.find("onto this window") == std::string::npos && frontend.find("needs no Dolphin") == std::string::npos);
+#endif
 
         // The fetch: a download that isn't the pinned release is refused, and
         // nothing is left behind (a copy stands in for the download).
@@ -2414,7 +2424,7 @@ int main(int argc, char** argv) {
             set_env("QILIN_DOLPHIN_ARCHIVE", show(fake).c_str());
             const auto off = fetch_dolphin_tool();
             CHECK(!off);
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32)
             CHECK(!off && off.error().find("QILIN_DOLPHIN_FETCH=0") != std::string::npos);
 #endif
             set_env("QILIN_DOLPHIN_FETCH", nullptr);
@@ -2424,7 +2434,8 @@ int main(int argc, char** argv) {
                 CHECK(fetched.error().find("isn't the file this launcher expects") != std::string::npos);
                 CHECK(fs::is_empty(fetched_dolphin_folder().parent_path(), ec) && !fs::exists(fetched_dolphin_folder(), ec));
             } else {
-                CHECK(fetched.error().find("no portable build") != std::string::npos);
+                CHECK(fetched.error().find("no portable build") != std::string::npos || fetched.error().find("has no disc tool") != std::string::npos);
+                CHECK(!fs::exists(appdata, ec));  // (nothing fetched, no folder made)
             }
             set_env("QILIN_DOLPHIN_ARCHIVE", nullptr);
             set_env("QILIN_DOLPHIN_FETCH", "0");

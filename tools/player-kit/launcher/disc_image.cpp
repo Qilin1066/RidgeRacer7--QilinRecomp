@@ -1139,11 +1139,20 @@ std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view exte
 #if defined(_WIN32)
     const std::string program = "Dolphin.exe";
 #elif defined(__APPLE__)
-    const std::string program = "Dolphin.app";
+    const std::string program = "dolphin-tool";
 #else
     const std::string program = "dolphin-emu";
 #endif
     const std::string image = extension.empty() ? image_words(kit) : "a ." + std::string(extension) + " file";
+#if defined(__APPLE__)
+    // The Mac's Dolphin comes without its disc tool, so neither a download nor an installed one helps: what does is said.
+    (void)why;
+    std::string mac = "This Mac can't read " + image + " directly: that takes Dolphin's disc tool, which Dolphin's Mac download doesn't include. ";
+    mac += kit.native_images.empty() ? "Extract the disc" : "Convert the image to .rvz in Dolphin (right-click the game, Convert File, RVZ) and choose that, or extract the disc";
+    mac += " in Dolphin (right-click the game, Properties, Filesystem, right-click the disc, Extract Entire Disc) and choose that folder. Dolphin: " +
+           std::string(kDolphinDownload) + ". Nothing is uploaded. If you have " + program + " (built from Dolphin's source), ";
+    return mac + (frontend ? "pick it in the Dolphin row and run the setup again." : "drag it onto this window, and choose the image again.");
+#else
     std::string out = "To read " + image + " this download uses Dolphin's disc tool, on this computer (nothing is uploaded). ";
     if (fetched_dolphin_folder().empty())
         out += "Dolphin has no portable build for this system to download, and no Dolphin is installed here: install it (" +
@@ -1158,6 +1167,7 @@ std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view exte
     if (frontend) out += "pick it (" + program + ", or the folder it's in) in the Dolphin row and run the setup again.";
     else out += "drag " + program + ", or the folder it's in, onto this window, and choose the image again.";
     return out;
+#endif
 }
 
 std::string image_words(const Kit& kit) {

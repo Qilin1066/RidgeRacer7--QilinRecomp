@@ -1207,7 +1207,7 @@ void test_words() {
             {"disc", "Choose your GameCube disc image, its extracted folder, or sys/main.dol inside that folder."},
             {"disc", "Choose your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and either files or root, or "
                      "the DATA folder inside it), or sys/main.dol inside the extracted disc. Nothing is uploaded: an .rvz or .wia image is read by this download, the others by "
-                     "Dolphin's disc tool, which it downloads once from dolphin-emu.org."},
+                     "Dolphin's disc tool."},
             {"disc", "Choose your Xbox ISO or XISO, the extracted default.xbe, or the folder containing default.xbe and the disc files. Disc images are extracted locally on first use."},
             {"disc", "Choose the .iso, raw .bin or single-track .cue of your Tokyo Bus Guide or Tokyo Bus Guide 2 disc."}};
         for (const auto& [noun, hint] : hints) known("This download builds the game from your own " + std::string(noun) + ": Game, ABC-1. " + hint, "");

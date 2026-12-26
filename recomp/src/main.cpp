@@ -1146,6 +1146,18 @@ int cmd_lift(const Args& a) {
         "void heap_used_insert(uint8_t*, uint64_t, uint64_t, uint64_t);\nuint64_t heap_used_find(uint8_t*, uint64_t, uint64_t, uint64_t);\n"
         "void heap_used_remove(uint8_t*, uint64_t, uint64_t);\nvoid heap_used_lost(uint8_t*, uint64_t);\n}\n";
     size_t heap_hooked = 0;
+    // The game's table of textures by id: its look-up, removal and insertion each write the id they look for into the
+    // one node every branch ends at, and two of its threads come there without a lock (ridgeracer7/src/resource_table.hpp).
+    // Each is held to one thread at a time from its first instruction to where it has what it returns, on both of its
+    // ways out; the calls change no register. The same bytes in the American and the Japanese program.
+    struct TableFunction { uint64_t hash; uint32_t words; std::vector<uint32_t> leaves; };
+    const std::vector<TableFunction> table_functions = {
+        {0xD108C1D3ECF86F22ull, 38, {0x58}},
+        {0x4649D9DA7EBABFAEull, 75, {0xFC}},
+        {0x7A2E826F858600E5ull, 68, {0x34, 0xF8}},
+    };
+    constexpr const char* kTableDeclarations = "namespace rr7 {\nvoid resource_table_enter();\nvoid resource_table_leave();\n}\n";
+    size_t table_hooked = 0;
     size_t native_copies = 0;
     std::vector<LiftInput> inputs;
     for (const auto& [start, f] : cfg->functions()) {
@@ -1169,6 +1181,15 @@ int cmd_lift(const Args& a) {
                 for (const HostBefore& b : h.before) input.host_before.emplace_back(start + b.at, b.code);
                 input.declarations = kHeapDeclarations;
                 ++heap_hooked;
+                break;
+            }
+        if (f.landing_pads.empty())
+            for (const TableFunction& t : table_functions) {
+                if (t.words != f.words || t.hash != code_hash(f)) continue;
+                input.host_before.emplace_back(start, "    rr7::resource_table_enter();\n");
+                for (const uint32_t at : t.leaves) input.host_before.emplace_back(start + at, "    rr7::resource_table_leave();\n");
+                input.declarations = kTableDeclarations;
+                ++table_hooked;
                 break;
             }
         if (!camera_shift) continue;
@@ -1275,6 +1296,7 @@ int cmd_lift(const Args& a) {
                  calls_known, narrowed);
     std::println("functions run as the host's own: {}, {} more kept lifted for what their callers read", native_copies, native_dropped);
     std::println("the game's heap: {} of its 3 functions found, their used list's walk started from rr7::heap_* (ridgeracer7/src/heap_index.cpp)", heap_hooked);
+    std::println("the game's table of textures: {} of its 3 functions found, one thread at a time in them (ridgeracer7/src/resource_table.cpp)", table_hooked);
     std::println("C++ exceptions: {} functions with {} landing pads, each enterable at its pads; {} __builtin_eh_return epilogues in {} functions (the unwinder)",
                  catching, pads, eh_returns, unwinders);
     // Landing pads with no epilogue to reach them: the unwinder's shape isn't the one the lifter knows, and a throw

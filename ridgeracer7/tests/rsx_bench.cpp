@@ -1946,14 +1946,28 @@ bool verify_cold(rr7::RsxState& s) {
     // have; by the RSX between two draws of one.
     uint32_t random = 1;
     const auto next = [&](uint32_t below) { return random ^= random << 13, random ^= random >> 17, random ^= random << 5, random % below; };
+    // (Two numbers of one expression are drawn in an order each compiler chooses: a statement each.)
     const auto somewhere = [&](uint32_t scene, uint32_t draws) {
-        const uint32_t what = next(4), d = next(draws);
-        return rr7::kRsxLocal + cold_scene(scene) + (what == 0 ? kColdIndicesAt + d * 2048 + 2 * next(kColdIndices - 8) + 1 & ~1u : what == 1 ? kColdTexturesAt + next(kColdTextures) * 32768 + 4 * next(8000)
-                                                                                                                       : d * kColdVertices * kVertexStride + 4 * next(kColdVertices * 8 - 4));
+        const uint32_t what = next(4), d = next(draws), from = rr7::kRsxLocal + cold_scene(scene);
+        if (what == 0) return from + ((kColdIndicesAt + d * 2048 + 2 * next(kColdIndices - 8) + 1) & ~1u);
+        if (what == 1) {
+            const uint32_t within = next(8000), texture = next(kColdTextures);
+            return from + kColdTexturesAt + texture * 32768 + 4 * within;
+        }
+        return from + d * kColdVertices * kVertexStride + 4 * next(kColdVertices * 8 - 4);
     };
     const auto write = [&](uint32_t at, uint32_t scene) {
         const bool index = at - rr7::kRsxLocal - cold_scene(scene) - kColdIndicesAt < (2u << 20);
-        for (uint32_t i = 0; i < 4; ++i) put_be32(rr7::guest_memory() + (at & ~3u) + 4 * i, index ? next(kColdVertices) << 16 | next(kColdVertices) : f(static_cast<float>(next(5000))));
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint32_t word = 0;
+            if (index) {
+                const uint32_t one = next(kColdVertices), other = next(kColdVertices);
+                word = one << 16 | other;
+            } else {
+                word = f(static_cast<float>(next(5000)));
+            }
+            put_be32(rr7::guest_memory() + (at & ~3u) + 4 * i, word);
+        }
     };
     const auto allowed = [&](uint32_t at) {
         for (const uint32_t page : {(at & ~3u) / rr7::guest_page_size(), ((at & ~3u) + 15) / rr7::guest_page_size()})

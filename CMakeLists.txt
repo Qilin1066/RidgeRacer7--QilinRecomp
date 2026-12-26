@@ -487,6 +487,16 @@ if(QILIN_HOST)
     add_test(NAME qilin_vktest COMMAND qilin_vktest)
     set_tests_properties(qilin_vktest PROPERTIES SKIP_RETURN_CODE 77)
 
+    # The memory of the renderer's surfaces, on the GPU: what is drawn into them stays (ridgeracer7/src/image_pool.hpp).
+    add_executable(ridgeracer7_image_pool_test ridgeracer7/tests/image_pool_test.cpp)
+    target_include_directories(ridgeracer7_image_pool_test PRIVATE ridgeracer7/src)
+    target_link_libraries(ridgeracer7_image_pool_test PRIVATE qilin_rt qilin_host qilin_warnings)
+    if(NOT QILIN_REAL_MSVC)
+        set_source_files_properties(ridgeracer7/tests/image_pool_test.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME ridgeracer7_image_pool_test COMMAND ridgeracer7_image_pool_test)
+    set_tests_properties(ridgeracer7_image_pool_test PROPERTIES SKIP_RETURN_CODE 77)
+
     # The host layer's small rules: names, Linux's device list, turned screens, FSR 3's needs. No window, no GPU.
     add_executable(qilin_host_rules_test host/tests/host_rules_test.cpp)
     target_include_directories(qilin_host_rules_test PRIVATE host/include host/src ridgeracer7/src)

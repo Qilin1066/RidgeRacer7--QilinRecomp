@@ -1,5 +1,5 @@
 // Room in a block of memory: where a piece of a given size and alignment can go, and the piece given back. The renderer
-// keeps textures' images in a few large blocks of the GPU's memory this way (renderer.cpp: TexturePool), so a new texture
+// keeps textures' images in a few large blocks of the GPU's memory this way (image_pool.hpp: TexturePool), so a new texture
 // is no allocation of the driver's (a third of a millisecond each, and as much again to free one: where new scenery came
 // into view on Lakeshore Drive a frame made 17 and let 8 go).
 //

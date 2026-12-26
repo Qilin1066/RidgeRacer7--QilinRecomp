@@ -623,6 +623,12 @@ void late_after_hold() {
 }
 
 void show_get();
+// A word the game takes to mean that what came before it is done (a label, the reference, get), stored after all of that: the
+// memory written for it, the vertices and commands read, the Hold's count. A plain store may be seen before them on ARM.
+void tell_game(uint32_t address, uint32_t value) {
+    std::atomic_thread_fence(std::memory_order_release);
+    store32(address, value);
+}
 // A word the game may act on as soon as it is written (a label, the reference): after everything before it is drawn
 // and flushed (renderer.hpp), and (gcm.hpp's Hold) only once the RSX has read on past it.
 enum class Report : uint32_t { reference, release, back_end, texture_read };
@@ -633,7 +639,7 @@ void report(Report what, uint32_t address, uint32_t value) {
         renderer_flush(kReports[static_cast<size_t>(what)]);
         show_get();
         rsx_reported();  // (before the word: the game may act on it at once)
-        store32(address, value);
+        tell_game(address, value);
         if (label) trace::note(trace::Kind::Label, address, value);
         return;
     }
@@ -644,7 +650,7 @@ void report(Report what, uint32_t address, uint32_t value) {
             // this is done, and the report is outstanding until it begins that.)
             const bool past = thread.wait_read_on(seq);
             if (!past) rsx_reported();
-            store32(a[1], a[2]);
+            tell_game(a[1], a[2]);
             if (past) rsx_report_seen();
             if (a[0] != static_cast<uint32_t>(Report::reference)) trace::note(trace::Kind::Label, a[1], a[2]);
         },
@@ -661,7 +667,7 @@ void publish_get(bool moved = false) {
     g_render.push_call(
         [](RsxRenderThread&, const RsxRenderThread::Args& a, uint64_t) {
             renderer_vertices_read();
-            store32(a[0], a[1]);
+            tell_game(a[0], a[1]);
             rsx_get_moved();
         },
         {rsx_setup().control + 4, r.get});
@@ -674,7 +680,7 @@ void show_get() {
     if (!g_get_held_back) return;
     g_get_held_back = false;
     renderer_vertices_read();
-    store32(rsx_setup().control + 4, r.get);
+    tell_game(rsx_setup().control + 4, r.get);
 }
 // Before the RSX waits: get where it is, and the blank it last waited for marked past once the render thread has done what
 // came before (gcm.hpp's rsx_past_blank); then the commands' thread has read on past it all. The render thread needn't have
@@ -974,6 +980,7 @@ void serve() {
         g_get_held_back = renderer_reads_unwatched();
         if (g_get_held_back) continue;
         const uint32_t get_big = std::byteswap(next);
+        std::atomic_thread_fence(std::memory_order_release);  // (tell_game)
         std::memcpy(get_word, &get_big, 4);
         if (transferred) rsx_get_moved();  // (the command buffer's callback may wait for get to leave a piece)
     }

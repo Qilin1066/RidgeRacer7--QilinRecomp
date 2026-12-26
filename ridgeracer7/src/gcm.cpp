@@ -112,6 +112,7 @@ void command_buffer_callback(Cpu& c) {
         return;
     }
     store32(current, 0x20000000u | begin);  // a jump
+    std::atomic_thread_fence(std::memory_order_release);  // (on ARM put could be seen before the commands it hands over)
     store32(control, begin);                // put
     rsx_poke();                             // (the RSX may be waiting for put to move)
     // The RSX leaves the piece by a jump (the one just written, or one written when the piece was last filled), which
@@ -128,6 +129,7 @@ void command_buffer_callback(Cpu& c) {
             g_get_bell.wait(left, since, std::chrono::steady_clock::time_point::max(), kRungEveryTime);
         }
     }
+    std::atomic_thread_fence(std::memory_order_acquire);  // (the piece is written over only after get was seen to leave it)
     store32(context, io + begin);
     store32(context + 4, io + end);
     store32(context + 8, io + begin);
@@ -522,9 +524,11 @@ namespace {
 // awake for as long as the hold.) put's waits still yield: the game may move it many times without a call.
 constexpr WaitPlan kHoldPlan{.brief = std::chrono::microseconds(250)};
 
+// (The commands after it are read after the word that lets the RSX go: the game writes them first, and ARM may read them first.)
 uint32_t wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::steady_clock::time_point since, std::chrono::steady_clock::time_point until,
                    bool hold) {
     uint32_t word = load32(address);
+    std::atomic_thread_fence(std::memory_order_acquire);
     if ((word == value) == equal) return word;
     if (hold) g_hold.blocked();  // (held, and not let go yet: gone on from everything before)
     // (Set before the doorbell is marked waited on, which rsx_poke looks at first.)
@@ -532,6 +536,7 @@ uint32_t wait_word(uint32_t address, uint32_t value, bool equal, std::chrono::st
     g_rsx_value.store(value, std::memory_order_relaxed);
     g_rsx_equal.store(equal, std::memory_order_relaxed);
     g_rsx_bell.wait([&] { return ((word = load32(address)) == value) == equal; }, since, until, hold ? kHoldPlan : WaitPlan{});
+    std::atomic_thread_fence(std::memory_order_acquire);
     return word;
 }
 }  // namespace
@@ -559,6 +564,8 @@ uint64_t rsx_waited_blank() { return g_rsx_blank.load(std::memory_order_relaxed)
 void rsx_past_blank(uint64_t n) { past_blank(n); }
 
 void rsx_poke() {
+    // (A label the game's own code has seen by a plain load: the report it was written for is seen here too.)
+    std::atomic_thread_fence(std::memory_order_acquire);
     if (g_rsx_bell.waited_on() &&
         (load32(g_rsx_address.load(std::memory_order_relaxed)) == g_rsx_value.load(std::memory_order_relaxed)) == g_rsx_equal.load(std::memory_order_relaxed))
         g_rsx_bell.ring();

@@ -1,8 +1,12 @@
 #include "qilin/host/image.hpp"
 #include "qilin/host/capture.hpp"
+#include "qilin/path.hpp"
+#include "png_read.hpp"
+#include "png_write.hpp"
 
 #include <SDL3/SDL.h>
 
+#include <cstdio>
 #include <cstring>
 #include <new>
 #include <memory>
@@ -10,6 +14,8 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 namespace qilin::host {
 
@@ -30,30 +36,20 @@ std::optional<std::string> utf8(const std::filesystem::path& path) {
 
 }  // namespace
 
-static size_t SDLCALL write_staged_png(void* context, const void* data, size_t size, SDL_IOStatus* status) {
-    const auto written = std::fwrite(data, 1, size, static_cast<std::FILE*>(context));
-    if (written != size) {
-        *status = SDL_IO_STATUS_ERROR;
-        SDL_SetError("Could not write complete PNG data");
-    }
-    return written;
-}
-
 static bool save_png_impl(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error, bool create) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return error = "an empty or too large picture", false;
     if (!rgba) return error = "missing picture pixels", false;
-    const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> s(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(rgba),
-                                           static_cast<int>(width * 4)), SDL_DestroySurface);
-    if (!s) return error = SDL_GetError(), false;
     error.clear();
+    std::vector<uint8_t> png;
+    try {
+        png = png_file(reinterpret_cast<const uint8_t*>(rgba), width, height, true);
+    } catch (const std::bad_alloc&) {
+        return error = "no memory for the PNG file", false;
+    }
     const auto encode = [&](std::FILE* staged) {
-        SDL_IOStreamInterface writer;
-        SDL_INIT_INTERFACE(&writer);
-        writer.write = write_staged_png;
-        auto* stream = SDL_OpenIO(&writer, staged);
-        const bool encoded = stream && SDL_SavePNG_IO(s.get(), stream, true) && std::ferror(staged) == 0;
-        if (!encoded) error = SDL_GetError();
-        return encoded;
+        const bool written = std::fwrite(png.data(), 1, png.size(), staged) == png.size();
+        if (!written) error = "Could not write complete PNG data";
+        return written;
     };
     const bool ok = create ? write_new_capture(file, encode) : replace_capture(file, encode);
     if (!ok && error.empty()) error = "Could not publish PNG: " + utf8(file).value_or("filename has no UTF-8 spelling");
@@ -94,14 +90,27 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     std::error_code file_error;
     if (!std::filesystem::is_regular_file(file, file_error))
         return error = "Cannot read PNG file: " + *name, false;
-    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(name->c_str(), "rb"), SDL_CloseIO);
-    if (!stream) return error = SDL_GetError(), false;
-    const auto size = SDL_GetIOSize(stream.get());
-    if (size < 24) return error = "invalid PNG file", false;
-    uint8_t header[24];
+    // The whole file in one go (a stream of small reads and seeks took a system call each).
+    std::vector<uint8_t> bytes;
+    size_t size = 0;
+    {
+        const auto close_file = [](std::FILE* stream) { std::fclose(stream); };
+        const std::unique_ptr<std::FILE, decltype(close_file)> input(qilin::open_file(file, "rb"), close_file);
+        if (!input) return error = "Cannot open PNG file: " + *name, false;
+        const auto there = std::filesystem::file_size(file, file_error);
+        if (file_error || there < 24) return error = "invalid PNG file", false;
+        if (there > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) return error = "a PNG file of more than 2 GB", false;
+        size = static_cast<size_t>(there);
+        try {
+            bytes.resize(size + kPngPadding);
+        } catch (const std::bad_alloc&) {
+            return error = "no memory for the PNG file", false;
+        }
+        if (std::fread(bytes.data(), 1, size, input.get()) != size) return error = "Could not read PNG data", false;
+    }
+    const uint8_t* const header = bytes.data();
     constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
-    if (SDL_ReadIO(stream.get(), header, sizeof header) != sizeof header || std::memcmp(header, signature, sizeof signature))
-        return error = "invalid PNG header", false;
+    if (std::memcmp(header, signature, sizeof signature) != 0) return error = "invalid PNG header", false;
     const auto be32 = [&](size_t i) {
         return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
     };
@@ -110,7 +119,21 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
-    if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
+    // The usual kinds by the reader made for them, the rest by SDL's.
+    try {
+        std::vector<uint32_t> pixels;
+        if (png_pixels({bytes.data(), size}, w, h, pixels)) {
+            rgba = std::move(pixels);
+            width = w;
+            height = h;
+            error.clear();
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        return error = "Cannot allocate PNG pixels", false;
+    }
+    const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromConstMem(bytes.data(), size), SDL_CloseIO);
+    if (!stream) return error = SDL_GetError(), false;
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
     if (!loaded) return error = SDL_GetError(), false;

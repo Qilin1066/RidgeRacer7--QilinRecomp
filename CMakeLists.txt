@@ -174,7 +174,7 @@ enable_testing()
     add_test(NAME qilin_cache_file_test COMMAND qilin_cache_file_test)
 
 # A steering wheel's layout, the sound's cushion and the controller's way into the menu: no window, no device.
-foreach(name wheel audio_cushion menu_shortcut)
+foreach(name wheel audio_cushion audio_shape menu_shortcut)
     add_executable(qilin_${name}_test host/tests/${name}_test.cpp)
     target_include_directories(qilin_${name}_test PRIVATE host/include)
     target_link_libraries(qilin_${name}_test PRIVATE qilin_warnings)
@@ -504,7 +504,7 @@ if(QILIN_HOST)
     qilin_fetch_pinned_sources("${CMAKE_CURRENT_SOURCE_DIR}/host/shaders/post/third_party.txt" "${QILIN_POST_SOURCES}")
 
     add_library(qilin_host STATIC host/src/vulkan.cpp host/src/display.cpp host/src/post.cpp host/src/fsr_constants.cpp host/src/audio.cpp
-                host/src/paths.cpp host/src/capture.cpp host/src/image.cpp)
+                host/src/paths.cpp host/src/capture.cpp host/src/image.cpp host/src/png_read.cpp host/src/png_write.cpp)
     target_include_directories(qilin_host PUBLIC host/include PRIVATE ${QILIN_POST_SOURCES})
     target_link_libraries(qilin_host PUBLIC qilin_volk qilin_paths PRIVATE SDL3::SDL3-static qilin_warnings)
     if(QILIN_IOS)
@@ -571,7 +571,7 @@ if(QILIN_HOST)
     add_test(NAME qilin_audio_band_limit_test COMMAND qilin_audio_band_limit_test)
 
     add_executable(qilin_image_test host/tests/image_test.cpp)
-    target_link_libraries(qilin_image_test PRIVATE qilin_host qilin_warnings)
+    target_link_libraries(qilin_image_test PRIVATE qilin_host SDL3::SDL3-static qilin_warnings)
     add_test(NAME qilin_image_test COMMAND qilin_image_test)
 
     # The data folder from RIDGERACER7_SAVE_DIR named in Japanese and with accents: created where it says, a file
@@ -925,7 +925,7 @@ set_tests_properties(ridgeracer7_savedata_test PROPERTIES TIMEOUT 60)
 # The game's own program (main.cpp: its window, the settings menu, the game's thread), all but the lifted code. Linked
 # with stand-ins for that code (tools/player-kit/link_check.cpp) it shows that everything the game needs is built and
 # links, on every system CI builds (and the player kit is this library and what it links).
-add_library(ridgeracer7_main STATIC ridgeracer7/src/main.cpp)
+add_library(ridgeracer7_main STATIC ridgeracer7/src/main.cpp ridgeracer7/src/phone.cpp)
 target_link_libraries(ridgeracer7_main PUBLIC ridgeracer7_machine ridgeracer7_window qilin_host SDL3::SDL3-static PRIVATE qilin_warnings)
 # (The version for the log's first line, main.cpp's set_build: in the kit's library too, built with the release.)
 target_compile_definitions(ridgeracer7_main PRIVATE RIDGERACER7_VERSION="${PROJECT_VERSION}")

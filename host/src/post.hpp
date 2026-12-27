@@ -19,6 +19,8 @@ public:
     void destroy();
     // FSR's passes are compute shaders: not on a device whose queue has none.
     bool fsr_available() const { return compute_; }
+    // The driver's cache its pipelines are made with (none by default, and after destroy()).
+    void set_pipeline_cache(VkPipelineCache cache) { cache_ = cache; }
     // Each new presentation can refer to a different view even if the Vulkan handle is reused.
     void invalidate_source() { smaa_source_ = fsr_source_ = VK_NULL_HANDLE; }
 
@@ -42,6 +44,7 @@ private:
 
     const Gpu* gpu_ = nullptr;
     bool compute_ = false;
+    VkPipelineCache cache_ = VK_NULL_HANDLE;
     VkSampler linear_ = VK_NULL_HANDLE, nearest_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     // SMAA: edges, blending weights, the result.

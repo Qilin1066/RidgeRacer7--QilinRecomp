@@ -159,6 +159,16 @@ void check(VkResult r, const char* what) {
     die("Vulkan: %s failed with %s (%d)%s%s%s", what, result_name(r), static_cast<int>(r), hint, done ? ". " : "", done ? done : "");
 }
 
+VkResult when_memory_is_short(const std::function<VkResult()>& allocate, int tries) {
+    VkResult r = allocate();
+    for (int k = 1; k < tries && out_of_memory(r); ++k) {
+        if (k == 1) note("Vulkan: the graphics card has no memory left just now: asked again for a second");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        r = allocate();
+    }
+    return r;
+}
+
 namespace {
 std::atomic<bool> g_software{false};  // (Gpu::create: the processor draws)
 
@@ -706,7 +716,8 @@ uint32_t Gpu::memory_type(uint32_t bits, VkMemoryPropertyFlags want) const {
 
 namespace {
 
-Buffer mapped_buffer(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool* readback_coherent) {
+// `may_fail`: without memory for it, a buffer of nothing instead of the end.
+Buffer mapped_buffer(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage, bool* readback_coherent, bool may_fail = false) {
     Buffer b;
     b.size = size;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -731,7 +742,9 @@ Buffer mapped_buffer(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage
     if (chosen == UINT32_MAX) chosen = gpu.memory_type(req.memoryTypeBits, visible | coherent);
     if (readback_coherent) *readback_coherent = (gpu.memory.memoryTypes[chosen].propertyFlags & coherent) != 0;
     mai.memoryTypeIndex = chosen;
-    check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
+    const VkResult given = when_memory_is_short([&] { return vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory); }, may_fail ? 1 : 20);
+    if (may_fail && out_of_memory(given)) return b.memory = VK_NULL_HANDLE, b.destroy(gpu), Buffer{};
+    check(given, "vkAllocateMemory");
     check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     check(vkMapMemory(gpu.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped), "vkMapMemory");
     return b;
@@ -745,6 +758,10 @@ Buffer Buffer::host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlag
 
 Buffer Buffer::readback(const Gpu& gpu, VkDeviceSize size, bool& coherent, VkBufferUsageFlags extra_usage) {
     return mapped_buffer(gpu, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra_usage, &coherent);
+}
+
+Buffer Buffer::try_readback(const Gpu& gpu, VkDeviceSize size, bool& coherent, VkBufferUsageFlags extra_usage) {
+    return mapped_buffer(gpu, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT | extra_usage, &coherent, true);
 }
 
 void transfer_to_host(VkCommandBuffer cmd) {
@@ -797,7 +814,8 @@ VkResult image_memory(const Gpu& gpu, const VkMemoryRequirements& need, VkDevice
 
 Image Image::create(const Gpu& gpu, uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage, uint32_t levels) {
     Image im;
-    if (!try_create(im, gpu, width, height, format, usage, levels)) check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "vkAllocateMemory for an image");
+    check(when_memory_is_short([&] { return try_create(im, gpu, width, height, format, usage, levels) ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY; }),
+          "vkAllocateMemory for an image");
     return im;
 }
 

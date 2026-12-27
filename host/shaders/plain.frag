@@ -14,12 +14,12 @@ void main() {
     const vec2 step = vec2(length(vec2(dFdx(uv.x), dFdy(uv.x))), length(vec2(dFdx(uv.y), dFdy(uv.y))));
     const vec2 footprint = step * size;  // the frame's texels a window pixel covers
     if (max(footprint.x, footprint.y) <= 1.25) {
-        colour = vec4(textureLod(frame, uv, 0.0).rgb, 1.0);
+        colour = shown(textureLod(frame, uv, 0.0).rgb);
         return;
     }
     const ivec2 taps = ivec2(clamp(ceil(footprint), vec2(1.0), vec2(4.0)));
     vec3 sum = vec3(0.0);
     for (int y = 0; y < taps.y; ++y)
         for (int x = 0; x < taps.x; ++x) sum += textureLod(frame, uv + ((vec2(x, y) + 0.5) / vec2(taps) - 0.5) * step, 0.0).rgb;
-    colour = vec4(sum / float(taps.x * taps.y), 1.0);
+    colour = shown(sum / float(taps.x * taps.y));
 }

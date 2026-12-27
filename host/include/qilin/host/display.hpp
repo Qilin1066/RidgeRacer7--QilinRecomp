@@ -188,6 +188,10 @@ public:
         double wait_ms = 0;  // in all
     };
     PresentStats take_present_stats();
+    // The driver's cache for the window's own pipelines (the looks', SMAA's, FSR's, and the menu's, which asks for it): kept on
+    // disk by whoever has it. Null, or not set: none. graphics_gone() forgets it: to be set again after graphics_back().
+    void set_pipeline_cache(VkPipelineCache cache);
+    VkPipelineCache pipeline_cache() const;
     // The lock every use of the GPU's queue takes, when other threads use it
     // too (a renderer submitting its own work): from then on the display
     // takes it only while it uses the queue (recording, submitting and

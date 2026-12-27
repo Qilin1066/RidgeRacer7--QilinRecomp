@@ -35,6 +35,7 @@ public final class GameActivity extends SDLActivity {
             getWindow().getDecorView().addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) ->
                 view.setSystemGestureExclusionRects(List.of(new Rect(0, 0, right - left, bottom - top))));
             followPictureRate();
+            registerReceiver(saverChanged, new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED));
             return;
         }
         if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
@@ -98,6 +99,20 @@ public final class GameActivity extends SDLActivity {
         getSystemService(DisplayManager.class).registerDisplayListener(screens, null);
     }
 
+    // The battery saver: the game then leaves out the pictures between its own (phone.cpp).
+    private static native void nativeSaving(boolean on);
+    private void tellSaving() {
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        if (!mBrokenLibraries && power != null) nativeSaving(power.isPowerSaveMode());
+    }
+    private final android.content.BroadcastReceiver saverChanged = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, android.content.Intent intent) { tellSaving(); }
+    };
+    @Override protected void onResume() {
+        super.onResume();
+        if (!stale) tellSaving();
+    }
+
     @Override protected void onDestroy() {
         // The game is told to end and given EXIT_WAIT_MS to do so (a save under way) before SDL's
         // onDestroy, which waits 1 s only and then frees what a running SDL thread would use.
@@ -112,6 +127,7 @@ public final class GameActivity extends SDLActivity {
             if (!game.isAlive()) mSDLThread = null;  // (SDL's onDestroy then doesn't tell it again)
         }
         getSystemService(DisplayManager.class).unregisterDisplayListener(screens);
+        if (!stale) unregisterReceiver(saverChanged);
         super.onDestroy();
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());
     }

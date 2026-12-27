@@ -1104,15 +1104,13 @@ int cmd_lift(const Args& a) {
     // The C library's memcpy, as the PS3's SDK builds it into a program: known by a hash (64-bit FNV-1a) of its
     // instructions and their count, wherever it lies. The game calls it from 882 places, the course's load among them
     // (a backward copy of 48 bytes a round, each doubleword loaded and stored through a byte swap): the host's copy runs
-    // instead (lift.hpp's NativeBody). Its memmove and memset likewise, the last called from 261 places; and the game's own unpacker of its
-    // archive's packs, whose hash differs between the USA's and Japan's programs by its two calls of memcpy.
+    // instead (lift.hpp's NativeBody). The same goes for memmove and memset, the last called from 261 places.
+    // Keep the game's archive unpacker lifted: its native replacement causes a heap abort when changing cars (#49).
     struct KnownBody { uint64_t hash; uint32_t words; NativeBody host; const char* name; };
     constexpr KnownBody kKnownBodies[] = {
         {0x7D5753C11D755AEEull, 485, {"#include \"qilin/rt/native_calls.hpp\"", "native_copy"}, "the C library's memcpy"},
         {0xDC6FDF33BE58562Cull, 1152, {"#include \"qilin/rt/native_calls.hpp\"", "native_move"}, "the C library's memmove"},
         {0x71EBD579E1BF8FD4ull, 72, {"#include \"qilin/rt/native_calls.hpp\"", "native_set"}, "the C library's memset"},
-        {0x6978E7FBFB8EAA56ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
-        {0x0D923E1B5F613286ull, 182, {"#include \"qilin/rt/native_unpack.hpp\"", "native_unpack"}, "the archive's unpacker"},
     };
     const auto code_hash = [&](const Function& f) {
         const auto bytes = elf.bytes_at(f.start, uint64_t{f.end} - f.start);

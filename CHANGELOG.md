@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Fix a crash when switching to the second car in Arcade mode by using the game's lifted archive decoder (#49).
+
 ## [0.19.0] - 2026-12-27
 
 ### Added

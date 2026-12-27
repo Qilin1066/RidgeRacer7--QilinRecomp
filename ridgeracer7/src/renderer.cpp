@@ -30,6 +30,7 @@
 #include <intrin.h>  // (_mm_prefetch, or ARM64's __prefetch)
 #endif
 
+#include "fault_retry.hpp"
 #include "image_pool.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
@@ -4052,15 +4053,10 @@ bool renderer_fault(uint32_t address) {
         t_holding_pending = false;
         if (ours) return true;
     }
-    // Not a pending surface's page now. Another thread may have written it back between this fault and the lock: the
-    // access is made once more, and if it faults again at the same address, the fault was never the renderer's.
-    thread_local uint64_t retried = UINT64_MAX;
-    if (retried == address) {
-        retried = UINT64_MAX;
-        return false;
-    }
-    retried = address;
-    return true;
+    // Not a pending surface's page now. Another thread may have written it back, or let a watched page go, between this fault
+    // and the lock: the access is made again, unless it faults over and over (fault_retry.hpp), which is never the renderer's.
+    thread_local FaultRetry retry;
+    return retry.again(address, static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count()));
 }
 
 void renderer_report() {

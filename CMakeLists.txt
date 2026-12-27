@@ -248,6 +248,12 @@ target_include_directories(ridgeracer7_late_frame_test PRIVATE ridgeracer7/src)
 target_link_libraries(ridgeracer7_late_frame_test PRIVATE qilin_warnings)
 add_test(NAME ridgeracer7_late_frame_test COMMAND ridgeracer7_late_frame_test)
 set_tests_properties(ridgeracer7_late_frame_test PROPERTIES TIMEOUT 30)
+# Which faults on a protected page are made again (fault_retry_test.cpp).
+add_executable(ridgeracer7_fault_retry_test ridgeracer7/tests/fault_retry_test.cpp)
+target_include_directories(ridgeracer7_fault_retry_test PRIVATE ridgeracer7/src)
+target_link_libraries(ridgeracer7_fault_retry_test PRIVATE qilin_warnings)
+add_test(NAME ridgeracer7_fault_retry_test COMMAND ridgeracer7_fault_retry_test)
+set_tests_properties(ridgeracer7_fault_retry_test PROPERTIES TIMEOUT 30)
 add_executable(ridgeracer7_timer_test ridgeracer7/tests/timer_test.cpp ridgeracer7/src/timers.cpp
     ridgeracer7/src/events.cpp ridgeracer7/src/kernel_sched.cpp runtime/src/report.cpp)
 target_include_directories(ridgeracer7_timer_test PRIVATE recomp/src runtime/include ridgeracer7/src)

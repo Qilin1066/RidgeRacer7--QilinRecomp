@@ -48,6 +48,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Fixed
 
+- The game could end with "a write at guest address ..., which is not memory the game has" after some minutes, when two of its threads wrote to the same piece of a texture's memory at the same moment for the second time (issue #50).
 - A rare crash while a race was loading ("a read at guest address 00000008"). Two of the game's threads could use its list of textures at the same moment; a busy computer made that likelier than it was on the console.
 - Two of the game's threads could also load pictures into the same place, or miscount them, while a race was loading: a wrong picture, or memory that was never given back.
 - A texture that changed at the same moment as another one was being drawn could stay the old one.

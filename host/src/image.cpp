@@ -21,6 +21,21 @@ namespace qilin::host {
 
 namespace {
 
+std::filesystem::path png_path(const std::filesystem::path& file) {
+#if defined(_WIN32)
+    const auto& name = file.native();
+    if (name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\")) return file;
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(file, ec).lexically_normal().make_preferred();
+    if (ec || absolute.native().size() < 248) return file;
+    const auto& full = absolute.native();
+    if (full.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + full.substr(2);
+    return L"\\\\?\\" + full;
+#else
+    return file;
+#endif
+}
+
 bool valid_path(const std::filesystem::path& path) {
     return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
 }
@@ -57,14 +72,16 @@ static bool save_png_impl(const std::filesystem::path& file, uint32_t width, uin
 }
 
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
-    return save_png_impl(file, width, height, rgba, error, false);
+    if (!valid_path(file)) return error = "Invalid PNG destination path", false;
+    return save_png_impl(png_path(file), width, height, rgba, error, false);
 }
 
-NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
-    if (!valid_path(file)) {
+NewPng save_new_png(const std::filesystem::path& requested, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+    if (!valid_path(requested)) {
         error = "Invalid PNG path";
         return NewPng::failed;
     }
+    const auto file = png_path(requested);
     const auto existing = [&]() -> std::optional<NewPng> {
         std::error_code ec;
         const auto status = std::filesystem::symlink_status(file, ec);
@@ -83,8 +100,9 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
     return NewPng::failed;
 }
 
-bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
-    if (!valid_path(file)) return error = "Invalid PNG path", false;
+bool load_png(const std::filesystem::path& requested, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
+    if (!valid_path(requested)) return error = "Invalid PNG path", false;
+    const auto file = png_path(requested);
     const auto name = utf8(file);
     if (!name) return error = "PNG filename has no UTF-8 spelling", false;
     std::error_code file_error;

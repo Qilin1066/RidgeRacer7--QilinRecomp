@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- PNG textures and captures work in long Windows paths.
+
 ### Added
 
 - Colours in the display settings: brightness, contrast, gamma and saturation, and an aid for eyes that see red, green or blue weakly.

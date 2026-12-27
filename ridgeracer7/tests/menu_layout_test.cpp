@@ -18,6 +18,7 @@ struct Display::Impl {
     std::string note = "fullscreen at 3840x2160 120.00 Hz: the desktop's 144.00 Hz isn't a multiple of 60 Hz (frames would be uneven)";
     std::string name = "NVIDIA GeForce RTX 4070 SUPER";
     std::vector<std::string> refused{"Nintendo Switch Pro Controller"};
+    bool fullscreen = true;
 };
 Display::Display(const Options&) : impl_(std::make_unique<Impl>()) {
     impl_->gpu.usable = {impl_->name, "AMD Radeon RX 9070 XT"};
@@ -45,8 +46,8 @@ bool Display::fsr_available() const { return true; }
 double Display::refresh_hz() const { return 144.0; }
 std::vector<std::string> Display::monitors() const { return {"DELL U2723QE", "LG TV"}; }
 void Display::move_to(const std::string&) {}
-bool Display::fullscreen() const { return true; }
-void Display::set_fullscreen(bool) {}
+bool Display::fullscreen() const { return impl_->fullscreen; }
+void Display::set_fullscreen(bool on) { impl_->fullscreen = on; }
 void Display::set_picture(const Picture&) {}
 }  // namespace qilin::host
 
@@ -156,6 +157,18 @@ struct MenuLayoutTest {
         page("Controls, back to the defaults", press_on(0, "Back to the defaults"));
         asked("the controls");
         page("Display", tab(1));
+#if defined(QILIN_MENU_HANDHELD)
+        page("Leave full screen", press_on(1, "Full screen"));
+        if (display.fullscreen() || s.fullscreen) {
+            std::puts("FAIL the handheld Display page could not leave full screen");
+            ++failures;
+        }
+        page("Enter full screen", press_on(1, "Full screen"));
+        if (!display.fullscreen() || !s.fullscreen) {
+            std::puts("FAIL the handheld Display page could not enter full screen");
+            ++failures;
+        }
+#endif
         page("Display, back to the defaults", press_on(1, "Back to the default picture settings"));
         asked("the picture");
         s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";

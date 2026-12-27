@@ -113,7 +113,11 @@ struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // Full screen (F11 or Alt+Enter switch it): borderless at the desktop's mode, or with match_refresh, where the
     // desktop's refresh isn't a multiple of 60 Hz, a mode switch to one that is.
+#if defined(__ANDROID__)
+    bool fullscreen = true;
+#else
     bool fullscreen = false;
+#endif
     std::string monitor;              // the display's name (empty: the main one)
     unsigned window_width = 0, window_height = 0;  // the window's size as last left (0: 1280 by 720)
     int window_x = kWindowCentered, window_y = kWindowCentered;  // and its place on the desktop

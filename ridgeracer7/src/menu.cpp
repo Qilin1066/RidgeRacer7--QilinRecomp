@@ -1268,6 +1268,13 @@ void Menu::controls_page() {
 }
 
 void Menu::display_page() {
+#if defined(QILIN_MENU_HANDHELD) && !defined(QILIN_IOS)
+    bool full = display_.fullscreen();
+    if (ImGui::Checkbox("Full screen", &full)) {
+        display_.set_fullscreen(full);
+        s_.fullscreen = full;
+    }
+#endif
     bool original = bool(s_.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) {
         set_original_display(s_, original);
@@ -1279,7 +1286,7 @@ void Menu::display_page() {
                            "with your settings.)");
         return;
     }
-#if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always
+#if !defined(QILIN_MENU_HANDHELD)
     ImGui::SeparatorText("Window");
     bool full = display_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {

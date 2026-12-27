@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Android: the game opens full screen by default. Its Display page can hide or show the system bars (#51).
 - Fix a crash when switching to the second car in Arcade mode by using the game's lifted archive decoder (#49).
 
 ## [0.19.0] - 2026-12-27

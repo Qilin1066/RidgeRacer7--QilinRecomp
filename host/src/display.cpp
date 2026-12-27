@@ -1909,6 +1909,10 @@ void Display::set_fullscreen(bool on) {
 void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
 #if defined(QILIN_IOS)
     return;  // the whole screen, always: no modes to choose
+#elif defined(__ANDROID__)
+    // SDL switches the Activity's system bars without changing the display's mode.
+    SDL_SetWindowFullscreen(window, on);
+    return;
 #endif
     std::string why;
     const SDL_DisplayMode* mode = on ? even_mode(display, picture, why) : nullptr;

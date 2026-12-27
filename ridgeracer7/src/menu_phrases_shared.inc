@@ -94,6 +94,7 @@
 {"The internal resolution stays at {0}x until the next start: Original's 1x is used from then.", {"Die interne Auflösung bleibt bis zum nächsten Start bei {0}x: Erst dann gilt das 1x von Original.", "La résolution interne reste à {0}x jusqu'au prochain démarrage : le 1x d'Original vaut à partir de là.", "La resolución interna sigue en {0}x hasta el próximo inicio: el 1x de Original vale desde entonces.", "La risoluzione interna resta a {0}x fino al prossimo avvio: da allora vale l'1x di Originale."}},
 {"Window", {"Fenster", "Fenêtre", "Ventana", "Finestra"}},
 {"Full screen (F11 or Alt+Enter)", {"Vollbild (F11 oder Alt+Enter)", "Plein écran (F11 ou Alt+Entrée)", "Pantalla completa (F11 o Alt+Intro)", "Schermo intero (F11 o Alt+Invio)"}},
+{"Full screen", {"Vollbild", "Plein écran", "Pantalla completa", "Schermo intero"}},
 {"The main display", {"Der Hauptbildschirm", "L'écran principal", "La pantalla principal", "Lo schermo principale"}},
 {"Pause when another window has the focus", {"Anhalten, wenn ein anderes Fenster im Vordergrund ist", "Pause quand une autre fenêtre est au premier plan", "Pausar cuando otra ventana está en primer plano", "Pausa quando un'altra finestra è in primo piano"}},
 {"Pause when another app is in front", {"Anhalten, wenn eine andere App im Vordergrund ist", "Pause quand une autre app est au premier plan", "Pausar cuando otra app está delante", "Pausa quando un'altra app è in primo piano"}},

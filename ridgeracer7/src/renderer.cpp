@@ -4383,11 +4383,14 @@ void replay_frame(Renderer& r, float phase) {
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
                         halfway[k] = c >= b.first && c < b.end ? std::lerp(b.values[k], a.values[k], phase) : a.values[k];
                 // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
+                bool checked_origin = false;
                 for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
                     if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end) continue;
                     const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
                     Turn turn;
-                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn) || !origin_within(d)) continue;
+                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn)) continue;
+                    if (!checked_origin && !origin_within(d)) break;
+                    checked_origin = true;
                     turn_at(was, is, turn, phase, halfway.data() + 4 * c);
                     ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
                 }

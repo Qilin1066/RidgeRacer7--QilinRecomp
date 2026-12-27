@@ -85,21 +85,19 @@ inline void turn_at(const float* before, const float* now, const Turn& t, float 
         for (size_t i = 0; i < partial.size(); ++i)
             partial[i] = (i % 4 == 0 ? 1.0 : 0.0) + sine * t.axis[i] + one_minus_cosine * squared[i];
     }
-    Matrix3 a, b, inverse;
-    for (size_t row = 0; row < 3; ++row)
-        for (size_t column = 0; column < 3; ++column)
-            a[3 * row + column] = double{before[4 * column + row]}, b[3 * row + column] = double{now[4 * column + row]};
-    if (!invert(a, inverse)) return;
-    const Matrix3 turn = times(inverse, b);
+    // The full turn was already found by turn_between. Only the last row needs
+    // to be checked against it: some inverse-transpose matrices store translation there.
     for (size_t row = 0; row < 4; ++row) {
         const double x = double{before[row]}, y = double{before[4 + row]}, z = double{before[8 + row]};
-        double off = 0, size = 0;
-        for (size_t column = 0; column < 3; ++column) {
-            const double is = double{now[4 * column + row]};
-            off = std::max(off, std::fabs(x * turn[column] + y * turn[3 + column] + z * turn[6 + column] - is));
-            size = std::max(size, std::fabs(is));
+        if (row == 3) {
+            double off = 0, size = 0;
+            for (size_t column = 0; column < 3; ++column) {
+                const double is = double{now[4 * column + row]};
+                off = std::max(off, std::fabs(x * t.end[column] + y * t.end[3 + column] + z * t.end[6 + column] - is));
+                size = std::max(size, std::fabs(is));
+            }
+            if (off > 0.02 * size) continue;
         }
-        if (row == 3 && off > 0.02 * size) continue;
         for (size_t column = 0; column < 3; ++column)
             blended[4 * column + row] = static_cast<float>(x * partial[column] + y * partial[3 + column] + z * partial[6 + column]);
     }

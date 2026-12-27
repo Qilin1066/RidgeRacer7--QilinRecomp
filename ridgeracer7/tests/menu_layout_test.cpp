@@ -48,6 +48,7 @@ void Display::move_to(const std::string&) {}
 bool Display::fullscreen() const { return true; }
 void Display::set_fullscreen(bool) {}
 void Display::set_picture(const Picture&) {}
+VkPipelineCache Display::pipeline_cache() const { return VK_NULL_HANDLE; }
 }  // namespace qilin::host
 
 namespace rr7 {
@@ -63,6 +64,7 @@ bool renderer_fsr3_available() { return true; }
 void set_draw_distance_patch(unsigned) {}
 bool draw_distance_live() { return true; }
 int game_controller_config() { return 0; }
+uint64_t renderer_gpu_wait_ns() { return 0; }
 
 struct Screen {
     const char* name;
@@ -160,6 +162,8 @@ struct MenuLayoutTest {
         asked("the picture");
         s.look = qilin::host::Look::crt, s.fsr3 = "quality", s.fsr3_frame_generation = true, s.hud_placement = "custom", s.gpu = "AMD Radeon RX 9070 XT";
         page("Display, a television", {});
+        page("Display, the colours", press_on(1, "Colours"));
+        page("The controls moved", {}, &Menu::draw_arranging);
         page("Game", tab(2));
         page("Game, previous saves", press_on(2, "Previous saves"));
         page("Quit?", press("Quit the game"));

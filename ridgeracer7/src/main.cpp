@@ -44,6 +44,7 @@
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
+#include "phone.hpp"
 #include "read_ahead.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
@@ -613,8 +614,9 @@ int main(int argc, char** argv) {
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
-    std::pair published_volume{settings.volume, false};
+    std::pair published_volume{settings.volume, settings.muted};
     rr7::set_audio_volume(published_volume.first, published_volume.second);
+    rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
     rr7::set_audio_extra_latency(settings.sound_extra_ms);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
@@ -706,6 +708,7 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    display.set_pipeline_cache(rr7::renderer_pipeline_cache());
     const auto configure_texture_packs = [&](bool load, bool dump) {
         rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
                                        dump ? data_folder / "textures" / "dump" : std::filesystem::path{});
@@ -916,6 +919,12 @@ int main(int argc, char** argv) {
         settings.window_width = width_now, settings.window_height = height_now;
         rr7::save_settings_later(data_folder, settings);  // (exit_process waits for it)
     };
+    // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
+    const auto hide_window = [&] {
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        if (auto* const window = static_cast<SDL_Window*>(display.sdl_window())) SDL_HideWindow(window);
+#endif
+    };
     // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
     // (which holds that loop on Windows).
     const auto show_picture_now = [&] {
@@ -1004,6 +1013,7 @@ int main(int argc, char** argv) {
             if (display.graphics_back(why)) {
                 rr7::renderer_start(display.gpu(), queue, data_folder);
                 configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
+                display.set_pipeline_cache(rr7::renderer_pipeline_cache());
                 menu.graphics_back();
                 graphics_gone = false;
                 qilin::rt::log("the game draws again, on %s, %.1f s after the loss", display.device_name().c_str(),
@@ -1030,6 +1040,7 @@ int main(int argc, char** argv) {
     // more than some five seconds.)
     display.set_background_step([&] {
         menu.save_if_open();
+        rr7::renderer_pipelines_keep(true);
         (void)qilin::host::wait_for_files(std::chrono::seconds(1));
         if (rr7::save_commit_lock().try_lock_for(std::chrono::seconds(1))) rr7::save_commit_lock().unlock();
         qilin::rt::flush_log();
@@ -1092,10 +1103,22 @@ int main(int argc, char** argv) {
 #else
         qilin::host::rest_screen(menu.is_open() || away);
 #endif
+        // The pipelines made since the last time, to disk while the game waits (asked once a second: most find nothing to do).
+#if defined(QILIN_IOS)
+        const bool waiting = menu.is_open();
+#else
+        const bool waiting = menu.is_open() || away;
+#endif
+        static bool was_waiting = false;
+        static auto next_keep = std::chrono::steady_clock::time_point{};
+        if (const auto now = std::chrono::steady_clock::now(); waiting && (!was_waiting || now >= next_keep))
+            next_keep = now + std::chrono::seconds(1), rr7::renderer_pipelines_keep(!was_waiting);
+        was_waiting = waiting;
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
-            finish_saves();
             remember_window();
+            hide_window();
+            finish_saves();
             std::fflush(nullptr);
             rr7::exit_process(0);
         }
@@ -1106,19 +1129,30 @@ int main(int argc, char** argv) {
             rr7::save_settings_later(data_folder, settings);
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
-        const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};
+        const std::pair volume{settings.volume, settings.muted || (settings.mute_unfocused && !display.focused())};
         if (volume != published_volume) {
             rr7::set_audio_volume(volume.first, volume.second);
             published_volume = volume;
         }
+        rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
-        rr7::renderer_set_interpolation(settings.interpolate);
-        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
+        // A phone or tablet that is hot or saves its battery draws the game's own pictures only, until it is itself again.
+        static bool sparing = false;
+        static auto next_heat = std::chrono::steady_clock::time_point{};
+        if (const auto now = std::chrono::steady_clock::now(); now >= next_heat) {
+            next_heat = now + std::chrono::seconds(1);
+            if (const bool is = rr7::phone::sparing(); is != sparing) {
+                sparing = is;
+                qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
+            }
+        }
+        rr7::renderer_set_interpolation(settings.interpolate && !sparing);
+        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation && !sparing);
         // (The game shows 60 pictures a second, twice that with one put between each two.)
-        qilin::host::ask_picture_rate(settings.interpolate || (settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f) ? 120 : 60);
+        qilin::host::ask_picture_rate(!sparing && (settings.interpolate || (settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f)) ? 120 : 60);
         {
             float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
             rr7::hud_insets(settings, across, down);
@@ -1217,9 +1251,10 @@ int main(int argc, char** argv) {
         show_picture();
     }
     qilin::rt::log(qilin::host::quit_requested() ? "asked to end (Ctrl+C, the console closed or the session ending)" : "the window was closed");
-    finish_saves();
     menu.save_if_open();
     remember_window();
+    hide_window();
+    finish_saves();
     rr7::exit_process(0);
 }
 

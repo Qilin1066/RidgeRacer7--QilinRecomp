@@ -30,6 +30,7 @@ struct Gpu;
 // (Vulkan's handles, as vulkan_core.h declares them on a 64-bit host, so that this header needn't include it.)
 typedef struct VkImage_T* VkImage;
 typedef struct VkImageView_T* VkImageView;
+typedef struct VkPipelineCache_T* VkPipelineCache;
 
 namespace rr7 {
 
@@ -366,10 +367,17 @@ std::string renderer_vulkan_calls(double flips);
 // The calling thread is the RSX's (for renderer_times).
 void renderer_on_rsx_thread();
 // Waits until the pipelines recorded by an earlier run are made (a development aid, for the bench); writes the pipelines
-// to disk now (they are written by themselves when the game has made none for a while, and by exit_process as the program
-// ends; any thread, after a save the cache's worker has begun).
+// to disk now (exit_process, as the program ends; any thread, after a save the cache's worker has begun). keep: the same on
+// the cache's own thread, for while the game waits (the menu open, the window in the background): never in a race, whose
+// pictures shared the processor and the disk with it. `begun`: the first time in such a wait (the driver is asked then whether
+// its cache has grown by the window's pipelines and FSR 3's).
 void renderer_pipelines_wait();
 void renderer_pipelines_save();
+void renderer_pipelines_keep(bool begun);
+// The driver's cache the renderer's pipelines are made with, for the window's own; null without a renderer.
+VkPipelineCache renderer_pipeline_cache();
+// How long the game's drawing has waited for the graphics card so far, in nanoseconds (any thread).
+uint64_t renderer_gpu_wait_ns();
 
 // A flip's picture: RGBA8 pixels, `width` by `height`, rows packed; or (rgba null) one the renderer keeps on the GPU,
 // numbered `gpu_frame` (renderer_frame_image).

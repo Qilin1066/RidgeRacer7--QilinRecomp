@@ -655,7 +655,7 @@ host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsag
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
+    host::check(host::when_memory_is_short([&] { return vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory); }), "vkAllocateMemory");
     host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     return b;
 }
@@ -1276,8 +1276,6 @@ struct Renderer {
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
     // written to disk once the game has made none for a while.
-    uint64_t pipelines_seen = 0;
-    Clock::time_point pipelines_grew{};
     Fsr3State fsr3;  // renderer_set_fsr3
 };
 Renderer* g_renderer = nullptr;
@@ -3946,9 +3944,6 @@ static void flush_now(const char* why) {
     const bool full = r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
     forget_runs(r, r.kept_runs, r.runs_hand, full), forget_runs(r, r.kept_lists, r.lists_hand, full);
     r.kept_full = false;
-    // The pipelines to disk once the game has made none for three seconds (on the cache's worker thread).
-    if (const uint64_t made = r.cache.counts().drawing; made != r.pipelines_seen) r.pipelines_seen = made, r.pipelines_grew = Clock::now();
-    else if (r.cache.made_since_save() && Clock::now() - r.pipelines_grew > std::chrono::seconds(3)) r.cache.save(false);
     r.recording = false;
     ++r.flushes;
     g_batch.store(r.flushes, std::memory_order_relaxed);
@@ -4188,8 +4183,19 @@ void renderer_pipelines_wait() {
 }
 
 void renderer_pipelines_save() {
-    if (g_renderer) g_renderer->cache.save(true);
+    if (!g_renderer) return;
+    g_renderer->cache.made_elsewhere();  // (the window's own: its filters, the menu)
+    g_renderer->cache.save(true);
 }
+
+void renderer_pipelines_keep(bool begun) {
+    if (!g_renderer) return;
+    if (begun) g_renderer->cache.made_elsewhere();
+    g_renderer->cache.save(false);
+}
+
+VkPipelineCache renderer_pipeline_cache() { return g_renderer ? g_renderer->cache.driver_cache() : VK_NULL_HANDLE; }
+uint64_t renderer_gpu_wait_ns() { return g_stats.wait_ns; }
 
 namespace {
 // Interpolated frames (renderer_set_interpolation). Each of the game's frames, its draws and clears as they came, is kept
@@ -6392,7 +6398,11 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& 
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (r.frame_readback.size < bytes) {
         if (r.frame_readback.buffer) r.frame_readback.destroy(gpu);
-        r.frame_readback = host::Buffer::readback(gpu, bytes, r.frame_readback_coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        r.frame_readback = host::Buffer::try_readback(gpu, bytes, r.frame_readback_coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (!r.frame_readback.buffer) {  // (no memory for a screenshot just now: none is taken, and the game goes on)
+            rgba.clear();
+            return;
+        }
     }
     begin_flip_commands(r);
     VkBufferImageCopy region{};

@@ -29,6 +29,7 @@
 #include "menu_widgets.hpp"
 #include "pad_words.hpp"
 #include "pause.hpp"
+#include "phone.hpp"
 #include "qilin/host/capture.hpp"
 #include "qilin/host/file_worker.hpp"
 #include "qilin/host/audio.hpp"
@@ -53,6 +54,7 @@ constexpr unsigned kCaptureFrames = 4; // F9: this many pictures in a row
 // The menu waits this long for the game's frames to stop (pause.hpp) before it opens over a game that hasn't (one
 // loading, say, with no flips to hold it at).
 constexpr uint64_t kPauseWaitMs = 1000;
+constexpr uint64_t kRestAfterMs = 700, kRestingMs = 250;  // an open menu left alone this long is drawn this rarely
 
 #if defined(QILIN_MENU_HANDHELD)
 constexpr const char* kCloseLabel = "Close";
@@ -100,6 +102,8 @@ bool begin_question(SDL_Window* window, const char* name) {
     usable_area(window, at, size);
     return ImGui::begin_question(name, at, size, ImGuiWindowFlags_NoMove);
 }
+
+const char* row_label(unsigned row) { return row < kControlCount ? control_label(Control(row)) : "Mute the sound"; }
 
 // A choice of a few named values, shown by their labels.
 void combo(const char* label, std::string& value, const char* const* names, const char* const* labels, int n) {
@@ -200,6 +204,7 @@ bool Menu::start_drawing() {
     ii.Device = gpu.device;
     ii.QueueFamily = gpu.family;
     ii.Queue = gpu.queue;
+    ii.PipelineCache = display_.pipeline_cache();
     ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, display_.swap_image_count());
     ii.ImageCount = ii.MinImageCount;
@@ -283,6 +288,7 @@ void Menu::notify(const std::string& text, uint64_t ms) {
     if (!ok_) return;
     banner_ = text;
     banner_until_ = SDL_GetTicks() + ms;
+    banner_changed_ = true;
 }
 
 bool Menu::take_controls_changed() {
@@ -327,10 +333,16 @@ uint32_t Menu::game_pad_buttons(uint32_t controller, uint32_t buttons) {
 }
 
 bool Menu::key_bound(const char* name) const {
-    for (const auto& list : s_.controls)
-        for (const Binding& b : list)
+    for (unsigned row = 0; row <= Settings::kMuteRow; ++row)
+        for (const Binding& b : s_.inputs(row))
             if (b.kind == Binding::kKey && SDL_strcasecmp(b.key.c_str(), name) == 0) return true;
     return false;
+}
+
+void Menu::toggle_mute() {
+    s_.muted = !s_.muted;
+    save();
+    notify(s_.muted ? "Sound off" : "Sound on", 2000);
 }
 
 void Menu::pause_for(const std::string& why) {
@@ -343,6 +355,8 @@ void Menu::pause_for(const std::string& why) {
 bool Menu::handle(const void* event) {
     const SDL_Event& e = *static_cast<const SDL_Event*>(event);
     if (!ok_) return false;
+    // (A stick that trembles where it rests isn't somebody at the menu.)
+    if (open_ && (e.type != SDL_EVENT_GAMEPAD_AXIS_MOTION || std::abs(int(e.gaxis.value)) > 8000)) active_ms_ = SDL_GetTicks();
     switch (e.type) {
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
@@ -369,7 +383,7 @@ bool Menu::handle(const void* event) {
     // A control waiting for its press takes none made in another program (a controller's come here whichever window has the
     // keyboard); on a phone or tablet the app put away.
     if (capture_ >= 0 && (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)) {
-        capture_ = -1, wait_release_ = true;
+        capture_ = -1, wait_release_ = true, capture_held_ = 0;
         note_ = "Nothing was set: the window lost the keyboard.";
     }
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED) menu_shortcut_.remove(e.gdevice.which);
@@ -396,7 +410,7 @@ bool Menu::handle(const void* event) {
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE || e.key.scancode == SDL_SCANCODE_AC_BACK) {  // (Android's Back)
-                capture_ = -1, wait_release_ = true, note_.clear();
+                capture_ = -1, wait_release_ = true, capture_held_ = 0, note_.clear();
             } else if (name && *name && !key_writable(name)) {
                 note_ = "The " + binding_label({Binding::kKey, 0, name}, kLayoutKeys) + " key can't be kept in the settings file: choose another.";
             } else if (name && *name && key_reserved(name)) {
@@ -435,6 +449,14 @@ bool Menu::handle(const void* event) {
                 save();
                 return true;
             }
+            // The player's own key for the sound.
+            if (!e.key.repeat && !shown)
+                if (const char* const name = SDL_GetScancodeName(e.key.scancode); name && *name)
+                    for (const Binding& b : s_.mute)
+                        if (b.kind == Binding::kKey && SDL_strcasecmp(b.key.c_str(), name) == 0) {
+                            toggle_mute();
+                            return true;
+                        }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             if (capture_ >= 0) break;
@@ -483,9 +505,58 @@ void Menu::place_touch() {
     auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
     int width = 0, height = 0;
     if (!SDL_GetWindowSize(window, &width, &height) || width <= 0 || height <= 0) return;
+    const TouchArea safe = touch_area();
+    TouchLayout layout = touch_layout(safe, window_scale(window), s_.touch_size, s_.touch_left_handed);
+    move_touch_parts(layout, safe, s_.touch_places);
+    touch_.place(layout);
+}
+
+// The window less what the system covers.
+TouchArea Menu::touch_area() const {
+    auto* const window = static_cast<SDL_Window*>(display_.sdl_window());
     SDL_Rect safe{};
-    if (!SDL_GetWindowSafeArea(window, &safe) || safe.w <= 0 || safe.h <= 0) safe = {0, 0, width, height};
-    touch_.place(touch_layout({float(safe.x), float(safe.y), float(safe.w), float(safe.h)}, window_scale(window), s_.touch_size, s_.touch_left_handed));
+    if (!SDL_GetWindowSafeArea(window, &safe) || safe.w <= 0 || safe.h <= 0) {
+        safe = {};
+        SDL_GetWindowSize(window, &safe.w, &safe.h);
+    }
+    return {float(safe.x), float(safe.y), float(safe.w), float(safe.h)};
+}
+
+void Menu::move_part(float x, float y) {
+    const TouchArea safe = touch_area();
+    if (moving_ >= kTouchPartCount || safe.w <= 0 || safe.h <= 0) return;
+    s_.touch_places = touch_places_with(s_.touch_places, kTouchParts[moving_], (x + grab_x_ - safe.x) / safe.w, (y + grab_y_ - safe.y) / safe.h);
+}
+
+void Menu::draw_arranging() {
+    place_touch();
+    draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), true);
+    const ImGuiIO& io = ImGui::GetIO();
+    ImVec2 at, size;
+    usable_area(static_cast<SDL_Window*>(display_.sdl_window()), at, size);
+    ImGui::SetNextWindowPos(ImVec2(at.x + size.x / 2, at.y + size.y * 0.42f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    ImGui::Begin("##arranging", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 16.0f);
+    ImGui::TextUnformatted("Drag each control to where your thumb is. The stick is wherever your thumb lands.");
+    ImGui::PopTextWrapPos();
+    if (ImGui::Button("Done")) arranging_ = false;
+    ImGui::SetItemDefaultFocus();
+    if (ImGui::Button("All back to their places")) s_.touch_places.clear();
+    const ImVec2 from = ImGui::GetWindowPos(), wide = ImGui::GetWindowSize();
+    arranging_window_ = {from.x, from.y, wide.x, wide.y};
+    ImGui::End();
+    // The mouse; a finger is taken where it lands (finger()).
+    if (moving_by_ != 0) return;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) moving_ = kTouchPartCount;
+    else if (moving_ < kTouchPartCount) move_part(io.MousePos.x, io.MousePos.y);
+    if (!io.WantCaptureMouse && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        moving_ = touch_part_at(touch_.layout(), io.MousePos.x, io.MousePos.y);
+        if (moving_ < kTouchPartCount) {
+            const TouchSpot part = touch_part(touch_.layout(), moving_);
+            grab_x_ = part.x - io.MousePos.x, grab_y_ = part.y - io.MousePos.y;
+        }
+    }
 }
 
 bool Menu::update_touch() {
@@ -513,8 +584,24 @@ bool Menu::finger(const SDL_Event& e) {
             if (down) peek_ = false;
             return true;
         }
+        if (arranging_) {  // the controls being moved: the finger holds the one it lands on
+            if (id == moving_by_ && !down) {
+                if (e.type == SDL_EVENT_FINGER_MOTION) move_part(x, y);
+                else moving_ = kTouchPartCount, moving_by_ = 0;
+                return true;
+            }
+            const TouchArea& w = arranging_window_;
+            const bool on_window = x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h;
+            if (down && moving_by_ == 0 && !on_window) {
+                moving_ = touch_part_at(touch_.layout(), x, y);
+                if (moving_ == kTouchPartCount) return true;
+                const TouchSpot part = touch_part(touch_.layout(), moving_);
+                moving_by_ = id, grab_x_ = part.x - x, grab_y_ = part.y - y;
+                return true;
+            }
+        }
         if (down && capture_ >= 0) {  // a control waits for a key or a button: a finger gives it up
-            capture_ = -1, wait_release_ = true;
+            capture_ = -1, wait_release_ = true, capture_held_ = 0;
             note_.clear();
             return true;
         }
@@ -525,6 +612,7 @@ bool Menu::finger(const SDL_Event& e) {
         return true;
     }
     if (opening_) return true;
+    const uint32_t was = touch_.pressed();
     if (down) {
         place_touch();
         touch_.down(id, x, y, now);
@@ -533,6 +621,7 @@ bool Menu::finger(const SDL_Event& e) {
     } else {
         touch_.up(id, e.type == SDL_EVENT_FINGER_UP, now);
     }
+    if (s_.touch_feel && (touch_.pressed() & ~was)) phone::tap();
     if (touch_.take_settings()) toggle();
     return true;
 }
@@ -700,6 +789,10 @@ void Menu::touch_settings() {
     slider("Their size", &s_.touch_size, Settings::kTouchSizeLeast, Settings::kTouchSizeMost);
     slider("How solid they are", &s_.touch_opacity, Settings::kTouchOpacityLeast, 100);
     trying |= ImGui::Checkbox("Left-handed (steer on the right)", &s_.touch_left_handed);
+#if defined(__ANDROID__)
+    if (ImGui::Checkbox("Feel each press (the phone's motor)", &s_.touch_feel) && s_.touch_feel) phone::tap();
+#endif
+    if (ImGui::Button("Move the controls...")) arranging_ = true, moving_ = kTouchPartCount, moving_by_ = 0, touch_try_until_ = SDL_GetTicks();
     // Shown over the menu while they change.
     const uint64_t now = SDL_GetTicks();
     if (trying) touch_try_until_ = now + 1200;
@@ -711,7 +804,7 @@ void Menu::touch_settings() {
 
 void Menu::close() {
     if (open_) save();
-    open_ = opening_ = peek_ = false;
+    open_ = opening_ = peek_ = arranging_ = testing_ = resting_ = false;
     menu_touch_.cancel();
     touch_try_until_ = 0;
     capture_ = -1;
@@ -727,12 +820,13 @@ void Menu::close() {
 
 void Menu::bind(const Binding& b) {
     note_.clear();
-    for (unsigned c = 0; c < kControlCount; ++c) {
-        auto& list = s_.controls[c];
-        if (std::erase(list, b) && int(c) != capture_)
-            note_ = binding_label(b, kLayoutKeys) + " moved here from " + control_label(Control(c)) + ".";
-    }
-    s_.controls[static_cast<size_t>(capture_)].push_back(b);
+    for (unsigned c = 0; c <= Settings::kMuteRow; ++c)
+        if (std::erase(s_.inputs(c), b) && int(c) != capture_)
+            note_ = binding_label(b, kLayoutKeys) + " moved here from " + row_label(c) + ".";
+    s_.inputs(static_cast<unsigned>(capture_)).push_back(b);
+    // (The one just pressed is waited for, not every button: a trigger or button that hangs kept the menu from the pad.)
+    capture_held_ = b.kind == Binding::kPad ? b.pad : b.kind == Binding::kMouse ? uint32_t{host::kPadClick} : 0u;
+    capture_until_ = SDL_GetTicks() + kCaptureMs;
     controls_changed_ = true;
     capture_ = -1;
     wait_release_ = true;
@@ -745,7 +839,7 @@ void Menu::overlay_use() {
     bool uploads = false;
     if (const ImDrawData* data = ImGui::GetDrawData(); data && data->Textures)
         for (const ImTextureData* texture : *data->Textures) uploads = uploads || texture->Status != ImTextureStatus_OK;
-    display_.set_overlay_use(only_times_ ? Use::with_pictures : Use::always, uploads);
+    display_.set_overlay_use(only_times_ || resting_ ? Use::with_pictures : Use::always, uploads);
 }
 
 void Menu::tick() {
@@ -768,6 +862,7 @@ void Menu::tick() {
                                "it is held at its next",
                                static_cast<unsigned long long>(kPauseWaitMs));
             opening_ = false, open_ = true, hint_ = false;
+            active_ms_ = SDL_GetTicks();
             finger_menu_ = touch_last_ || (touch_device_ && !controller_connected());
             touch_.release();
             save_copies_read_ = false;  // (the game may have saved since)
@@ -785,14 +880,21 @@ void Menu::tick() {
             const uint32_t bit = lowest_bit(fresh);
             bind(bit == host::kPadClick ? Binding{Binding::kMouse, 0, {}} : Binding{Binding::kPad, bit, {}});
         } else if (SDL_GetTicks() >= capture_until_) {
-            capture_ = -1, wait_release_ = true;
+            capture_ = -1, wait_release_ = true, capture_held_ = 0;
             note_ = "Nothing was pressed: unchanged.";
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && display_.buttons_for_menu() == 0) {
+    if (wait_release_ && ((display_.buttons_for_menu() & capture_held_) == 0 || SDL_GetTicks() >= capture_until_)) {
         io.ConfigFlags = (io.ConfigFlags | ImGuiConfigFlags_NavEnableGamepad) & ~ImGuiConfigFlags_NoMouse;
         wait_release_ = false;
+    }
+    if (!s_.mute.empty()) {
+        uint32_t mine = 0;
+        for (const Binding& b : s_.mute) mine |= b.kind == Binding::kPad ? b.pad : b.kind == Binding::kMouse ? uint32_t{host::kPadClick} : 0u;
+        const uint32_t held = display_.buttons_for_menu();
+        if ((held & ~mute_held_ & mine) && !open_ && !opening_ && display_.focused()) toggle_mute();
+        mute_held_ = held;
     }
     const bool touch = update_touch() && (!open_ || peek_);
     // (Once the controls are up the hint has done its work, and would lie over them.)
@@ -811,6 +913,17 @@ void Menu::tick() {
         touch_drawn_ = {};
         overlay_use();
         return;
+    }
+    // An open menu left alone: its pages stay as they are, and the graphics card has nothing to do.
+    if (const uint64_t now = SDL_GetTicks(); open_) {
+        if (!drawn_ || capture_ >= 0 || wait_release_ || quit_ || close_asked_ || frames_wanted_ || testing_ || now < touch_try_until_ ||
+            menu_step_.pointer || menu_step_.scrolls || io.WantTextInput || ::ImGui::IsAnyMouseDown() || display_.buttons_for_menu() != 0 ||
+            banner != std::exchange(banner_shown_, banner) || banner_changed_)
+            active_ms_ = now;
+        banner_changed_ = false;
+        resting_ = now - active_ms_ >= kRestAfterMs;
+        if (resting_ && now - built_ms_ < kRestingMs) return overlay_use();
+        built_ms_ = now;
     }
     // F3's frame times by themselves change only as pictures are shown: drawn once for each, not at every pass.
     const bool only_times = !open_ && !hint_ && !banner;
@@ -839,7 +952,8 @@ void Menu::tick() {
     ImGui::NewFrame();
     menu_finger_scroll();
     if (touch) draw_touch(ImGui::GetBackgroundDrawList(), touch_.layout(), touch_.show() == TouchControls::Show::All);
-    if (open_ && !peek_) draw_menu();
+    if (open_ && !peek_ && arranging_) draw_arranging();
+    else if (open_ && !peek_) draw_menu();
     if (!open_ && hint_) draw_hint();
     if (banner) draw_banner();
     if (s_.performance_overlay) draw_frame_times();
@@ -854,6 +968,29 @@ void Menu::tick() {
         close_asked_ = false;
         close();
     }
+}
+
+// What the frame rate is held by: the game's own (and nothing is missing), the screen, or the graphics card or the processor,
+// told apart by how much of the last second the game's drawing waited for the card. Null until there is a second to tell.
+const char* Menu::held_back() {
+    const uint64_t now = SDL_GetTicks();
+    if (looked_ms_ && now - looked_ms_ < 1000) return held_back_;
+    const uint64_t waited = renderer_gpu_wait_ns();
+    const double share = looked_ms_ && now - looked_ms_ < 3000 ? double(waited - waited_ns_) / 1e6 / double(now - looked_ms_) : -1.0;
+    looked_ms_ = now, waited_ns_ = waited;
+    if (share < 0 || open_) return held_back_ = nullptr;
+    std::array<float, 60> samples;
+    const auto recent = display_.frame_times().recent(samples);
+    float sum = 0;
+    for (const float ms : recent) sum += ms;
+    if (recent.size() < samples.size() || sum <= 0) return held_back_ = nullptr;
+    const double fps = 1000.0 * double(recent.size()) / double(sum), hz = display_.refresh_hz();
+    const bool between = s_.interpolate || (s_.fsr3_frame_generation && fsr3_ratio(s_) > 0.0f);
+    const double full = between ? 120.0 : 60.0;
+    if (fps >= full * 0.97) held_back_ = "full speed";
+    else if (s_.vsync && hz > 0 && hz < full * 0.97 && fps >= hz * 0.97) held_back_ = "held by the display";
+    else held_back_ = share > 0.25 ? "held by the graphics card" : "held by the processor";
+    return held_back_;
 }
 
 // F3: how evenly frames reach the screen, top left. The lows are the frame rates of the slowest 1% and 0.1% of frames
@@ -882,6 +1019,7 @@ void Menu::draw_frame_times() {
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, std::max(top, 4.0f), ImVec2(240.0f, 48.0f));
     }
     if (const double hz = display_.refresh_hz(); hz > 0) ImGui::Text("display %.2f Hz", hz);
+    if (const char* const by = held_back()) ImGui::TextUnformatted(by);
     ImGui::End();
 }
 
@@ -1124,6 +1262,51 @@ void Menu::draw_menu() {
     ImGui::End();
 }
 
+// What the controllers do now: which of the DualShock 3's controls they press, each one's sticks, triggers and battery.
+void Menu::live_input() {
+    testing_ = ImGui::TreeNode("Test the controllers");
+    if (!testing_) return;
+    const uint32_t down = display_.buttons_for_menu();
+    std::string pressed;
+    for (unsigned c = 0; c <= Settings::kMuteRow; ++c)
+        if (std::ranges::any_of(s_.inputs(c), [&](const Binding& b) { return b.kind == Binding::kPad && (down & b.pad); }))
+            pressed += (pressed.empty() ? "" : ", ") + qilin::text::say(row_label(c));
+    ::ImGui::TextUnformatted(pressed.empty() ? "-" : pressed.c_str());
+    int n = 0;
+    SDL_JoystickID* const ids = SDL_GetGamepads(&n);
+    const float r = ImGui::GetFontSize() * 2.0f;
+    for (int i = 0; i < n; ++i) {
+        SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]);
+        if (!pad) continue;  // (not opened: another program's, or one this account may not read)
+        const char* const name = SDL_GetGamepadName(pad);
+        ::ImGui::TextUnformatted(name ? name : "?");
+        int charge = -1;
+        if (const SDL_PowerState power = SDL_GetGamepadPowerInfo(pad, &charge); charge >= 0 && power != SDL_POWERSTATE_NO_BATTERY) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(power == SDL_POWERSTATE_ON_BATTERY ? "battery %d%%" : "battery %d%%, charging", charge);
+        }
+        const auto axis = [&](SDL_GamepadAxis a) { return float(SDL_GetGamepadAxis(pad, a)) / 32767.0f; };
+        const float xs[] = {axis(SDL_GAMEPAD_AXIS_LEFTX), axis(SDL_GAMEPAD_AXIS_RIGHTX)}, ys[] = {axis(SDL_GAMEPAD_AXIS_LEFTY), axis(SDL_GAMEPAD_AXIS_RIGHTY)},
+                    ts[] = {axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        ImDrawList* const list = ImGui::GetWindowDrawList();
+        const ImU32 rim = ImGui::GetColorU32(ImGuiCol_TextDisabled), mark = ImGui::GetColorU32(ImGuiCol_CheckMark);
+        for (int k = 0; k < 2; ++k) {
+            const ImVec2 centre(at.x + r + float(k) * r * 2.5f, at.y + r);
+            list->AddCircle(centre, r, rim);
+            list->AddCircle(centre, r * float(s_.stick_deadzone) / 100.0f, rim);
+            list->AddCircleFilled(ImVec2(centre.x + xs[k] * r, centre.y + ys[k] * r), r * 0.12f, mark);
+            const ImVec2 low(at.x + r * 5.2f + float(k) * r * 0.7f, at.y + 2 * r);
+            list->AddRectFilled(ImVec2(low.x, low.y - 2 * r * ts[k]), ImVec2(low.x + r * 0.45f, low.y), mark);
+            list->AddRect(ImVec2(low.x, at.y), ImVec2(low.x + r * 0.45f, low.y), rim);
+        }
+        ImGui::Dummy(ImVec2(r * 7.0f, 2 * r));
+    }
+    SDL_free(ids);
+    ImGui::TextDisabled("A stick resting outside the inner ring drifts: raise the dead zone.");
+    ImGui::TreePop();
+}
+
 void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
@@ -1155,6 +1338,8 @@ void Menu::controls_page() {
         ImGui::BulletText("%s is connected, but this account may not read it: the steam-devices package has the rules that allow it.",
                           name.c_str());
     ImGui::PopTextWrapPos();
+    if (n > 0) live_input();
+    else testing_ = false;
     ImGui::Checkbox("Pause when a controller is disconnected", &s_.pause_on_disconnect);
     ImGui::BeginDisabled();
     bool rumble = false;
@@ -1188,7 +1373,7 @@ void Menu::controls_page() {
         ImGui::TableSetupColumn("Pressed by (click one to remove it)", ImGuiTableColumnFlags_WidthStretch, 0.57f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("Add").x + 2 * (ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().CellPadding.x));
         ImGui::TableHeadersRow();
-        for (unsigned c = 0; c < kControlCount; ++c) {
+        for (unsigned c = 0; c <= Settings::kMuteRow; ++c) {
             ImGui::PushID(int(c));
             if (c == kButtonCount) {  // the stick directions, for keys
                 ImGui::TableNextRow();
@@ -1197,10 +1382,17 @@ void Menu::controls_page() {
                 ImGui::TableNextColumn();
                 ImGui::TableNextColumn();
             }
+            if (c == Settings::kMuteRow) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("Not the game's");
+                ImGui::TableNextColumn();
+                ImGui::TableNextColumn();
+            }
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            ImGui::TextUnformatted(control_label(Control(c)));
+            ImGui::TextUnformatted(row_label(c));
             ImGui::TableNextColumn();
             if (capture_ == int(c)) {
                 const uint64_t now = SDL_GetTicks();
@@ -1208,7 +1400,7 @@ void Menu::controls_page() {
                 ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Press a key, a pad button or click... (Esc: cancel, %u s)",
                                    unsigned(left));
             } else {
-                auto& list = s_.controls[c];
+                auto& list = s_.inputs(c);
                 if (list.empty()) ImGui::TextDisabled("unused");
                 for (size_t i = 0; i < list.size(); ++i) {
                     ImGui::PushID(int(i));
@@ -1248,6 +1440,7 @@ void Menu::controls_page() {
         ImGui::SameLine();
         if (ImGui::Button("Back to the defaults##yes")) {
             s_.controls = default_settings().controls;
+            s_.mute.clear();
             controls_changed_ = true;
             note_.clear();
             ImGui::CloseCurrentPopup();
@@ -1310,6 +1503,23 @@ void Menu::display_page() {
 #elif !defined(QILIN_IOS)  // (iPadOS holds an app out of the front by itself)
     ImGui::Checkbox("Pause when another app is in front", &s_.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
+
+    ImGui::SeparatorText("Quick choices");
+    {
+        const auto chosen = [&] {
+            renderer_set_anisotropy(s_.anisotropy);
+            renderer_set_interpolation(s_.interpolate);
+        };
+        if (ImGui::Button("Light")) picture_level(s_, Level::light), chosen();
+        ImGui::SameLine();
+        if (ImGui::Button("Balanced")) picture_level(s_, Level::balanced), chosen();
+        ImGui::SameLine();
+        if (ImGui::Button("Best")) picture_level(s_, Level::best), chosen();
+        ImGui::SameLine();
+        if (ImGui::Button("Least delay")) least_delay(s_), chosen();
+        ImGui::TextDisabled("Light: as the game draws it. Balanced: smoother edges and a sharper road. Best: twice the resolution too, from the next start. "
+                            "Least delay: no pictures between the game's, no vsync (the picture may tear) and no extra sound latency.");
+    }
 
     ImGui::SeparatorText("Picture");
     int mode = int(s_.scaling);
@@ -1388,6 +1598,21 @@ void Menu::display_page() {
     } else {
         ImGui::Checkbox("Smooth", &s_.smooth);
         ImGui::SameLine();
+    }
+    if (ImGui::TreeNode("Colours")) {
+        const auto percent = [](const char* label, unsigned& value, unsigned least, unsigned most) {
+            int v = int(value);
+            if (ImGui::SliderInt(label, &v, int(least), int(most), "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = unsigned(v);
+        };
+        percent("Brightness", s_.brightness, Settings::kBrightnessLeast, Settings::kBrightnessMost);
+        percent("Contrast", s_.contrast, Settings::kBrightnessLeast, Settings::kBrightnessMost);
+        percent("Gamma (higher: lighter shadows)", s_.gamma, Settings::kGammaLeast, Settings::kGammaMost);
+        percent("Saturation", s_.saturation, 0, Settings::kSaturationMost);
+        static const char* const kAids[] = {"Off", "Red looks weak", "Green looks weak", "Blue looks weak"};
+        int aid = int(s_.colour_aid);
+        if (ImGui::Combo("Aid for colour blindness", &aid, kAids, 4)) s_.colour_aid = host::ColourAid(aid);
+        if (ImGui::Button("The game's own colours")) s_.brightness = s_.contrast = s_.gamma = s_.saturation = 100, s_.colour_aid = host::ColourAid::off;
+        ImGui::TreePop();
     }
     [[maybe_unused]] const bool was_vsync = s_.vsync;  // (a phone or tablet has no full-screen modes)
     ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync);
@@ -1509,9 +1734,17 @@ void Menu::game_page() {
     ImGui::SeparatorText("Sound");
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = unsigned(volume);
+    ImGui::Checkbox("Mute (the volume stays as it is)", &s_.muted);
 #if !defined(QILIN_MENU_HANDHELD)
     ImGui::Checkbox("Mute when another window has the keyboard", &s_.mute_unfocused);
 #endif
+    ImGui::Checkbox("Mono", &s_.mono);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(each ear hears both sides)");
+    ImGui::Checkbox("Night mode", &s_.night_mode);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(loud moments quieter, quiet ones louder)");
+    ImGui::SliderInt("Balance (left, right)", &s_.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
     {
         // (The devices listed when the menu first shows them: asking the system each frame is slow.)
         // (Asked again each time the list opens: a headset plugged in after the first look never showed.)

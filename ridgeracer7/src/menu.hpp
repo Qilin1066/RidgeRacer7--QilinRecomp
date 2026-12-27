@@ -149,7 +149,7 @@ private:
     uint64_t banner_until_ = 0;
     uint64_t opening_since_ = 0;
     // Setting a control by pressing it.
-    int capture_ = -1;           // the Control being set, or -1
+    int capture_ = -1;           // the row being set (a Control, or Settings::kMuteRow), or -1
     uint64_t capture_until_ = 0;
     uint32_t capture_held_ = 0;  // the pad's buttons held when it began (they don't count)
     qilin::MenuShortcut menu_shortcut_;  // Back and Start together
@@ -157,7 +157,27 @@ private:
     std::vector<std::string> restores_asked_;
     bool save_copies_read_ = false;
     std::string restore_note_, data_note_;
-    bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it's let go
+    bool wait_release_ = false;  // after a pad button was taken: gamepad navigation back once it (capture_held_) is let go
+    void toggle_mute();
+    uint32_t mute_held_ = 0;     // the pads' buttons held at the last look for the player's mute
+    void live_input();
+    bool testing_ = false;       // its part of the page is open: drawn all the time
+    // An open menu that nobody touches is drawn four times a second.
+    uint64_t active_ms_ = 0, built_ms_ = 0;
+    bool resting_ = false, banner_shown_ = false, banner_changed_ = false;
+    // The controls on the screen moved by a finger or the mouse, over the paused game.
+    void draw_arranging();
+    void move_part(float x, float y);
+    TouchArea touch_area() const;
+    bool arranging_ = false;
+    unsigned moving_ = kTouchPartCount;  // the part held, and by which finger (0: the mouse)
+    uint64_t moving_by_ = 0;
+    float grab_x_ = 0, grab_y_ = 0;
+    TouchArea arranging_window_;
+    // F3: what holds the frame rate back, looked at once a second.
+    const char* held_back();
+    uint64_t looked_ms_ = 0, waited_ns_ = 0;
+    const char* held_back_ = nullptr;
     struct TouchPicture {  // what the controls look like: drawn again only as it changes
         TouchLayout layout;
         TouchControls::Show show = TouchControls::Show::None;

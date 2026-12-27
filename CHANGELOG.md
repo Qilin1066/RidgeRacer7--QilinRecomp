@@ -4,10 +4,14 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-27
+
 ### Added
 
 - The settings menu and the hint at the start call a controller's buttons by the names on your controller: View and Menu, Create and Options, Cross or Circle, instead of an Xbox 360 controller's.
 - Android: the app speaks German, French, Spanish and Italian as well as English: your phone's language, or the one chosen for the app in Android's settings.
+- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.18.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
+- Music packs in one step (#9): when the launcher finds the store's `.edat` files still encrypted, in RPCS3 or copied into the game's folder, it says so and offers **Unlock the music DLC with RPCS3**, which has your own RPCS3 (the one that made EBOOT.elf) decrypt them with its licence, shows each file as it goes, and then says how many tracks the game will offer, or why it couldn't, such as RPCS3 having no `.rap` licence for the pack. DISC 2: Net DISC can then be chosen at the next start.
 
 ### Changed
 
@@ -98,16 +102,6 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - The download has the full licence texts of the Vulkan headers.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
 - Android: the phone's screen is asked for the rate of the game's pictures, 60, or 120 with one put between each two. A 90 Hz screen can then show 60 evenly, and one at 120 Hz needn't refresh twice for each.
-
-## [0.18.1] - 2026-12-25
-
-### Added
-
-- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.18.0 still does that when it updates to this version: end it (on Windows with Task Manager; restarting the computer does it too), then start the launcher again, and the new version is there.
-- Music packs in one step (#9): when the launcher finds the store's `.edat` files still encrypted, in RPCS3 or copied into the game's folder, it says so and offers **Unlock the music DLC with RPCS3**, which has your own RPCS3 (the one that made EBOOT.elf) decrypt them with its licence, shows each file as it goes, and then says how many tracks the game will offer, or why it couldn't, such as RPCS3 having no `.rap` licence for the pack. DISC 2: Net DISC can then be chosen at the next start.
-
-### Fixed
-
 - Saves: a save that a virus scanner, a cloud program or a backup has open is waited for (two seconds at most). If it is still held then, the game is told that it can't be read, not that there is none, the save is named on screen, and nothing is written over it before the game has read it. Before, the game started a new save, which then took the place of yours. A replay left out of the list for the same reason is named too.
 - Linux: started from a launcher that is an AppImage (Quiver's Linux download), the build and the game no longer get that launcher's own programs and libraries, and an update uses the system's curl and tar, not ones packed in the AppImage.
 - Linux: the bundled compiler ignores a developer's include and library settings (CPATH, LIBRARY_PATH, Nix's, ZIG_LIB_DIR), which could make it build the game against the wrong headers; build.log says when it left one out.

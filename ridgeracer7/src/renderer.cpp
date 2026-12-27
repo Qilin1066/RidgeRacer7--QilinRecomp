@@ -4262,13 +4262,11 @@ uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qi
     uint64_t h = 1469598103934665603ull;
     const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     mix(vs.address), mix(fs.address), mix(surface), mix(d.primitive), mix(d.first), mix(d.count), mix(d.index_count());
-    for (uint32_t a = 0; a < 16; ++a)
-        if (vs.inputs & (1u << a)) mix(d.attribute_address[a]);
-    for (uint32_t u = 0; u < 16; ++u)
-        if (fs.textures & (1u << u)) {
-            mix(d.textures[u].address);
-            break;
-        }
+    // Keep ascending input order and mix only the first active texture.
+    for (uint32_t inputs = vs.inputs & 0xffffu; inputs; inputs &= inputs - 1)
+        mix(d.attribute_address[std::countr_zero(inputs)]);
+    const uint32_t textures = fs.textures & 0xffffu;
+    if (textures) mix(d.textures[std::countr_zero(textures)].address);
     return h;
 }
 

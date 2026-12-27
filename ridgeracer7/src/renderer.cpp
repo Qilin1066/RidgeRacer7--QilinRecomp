@@ -1270,9 +1270,12 @@ struct Renderer {
     // same keys as `surfaces`; whether one is being drawn now, and how many have been.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
+    std::vector<std::pair<uint64_t, uint32_t>> replay_draws, previous_replay_draws;
+    std::vector<int32_t> replay_matches;
+    uint64_t replay_pairs = 0;
     uint64_t replays = 0;
     uint64_t not_replayed = 0;  // flips too unlike the last for one
-    uint64_t turned = 0;       // matrices given half a turn in them (turns.hpp), and the least size any of those models would
+    uint64_t turned = 0;       // matrices rotated in them (turns.hpp), and the least size any of those models would
     double turned_least = 1;   // smallest scale if a turn had been blended linearly at its midpoint
     uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
@@ -4083,9 +4086,10 @@ void renderer_report() {
                        static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.frames_made));
     }
     if (g_renderer && g_renderer->replays)
-        qilin::rt::log("renderer: %llu interpolated frames (%llu flips too unlike the last for one); %llu matrices in them turned by half what the game turned them (number by number, the model at its "
-                       "smallest would have shrunk to %.2f of its size)",
-                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
+        qilin::rt::log("renderer: %llu interpolated frames from %llu matched frame pairs (%llu flips too unlike the last for one); "
+                       "%llu matrices rotated (linear blending at the midpoint would shrink a model to %.2f of its size)",
+                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->replay_pairs),
+                       static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
     if (g_renderer) {
         const auto& c = g_renderer->census;
         const auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
@@ -4314,16 +4318,16 @@ bool origin_within(const Draw& d) {
     return true;
 }
 
-// The frame between the last and this one, drawn (true); or not: either not recorded whole, or too little of this one like
-// the last (a new scene without suitable counterparts).
-bool replay_frame(Renderer& r, float phase) {
-    FrameRecord& now = g_records[g_record_now];
+// All phases between two frames use the same draw counterparts. Match once before replaying any of them.
+bool match_replay_draws(Renderer& r) {
+    const FrameRecord& now = g_records[g_record_now];
     const FrameRecord& before = g_records[g_record_now ^ 1];
     if (!now.whole || !before.whole) return false;
     if (now.count == 0 || before.count == 0) return false;
     // Counterparts: each frame's draws by kind, then order; the nth of a kind in this frame to the nth in the last.
-    static std::vector<std::pair<uint64_t, uint32_t>> ours, theirs;
-    static std::vector<int32_t> match;
+    auto& ours = r.replay_draws;
+    auto& theirs = r.previous_replay_draws;
+    auto& match = r.replay_matches;
     const auto kinds = [](const FrameRecord& f, std::vector<std::pair<uint64_t, uint32_t>>& out) {
         out.clear();
         for (uint32_t i = 0; i < f.count; ++i)
@@ -4344,6 +4348,14 @@ bool replay_frame(Renderer& r, float phase) {
         else match[ours[i].second] = static_cast<int32_t>(theirs[j].second), ++matched, ++i, ++j;
     }
     if (matched * 2 < ours.size()) return ++r.not_replayed, false;
+    ++r.replay_pairs;
+    return true;
+}
+
+void replay_frame(Renderer& r, float phase) {
+    FrameRecord& now = g_records[g_record_now];
+    const FrameRecord& before = g_records[g_record_now ^ 1];
+    const auto& match = r.replay_matches;
     r.replaying = true;
     ++r.replays;
     // The constants a draw is given: blended at this phase when the source versions differ from the draw before's (each
@@ -4384,7 +4396,6 @@ bool replay_frame(Renderer& r, float phase) {
     }
     renderer_flush("an interpolated frame");
     r.replaying = false;
-    return true;
 }
 
 SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) {
@@ -6352,9 +6363,10 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const auto samples = r.interpolation.next(original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed));
     std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
     size_t extra_count = 0;
-    for (size_t i = 0; i < samples.count; ++i) {
+    const bool matched = samples.count != 0 && match_replay_draws(r);
+    for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];
-        if (!replay_frame(r, phase)) break;
+        replay_frame(r, phase);
         const auto shadow = r.shadows.find({address, 8u, pitch, 0u});
         if (shadow == r.shadows.end() || shadow->second.shadow_replay != r.replays ||
             shadow->second.image.width < width || shadow->second.image.height < height) break;

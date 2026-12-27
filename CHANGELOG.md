@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
+
 - Geometry interpolation now samples high-refresh displays at intermediate phases, including 90, 144, and 165 Hz.
 
 - PNG textures and captures work in long Windows paths.

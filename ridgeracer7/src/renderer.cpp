@@ -32,6 +32,7 @@
 
 #include "fault_retry.hpp"
 #include "image_pool.hpp"
+#include "interpolation_cadence.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "render_formats.hpp"
@@ -928,7 +929,8 @@ struct Renderer {
         float aspect = 16.0f / 9.0f;
         uint32_t lines = 0;  // raster height at the console's resolution
     };
-    std::array<FrameImage, 6> frames;  // (three a flip apart; six with interpolated frames, two a flip)
+    std::array<FrameImage, 12> frames;  // Keep three flips with up to four pictures each.
+    InterpolationCadence interpolation;
     uint32_t next_frame = 0;
     VkCommandPool flip_pool = VK_NULL_HANDLE;
     VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
@@ -1271,7 +1273,7 @@ struct Renderer {
     uint64_t replays = 0;
     uint64_t not_replayed = 0;  // flips too unlike the last for one
     uint64_t turned = 0;       // matrices given half a turn in them (turns.hpp), and the least size any of those models would
-    double turned_least = 1;   // have been drawn at halfway number by number
+    double turned_least = 1;   // smallest scale if a turn had been blended linearly at its midpoint
     uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
@@ -2064,7 +2066,7 @@ std::string renderer_vulkan_calls(double flips) {
 }
 
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
-std::atomic<bool> g_interpolate{false};   // renderer_set_interpolation
+std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) { g_copy_surfaces = copy; }
@@ -2087,7 +2089,9 @@ float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
 void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_size.store(display_size(width, height), std::memory_order_relaxed);
 }
-void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
+void renderer_set_interpolation(bool on, double refresh_hz) {
+    g_interpolation_hz.store(on && std::isfinite(refresh_hz) ? std::clamp(refresh_hz, 0.0, 240.0) : 0.0, std::memory_order_relaxed);
+}
 constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
 constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
 constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
@@ -3700,7 +3704,7 @@ static bool kept_indices_now(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
-    if (r.replaying || g_interpolate.load(std::memory_order_relaxed)) return false;  // (a recorded draw is given its indices)
+    if (r.replaying || g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) return false;  // (a recorded draw is given its indices)
     // (As the last batch had it, in turn, nothing watched written since: its record isn't looked at.)
     const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     if (r.lists_cursor < r.lists_before.size())
@@ -4200,9 +4204,9 @@ uint64_t renderer_gpu_wait_ns() { return g_stats.wait_ns; }
 namespace {
 // Interpolated frames (renderer_set_interpolation). Each of the game's frames, its draws and clears as they came, is kept
 // (two: the last and this one), and at its flip a frame between the two is drawn first: this frame's draws again, on
-// surfaces of its own (Renderer::shadows), each with the vertex constants halfway between its own and its counterpart's in
+// surfaces of its own (Renderer::shadows), each with the vertex constants blended between its own and its counterpart's in
 // the last frame (the nth draw of a kind, by its programs, vertices, surface and first texture, to the last frame's nth of
-// that kind). The game moves things by the matrices there, so what moves is drawn halfway; a draw with no counterpart is
+// that kind). The game moves things by the matrices there, so a draw can be placed at the chosen phase; a draw with no counterpart is
 // drawn as it is. (The RSX's thread's alone.)
 constexpr size_t kMostRecorded = 8192;  // draws and clears a frame: past that, the frame isn't interpolated
 struct FrameRecord {
@@ -4311,8 +4315,8 @@ bool origin_within(const Draw& d) {
 }
 
 // The frame between the last and this one, drawn (true); or not: either not recorded whole, or too little of this one like
-// the last (a new scene, nothing to move halfway).
-bool replay_frame(Renderer& r) {
+// the last (a new scene without suitable counterparts).
+bool replay_frame(Renderer& r, float phase) {
     FrameRecord& now = g_records[g_record_now];
     const FrameRecord& before = g_records[g_record_now ^ 1];
     if (!now.whole || !before.whole) return false;
@@ -4342,7 +4346,7 @@ bool replay_frame(Renderer& r) {
     if (matched * 2 < ours.size()) return ++r.not_replayed, false;
     r.replaying = true;
     ++r.replays;
-    // The constants a draw is given: halfway, made again when the pair of versions differs from the draw before's (each
+    // The constants a draw is given: blended at this phase when the source versions differ from the draw before's (each
     // pair its own version, past any the game's can reach, so the renderer copies them again only then).
     static std::array<float, kVertexConstants * 4> halfway;
     static uint64_t versions = 0;
@@ -4362,14 +4366,14 @@ bool replay_frame(Renderer& r) {
                 const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
                 for (uint32_t c = a.first; c < a.end; ++c)
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
-                        halfway[k] = c >= b.first && c < b.end ? 0.5f * (a.values[k] + b.values[k]) : a.values[k];
+                        halfway[k] = c >= b.first && c < b.end ? std::lerp(b.values[k], a.values[k], phase) : a.values[k];
                 // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
                 for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
                     if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end) continue;
                     const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
                     Turn turn;
                     if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn) || !origin_within(d)) continue;
-                    turn_halfway(was, is, turn, halfway.data() + 4 * c);
+                    turn_at(was, is, turn, phase, halfway.data() + 4 * c);
                     ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
                 }
             }
@@ -4943,7 +4947,7 @@ static void draw_now(const Draw& d) {
     const qilin::rt::TranslatedShader& vs = vertex_shader(d);
     const uint8_t* fragment_bytes = nullptr;  // the fragment program's, in the draw or in guest memory
     const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes);
-    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
+    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
@@ -5618,7 +5622,7 @@ static void draw_now(const Draw& d) {
         add_draw_stat(g_stats.kept_lists, 1);
     } else if (!index_list.empty()) {
         if (d.index_array.count >= kFewestKeptIndices && provoking == Provoking::any && !d.logged && !r.replaying && keep_vertices() &&
-            !g_interpolate.load(std::memory_order_relaxed))
+            g_interpolation_hz.load(std::memory_order_relaxed) <= 60.5)
             list = keep_list(r, d, *assembly, index_list, index_type);
         if (!list) {
             index_at = arena_take_indices(r, index_list.size() * index_bytes);
@@ -6149,7 +6153,7 @@ static void clear_now(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
     Renderer& r = *g_renderer;
-    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed)) record_clear(c);
+    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;
     SurfaceEntry* depth = c.depth || c.stencil ? &depth_entry(r, c.depth_surface) : nullptr;
     if (target && depth && overlaps(c.depth_surface.address, surface_bytes(c.depth_surface), c.color_surface.address, surface_bytes(c.color_surface)))
@@ -6249,8 +6253,9 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     height = std::max(1u, height / decimate);
     const host::Gpu& gpu = *r.gpu;
     const int index = static_cast<int>(r.next_frame);
-    // (Three in turn; six with interpolated frames, two a flip, so that each is kept as long.)
-    r.next_frame = (r.next_frame + 1) % (g_interpolate.load(std::memory_order_relaxed) || r.fsr3.fg ? r.frames.size() : 3);
+    const double hz = g_interpolation_hz.load(std::memory_order_relaxed);
+    const unsigned slots = hz > 120.5 ? 12 : hz > 60.5 || r.fsr3.fg ? 6 : 3;
+    r.next_frame = (r.next_frame + 1) % slots;
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
     const bool resize = f.image.image && (f.image.width != width || f.image.height != height);
     // Publish the aspect and raster height with the image, even when its dimensions are unchanged.
@@ -6340,31 +6345,43 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const float aspect = (16.0f / 9.0f) * (surface.wide ? r.wide : 1.0f);
     const uint32_t lines = height;
     width = surface.hx(width), height *= r.scale;
-    // Interpolated frames: one between the last frame and this first, shown half a frame before it (main.cpp). FSR 3's
-    // frame generation's, where it is on and ran this frame; else the game's draws again, halfway.
+    // FSR 3 still produces one midpoint. Geometry interpolation samples the requested display cadence.
     const bool original = g_original_display.load(std::memory_order_relaxed);
     const uint32_t decimate = original ? r.scale : 1;
     const bool generating = !original && r.fsr3.fg && r.fsr3.ran;
-    SurfaceEntry* between = nullptr;
-    if (!original && !generating && g_interpolate.load(std::memory_order_relaxed) && replay_frame(r))
-        if (const auto shadow = r.shadows.find({address, 8u, pitch, 0u}); shadow != r.shadows.end() && shadow->second.shadow_replay == r.replays &&
-                                                                          shadow->second.image.width >= width && shadow->second.image.height >= height)
-            between = &shadow->second;
-    int index = -1, between_index = -1;
+    const auto samples = r.interpolation.next(original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed));
+    std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
+    size_t extra_count = 0;
+    for (size_t i = 0; i < samples.count; ++i) {
+        const float phase = samples.phases[i];
+        if (!replay_frame(r, phase)) break;
+        const auto shadow = r.shadows.find({address, 8u, pitch, 0u});
+        if (shadow == r.shadows.end() || shadow->second.shadow_replay != r.replays ||
+            shadow->second.image.width < width || shadow->second.image.height < height) break;
+        const std::lock_guard lock(g_pending_mutex);
+        std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
+        SurfaceEntry& between = shadow->second;
+        begin_flip_commands(r);
+        ready_for_flip(r, between);
+        const int next_index = frame_from(r, frames_lock, between.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
+        submit_flip_commands(r);
+        extra[extra_count++] = Frame{nullptr, next_index, width, height, true, phase};
+    }
+    int index = -1;
     {
         const std::lock_guard lock(g_pending_mutex);
         if (!surface.pending) return false;
         std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
-        begin_flip_commands(r);  // (no batch runs while the pending lock is held)
+        begin_flip_commands(r);
         ready_for_flip(r, surface);
-        if (between) ready_for_flip(r, *between);
-        if (between) between_index = frame_from(r, frames_lock, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
-        else if (generating && fsr3_make_between(r, surface, width, height))
-            between_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
+        if (generating && fsr3_make_between(r, surface, width, height)) {
+            const int next_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
+            extra[extra_count++] = Frame{nullptr, next_index, width, height, true};
+        }
         index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines, decimate, surface.layer);
         submit_flip_commands(r);
     }
-    if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
+    for (size_t i = 0; i < extra_count; ++i) present_frame(extra[i]);
     if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
     present_frame(Frame{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)});
     return true;

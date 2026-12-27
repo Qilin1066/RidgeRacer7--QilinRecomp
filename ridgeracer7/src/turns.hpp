@@ -1,4 +1,4 @@
-// What turns between two of the game's frames, halfway (renderer.cpp's interpolated frames).
+// What turns between two of the game's frames (renderer.cpp's interpolated frames).
 //
 // The game's vertex programs place a model by whole matrices at fixed constants, a column each (mWV at c[0], mWVP at c[4],
 // mWorld at c[8], mWIT at c[12], mShadow at c[16], mLight at c[20]: the names are the programs' own). Halfway number by
@@ -16,7 +16,8 @@ namespace rr7 {
 
 struct Turn {
     double cosine = 1;              // of the angle turned between the frames
-    std::array<double, 9> half{};   // half the turn, by rows; after the older frame's matrix
+    std::array<double, 9> axis{};   // cross product with the rotation axis, by rows
+    std::array<double, 9> end{};      // the newer orientation for an ambiguous half revolution
 };
 
 using Matrix3 = std::array<double, 9>;  // by rows
@@ -62,22 +63,28 @@ inline bool turn_between(const float* before, const float* now, Turn& t) {
     const double sine = std::sqrt(1 - t.cosine * t.cosine);
     if (sine < 5e-3) {
         // Half a revolution: either way round is as near, and which one is lost in the rounding. As this frame has it.
-        t.half = turn;
+        t.axis = {};
+        t.end = turn;
         return true;
     }
     // With k the turn's axis as a matrix (k v = axis x v): turn(angle) = 1 + sin k + (1 - cos) k k.
-    Matrix3 k;
-    for (size_t i = 0; i < 9; ++i) k[i] = (turn[i] - back[i]) / (2 * sine);
-    const Matrix3 kk = times(k, k);
-    const double half_sine = std::sqrt((1 - t.cosine) / 2), half_cosine = std::sqrt((1 + t.cosine) / 2);
-    for (size_t i = 0; i < 9; ++i) t.half[i] = (i % 4 == 0 ? 1.0 : 0.0) + half_sine * k[i] + (1 - half_cosine) * kk[i];
+    for (size_t i = 0; i < 9; ++i) t.axis[i] = (turn[i] - back[i]) / (2 * sine);
+    t.end = turn;
     return true;
 }
 
 // The matrix halfway: `halfway` holds it number by number, and has its turning part put right. The model's own origin (the
 // last column) goes on moving in a straight line. A row that didn't turn with the others (the last of an inverse
 // transpose, which holds the translation) is left as it is.
-inline void turn_halfway(const float* before, const float* now, const Turn& t, float* halfway) {
+inline void turn_at(const float* before, const float* now, const Turn& t, float phase, float* blended) {
+    Matrix3 partial = t.end;
+    if (t.axis != Matrix3{}) {
+        const double angle = std::acos(t.cosine) * phase;
+        const double sine = std::sin(angle), one_minus_cosine = 1.0 - std::cos(angle);
+        const Matrix3 squared = times(t.axis, t.axis);
+        for (size_t i = 0; i < partial.size(); ++i)
+            partial[i] = (i % 4 == 0 ? 1.0 : 0.0) + sine * t.axis[i] + one_minus_cosine * squared[i];
+    }
     Matrix3 a, b, inverse;
     for (size_t row = 0; row < 3; ++row)
         for (size_t column = 0; column < 3; ++column)
@@ -94,8 +101,13 @@ inline void turn_halfway(const float* before, const float* now, const Turn& t, f
         }
         if (row == 3 && off > 0.02 * size) continue;
         for (size_t column = 0; column < 3; ++column)
-            halfway[4 * column + row] = static_cast<float>(x * t.half[column] + y * t.half[3 + column] + z * t.half[6 + column]);
+            blended[4 * column + row] = static_cast<float>(x * partial[column] + y * partial[3 + column] + z * partial[6 + column]);
     }
+}
+
+
+inline void turn_halfway(const float* before, const float* now, const Turn& t, float* halfway) {
+    turn_at(before, now, t, 0.5f, halfway);
 }
 
 }  // namespace rr7

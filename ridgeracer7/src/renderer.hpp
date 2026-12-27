@@ -197,11 +197,10 @@ void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesys
 // Anisotropic filtering at least this (1, 2, 4, 8 or 16; the settings' `anisotropy`) for the game's mipmapped, filtered
 // textures, where the GPU has it: the game's own asks are kept where higher. Any thread; from the next draw.
 void renderer_set_anisotropy(uint32_t at_least);
-// Interpolated frames (the settings' interpolate): at each flip a frame halfway between the game's last and this one is
-// drawn and shown first (Frame::between), for twice the game's frame rate where the display refreshes that fast. The game's
+// Interpolated frames (the settings' interpolate): draw between the game's frames at the requested display cadence. The game's
 // draws again, with their vertex constants (the matrices that place things) halfway; roughly twice the GPU's work. Any
 // thread; from the next flip.
-void renderer_set_interpolation(bool on);
+void renderer_set_interpolation(bool on, double refresh_hz = 120.0);
 // AMD FSR 3 (fsr3/, AMD FidelityFX SDK v2.4.0) on the race's 3D scene, before its 2D (docs/runtime.md, "FSR 3"): `ratio`
 // 0 off, 1 anti-aliasing at the render resolution, 1.5 to 2 the scene drawn that many times smaller each way and upscaled
 // (the settings' fsr3: fsr3_ratio); `sharpness` RCAS's, 0 to 1; `frame_generation`, FSR 3's frame between each two of the
@@ -381,12 +380,13 @@ uint64_t renderer_gpu_wait_ns();
 
 // A flip's picture: RGBA8 pixels, `width` by `height`, rows packed; or (rgba null) one the renderer keeps on the GPU,
 // numbered `gpu_frame` (renderer_frame_image).
-// `between`: an interpolated frame (renderer_set_interpolation), to be shown half a frame before the flip that follows it.
+// `between`: an interpolated frame at `phase` (0 to 1) between the previous and following native flips.
 struct Frame {
     const uint8_t* rgba = nullptr;
     int gpu_frame = -1;
     uint32_t width = 0, height = 0;
     bool between = false;
+    float phase = 0.5f;
 };
 // Where a flip's picture goes (main.cpp: the window).
 void set_present_sink(std::function<void(const Frame&)> sink);

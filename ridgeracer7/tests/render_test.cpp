@@ -22,6 +22,7 @@
 #include "render_pool.hpp"
 #include "textures.hpp"
 #include "turns.hpp"
+#include "interpolation_cadence.hpp"
 
 namespace {
 
@@ -1199,6 +1200,35 @@ Matrix4 spin(double degrees) {  // about x, a wheel's axle
     return {1, 0, 0, 0, 0, c, -s, 0, 0, s, c, 0, 0, 0, 0, 1};
 }
 
+void test_interpolation_cadence() {
+    rr7::InterpolationCadence cadence;
+    CHECK(cadence.next(60).count == 0);
+    const auto at_120 = cadence.next(120);
+    CHECK(at_120.count == 1 && at_120.phases[0] == 0.5f);
+    const auto first_90 = cadence.next(90), second_90 = cadence.next(90);
+    CHECK(first_90.count == 1 && std::fabs(first_90.phases[0] - 2.0f / 3.0f) < 1e-5f);
+    CHECK(second_90.count == 1 && std::fabs(second_90.phases[0] - 1.0f / 3.0f) < 1e-5f);
+    for (const int rate : {90, 120, 144, 165, 240}) {
+        cadence.reset();
+        int rendered = 0;
+        double previous = 0.0;
+        for (int frame_number = 0; frame_number < 60; ++frame_number) {
+            const auto samples = cadence.next(rate);
+            for (size_t i = 0; i < samples.count; ++i) {
+                const double at = frame_number + double(samples.phases[i]);
+                CHECK(samples.phases[i] > 0 && samples.phases[i] < 1 && at > previous);
+                CHECK(std::fabs(at * rate / 60.0 - std::round(at * rate / 60.0)) < 1e-4);
+                previous = at;
+                ++rendered;
+            }
+        }
+        CHECK(rendered > 0 && rendered < rate);
+    }
+    CHECK(cadence.next(1000).count == 3);
+    CHECK(cadence.next(0).count == 0);
+    CHECK(cadence.next(120).phases[0] == .5f);
+}
+
 void test_turns() {
     const auto yaw = [](double degrees, double x, double y, double z) {
         const double a = degrees * 3.14159265358979 / 180, c = std::cos(a), s = std::sin(a);
@@ -1232,6 +1262,14 @@ void test_turns() {
     CHECK(!turns(Matrix4{}, yaw(60, 0, 0, 0)));                         // no matrix
     CHECK(!turns(Matrix4{1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 5, 6, 7}, Matrix4{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}));  // other numbers
     CHECK(!turns(yaw(10, 0, 0, 0), product(yaw(60, 0, 0, 0), Matrix4{-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1})));             // mirrored
+    for (const float phase : {0.25f, 0.75f}) {
+        const auto was = columns(spin(0)), is = columns(spin(90)), wanted = columns(spin(90 * phase));
+        auto blended = was;
+        rr7::Turn turn;
+        CHECK(rr7::turn_between(was.data(), is.data(), turn));
+        rr7::turn_at(was.data(), is.data(), turn, phase, blended.data());
+        for (size_t i = 0; i < blended.size(); ++i) CHECK(std::fabs(blended[i] - wanted[i]) < 2e-3f);
+    }
     // Half a revolution: no way round is nearer, and nothing may collapse.
     const auto was = columns(spin(0)), is = columns(spin(180));
     std::array<float, 16> halfway{};
@@ -1273,6 +1311,7 @@ int main() {
     test_vertex_constant_packets();
     test_draw_ranges();
     test_turns();
+    test_interpolation_cadence();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

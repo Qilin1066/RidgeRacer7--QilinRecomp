@@ -1508,7 +1508,6 @@ void Menu::display_page() {
     {
         const auto chosen = [&] {
             renderer_set_anisotropy(s_.anisotropy);
-            renderer_set_interpolation(s_.interpolate);
         };
         if (ImGui::Button("Light")) picture_level(s_, Level::light), chosen();
         ImGui::SameLine();
@@ -1549,7 +1548,7 @@ void Menu::display_page() {
         const bool fsr3 = fsr3_ratio(s_) > 0.0f;
         int rate = fsr3 && s_.fsr3_frame_generation ? 2 : s_.interpolate ? 1 : 0;
         if (ImGui::Combo("Frame rate", &rate, kRates, fsr3 ? 3 : 2))
-            s_.interpolate = rate == 1, s_.fsr3_frame_generation = rate == 2, renderer_set_interpolation(s_.interpolate);
+            s_.interpolate = rate == 1, s_.fsr3_frame_generation = rate == 2;
         ImGui::TextDisabled(rate == 2 ? "(for a 120 Hz or faster display, with vsync; made from the last two frames, half a frame later)"
                             : rate == 1 ? "(for a 120 Hz or faster display, with vsync; twice the graphics work, half a frame later)"
                                         : "(each of the game's frames as it comes)");
@@ -1718,7 +1717,6 @@ void Menu::display_page() {
         if (ImGui::Button("Back to the defaults##picture")) {
             default_picture(s_);
             renderer_set_anisotropy(s_.anisotropy);
-            renderer_set_interpolation(s_.interpolate);
             set_draw_distance_patch(s_.draw_distance);
             display_.set_picture(picture_of(s_));
 #if !defined(QILIN_IOS)

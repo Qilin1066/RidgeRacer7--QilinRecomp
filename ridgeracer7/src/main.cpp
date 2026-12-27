@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
+#include <deque>
 #include <iterator>
 #include <cmath>
 #include <tuple>
@@ -60,6 +62,7 @@
 #include "qilin/host/vulkan.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
+#include "interpolation_cadence.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
 #include "qilin/host/picture_rate.hpp"
@@ -750,27 +753,40 @@ int main(int argc, char** argv) {
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
-    // Pictures handed to the window (flips, and interpolated frames between them), and a flip's held back until half a
-    // frame after the interpolated frame before it was handed over (renderer_set_interpolation): its number on the GPU, its
-    // size, when it is due.
+    // The RSX sends synthesized pictures and then a native flip as a batch.
+    // Keep their phase offsets so the window can present each due picture in order.
+    using FrameClock = std::chrono::steady_clock;
+    struct ScheduledPicture {
+        rr7::Frame image;
+        FrameClock::time_point due;
+    };
     static std::atomic<uint64_t> pictures{0};
-    static int held_frame = -1;
-    static uint32_t held_width = 0, held_height = 0;
-    static std::chrono::steady_clock::time_point held_due{}, between_at{}, last_flip{};
-    static std::chrono::steady_clock::duration flip_period = std::chrono::microseconds(16683);
+    static std::array<rr7::Frame, rr7::InterpolationCadence::kMaxExtraFrames> between_frames{};
+    static size_t between_count = 0;
+    static std::deque<ScheduledPicture> due_frames;
+    static FrameClock::time_point last_flip{};
+    static FrameClock::duration flip_period = std::chrono::microseconds(16683);
+    // frame_mutex is held. A stalled window needs only the newest due picture.
+    const auto publish_due = [](FrameClock::time_point now) {
+        while (!due_frames.empty() && due_frames.front().due <= now) {
+            const auto& image = due_frames.front().image;
+            gpu_frame = image.gpu_frame;
+            frame.clear();
+            frame_width = image.width;
+            frame_height = image.height;
+            due_frames.pop_front();
+            ++pictures;
+        }
+    };
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
     static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
-    rr7::set_present_sink([](const rr7::Frame& f) {
+    rr7::set_present_sink([publish_due](const rr7::Frame& f) {
         {
             const std::lock_guard lock(frame_mutex);
             const auto now = std::chrono::steady_clock::now();
             if (f.between) {
-                // An interpolated frame: shown now (a flip still held is passed by), the flip after it held back.
-                held_frame = -1;
-                gpu_frame = f.gpu_frame, frame.clear();
-                frame_width = f.width, frame_height = f.height;
-                ++pictures, between_at = now;
-                if (save_frames.contains(flips + 1)) {
+                if (between_count < between_frames.size()) between_frames[between_count++] = f;
+                if (between_count == 1 && save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
                     uint32_t width = 0, height = 0;
                     rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
@@ -778,24 +794,31 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            // (The game's frames' period, from flip to flip, for the half of it a flip is held.)
-            if (last_flip != std::chrono::steady_clock::time_point{})
-                flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
+            if (last_flip != FrameClock::time_point{}) {
+                const auto measured = std::clamp<FrameClock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
+                flip_period += (measured - flip_period) / 8;
+            }
             last_flip = now;
-            const auto preceding_between = std::exchange(between_at, std::chrono::steady_clock::time_point{});
-            const auto due = preceding_between + flip_period / 2;
-            if (!f.rgba && preceding_between != std::chrono::steady_clock::time_point{} && now < due) {
-                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = due;
+            publish_due(now);
+            due_frames.clear();  // the new batch has caught up with any future picture
+            if (between_count != 0 && !f.rgba) {
+                const float first = between_frames.front().phase;
+                const auto enqueue = [&](const rr7::Frame& image, float phase) {
+                    const auto offset = std::chrono::duration_cast<FrameClock::duration>(flip_period * double(phase - first));
+                    due_frames.push_back({image, now + offset});
+                };
+                for (size_t i = 0; i < between_count; ++i) enqueue(between_frames[i], between_frames[i].phase);
+                enqueue(f, 1.0f);
+                publish_due(now);
             } else {
-                // A newer real frame supersedes any frame the window has yet to show.
-                held_frame = -1;
-                // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
                 gpu_frame = f.gpu_frame;
-                frame_width = f.width, frame_height = f.height;
+                frame_width = f.width;
+                frame_height = f.height;
                 ++pictures;
             }
+            between_count = 0;
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
@@ -930,10 +953,8 @@ int main(int argc, char** argv) {
     const auto show_picture_now = [&] {
         if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
         {
-            // (A flip held back after an interpolated frame, once due.)
             const std::lock_guard lock(frame_mutex);
-            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
-                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
+            publish_due(FrameClock::now());
         }
         if (pictures != shown) {
             int on_gpu = -1;
@@ -984,7 +1005,10 @@ int main(int argc, char** argv) {
         {
             const std::lock_guard lock(frame_mutex);
             // (The last picture went with the device: black until the game's next.)
-            gpu_frame = held_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
+            gpu_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
+            due_frames.clear();
+            between_count = 0;
+            last_flip = {};
         }
         shown_gpu_frame = -1;
         menu.graphics_gone();
@@ -1149,10 +1173,15 @@ int main(int argc, char** argv) {
                 qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
             }
         }
-        rr7::renderer_set_interpolation(settings.interpolate && !sparing);
+        // Headless replay runs can exercise the same cadence without a high-refresh monitor.
+        static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
+        const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
+        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? std::min(240.0, display_hz) : 120.0;
+        rr7::renderer_set_interpolation(settings.interpolate && !sparing, interpolation_hz);
         rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation && !sparing);
-        // (The game shows 60 pictures a second, twice that with one put between each two.)
-        qilin::host::ask_picture_rate(!sparing && (settings.interpolate || (settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f)) ? 120 : 60);
+        const bool generated = settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f;
+        const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
+        qilin::host::ask_picture_rate(static_cast<int>(std::lround(asked_hz)));
         {
             float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
             rr7::hud_insets(settings, across, down);

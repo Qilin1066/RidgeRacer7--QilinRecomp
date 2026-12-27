@@ -100,6 +100,9 @@ std::function<std::unique_ptr<qilin::host::AudioOut>()> g_output;
 std::atomic<uint32_t> g_extra_ms{0};
 // The volume asked for (set_audio_volume): its percent and the muted bit in one word, for the mixer to compare.
 std::atomic<uint32_t> g_volume{100};
+// Mono, night mode and the balance (set_audio_shape) in one word: bit 9 mono, bit 8 night, the balance + 100 below.
+std::atomic<uint32_t> g_shape{100};
+qilin::host::AudioShape shape_of(uint32_t word) { return {(word & 0x200) != 0, (word & 0x100) != 0, static_cast<int>(word & 0xff) - 100}; }
 bool g_output_set = false;
 std::once_flag g_started;
 const bool g_verbose = std::getenv("RR7_AUDIO_VERBOSE") != nullptr;
@@ -205,6 +208,8 @@ void mixer() {
     size_t pull = out ? out->pull_frames() : 0;
     uint32_t volume = g_volume.load(std::memory_order_relaxed);
     if (out) out->set_volume(volume & 0xff, (volume >> 8) != 0);
+    uint32_t shape = g_shape.load(std::memory_order_relaxed);
+    if (out) out->set_shape(shape_of(shape));
     // What the output has to say (no device, one lost, one playing again), in the log; the game goes on in any case.
     const auto log_notes = [&] {
         if (!out) return;
@@ -258,6 +263,7 @@ void mixer() {
         }
         if (const uint32_t asked = g_volume.load(std::memory_order_relaxed); out && asked != volume)
             volume = asked, out->set_volume(volume & 0xff, (volume >> 8) != 0);
+        if (const uint32_t asked = g_shape.load(std::memory_order_relaxed); out && asked != shape) shape = asked, out->set_shape(shape_of(shape));
         if (const uint32_t asked = g_extra_ms.load(std::memory_order_relaxed); out && asked != extra_ms) {
             extra_ms = asked;
             config.target_frames = target_for(pull);
@@ -535,6 +541,10 @@ constexpr NativeImport kImports[] = {
 
 void set_audio_volume(unsigned percent, bool muted) {
     g_volume.store(std::min(percent, 100u) | (muted ? 0x100u : 0u), std::memory_order_relaxed);
+}
+
+void set_audio_shape(bool mono, bool night, int balance) {
+    g_shape.store(static_cast<uint32_t>(std::clamp(balance, -100, 100) + 100) | (night ? 0x100u : 0u) | (mono ? 0x200u : 0u), std::memory_order_relaxed);
 }
 
 void set_audio_extra_latency(unsigned ms) { g_extra_ms.store(std::min(ms, 100u), std::memory_order_relaxed); }

@@ -1270,7 +1270,6 @@ struct Renderer {
     // same keys as `surfaces`; whether one is being drawn now, and how many have been.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
-    std::vector<std::pair<uint64_t, uint32_t>> replay_draws, previous_replay_draws;
     std::vector<int32_t> replay_matches;
     uint64_t replay_pairs = 0;
     uint64_t replays = 0;
@@ -4232,7 +4231,23 @@ struct FrameRecord {
     uint64_t version = 0;  // the game's constants_version for the last of them
     bool whole = true;     // none left out
     uint32_t shown = 0;    // the surface its flip showed
-    void reset() { count = 0, constant_count = 0, whole = true; }
+    std::vector<std::pair<uint64_t, uint32_t>> ordered_draws;
+    bool ordered = false;
+    void reset() { count = 0, constant_count = 0, whole = true, ordered = false; }
+
+    const auto& draw_kinds() {
+        if (ordered) return ordered_draws;
+        ordered_draws.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].clear) continue;
+            // The game alternates display surfaces. A draw into the displayed surface has the same kind on both.
+            const uint32_t surface = items[i].draw.color.address;
+            ordered_draws.emplace_back((items[i].key ^ (surface == shown ? 1u : surface)) * 1099511628211ull, i);
+        }
+        std::ranges::sort(ordered_draws);
+        ordered = true;
+        return ordered_draws;
+    }
     Item* add() {
         if (count >= kMostRecorded) return whole = false, nullptr;
         if (count == items.size()) items.emplace_back();
@@ -4320,26 +4335,14 @@ bool origin_within(const Draw& d) {
 
 // All phases between two frames use the same draw counterparts. Match once before replaying any of them.
 bool match_replay_draws(Renderer& r) {
-    const FrameRecord& now = g_records[g_record_now];
-    const FrameRecord& before = g_records[g_record_now ^ 1];
+    FrameRecord& now = g_records[g_record_now];
+    FrameRecord& before = g_records[g_record_now ^ 1];
     if (!now.whole || !before.whole) return false;
     if (now.count == 0 || before.count == 0) return false;
-    // Counterparts: each frame's draws by kind, then order; the nth of a kind in this frame to the nth in the last.
-    auto& ours = r.replay_draws;
-    auto& theirs = r.previous_replay_draws;
+    // The next pair reuses this frame's sorted draw kinds.
+    const auto& ours = now.draw_kinds();
+    const auto& theirs = before.draw_kinds();
     auto& match = r.replay_matches;
-    const auto kinds = [](const FrameRecord& f, std::vector<std::pair<uint64_t, uint32_t>>& out) {
-        out.clear();
-        for (uint32_t i = 0; i < f.count; ++i)
-            if (!f.items[i].clear) {
-                // (The game shows two surfaces in turn: what it draws on one is the other's counterpart. Told apart, a race's
-                // frame was too unlike the last nineteen times in twenty, and no frame was drawn between them.)
-                const uint32_t surface = f.items[i].draw.color.address;
-                out.emplace_back((f.items[i].key ^ (surface == f.shown ? 1u : surface)) * 1099511628211ull, i);
-            }
-        std::ranges::sort(out);
-    };
-    kinds(now, ours), kinds(before, theirs);
     match.assign(now.count, -1);
     size_t matched = 0;
     for (size_t i = 0, j = 0; i < ours.size() && j < theirs.size();) {

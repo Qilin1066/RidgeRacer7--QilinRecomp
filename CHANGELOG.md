@@ -4,6 +4,38 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Load PNG images with short repeating patterns faster.
+- High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
+
+- Geometry interpolation now samples high-refresh displays at intermediate phases, including 90, 144, and 165 Hz.
+
+- PNG textures and captures work in long Windows paths.
+
+### Added
+
+- Colours in the display settings: brightness, contrast, gamma and saturation, and an aid for eyes that see red, green or blue weakly.
+- Sound settings: mute, which keeps your volume, also on a key or controller button of your choice; mono; the balance between left and right; and a night mode that makes loud moments quieter and quiet ones louder.
+- One click for a light, balanced or best picture, and one for the least delay.
+- "Test the controllers" in the settings shows each controller's sticks, triggers, buttons and battery as you move them.
+- The frame times (F3) say what holds the frame rate back: the graphics card, the processor or the display.
+- Phones and tablets: the controls drawn on the screen can be moved to where your thumbs are, and on Android the phone's motor can answer each press.
+- A page for when something is wrong: `docs/troubleshooting.md`.
+
+### Changed
+
+- A phone or tablet that gets hot or saves its battery leaves out the pictures between the game's own until it has cooled down.
+- The settings menu, open and left alone, is drawn only a few times a second.
+- Texture packs' PNG files load faster, and screenshots and saved textures are written faster.
+- The window closes at once when you quit; what is still to be saved is saved behind it.
+- The graphics programs made while you play are saved when the game pauses or ends, no longer in the middle of a race. The menu's and the picture filters' are kept too.
+
+### Fixed
+
+- Full screen moved to another display takes that display's refresh rate.
+- A settings file cut short by a power failure is taken from the last good copy, instead of leaving the missing settings at their defaults.
+- A short lack of graphics memory, as when another game starts, no longer ends the game while a picture or buffer is made; a screenshot is left out instead.
+- After setting a control, a trigger or button that hangs no longer keeps the controller from moving in the menu.
+
 ## [0.19.1] - 2026-12-27
 
 ### Fixed

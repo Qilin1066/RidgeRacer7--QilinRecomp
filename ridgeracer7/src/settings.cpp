@@ -23,6 +23,7 @@
 #include "qilin/path.hpp"
 #include "qilin/rt/file.hpp"
 #include "qilin/rt/report.hpp"
+#include "touch_places.hpp"
 
 namespace rr7 {
 namespace host = qilin::host;
@@ -331,8 +332,25 @@ void default_picture(Settings& s) {
     s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.interpolate = d.interpolate;
     s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness, s.fsr3 = d.fsr3, s.fsr3_frame_generation = d.fsr3_frame_generation;
     s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+    s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation, s.colour_aid = d.colour_aid;
     s.vsync = d.vsync, s.low_latency = d.low_latency, s.match_refresh = d.match_refresh, s.variable_refresh = d.variable_refresh;
     s.performance_overlay = d.performance_overlay;
+}
+
+void picture_level(Settings& s, Level level) {
+    const bool best = level == Level::best, light = level == Level::light;
+    s.render_resolution = best ? 2 : 1;
+    s.anisotropy = best ? 16 : light ? 1 : 8;
+    s.smaa = !light;
+    s.fsr = !light;
+    s.fsr3 = "off", s.fsr3_frame_generation = false, s.interpolate = false;
+}
+
+void least_delay(Settings& s) {
+    // (A picture between each two holds the game's own back half a frame, whichever way it is made.)
+    s.interpolate = s.fsr3_frame_generation = false;
+    s.vsync = false, s.low_latency = true;
+    s.sound_extra_ms = 0;
 }
 
 void set_original_display(Settings& s, bool original) {
@@ -352,6 +370,7 @@ void set_original_display(Settings& s, bool original) {
         s.aspect_ratio = "16:9";
         s.hud = Settings{}.hud;
         s.hud_placement = "original";
+        s.brightness = s.contrast = s.gamma = s.saturation = 100;  // (the aid for weak colours stays: it is for the player's eyes)
         s.draw_distance = 1;  // (the game's own scenery: a comparison with 16x scenery wasn't one)
         return;
     }
@@ -370,6 +389,7 @@ void set_original_display(Settings& s, bool original) {
     s.hud = enhanced->hud;
     s.hud_placement = enhanced->hud_placement;
     s.draw_distance = enhanced->draw_distance;
+    s.brightness = enhanced->brightness, s.contrast = enhanced->contrast, s.gamma = enhanced->gamma, s.saturation = enhanced->saturation;
 }
 
 // Expand preset keys from older settings files.
@@ -392,6 +412,9 @@ host::Picture picture_of(const Settings& s) {
     p.look = s.look;
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
+    p.brightness = (float(s.brightness) - 100.0f) / 100.0f, p.contrast = float(s.contrast) / 100.0f;
+    p.gamma = float(s.gamma) / 100.0f, p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = s.colour_aid;
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
     p.match_refresh = s.match_refresh;
@@ -426,7 +449,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
     Settings s = default_settings();
     std::istringstream in(text);
     std::string line, section;
-    bool seen[kControlCount] = {};
+    bool seen[kControlCount + 1] = {};  // (the last: mute_sound)
     std::set<std::string> scalar_seen;
     // The settings under a section that isn't one, added to its error when it ends: "1 line didn't read" was said of a
     // misspelt [dispaly], and every display setting under it went back to its default.
@@ -599,6 +622,20 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(s.scanlines, 0, 100)) return false;
             } else if (name == "mask") {
                 if (!number(s.mask, 0, 100)) return false;
+            } else if (name == "brightness") {
+                if (!number(s.brightness, Settings::kBrightnessLeast, Settings::kBrightnessMost)) return false;
+            } else if (name == "contrast") {
+                if (!number(s.contrast, Settings::kBrightnessLeast, Settings::kBrightnessMost)) return false;
+            } else if (name == "gamma") {
+                if (!number(s.gamma, Settings::kGammaLeast, Settings::kGammaMost)) return false;
+            } else if (name == "saturation") {
+                if (!number(s.saturation, 0, Settings::kSaturationMost)) return false;
+            } else if (name == "colour_aid") {
+                if (v == "off") s.colour_aid = host::ColourAid::off;
+                else if (v == "red") s.colour_aid = host::ColourAid::red;
+                else if (v == "green") s.colour_aid = host::ColourAid::green;
+                else if (v == "blue") s.colour_aid = host::ColourAid::blue;
+                else return fail("colour_aid is off, red, green or blue");
             } else if (name == "vsync") {
                 if (!boolean(s.vsync)) return false;
             } else if (name == "low_latency") {
@@ -632,12 +669,27 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
                 if (!number(s.volume, 0, 100)) return false;
             } else if (name == "mute_unfocused") {
                 if (!boolean(s.mute_unfocused)) return false;
+            } else if (name == "muted") {
+                if (!boolean(s.muted)) return false;
+            } else if (name == "mono") {
+                if (!boolean(s.mono)) return false;
+            } else if (name == "night_mode") {
+                if (!boolean(s.night_mode)) return false;
+            } else if (name == "balance") {
+                const bool left = !v.empty() && v.front() == '-';
+                const std::string_view digits = std::string_view(v).substr(left ? 1 : 0);
+                unsigned x = 0;
+                const auto end = digits.data() + digits.size();
+                const auto parsed = std::from_chars(digits.data(), end, x);
+                if (digits.size() > 3 || parsed.ec != std::errc{} || parsed.ptr != end || x > 100)
+                    return fail("balance is a whole number from -100 (left) to 100 (right)");
+                s.balance = left ? -static_cast<int>(x) : static_cast<int>(x);
             } else if (name == "device") {
                 s.sound_device = value;
             } else if (name == "extra_latency") {
                 if (!number(s.sound_extra_ms, 0, kSoundExtraMost)) return false;
             } else {
-                return fail("[sound] has no '" + name + "' (volume mute_unfocused device extra_latency)");
+                return fail("[sound] has no '" + name + "' (volume muted mute_unfocused mono night_mode balance device extra_latency)");
             }
             return true;
         }
@@ -684,9 +736,15 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
         if (name == "touch_size") return number(s.touch_size, Settings::kTouchSizeLeast, Settings::kTouchSizeMost);
         if (name == "touch_opacity") return number(s.touch_opacity, Settings::kTouchOpacityLeast, 100);
         if (name == "touch_left_handed") return boolean(s.touch_left_handed);
+        if (name == "touch_feel") return boolean(s.touch_feel);
+        if (name == "touch_places") {
+            if (!good_touch_places(value)) return fail("touch_places is Name=across,down; for each control moved, from 0 to 1");
+            s.touch_places = value;
+            return true;
+        }
         unsigned c = 0;
         while (c < kControlCount && name != kControlNames[c]) ++c;
-        if (c == kControlCount)
+        if (c == kControlCount && name != "mute_sound")
             return fail("'" + name + "' isn't one of the DualShock 3's controls (cross circle square triangle l1 r1 l2 r2 l3 r3 "
                         "start select up down left right, left_stick_up/down/left/right, right_stick_up/down/left/right)");
         if (seen[c]) return fail("'" + name + "' is set twice");
@@ -704,7 +762,7 @@ bool parse_lines(const std::string& text, Settings& out, std::vector<std::string
             }
             bindings.push_back(b);
         }
-        s.controls[c] = std::move(bindings);
+        s.inputs(c) = std::move(bindings);
         return true;
       };
         if (one()) {
@@ -814,9 +872,8 @@ std::string settings_text(const Settings& s) {
         "# to textures/dump, once.\n"
         "texture_packs = " + b(s.texture_packs) + "\n"
         "dump_textures = " + b(s.dump_textures) + "\n"
-        "# interpolate: a frame drawn between each two of the game's, the matrices that place things halfway: 120 frames a\n"
-        "# second for a display that refreshes that fast (with vsync), for about twice the graphics card's work and half a\n"
-        "# frame's more latency.\n"
+        "# interpolate: draw the game's geometry at intermediate phases for high-refresh displays (up to 240 frames a\n"
+        "# second). Higher refresh rates replay more geometry and add GPU work.\n"
         "interpolate = " + b(s.interpolate) + "\n"
         "# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown\n"
         "# larger than it's drawn (not at whole multiples), sharpened by sharpness (0 to 100, below fsr3).\n"
@@ -834,6 +891,13 @@ std::string settings_text(const Settings& s) {
         "look = " + (s.look == host::Look::crt ? "crt" : "plain") + "\n"
         "scanlines = " + std::to_string(s.scanlines) + "\n"
         "mask = " + std::to_string(s.mask) + "\n"
+        "# The picture's colours, percent: brightness and contrast 50 to 150, gamma 50 to 200, saturation 0 to 200;\n"
+        "# 100 each leaves them as the game draws them. colour_aid: off, or for eyes that see red, green or blue weakly.\n"
+        "brightness = " + std::to_string(s.brightness) + "\n"
+        "contrast = " + std::to_string(s.contrast) + "\n"
+        "gamma = " + std::to_string(s.gamma) + "\n"
+        "saturation = " + std::to_string(s.saturation) + "\n"
+        "colour_aid = " + std::string(s.colour_aid == host::ColourAid::red ? "red" : s.colour_aid == host::ColourAid::green ? "green" : s.colour_aid == host::ColourAid::blue ? "blue" : "off") + "\n"
         "# vsync: true, no tearing; false, the lowest latency. low_latency: with vsync, at most one frame\n"
         "# waiting for the display.\n"
         "vsync = " + b(s.vsync) + "\n"
@@ -866,6 +930,10 @@ std::string settings_text(const Settings& s) {
         "touch_size = " + std::to_string(s.touch_size) + "\n"
         "touch_opacity = " + std::to_string(s.touch_opacity) + "\n"
         "touch_left_handed = " + b(s.touch_left_handed) + "\n"
+        "# The ones moved to another place (the menu's Arrange), across and down the screen from 0 to 1; and whether a\n"
+        "# phone's motor answers each press.\n"
+        "touch_places = " + s.touch_places + "\n"
+        "touch_feel = " + b(s.touch_feel) + "\n"
         "# The DualShock 3. Each of its controls takes a list of inputs, separated by commas; an empty list\n"
         "# leaves it unused. The settings menu's Controls page sets them by pressing them.\n"
         "#   pad:<button>  a controller's button by an Xbox pad's names: Up Down Left Right A B X Y Start Back\n"
@@ -878,10 +946,12 @@ std::string settings_text(const Settings& s) {
         "# The face buttons are where they sit on the DualShock: cross at the bottom (an Xbox pad's A), circle on\n"
         "# the right (B). A controller's sticks are the DualShock's sticks; the left_stick_ and right_stick_ lines\n"
         "# are keys for them, each pushing its stick all the way.\n";
-    for (unsigned c = 0; c < kControlCount; ++c) {
-        t += kControlNames[c];
+    for (unsigned c = 0; c <= Settings::kMuteRow; ++c) {
+        if (c == Settings::kMuteRow) t += "# mute_sound: not the game's: it turns the sound off and on again.\n";
+        t += c < kControlCount ? kControlNames[c] : "mute_sound";
         t += " =";
-        for (size_t i = 0; i < s.controls[c].size(); ++i) t += (i ? ", " : " ") + binding_text(s.controls[c][i]);
+        const std::vector<Binding>& list = s.inputs(c);
+        for (size_t i = 0; i < list.size(); ++i) t += (i ? ", " : " ") + binding_text(list[i]);
         t += "\n";
     }
     t += "\n"
@@ -890,6 +960,12 @@ std::string settings_text(const Settings& s) {
         "# device, by name (empty: the system's default). The device from the next start.\n"
         "volume = " + std::to_string(s.volume) + "\n"
         "mute_unfocused = " + b(s.mute_unfocused) + "\n"
+        "# muted: no sound at all, the volume kept. mono: both ears hear both sides. night_mode: loud moments quieter and\n"
+        "# quiet ones louder. balance: -100 (the left side only) to 100 (the right only).\n"
+        "muted = " + b(s.muted) + "\n"
+        "mono = " + b(s.mono) + "\n"
+        "night_mode = " + b(s.night_mode) + "\n"
+        "balance = " + std::to_string(s.balance) + "\n"
         "device = " + q(s.sound_device) + "\n"
         "# extra_latency: sound kept ready for the device beyond the usual, 0 to 100 milliseconds, against crackling on a slow\n"
         "# or busy computer; the sound comes that much later.\n"
@@ -1077,6 +1153,13 @@ std::string keep_aside(const std::filesystem::path& file, const std::string& byt
 }
 // Nothing in it, or zeros: what a power cut leaves of a file being written, not what an edit does.
 bool cut_off(const std::string& text) { return text.find('\0') != std::string::npos || trim(text).empty(); }
+// Its beginning is this program's and its end is missing: the same power cut, or a copy that stopped half-way. It read as a
+// file with the rest at its defaults, and took the place of the last good one.
+bool cut_short(const std::string& text, const std::string& last) {
+    const std::string whole = settings_text({});
+    const std::string_view opening = std::string_view(whole).substr(0, whole.find('\n') + 1), ending = "\ntime_zone =";
+    return text.starts_with(opening) && !text.contains(ending) && last.contains(ending);
+}
 }  // namespace
 
 Settings load_settings(const std::filesystem::path& folder, std::vector<std::string>* problems) {
@@ -1103,7 +1186,8 @@ Settings load_settings(const std::filesystem::path& folder, std::vector<std::str
     if (read) {
         Settings s;
         std::string error, last;
-        if (cut_off(text) && file_bytes(good, last) && !cut_off(settings_text_from_file(last)) && parse_settings(settings_text_from_file(last), s, error)) {
+        const bool have_last = file_bytes(good, last) && !cut_off(settings_text_from_file(last));
+        if (have_last && (cut_off(text) || cut_short(text, settings_text_from_file(last))) && parse_settings(settings_text_from_file(last), s, error)) {
             const std::string aside = keep_aside(file, raw);
             s.save_allowed = !aside.empty();
             const bool kept = save_settings(folder, s);

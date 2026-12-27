@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <algorithm>
+#include <array>
+#include <deque>
 #include <iterator>
 #include <cmath>
 #include <tuple>
@@ -44,6 +46,7 @@
 #include "machine.hpp"
 #include "menu.hpp"
 #include "pause.hpp"
+#include "phone.hpp"
 #include "read_ahead.hpp"
 #include "save_files.hpp"
 #include "settings.hpp"
@@ -59,6 +62,7 @@
 #include "qilin/host/vulkan.hpp"
 #include "qilin/host/writes_under_way.hpp"
 #include "renderer.hpp"
+#include "interpolation_cadence.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
 #include "qilin/host/picture_rate.hpp"
@@ -613,8 +617,9 @@ int main(int argc, char** argv) {
     // library. The mixer paces itself by it and is held there while the settings menu pauses the game (audio.cpp).
     if (quiet) rr7::set_audio_output(nullptr);
     else rr7::set_audio_output([device = settings.sound_device] { return std::make_unique<qilin::host::AudioOut>(48000, device); });
-    std::pair published_volume{settings.volume, false};
+    std::pair published_volume{settings.volume, settings.muted};
     rr7::set_audio_volume(published_volume.first, published_volume.second);
+    rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
     rr7::set_audio_extra_latency(settings.sound_extra_ms);
     // The window, on this thread (the window system wants its events here); the game on a thread of its own.
     namespace host = qilin::host;
@@ -706,6 +711,7 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    display.set_pipeline_cache(rr7::renderer_pipeline_cache());
     const auto configure_texture_packs = [&](bool load, bool dump) {
         rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},
                                        dump ? data_folder / "textures" / "dump" : std::filesystem::path{});
@@ -747,27 +753,40 @@ int main(int argc, char** argv) {
         return !rgba.empty() && rgba.size() >= size_t{width} * height * 4;
     });
     static std::atomic<uint64_t> flips{0};
-    // Pictures handed to the window (flips, and interpolated frames between them), and a flip's held back until half a
-    // frame after the interpolated frame before it was handed over (renderer_set_interpolation): its number on the GPU, its
-    // size, when it is due.
+    // The RSX sends synthesized pictures and then a native flip as a batch.
+    // Keep their phase offsets so the window can present each due picture in order.
+    using FrameClock = std::chrono::steady_clock;
+    struct ScheduledPicture {
+        rr7::Frame image;
+        FrameClock::time_point due;
+    };
     static std::atomic<uint64_t> pictures{0};
-    static int held_frame = -1;
-    static uint32_t held_width = 0, held_height = 0;
-    static std::chrono::steady_clock::time_point held_due{}, between_at{}, last_flip{};
-    static std::chrono::steady_clock::duration flip_period = std::chrono::microseconds(16683);
+    static std::array<rr7::Frame, rr7::InterpolationCadence::kMaxExtraFrames> between_frames{};
+    static size_t between_count = 0;
+    static std::deque<ScheduledPicture> due_frames;
+    static FrameClock::time_point last_flip{};
+    static FrameClock::duration flip_period = std::chrono::microseconds(16683);
+    // frame_mutex is held. A stalled window needs only the newest due picture.
+    const auto publish_due = [](FrameClock::time_point now) {
+        while (!due_frames.empty() && due_frames.front().due <= now) {
+            const auto& image = due_frames.front().image;
+            gpu_frame = image.gpu_frame;
+            frame.clear();
+            frame_width = image.width;
+            frame_height = image.height;
+            due_frames.pop_front();
+            ++pictures;
+        }
+    };
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
     static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
-    rr7::set_present_sink([](const rr7::Frame& f) {
+    rr7::set_present_sink([publish_due](const rr7::Frame& f) {
         {
             const std::lock_guard lock(frame_mutex);
             const auto now = std::chrono::steady_clock::now();
             if (f.between) {
-                // An interpolated frame: shown now (a flip still held is passed by), the flip after it held back.
-                held_frame = -1;
-                gpu_frame = f.gpu_frame, frame.clear();
-                frame_width = f.width, frame_height = f.height;
-                ++pictures, between_at = now;
-                if (save_frames.contains(flips + 1)) {
+                if (between_count < between_frames.size()) between_frames[between_count++] = f;
+                if (between_count == 1 && save_frames.contains(flips + 1)) {
                     std::vector<uint8_t> pixels;
                     uint32_t width = 0, height = 0;
                     rr7::renderer_frame_pixels(f.gpu_frame, pixels, width, height);
@@ -775,24 +794,31 @@ int main(int argc, char** argv) {
                 }
                 return;
             }
-            // (The game's frames' period, from flip to flip, for the half of it a flip is held.)
-            if (last_flip != std::chrono::steady_clock::time_point{})
-                flip_period = std::clamp<std::chrono::steady_clock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
+            if (last_flip != FrameClock::time_point{}) {
+                const auto measured = std::clamp<FrameClock::duration>(now - last_flip, std::chrono::milliseconds(8), std::chrono::milliseconds(50));
+                flip_period += (measured - flip_period) / 8;
+            }
             last_flip = now;
-            const auto preceding_between = std::exchange(between_at, std::chrono::steady_clock::time_point{});
-            const auto due = preceding_between + flip_period / 2;
-            if (!f.rgba && preceding_between != std::chrono::steady_clock::time_point{} && now < due) {
-                held_frame = f.gpu_frame, held_width = f.width, held_height = f.height, held_due = due;
+            publish_due(now);
+            due_frames.clear();  // the new batch has caught up with any future picture
+            if (between_count != 0 && !f.rgba) {
+                const float first = between_frames.front().phase;
+                const auto enqueue = [&](const rr7::Frame& image, float phase) {
+                    const auto offset = std::chrono::duration_cast<FrameClock::duration>(flip_period * double(phase - first));
+                    due_frames.push_back({image, now + offset});
+                };
+                for (size_t i = 0; i < between_count; ++i) enqueue(between_frames[i], between_frames[i].phase);
+                enqueue(f, 1.0f);
+                publish_due(now);
             } else {
-                // A newer real frame supersedes any frame the window has yet to show.
-                held_frame = -1;
-                // (A picture on the GPU is kept as its number: the window shows it from there.)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
                 gpu_frame = f.gpu_frame;
-                frame_width = f.width, frame_height = f.height;
+                frame_width = f.width;
+                frame_height = f.height;
                 ++pictures;
             }
+            between_count = 0;
             const uint64_t n = ++flips;
             if (n == 1 || n % 600 == 0) qilin::rt::log("flip %llu: %ux%u", static_cast<unsigned long long>(n), f.width, f.height);
             if (n == 1) {
@@ -916,15 +942,19 @@ int main(int argc, char** argv) {
         settings.window_width = width_now, settings.window_height = height_now;
         rr7::save_settings_later(data_folder, settings);  // (exit_process waits for it)
     };
+    // Asked to quit: the window is gone at once, and what is still to be written (a save, the pipelines) is written behind it.
+    const auto hide_window = [&] {
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        if (auto* const window = static_cast<SDL_Window*>(display.sdl_window())) SDL_HideWindow(window);
+#endif
+    };
     // The newest of the game's pictures, shown: once a pass of the loop below, and while the window is dragged or resized
     // (which holds that loop on Windows).
     const auto show_picture_now = [&] {
         if (menu.is_open()) display.pause_frame_times();  // the pause isn't a frame time
         {
-            // (A flip held back after an interpolated frame, once due.)
             const std::lock_guard lock(frame_mutex);
-            if (held_frame >= 0 && std::chrono::steady_clock::now() >= held_due)
-                gpu_frame = held_frame, frame.clear(), frame_width = held_width, frame_height = held_height, held_frame = -1, ++pictures;
+            publish_due(FrameClock::now());
         }
         if (pictures != shown) {
             int on_gpu = -1;
@@ -975,7 +1005,10 @@ int main(int argc, char** argv) {
         {
             const std::lock_guard lock(frame_mutex);
             // (The last picture went with the device: black until the game's next.)
-            gpu_frame = held_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
+            gpu_frame = -1, frame = {0, 0, 0, 255}, frame_width = frame_height = 1, ++pictures;
+            due_frames.clear();
+            between_count = 0;
+            last_flip = {};
         }
         shown_gpu_frame = -1;
         menu.graphics_gone();
@@ -1004,6 +1037,7 @@ int main(int argc, char** argv) {
             if (display.graphics_back(why)) {
                 rr7::renderer_start(display.gpu(), queue, data_folder);
                 configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
+                display.set_pipeline_cache(rr7::renderer_pipeline_cache());
                 menu.graphics_back();
                 graphics_gone = false;
                 qilin::rt::log("the game draws again, on %s, %.1f s after the loss", display.device_name().c_str(),
@@ -1030,6 +1064,7 @@ int main(int argc, char** argv) {
     // more than some five seconds.)
     display.set_background_step([&] {
         menu.save_if_open();
+        rr7::renderer_pipelines_keep(true);
         (void)qilin::host::wait_for_files(std::chrono::seconds(1));
         if (rr7::save_commit_lock().try_lock_for(std::chrono::seconds(1))) rr7::save_commit_lock().unlock();
         qilin::rt::flush_log();
@@ -1092,10 +1127,22 @@ int main(int argc, char** argv) {
 #else
         qilin::host::rest_screen(menu.is_open() || away);
 #endif
+        // The pipelines made since the last time, to disk while the game waits (asked once a second: most find nothing to do).
+#if defined(QILIN_IOS)
+        const bool waiting = menu.is_open();
+#else
+        const bool waiting = menu.is_open() || away;
+#endif
+        static bool was_waiting = false;
+        static auto next_keep = std::chrono::steady_clock::time_point{};
+        if (const auto now = std::chrono::steady_clock::now(); waiting && (!was_waiting || now >= next_keep))
+            next_keep = now + std::chrono::seconds(1), rr7::renderer_pipelines_keep(!was_waiting);
+        was_waiting = waiting;
         if (menu.quit_requested()) {
             qilin::rt::log("quit from the settings menu");
-            finish_saves();
             remember_window();
+            hide_window();
+            finish_saves();
             std::fflush(nullptr);
             rr7::exit_process(0);
         }
@@ -1106,19 +1153,35 @@ int main(int argc, char** argv) {
             rr7::save_settings_later(data_folder, settings);
         }
         // The sound's volume as the settings have it, silent while another window has the keyboard if they ask.
-        const std::pair volume{settings.volume, settings.mute_unfocused && !display.focused()};
+        const std::pair volume{settings.volume, settings.muted || (settings.mute_unfocused && !display.focused())};
         if (volume != published_volume) {
             rr7::set_audio_volume(volume.first, volume.second);
             published_volume = volume;
         }
+        rr7::set_audio_shape(settings.mono, settings.night_mode, settings.balance);
         display.set_stick_deadzone(settings.stick_deadzone);
         rr7::set_audio_extra_latency(settings.sound_extra_ms);
         rr7::renderer_set_anisotropy(settings.anisotropy);
         rr7::renderer_set_original_display(bool(settings.enhanced_display));
-        rr7::renderer_set_interpolation(settings.interpolate);
-        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation);
-        // (The game shows 60 pictures a second, twice that with one put between each two.)
-        qilin::host::ask_picture_rate(settings.interpolate || (settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f) ? 120 : 60);
+        // A phone or tablet that is hot or saves its battery draws the game's own pictures only, until it is itself again.
+        static bool sparing = false;
+        static auto next_heat = std::chrono::steady_clock::time_point{};
+        if (const auto now = std::chrono::steady_clock::now(); now >= next_heat) {
+            next_heat = now + std::chrono::seconds(1);
+            if (const bool is = rr7::phone::sparing(); is != sparing) {
+                sparing = is;
+                qilin::rt::log(is ? "the device is hot or saves its battery: no pictures between the game's" : "the device is itself again");
+            }
+        }
+        // Headless replay runs can exercise the same cadence without a high-refresh monitor.
+        static const uint64_t test_refresh = number_asked("RR7_INTERPOLATION_HZ", 0);
+        const double display_hz = test_refresh > 0 ? static_cast<double>(test_refresh) : display.refresh_hz();
+        const double interpolation_hz = std::isfinite(display_hz) && display_hz > 0.0 ? std::min(240.0, display_hz) : 120.0;
+        rr7::renderer_set_interpolation(settings.interpolate && !sparing, interpolation_hz);
+        rr7::renderer_set_fsr3(rr7::fsr3_ratio(settings), static_cast<float>(settings.sharpness) / 100.0f, settings.fsr3_frame_generation && !sparing);
+        const bool generated = settings.fsr3_frame_generation && rr7::fsr3_ratio(settings) > 0.0f;
+        const double asked_hz = sparing ? 60.0 : generated ? 120.0 : settings.interpolate ? std::max(120.0, interpolation_hz) : 60.0;
+        qilin::host::ask_picture_rate(static_cast<int>(std::lround(asked_hz)));
         {
             float across = 0.0f, down = 0.0f;  // (where the HUD goes: the menu changes it as it shows)
             rr7::hud_insets(settings, across, down);
@@ -1217,9 +1280,10 @@ int main(int argc, char** argv) {
         show_picture();
     }
     qilin::rt::log(qilin::host::quit_requested() ? "asked to end (Ctrl+C, the console closed or the session ending)" : "the window was closed");
-    finish_saves();
     menu.save_if_open();
     remember_window();
+    hide_window();
+    finish_saves();
     rr7::exit_process(0);
 }
 

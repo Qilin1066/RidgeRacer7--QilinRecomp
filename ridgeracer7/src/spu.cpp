@@ -655,6 +655,11 @@ uint32_t read_channel(Spu& s, uint32_t channel, uint32_t pc) {
 }
 
 void write_channel(Spu& s, uint32_t channel, uint32_t value, uint32_t pc) {
+    // Older generated code sends the transfer fields through the hook.
+    if (qilin::rt::spu::transfer_part(channel)) {
+        s.transfer[channel - 16] = value;
+        return;
+    }
     Thread& t = self(s);
     switch (channel) {
     case 21: transfer_command(t, value, pc); return;

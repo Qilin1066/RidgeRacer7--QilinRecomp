@@ -450,6 +450,46 @@ int main() {
                 check(settings_text(last) == settings_text(mine) && !said.empty() && file_text("ridgeracer7.ini") == settings_text(mine),
                       "an empty or zeroed file: the last good start's settings, said so");
             }
+            {   // Its beginning alone: every line of it reads, and the rest was at its defaults with nothing said.
+                const std::string whole = settings_text(mine);
+                { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << whole.substr(0, whole.find("volume = ")); }
+                std::vector<std::string> said;
+                const Settings last = load_settings(dir, &said);
+                check(settings_text(last) == whole && !said.empty() && file_text("ridgeracer7.ini") == whole && file_text("ridgeracer7.ini.last") == whole,
+                      "a file cut short: the last good start's settings, said so");
+                { std::ofstream(dir / "ridgeracer7.ini", std::ios::binary) << "[sound]\nvolume = 21\n"; }
+                check(load_settings(dir).volume == 21, "a short file of the player's own is taken as it is");
+                check(save_settings(dir, mine) && load_settings(dir).volume == 33, "(as it was)");
+            }
+        }
+        {
+            Settings own = d, read;
+            own.brightness = 120, own.contrast = 90, own.gamma = 150, own.saturation = 0, own.colour_aid = qilin::host::ColourAid::green;
+            own.muted = own.mono = own.night_mode = own.touch_feel = true, own.balance = -40;
+            own.mute = {{Binding::kPad, qilin::host::kPadMisc, {}}, {Binding::kKey, 0, "M"}};
+            own.touch_places = "Gas=0.9000,0.5000;Faces=0.5000,0.7500;";
+            check(parse_settings(settings_text(own), read, error) && settings_text(read) == settings_text(own) && read.balance == -40 && read.mute == own.mute &&
+                      read.touch_places == own.touch_places && read.colour_aid == own.colour_aid,
+                  "the colours, the sound's shape, the mute and the moved controls are kept");
+            const qilin::host::Colours plain = qilin::host::colours_of(picture_of(d));
+            check(!plain.own && qilin::host::colours_of(picture_of(own)).own, "the default colours are the game's own");
+            check(refused("[display]\ngamma = 49\n", "line 2: ") && refused("[display]\ncolour_aid = pink\n", "line 2: ") && refused("[sound]\nbalance = -101\n", "line 2: ") &&
+                      refused("[sound]\nbalance = -\n", "line 2: ") && refused("[controls]\ntouch_places = Gas=2,0.5;\n", "line 2: ") &&
+                      refused("[controls]\ntouch_places = Horn=0.1,0.5;\n", "line 2: ") && refused("[controls]\nmute_sound = key:F1\n", "line 2: "),
+                  "values past their limits are refused");
+            set_original_display(own, true);
+            check(own.brightness == 100 && own.colour_aid == qilin::host::ColourAid::green, "Original shows the game's own colours");
+            set_original_display(own, false);
+            check(own.brightness == 120 && own.saturation == 0, "and gives the player's back");
+            for (const Level level : {Level::light, Level::balanced, Level::best}) {
+                Settings l = own;
+                picture_level(l, level);
+                check(l.brightness == own.brightness && l.vsync == own.vsync && (l.render_resolution == 2) == (level == Level::best) && l.smaa == (level != Level::light),
+                      "a picture level sets what costs the graphics card, and nothing else");
+            }
+            own.interpolate = true, own.sound_extra_ms = 50;
+            least_delay(own);
+            check(!own.interpolate && !own.vsync && own.low_latency && own.sound_extra_ms == 0, "the least delay");
         }
         {
             Settings changed_picture = d;

@@ -32,6 +32,7 @@
 
 #include "fault_retry.hpp"
 #include "image_pool.hpp"
+#include "interpolation_cadence.hpp"
 #include "kernel.hpp"
 #include "kernel_sched.hpp"
 #include "render_formats.hpp"
@@ -655,7 +656,7 @@ host::Buffer device_buffer(const host::Gpu& gpu, VkDeviceSize size, VkBufferUsag
     vkGetBufferMemoryRequirements(gpu.device, b.buffer, &req);
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     mai.allocationSize = req.size, mai.memoryTypeIndex = gpu.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    host::check(vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory), "vkAllocateMemory");
+    host::check(host::when_memory_is_short([&] { return vkAllocateMemory(gpu.device, &mai, nullptr, &b.memory); }), "vkAllocateMemory");
     host::check(vkBindBufferMemory(gpu.device, b.buffer, b.memory, 0), "vkBindBufferMemory");
     return b;
 }
@@ -928,7 +929,8 @@ struct Renderer {
         float aspect = 16.0f / 9.0f;
         uint32_t lines = 0;  // raster height at the console's resolution
     };
-    std::array<FrameImage, 6> frames;  // (three a flip apart; six with interpolated frames, two a flip)
+    std::array<FrameImage, 12> frames;  // Keep three flips with up to four pictures each.
+    InterpolationCadence interpolation;
     uint32_t next_frame = 0;
     VkCommandPool flip_pool = VK_NULL_HANDLE;
     VkCommandBuffer flip_cmd = VK_NULL_HANDLE;
@@ -1268,16 +1270,16 @@ struct Renderer {
     // same keys as `surfaces`; whether one is being drawn now, and how many have been.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
+    std::vector<int32_t> replay_matches;
+    uint64_t replay_pairs = 0;
     uint64_t replays = 0;
     uint64_t not_replayed = 0;  // flips too unlike the last for one
-    uint64_t turned = 0;       // matrices given half a turn in them (turns.hpp), and the least size any of those models would
-    double turned_least = 1;   // have been drawn at halfway number by number
+    uint64_t turned = 0;       // matrices rotated in them (turns.hpp), and the least size any of those models would
+    double turned_least = 1;   // smallest scale if a turn had been blended linearly at its midpoint
     uint64_t flushes = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;  // three a batch: its start, before its copies back, its end
     // The pipelines made for draws when last looked at (renderer_flush), and when that count last grew: the cache is
     // written to disk once the game has made none for a while.
-    uint64_t pipelines_seen = 0;
-    Clock::time_point pipelines_grew{};
     Fsr3State fsr3;  // renderer_set_fsr3
 };
 Renderer* g_renderer = nullptr;
@@ -2066,7 +2068,7 @@ std::string renderer_vulkan_calls(double flips) {
 }
 
 std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
-std::atomic<bool> g_interpolate{false};   // renderer_set_interpolation
+std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<bool> g_original_display{false};
 void renderer_set_copy_surfaces(bool copy) { g_copy_surfaces = copy; }
@@ -2089,7 +2091,9 @@ float renderer_widescreen() { return g_renderer ? g_renderer->wide : 1.0f; }
 void renderer_set_display_size(uint32_t width, uint32_t height) {
     g_display_size.store(display_size(width, height), std::memory_order_relaxed);
 }
-void renderer_set_interpolation(bool on) { g_interpolate.store(on, std::memory_order_relaxed); }
+void renderer_set_interpolation(bool on, double refresh_hz) {
+    g_interpolation_hz.store(on && std::isfinite(refresh_hz) ? std::clamp(refresh_hz, 0.0, 240.0) : 0.0, std::memory_order_relaxed);
+}
 constexpr uint64_t kFsr3FrameGeneration = uint64_t{1} << 63;
 constexpr uint64_t kFsr3RatioMask = 0x7fffffff00000000ull;
 constexpr uint64_t fsr3_options(float ratio, float sharpness, bool frame_generation) {
@@ -3702,7 +3706,7 @@ static bool kept_indices_now(const IndexArray& array, KeptIndicesFound& found) {
     if (!g_renderer || array.count < kFewestKeptIndices || !keep_vertices()) return false;
     Renderer& r = *g_renderer;
     r.list_found = nullptr;  // (a draw's own look: the last one's may be of a batch before)
-    if (r.replaying || g_interpolate.load(std::memory_order_relaxed)) return false;  // (a recorded draw is given its indices)
+    if (r.replaying || g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) return false;  // (a recorded draw is given its indices)
     // (As the last batch had it, in turn, nothing watched written since: its record isn't looked at.)
     const uint64_t unwatched = g_unwatched.load(std::memory_order_acquire);
     if (r.lists_cursor < r.lists_before.size())
@@ -3946,9 +3950,6 @@ static void flush_now(const char* why) {
     const bool full = r.kept_full || r.kept_runs.size() + r.kept_lists.size() > kMostKnownRuns;
     forget_runs(r, r.kept_runs, r.runs_hand, full), forget_runs(r, r.kept_lists, r.lists_hand, full);
     r.kept_full = false;
-    // The pipelines to disk once the game has made none for three seconds (on the cache's worker thread).
-    if (const uint64_t made = r.cache.counts().drawing; made != r.pipelines_seen) r.pipelines_seen = made, r.pipelines_grew = Clock::now();
-    else if (r.cache.made_since_save() && Clock::now() - r.pipelines_grew > std::chrono::seconds(3)) r.cache.save(false);
     r.recording = false;
     ++r.flushes;
     g_batch.store(r.flushes, std::memory_order_relaxed);
@@ -4084,9 +4085,10 @@ void renderer_report() {
                        static_cast<unsigned long long>(f.moved_draws), static_cast<unsigned long long>(f.dropped), static_cast<unsigned long long>(f.frames_made));
     }
     if (g_renderer && g_renderer->replays)
-        qilin::rt::log("renderer: %llu interpolated frames (%llu flips too unlike the last for one); %llu matrices in them turned by half what the game turned them (number by number, the model at its "
-                       "smallest would have shrunk to %.2f of its size)",
-                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
+        qilin::rt::log("renderer: %llu interpolated frames from %llu matched frame pairs (%llu flips too unlike the last for one); "
+                       "%llu matrices rotated (linear blending at the midpoint would shrink a model to %.2f of its size)",
+                       static_cast<unsigned long long>(g_renderer->replays), static_cast<unsigned long long>(g_renderer->replay_pairs),
+                       static_cast<unsigned long long>(g_renderer->not_replayed), static_cast<unsigned long long>(g_renderer->turned), g_renderer->turned_least);
     if (g_renderer) {
         const auto& c = g_renderer->census;
         const auto n = [](const std::atomic<uint64_t>& v) { return static_cast<unsigned long long>(v.load(std::memory_order_relaxed)); };
@@ -4188,15 +4190,26 @@ void renderer_pipelines_wait() {
 }
 
 void renderer_pipelines_save() {
-    if (g_renderer) g_renderer->cache.save(true);
+    if (!g_renderer) return;
+    g_renderer->cache.made_elsewhere();  // (the window's own: its filters, the menu)
+    g_renderer->cache.save(true);
 }
+
+void renderer_pipelines_keep(bool begun) {
+    if (!g_renderer) return;
+    if (begun) g_renderer->cache.made_elsewhere();
+    g_renderer->cache.save(false);
+}
+
+VkPipelineCache renderer_pipeline_cache() { return g_renderer ? g_renderer->cache.driver_cache() : VK_NULL_HANDLE; }
+uint64_t renderer_gpu_wait_ns() { return g_stats.wait_ns; }
 
 namespace {
 // Interpolated frames (renderer_set_interpolation). Each of the game's frames, its draws and clears as they came, is kept
 // (two: the last and this one), and at its flip a frame between the two is drawn first: this frame's draws again, on
-// surfaces of its own (Renderer::shadows), each with the vertex constants halfway between its own and its counterpart's in
+// surfaces of its own (Renderer::shadows), each with the vertex constants blended between its own and its counterpart's in
 // the last frame (the nth draw of a kind, by its programs, vertices, surface and first texture, to the last frame's nth of
-// that kind). The game moves things by the matrices there, so what moves is drawn halfway; a draw with no counterpart is
+// that kind). The game moves things by the matrices there, so a draw can be placed at the chosen phase; a draw with no counterpart is
 // drawn as it is. (The RSX's thread's alone.)
 constexpr size_t kMostRecorded = 8192;  // draws and clears a frame: past that, the frame isn't interpolated
 struct FrameRecord {
@@ -4218,7 +4231,23 @@ struct FrameRecord {
     uint64_t version = 0;  // the game's constants_version for the last of them
     bool whole = true;     // none left out
     uint32_t shown = 0;    // the surface its flip showed
-    void reset() { count = 0, constant_count = 0, whole = true; }
+    std::vector<std::pair<uint64_t, uint32_t>> ordered_draws;
+    bool ordered = false;
+    void reset() { count = 0, constant_count = 0, whole = true, ordered = false; }
+
+    const auto& draw_kinds() {
+        if (ordered) return ordered_draws;
+        ordered_draws.clear();
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].clear) continue;
+            // The game alternates display surfaces. A draw into the displayed surface has the same kind on both.
+            const uint32_t surface = items[i].draw.color.address;
+            ordered_draws.emplace_back((items[i].key ^ (surface == shown ? 1u : surface)) * 1099511628211ull, i);
+        }
+        std::ranges::sort(ordered_draws);
+        ordered = true;
+        return ordered_draws;
+    }
     Item* add() {
         if (count >= kMostRecorded) return whole = false, nullptr;
         if (count == items.size()) items.emplace_back();
@@ -4233,13 +4262,11 @@ uint64_t draw_key(const Draw& d, const qilin::rt::TranslatedShader& vs, const qi
     uint64_t h = 1469598103934665603ull;
     const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
     mix(vs.address), mix(fs.address), mix(surface), mix(d.primitive), mix(d.first), mix(d.count), mix(d.index_count());
-    for (uint32_t a = 0; a < 16; ++a)
-        if (vs.inputs & (1u << a)) mix(d.attribute_address[a]);
-    for (uint32_t u = 0; u < 16; ++u)
-        if (fs.textures & (1u << u)) {
-            mix(d.textures[u].address);
-            break;
-        }
+    // Keep ascending input order and mix only the first active texture.
+    for (uint32_t inputs = vs.inputs & 0xffffu; inputs; inputs &= inputs - 1)
+        mix(d.attribute_address[std::countr_zero(inputs)]);
+    const uint32_t textures = fs.textures & 0xffffu;
+    if (textures) mix(d.textures[std::countr_zero(textures)].address);
     return h;
 }
 
@@ -4304,28 +4331,16 @@ bool origin_within(const Draw& d) {
     return true;
 }
 
-// The frame between the last and this one, drawn (true); or not: either not recorded whole, or too little of this one like
-// the last (a new scene, nothing to move halfway).
-bool replay_frame(Renderer& r) {
+// All phases between two frames use the same draw counterparts. Match once before replaying any of them.
+bool match_replay_draws(Renderer& r) {
     FrameRecord& now = g_records[g_record_now];
-    const FrameRecord& before = g_records[g_record_now ^ 1];
+    FrameRecord& before = g_records[g_record_now ^ 1];
     if (!now.whole || !before.whole) return false;
     if (now.count == 0 || before.count == 0) return false;
-    // Counterparts: each frame's draws by kind, then order; the nth of a kind in this frame to the nth in the last.
-    static std::vector<std::pair<uint64_t, uint32_t>> ours, theirs;
-    static std::vector<int32_t> match;
-    const auto kinds = [](const FrameRecord& f, std::vector<std::pair<uint64_t, uint32_t>>& out) {
-        out.clear();
-        for (uint32_t i = 0; i < f.count; ++i)
-            if (!f.items[i].clear) {
-                // (The game shows two surfaces in turn: what it draws on one is the other's counterpart. Told apart, a race's
-                // frame was too unlike the last nineteen times in twenty, and no frame was drawn between them.)
-                const uint32_t surface = f.items[i].draw.color.address;
-                out.emplace_back((f.items[i].key ^ (surface == f.shown ? 1u : surface)) * 1099511628211ull, i);
-            }
-        std::ranges::sort(out);
-    };
-    kinds(now, ours), kinds(before, theirs);
+    // The next pair reuses this frame's sorted draw kinds.
+    const auto& ours = now.draw_kinds();
+    const auto& theirs = before.draw_kinds();
+    auto& match = r.replay_matches;
     match.assign(now.count, -1);
     size_t matched = 0;
     for (size_t i = 0, j = 0; i < ours.size() && j < theirs.size();) {
@@ -4334,9 +4349,17 @@ bool replay_frame(Renderer& r) {
         else match[ours[i].second] = static_cast<int32_t>(theirs[j].second), ++matched, ++i, ++j;
     }
     if (matched * 2 < ours.size()) return ++r.not_replayed, false;
+    ++r.replay_pairs;
+    return true;
+}
+
+void replay_frame(Renderer& r, float phase) {
+    FrameRecord& now = g_records[g_record_now];
+    const FrameRecord& before = g_records[g_record_now ^ 1];
+    const auto& match = r.replay_matches;
     r.replaying = true;
     ++r.replays;
-    // The constants a draw is given: halfway, made again when the pair of versions differs from the draw before's (each
+    // The constants a draw is given: blended at this phase when the source versions differ from the draw before's (each
     // pair its own version, past any the game's can reach, so the renderer copies them again only then).
     static std::array<float, kVertexConstants * 4> halfway;
     static uint64_t versions = 0;
@@ -4356,14 +4379,17 @@ bool replay_frame(Renderer& r) {
                 const FrameRecord::Constants& b = before.constants[static_cast<size_t>(theirs_at)];
                 for (uint32_t c = a.first; c < a.end; ++c)
                     for (uint32_t k = 4 * c; k < 4 * c + 4; ++k)
-                        halfway[k] = c >= b.first && c < b.end ? 0.5f * (a.values[k] + b.values[k]) : a.values[k];
+                        halfway[k] = c >= b.first && c < b.end ? std::lerp(b.values[k], a.values[k], phase) : a.values[k];
                 // What turns, as a turn (turns.hpp): the programs' matrices, whole in both frames.
+                bool checked_origin = false;
                 for (uint32_t c = 0; c < kMatricesEnd; c += 4) {
                     if (c < a.first || c + 4 > a.end || c < b.first || c + 4 > b.end) continue;
                     const float *was = b.values.data() + 4 * c, *is = a.values.data() + 4 * c;
                     Turn turn;
-                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn) || !origin_within(d)) continue;
-                    turn_halfway(was, is, turn, halfway.data() + 4 * c);
+                    if (std::memcmp(was, is, 48) == 0 || !turn_between(was, is, turn)) continue;
+                    if (!checked_origin && !origin_within(d)) break;
+                    checked_origin = true;
+                    turn_at(was, is, turn, phase, halfway.data() + 4 * c);
                     ++r.turned, r.turned_least = std::min(r.turned_least, std::sqrt((1 + turn.cosine) / 2));
                 }
             }
@@ -4374,7 +4400,6 @@ bool replay_frame(Renderer& r) {
     }
     renderer_flush("an interpolated frame");
     r.replaying = false;
-    return true;
 }
 
 SurfaceEntry* held_surface(Renderer& r, const TextureUnit& t, uint32_t address) {
@@ -4937,7 +4962,7 @@ static void draw_now(const Draw& d) {
     const qilin::rt::TranslatedShader& vs = vertex_shader(d);
     const uint8_t* fragment_bytes = nullptr;  // the fragment program's, in the draw or in guest memory
     const qilin::rt::TranslatedShader& fs = fragment_shader(d, fragment_bytes);
-    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed) && !d.logged) record_draw(d, vs, fs);
+    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5 && !d.logged) record_draw(d, vs, fs);
     // FSR 3: a 3D draw (a matrix to place things by: four constants or more) with a depth surface counts towards the next
     // frame's scene; the scene ends (FSR 3 runs on it) at the first draw after it that isn't on its surface, or reads it.
     const bool three_d = vs.constants_end >= vs.constants_first + 4;
@@ -5612,7 +5637,7 @@ static void draw_now(const Draw& d) {
         add_draw_stat(g_stats.kept_lists, 1);
     } else if (!index_list.empty()) {
         if (d.index_array.count >= kFewestKeptIndices && provoking == Provoking::any && !d.logged && !r.replaying && keep_vertices() &&
-            !g_interpolate.load(std::memory_order_relaxed))
+            g_interpolation_hz.load(std::memory_order_relaxed) <= 60.5)
             list = keep_list(r, d, *assembly, index_list, index_type);
         if (!list) {
             index_at = arena_take_indices(r, index_list.size() * index_bytes);
@@ -6143,7 +6168,7 @@ static void clear_now(const Clear& c) {
     if (!g_renderer) fatal("the game clears, and there is no renderer (no window)");
     if (c.x0 >= c.x1 || c.y0 >= c.y1 || (!c.color && !c.depth && !c.stencil)) return;
     Renderer& r = *g_renderer;
-    if (!r.replaying && g_interpolate.load(std::memory_order_relaxed)) record_clear(c);
+    if (!r.replaying && g_interpolation_hz.load(std::memory_order_relaxed) > 60.5) record_clear(c);
     SurfaceEntry* target = c.color ? &colour_entry(r, c.color_surface) : nullptr;
     SurfaceEntry* depth = c.depth || c.stencil ? &depth_entry(r, c.depth_surface) : nullptr;
     if (target && depth && overlaps(c.depth_surface.address, surface_bytes(c.depth_surface), c.color_surface.address, surface_bytes(c.color_surface)))
@@ -6243,8 +6268,9 @@ int frame_from(Renderer& r, std::unique_lock<std::mutex>& frames_lock, VkImage f
     height = std::max(1u, height / decimate);
     const host::Gpu& gpu = *r.gpu;
     const int index = static_cast<int>(r.next_frame);
-    // (Three in turn; six with interpolated frames, two a flip, so that each is kept as long.)
-    r.next_frame = (r.next_frame + 1) % (g_interpolate.load(std::memory_order_relaxed) || r.fsr3.fg ? r.frames.size() : 3);
+    const double hz = g_interpolation_hz.load(std::memory_order_relaxed);
+    const unsigned slots = hz > 120.5 ? 12 : hz > 60.5 || r.fsr3.fg ? 6 : 3;
+    r.next_frame = (r.next_frame + 1) % slots;
     Renderer::FrameImage& f = r.frames[static_cast<size_t>(index)];
     const bool resize = f.image.image && (f.image.width != width || f.image.height != height);
     // Publish the aspect and raster height with the image, even when its dimensions are unchanged.
@@ -6334,31 +6360,44 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const float aspect = (16.0f / 9.0f) * (surface.wide ? r.wide : 1.0f);
     const uint32_t lines = height;
     width = surface.hx(width), height *= r.scale;
-    // Interpolated frames: one between the last frame and this first, shown half a frame before it (main.cpp). FSR 3's
-    // frame generation's, where it is on and ran this frame; else the game's draws again, halfway.
+    // FSR 3 still produces one midpoint. Geometry interpolation samples the requested display cadence.
     const bool original = g_original_display.load(std::memory_order_relaxed);
     const uint32_t decimate = original ? r.scale : 1;
     const bool generating = !original && r.fsr3.fg && r.fsr3.ran;
-    SurfaceEntry* between = nullptr;
-    if (!original && !generating && g_interpolate.load(std::memory_order_relaxed) && replay_frame(r))
-        if (const auto shadow = r.shadows.find({address, 8u, pitch, 0u}); shadow != r.shadows.end() && shadow->second.shadow_replay == r.replays &&
-                                                                          shadow->second.image.width >= width && shadow->second.image.height >= height)
-            between = &shadow->second;
-    int index = -1, between_index = -1;
+    const auto samples = r.interpolation.next(original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed));
+    std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
+    size_t extra_count = 0;
+    const bool matched = samples.count != 0 && match_replay_draws(r);
+    for (size_t i = 0; matched && i < samples.count; ++i) {
+        const float phase = samples.phases[i];
+        replay_frame(r, phase);
+        const auto shadow = r.shadows.find({address, 8u, pitch, 0u});
+        if (shadow == r.shadows.end() || shadow->second.shadow_replay != r.replays ||
+            shadow->second.image.width < width || shadow->second.image.height < height) break;
+        const std::lock_guard lock(g_pending_mutex);
+        std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
+        SurfaceEntry& between = shadow->second;
+        begin_flip_commands(r);
+        ready_for_flip(r, between);
+        const int next_index = frame_from(r, frames_lock, between.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
+        submit_flip_commands(r);
+        extra[extra_count++] = Frame{nullptr, next_index, width, height, true, phase};
+    }
+    int index = -1;
     {
         const std::lock_guard lock(g_pending_mutex);
         if (!surface.pending) return false;
         std::unique_lock frames_lock(g_frames_mutex, std::defer_lock);
-        begin_flip_commands(r);  // (no batch runs while the pending lock is held)
+        begin_flip_commands(r);
         ready_for_flip(r, surface);
-        if (between) ready_for_flip(r, *between);
-        if (between) between_index = frame_from(r, frames_lock, between->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
-        else if (generating && fsr3_make_between(r, surface, width, height))
-            between_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
+        if (generating && fsr3_make_between(r, surface, width, height)) {
+            const int next_index = frame_from(r, frames_lock, r.fsr3.made.image, VK_IMAGE_LAYOUT_GENERAL, width, height, aspect, lines);
+            extra[extra_count++] = Frame{nullptr, next_index, width, height, true};
+        }
         index = frame_from(r, frames_lock, surface.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines, decimate, surface.layer);
         submit_flip_commands(r);
     }
-    if (between_index >= 0) present_frame(Frame{nullptr, between_index, width, height, true});
+    for (size_t i = 0; i < extra_count; ++i) present_frame(extra[i]);
     if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
     present_frame(Frame{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)});
     return true;
@@ -6392,7 +6431,11 @@ void renderer_frame_pixels(int gpu_frame, std::vector<uint8_t>& rgba, uint32_t& 
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
     if (r.frame_readback.size < bytes) {
         if (r.frame_readback.buffer) r.frame_readback.destroy(gpu);
-        r.frame_readback = host::Buffer::readback(gpu, bytes, r.frame_readback_coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        r.frame_readback = host::Buffer::try_readback(gpu, bytes, r.frame_readback_coherent, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (!r.frame_readback.buffer) {  // (no memory for a screenshot just now: none is taken, and the game goes on)
+            rgba.clear();
+            return;
+        }
     }
     begin_flip_commands(r);
     VkBufferImageCopy region{};

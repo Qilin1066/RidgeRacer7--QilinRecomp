@@ -160,6 +160,10 @@ struct Settings {
     qilin::host::Look look = qilin::host::Look::plain;
     unsigned scanlines = 60;          // CRT: the gaps between raster lines, 0-100 (percent dark)
     unsigned mask = 30;               // CRT: the phosphor stripes, 0-100
+    // The picture's colours, percent (100: as the game draws them), and an aid for eyes that see red, green or blue weakly.
+    static constexpr unsigned kBrightnessLeast = 50, kBrightnessMost = 150, kGammaLeast = 50, kGammaMost = 200, kSaturationMost = 200;
+    unsigned brightness = 100, contrast = 100, gamma = 100, saturation = 100;
+    qilin::host::ColourAid colour_aid = qilin::host::ColourAid::off;
     bool vsync = true;                // at the display's refresh (no tearing); off: the lowest latency
     bool low_latency = true;          // with vsync: at most one frame waiting for the display
     bool match_refresh = true;        // fullscreen: a refresh that's a multiple of 60 Hz when the desktop's isn't
@@ -170,6 +174,10 @@ struct Settings {
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     // [sound]
     unsigned volume = 100;            // 0-100
+    bool muted = false;               // no sound at all, the volume kept as it is
+    bool mono = false;                // both ears hear both sides
+    bool night_mode = false;          // loud moments quieter, quiet ones louder
+    int balance = 0;                  // -100 (left only) to 100 (right only)
     bool mute_unfocused = false;      // silent while another window has the keyboard
     std::string sound_device;         // the playback device by its name; empty: the system's default (from the next start)
     unsigned sound_extra_ms = 0;      // sound kept queued for the device beyond the usual, 0 to kSoundExtraMost
@@ -177,11 +185,18 @@ struct Settings {
     bool pause_on_disconnect = false; // the menu opens (pausing) when a controller is unplugged
     unsigned stick_deadzone = 25;     // both sticks: this much of their travel from the centre reads as the centre, 0-50
     std::array<std::vector<Binding>, kControlCount> controls;
+    std::vector<Binding> mute;        // the inputs that turn the sound off and on; none unless the player gives it some
+    // The inputs of one row of the menu's table: a control, or (kMuteRow) the mute.
+    static constexpr unsigned kMuteRow = kControlCount;
+    std::vector<Binding>& inputs(unsigned row) { return row < kControlCount ? controls[row] : mute; }
+    const std::vector<Binding>& inputs(unsigned row) const { return row < kControlCount ? controls[row] : mute; }
     // The controls drawn on the screen for fingers (touch_controls.hpp).
     static constexpr unsigned kTouchSizeLeast = 50, kTouchSizeMost = 150, kTouchOpacityLeast = 10;
     TouchMode touch = TouchMode::automatic;
     unsigned touch_size = 100, touch_opacity = 60;  // percent: its size, and how solid it is
     bool touch_left_handed = false;                 // steered on the right
+    std::string touch_places;                       // the ones the player moved (touch_controls.hpp's places)
+    bool touch_feel = false;                        // Android: the phone's motor answers each press
     // [console]: what the game reads as the console's own settings (from the next start)
     std::string language = "english";  // one of kLanguages' names
     std::string enter_button = "cross";  // cross or circle
@@ -194,6 +209,11 @@ Settings default_settings();
 // The Display page's picture settings back at their defaults; the window's place, full screen, the display, the graphics
 // device, the menu's size and the pauses stay as they are.
 void default_picture(Settings& s);
+// The picture's three levels, for the menu's buttons: what costs the graphics card most, together. least_delay: what keeps the
+// picture close behind the controller.
+enum class Level : uint8_t { light, balanced, best };
+void picture_level(Settings& s, Level level);
+void least_delay(Settings& s);
 // How to drive, for the menu's Controls page: nothing in the game or the port said which key accelerates (a player's
 // report). Which buttons drive is the game's own choice, its Options, Controller (configurations A to E):
 // `game_config` is that one, 1 to 5 (game_controller_config: the save's), or 0 when it isn't known, which is taken as a

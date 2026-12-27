@@ -49,5 +49,5 @@ void main() {
     grille[stripe] = 1.0;
     light *= grille * (3.0 / (1.0 + 2.0 * low));
 
-    colour = vec4(pow(clamp(light, 0.0, 1.0), vec3(1.0 / 2.4)), 1.0);
+    colour = shown(pow(clamp(light, 0.0, 1.0), vec3(1.0 / 2.4)));
 }

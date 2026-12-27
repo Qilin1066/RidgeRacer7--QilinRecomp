@@ -97,6 +97,8 @@ void need_format(const Gpu& gpu, VkFormat f, VkFormatFeatureFlags want, const ch
 struct Push {
     float lines[2];
     float scanlines, mask;
+    float rows[3][4];  // the player's own colours (picture.hpp: Colours)
+    float power;
 };
 
 VkShaderModule module(const Gpu& gpu, const uint32_t* words, size_t bytes) {
@@ -454,7 +456,8 @@ struct Display::Impl {
     Post post;  // SMAA and FSR 1 before the look, when the settings ask (post.hpp)
     unsigned deadzone = 25;  // the sticks' (set_stick_deadzone)
     VkFormat pipeline_format = VK_FORMAT_UNDEFINED;
-    VkPipeline pipelines[2] = {};  // by Look
+    VkPipeline pipelines[4] = {};  // by Look, then with the player's own colours
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // (Display::set_pipeline_cache)
 
     // What was shown last, for present_again.
     Src last, last_second;
@@ -482,6 +485,7 @@ struct Display::Impl {
 
     bool show(Src main, const Src* second, bool preserve_views = false);
     void fullscreen_on(bool on, SDL_DisplayID display);
+    SDL_DisplayID fullscreen_display = 0;  // the one its mode was last chosen for
     bool valid_frame_size(uint32_t width, uint32_t height) const {
         const uint32_t limit = gpu.properties.limits.maxImageDimension2D;
         return width && height && width <= limit && height <= limit &&
@@ -549,13 +553,14 @@ struct Display::Impl {
         if (format == pipeline_format) return;
         destroy_pipelines();
         pipeline_format = format;
-        make_pipeline(Look::plain);
+        pipeline_of(Look::plain, false);
     }
-    VkPipeline pipeline_of(Look look) {
-        if (!pipelines[look == Look::crt ? 1 : 0]) make_pipeline(look);
-        return pipelines[look == Look::crt ? 1 : 0];
+    VkPipeline pipeline_of(Look look, bool own_colours) {
+        VkPipeline& pipeline = pipelines[(look == Look::crt ? 1 : 0) + (own_colours ? 2 : 0)];
+        if (!pipeline) pipeline = make_pipeline(look, own_colours);
+        return pipeline;
     }
-    void make_pipeline(Look look) {
+    VkPipeline make_pipeline(Look look, bool own_colours) {
         const VkFormat format = pipeline_format;
         VkPipelineShaderStageCreateInfo stages[2]{{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                   {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
@@ -564,6 +569,10 @@ struct Display::Impl {
         stages[0].pName = "main";
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].pName = "main";
+        const VkBool32 colours = own_colours ? VK_TRUE : VK_FALSE;
+        const VkSpecializationMapEntry entry{0, 0, sizeof colours};
+        const VkSpecializationInfo constants{1, &entry, sizeof colours, &colours};
+        stages[1].pSpecializationInfo = &constants;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -598,7 +607,9 @@ struct Display::Impl {
         pci.pDynamicState = &ds;
         pci.layout = layout;
         stages[1].module = look == Look::crt ? crt : plain;
-        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipelines[look == Look::crt ? 1 : 0]), "vkCreateGraphicsPipelines");
+        VkPipeline made = VK_NULL_HANDLE;
+        check(vkCreateGraphicsPipelines(gpu.device, pipeline_cache, 1, &pci, nullptr, &made), "vkCreateGraphicsPipelines");
+        return made;
     }
 
     void destroy_views() {
@@ -910,12 +921,14 @@ struct Display::Impl {
         const VkRect2D whole{{0, 0}, dst_size};
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &whole);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(picture.look));
+        const Colours colours = colours_of(picture);  // (the picture's alone: the menu is drawn after it)
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(picture.look, colours.own));
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         const uint32_t lines = main.lines;
         const double raster_width = std::round(static_cast<double>(lines) * main.aspect);
-        const Push p{{lines ? static_cast<float>(std::clamp(raster_width, 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
-                     picture.mask};
+        Push p{{lines ? static_cast<float>(std::clamp(raster_width, 1.0, double{UINT32_MAX})) : pic_w, lines ? float(lines) : pic_h}, picture.scanlines,
+               picture.mask, {}, colours.power};
+        std::memcpy(p.rows, colours.rows, sizeof p.rows);
         vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof p, &p);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         inset = {};
@@ -925,9 +938,9 @@ struct Display::Impl {
             if (ivp.width > 0 && ivp.height > 0) {
                 inset = {ivp.x, ivp.y, ivp.width, ivp.height};
                 vkCmdSetViewport(cmd, 0, 1, &ivp);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(Look::plain));
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_of(Look::plain, false));
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set2, 0, nullptr);
-                const Push q{{ivp.width, ivp.height}, 0, 0};
+                const Push q{{ivp.width, ivp.height}, 0, 0, {}, 1};
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof q, &q);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
             }
@@ -1119,6 +1132,7 @@ void Display::Impl::release_graphics() {
         d.target.destroy(d.gpu);
         d.destroy_pipelines();
         d.post.destroy();
+        d.pipeline_cache = VK_NULL_HANDLE;
         vkDestroySampler(d.gpu.device, d.linear, nullptr);
         vkDestroySampler(d.gpu.device, d.nearest, nullptr);
         vkDestroyDescriptorPool(d.gpu.device, d.dpool, nullptr);
@@ -1257,6 +1271,10 @@ bool Display::poll() {
             e.type == SDL_EVENT_WINDOW_FOCUS_GAINED)
             d.repeats.lost();
         if (e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) d.fullscreen_changed = true;
+        // Full screen taken to another monitor (Windows+Shift+arrow, the first one unplugged): the mode that shows frames
+        // evenly is each monitor's own.
+        if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED && d.window && fullscreen())
+            if (const SDL_DisplayID now = SDL_GetDisplayForWindow(d.window); now && now != d.fullscreen_display) d.fullscreen_on(true, now);
         if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which)) {
             if (d.map_wheel(e.jdevice.which)) d.open_pad(e.jdevice.which);
             else list_controllers();  // say why it isn't used
@@ -1850,7 +1868,19 @@ void Display::set_picture(const Picture& p) {
     impl_->picture.scanlines = strength(p.scanlines, defaults.scanlines);
     impl_->picture.mask = strength(p.mask, defaults.mask);
     impl_->picture.sharpness = strength(p.sharpness, defaults.sharpness);
+    const auto within = [](float value, float least, float most, float fallback) {
+        return std::isfinite(value) ? std::clamp(value, least, most) : fallback;
+    };
+    impl_->picture.brightness = within(p.brightness, -0.5f, 0.5f, 0);
+    impl_->picture.contrast = within(p.contrast, 0.5f, 1.5f, 1);
+    impl_->picture.saturation = within(p.saturation, 0, 2, 1);
+    impl_->picture.gamma = within(p.gamma, 0.5f, 2, 1);
 }
+void Display::set_pipeline_cache(VkPipelineCache cache) {
+    impl_->pipeline_cache = cache;
+    impl_->post.set_pipeline_cache(cache);
+}
+VkPipelineCache Display::pipeline_cache() const { return impl_->pipeline_cache; }
 bool Display::fsr_available() const { return impl_->post.fsr_available(); }
 void Display::set_stick_deadzone(unsigned percent) { impl_->deadzone = std::min(percent, 50u); }
 bool Display::cursor_hidden() const { return impl_->cursor_idle_hidden || impl_->mouse_captured; }
@@ -1917,6 +1947,7 @@ void Display::Impl::fullscreen_on(bool on, SDL_DisplayID display) {
     std::string why;
     const SDL_DisplayMode* mode = on ? even_mode(display, picture, why) : nullptr;
     mode_note = why;
+    if (on) fullscreen_display = display;
     SDL_SetWindowFullscreenMode(window, mode);  // nullptr: borderless, at the desktop's mode
     SDL_SetWindowFullscreen(window, on);
 }

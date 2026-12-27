@@ -207,7 +207,7 @@ void Post::make_smaa() {
         info.pColorBlendState = &cb;
         info.pDynamicState = &dyn;
         info.layout = smaa_layout_;
-        check(vkCreateGraphicsPipelines(gpu.device, VK_NULL_HANDLE, 1, &info, nullptr, &smaa_pipelines_[pass]), "vkCreateGraphicsPipelines");
+        check(vkCreateGraphicsPipelines(gpu.device, cache_, 1, &info, nullptr, &smaa_pipelines_[pass]), "vkCreateGraphicsPipelines");
         for (const auto& s : stages) vkDestroyShaderModule(gpu.device, s.module, nullptr);
     }
     const VkDescriptorSetLayout layouts[3] = {smaa_set_layout_, smaa_set_layout_, smaa_set_layout_};
@@ -254,7 +254,7 @@ void Post::make_fsr() {
         ci.stage.module = module(gpu, code[i]);
         ci.stage.pName = "main";
         ci.layout = fsr_layout_;
-        check(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &ci, nullptr, &fsr_pipelines_[i]), "vkCreateComputePipelines");
+        check(vkCreateComputePipelines(gpu.device, cache_, 1, &ci, nullptr, &fsr_pipelines_[i]), "vkCreateComputePipelines");
         vkDestroyShaderModule(gpu.device, ci.stage.module, nullptr);
     }
     const VkDescriptorSetLayout layouts[2] = {fsr_set_layout_, fsr_set_layout_};

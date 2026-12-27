@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "settings.hpp"
+#include "touch_places.hpp"
 
 namespace rr7 {
 
@@ -102,6 +103,45 @@ inline TouchLayout touch_layout(const TouchArea& safe, float unit, unsigned size
     set(TouchKey::GearDown, {safe.x + 38 * v, y, 34 * v, 18 * v});
     set(TouchKey::GearUp, {safe.x + safe.w - 38 * v, y, 34 * v, 18 * v});
     return l;
+}
+
+// The middle and half the size of one of kTouchParts, as a player takes hold of it.
+inline TouchSpot touch_part(const TouchLayout& l, unsigned part) {
+    static constexpr TouchKey kKeys[] = {TouchKey::Cross, TouchKey::Nitrous, TouchKey::Nitrous2, TouchKey::Brake, TouchKey::Gas,
+                                         TouchKey::Start, TouchKey::Select, TouchKey::GearDown, TouchKey::GearUp, TouchKey::Pad};
+    static_assert(std::size(kKeys) == kTouchPartCount);
+    return part == 0 ? l.face : l.at(kKeys[part]);
+}
+// The part under a point, kTouchPartCount for none.
+inline unsigned touch_part_at(const TouchLayout& l, float x, float y) {
+    for (unsigned p = 0; p < kTouchPartCount; ++p)
+        if (const TouchSpot s = touch_part(l, p); std::fabs(x - s.x) <= s.w && std::fabs(y - s.y) <= s.h) return p;
+    return kTouchPartCount;
+}
+// The parts the player moved, put where they are to be; none past the edge of what is free.
+inline void move_touch_parts(TouchLayout& l, const TouchArea& safe, std::string_view places) {
+    if (places.empty()) return;
+    const auto inside = [](float at, float from, float length, float half) {
+        return length < 2 * half ? from + length / 2 : std::clamp(at, from + half, from + length - half);
+    };
+    for (unsigned p = 0; p < kTouchPartCount; ++p) {
+        float x = 0, y = 0;
+        if (!touch_place_of(places, kTouchParts[p], x, y)) continue;
+        const TouchSpot was = touch_part(l, p);
+        x = inside(safe.x + x * safe.w, safe.x, safe.w, was.w), y = inside(safe.y + y * safe.h, safe.y, safe.h, was.h);
+        const auto move = [&](TouchSpot& s) { s.x += x - was.x, s.y += y - was.y; };
+        if (p == 0) {
+            for (const TouchKey k : {TouchKey::Cross, TouchKey::Circle, TouchKey::Square, TouchKey::Triangle}) move(l.spots[size_t(k)]);
+            move(l.face);
+        } else {
+            for (const TouchKey k : {TouchKey::Nitrous, TouchKey::Nitrous2, TouchKey::Brake, TouchKey::Gas, TouchKey::Start, TouchKey::Select,
+                                     TouchKey::GearDown, TouchKey::GearUp, TouchKey::Pad})
+                if (l.at(k) == was) {
+                    move(l.spots[size_t(k)]);
+                    break;
+                }
+        }
+    }
 }
 
 class TouchControls {

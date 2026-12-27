@@ -362,6 +362,13 @@ void AudioOut::stop_device_for_test() {
 void AudioOut::set_volume(unsigned percent, bool muted) { gain_ = muted ? 0.0f : static_cast<float>(std::min(percent, 100u)) / 100.0f; }
 
 const int16_t* AudioOut::gained(const int16_t* lr, size_t frames) {
+    shaper_.set(shape_);
+    if (!shaper_.idle()) {
+        shaped_.assign(lr, lr + frames * 2);
+        shaper_.set_rate(rate_);
+        shaper_.process(shaped_.data(), frames);
+        lr = shaped_.data();
+    }
     if (gain_ == 1.0f && gain_applied_ == 1.0f) return lr;
     gained_.resize(frames * 2);
     const size_t ramp = std::max<size_t>(1, rate_ / 100);

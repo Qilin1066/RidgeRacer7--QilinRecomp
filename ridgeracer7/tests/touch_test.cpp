@@ -344,10 +344,35 @@ void menu_touch() {
     }
 }
 
+// The controls the player moved.
+void moved() {
+    const TouchArea safe{40, 0, 800, 400};
+    const TouchLayout usual = touch_layout(safe, 1, 100, false);
+    TouchLayout l = usual;
+    move_touch_parts(l, safe, "");
+    CHECK(l == usual);
+    CHECK(touch_part_at(l, l.at(TouchKey::Gas).x, l.at(TouchKey::Gas).y) == 4 && touch_part_at(l, l.face.x, l.face.y) == 0);
+    CHECK(touch_part_at(l, l.stick.x, l.stick.y + l.stick.h * 0.9f) == kTouchPartCount);
+    std::string places = touch_places_with("", "Faces", 0.5f, 0.5f);
+    places = touch_places_with(places, "Gas", 0.25f, 0.5f);
+    places = touch_places_with(places, "Faces", 0.6f, 0.5f);  // (moved again: one place each)
+    CHECK(places == "Gas=0.2500,0.5000;Faces=0.6000,0.5000;" && good_touch_places(places) && !good_touch_places("Gas=0.5"));
+    move_touch_parts(l, safe, places);
+    CHECK(close_to(l.at(TouchKey::Gas).x, 40 + 200) && close_to(l.at(TouchKey::Gas).y, 200) && l.at(TouchKey::Brake) == usual.at(TouchKey::Brake));
+    CHECK(close_to(l.face.x, 40 + 480) && close_to(l.at(TouchKey::Cross).x, l.face.x) &&
+          close_to(l.at(TouchKey::Circle).x - l.face.x, usual.at(TouchKey::Circle).x - usual.face.x));
+    // None past the edge.
+    l = usual;
+    move_touch_parts(l, safe, "Pad=0,1;");
+    const TouchSpot& pad = l.at(TouchKey::Pad);
+    CHECK(close_to(pad.x, 40 + pad.w) && close_to(pad.y, 400 - pad.h));
+}
+
 }  // namespace
 
 int main() {
     layouts();
+    moved();
     fingers();
     pad();
     menu_touch();

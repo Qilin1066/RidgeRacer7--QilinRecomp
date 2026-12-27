@@ -2,6 +2,9 @@
 // 2:1 aspect must land letterboxed, with black bars above and below.
 // Exit 77 (skipped) where there's no Vulkan 1.3 device; with
 // QILIN_REQUIRE_GRAPHICS set (CI under Xvfb and Mesa) that is a failure.
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -282,6 +285,60 @@ int main() {
         // crt.frag's beams worked out by hand for grey 128: 148 at a centre, 103 in the gap.
         if (std::abs(g(4) - 148) > 3 || std::abs(g(13) - 148) > 3 || std::abs(g(9) - 103) > 3) {
             std::printf("vktest: CRT: line centre %d, gap %d, next centre %d\n", g(4), g(9), g(13));
+            ++failures;
+        }
+    }
+    // The player's own colours: worked out here by picture.hpp's numbers, shown by the GPU; at their defaults, exactly
+    // the picture.
+    {
+        std::vector<uint8_t> flat(8 * 4 * 4);
+        for (size_t i = 0; i < flat.size(); i += 4) flat[i] = 200, flat[i + 1] = 90, flat[i + 2] = 40, flat[i + 3] = 255;
+        const auto shown = [&](const qilin::host::Picture& p) {
+            d.set_picture(p);
+            d.present(8, 4, flat.data(), 2.0f, 4);
+            const std::vector<uint8_t> screen = d.read_back();
+            const uint8_t* middle = &screen[(18 * 64 + 32) * 4];
+            return std::array<int, 3>{middle[0], middle[1], middle[2]};
+        };
+        qilin::host::Picture own;
+        own.scaling = qilin::host::Scaling::stretch;
+        if (qilin::host::colours_of(own).own || shown(own) != std::array<int, 3>{200, 90, 40}) {
+            std::puts("vktest: the default colours aren't the picture's own");
+            ++failures;
+        }
+        for (int test = 0; test < 6; ++test) {
+            qilin::host::Picture p = own;
+            if (test == 0) p.brightness = 0.1f;
+            if (test == 1) p.contrast = 1.4f, p.gamma = 1.5f;
+            if (test == 2) p.saturation = 0;
+            if (test >= 3) p.colour_aid = qilin::host::ColourAid(test - 2);
+            const qilin::host::Colours c = qilin::host::colours_of(p);
+            const std::array<int, 3> got = shown(p);
+            for (size_t k = 0; k < 3; ++k) {
+                const float x = (c.rows[k][0] * 200 + c.rows[k][1] * 90 + c.rows[k][2] * 40) / 255 + c.rows[k][3];
+                const int want = int(std::lround(std::pow(std::clamp(x, 0.0f, 1.0f), c.power) * 255));
+                if (std::abs(got[k] - want) > 1) {
+                    std::printf("vktest: colours, case %d channel %d: %d where %d is right\n", test, int(k), got[k], want);
+                    ++failures;
+                }
+            }
+            if (test == 2 && (got[0] != got[1] || got[1] != got[2] || std::abs(got[0] - 110) > 1)) {
+                std::printf("vktest: no saturation gives %d %d %d, not grey 110\n", got[0], got[1], got[2]);
+                ++failures;
+            }
+            if (test >= 3)  // a grey is grey to every eye
+                for (size_t k = 0; k < 3; ++k)
+                    if (std::abs(c.rows[k][0] + c.rows[k][1] + c.rows[k][2] - 1) > 1e-4f) {
+                        std::printf("vktest: colour aid %d tints greys\n", test - 2);
+                        ++failures;
+                    }
+        }
+        // Over the CRT look too.
+        qilin::host::Picture tube = own;
+        tube.look = qilin::host::Look::crt, tube.saturation = 0;
+        const std::array<int, 3> grey_tube = [&] { tube.mask = 0; return shown(tube); }();
+        if (grey_tube[0] != grey_tube[1] || grey_tube[1] != grey_tube[2]) {
+            std::puts("vktest: the CRT look leaves the player's colours out");
             ++failures;
         }
     }

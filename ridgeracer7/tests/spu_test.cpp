@@ -156,7 +156,13 @@ void task_program(Spu& s, uint32_t target, uint32_t) {
     check(get32(s.ls, 0x1c4) == kSpurs && get32(s.ls, 0x2fb8) == 0x2d00 && get32(s.ls, 0x2d00 + 196) == 0x2e00 && get32(s.ls, 0x2d00 + 188) == kTaskset,
           "the SPURS kernel's data in a task's local store");
     // A get and a put.
-    dma(s, 0x5000, kSource, 32, 0x40);
+    // Older generated builds pass the DMA fields through write_channel.
+    s.hooks->write_channel(s, 16, 0x5000, 0x3000);
+    s.hooks->write_channel(s, 17, 0, 0x3000);
+    s.hooks->write_channel(s, 18, kSource, 0x3000);
+    s.hooks->write_channel(s, 19, 32, 0x3000);
+    s.hooks->write_channel(s, 20, 1, 0x3000);
+    s.hooks->write_channel(s, 21, 0x40, 0x3000);
     check(same(s.ls, 0x5000, memory.data() + kSource, 32), "a get");
     for (uint32_t i = 0; i < 32; ++i) s.ls[ls_index(0x6000 + i)] = static_cast<uint8_t>(0x80 + i);
     dma(s, 0x6000, kTarget, 32, 0x20);

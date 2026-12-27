@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "qilin/host/audio_band_limit.hpp"
+#include "qilin/host/audio_shape.hpp"
 
 struct SDL_AudioStream;
 
@@ -64,6 +65,8 @@ public:
     const std::string& device() const { return device_; }
     // Loudness, 0 to 100% of the sound as made, or silent (`muted`).
     void set_volume(unsigned percent, bool muted = false);
+    // Mono, balance and night mode (audio_shape.hpp): with none of them the samples pass untouched.
+    void set_shape(const AudioShape& shape) { shape_ = shape; }
     ~AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
@@ -125,6 +128,9 @@ private:
     float gain_ = 1.0f;          // the volume asked for (0 muted)
     float gain_applied_ = 1.0f;  // the volume the last frame put was given: the next frames ramp from it to gain_
     std::vector<int16_t> gained_;
+    AudioShape shape_;
+    AudioShaper shaper_;
+    std::vector<int16_t> shaped_;
     AudioBandLimit band_limit_;  // what a low-rate card can't play, taken out last (send)
     size_t primed_ = 0;       // what put() was last asked to prime the queue to
     std::chrono::steady_clock::time_point retry_at_{}, checked_{}, wanted_checked_{};

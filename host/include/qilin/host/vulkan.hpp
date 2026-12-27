@@ -20,6 +20,11 @@ namespace qilin::host {
 
 [[noreturn]] void die(const char* format, ...);
 void check(VkResult r, const char* what);  // dies with the call's name and the error, by name (a lost device: below)
+
+constexpr bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; }
+// An allocation asked for again while the card's memory is short (another program's window opening, a game starting beside
+// this one): `tries`, 50 ms apart. The last answer.
+VkResult when_memory_is_short(const std::function<VkResult()>& allocate, int tries = 20);
 // ---- The graphics device lost (VK_ERROR_DEVICE_LOST: the driver stopped or reset the GPU, or the card is gone) ----
 // Once the program says it can go on after one (recover_lost_devices), check notes the loss and throws DeviceLost instead of
 // ending the program: whoever drives the device from a thread takes it there, draws nothing more while device_lost() says so,
@@ -161,6 +166,8 @@ struct Buffer {
     static Buffer host_visible(const Gpu& gpu, VkDeviceSize size, VkBufferUsageFlags usage);
     // Prefer CPU-cached memory. Noncoherent allocations need invalidation after the transfer has completed.
     static Buffer readback(const Gpu& gpu, VkDeviceSize size, bool& coherent, VkBufferUsageFlags extra_usage = 0);
+    // The same, or nothing (`buffer` null) where the memory is short: for what can be left out, a screenshot.
+    static Buffer try_readback(const Gpu& gpu, VkDeviceSize size, bool& coherent, VkBufferUsageFlags extra_usage = 0);
     void destroy(const Gpu& gpu);
 };
 void transfer_to_host(VkCommandBuffer cmd);

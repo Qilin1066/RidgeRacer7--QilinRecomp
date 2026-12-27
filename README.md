@@ -50,11 +50,14 @@ Another version of these, or another release whose `PARAM.SFO` names the game, i
 - **Controllers and keyboard** — any gamepad as the DualShock 3, with pressure on the triggers for throttle and brake; every button rebindable in the game, and the sticks' dead zone adjustable
 - **Settings menu in the game** — F1, Esc or Back + Start opens it over the game, which pauses
 - **Windows, Linux and macOS** — on x86-64 and ARM64, with a launcher that builds the game from your copy; and the iPad, built and installed from the Mac (a paid Apple developer membership is likely needed)
+- **Your eyes and ears** — brightness, contrast, gamma, saturation and an aid for colour blindness; mute on a key of your choice, mono, balance and a night mode
 - **Save protection** — a second copy of the game on the same data folder is refused, and the settings file is never left half-written
 - **Steering wheels** — a PC wheel steers, and its pedals accelerate and brake whichever controller configuration the game has
 - **Bug reports in one key** — F9 captures the next frames, the log and the settings into one archive
 
 In F1, tick **Original** to compare with a native-resolution output preview. Untick it to restore your display settings. The internal render resolution and widescreen layout are selected at launch.
+
+**Something wrong?** [docs/troubleshooting.md](docs/troubleshooting.md) lists what the launcher and the game say, and what helps.
 
 ## Status
 

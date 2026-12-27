@@ -4,6 +4,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Load PNG images with short repeating patterns faster.
 - High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
 
 - Geometry interpolation now samples high-refresh displays at intermediate phases, including 90, 144, and 165 Hz.

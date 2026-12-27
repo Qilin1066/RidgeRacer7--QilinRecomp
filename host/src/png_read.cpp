@@ -253,10 +253,16 @@ bool inflate(std::span<const uint8_t> in, uint8_t* const out, size_t size) {
             } else if (distance == 1) {
                 std::memset(to, *from, length);
             } else {
-                // The pattern over and over: a whole number of its lengths a step.
+                // Double the repeated bytes until a 16-byte copy is safe. Advance by a whole
+                // number of repetitions so the next copy can start at the same pattern offset.
                 std::array<uint8_t, 32> pattern;
-                for (size_t i = 0; i < 16; ++i) pattern[i] = from[i % distance];
-                const size_t step = 16 - 16 % distance;
+                std::memcpy(pattern.data(), from, distance);
+                size_t filled = distance;
+                while (filled < 16) {
+                    std::memcpy(pattern.data() + filled, pattern.data(), filled);
+                    filled *= 2;
+                }
+                const size_t step = filled == 16 ? 16 : filled / 2;
                 do {
                     std::memcpy(to, pattern.data(), 16);
                     to += step;

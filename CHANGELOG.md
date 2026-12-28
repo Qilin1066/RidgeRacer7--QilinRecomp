@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- On Qualcomm's Adreno 830 Vulkan driver, render race reflections into separate face images and copy them on the GPU as a workaround for the device resets reported in #42.
+
 - Load PNG images with short repeating patterns faster.
 - High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
 

@@ -914,6 +914,7 @@ constexpr int kPassesUnwritten = 8, kPassesAfterWrong = 120;
 struct Renderer {
     host::Gpu* gpu = nullptr;
     std::mutex* queue = nullptr;
+    bool copy_reflection_cubes = false;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
     // For the copies a write-back when touched makes (write_back_pages), on whichever thread touched: used only with
@@ -2270,6 +2271,22 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
     r->flushes = g_carried.flushes, r->reads = g_carried.reads, r->textures_written = g_carried.textures_written;
     r->gpu = &gpu;
     r->queue = &queue;
+    // The Adreno 830 report shows repeated device resets during races that use
+    // the combined render-to-cube image. Keep the separate face images on
+    // Qualcomm's driver and use the existing GPU copy path for reflections.
+    if (const char* copy = std::getenv("RR7_COPY_REFLECTION_CUBES"); copy && (*copy == '0' || *copy == '1') && !copy[1]) {
+        r->copy_reflection_cubes = *copy == '1';
+    }
+#if defined(__ANDROID__)
+    else if (std::string_view(gpu.properties.deviceName).starts_with("Adreno (TM) 830")) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(gpu.physical, &properties);
+        r->copy_reflection_cubes = driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+    }
+#endif
+    if (r->copy_reflection_cubes)
+        qilin::rt::log("renderer: reflection cube faces use separate render images and GPU copies");
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool.queueFamilyIndex = gpu.family;
@@ -5305,9 +5322,9 @@ static void draw_now(const Draw& d) {
                 const bool as_they_are = !g_copy_surfaces && r.scale == 1 && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
                     return s != &target && s != target.real && !s->wide && s->image.width == up.texels.width && s->image.height == up.texels.height;
                 });
-                if (as_they_are && held == 6 && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
+                if (as_they_are && held == 6 && !r.copy_reflection_cubes && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
                     r.cube_wanted = surfaces;
-                if (as_they_are && (held == 1 || is_cube(all))) {
+                if (as_they_are && (held == 1 || (!r.copy_reflection_cubes && is_cube(all)))) {
                     up.direct = true;
                     ++g_stats.surfaces_sampled;
                     if (parts_timed()) ++g_frame_counts.sampled;

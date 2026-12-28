@@ -56,6 +56,8 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 ## Picture and speed
 
+- **Adreno 830 device loss during a race (#42):** Qualcomm's driver now uses separate render images for reflection cube faces. The log says `reflection cube faces use separate render images and GPU copies` when this path is active. Include that line and the log through the crash if device loss still occurs.
+
 - **Slow or uneven:** F3 shows the frame times, and what holds the frame rate back. "held by the graphics card": press **Light** in the settings, Display, or lower the render resolution (from the next start). "held by the processor": close other programs. "held by the display": the screen refreshes less often than the game draws.
 - **The first time in a new version:** a graphics driver makes each shader once. A short hitch then doesn't come again.
 - **The picture is wrong:** tick **Original** on the Display page. If the fault goes, one of the settings there causes it.

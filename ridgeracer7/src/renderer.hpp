@@ -212,6 +212,7 @@ bool renderer_fsr3_available();
 // that many times larger in each direction. Before renderer_start, which takes 1 where the GPU can't blit the surfaces'
 // formats (they go to and from guest memory at the game's size, through an image of that size).
 void renderer_set_render_scale(uint32_t scale);
+uint32_t renderer_render_scale();
 void renderer_set_original_display(bool original);
 // A development aid, to compare pictures: textures that are a surface's picture copied from it rather than sampled from the
 // surface itself. (RR7_COPY_SURFACES=1 at renderer_start.) The RSX's thread, between batches.
@@ -221,7 +222,7 @@ void renderer_set_copy_surfaces(bool copy);
 // (machine.hpp: set_aspect_patch); its 2D, drawn with w 1, is narrowed back into the middle of the picture, except a quad
 // over the whole picture drawn from surfaces or with no texture (an effect or a fade), which is stretched to the edges.
 void renderer_set_widescreen(float wide);
-// How much wider than 16:9 the renderer draws, once started: as asked, or 1 where the GPU's images can't be that wide.
+// How much wider than 16:9 the renderer draws after checking GPU image sizes and blit support.
 float renderer_widescreen();
 // Where the 2D goes on the display-sized surfaces (any thread, from the next draw). `mode` 0: a group of 2D draws wholly
 // to one side of the picture (outside its middle fifth: the race's HUD, in its corners) is moved out to that edge of a

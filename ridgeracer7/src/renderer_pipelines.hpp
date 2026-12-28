@@ -40,6 +40,21 @@
 
 namespace rr7 {
 
+inline constexpr VkFormatFeatureFlags kDepthSurfaceFeatures =
+    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+inline constexpr VkFormatFeatureFlags kSurfaceBlitFeatures = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+
+constexpr VkFormat choose_depth_surface(VkFormatFeatureFlags d32, VkFormatFeatureFlags d24, bool resized) {
+    constexpr auto resize_features = kDepthSurfaceFeatures | kSurfaceBlitFeatures;
+    if (resized) {
+        if ((d32 & resize_features) == resize_features) return VK_FORMAT_D32_SFLOAT_S8_UINT;
+        if ((d24 & resize_features) == resize_features) return VK_FORMAT_D24_UNORM_S8_UINT;
+    }
+    if ((d32 & kDepthSurfaceFeatures) == kDepthSurfaceFeatures) return VK_FORMAT_D32_SFLOAT_S8_UINT;
+    if ((d24 & kDepthSurfaceFeatures) == kDepthSurfaceFeatures) return VK_FORMAT_D24_UNORM_S8_UINT;
+    return VK_FORMAT_UNDEFINED;
+}
+
 // A hash of a key made of words, for the renderer's hash tables.
 struct WordsHash {
     template <size_t N>

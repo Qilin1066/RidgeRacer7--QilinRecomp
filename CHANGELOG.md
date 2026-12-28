@@ -4,6 +4,8 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
+- Use a depth format that supports resized rendering when available. Report the active render resolution and aspect ratio in F9 captures and explain GPU fallbacks at startup (#53).
+
 - Controls can play a short steering force test on a connected wheel. This checks the host driver. The original game's in-race wheel effects still need a USB bridge (#52).
 
 - On Qualcomm's Adreno 830 Vulkan driver, render race reflections into separate face images and copy them on the GPU as a workaround for the device resets reported in #42.

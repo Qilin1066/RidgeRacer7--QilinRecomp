@@ -688,6 +688,7 @@ int main(int argc, char** argv) {
                                             "(Steam's, OBS's, RivaTuner's...) out of the game. If this start works, one of those was the cause.");
         }
     }
+    float requested_width = 1.0f;
     {
         // The picture's shape (settings.hpp: aspect_ratio; auto, the screen's: its monitor's desktop, or a headless run's
         // picture), before the renderer starts and the game reads its cameras' (machine.hpp).
@@ -700,8 +701,10 @@ int main(int argc, char** argv) {
             // (Another build than those whose cameras are known: played at 16:9 rather than stopped, as it was.)
             qilin::rt::log("widescreen: this copy's program keeps its cameras' shape where this port doesn't know: the picture stays 16:9 (aspect_ratio %s)",
                            settings.aspect_ratio.c_str());
+            settings_problems.push_back("This game build's cameras are unsupported in widescreen. Using 16:9.");
             wide = 1.0f;
         }
+        requested_width = wide;
         rr7::renderer_set_widescreen(wide);
         if (wide > 1.0f) qilin::rt::log("widescreen: the picture %.4g times as wide as the game's 16:9 (aspect_ratio %s)", wide, settings.aspect_ratio.c_str());
     }
@@ -711,6 +714,10 @@ int main(int argc, char** argv) {
     // pacing to the vertical blank.)
     display.set_queue_lock(&queue);
     rr7::renderer_start(display.gpu(), queue, data_folder);  // (its pipelines recorded there, made ahead at the next start)
+    if (rr7::renderer_render_scale() != settings.render_resolution)
+        settings_problems.push_back("This graphics device cannot use the requested render resolution. Using 1x.");
+    if (requested_width > 1.0f && rr7::renderer_widescreen() == 1.0f)
+        settings_problems.push_back("This graphics device cannot use widescreen at this render resolution. Using 16:9.");
     display.set_pipeline_cache(rr7::renderer_pipeline_cache());
     const auto configure_texture_packs = [&](bool load, bool dump) {
         rr7::renderer_set_texture_packs(load ? data_folder / "textures" / "load" : std::filesystem::path{},

@@ -115,6 +115,13 @@ extern const size_t kTranslatedShaderCount = 0;
 }  // namespace qilin::rt
 
 int main() {
+    constexpr auto fixed_size = rr7::kDepthSurfaceFeatures;
+    constexpr auto resized = fixed_size | rr7::kSurfaceBlitFeatures;
+    static_assert(rr7::choose_depth_surface(fixed_size, resized, false) == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    static_assert(rr7::choose_depth_surface(fixed_size, resized, true) == VK_FORMAT_D24_UNORM_S8_UINT);
+    static_assert(rr7::choose_depth_surface(resized, resized, true) == VK_FORMAT_D32_SFLOAT_S8_UINT);
+    static_assert(rr7::choose_depth_surface(0, fixed_size, true) == VK_FORMAT_D24_UNORM_S8_UINT);
+    static_assert(rr7::choose_depth_surface(0, rr7::kSurfaceBlitFeatures, true) == VK_FORMAT_UNDEFINED);
     {
         // Texture coordinates round a cylinder: both programs in that form or neither.
         const uint32_t word = 0;

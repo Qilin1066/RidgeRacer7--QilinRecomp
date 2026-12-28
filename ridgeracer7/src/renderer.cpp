@@ -2080,6 +2080,7 @@ void renderer_reload_texture_packs() {
     if (g_renderer) g_renderer->packs.reload();
 }
 void renderer_set_render_scale(uint32_t scale) { g_render_scale.store(std::clamp<uint32_t>(scale, 1, 4), std::memory_order_relaxed); }
+uint32_t renderer_render_scale() { return g_renderer ? g_renderer->scale : 1; }
 void renderer_set_original_display(bool original) { g_original_display.store(original, std::memory_order_relaxed); }
 std::atomic<float> g_widescreen{1.0f};
 std::atomic<uint64_t> g_display_size{0};
@@ -2354,41 +2355,44 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
         host::check(vkAllocateDescriptorSets(gpu.device, &ds, &b.constants), "vkAllocateDescriptorSets");
         give_arena(*r, b, kArenaBytes);
     }
-    // D32S8 first: NVIDIA's copies of D24S8's depth out of the image took 32 ms a 1920 by 1080 surface against D32S8's 4.5,
-    // and AMD has no D24S8 at all.
-    for (const VkFormat f : {VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT}) {
+    const uint32_t asked = g_render_scale.load(std::memory_order_relaxed);
+    const float wide = g_widescreen.load(std::memory_order_relaxed);
+    const uint32_t max_image_side = gpu.properties.limits.maxImageDimension2D;
+    const auto features = [&](VkFormat format) {
         VkFormatProperties p{};
-        vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &p);
-        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        if ((p.optimalTilingFeatures & need) == need) {
-            r->depth_format = f;
-            break;
-        }
-    }
+        vkGetPhysicalDeviceFormatProperties(gpu.physical, format, &p);
+        return p.optimalTilingFeatures;
+    };
+    const bool colour_blits = (features(VK_FORMAT_R8G8B8A8_UNORM) & kSurfaceBlitFeatures) == kSurfaceBlitFeatures &&
+                              (features(VK_FORMAT_R32_SFLOAT) & kSurfaceBlitFeatures) == kSurfaceBlitFeatures;
+    const bool wants_resize = (asked > 1 && 1920 * asked <= max_image_side) ||
+                              (wide > 1.0f && 1920.0f * wide <= static_cast<float>(max_image_side));
+    // Native transfers prefer D32S8. With larger images, try the other format if only it supports blitting.
+    const auto d32 = features(VK_FORMAT_D32_SFLOAT_S8_UINT);
+    const auto d24 = features(VK_FORMAT_D24_UNORM_S8_UINT);
+    r->depth_format = choose_depth_surface(d32, d24, wants_resize && colour_blits);
     if (r->depth_format == VK_FORMAT_UNDEFINED) fatal("the GPU has no depth-stencil format the renderer can use (D24S8 or D32S8)");
-    {
-        VkFormatProperties p{};
-        vkGetPhysicalDeviceFormatProperties(gpu.physical, r->depth_format, &p);
-        r->depth_sampled = (p.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-    }
-    // The render resolution: where every surface format can be blitted (to and from guest memory at the game's size), and
-    // a 1920 by 1080 surface that many times larger fits the GPU's images.
-    if (const uint32_t asked = g_render_scale.load(std::memory_order_relaxed); asked > 1) {
-        const char* why = nullptr;
-        for (const VkFormat f : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT, r->depth_format}) {
-            VkFormatProperties p{};
-            vkGetPhysicalDeviceFormatProperties(gpu.physical, f, &p);
-            const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-            if ((p.optimalTilingFeatures & need) != need) why = "the GPU can't blit its surfaces' formats";
+    const auto depth_features = r->depth_format == VK_FORMAT_D32_SFLOAT_S8_UINT ? d32 : d24;
+    r->depth_sampled = (depth_features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    // Both settings need transfers between the native and resized images.
+    const bool resize_blits = colour_blits && (depth_features & kSurfaceBlitFeatures) == kSurfaceBlitFeatures;
+    if (asked > 1) {
+        if (resize_blits && 1920 * asked <= max_image_side) {
+            r->scale = asked;
+            qilin::rt::log("the renderer draws at %ux the game's resolution", asked);
+        } else {
+            qilin::rt::log("render resolution: %ux requested, using 1x (%s)", asked,
+                           resize_blits ? "GPU image size limit" : "the GPU cannot blit a required surface format");
         }
-        if (1920 * asked > gpu.properties.limits.maxImageDimension2D) why = "the GPU's images aren't that large";
-        r->scale = why ? 1 : asked;
-        if (why) qilin::rt::log("the renderer draws at the game's own resolution, not %ux: %s", asked, why);
-        else qilin::rt::log("the renderer draws at %ux the game's resolution", asked);
     }
-    if (const float wide = g_widescreen.load(std::memory_order_relaxed); wide > 1.0f) {
-        r->wide = 1920.0f * static_cast<float>(r->scale) * wide <= static_cast<float>(gpu.properties.limits.maxImageDimension2D) ? wide : 1.0f;
-        qilin::rt::log("the renderer draws %.3f times as wide as the game", static_cast<double>(r->wide));
+    if (wide > 1.0f) {
+        if (resize_blits && 1920.0f * static_cast<float>(r->scale) * wide <= static_cast<float>(max_image_side)) {
+            r->wide = wide;
+            qilin::rt::log("the renderer draws %.3f times as wide as the game", static_cast<double>(wide));
+        } else {
+            qilin::rt::log("widescreen: using 16:9 (%s)",
+                           resize_blits ? "GPU image size limit at this render resolution" : "the GPU cannot blit a required surface format");
+        }
     }
     // (The batches' times on the GPU, only where a report will give them.)
     VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};

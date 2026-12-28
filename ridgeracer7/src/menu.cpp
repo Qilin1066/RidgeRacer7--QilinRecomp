@@ -1141,9 +1141,13 @@ void Menu::finish_capture() {
     // (megabytes), the log read back and the sync stopped the main loop's polling and presenting while they were written.
     std::string info = std::string("Ridge Racer 7 QilinRecomp ") + RIDGERACER7_VERSION + "\n";
     info += "graphics device: " + display_.device_name() + "\n";
-    info += "render resolution: " + std::to_string(s_.render_resolution) + "x (as set; it takes effect at a start)\n";
-    const qilin::host::FrameTimes::Summary ft = display_.frame_times().summary();
+    info += "render resolution: " + std::to_string(renderer_render_scale()) + "x active, " +
+            std::to_string(s_.render_resolution) + "x configured\n";
     char line[192];
+    std::snprintf(line, sizeof line, "aspect ratio: %.3f:1 active, %s configured\n",
+                  (16.0 / 9.0) * renderer_widescreen(), s_.aspect_ratio.c_str());
+    info += line;
+    const qilin::host::FrameTimes::Summary ft = display_.frame_times().summary();
     std::snprintf(line, sizeof line, "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %zu frames\n", ft.fps, ft.average_ms,
                   ft.low1_fps, ft.low01_fps, ft.worst_ms, ft.frames);
     info += line;

@@ -14,6 +14,7 @@
 #include "qilin/host/linux_pads.hpp"
 #include "qilin/host/show_watch.hpp"
 #include "qilin/host/wheel.hpp"
+#include "qilin/host/wheel_force.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -308,6 +309,7 @@ struct Display::Impl {
         uint32_t axis_held = 0;  // the triggers' and (as a D-pad) the left stick's bits last poll: their hysteresis
     };
     std::vector<Pad> pads;  // every controller, as opened
+    WheelForceTest wheel_force_test;
     bool rumbling = false;
     uint64_t rumble_until = 0;  // SDL's ticks: when the rumble asked for is asked for again
     bool log_input = false;    // RIDGERACER7_INPUT_LOG: every change of the buttons
@@ -373,6 +375,7 @@ struct Display::Impl {
         rumble_until = 0;  // (rumble that is on reaches it at the next call)
     }
     void close_pad(SDL_JoystickID id) {
+        wheel_force_test.unplug(id);
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].id == id) {
                 const char* name = SDL_GetGamepadName(pads[i].pad);
@@ -1204,6 +1207,7 @@ bool Display::graphics_back(std::string& why) {
 
 Display::~Display() {
     Impl& d = *impl_;
+    d.wheel_force_test.stop();
     if (d.app_watched) SDL_RemoveEventWatch(Impl::app_event_watch, &d);
     d.release_graphics();
 #if defined(QILIN_IOS)
@@ -1223,6 +1227,7 @@ Display::~Display() {
 bool Display::poll() {
     Impl& d = *impl_;
     if (!d.window) return true;
+    d.wheel_force_test.poll(SDL_GetTicks());
     // Nothing was there to present (in_window_already): no display to wait for either.
     if (const auto idle = std::exchange(d.idle, {}); idle > idle.zero()) {
         const auto most = std::chrono::duration_cast<std::chrono::nanoseconds>(idle);
@@ -1249,6 +1254,7 @@ bool Display::poll() {
             d.cursor_activity();
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND ||
             (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && e.window.windowID == keyboard_window)) {
+            d.wheel_force_test.stop();
             d.tapped_keys.fill(false);
             d.menu_mouse_buttons = 0;
             mouse_pressed = 0;
@@ -1281,6 +1287,7 @@ bool Display::poll() {
         }
         if (e.type == SDL_EVENT_GAMEPAD_ADDED) d.open_pad(e.gdevice.which);
         if (e.type == SDL_EVENT_GAMEPAD_REMOVED) d.close_pad(e.gdevice.which);
+        if (e.type == SDL_EVENT_JOYSTICK_REMOVED) d.wheel_force_test.unplug(e.jdevice.which);
         const bool local_key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) &&
             e.key.windowID == keyboard_window && e.key.scancode > SDL_SCANCODE_UNKNOWN && e.key.scancode < SDL_SCANCODE_COUNT;
         // A non-repeating down starts a new press even if focus changes hid
@@ -1357,6 +1364,7 @@ bool Display::poll() {
         d.moved = false;
         d.mouse_dx = d.mouse_dy = 0;
         d.rumble_off();
+        d.wheel_force_test.stop();
         return true;
     }
     uint32_t b = 0;
@@ -1481,6 +1489,23 @@ void Display::pedals(float& gas, float& brake) const {
 bool Display::has_wheel() const {
     return std::any_of(impl_->pads.begin(), impl_->pads.end(), [](const Impl::Pad& p) { return p.wheel; });
 }
+std::string Display::test_wheel_force(uint32_t id) {
+    if (!impl_->window || !focused()) return "The window must have focus to test the wheel.";
+    const auto& pads = impl_->pads;
+    const auto pad = std::find_if(pads.begin(), pads.end(), [&](const Impl::Pad& p) { return p.id == id && p.wheel; });
+    if (pad == pads.end()) return "The selected wheel is no longer connected.";
+    using Result = WheelForceTest::Result;
+    switch (impl_->wheel_force_test.start(SDL_GetGamepadJoystick(pad->pad))) {
+        case Result::started: return {};
+        case Result::busy: return "A wheel force test is already playing.";
+        case Result::disconnected: return "The selected wheel is no longer connected.";
+        case Result::unavailable: return "The wheel's force feedback device could not be opened.";
+        case Result::unsupported: return "The wheel's driver does not expose constant steering force.";
+        case Result::refused: return "The wheel's driver refused the steering force test.";
+    }
+    return "The wheel force test could not start.";
+}
+void Display::stop_wheel_force_test() { impl_->wheel_force_test.stop(); }
 unsigned Display::pad_count() const { return static_cast<unsigned>(impl_->pads.size()); }
 const std::vector<std::string>& Display::refused_pads() {
 #if defined(__linux__) && !defined(__ANDROID__)

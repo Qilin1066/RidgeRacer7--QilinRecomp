@@ -896,6 +896,10 @@ set_tests_properties(ridgeracer7_touch_test PROPERTIES TIMEOUT 60)
 # The settings menu in its languages: every text has its phrase (menu_text.hpp), and every page fits a
 # computer's window and, drawn as a phone or tablet has it, theirs. No window and no graphics card.
 if(NOT QILIN_IOS AND NOT ANDROID)
+    add_executable(ridgeracer7_wheel_force_test host/tests/wheel_force_test.cpp)
+    target_include_directories(ridgeracer7_wheel_force_test PRIVATE host/include)
+    target_link_libraries(ridgeracer7_wheel_force_test PRIVATE SDL3::Headers qilin_warnings)
+    add_test(NAME ridgeracer7_wheel_force_test COMMAND ridgeracer7_wheel_force_test)
     add_executable(ridgeracer7_menu_text_test ridgeracer7/tests/menu_text_test.cpp)
     target_include_directories(ridgeracer7_menu_text_test PRIVATE ridgeracer7/src)
     target_link_libraries(ridgeracer7_menu_text_test PRIVATE qilin_imgui qilin_warnings)

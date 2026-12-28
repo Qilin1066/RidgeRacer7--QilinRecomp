@@ -54,6 +54,10 @@ Each was added when the game reached it, and does what the system's function doe
 | `pad.cpp` | `cellPadInit`, `cellPadEnd`, `cellPadGetInfo`, `cellPadGetData` and the five others by port | the player's gamepad (or keyboard) as a DualShock 3 in the first port, with pressures and still motion sensors; read by the window's thread at each poll through the settings' bindings (`settings.cpp`'s `compose`: a control bound to a pad's trigger takes its pressure from the pull; the default keyboard layout is *a stated choice*). While the settings menu is open the game is given nothing held. The game asks for no rumble (it sets no controller's motors). Other ports have no device |
 | `usbd.cpp` | `cellUsbdInit`, `cellUsbdRegisterExtraLdd`, `cellUsbdUnregisterExtraLdd` | **a USB bus with nothing on it**: the game's own driver (for steering wheels) is registered and, since nothing attaches, never called |
 
+The **Test steering force** button on the Controls page asks SDL to play one constant-force pulse on the steering axis of the selected wheel (#52). It reports whether SDL could open the device and play the effect. The test uses 150 ms at up to one eighth of the driver's range. A second pulse cannot overlap the first. Closing the menu, losing window focus or unplugging that wheel ends the test. This checks the host's force output. Racing still uses the gamepad input mapping and does not send the game's wheel effects.
+
+The local USA build registers Logitech vendor `046D` for products `C293`, `C294`, `C295`, `C298`, `C299`, `CA03`, `C283` and `C285`. Its registered driver uses static descriptor scans, per-device private data, location, pipe open and close, interrupt transfers and control transfers. The remaining guest bridge needs to attach a device and service those transfers so the game can supply effects to the host. The host test was checked with a simulated SDL device lifecycle. A physical wheel and its driver are still needed to check the force at the rim. [SDL constant-force effect](https://wiki.libsdl.org/SDL3/SDL_HapticConstant)
+
 **System calls** (54 of the game's 78):
 
 | | Calls | |

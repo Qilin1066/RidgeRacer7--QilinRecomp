@@ -96,6 +96,9 @@ public:
     // pads' LT and RT, so that the game's own accelerator and brake can be given them whichever buttons those are.
     void pedals(float& gas, float& brake) const;
     bool has_wheel() const;
+    // A short steering-force test on the chosen wheel, or an explanation if the driver could not play it.
+    std::string test_wheel_force(uint32_t id);
+    void stop_wheel_force_test();
     // The controllers connected now.
     unsigned pad_count() const;
     // Linux: controllers the kernel lists that this account may not read, by name (asked again every three seconds, while

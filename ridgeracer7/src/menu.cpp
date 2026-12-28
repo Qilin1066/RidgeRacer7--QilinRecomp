@@ -239,6 +239,7 @@ bool Menu::start_drawing() {
 
 // The graphics device is lost (Display::graphics_gone, just after): what the menu has on it goes. An open menu stays open.
 void Menu::graphics_gone() {
+    display_.stop_wheel_force_test();
     if (!ok_) return;
     display_.set_overlay(nullptr);
     drawn_ = false, overlay_format_ = VK_FORMAT_UNDEFINED;
@@ -253,6 +254,7 @@ void Menu::graphics_back() {
 }
 
 Menu::~Menu() {
+    display_.stop_wheel_force_test();
     display_.set_overlay(nullptr);
     display_.set_idle_wait(nullptr);
     display_.set_event_hook(nullptr);
@@ -803,6 +805,7 @@ void Menu::touch_settings() {
 }
 
 void Menu::close() {
+    display_.stop_wheel_force_test();
     if (open_) save();
     open_ = opening_ = peek_ = arranging_ = testing_ = resting_ = false;
     menu_touch_.cancel();
@@ -1332,8 +1335,26 @@ void Menu::controls_page() {
     if (n > 0) ImGui::TextDisabled(n == 1 ? "It plays the DualShock 3." : "They all play the DualShock 3, together.");
     SDL_free(ids);
     ImGui::PushTextWrapPos(0.0f);
-    if (display_.has_wheel())
+    if (display_.has_wheel()) {
         ImGui::BulletText("A steering wheel: it steers as the left stick, and its pedals accelerate and brake in every configuration of the game's.");
+        ImGui::TextDisabled("This brief steering force test checks the PC driver. In-race wheel force feedback is still unavailable.");
+        int count = 0;
+        SDL_JoystickID* const sticks = SDL_GetJoysticks(&count);
+        for (int i = 0; sticks && i < count; ++i) {
+            const SDL_JoystickID id = sticks[i];
+            if (SDL_GetJoystickTypeForID(id) != SDL_JOYSTICK_TYPE_WHEEL) continue;
+            const char* name = SDL_GetJoystickNameForID(id);
+            ImGui::PushID(static_cast<int>(id));
+            if (ImGui::Button("Test steering force")) {
+                const std::string error = display_.test_wheel_force(id);
+                notify(error.empty() ? "The wheel driver accepted the steering force test." : error);
+            }
+            ImGui::SameLine();
+            ImGui::TextUnformatted(name ? name : "Steering wheel");
+            ImGui::PopID();
+        }
+        SDL_free(sticks);
+    }
     for (const std::string& name : display_.refused_pads())
         ImGui::BulletText("%s is connected, but this account may not read it: the steam-devices package has the rules that allow it.",
                           name.c_str());

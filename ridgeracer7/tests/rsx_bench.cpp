@@ -2550,7 +2550,10 @@ bool verify_surfaces(rr7::RsxState& state) {
     if (unwritten != 24 || late != 2 || after != 0) return std::fprintf(stderr, "unwritten attachments are not left unstored as they should be\n"), false;
     if (as_they_are.two_calls || again.two_calls) return std::fprintf(stderr, "a rendering instance's barriers are given in more than one call\n"), false;
     if (!as_they_are.between) return std::fprintf(stderr, "no interpolated frame was drawn\n"), false;
-    if (!as_they_are.cubes || copied.cubes) return std::fprintf(stderr, "cube maps drawn were%s sampled without a copy\n", copied.cubes ? "" : " never"), false;
+    const char* reflection_override = std::getenv("RR7_COPY_REFLECTION_CUBES");
+    const bool copy_reflections = reflection_override && std::string_view(reflection_override) == "1";
+    if ((as_they_are.cubes != 0) == copy_reflections || again.cubes != as_they_are.cubes || copied.cubes)
+        return std::fprintf(stderr, "reflection cube sampling did not match the configured copy mode\n"), false;
     if (as_they_are.copies >= copied.copies || again.copies != as_they_are.copies) return std::fprintf(stderr, "sampling surfaces as they are saves no copies\n"), false;
     return true;
 }

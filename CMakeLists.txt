@@ -816,6 +816,9 @@ add_test(NAME ridgeracer7_rsx_bench_groups COMMAND ridgeracer7_rsx_bench --frame
 # of the images' contents and layouts; the same pictures with the surfaces sampled as they are and copied.
 add_test(NAME ridgeracer7_rsx_surfaces COMMAND ridgeracer7_rsx_bench --surfaces)
 set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES TIMEOUT 30)
+add_test(NAME ridgeracer7_rsx_copied_reflections COMMAND ridgeracer7_rsx_bench --surfaces)
+set_tests_properties(ridgeracer7_rsx_surfaces PROPERTIES ENVIRONMENT "RR7_COPY_REFLECTION_CUBES=0")
+set_tests_properties(ridgeracer7_rsx_copied_reflections PROPERTIES ENVIRONMENT "RR7_COPY_REFLECTION_CUBES=1" TIMEOUT 15)
 # A race's frames with a game's thread writing over each as its label allows: the same work given to the GPU by the RSX in
 # one thread and in two (rsx_render_thread.hpp), again and again.
 add_test(NAME ridgeracer7_rsx_race COMMAND ridgeracer7_rsx_bench --race --frames 2 --repeat 10)

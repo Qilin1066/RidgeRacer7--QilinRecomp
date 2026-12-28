@@ -1877,27 +1877,35 @@ bool verify_race(rr7::RsxState& s, uint32_t frames, uint32_t repeats) {
 
 // The graphics device lost while a race is drawn (--race --lost), wherever in a frame it falls, in one thread and in two: the
 // frames go on to their end while another thread, as the window's does, has the renderer let go of and made again; and what
-// the one made last gives the GPU is what a new one gives it.
+// the copy path used after a reset produces the same frames as normal sampling.
 bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uint32_t repeats) {
     namespace host = qilin::host;
-    const auto make_again = [&] { rr7::renderer_let_go(), end_device(), rr7::renderer_start(gpu, queue, {}); };
+    const auto make_again = [&](bool recovering) {
+        rr7::renderer_let_go();
+        end_device();
+        rr7::renderer_start(gpu, queue, {}, recovering);
+    };
     race_frames(s, 2, 8, false, false);
     const auto start = std::make_unique<rr7::RsxState>(s);
     // (A digest as of a renderer just made: nothing kept by it yet.)
-    const auto fresh = [&](bool split) {
-        make_again();
+    const auto fresh = [&](bool split, bool recovering) {
+        make_again(recovering);
         s = *start, g_upload_digest = {};
         race_frames(s, 2, 8, split, false);
         s = *start;
         return race_frames(s, 8, 14, split, false);
     };
-    const uint64_t one = fresh(false);
+    const uint64_t one = fresh(false, /*recovering=*/false);
     host::recover_lost_devices(true);
     std::atomic<bool> over{false};
     std::atomic<uint32_t> losses{0};
     std::thread window([&] {
         while (!over) {
-            if (host::device_lost()) make_again(), ++losses, host::device_made_again();
+            if (host::device_lost()) {
+                make_again(/*recovering=*/true);
+                ++losses;
+                host::device_made_again();
+            }
             else std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
     });
@@ -1916,7 +1924,7 @@ bool verify_lost(rr7::RsxState& s, qilin::host::Gpu& gpu, std::mutex& queue, uin
     over = true;
     window.join();
     host::recover_lost_devices(false);
-    const uint64_t again = fresh(true);
+    const uint64_t again = fresh(true, /*recovering=*/true);
     if (!losses || again != one)
         return std::fprintf(stderr, "a race after %u lost devices: digest %016llx, not %016llx\n", losses.load(), static_cast<unsigned long long>(again),
                             static_cast<unsigned long long>(one)), false;

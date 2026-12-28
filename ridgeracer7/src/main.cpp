@@ -1042,7 +1042,7 @@ int main(int argc, char** argv) {
         std::string why;
         try {
             if (display.graphics_back(why)) {
-                rr7::renderer_start(display.gpu(), queue, data_folder);
+                rr7::renderer_start(display.gpu(), queue, data_folder, /*recovering=*/true);
                 configure_texture_packs(texture_pack_settings.first, texture_pack_settings.second);
                 display.set_pipeline_cache(rr7::renderer_pipeline_cache());
                 menu.graphics_back();

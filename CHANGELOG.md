@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 - Controls can play a short steering force test on a connected wheel. This checks the host driver. The original game's in-race wheel effects still need a USB bridge (#52).
 
 - On Qualcomm's Adreno 830 Vulkan driver, render race reflections into separate face images and copy them on the GPU as a workaround for the device resets reported in #42.
+- After a Vulkan device reset, copy render targets before sampling them so recovery avoids the direct sampling path (#42).
 
 - Load PNG images with short repeating patterns faster.
 - High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.

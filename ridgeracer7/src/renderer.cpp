@@ -914,6 +914,7 @@ constexpr int kPassesUnwritten = 8, kPassesAfterWrong = 120;
 struct Renderer {
     host::Gpu* gpu = nullptr;
     std::mutex* queue = nullptr;
+    bool copy_sampled_surfaces = false;
     bool copy_reflection_cubes = false;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -1998,10 +1999,6 @@ void image_barriers(VkCommandBuffer cmd, std::span<const VkImageMemoryBarrier2> 
     dep.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size()), dep.pImageMemoryBarriers = barriers.data();
     vkCmdPipelineBarrier2(cmd, &dep);
 }
-// A development aid, to compare pictures (RR7_COPY_SURFACES=1, or renderer_set_copy_surfaces): every texture that is a
-// surface's picture copied from it, and every surface drawn left ready to be copied from at each flush, as it was before
-// surfaces were sampled as they are and kept in the layout of their last use.
-bool g_copy_surfaces = false;
 // Barriers gathered to be given in one call. (Those of one call are in no order among themselves: one of an image, or a layer,
 // that already has one here is given after it, in a call of its own.)
 class Barriers {
@@ -2072,7 +2069,9 @@ std::atomic<uint32_t> g_anisotropy{1};  // renderer_set_anisotropy
 std::atomic<double> g_interpolation_hz{0.0};  // renderer_set_interpolation
 std::atomic<uint32_t> g_render_scale{1};  // renderer_set_render_scale
 std::atomic<bool> g_original_display{false};
-void renderer_set_copy_surfaces(bool copy) { g_copy_surfaces = copy; }
+void renderer_set_copy_surfaces(bool copy) {
+    if (g_renderer) g_renderer->copy_sampled_surfaces = copy;
+}
 void renderer_set_texture_packs(const std::filesystem::path& load, const std::filesystem::path& dump) {
     if (g_renderer) g_renderer->packs.configure(load, dump);
 }
@@ -2266,12 +2265,18 @@ VkDescriptorPool batch_sets_pool(Renderer& r) {
 }
 }  // namespace
 
-void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder) {
+void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder, bool recovering) {
     if (parts_timed()) count_vulkan_calls();
     auto* r = new Renderer;  // (for the process's life, which ends without unwinding, or until the device is lost: renderer_let_go)
     r->flushes = g_carried.flushes, r->reads = g_carried.reads, r->textures_written = g_carried.textures_written;
     r->gpu = &gpu;
     r->queue = &queue;
+    const char* copy_surfaces = std::getenv("RR7_COPY_SURFACES");
+    r->copy_sampled_surfaces = recovering || (copy_surfaces && *copy_surfaces && *copy_surfaces != '0');
+    if (recovering)
+        qilin::rt::log("renderer: sampling copied render targets after Vulkan device loss");
+    else if (r->copy_sampled_surfaces)
+        qilin::rt::log("renderer: sampling copied render targets (RR7_COPY_SURFACES)");
     // The Adreno 830 report shows repeated device resets during races that use
     // the combined render-to-cube image. Keep the separate face images on
     // Qualcomm's driver and use the existing GPU copy path for reflections.
@@ -2415,8 +2420,6 @@ void renderer_start(host::Gpu& gpu, std::mutex& queue, const std::filesystem::pa
                        : blocks ? "B8 as R8, linear A8R8G8B8 as stored, those of DXT1/3/5 the GPU samples as BC1/2/3 blocks, the rest decoded to RGBA8"
                                 : "B8 as R8, linear A8R8G8B8 as stored, the rest decoded to RGBA8 (no BC textures: the GPU lacks them, or QILIN_NO_BC)");
     }
-    if (const char* copy = std::getenv("RR7_COPY_SURFACES"); copy && *copy && *copy != '0') g_copy_surfaces = true;
-    if (g_copy_surfaces) qilin::rt::log("renderer: surfaces sampled are copied, and made ready to copy at each flush (RR7_COPY_SURFACES)");
     r->kept_runs.reserve(kMostKnownRuns + kMostKnownRuns / 8), r->kept_lists.reserve(kMostKnownRuns / 4);  // (not grown, and gone through whole, in a scene's first frame)
     g_renderer = r, g_ever_started = true;
     qilin::rt::log("the renderer draws on %s, with %zu translated shaders", gpu.name.c_str(), qilin::rt::kTranslatedShaderCount);
@@ -3801,7 +3804,7 @@ static void flush_now(const char* why) {
     const bool lazy = lazy_writeback();
     // (Copied here, they are made ready for it, one barrier call for all of them. Else each stays as its last use left it:
     // most are next drawn to or sampled, and what copies one, a write-back or the flip, has a barrier of its own.)
-    if (!lazy || g_copy_surfaces) {
+    if (!lazy || r.copy_sampled_surfaces) {
         Barriers drawn(r.cmd);
         for (SurfaceEntry* s : r.touched)
             if (s->layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) move_surface(r, drawn, *s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5323,7 +5326,7 @@ static void draw_now(const Draw& d) {
                 // for this draw's samples, move_surface. An interpolated frame's surface takes its picture from the game's
                 // own as it is first drawn on: a draw on the one can't sample the other as it is either.)
                 const std::span<SurfaceEntry* const> all(surfaces.data(), held);
-                const bool as_they_are = !g_copy_surfaces && r.scale == 1 && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
+                const bool as_they_are = !r.copy_sampled_surfaces && r.scale == 1 && std::ranges::all_of(all, [&](const SurfaceEntry* s) {
                     return s != &target && s != target.real && !s->wide && s->image.width == up.texels.width && s->image.height == up.texels.height;
                 });
                 if (as_they_are && held == 6 && !r.copy_reflection_cubes && !r.replaying && !r.cube_wanted[0] && !is_cube(all) && r.cubes_made[surfaces[0]->desc.address]++ < kMostCubesMade)
@@ -5339,7 +5342,7 @@ static void draw_now(const Draw& d) {
                     up.copy = up.copy || !up.cached->image.image || up.cached->copied[k] != surfaces[k] || up.cached->copied_version[k] != surfaces[k]->version;
                 if (up.copy) ++g_stats.surface_textures;
                 if (up.copy && parts_timed())
-                    up.why = g_copy_surfaces                                                                          ? kCopyAsked
+                    up.why = r.copy_sampled_surfaces                                                                  ? kCopyAsked
                              : std::ranges::find(all, &target) != all.end()                                           ? kCopyOwnTarget
                              : target.real && std::ranges::find(all, target.real) != all.end()                        ? kCopyBetween
                              : r.scale > 1 || std::ranges::any_of(all, [](const SurfaceEntry* s) { return s->wide; }) ? kCopyScaled
@@ -5826,7 +5829,7 @@ static void draw_now(const Draw& d) {
                         copy.extent = {up.texels.width, up.texels.height, 1};
                         vkCmdCopyImage(cmd, from.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
                     }
-                    if (g_copy_surfaces && from.touched) move_surface(r, ready, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                    if (r.copy_sampled_surfaces && from.touched) move_surface(r, ready, from, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                     up.cached->copied[k] = &from, up.cached->copied_version[k] = from.version;
                 }
                 ready.add(image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

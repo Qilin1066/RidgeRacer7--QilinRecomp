@@ -58,7 +58,7 @@ A setting that makes the game unplayable: close it and rename `ridgeracer7.ini` 
 
 - **Render resolution or aspect ratio seems unchanged (#53)**. Restart after changing either option. Render resolution changes the detail inside the picture. **Scaling** controls how much of the screen it fills. Choose **Fit** to use the largest area that preserves the aspect ratio. Check the startup log for a graphics device or game build fallback, or take an F9 capture to see the active and configured values.
 
-- **Adreno 830 device loss during a race (#42):** Qualcomm's driver now uses separate render images for reflection cube faces. The log says `reflection cube faces use separate render images and GPU copies` when this path is active. Include that line and the log through the crash if device loss still occurs.
+- **Adreno 830 device loss during a race (#42):** Qualcomm's driver uses separate render images for reflection cube faces. After a Vulkan device reset, the renderer also copies render targets before sampling them for the rest of the session. Include the log through the crash if device loss still occurs.
 
 - **Slow or uneven:** F3 shows the frame times, and what holds the frame rate back. "held by the graphics card": press **Light** in the settings, Display, or lower the render resolution (from the next start). "held by the processor": close other programs. "held by the display": the screen refreshes less often than the game draws.
 - **The first time in a new version:** a graphics driver makes each shader once. A short hitch then doesn't come again.

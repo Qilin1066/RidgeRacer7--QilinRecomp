@@ -193,7 +193,8 @@ struct Draw : DrawState, DrawTextures, DrawFormats, DrawOwn {
 // The device to draw with, and the lock every use of its queue takes (the window's presentation uses the queue too).
 // `pipeline_folder`: where the pipelines made are recorded, with the driver's pipeline cache, for the next start to make
 // them ahead (renderer_pipelines.hpp; the data folder; empty: nowhere).
-void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder = {});
+// Recovery copies render targets before sampling to avoid re-entering the direct sampling path after a device loss.
+void renderer_start(qilin::host::Gpu& gpu, std::mutex& queue, const std::filesystem::path& pipeline_folder = {}, bool recovering = false);
 // Anisotropic filtering at least this (1, 2, 4, 8 or 16; the settings' `anisotropy`) for the game's mipmapped, filtered
 // textures, where the GPU has it: the game's own asks are kept where higher. Any thread; from the next draw.
 void renderer_set_anisotropy(uint32_t at_least);

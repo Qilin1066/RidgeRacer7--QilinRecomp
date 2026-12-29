@@ -121,7 +121,7 @@ jobs:
 
   release:
     needs: [apk, emulator]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && github.ref_name != 'v0.19.2'
     timeout-minutes: 200
     runs-on: ubuntu-24.04
     steps:

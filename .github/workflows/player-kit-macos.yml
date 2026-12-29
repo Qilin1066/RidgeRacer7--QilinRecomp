@@ -14,7 +14,7 @@ name: macOS download
 on:
   push:
     branches: ['**']
-    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    tags: ['v*', '!v0.19.2']   # (whatever changed: GitHub applies paths-ignore to branches only)
     paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', '*.bat', 'tools/player-kit/android/**', 'tools/player-kit/*android*', 'tools/tests/android/**']   # in no download
   workflow_dispatch:
 

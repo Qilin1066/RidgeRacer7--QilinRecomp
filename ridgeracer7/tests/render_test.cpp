@@ -1281,7 +1281,7 @@ void test_interpolation_ease() {
     CHECK(seconds(240, 50, 2) == 0 && seconds(240, 60, 19) == 0 && seconds(240, 60, 1) == 80);  // and after twenty once that failed
     CHECK(seconds(144, 0, 1) == 144 && seconds(144, 3, 20) == 144 && seconds(144, 30, 20, true) == 144);  // another display; loading; a film
     CHECK(seconds(144, 45, 2) == 72 && seconds(144, 60, 10) == 144);
-    CHECK(seconds(144, 30, 2) == 72 && seconds(144, 60, 10) == 144 && seconds(144, 19.98, 2) == 72);  // two and three refreshes for each frame
+    CHECK(seconds(144, 30, 2) == 72 && seconds(144, 60, 20) == 144 && seconds(144, 19.98, 2) == 72);  // two and three refreshes for each frame
     CHECK(seconds(0, 60, 1) == 0 && seconds(144, 60, 1) == 144);
 }
 

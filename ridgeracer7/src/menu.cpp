@@ -1274,6 +1274,15 @@ void Menu::draw_menu() {
     ImGui::End();
 }
 
+// The button with B or Circle printed on it, wherever this controller has it (a Nintendo one: at the bottom).
+static bool end_button_held(SDL_Gamepad* pad) {
+    for (const SDL_GamepadButton button : {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH}) {
+        const SDL_GamepadButtonLabel label = SDL_GetGamepadButtonLabel(pad, button);
+        if (label == SDL_GAMEPAD_BUTTON_LABEL_B || label == SDL_GAMEPAD_BUTTON_LABEL_CIRCLE) return SDL_GetGamepadButton(pad, button);
+    }
+    return SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
+}
+
 // What the controllers do now: which of the DualShock 3's controls they press, each one's sticks, triggers and battery.
 void Menu::live_input() {
     // (Shut when it wasn't on show a moment ago, or B was held: found open by the menu's next opening or a return to this
@@ -1303,7 +1312,7 @@ void Menu::live_input() {
             ImGui::SameLine();
             ImGui::TextDisabled(power == SDL_POWERSTATE_CHARGING ? "battery %d%%, charging" : "battery %d%%", charge);
         }
-        ending = ending || SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST);
+        ending = ending || end_button_held(pad);
         const auto axis = [&](SDL_GamepadAxis a) { return float(SDL_GetGamepadAxis(pad, a)) / 32767.0f; };
         const float xs[] = {axis(SDL_GAMEPAD_AXIS_LEFTX), axis(SDL_GAMEPAD_AXIS_RIGHTX)}, ys[] = {axis(SDL_GAMEPAD_AXIS_LEFTY), axis(SDL_GAMEPAD_AXIS_RIGHTY)},
                     ts[] = {axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)};

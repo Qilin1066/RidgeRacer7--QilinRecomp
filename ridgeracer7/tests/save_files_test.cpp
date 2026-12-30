@@ -264,6 +264,7 @@ int main() {
         check(left("old", nullptr, "old last") == 0 && is("old", "old last", false), "ended once all was made");
         check(left("played", nullptr, "old last") == 0 && is("played", "old last", false), "and played since: not made again");
         stdfs::remove_all(save), stdfs::remove_all(histories / "RACE");
+        stdfs::create_directories(save);
         put("two", false), put("one", false), put("four", false), put("one", false);
 #if defined(_WIN32)
         // The request's folder held by another program: nothing is put back while the request can't be taken away, or it would

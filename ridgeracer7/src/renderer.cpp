@@ -1751,6 +1751,19 @@ void go_in() {
     }
     t_inside = true;
 }
+// Log which work discovered the lost device. Earlier submissions may still be the cause.
+void renderer_submit(Renderer& r, const VkSubmitInfo& submit, VkFence fence, const char* work,
+                     const std::function<void()>& give_back = {}) {
+    try {
+        host::queue_submit(*r.gpu, submit, fence, give_back);
+    } catch (const host::DeviceLost&) {
+        qilin::rt::log("renderer: device loss reported submitting %s (batch %llu, command buffers %u, "
+                       "copied render targets %s, copied reflection faces %s)",
+                       work, static_cast<unsigned long long>(g_stats.flushes.load(std::memory_order_relaxed)), submit.commandBufferCount,
+                       r.copy_sampled_surfaces ? "on" : "off", r.copy_reflection_cubes ? "on" : "off");
+        throw;
+    }
+}
 void go_out() {
     t_inside = false;
     g_inside.fetch_sub(1);
@@ -2781,7 +2794,7 @@ void copy_back(const std::vector<SurfaceEntry*>& due) {
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.demand_cmd;
     {
         const std::lock_guard lock(*r.queue);
-        host::queue_submit(gpu, submit, r.demand_fence);  // (any thread: the pools aren't this one's to touch)
+        renderer_submit(r, submit, r.demand_fence, "surface readback");  // (any thread: the pools aren't this one's to touch)
     }
     host::wait_fence(gpu.device, r.demand_fence, "the renderer's work a read of a surface waits for");
     host::check(vkResetFences(gpu.device, 1, &r.demand_fence), "vkResetFences");
@@ -3058,7 +3071,7 @@ void group_cube(Renderer& r) {
         submit.commandBufferCount = 1, submit.pCommandBuffers = &r.demand_cmd;
         {
             const std::lock_guard lock(*r.queue);
-            host::queue_submit(gpu, submit, VK_NULL_HANDLE);
+            renderer_submit(r, submit, VK_NULL_HANDLE, "new render-surface initialization");
             host::check(vkQueueWaitIdle(gpu.queue), "vkQueueWaitIdle");  // (the images they had may be in use by a batch)
         }
         for (uint32_t k = 0; k < 6; ++k) {
@@ -3841,7 +3854,7 @@ static void flush_now(const char* why) {
     t_holding_pending = true;
     {
         const std::lock_guard lock(*r.queue);
-        host::queue_submit(gpu, submit, r.fence, [&r] { let_go_of_spares(r); });
+        renderer_submit(r, submit, r.fence, uploading ? "draw batch with texture uploads" : "draw batch", [&r] { let_go_of_spares(r); });
     }
     batch.submitted = true, batch.number = r.flushes;
     for (SurfaceEntry* s : r.relaid) s->submitted = s->layout, s->relaid = false;
@@ -6274,7 +6287,7 @@ void submit_flip_commands(Renderer& r) {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1, submit.pCommandBuffers = &r.flip_cmd;
     const std::lock_guard lock(*r.queue);
-    host::queue_submit(*r.gpu, submit, r.flip_fence);
+    renderer_submit(r, submit, r.flip_fence, "frame copy and post-processing");
     r.flip_submitted = true;
 }
 

@@ -1273,6 +1273,7 @@ struct Renderer {
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>, SurfaceEntry> shadows;
     bool replaying = false;
     std::vector<int32_t> replay_matches;
+    bool replay_matched = false;  // the last frame that was to have pictures before it was like enough the one before
     uint64_t replay_pairs = 0;
     uint64_t replays = 0;
     uint64_t not_replayed = 0;  // flips too unlike the last for one
@@ -6388,10 +6389,13 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     const bool original = g_original_display.load(std::memory_order_relaxed);
     const uint32_t decimate = original ? r.scale : 1;
     const bool generating = !original && r.fsr3.fg && r.fsr3.ran;
-    const auto samples = r.interpolation.next(original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed));
+    const double cadence_hz = original || generating ? 0.0 : g_interpolation_hz.load(std::memory_order_relaxed);
+    const auto samples = r.interpolation.next(cadence_hz);
+    const float lead = InterpolationCadence::lead(cadence_hz);
     std::array<Frame, InterpolationCadence::kMaxExtraFrames> extra{};
     size_t extra_count = 0;
     const bool matched = samples.count != 0 && match_replay_draws(r);
+    if (samples.count != 0 || !(cadence_hz > 60.5)) r.replay_matched = matched;
     for (size_t i = 0; matched && i < samples.count; ++i) {
         const float phase = samples.phases[i];
         replay_frame(r, phase);
@@ -6405,7 +6409,7 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
         ready_for_flip(r, between);
         const int next_index = frame_from(r, frames_lock, between.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, width, height, aspect, lines);
         submit_flip_commands(r);
-        extra[extra_count++] = Frame{nullptr, next_index, width, height, true, phase};
+        extra[extra_count++] = Frame{nullptr, next_index, width, height, true, phase, lead};
     }
     int index = -1;
     {
@@ -6423,7 +6427,10 @@ static bool flip_now(uint32_t address, uint32_t pitch, uint32_t width, uint32_t 
     }
     for (size_t i = 0; i < extra_count; ++i) present_frame(extra[i]);
     if (g_let_go.load() != next.let_go) return true;  // (held there, and the Renderer let go of with both pictures)
-    present_frame(Frame{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)});
+    Frame native{nullptr, index, std::max(1u, width / decimate), std::max(1u, height / decimate)};
+    if (generating) native.paced = extra_count != 0;
+    else native.paced = r.replay_matched, native.lead = lead, native.between_samples = extra_count != 0 && extra_count == samples.count && !samples.native;
+    present_frame(native);
     return true;
 }
 

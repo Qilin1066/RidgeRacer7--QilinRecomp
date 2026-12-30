@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <numeric>
 
 namespace rr7 {
 
@@ -15,7 +16,21 @@ public:
     struct Samples {
         std::array<float, kMaxExtraFrames> phases{};
         std::size_t count = 0;
+        // Whether the game's own frame is one of the display's samples. Else it lies between two of them, and shown as well
+        // it takes a refresh that was the next one's.
+        bool native = true;
     };
+    // 119.88 Hz is meant for 120: the difference would only drift through the frame.
+    static double paced_hz(double hz) {
+        hz = std::min(hz, 240.0);
+        const double whole = std::round(hz / 60.0) * 60.0;
+        return std::fabs(hz - whole) < 0.6 ? whole : hz;
+    }
+    // The smallest phase a frame's first sample has at this rate.
+    static float lead(double hz) {
+        const int whole = static_cast<int>(std::lround(paced_hz(hz)));
+        return whole > 0 ? static_cast<float>(std::gcd(whole, 60)) / static_cast<float>(whole) : 0.0f;
+    }
 
     Samples next(double hz) {
         Samples samples;
@@ -23,14 +38,15 @@ public:
             reset();
             return samples;
         }
-        const double step = 60.0 / std::min(hz, 240.0);
+        const double step = 60.0 / paced_hz(hz);
         if (step != step_) step_ = phase_ = step;
         // A sample on the boundary is supplied by the native frame.
         while (phase_ < 1.0 - 1e-7 && samples.count < samples.phases.size()) {
             samples.phases[samples.count++] = static_cast<float>(phase_);
             phase_ += step_;
         }
-        if (phase_ <= 1.0 + 1e-7) phase_ += step_;
+        samples.native = phase_ <= 1.0 + 1e-7;
+        if (samples.native) phase_ += step_;
         phase_ -= 1.0;
         return samples;
     }

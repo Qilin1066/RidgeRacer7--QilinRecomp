@@ -24,6 +24,7 @@
 #include "turns.hpp"
 #include "interpolation_cadence.hpp"
 #include "interpolation_ease.hpp"
+#include "picture_schedule.hpp"
 
 namespace {
 
@@ -1230,6 +1231,40 @@ void test_interpolation_cadence() {
     CHECK(cadence.next(120).phases[0] == .5f);
 }
 
+// When the pictures are shown: from one refresh of the display to the next the motion goes on by the same step, wherever
+// between two flips the refreshes fall.
+void test_picture_schedule() {
+    using Schedule = rr7::PictureSchedule<double>;  // (a picture: the moment it shows, in the game's frames)
+    const Schedule::Clock::time_point start{};
+    const auto period = std::chrono::duration_cast<Schedule::Clock::duration>(std::chrono::nanoseconds(16'666'667));
+    CHECK(rr7::InterpolationCadence::lead(120) == 0.5f && rr7::InterpolationCadence::lead(119.88) == 0.5f && rr7::InterpolationCadence::lead(240) == 0.25f);
+    for (const int rate : {75, 90, 120, 144, 165, 240}) {
+        const double step = 60.0 / rate, lead = double{rr7::InterpolationCadence::lead(rate)};
+        for (const double offset : {0.1, 0.37, 0.5, 0.83}) {
+            rr7::InterpolationCadence cadence;
+            Schedule schedule;
+            double shown = -1, before = -1;
+            int refresh = 0, uneven = 0;
+            const auto refreshes_until = [&](double end) {
+                for (; (refresh + offset) * step < end; ++refresh) {
+                    schedule.take_due(start + std::chrono::duration_cast<Schedule::Clock::duration>(period * ((refresh + offset) * step)), [&](double at) { shown = at; });
+                    if (refresh > rate / 10 && std::fabs(shown - before - step) > 1e-4) ++uneven;
+                    before = shown;
+                }
+            };
+            for (int flip = 0; flip < 60; ++flip) {
+                refreshes_until(flip);
+                const auto samples = cadence.next(rate);
+                const auto now = start + period * flip;
+                for (size_t i = 0; i < samples.count; ++i) schedule.add(flip + double(samples.phases[i]), now, period, double(samples.phases[i]), lead);
+                if (samples.native) schedule.add(flip + 1.0, now, period, 1.0, lead);
+            }
+            if (uneven) std::fprintf(stderr, "%d Hz, refreshes at %.2f: %d uneven steps\n", rate, offset, uneven);
+            CHECK(uneven == 0);
+        }
+    }
+}
+
 // The pictures between the game's, fewer where the game is late with them all.
 void test_interpolation_ease() {
     rr7::InterpolationEase ease;
@@ -1333,6 +1368,7 @@ int main() {
     test_turns();
     test_interpolation_cadence();
     test_interpolation_ease();
+    test_picture_schedule();
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

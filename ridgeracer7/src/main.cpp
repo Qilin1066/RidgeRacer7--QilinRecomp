@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <algorithm>
 #include <array>
-#include <deque>
 #include <iterator>
 #include <cmath>
 #include <tuple>
@@ -64,6 +63,7 @@
 #include "renderer.hpp"
 #include "interpolation_cadence.hpp"
 #include "interpolation_ease.hpp"
+#include "picture_schedule.hpp"
 #include "qilin/host/paths.hpp"
 #include "qilin/host/player_language.hpp"
 #include "qilin/host/picture_rate.hpp"
@@ -764,27 +764,21 @@ int main(int argc, char** argv) {
     // The RSX sends synthesized pictures and then a native flip as a batch.
     // Keep their phase offsets so the window can present each due picture in order.
     using FrameClock = std::chrono::steady_clock;
-    struct ScheduledPicture {
-        rr7::Frame image;
-        FrameClock::time_point due;
-    };
     static std::atomic<uint64_t> pictures{0};
     static std::array<rr7::Frame, rr7::InterpolationCadence::kMaxExtraFrames> between_frames{};
     static size_t between_count = 0;
-    static std::deque<ScheduledPicture> due_frames;
+    static rr7::PictureSchedule<rr7::Frame> due_frames;
     static FrameClock::time_point last_flip{};
     static FrameClock::duration flip_period = std::chrono::microseconds(16683);
     // frame_mutex is held. A stalled window needs only the newest due picture.
     const auto publish_due = [](FrameClock::time_point now) {
-        while (!due_frames.empty() && due_frames.front().due <= now) {
-            const auto& image = due_frames.front().image;
+        due_frames.take_due(now, [](const rr7::Frame& image) {
             gpu_frame = image.gpu_frame;
             frame.clear();
             frame_width = image.width;
             frame_height = image.height;
-            due_frames.pop_front();
             ++pictures;
-        }
+        });
     };
     // A development aid: RR7_SAVE_FRAME=<n>[,<n>...] writes the nth flip's picture to frame-<n>.bmp in the current folder.
     static const std::set<uint64_t> save_frames = flips_asked("RR7_SAVE_FRAME");
@@ -808,17 +802,13 @@ int main(int argc, char** argv) {
             }
             last_flip = now;
             publish_due(now);
-            due_frames.clear();  // the new batch has caught up with any future picture
-            if (between_count != 0 && !f.rgba) {
-                const float first = between_frames.front().phase;
-                const auto enqueue = [&](const rr7::Frame& image, float phase) {
-                    const auto offset = std::chrono::duration_cast<FrameClock::duration>(flip_period * double(phase - first));
-                    due_frames.push_back({image, now + offset});
-                };
-                for (size_t i = 0; i < between_count; ++i) enqueue(between_frames[i], between_frames[i].phase);
-                enqueue(f, 1.0f);
+            if (f.paced && !f.rgba) {
+                for (size_t i = 0; i < between_count; ++i)
+                    due_frames.add(between_frames[i], now, flip_period, double{between_frames[i].phase}, double{between_frames[i].lead});
+                if (!f.between_samples) due_frames.add(f, now, flip_period, 1.0, double{f.lead});
                 publish_due(now);
             } else {
+                due_frames.clear();  // (nothing between: shown at once)
                 if (f.rgba) frame.assign(f.rgba, f.rgba + size_t{f.width} * f.height * 4);
                 else frame.clear();
                 gpu_frame = f.gpu_frame;

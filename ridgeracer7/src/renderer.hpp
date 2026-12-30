@@ -389,6 +389,10 @@ struct Frame {
     uint32_t width = 0, height = 0;
     bool between = false;
     float phase = 0.5f;
+    // `paced`: this flip and the pictures between that came with it are shown by their phases (picture_schedule.hpp), this
+    // one at 1, `lead` less for each; `between_samples`: it lies between two of the display's samples, and isn't shown.
+    float lead = 0.5f;
+    bool paced = false, between_samples = false;
 };
 // Where a flip's picture goes (main.cpp: the window).
 void set_present_sink(std::function<void(const Frame&)> sink);

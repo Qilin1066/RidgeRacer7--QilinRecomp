@@ -4,51 +4,55 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ## [Unreleased]
 
-- Use a depth format that supports resized rendering when available. Report the active render resolution and aspect ratio in F9 captures and explain GPU fallbacks at startup (#53).
+- Linux, Mac, iPhone and iPad: everything under 0.19.2 below is new here too. That version was made for Windows and Android only.
 
-- Controls can play a short steering force test on a connected wheel. This checks the host driver. The original game's in-race wheel effects still need a USB bridge (#52).
+### Changed
 
-- On Qualcomm's Adreno 830 Vulkan driver, render race reflections into separate face images and copy them on the GPU as a workaround for the device resets reported in #42.
-- After a Vulkan device reset, copy render targets before sampling them so recovery avoids the direct sampling path (#42).
-
-- Load PNG images with short repeating patterns faster.
-- High-refresh interpolation matches draws once per game frame pair, reusing the result for each intermediate picture.
-
-- Geometry interpolation now samples high-refresh displays at intermediate phases, evenly spaced, including 75, 90, 144, and 165 Hz.
-
-- PNG textures and captures work in long Windows paths.
-
+- Pictures between the game's own come at even steps on displays of 75, 90, 144 and 165 Hz too. In 0.19.2 the motion was uneven there.
 - Pictures between the game's own are given up one step at a time when drawing them all makes the game itself late, and tried again later.
 - The frame rate setting says what it does on displays other than 120 Hz, and F3 judges the frame rate by the display's.
+- "Test the controllers": every button can be tried. The controllers leave the menu alone meanwhile, and B (Circle) held for a second ends the test.
+
+### Fixed
+
+- An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since. One whose putting back was cut off halfway is finished at the next start.
+- The button that closes the menu no longer counts in the game as well.
+- Android: turning the phone's bold text on or off no longer ends the game, and Android offers to keep your saves when the app is uninstalled.
+- Android: the game also opens full screen after an update straight from 0.19.1 or an earlier version (#51).
+
+## [0.19.2] - 2026-12-29
+
+Windows and Android only.
 
 ### Added
 
+- Pictures between the game's own at up to 240 a second, as many as the display shows. It was 120.
 - Colours in the display settings: brightness, contrast, gamma and saturation, and an aid for eyes that see red, green or blue weakly.
 - Sound settings: mute, which keeps your volume, also on a key or controller button of your choice; mono; the balance between left and right; and a night mode that makes loud moments quieter and quiet ones louder.
 - One click for a light, balanced or best picture, and one for the least delay.
-- "Test the controllers" in the settings shows each controller's sticks, triggers, buttons and battery as you move them; their buttons don't move the menu meanwhile, and B (Circle) held for a second ends it.
+- "Test the controllers" in the settings shows each controller's sticks, triggers, buttons and battery as you move them.
+- Controls page: a short force test for a connected steering wheel. The game itself doesn't drive a wheel's motor (#52).
 - The frame times (F3) say what holds the frame rate back: the graphics card, the processor or the display.
 - Phones and tablets: the controls drawn on the screen can be moved to where your thumbs are, and on Android the phone's motor can answer each press.
 - A page for when something is wrong: `docs/troubleshooting.md`.
 
 ### Changed
 
+- Render resolution and widescreen work on more graphics cards. Where a card can't do what you set, the game says so at the start, and F9's capture names what is in use (#53).
+- Android, Adreno 830: reflections in a race are drawn another way. After the graphics driver has stopped, the game goes on with copies of what was drawn (#42 stays open).
 - A phone or tablet that gets hot or saves its battery leaves out the pictures between the game's own until it has cooled down.
-- The settings menu, open and left alone, is drawn less often.
+- The settings menu, open and left alone, is drawn only a few times a second.
 - Texture packs' PNG files load faster, and screenshots and saved textures are written faster.
 - The window closes at once when you quit; what is still to be saved is saved behind it.
 - The graphics programs made while you play are saved when the game pauses or ends, no longer in the middle of a race. The menu's and the picture filters' are kept too.
 
 ### Fixed
 
-- An older save put back in the settings is put back once: where its request couldn't be removed, it replaced the save again at the next start, with what was played since.
-- The button that closes the menu no longer counts in the game as well.
-- Android: changing the text size or the system's language no longer ends the game, and Android offers to keep your saves when the app is uninstalled.
-- Android: the game also opens full screen after an update from a version before 0.19.1 (#51).
 - Full screen moved to another display takes that display's refresh rate.
 - A settings file cut short by a power failure is taken from the last good copy, instead of leaving the missing settings at their defaults.
 - A short lack of graphics memory, as when another game starts, no longer ends the game while a picture or buffer is made; a screenshot is left out instead.
 - After setting a control, a trigger or button that hangs no longer keeps the controller from moving in the menu.
+- Windows: PNG textures and captures work in folders with very long paths.
 
 ## [0.19.1] - 2026-12-27
 
